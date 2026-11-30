@@ -85,40 +85,69 @@ func (d *DB) GetFileInodeByName(basename string) (uint64, bool, error) {
 	return inode, true, nil
 }
 
-// PruneMissing deletes inode entries whose full_path is not in validFiles.
-// Returns the number of entries pruned.
+// PruneMissing deletes file entries whose full_path is not in validFiles and
+// returns how many. The comparison is done here rather than in SQL: a NOT IN list
+// needs one variable per valid file, and SQLite refuses more than 32766.
 func (d *DB) PruneMissing(validFiles map[string]bool) (int, error) {
 	if len(validFiles) == 0 {
 		return 0, nil
 	}
 
-	// Build placeholders for the valid files
-	placeholders := make([]interface{}, 0, len(validFiles))
-	for fp := range validFiles {
-		placeholders = append(placeholders, fp)
+	tx, err := d.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }() // a no-op after Commit
+
+	ghosts, err := missingFiles(tx, validFiles)
+	if err != nil || len(ghosts) == 0 {
+		return 0, err
 	}
 
-	// Delete file entries not in validFiles
-	query := "DELETE FROM inodes WHERE type = 'file' AND full_path NOT IN ("
-	for i := 0; i < len(placeholders); i++ {
-		if i > 0 {
-			query += ", "
+	stmt, err := tx.Prepare("DELETE FROM inodes WHERE type = 'file' AND full_path = ?")
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+
+	pruned := 0
+	for _, path := range ghosts {
+		result, err := stmt.Exec(path)
+		if err != nil {
+			return 0, err
 		}
-		query += "?"
+		rows, err := result.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		pruned += int(rows)
 	}
-	query += ")"
-
-	result, err := d.db.Exec(query, placeholders...)
-	if err != nil {
+	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	return pruned, nil
+}
 
-	rows, err := result.RowsAffected()
+// missingFiles lists the file paths in the table that are not in validFiles. Its rows
+// are closed before it returns: the database has a single connection.
+func missingFiles(tx *sql.Tx, validFiles map[string]bool) ([]string, error) {
+	rows, err := tx.Query("SELECT full_path FROM inodes WHERE type = 'file'")
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
+	defer rows.Close()
 
-	return int(rows), nil
+	var missing []string
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		if !validFiles[path] {
+			missing = append(missing, path)
+		}
+	}
+	return missing, rows.Err()
 }
 
 // LoadAll returns all inode entries for populating in-memory maps at startup.
