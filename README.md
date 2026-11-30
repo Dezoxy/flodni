@@ -2160,6 +2160,15 @@ does not parse) is not "no hash": it may be a sibling episode of a season pack,
 so the torrent is kept and one line names the first such path. A stub that reads
 fine and links to no hash is still skipped, as before.
 
+A `path` is absolute, relative to a media directory, or the `fuse_path` an add
+returned. Its parent folder, with symlinks resolved, must lie in a media
+directory (resolved too), so a folder symlink cannot carry the delete outside
+them. Anything behind such a link, or behind a dangling one, answers 400 whether
+or not it exists there; a stub that is simply missing answers 404. The stub
+itself may be a symlink: the link is removed, never its target. Unit-tested. A
+folder swapped for a link between the check and the delete is not guarded
+against, and an add still writes through a folder symlink.
+
 ## Replacing a release
 
 **Implemented.** When an add of a TV release would replace episode stubs that

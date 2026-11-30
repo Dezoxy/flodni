@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"flodni/internal/metadb"
@@ -1505,9 +1506,19 @@ func (m *Manager) resolveInsideMediaDirs(path string) (string, error) {
 	}
 
 	inBounds := ""
+	escapes := false // a candidate whose real parent is outside beats a missing one
 	for _, c := range candidates {
 		clean := filepath.Clean(c)
 		if !filepath.IsAbs(clean) || !m.insideMediaDirs(clean) {
+			continue
+		}
+		// Before the Stat, so an outside path answers the same whether or not it exists.
+		inside, missing := m.parentResolvesInside(clean)
+		if missing && inBounds == "" {
+			inBounds = clean
+		}
+		if !inside {
+			escapes = escapes || !missing
 			continue
 		}
 		if info, err := os.Stat(clean); err == nil {
@@ -1520,20 +1531,73 @@ func (m *Manager) resolveInsideMediaDirs(path string) (string, error) {
 			inBounds = clean
 		}
 	}
-	if inBounds != "" {
+	if inBounds != "" && !escapes {
 		return "", errf(http.StatusNotFound, "no stub at %s", path)
 	}
 	return "", errf(http.StatusBadRequest, "%s is outside the media directories", path)
 }
 
 func (m *Manager) insideMediaDirs(clean string) bool {
-	for _, dir := range m.mediaDirs() {
+	return insideAny(m.mediaDirs(), clean)
+}
+
+// insideAny reports whether clean is, lexically, at or below one of dirs.
+func insideAny(dirs []string, clean string) bool {
+	for _, dir := range dirs {
 		if rel, err := filepath.Rel(dir, clean); err == nil &&
 			rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return true
 		}
 	}
 	return false
+}
+
+// parentResolvesInside reports whether clean's parent directory, with symlinks
+// resolved, lies inside a media directory that is resolved too: a symlinked directory
+// under the media directories must not carry a removal out of them. Only the parent is
+// resolved, as os.Remove unlinks a final symlink without following it.
+//
+// Resolution starts at the nearest ancestor that exists, so what lies behind a link
+// never shows in the answer: everything past a link that leaves the media directories,
+// a dangling link included, is not inside and not missing. Missing means nothing can be
+// deleted there and the caller answers 404: a gap or a file used as a directory inside
+// the media directories, or a media directory that is absent or a dangling link. The walk
+// never climbs above a media directory. A swap between the check and the remove is not
+// guarded against.
+func (m *Manager) parentResolvesInside(clean string) (inside, missing bool) {
+	dirs := m.mediaDirs()
+	parent := filepath.Dir(clean)
+	if !insideAny(dirs, parent) {
+		return false, false
+	}
+	p := parent
+	for {
+		_, err := os.Lstat(p)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return false, false
+		}
+		if slices.Contains(dirs, p) {
+			return false, true
+		}
+		p = filepath.Dir(p)
+	}
+	target, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return false, slices.Contains(dirs, p) && errors.Is(err, fs.ErrNotExist)
+	}
+	var resolved []string
+	for _, dir := range dirs {
+		if r, err := filepath.EvalSymlinks(dir); err == nil {
+			resolved = append(resolved, r)
+		}
+	}
+	if !insideAny(resolved, target) {
+		return false, false
+	}
+	return p == parent, p != parent
 }
 
 // List reports the stubs on disk. It is how a client with no filesystem access knows
