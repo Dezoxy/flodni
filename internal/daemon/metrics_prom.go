@@ -340,6 +340,24 @@ func collectPlaybackProm(w *promtext.Writer) {
 	w.Counter("flodni_read_stall_peers_total",
 		"The same stalls as flodni_read_stalls_total (a served read over one second), labelled by what the engine's connected peers looked like for the first piece of the read, taken when the slow read returns, over the window of the read (from its start to then). Observation only; nothing acts on it. confirmed and origin as in flodni_read_stalls_total. verdict, checked in this order: unknown when the engine could not be asked (no torrent hash or file index for the session, no bytes returned, the torrent or range gone), none when no connected peer had the piece, choking when peers had it and none was willing, one when exactly one willing peer had it, several when two or more did. A willing peer has the piece, is not choking us and has been in that state since the start of the window. slots is full when the connected peers were at or over the torrent's connection cap (one connection per peer, webseeds not counted), free otherwise and when the cap or the answer is unknown. Late bytes from one or several willing peers point at scheduling; none or choking at capacity. Present from 0 for every confirmed, origin, verdict and slots combination; summed over verdict and slots it is the count of flodni_read_stalls_total with that confirmed and origin.",
 		peerStalls...)
+	peerSums := make([]promtext.Sample, 0, 2*numStallOrigins*numStallKinds)
+	willingIdle := make([]promtext.Sample, 0, 2*numStallOrigins)
+	for _, conf := range []string{"true", "false"} {
+		for origin, oname := range stallOriginNames {
+			for kind, kname := range stallKindNames {
+				peerSums = append(peerSums, promSample(keepaliveCounters.stallPeerSums[confirmedIdx(conf == "true")][origin][kind].Load(),
+					lbl("confirmed", conf), lbl("origin", oname), lbl("kind", kname)))
+			}
+			willingIdle = append(willingIdle, promSample(keepaliveCounters.stallWillingIdle[confirmedIdx(conf == "true")][origin].Load(),
+				lbl("confirmed", conf), lbl("origin", oname)))
+		}
+	}
+	w.Counter("flodni_read_stall_peer_sum_total",
+		"The engine's peer counts for the stalled piece (see flodni_read_stall_peers_total), summed over the stalls the engine could answer for, that is those whose verdict is not unknown. kind is connected (established peers, webseeds not counted), have (of them, peers with the piece), willing (have it, not choking us, in that state since the window began), choking_long (have it, choking us for 30 s or more when the read returned) or delivered (have it and sent a useful chunk during the window). Divide by flodni_read_stall_peers_total with verdict!=\"unknown\" for the mean per stall. confirmed and origin as in flodni_read_stalls_total. Observation only; present from 0 for every confirmed, origin and kind combination.",
+		peerSums...)
+	w.Counter("flodni_read_stall_willing_idle_total",
+		"Stalls where at least one willing peer had the piece (see flodni_read_stall_peer_sum_total) and none of the peers with it sent a useful chunk during the stall: willing peers existed and nothing came. confirmed and origin as in flodni_read_stalls_total. Observation only; present from 0 for every confirmed and origin combination.",
+		willingIdle...)
 	w.Counter("flodni_confirmed_playback_seconds_total",
 		"Watch time of torrents with a webhook-confirmed playback, in seconds: on a served read of a session at least 1 s after the last one that was counted, the time since that one, at most 30 s per gap (reads closer than that wait and their time joins the next gap), counted only when the read is confirmed by the test that sets confirmed=\"true\" on flodni_read_stalls_total (the first read of a session counts 0; an unconfirmed read counts nothing but moves the previous-read time). The denominator for stalls per watch-hour. Present from 0.",
 		promtext.Sample{Value: float64(confirmedPlaybackNS.Load()) / float64(time.Second)})
@@ -477,7 +495,7 @@ func collectEngineReadsProm(w *promtext.Writer) {
 		"Tail-hedge duplicate requests the engine fired. Counted per process, so unlike hedge_trigger_count in /metrics it does not fall when a torrent expires.",
 		promSample(pc.HedgeTriggers))
 	w.Counter("flodni_engine_hedge_outcomes_total",
-		"Hedged requests whose first useful chunk came from the hedge peer (winner=\"hedge\") or from the peer that held the request (winner=\"original\"). A redundant copy counts nothing. flodni_engine_hedge_triggers_total minus both is the hedges where neither copy was first: the chunk was dropped or rejected, or the request moved to another peer. Per process, not per active torrent. Observation only; present from 0 for both winners.",
+		"Hedged requests whose first useful chunk came from the hedge peer (winner=\"hedge\") or from the peer that held the request (winner=\"original\"). A redundant copy counts nothing, and neither does a late copy from a peer whose request was cancelled (a steal) after the request had moved on. flodni_engine_hedge_triggers_total minus both is the hedges where neither copy was first: the chunk was dropped or rejected, the request moved to another peer, or the late copy was from a cancelled one. Per process, not per active torrent. Observation only; present from 0 for both winners.",
 		promSample(pc.HedgeWonByHedge, lbl("winner", "hedge")),
 		promSample(pc.HedgeWonByOriginal, lbl("winner", "original")))
 	w.Counter("flodni_engine_peer_ejects_total",

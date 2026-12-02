@@ -22,6 +22,11 @@ var keepaliveCounters struct {
 	// what the engine's peers looked like for the stalled piece (stallPeerVerdict, stallSlotsOf).
 	// Summed over verdict and slots it is stalls summed over cause and role.
 	stallPeers [2][numStallOrigins][numStallVerdicts][numStallSlots]atomic.Int64
+	// stallPeerSums is [confirmed][origin][kind]: the engine's peer counts summed over the stalls
+	// it could answer for (verdict not unknown). stallWillingIdle is [confirmed][origin]: those
+	// stalls where willing peers had the piece and none of the peers with it delivered.
+	stallPeerSums    [2][numStallOrigins][numStallKinds]atomic.Int64
+	stallWillingIdle [2][numStallOrigins]atomic.Int64
 	// Keep-alive hold (phase b), in keepalive.go: releases by reason (0 stop, 1
 	// ceiling) and torrents that lost to the cap.
 	releases [2]atomic.Int64
@@ -85,6 +90,35 @@ var stallVerdictNames = [numStallVerdicts]string{
 	stallVerdictChoking: "choking",
 	stallVerdictOne:     "one",
 	stallVerdictSeveral: "several",
+}
+
+// Counts the engine reports for a stalled piece, summed per stall (see stallPeerEvidence).
+const (
+	stallKindConnected   = iota // connected peers
+	stallKindHave               // of them, peers that have the piece
+	stallKindWilling            // have it, not choking us, in that state since the window began
+	stallKindChokingLong        // have it, choking us for 30 s or more
+	stallKindDelivered          // have it and sent a useful chunk during the window
+	numStallKinds
+)
+
+var stallKindNames = [numStallKinds]string{
+	stallKindConnected:   "connected",
+	stallKindHave:        "have",
+	stallKindWilling:     "willing",
+	stallKindChokingLong: "choking_long",
+	stallKindDelivered:   "delivered",
+}
+
+// counts is the evidence's five counts by kind.
+func (e stallPeerEvidence) counts() [numStallKinds]int64 {
+	return [numStallKinds]int64{
+		stallKindConnected:   int64(e.connected),
+		stallKindHave:        int64(e.havePiece),
+		stallKindWilling:     int64(e.willing),
+		stallKindChokingLong: int64(e.chokingLong),
+		stallKindDelivered:   int64(e.delivered),
+	}
 }
 
 // Whether the torrent's connection slots were all taken when the stalled read returned.
@@ -277,11 +311,19 @@ func countStall(path string, cause, role int, off int64, n int, d time.Duration)
 		}
 	}
 	origin := stallOriginOf(path, hash, fileIdx, off, n, d)
-	verdict, slots := stallPeerVerdictOf(hash, fileIdx, off, n, d)
+	ev := stallPeerEvidenceOf(hash, fileIdx, off, n, d)
 	confirmed := confirmedIdx(hashConfirmed(hash))
 	keepaliveCounters.stalls[confirmed][cause][origin][role].Add(1)
-	keepaliveCounters.stallPeers[confirmed][origin][verdict][slots].Add(1)
+	keepaliveCounters.stallPeers[confirmed][origin][ev.verdict][ev.slots].Add(1)
+	if ev.ok {
+		for kind, v := range ev.counts() {
+			keepaliveCounters.stallPeerSums[confirmed][origin][kind].Add(v)
+		}
+	}
+	if ev.willingIdle() {
+		keepaliveCounters.stallWillingIdle[confirmed][origin].Add(1)
+	}
 	if sess != nil {
-		sess.noteStall(origin, role, verdict, slots, d)
+		sess.noteStall(origin, role, ev, d)
 	}
 }

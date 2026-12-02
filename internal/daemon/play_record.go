@@ -31,6 +31,8 @@ type playAcc struct {
 	byRole     [numStallRoles]int64
 	byVerdict  [numStallVerdicts]int64
 	bySlots    [numStallSlots]int64
+	peerSums   [numStallKinds]int64
+	idle       int64
 	bytesFetch int64
 	bytesRA    int64
 	bytesHead  int64
@@ -92,6 +94,10 @@ func (s *TTFFSession) playMerge() {
 	for i := range a.bySlots {
 		a.bySlots[i] += s.stallBySlots[i].Load()
 	}
+	for i := range a.peerSums {
+		a.peerSums[i] += s.stallPeerSums[i].Load()
+	}
+	a.idle += s.stallWillingIdle.Load()
 	a.bytesFetch += s.bytesFetchBlock.Load()
 	a.bytesRA += s.bytesRACacheHit.Load()
 	a.bytesHead += s.bytesWarmupHead.Load()
@@ -116,11 +122,19 @@ func (s *TTFFSession) playClosed(real bool) {
 }
 
 // noteStall adds one stall to the session's own tallies (countStall calls it).
-func (s *TTFFSession) noteStall(origin, role, verdict, slots int, d time.Duration) {
+func (s *TTFFSession) noteStall(origin, role int, ev stallPeerEvidence, d time.Duration) {
 	s.stallByOrigin[origin].Add(1)
 	s.stallByRole[role].Add(1)
-	s.stallByVerdict[verdict].Add(1)
-	s.stallBySlots[slots].Add(1)
+	s.stallByVerdict[ev.verdict].Add(1)
+	s.stallBySlots[ev.slots].Add(1)
+	if ev.ok {
+		for kind, v := range ev.counts() {
+			s.stallPeerSums[kind].Add(v)
+		}
+	}
+	if ev.willingIdle() {
+		s.stallWillingIdle.Add(1)
+	}
 	s.stalledNS.Add(max(d.Nanoseconds(), 0))
 }
 
@@ -212,6 +226,12 @@ func (a *playAcc) emit() {
 		"stalls_peers_several", a.byVerdict[stallVerdictSeveral],
 		"stalls_peers_unknown", a.byVerdict[stallVerdictUnknown],
 		"stalls_slots_full", a.bySlots[stallSlotsFull],
+		"stalls_willing_idle", a.idle,
+		"stall_peers_connected", a.peerSums[stallKindConnected],
+		"stall_peers_have", a.peerSums[stallKindHave],
+		"stall_peers_willing", a.peerSums[stallKindWilling],
+		"stall_peers_choking_long", a.peerSums[stallKindChokingLong],
+		"stall_peers_delivered", a.peerSums[stallKindDelivered],
 		"stalled_s", roundSeconds(a.stalledNS),
 		"sessions", a.sessions,
 		"resumed", a.resumed,

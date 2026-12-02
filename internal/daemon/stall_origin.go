@@ -41,17 +41,41 @@ var stallPeersOf = func(hash string, fileIdx int, off int64, n int, since time.T
 	return torr.PeekTorrent(hash).StallPeersForRange(fileIdx, off, int64(n), since)
 }
 
-// stallPeerVerdictOf labels a stall by its peers: the verdict and whether the connection slots
-// were full. The engine is asked under the same condition as the refetch check and, like it,
-// when the slow read has returned; the window is the read's own, from ttffNow minus d. It only
-// observes: a stall is rare and the answer changes nothing the engine does.
-func stallPeerVerdictOf(hash string, fileIdx int, off int64, n int, d time.Duration) (verdict, slots int) {
+// stallPeerEvidence is what the engine's peers looked like for a stall: the verdict and slots
+// labels, whether the engine answered at all, and the counts behind the labels. The counts are
+// zero when ok is false.
+type stallPeerEvidence struct {
+	verdict, slots int
+	ok             bool
+	connected      int
+	havePiece      int
+	willing        int
+	chokingLong    int
+	delivered      int
+}
+
+// willingIdle: willing peers had the piece and none of the peers that had it sent anything useful
+// during the stall.
+func (e stallPeerEvidence) willingIdle() bool {
+	return e.ok && e.willing >= 1 && e.delivered == 0
+}
+
+// stallPeerEvidenceOf asks what the engine's peers looked like for a stall. The engine is asked
+// under the same condition as the refetch check and, like it, when the slow read has returned;
+// the window is the read's own, from ttffNow minus d. It only observes: a stall is rare and the
+// answer changes nothing the engine does.
+func stallPeerEvidenceOf(hash string, fileIdx int, off int64, n int, d time.Duration) stallPeerEvidence {
 	var sp torrent.StallPeers
 	ok := false
 	if hash != "" && fileIdx > 0 && n > 0 {
 		sp, ok = stallPeersOf(hash, fileIdx, off, n, ttffNow().Add(-d))
 	}
-	return stallPeerVerdict(sp, ok), stallSlotsOf(sp, ok)
+	ev := stallPeerEvidence{verdict: stallPeerVerdict(sp, ok), slots: stallSlotsOf(sp, ok), ok: ok}
+	if ok {
+		ev.connected, ev.havePiece, ev.willing = sp.Connected, sp.HavePiece, sp.Willing
+		ev.chokingLong, ev.delivered = sp.ChokingLong, sp.Delivered
+	}
+	return ev
 }
 
 // stallPeerVerdict classifies the peers of a stall, in this order: unknown when the engine could

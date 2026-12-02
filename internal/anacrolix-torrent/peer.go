@@ -745,8 +745,11 @@ func (c *Peer) receiveChunk(msg *pp.Message) error {
 	// t.requestState[req]; the hedge outcome is counted once the chunk is known useful.
 	_, hedged := t.hedgedRequests[req]
 	var hedgeOwner *Peer
+	staleCopy := false
 	if hedged {
 		hedgeOwner = t.requestingPeer(req)
+		// A copy this peer was told to drop (cancelled, then answered late) is neither copy.
+		staleCopy = c.requestState.Cancelled.Contains(req)
 	}
 
 	// The request needs to be deleted immediately to prevent cancels occurring asynchronously when
@@ -827,7 +830,7 @@ func (c *Peer) receiveChunk(msg *pp.Message) error {
 	piece := &t.pieces[ppReq.Index]
 
 	if hedged {
-		noteHedgeOutcome(hedgeOutcomeOf(hedged, hedgeOwner, c))
+		noteHedgeOutcome(hedgeOutcomeOf(hedged, hedgeOwner, c, staleCopy))
 	}
 	c.allStats(add(1, func(cs *ConnStats) *Count { return &cs.ChunksReadUseful }))
 	c.allStats(add(int64(len(msg.Piece)), func(cs *ConnStats) *Count { return &cs.BytesReadUsefulData }))

@@ -1280,13 +1280,18 @@ willing peer had the piece) rather than capacity (nobody willing had it).
    `stalls_peers_*` and `stalls_slots_full` fields of the `[Play]` line.
    `flodni_engine_hedge_outcomes_total{winner}` counts whether the hedge or
    the original request delivered first. Additive changes in the vendored
-   engine, approved by the owner for this step only (hard rule 4). It decides
-   the first ("a peer that keeps us choked gives up its slot sooner") and
-   third ("hedges gated by their outcome") ideas: act on them only when the
-   `choking` or `several` verdicts, or the hedge outcomes, show the cost
-   here. The second (a silent holder losing its requests sooner) is only
-   partly covered: `several` shows willing peers existed, not that the holder
-   was slow.
+   engine, approved by the owner for this step only (hard rule 4). Per-stall
+   sums of connected, holding, willing, long-choking and delivering peers
+   (`flodni_read_stall_peer_sum_total`) and the stalls where willing peers
+   sent nothing (`flodni_read_stall_willing_idle_total`) go with the
+   verdicts. Evidence for, not a decision on, the ideas: the first ("a peer
+   that keeps us choked gives up its slot sooner") needs full slots with
+   long-choking peers; the second (a silent holder losing its requests
+   sooner) needs willing-idle stalls, not willing peers that were sending
+   and slow, which is capacity; the third ("hedges gated by their outcome")
+   needs a low hedge win rate. The data starts with the first release that
+   carries it on the owner's deployment, and a week of viewing is the
+   planned read.
 
 ## Done
 

@@ -125,6 +125,51 @@ func TestCountStallRecordsPeerEvidence(t *testing.T) {
 	}
 }
 
+// The peer counts are summed per kind over the stalls the engine answered for, and a stall with
+// willing peers and no delivery counts as willing idle; an unanswered stall adds nothing.
+func TestCountStallPeerSumsAndWillingIdle(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sp   torrent.StallPeers
+		ok   bool
+		sums [numStallKinds]int64
+		idle int64
+	}{
+		{"willing and nobody delivered", torrent.StallPeers{Connected: 12, MaxConns: 50, HavePiece: 5, Willing: 3, ChokingLong: 1, Delivered: 0}, true,
+			[numStallKinds]int64{12, 5, 3, 1, 0}, 1},
+		{"willing and one delivered", torrent.StallPeers{Connected: 12, MaxConns: 50, HavePiece: 5, Willing: 3, ChokingLong: 1, Delivered: 1}, true,
+			[numStallKinds]int64{12, 5, 3, 1, 1}, 0},
+		{"peers have it but none is willing", torrent.StallPeers{Connected: 12, MaxConns: 50, HavePiece: 2, ChokingLong: 2}, true,
+			[numStallKinds]int64{12, 2, 0, 2, 0}, 0},
+		{"nobody has it", torrent.StallPeers{Connected: 12, MaxConns: 50}, true,
+			[numStallKinds]int64{12, 0, 0, 0, 0}, 0},
+		{"the engine could not answer", torrent.StallPeers{Connected: 12, HavePiece: 5, Willing: 3}, false,
+			[numStallKinds]int64{}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess, _ := stallEnv(t)
+			sess.fileIndex = 3
+			stubRefetched(t, false)
+			stubStallPeers(t, tc.sp, tc.ok)
+			stallRead(srcFetchBlock, slow, 500*stallMiB)
+			for kind, name := range stallKindNames {
+				if got := keepaliveCounters.stallPeerSums[0][stallOriginNoPump][kind].Load(); got != tc.sums[kind] {
+					t.Errorf("sum %s = %d, want %d", name, got, tc.sums[kind])
+				}
+				if got := sess.stallPeerSums[kind].Load(); got != tc.sums[kind] {
+					t.Errorf("session sum %s = %d, want %d", name, got, tc.sums[kind])
+				}
+			}
+			if got := keepaliveCounters.stallWillingIdle[0][stallOriginNoPump].Load(); got != tc.idle {
+				t.Errorf("willing idle = %d, want %d", got, tc.idle)
+			}
+			if got := sess.stallWillingIdle.Load(); got != tc.idle {
+				t.Errorf("session willing idle = %d, want %d", got, tc.idle)
+			}
+		})
+	}
+}
+
 // The counter sums to the stalls of flodni_read_stalls_total, whatever the engine answers.
 func TestCountStallPeerEvidenceSumsToStalls(t *testing.T) {
 	sess, _ := stallEnv(t)
@@ -221,14 +266,30 @@ func TestStallPeersMetricSeries(t *testing.T) {
 			}
 		}
 	}
+	for _, conf := range []string{"true", "false"} {
+		for _, origin := range stallOriginNames {
+			for _, kind := range stallKindNames {
+				want := fmt.Sprintf(`flodni_read_stall_peer_sum_total{confirmed=%q,origin=%q,kind=%q} 0`, conf, origin, kind)
+				if !strings.Contains(body, want+"\n") {
+					t.Errorf("series missing: %s", want)
+				}
+			}
+			want := fmt.Sprintf(`flodni_read_stall_willing_idle_total{confirmed=%q,origin=%q} 0`, conf, origin)
+			if !strings.Contains(body, want+"\n") {
+				t.Errorf("series missing: %s", want)
+			}
+		}
+	}
 	for _, winner := range []string{"hedge", "original"} {
 		if want := fmt.Sprintf(`flodni_engine_hedge_outcomes_total{winner=%q} `, winner); !strings.Contains(body, want) {
 			t.Errorf("series missing: %s", want)
 		}
 	}
 	helps := map[string][]string{
-		"flodni_read_stall_peers_total":      append(append([]string{"slow read returns", "window of the read"}, stallVerdictNames[:]...), stallSlotNames[:]...),
-		"flodni_engine_hedge_outcomes_total": {"hedge", "original", "neither"},
+		"flodni_read_stall_peers_total":        append(append([]string{"slow read returns", "window of the read"}, stallVerdictNames[:]...), stallSlotNames[:]...),
+		"flodni_read_stall_peer_sum_total":     append([]string{"verdict!=\"unknown\"", "mean per stall"}, stallKindNames[:]...),
+		"flodni_read_stall_willing_idle_total": {"willing", "none of the peers"},
+		"flodni_engine_hedge_outcomes_total":   {"hedge", "original", "neither", "cancelled"},
 	}
 	found := map[string]bool{}
 	for _, line := range strings.Split(body, "\n") {
@@ -257,10 +318,10 @@ func TestPlayRecordCountsStallPeerEvidence(t *testing.T) {
 	lines, advance := playEnv(t, true)
 	stubRefetched(t, false)
 	answers := []torrent.StallPeers{
-		{Connected: 50, MaxConns: 50},                           // none, full
-		{Connected: 10, MaxConns: 50, HavePiece: 2},             // choking, free
-		{Connected: 10, MaxConns: 50, HavePiece: 2, Willing: 1}, // one, free
-		{Connected: 50, MaxConns: 50, HavePiece: 5, Willing: 4}, // several, full
+		{Connected: 50, MaxConns: 50},                                         // none, full
+		{Connected: 10, MaxConns: 50, HavePiece: 2, ChokingLong: 2},           // choking, free
+		{Connected: 10, MaxConns: 50, HavePiece: 2, Willing: 1},               // one, free, willing idle
+		{Connected: 50, MaxConns: 50, HavePiece: 5, Willing: 4, Delivered: 1}, // several, full
 	}
 	next := 0
 	prev := stallPeersOf
@@ -307,4 +368,10 @@ func TestPlayRecordCountsStallPeerEvidence(t *testing.T) {
 	wantField(t, f, "stalls_peers_several", "1")
 	wantField(t, f, "stalls_peers_unknown", "1")
 	wantField(t, f, "stalls_slots_full", "2")
+	wantField(t, f, "stalls_willing_idle", "1")
+	wantField(t, f, "stall_peers_connected", "120") // the unknown stall adds nothing
+	wantField(t, f, "stall_peers_have", "9")
+	wantField(t, f, "stall_peers_willing", "5")
+	wantField(t, f, "stall_peers_choking_long", "2")
+	wantField(t, f, "stall_peers_delivered", "1")
 }

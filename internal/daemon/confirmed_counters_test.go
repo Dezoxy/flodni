@@ -38,6 +38,10 @@ func resetKeepaliveState(t *testing.T) {
 						keepaliveCounters.stallPeers[i][o][v][s].Store(0)
 					}
 				}
+				for k := range keepaliveCounters.stallPeerSums[i][o] {
+					keepaliveCounters.stallPeerSums[i][o][k].Store(0)
+				}
+				keepaliveCounters.stallWillingIdle[i][o].Store(0)
 			}
 		}
 	}

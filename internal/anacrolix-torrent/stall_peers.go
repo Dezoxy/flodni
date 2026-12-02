@@ -103,13 +103,17 @@ const (
 
 // hedgeOutcomeOf decides who won. owner is the peer t.requestState held the request for when the
 // chunk arrived, read before the request was deleted (nil if none); receiver is the peer the
-// chunk came from. Pure, so it needs no torrent.
-func hedgeOutcomeOf(hedged bool, owner, receiver *Peer) hedgeOutcome {
+// chunk came from; staleCopy is true when the receiver had been told to cancel the request (an
+// earlier steal), so its chunk is a late copy that is neither the original nor the hedge. Pure,
+// so it needs no torrent.
+func hedgeOutcomeOf(hedged bool, owner, receiver *Peer, staleCopy bool) hedgeOutcome {
 	switch {
 	case !hedged:
 		return hedgeNone
 	case owner == receiver:
 		return hedgeOriginalFirst
+	case staleCopy:
+		return hedgeNone
 	default:
 		return hedgeHedgeFirst
 	}

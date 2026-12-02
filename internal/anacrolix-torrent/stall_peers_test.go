@@ -147,16 +147,19 @@ func TestHedgeOutcomeOf(t *testing.T) {
 		hedged   bool
 		owner    *Peer
 		receiver *Peer
+		stale    bool
 		want     hedgeOutcome
 	}{
-		{"not hedged", false, nil, owner, hedgeNone},
-		{"not hedged, owner known", false, owner, owner, hedgeNone},
-		{"hedged and the owner delivered", true, owner, owner, hedgeOriginalFirst},
-		{"hedged and another peer delivered", true, owner, other, hedgeHedgeFirst},
-		{"hedged and the request has no owner left", true, nil, other, hedgeHedgeFirst},
+		{"not hedged", false, nil, owner, false, hedgeNone},
+		{"not hedged, owner known", false, owner, owner, false, hedgeNone},
+		{"hedged and the owner delivered", true, owner, owner, false, hedgeOriginalFirst},
+		{"hedged and another peer delivered", true, owner, other, false, hedgeHedgeFirst},
+		{"hedged and the request has no owner left", true, nil, other, false, hedgeHedgeFirst},
+		{"hedged and a peer whose request was cancelled answered late", true, owner, other, true, hedgeNone},
+		{"stale flag does not hide the owner", true, owner, owner, true, hedgeOriginalFirst},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := hedgeOutcomeOf(tc.hedged, tc.owner, tc.receiver); got != tc.want {
+			if got := hedgeOutcomeOf(tc.hedged, tc.owner, tc.receiver, tc.stale); got != tc.want {
 				t.Errorf("outcome = %v, want %v", got, tc.want)
 			}
 		})
