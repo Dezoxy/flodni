@@ -1264,6 +1264,30 @@ v1.14.4 (2026-11-25 to 2026-12-02) against Flodni's tree on 2026-12-02.
   would refuse the local tracker `make e2e` seeds through. The move off
   `trackers.txt` and the CI and release changes.
 
+## Stall peer evidence (after v2026.11.8)
+
+A confirmed stall is labelled by where Flodni waited (`origin`), not by why
+the bytes were late. The three engine ideas under "Should improve" in
+[ideas.md](ideas.md) only pay off if late bytes come from scheduling (a
+willing peer had the piece) rather than capacity (nobody willing had it).
+
+1. **Record the peers of each stall and which hedge copy won.** [FINISHED]
+   Observation only; no engine decision changes. The engine reports, for the
+   first piece of a slow read and over the window of the read, how many
+   connected peers had it, how many were willing, how many had choked us for
+   30 s or more and how many delivered; the daemon turns that into
+   `flodni_read_stall_peers_total{confirmed,origin,verdict,slots}` and the
+   `stalls_peers_*` and `stalls_slots_full` fields of the `[Play]` line.
+   `flodni_engine_hedge_outcomes_total{winner}` counts whether the hedge or
+   the original request delivered first. Additive changes in the vendored
+   engine, approved by the owner for this step only (hard rule 4). It decides
+   the first ("a peer that keeps us choked gives up its slot sooner") and
+   third ("hedges gated by their outcome") ideas: act on them only when the
+   `choking` or `several` verdicts, or the hedge outcomes, show the cost
+   here. The second (a silent holder losing its requests sooner) is only
+   partly covered: `several` shows willing peers existed, not that the holder
+   was slow.
+
 ## Done
 
 - 2026-11-11, trim step 1: telemetry, the update check, the MCP server and

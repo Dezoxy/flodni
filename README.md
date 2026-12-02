@@ -2799,6 +2799,7 @@ and close exactly as before, and no read, pump or cache decision uses it.
 | `start_ms` | Open to the first byte of the play's first session; -1 if it never got one. |
 | `watch_s` | Confirmed watch seconds, counted as `flodni_confirmed_playback_seconds_total` counts them. |
 | `stalls` | Served reads over one second, with `stalls_evicted`, `stalls_pump_behind`, `stalls_no_pump`, `stalls_swarm` (by `origin`) and `stalls_primary`, `stalls_second` (by `role`); each set sums to `stalls`. |
+| `stalls_peers_none`, `stalls_peers_choking`, `stalls_peers_one`, `stalls_peers_several`, `stalls_peers_unknown`, `stalls_slots_full` | The same stalls by what the engine's peers looked like for the stalled piece (see "Stall peers" below): the five `verdict` values, which sum to `stalls`, and how many found the torrent's connection slots full. |
 | `stalled_s` | Summed duration of those reads, in seconds. |
 | `sessions`, `resumed` | Sessions merged into the play, and whether any continued an earlier one (a pause). |
 | `bytes_fetch_block`, `bytes_racache_hit`, `bytes_warmup_head`, `bytes_warmup_tail` | Bytes handed to the caller per serving path, summed over the sessions. |
@@ -2863,6 +2864,7 @@ scraper on the same host or Docker network.
 | `flodni_torrent_reopens_total` | counter | `confirmed` | Closed torrents a read on an open handle woke again; the wake at open is not counted. `confirmed` as above. |
 | `flodni_wake_refused_total` | counter | none | Wakes the engine refused because it keeps no record of the torrent: one per handle at a read, one per open. Not a failed read and not a dead swarm. 0 from start. See "A stub the engine does not store". |
 | `flodni_read_stalls_total` | counter | `confirmed`, `cause`, `origin`, `role` | Served reads that took over one second; failed reads are not counted. `confirmed` as above. `cause` is `seek` or `playback`; `origin` is `evicted`, `pump_behind`, `no_pump` or `swarm`; `role` is `primary` (the handle that served the read was its file's primary when the read finished) or `second` (any other handle, a probe read included). All thirty-two combinations present from 0; see "Stall cause" and "Stall origin" below. Independent of sessions. |
+| `flodni_read_stall_peers_total` | counter | `confirmed`, `origin`, `verdict`, `slots` | The same stalls as `flodni_read_stalls_total`, labelled by what the engine's connected peers looked like for the first piece of the read; see "Stall peers" below. All eighty combinations present from 0. Observation only. |
 | `flodni_confirmed_playback_seconds_total` | counter | none | Watch time of torrents with a confirmed playback, in seconds, the denominator for stalls per watch-hour. On a served read of a session at least 1 s after the last one counted it adds the time since that one, at most 30 s per gap (closer reads wait and join the next gap), when the read counts as confirmed by the test that sets `confirmed="true"` on `flodni_read_stalls_total`. The first read of a session adds 0; an unconfirmed read adds nothing but moves the previous-read time. Fractional seconds. 0 from start. |
 | `flodni_reannounce_total` | counter | `reason`, `private` | Tracker re-announces actually sent for a torrent with a confirmed playback whose swarm starved; `reason` is `starved`, `private` is `true` for a private torrent (counted only when its tracker's min interval allowed the announce) and `false` for a public one. Both series present from 0. See "Starved-torrent re-announce". |
 | `flodni_private_torrents_early_announce` | gauge | `state` | Loaded private torrents by whether any of their trackers allows an early (starved) re-announce: `eligible` when a tracker's last successful announce sent a min interval below its interval, `ineligible` when none did, `unknown` before a successful announce. Passive: read from regular announces, no extra tracker request. All three present from 0. See "Starved-torrent re-announce". |
@@ -2925,6 +2927,7 @@ scraper on the same host or Docker network.
 | `flodni_tracker_tls_verify_failures_total` | counter | `reason` | Announces and scrapes to an `https` tracker that failed certificate verification, by `reason`: `unknown_authority`, `hostname`, `expired` (also not yet valid) or `other`. No host label. All four present from 0. See Tracker TLS. |
 | `flodni_engine_db_write_errors_total` | counter | `op` | Engine database (`config.db`) commits that failed, by `op`: `set` (a record save), `rem` (a removal) or `clear`. Each is a record not saved or not removed; alert on any increase. All three present from 0. See Engine state and backup. |
 | `flodni_engine_hedge_triggers_total` | counter | none | Tail-hedge duplicate requests the engine fired. A process counter: unlike `hedge_trigger_count` in `/metrics`, it does not fall when a torrent expires. |
+| `flodni_engine_hedge_outcomes_total` | counter | `winner` | Hedged requests whose first useful chunk came from the hedge peer (`hedge`) or from the peer that held the request (`original`); both present from 0. `flodni_engine_hedge_triggers_total` minus both is the hedges where neither copy was first (dropped, rejected, or the request moved). Observation only. |
 | `flodni_engine_peer_ejects_total` | counter | `transport` | Outlier peers the engine dropped for a rate far under the swarm median, `tcp` or `utp`. Process counter. |
 | `flodni_engine_peer_churn_drops_total` | counter | `transport` | Peers dropped by the warmup-probe churn, `tcp` or `utp`. Process counter. |
 | `flodni_engine_gradient2_backoff_samples_total` | counter | none | Gradient2 limiter samples whose latency gradient was below 1, the loop reacting to rising latency. Stays 0 while the limiter is off, which is the default. Process counter. |
@@ -3020,6 +3023,20 @@ The `origin` label split each pair again, four ways, and
 `flodni_session_first_deep_read_seconds` gained `confirmed`: a query that
 aggregates (`sum`, `sum by (le)`) is unaffected, one that matches an exact
 label set is not.
+
+**Stall peers.** Observation only; implemented. `flodni_read_stall_peers_total`
+counts the same stalls as `flodni_read_stalls_total`, by `origin` and by what
+the engine's connected peers looked like for the first piece of the read, taken
+when the slow read returns and over the window of the read. A willing peer has
+the piece, is not choking us and has been in that state since the window began.
+`verdict`, in this order: `unknown` (the engine could not be asked: no hash or
+file index, no bytes returned, the torrent gone), `none` (no connected peer had
+the piece), `choking` (peers had it, none was willing), `one` or `several`
+willing peers. `slots` is `full` when the connected peers were at or over the
+torrent's connection cap, else `free`. Late bytes with willing peers point at
+scheduling, none or choking at capacity. `flodni_engine_hedge_outcomes_total`
+adds which copy of a hedged request arrived first. The `[Play]` line carries
+the verdicts as `stalls_peers_*` and the full-slot count as `stalls_slots_full`.
 
 ## Viewing the model
 

@@ -32,6 +32,13 @@ func resetKeepaliveState(t *testing.T) {
 					}
 				}
 			}
+			for o := range keepaliveCounters.stallPeers[i] {
+				for v := range keepaliveCounters.stallPeers[i][o] {
+					for s := range keepaliveCounters.stallPeers[i][o][v] {
+						keepaliveCounters.stallPeers[i][o][v][s].Store(0)
+					}
+				}
+			}
 		}
 	}
 	reset()

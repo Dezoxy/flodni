@@ -3,6 +3,8 @@ package daemon
 import (
 	"time"
 
+	"github.com/anacrolix/torrent"
+
 	"flodni/internal/gostorm/torr"
 )
 
@@ -30,4 +32,51 @@ func stallOriginOf(path, hash string, fileIdx int, off int64, n int, d time.Dura
 		return stallOriginPumpBehind
 	}
 	return stallOriginSwarm
+}
+
+// stallPeersOf asks the engine what its connected peers looked like for the first piece of
+// [off, off+n) of file fileIdx over the window that began at since. ok is false when the engine
+// cannot answer. A var so tests can answer without a torrent.
+var stallPeersOf = func(hash string, fileIdx int, off int64, n int, since time.Time) (torrent.StallPeers, bool) {
+	return torr.PeekTorrent(hash).StallPeersForRange(fileIdx, off, int64(n), since)
+}
+
+// stallPeerVerdictOf labels a stall by its peers: the verdict and whether the connection slots
+// were full. The engine is asked under the same condition as the refetch check and, like it,
+// when the slow read has returned; the window is the read's own, from ttffNow minus d. It only
+// observes: a stall is rare and the answer changes nothing the engine does.
+func stallPeerVerdictOf(hash string, fileIdx int, off int64, n int, d time.Duration) (verdict, slots int) {
+	var sp torrent.StallPeers
+	ok := false
+	if hash != "" && fileIdx > 0 && n > 0 {
+		sp, ok = stallPeersOf(hash, fileIdx, off, n, ttffNow().Add(-d))
+	}
+	return stallPeerVerdict(sp, ok), stallSlotsOf(sp, ok)
+}
+
+// stallPeerVerdict classifies the peers of a stall, in this order: unknown when the engine could
+// not answer, none when no connected peer had the piece, choking when some had it and none was
+// willing, one or several by the number of willing peers.
+func stallPeerVerdict(sp torrent.StallPeers, ok bool) int {
+	switch {
+	case !ok:
+		return stallVerdictUnknown
+	case sp.HavePiece == 0:
+		return stallVerdictNone
+	case sp.Willing == 0:
+		return stallVerdictChoking
+	case sp.Willing == 1:
+		return stallVerdictOne
+	default:
+		return stallVerdictSeveral
+	}
+}
+
+// stallSlotsOf is full when the engine reported a connection cap and the torrent was at or over
+// it, free otherwise (a cap of 0 and an unanswered question included).
+func stallSlotsOf(sp torrent.StallPeers, ok bool) int {
+	if ok && sp.MaxConns > 0 && sp.Connected >= sp.MaxConns {
+		return stallSlotsFull
+	}
+	return stallSlotsFree
 }

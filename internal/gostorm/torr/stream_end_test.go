@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/anacrolix/torrent"
 )
 
 func TestStreamEndReason(t *testing.T) {
@@ -135,6 +137,19 @@ func TestRefetchedRangeSinceNilTorrent(t *testing.T) {
 	var tr *Torrent
 	if tr.RefetchedRangeSince(1, 0, 10, time.Now()) {
 		t.Fatal("a missing torrent reported a completed piece")
+	}
+}
+
+// A missing torrent, a torrent with no engine torrent and an empty range all report ok false.
+func TestStallPeersForRangeMissing(t *testing.T) {
+	var nilTorrent *Torrent
+	for name, tr := range map[string]*Torrent{"nil torrent": nilTorrent, "no engine torrent": {}} {
+		if sp, ok := tr.StallPeersForRange(1, 0, 10, time.Now()); ok || sp != (torrent.StallPeers{}) {
+			t.Errorf("%s: got %+v, %v; want the zero value and false", name, sp, ok)
+		}
+	}
+	if _, ok := (&Torrent{}).StallPeersForRange(1, 0, 0, time.Now()); ok {
+		t.Error("an empty range reported ok")
 	}
 }
 
