@@ -67,7 +67,6 @@ var dhtBootstrapHosts = []string{
 	"dht.aelitis.com:6881",
 
 	// Aggiunti per ridondanza
-	"router.bitcomet.com:6881",
 	"dht.vuze.com:6881",
 }
 
