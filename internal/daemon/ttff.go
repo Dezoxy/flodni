@@ -197,6 +197,13 @@ type TTFFSession struct {
 	stalledNS     atomic.Int64
 	stallByOrigin [numStallOrigins]atomic.Int64
 	stallByRole   [numStallRoles]atomic.Int64
+	// stallByVerdict and stallBySlots: the same stalls by what the engine's peers looked like.
+	stallByVerdict [numStallVerdicts]atomic.Int64
+	stallBySlots   [numStallSlots]atomic.Int64
+	// stallPeerSums and stallWillingIdle: the engine's peer counts summed over the stalls it
+	// could answer for, and the stalls with willing peers and no delivery.
+	stallPeerSums    [numStallKinds]atomic.Int64
+	stallWillingIdle atomic.Int64
 	// confirmed is sticky: a webhook confirmed the path while the session was open, or
 	// it was confirmed at register. The state at close would read false after a stop.
 	confirmed atomic.Bool

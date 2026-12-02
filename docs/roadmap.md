@@ -1264,6 +1264,35 @@ v1.14.4 (2026-11-25 to 2026-12-02) against Flodni's tree on 2026-12-02.
   would refuse the local tracker `make e2e` seeds through. The move off
   `trackers.txt` and the CI and release changes.
 
+## Stall peer evidence (after v2026.11.8)
+
+A confirmed stall is labelled by where Flodni waited (`origin`), not by why
+the bytes were late. The three engine ideas under "Should improve" in
+[ideas.md](ideas.md) only pay off if late bytes come from scheduling (a
+willing peer had the piece) rather than capacity (nobody willing had it).
+
+1. **Record the peers of each stall and which hedge copy won.** [FINISHED]
+   Observation only; no engine decision changes. The engine reports, for the
+   first piece of a slow read and over the window of the read, how many
+   connected peers had it, how many were willing, how many had choked us for
+   30 s or more and how many delivered; the daemon turns that into
+   `flodni_read_stall_peers_total{confirmed,origin,verdict,slots}` and the
+   `stalls_peers_*` and `stalls_slots_full` fields of the `[Play]` line.
+   `flodni_engine_hedge_outcomes_total{winner}` counts whether the hedge or
+   the original request delivered first. Additive changes in the vendored
+   engine, approved by the owner for this step only (hard rule 4). Per-stall
+   sums of connected, holding, willing, long-choking and delivering peers
+   (`flodni_read_stall_peer_sum_total`) and the stalls where willing peers
+   sent nothing (`flodni_read_stall_willing_idle_total`) go with the
+   verdicts. Evidence for, not a decision on, the ideas: the first ("a peer
+   that keeps us choked gives up its slot sooner") needs full slots with
+   long-choking peers; the second (a silent holder losing its requests
+   sooner) needs willing-idle stalls, not willing peers that were sending
+   and slow, which is capacity; the third ("hedges gated by their outcome")
+   needs a low hedge win rate. The data starts with the first release that
+   carries it on the owner's deployment, and a week of viewing is the
+   planned read.
+
 ## Done
 
 - 2026-11-11, trim step 1: telemetry, the update check, the MCP server and

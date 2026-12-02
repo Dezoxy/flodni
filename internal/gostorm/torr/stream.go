@@ -139,6 +139,21 @@ func (t *Torrent) RefetchedRangeSince(fileID int, off, n int64, since time.Time)
 	return ok && cache.RefetchedSince(first, last, since.Unix())
 }
 
+// StallPeersForRange describes the engine's connected peers for the first piece of [off, off+n)
+// of file fileID over the window that began at since: the piece the read waited on. ok is false
+// when the torrent, its engine torrent or the range is missing. Observation only; it asks the
+// engine for one snapshot under the client read lock and changes nothing.
+func (t *Torrent) StallPeersForRange(fileID int, off, n int64, since time.Time) (torrent.StallPeers, bool) {
+	if t == nil {
+		return torrent.StallPeers{}, false
+	}
+	tt, first, _, ok := t.rangePieces(fileID, off, n)
+	if !ok || tt == nil {
+		return torrent.StallPeers{}, false
+	}
+	return tt.StallPeers(first, since), true
+}
+
 // countStreamEnd counts the end of a GET stream that asked for an open-ended range.
 func countStreamEnd(openEnded bool, method string, rec *endRecorder, ctxErr error) {
 	if !openEnded || method != http.MethodGet {

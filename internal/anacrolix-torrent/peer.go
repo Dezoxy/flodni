@@ -124,6 +124,9 @@ type (
 		peerInterested bool
 		peerChoking    bool
 		peerRequests   map[Request]*peerRequestState
+		// When peerChoking last really changed (Flodni, observation only: stall_peers.go). The
+		// zero value means no change since connect: the state began at completedHandshake.
+		peerChokeChangedAt time.Time
 		// True while the single request-serving goroutine is running. Guarded by the client lock.
 		peerRequestServerRunning bool
 		PeerPrefersEncryption    bool // as indicated by 'e' field in extension handshake
@@ -738,6 +741,17 @@ func (c *Peer) receiveChunk(msg *pp.Message) error {
 		chunksReceived.Add("due to allowed fast", 1)
 	}
 
+	// Flodni, observation only: read before deleteRequest clears t.hedgedRequests[req] and
+	// t.requestState[req]; the hedge outcome is counted once the chunk is known useful.
+	_, hedged := t.hedgedRequests[req]
+	var hedgeOwner *Peer
+	staleCopy := false
+	if hedged {
+		hedgeOwner = t.requestingPeer(req)
+		// A copy this peer was told to drop (cancelled, then answered late) is neither copy.
+		staleCopy = c.requestState.Cancelled.Contains(req)
+	}
+
 	// The request needs to be deleted immediately to prevent cancels occurring asynchronously when
 	// have actually already received the piece, while we have the Client unlocked to write the data
 	// out.
@@ -815,6 +829,9 @@ func (c *Peer) receiveChunk(msg *pp.Message) error {
 
 	piece := &t.pieces[ppReq.Index]
 
+	if hedged {
+		noteHedgeOutcome(hedgeOutcomeOf(hedged, hedgeOwner, c, staleCopy))
+	}
 	c.allStats(add(1, func(cs *ConnStats) *Count { return &cs.ChunksReadUseful }))
 	c.allStats(add(int64(len(msg.Piece)), func(cs *ConnStats) *Count { return &cs.BytesReadUsefulData }))
 	if intended {

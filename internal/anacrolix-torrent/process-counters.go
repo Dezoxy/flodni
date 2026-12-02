@@ -12,6 +12,10 @@ var processCounters struct {
 	peerChurnsTCP     atomic.Int64
 	peerChurnsUTP     atomic.Int64
 	gradient2Backoffs atomic.Int64
+	// Hedged requests whose first useful chunk came from the hedge peer or from the peer that
+	// held the request (see hedgeOutcomeOf).
+	hedgeWonByHedge    atomic.Int64
+	hedgeWonByOriginal atomic.Int64
 }
 
 // ProcessCounts is a snapshot of the process-wide event counters.
@@ -22,6 +26,10 @@ type ProcessCounts struct {
 	PeerChurnsTCP     int64
 	PeerChurnsUTP     int64
 	Gradient2Backoffs int64
+	// HedgeWonByHedge and HedgeWonByOriginal: the first useful copy of a hedged request came from
+	// the hedge peer or from the peer that held the request.
+	HedgeWonByHedge    int64
+	HedgeWonByOriginal int64
 }
 
 // ProcessCounters returns the process-wide counts since startup.
@@ -33,5 +41,8 @@ func ProcessCounters() ProcessCounts {
 		PeerChurnsTCP:     processCounters.peerChurnsTCP.Load(),
 		PeerChurnsUTP:     processCounters.peerChurnsUTP.Load(),
 		Gradient2Backoffs: processCounters.gradient2Backoffs.Load(),
+
+		HedgeWonByHedge:    processCounters.hedgeWonByHedge.Load(),
+		HedgeWonByOriginal: processCounters.hedgeWonByOriginal.Load(),
 	}
 }

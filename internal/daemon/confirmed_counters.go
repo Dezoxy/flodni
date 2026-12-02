@@ -18,6 +18,15 @@ var keepaliveCounters struct {
 	// role it is the count the combination had before the role label, summed over origin the
 	// count the pair had before the origin label.
 	stalls [2][2][numStallOrigins][numStallRoles]atomic.Int64
+	// stallPeers is [confirmed][origin][verdict][slots]: the same stalls as stalls, labelled by
+	// what the engine's peers looked like for the stalled piece (stallPeerVerdict, stallSlotsOf).
+	// Summed over verdict and slots it is stalls summed over cause and role.
+	stallPeers [2][numStallOrigins][numStallVerdicts][numStallSlots]atomic.Int64
+	// stallPeerSums is [confirmed][origin][kind]: the engine's peer counts summed over the stalls
+	// it could answer for (verdict not unknown). stallWillingIdle is [confirmed][origin]: those
+	// stalls where willing peers had the piece and none of the peers with it delivered.
+	stallPeerSums    [2][numStallOrigins][numStallKinds]atomic.Int64
+	stallWillingIdle [2][numStallOrigins]atomic.Int64
 	// Keep-alive hold (phase b), in keepalive.go: releases by reason (0 stop, 1
 	// ceiling) and torrents that lost to the cap.
 	releases [2]atomic.Int64
@@ -55,6 +64,75 @@ var stallOriginNames = [numStallOrigins]string{
 	stallOriginPumpBehind: "pump_behind",
 	stallOriginNoPump:     "no_pump",
 	stallOriginSwarm:      "swarm",
+}
+
+// Verdicts of the engine's peers for the piece a stalled read waited on, over the window of
+// the read (see stallPeerVerdict, in stall_origin.go, which fills them). Checked in this order,
+// so a stall has exactly one.
+const (
+	// stallVerdictUnknown: the engine could not be asked (no hash or file index, no bytes
+	// returned, the torrent or the range gone).
+	stallVerdictUnknown = iota
+	// stallVerdictNone: no connected peer had the piece.
+	stallVerdictNone
+	// stallVerdictChoking: a peer had it, and none of those was willing.
+	stallVerdictChoking
+	// stallVerdictOne: exactly one willing peer had it.
+	stallVerdictOne
+	// stallVerdictSeveral: two or more willing peers had it.
+	stallVerdictSeveral
+	numStallVerdicts
+)
+
+var stallVerdictNames = [numStallVerdicts]string{
+	stallVerdictUnknown: "unknown",
+	stallVerdictNone:    "none",
+	stallVerdictChoking: "choking",
+	stallVerdictOne:     "one",
+	stallVerdictSeveral: "several",
+}
+
+// Counts the engine reports for a stalled piece, summed per stall (see stallPeerEvidence).
+const (
+	stallKindConnected   = iota // connected peers
+	stallKindHave               // of them, peers that have the piece
+	stallKindWilling            // have it, not choking us, in that state since the window began
+	stallKindChokingLong        // have it, choking us for 30 s or more
+	stallKindDelivered          // have it and sent a useful chunk during the window
+	numStallKinds
+)
+
+var stallKindNames = [numStallKinds]string{
+	stallKindConnected:   "connected",
+	stallKindHave:        "have",
+	stallKindWilling:     "willing",
+	stallKindChokingLong: "choking_long",
+	stallKindDelivered:   "delivered",
+}
+
+// counts is the evidence's five counts by kind.
+func (e stallPeerEvidence) counts() [numStallKinds]int64 {
+	return [numStallKinds]int64{
+		stallKindConnected:   int64(e.connected),
+		stallKindHave:        int64(e.havePiece),
+		stallKindWilling:     int64(e.willing),
+		stallKindChokingLong: int64(e.chokingLong),
+		stallKindDelivered:   int64(e.delivered),
+	}
+}
+
+// Whether the torrent's connection slots were all taken when the stalled read returned.
+const (
+	// stallSlotsFree: fewer connections than the cap, or the engine could not say.
+	stallSlotsFree = iota
+	// stallSlotsFull: connected peers at or over the per-torrent cap.
+	stallSlotsFull
+	numStallSlots
+)
+
+var stallSlotNames = [numStallSlots]string{
+	stallSlotsFree: "free",
+	stallSlotsFull: "full",
 }
 
 // watchCreditCap is the most one gap between two served reads of a session adds to
@@ -215,8 +293,9 @@ func countReopen(path, hash string) {
 }
 
 // countStall counts a served read over the stall threshold, labelled by the torrent
-// of the path: the session's hash, else the registry state's, by cause, origin and role. off and
-// n are the read's offset and returned bytes, d how long it took.
+// of the path: the session's hash, else the registry state's, by cause, origin and role, and
+// again by origin, peer verdict and slots. off and n are the read's offset and returned bytes, d
+// how long it took.
 func countStall(path string, cause, role int, off int64, n int, d time.Duration) {
 	hash, fileIdx := "", 0
 	var sess *TTFFSession
@@ -232,8 +311,19 @@ func countStall(path string, cause, role int, off int64, n int, d time.Duration)
 		}
 	}
 	origin := stallOriginOf(path, hash, fileIdx, off, n, d)
-	keepaliveCounters.stalls[confirmedIdx(hashConfirmed(hash))][cause][origin][role].Add(1)
+	ev := stallPeerEvidenceOf(hash, fileIdx, off, n, d)
+	confirmed := confirmedIdx(hashConfirmed(hash))
+	keepaliveCounters.stalls[confirmed][cause][origin][role].Add(1)
+	keepaliveCounters.stallPeers[confirmed][origin][ev.verdict][ev.slots].Add(1)
+	if ev.ok {
+		for kind, v := range ev.counts() {
+			keepaliveCounters.stallPeerSums[confirmed][origin][kind].Add(v)
+		}
+	}
+	if ev.willingIdle() {
+		keepaliveCounters.stallWillingIdle[confirmed][origin].Add(1)
+	}
 	if sess != nil {
-		sess.noteStall(origin, role, d)
+		sess.noteStall(origin, role, ev, d)
 	}
 }
