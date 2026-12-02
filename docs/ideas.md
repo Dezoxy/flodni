@@ -15,7 +15,25 @@ Bugs and data-loss risks. None open.
 
 ## Should improve
 
-None.
+From the upstream v1.13.6 to v1.14.4 review (2026-12-02). Each changes the
+vendored engine's request scheduling, so each needs the owner (hard rule 4)
+and none of the upstream diffs applies as is. Designed upstream, not built
+here. Take one only when this host's stalls point at it.
+
+- **A peer that keeps us choked gives up its slot sooner** (upstream
+  v1.13.6 to v1.13.8). Would target `swarm` stalls. Upstream changed it five
+  times in three days, from learned per-client waits to a fixed table per
+  client family, so it is not settled. Evidence first: do choked peers hold
+  connection slots during this host's stalls?
+- **A silent holder loses its requests once another peer would serve them
+  sooner** (upstream v1.13.6), instead of after the fixed 2 s
+  (`holderStallAfter` in `steal-request-grace.go`). Would target reads over
+  1 s. Needs per-peer delivery and latency estimates the vendored engine
+  does not keep.
+- **Hedges gated by their outcome** (upstream v1.13.6): stay on while at
+  least half of the last 20 arrive first, and go to the peer with the
+  shortest expected delivery. The vendored engine hedges without checking
+  that a hedge pays off.
 
 ## Nice to have
 

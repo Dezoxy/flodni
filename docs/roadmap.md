@@ -1231,6 +1231,39 @@ time to first byte were already counted; this joins them per play.
    `flodni_plays_total{stalled}` and `flodni_play_start_seconds`.
    Observability only: no read, pump or cache decision changes.
 
+## Upstream v1.13.6 to v1.14.4: one fix taken (after v2026.11.8)
+
+From a review of upstream Tiramisu's release notes and commits v1.13.6 to
+v1.14.4 (2026-11-25 to 2026-12-02) against Flodni's tree on 2026-12-02.
+
+- **Drop `router.bitcomet.com` from the DHT bootstrap hosts** (v1.13.7).
+  [FINISHED] It no longer resolves; removed from `dhtBootstrapHosts`
+  (`internal/gostorm/torr/btserver.go`). Public torrents only: a private
+  torrent uses no DHT.
+- **Already built:** bencode refuses nesting deeper than 256 levels
+  (v1.13.6, `decode_depth_test.go`); a webseed 206 reply is read only up to
+  the requested range (v1.13.6, `webseed/client.go`); stubs match on the hash
+  inside them, base32 keyed as hex (v1.14.2, `scanByHash` in
+  `internal/library/manager.go`); a magnet's `ws`, `xs`, `as` and `x.pe`
+  never reach the engine (v1.14.2: `fromMagnet` in
+  `internal/gostorm/web/api/utils/link.go` keeps only hash, name and
+  trackers); a transport error does not carry a secret from the URL query
+  (v1.14.2: Flodni has no TMDB key, and the Plex token is redacted by
+  `redactedError` in `internal/catalog/mediaserver/client.go`).
+- **Engine scheduling changes: moved to [ideas.md](ideas.md).** Unchoke
+  deadlines, a silent holder losing its requests sooner and hedges gated by
+  their outcome. None of the upstream diffs applies to the vendored engine
+  (`git apply --check` fails on each), so each is a port that hard rule 4
+  leaves to the owner.
+- **Not taken:** the Library page and its TMDB, Deezer and MusicBrainz search,
+  the watchlist, Prowlarr, TV and music sync and Friends, which Flodni does
+  not have. The stall notice (v1.13.7), which writes a synthetic video into a
+  stream when the swarm cannot carry it: bytes that are not the file's in a
+  FUSE read, and upstream already had to fix one real byte inside it.
+  Refusing magnet trackers on loopback or private addresses (v1.14.2): it
+  would refuse the local tracker `make e2e` seeds through. The move off
+  `trackers.txt` and the CI and release changes.
+
 ## Done
 
 - 2026-11-11, trim step 1: telemetry, the update check, the MCP server and
