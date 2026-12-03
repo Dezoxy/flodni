@@ -165,6 +165,14 @@ type fakeReader struct {
 	interrupts atomic.Int32
 	closes     atomic.Int32
 	pieceLen   atomic.Int64
+
+	invalidations []invalidateCall // the ranges Invalidate was asked about, under mu
+}
+
+type invalidateCall struct {
+	hash     string
+	fileID   int
+	off, end int64
 }
 
 func (r *fakeReader) ReadAt(p []byte, off int64) (int, error) {
@@ -183,6 +191,17 @@ func (r *fakeReader) ReadAt(p []byte, off int64) (int, error) {
 func (r *fakeReader) Close() error        { r.closes.Add(1); return nil }
 func (r *fakeReader) Interrupt()          { r.interrupts.Add(1) }
 func (r *fakeReader) SetPieceLen(n int64) { r.pieceLen.Store(n) }
+func (r *fakeReader) Invalidate(hash string, fileID int, off, end int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.invalidations = append(r.invalidations, invalidateCall{hash, fileID, off, end})
+	return true
+}
+func (r *fakeReader) invalidateCalls() []invalidateCall {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]invalidateCall(nil), r.invalidations...)
+}
 func (r *fakeReader) readCalls() []readCall {
 	r.mu.Lock()
 	defer r.mu.Unlock()

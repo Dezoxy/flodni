@@ -306,9 +306,44 @@ type NativeReader struct {
 	interrupted      atomic.Bool // V286: set by Interrupt(), cleared by next startStream
 	pipeReaderAtomic atomic.Pointer[io.PipeReader]
 	pieceLen         atomic.Int64
+
+	// invMu guards the range of the ReadAt in flight and the invalidated flag, apart from mu:
+	// a blocked read holds mu for as long as the stream stalls, and Invalidate must not wait.
+	invMu       sync.Mutex
+	reading     bool
+	readLo      int64 // start of the bytes the read in flight can hand out
+	readHi      int64 // end (exclusive), with the stream's read-ahead slack
+	invalidated bool  // set by Invalidate on an overlap, cleared when ReadAt reports it
 }
 
 func (r *NativeReader) SetPieceLen(n int64) { r.pieceLen.Store(n) }
+
+// streamAheadSlack is how far past a read the stream may already have pulled bytes through
+// its copy buffer (the HTTP range copy reads in 32 KiB steps; this leaves a wide margin): the
+// bytes of a failed piece just beyond the read would come with the next one.
+const streamAheadSlack = 1 << 20
+
+// Invalidate ends the ReadAt in flight if it concerns [off, end) of file fileID of torrent
+// hash (Dezoxy fork): the bytes it has gathered or may hand out next come from a piece that
+// failed its hash. The read returns (0, ErrInterrupted), whatever it had gathered, so the
+// caller caches nothing of it and retries. A plain Interrupt (a seek) is unchanged: it still
+// returns the bytes gathered. It reports whether a read was ended; with no read in flight, or
+// one of another file or range, it does nothing and the next read is not marked.
+func (r *NativeReader) Invalidate(hash string, fileID int, off, end int64) bool {
+	if r == nil || end <= off || fileID != r.fileID || !strings.EqualFold(hash, r.hash) {
+		return false
+	}
+	r.invMu.Lock()
+	defer r.invMu.Unlock()
+	if !r.reading || off >= r.readHi || end <= r.readLo {
+		return false
+	}
+	r.invalidated = true
+	// Under invMu: the read reports the invalidation only after this, so the flag Interrupt
+	// sets is always the one it clears. Interrupt takes no lock of its own.
+	r.Interrupt()
+	return true
+}
 
 // ErrInterrupted is returned by ReadAt when the pipe was closed by Interrupt().
 var ErrInterrupted = fmt.Errorf("interrupted by seek")
@@ -345,6 +380,28 @@ const readAtFillAttempts = 4
 // missing tail misses the read-ahead cache and pays a blocking FetchBlock (seconds, against
 // ~1ms for a cache hit). Stopping short is what turns a dead pipe into a stall downstream.
 func (r *NativeReader) ReadAt(p []byte, off int64) (int, error) {
+	r.invMu.Lock()
+	r.reading, r.invalidated = true, false
+	r.readLo, r.readHi = off, off+int64(len(p))+streamAheadSlack
+	r.invMu.Unlock()
+
+	n, err := r.fillAt(p, off)
+
+	r.invMu.Lock()
+	invalidated := r.invalidated
+	r.reading, r.invalidated = false, false
+	r.invMu.Unlock()
+	if invalidated {
+		// The interrupt Invalidate raised is answered here: leaving it set would end the next
+		// read for a reason that is already dealt with. The closed pipe makes that read reconnect.
+		r.interrupted.Store(false)
+		return 0, ErrInterrupted
+	}
+	return n, err
+}
+
+// fillAt is ReadAt without the invalidation bookkeeping.
+func (r *NativeReader) fillAt(p []byte, off int64) (int, error) {
 	total, resets := 0, 0
 	var err error
 	for total < len(p) {
@@ -578,6 +635,11 @@ func (r *NativeReader) IsIdle(d time.Duration) bool {
 // fetchBlockTimeout bounds a stateless fetch. 3 retries x 8s = 27s max FUSE block, under the
 // 60s smbd D-state watchdog. A var so a test can wait it out in milliseconds.
 var fetchBlockTimeout = 8 * time.Second
+
+// FetchBlockTimeout is how long one FetchBlock or FetchAhead may run, the longest a fetch that
+// started before a hash failure can still deliver its bytes. A function, not the variable, so
+// the daemon reads the bound this package enforces.
+func FetchBlockTimeout() time.Duration { return fetchBlockTimeout }
 
 // streamRangeFn opens a byte stream for [offset, offset+length) into pw and closes pw when the
 // stream ends. A var so FetchAhead can be exercised without a live torrent, the same injection

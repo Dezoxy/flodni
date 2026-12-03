@@ -509,6 +509,30 @@ func (c *Cache) removeLocked(s *raShard, key string, b *raBuffer) {
 	c.recycle(b.data)
 }
 
+// Drop removes every chunk of path that overlaps [off, end) and reports how many and how many
+// bytes. The range is half-open: a chunk ending at off or starting at end stays. A chunk
+// leaves like any evicted one (removeLocked: the shard and global byte counts, and the buffer
+// back to the pool), so the accounting stays exact. All chunks of a path live in one shard.
+// Used when bytes that were cached before their piece was hashed turn out to be bad; the pump
+// and the reads fill the range again from the engine.
+func (c *Cache) Drop(path string, off, end int64) (chunks int, bytes int64) {
+	if end <= off {
+		return 0, 0
+	}
+	s := c.getShard(path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, b := range s.buffers {
+		if b.path != path || b.end < off || b.start >= end {
+			continue
+		}
+		bytes += int64(len(b.data))
+		chunks++
+		c.removeLocked(s, key, b)
+	}
+	return chunks, bytes
+}
+
 // evictOverBudget drops chunks until the cache fits its budget, never fresh (the chunk just
 // written). Order: chunks of idle paths; chunks entirely behind their player; then the chunk
 // farthest ahead of its player on the path holding the most bytes (a path whose player is
