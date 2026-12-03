@@ -1328,9 +1328,8 @@ code, not a reproduction. In merge order, one pull request each:
 Not taken: the vendored magnet fixes for padded base32 hashes and `xs` and
 `as` sources (`fromMagnet` already keeps only hash, name and trackers); TV
 sync and the UI; the in-place decryption change on `dev`, until profiling
-shows a need. Holepunch for a private torrent is a separate decision, not
-made here: the engine still advertises `ut_holepunch` on one, and a connect
-request can dial an address the private tracker did not return.
+shows a need. Holepunch on a private torrent is a separate decision, not
+made here; it is in [ideas.md](ideas.md) under "Must fix".
 
 ## Done
 
