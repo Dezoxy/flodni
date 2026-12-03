@@ -1690,14 +1690,20 @@ func (d *DiskWarmupCache) DropRange(hash string, fileID int, off, end, size int6
 	if strings.ContainsAny(hash, `/\`) {
 		return 0, false
 	}
+	// The paths join the configured directory, so they are clean unless that directory is
+	// relative and climbs out of the working directory: refuse to cut or remove there.
+	hpath, tpath := d.filePath(hash, fileID), d.tailPath(hash, fileID)
+	if strings.Contains(hpath, "..") || strings.Contains(tpath, "..") {
+		logf.Warn(fmt.Sprintf("[DiskWarmup] WARNING: not dropping %s file %d: cache path %q climbs out of its directory", hash, fileID, hpath), "hash", hash, "file", fileID)
+		return 0, false
+	}
 	d.tailMu.Lock()
 	defer d.tailMu.Unlock()
 
-	if hpath := d.filePath(hash, fileID); d.headSize(hpath) > off {
+	if d.headSize(hpath) > off {
 		headCut = d.cutHeadLocked(hpath, off)
 	}
 	if size > 0 && off < size {
-		tpath := d.tailPath(hash, fileID)
 		if start, _ := d.tailWindow(tpath, size); end > start {
 			tailDropped = d.dropTailLocked(tpath)
 		}

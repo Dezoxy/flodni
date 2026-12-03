@@ -167,6 +167,15 @@ func TestDropRangeRefusesAHashWithAPathElement(t *testing.T) {
 	}
 }
 
+// A relative cache directory that climbs out of the working directory: the drop touches
+// nothing there (it returns before any file operation).
+func TestDropRangeRefusesACachePathThatClimbsOut(t *testing.T) {
+	d := &DiskWarmupCache{dir: "../flodni-no-such-cache"}
+	if headCut, tailDropped := d.DropRange("h", 1, 0, 10, 1<<20); headCut != 0 || tailDropped {
+		t.Fatalf("DropRange = (%d, %v), want nothing dropped", headCut, tailDropped)
+	}
+}
+
 // Legacy mode, end to end for the SSD copy: bytes written with no gate are served until a
 // failed piece takes them away (the phase-1 characterization, TestLegacyModeWritesUnverifiedBytesToday,
 // shows they get there).
