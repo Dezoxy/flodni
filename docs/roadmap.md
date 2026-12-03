@@ -1293,6 +1293,44 @@ willing peer had the piece) rather than capacity (nobody willing had it).
    carries it on the owner's deployment, and a week of viewing is the
    planned read.
 
+## Upstream v1.14.5 and dev (after v2026.12.0)
+
+From a review of upstream Tiramisu v1.14.5 (five commits) and four later
+commits on its `dev` branch against Flodni's tree on 2026-12-03. A read of the
+code, not a reproduction. In merge order, one pull request each:
+
+1. **Engine hardening.** [FINISHED] Ported by hand into the vendored engine,
+   test first. A repeated UDP tracker response no longer blocks the
+   dispatcher every UDP announce shares. An extended peer message with no id
+   is refused instead of wrapping its length to a 4 GiB allocation. Before the
+   info arrives, a peer's piece availability counts only the pieces it
+   claimed. Holepunch replies go only to peers that advertised it, an invalid
+   address gets one error reply, and connect requests stop at the half-open
+   limits. From `dev`: peer-chosen request lengths share one counter key unless
+   they are a power of two, and bencode errors quote at most 64 bytes of input.
+2. **Metadata readiness.** [PLANNED] `Info()` is set before the file list is
+   built, so a status read in between can dereference a nil file list; and a
+   failed metadata attempt replaces the channel earlier callers wait on, so a
+   later success leaves them waiting until their timeout. Upstream 130a9ad.
+3. **A piece that fails its hash.** [PLANNED] With responsive reads (on by
+   default) the pump can hand bytes to the read-ahead cache before the piece is
+   checked, and nothing drops them when it fails. Test first: the in-flight
+   pump read, the RAM cache, and the disk warm copy. Index mode holds a write
+   until the range verifies, but if the piece was already repaired when an
+   older RAM copy reaches `WriteChunk`, the check passes and the old bytes are
+   written; the legacy disk cache has no gate at all. Whether invalidating the
+   SSD copy belongs in the fix follows from the tests. Upstream 71393a5.
+4. **Short read-ahead chunks.** [PLANNED] A chunk under half the base size (an
+   aborted fill, a file's end) gets a buffer of its own size instead of a
+   whole pooled one, which the budget did not count. Adaptive chunks are
+   always over half the base, so they stay poolable. Upstream 8283d88.
+
+Not taken: the vendored magnet fixes for padded base32 hashes and `xs` and
+`as` sources (`fromMagnet` already keeps only hash, name and trackers); TV
+sync and the UI; the in-place decryption change on `dev`, until profiling
+shows a need. Holepunch on a private torrent is a separate decision, not
+made here; it is in [ideas.md](ideas.md) under "Must fix".
+
 ## Done
 
 - 2026-11-11, trim step 1: telemetry, the update check, the MCP server and
