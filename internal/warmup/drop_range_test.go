@@ -3,8 +3,10 @@ package warmup
 import (
 	"bytes"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // DropRange is the legacy-mode answer to a piece that failed its hash: the SSD there holds
@@ -168,5 +170,90 @@ func TestLegacyModeStopsServingAFailedPieceFromTheHeadAndTail(t *testing.T) {
 	}
 	if n, _ := d.ReadTail("h", 15, buf, fileSize-(256<<10), fileSize); n != 0 {
 		t.Fatalf("the tail serves the failed piece (n=%d)", n)
+	}
+}
+
+// A read sizes itself from the head's recorded size and then reads the file. When the file
+// shrank in between (a cut by DropRange, here made behind the size entry's back so the
+// window is certain) the read comes back short with EOF. A short success is zero-filled by
+// FUSE and cached by the kernel: it must be a miss, so the caller goes to the engine.
+func TestReadAtThatFindsTheFileShrunkIsAMiss(t *testing.T) {
+	d := indexCache(t, t.TempDir())
+	d.WriteChunk("h", 16, bytes.Repeat([]byte{5}, 1<<20), 0)
+	waitFor(t, "head write", func() bool { return d.GetAvailableRange("h", 16) == 1<<20 })
+	buf := make([]byte, 4096)
+	if n, err := d.ReadAt("h", 16, buf, 600<<10); n != 4096 || err != nil {
+		t.Fatalf("setup: ReadAt = (%d, %v)", n, err)
+	}
+
+	if err := os.Truncate(d.filePath("h", 16), 600<<10+100); err != nil { // the size entry still says 1 MiB
+		t.Fatal(err)
+	}
+	if n, err := d.ReadAt("h", 16, buf, 600<<10); n != 0 || err != nil {
+		t.Fatalf("ReadAt over a shrunk file = (%d, %v), want a miss (0, nil)", n, err)
+	}
+	// Bytes the file still has, wholly, are served as before.
+	if n, err := d.ReadAt("h", 16, buf, 100<<10); n != 4096 || err != nil || buf[0] != 5 {
+		t.Fatalf("ReadAt inside the surviving part = (%d, %v)", n, err)
+	}
+}
+
+// Normal reads at the real end of the head are unchanged: a read that reaches exactly the
+// end is whole, and one that asks past it is cut to the recorded size, not a miss.
+func TestReadAtAtTheRealHeadEndIsUnchanged(t *testing.T) {
+	d := indexCache(t, t.TempDir())
+	d.WriteChunk("h", 17, bytes.Repeat([]byte{5}, 1<<20), 0)
+	waitFor(t, "head write", func() bool { return d.GetAvailableRange("h", 17) == 1<<20 })
+	buf := make([]byte, 8192)
+	if n, err := d.ReadAt("h", 17, buf, 1<<20-8192); n != 8192 || err != nil {
+		t.Fatalf("ReadAt ending at the head's end = (%d, %v)", n, err)
+	}
+	if n, err := d.ReadAt("h", 17, buf, 1<<20-100); n != 100 || err != nil {
+		t.Fatalf("ReadAt running past the head's end = (%d, %v), want the 100 bytes that exist", n, err)
+	}
+}
+
+// ReadAt racing DropRange: whatever the interleaving, a read is whole and verbatim or a miss
+// (and under -race, free of data races). Never a short success, an error, or zeros.
+func TestReadAtConcurrentWithDropRangeIsWholeOrAMiss(t *testing.T) {
+	d := indexCache(t, t.TempDir())
+	const fileSize = 10 << 20
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	bad := make(chan string, 1)
+	report := func(msg string) {
+		select {
+		case bad <- msg:
+		default:
+		}
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 4096)
+		for !stop.Load() {
+			n, err := d.ReadAt("h", 18, buf, 600<<10)
+			switch {
+			case err != nil:
+				report("ReadAt returned an error: " + err.Error())
+			case n != 0 && n != len(buf):
+				report("ReadAt returned a short success")
+			case n == len(buf) && buf[0] != 5:
+				report("ReadAt returned bytes that were never written")
+			}
+		}
+	}()
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		d.WriteChunk("h", 18, bytes.Repeat([]byte{5}, 1<<20), 0)
+		waitFor(t, "head write", func() bool { return d.GetAvailableRange("h", 18) == 1<<20 })
+		d.DropRange("h", 18, 512<<10, 768<<10, fileSize)
+	}
+	stop.Store(true)
+	wg.Wait()
+	select {
+	case msg := <-bad:
+		t.Fatal(msg)
+	default:
 	}
 }

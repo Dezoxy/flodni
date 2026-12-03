@@ -543,6 +543,7 @@ func (d *VirtualDirNode) Unlink(ctx context.Context, name string) syscall.Errno 
 
 	forceCloseVirtualFile(fullPath)
 	tailFillTargets.Delete(fullPath)
+	forgetPathFiles(fullPath)
 
 	// The library deletes the stub, invalidates the caches and forgets the
 	// episode, then drops the torrent only when no other stub uses it. A torrent

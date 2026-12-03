@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -174,5 +175,104 @@ func TestInvalidateWithNoReadInFlightLeavesNoFlagBehind(t *testing.T) {
 	})
 	if n, err := r2.ReadAt(make([]byte, 64), 0); n != 64 || err != nil {
 		t.Fatalf("the read after an invalidated one = (%d, %v)", n, err)
+	}
+}
+
+// idleStream is a reader that has read 64 bytes of a stream holding 128 more, and sits idle.
+// starts counts the streams opened: a reader that carries on reads the open one, a reader
+// that was told its stream is stale opens another.
+func idleStream(t *testing.T) (r *NativeReader, starts *atomic.Int32) {
+	t.Helper()
+	old := startStreamFn
+	t.Cleanup(func() { startStreamFn = old })
+	starts = new(atomic.Int32)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	startStreamFn = fakeStartStream(func(w http.ResponseWriter) {
+		starts.Add(1)
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(make([]byte, 128))
+		<-release
+	})
+	r = &NativeReader{hash: "abcd", fileID: 2}
+	t.Cleanup(func() { _ = r.Close() })
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	if n, err := r.ReadAt(make([]byte, 64), 0); n != 64 || err != nil {
+		t.Fatalf("setup: ReadAt = (%d, %v)", n, err)
+	}
+	if starts.Load() != 1 {
+		t.Fatalf("setup: %d streams", starts.Load())
+	}
+	return r, starts
+}
+
+func readWithin(t *testing.T, r *NativeReader, off int64) readResult {
+	t.Helper()
+	out := make(chan readResult, 1)
+	go func() {
+		n, err := r.ReadAt(make([]byte, 64), off)
+		out <- readResult{n, err}
+	}()
+	select {
+	case res := <-out:
+		return res
+	case <-time.After(time.Second):
+		t.Fatal("ReadAt is blocked on the old stream")
+		return readResult{}
+	}
+}
+
+// With no read in flight the stream still holds bytes it pulled ahead of the reader. A piece
+// that fails there makes them bad: the next read must come from a fresh connection, and is
+// an ordinary read, not an ErrInterrupted.
+func TestInvalidateOfTheReadAheadOfAnIdleStreamResetsItForTheNextRead(t *testing.T) {
+	r, starts := idleStream(t)
+
+	if r.Invalidate("abcd", 2, 64+100, 64+4096) { // just past where the last read ended
+		t.Fatal("no read was in flight: nothing was ended")
+	}
+	res := readWithin(t, r, 64)
+	if res.n != 64 || res.err != nil {
+		t.Fatalf("the next ReadAt = (%d, %v), want a plain read", res.n, res.err)
+	}
+	if starts.Load() != 2 {
+		t.Fatalf("%d streams opened, want a fresh one for the read after the invalidation", starts.Load())
+	}
+}
+
+func TestInvalidateFarFromAnIdleStreamLeavesItAlone(t *testing.T) {
+	r, starts := idleStream(t)
+	for _, tc := range []struct {
+		hash     string
+		fileID   int
+		off, end int64
+	}{
+		{"abcd", 2, 0, 64}, // behind the read
+		{"abcd", 2, 64 + 2*streamAheadSlack, 64 + 3*streamAheadSlack}, // beyond the slack
+		{"abcd", 3, 64, 4096}, // another file
+		{"ffff", 2, 64, 4096}, // another torrent
+	} {
+		r.Invalidate(tc.hash, tc.fileID, tc.off, tc.end)
+	}
+	if res := readWithin(t, r, 64); res.n != 64 || res.err != nil {
+		t.Fatalf("the next ReadAt = (%d, %v)", res.n, res.err)
+	}
+	if starts.Load() != 1 {
+		t.Fatalf("%d streams opened: an Invalidate that did not concern the stream reset it", starts.Load())
+	}
+}
+
+// The mark is for one read: the one after it carries on from the fresh stream.
+func TestStaleMarkIsConsumedByTheNextRead(t *testing.T) {
+	r, starts := idleStream(t)
+	r.Invalidate("abcd", 2, 64, 4096)
+	if res := readWithin(t, r, 64); res.n != 64 || res.err != nil {
+		t.Fatalf("first read after: (%d, %v)", res.n, res.err)
+	}
+	if res := readWithin(t, r, 128); res.n != 64 || res.err != nil {
+		t.Fatalf("second read after: (%d, %v)", res.n, res.err)
+	}
+	if starts.Load() != 2 {
+		t.Fatalf("%d streams opened, want exactly one fresh one", starts.Load())
 	}
 }

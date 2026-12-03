@@ -3,6 +3,7 @@ package daemon
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"flodni/internal/gostorm/native"
@@ -102,15 +103,47 @@ func abortPumpReads(hash string, sp torr.FileSpan) (aborted int) {
 	return aborted
 }
 
-// dropReadAhead drops the read-ahead chunks of every open path of the file. The cache is keyed
-// by the path a handle was opened with, and tailFillTargets is the one place that maps a path
-// back to its (hash, file): Open stores it under the same n.vMeta.Path the handle takes as h.path.
+// pathFile names a file a path was opened as: the read-ahead cache is keyed by the path, the
+// engine and the SSD by (hash, fileID).
+type pathFile struct {
+	path   string
+	hash   string
+	fileID int
+}
+
+// openPathFiles records every (path, hash, fileID) a handle or pump has worked with, so a hash
+// failure can find the paths that may hold chunks of a file. It is its own registry: the maps
+// that already link a path to a file (tailFillTargets) also drive the stop-webhook tail fill,
+// the played mark and the session check, and a handle whose hash resolves late has none.
+// Entries stay until the path is unlinked, so the size is bounded by the files the mount
+// knows (a path that resolves to another file over time keeps one entry for each).
+var openPathFiles sync.Map // pathFile -> struct{}
+
+// notePathFile records that path serves (hash, fileID). Idempotent, lock-free: callers may
+// hold a handle's lock.
+func notePathFile(path, hash string, fileID int) {
+	if path == "" || hash == "" {
+		return
+	}
+	openPathFiles.Store(pathFile{path, strings.ToLower(hash), fileID}, struct{}{})
+}
+
+// forgetPathFiles drops every entry of path, where the path itself goes (unlink).
+func forgetPathFiles(path string) {
+	openPathFiles.Range(func(k, _ any) bool {
+		if pf := k.(pathFile); pf.path == path {
+			openPathFiles.Delete(k)
+		}
+		return true
+	})
+}
+
+// dropReadAhead drops the read-ahead chunks of every path known to serve the file.
 func dropReadAhead(hash string, sp torr.FileSpan) (chunks int, bytes int64) {
-	tailFillTargets.Range(func(k, v any) bool {
-		path, ok := k.(string)
-		tt, ok2 := v.(tailFillTarget)
-		if ok && ok2 && tt.fileID == sp.FileID && strings.EqualFold(tt.hash, hash) {
-			c, b := raCache.Drop(path, sp.Lo, sp.Hi)
+	hash = strings.ToLower(hash)
+	openPathFiles.Range(func(k, _ any) bool {
+		if pf := k.(pathFile); pf.fileID == sp.FileID && pf.hash == hash {
+			c, b := raCache.Drop(pf.path, sp.Lo, sp.Hi)
 			chunks, bytes = chunks+c, bytes+b
 		}
 		return true

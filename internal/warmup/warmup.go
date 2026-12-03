@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flodni/internal/flog"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1122,6 +1123,13 @@ func (d *DiskWarmupCache) ReadAt(hash string, fileID int, buf []byte, off int64)
 
 	n, err := ch.f.ReadAt(buf, off)
 	if readLostToClose(ch, err) {
+		return 0, nil
+	}
+	// buf was cut to the recorded size, so a read that still comes back short with EOF found
+	// the file shorter than the record: DropRange cut it (or an eviction truncated it) after
+	// the size check above. A short success would be zero-filled by FUSE and cached by the
+	// kernel; it is a miss, as when the handle is lost, and the caller goes to the engine.
+	if n < len(buf) && errors.Is(err, io.EOF) {
 		return 0, nil
 	}
 	if n > 0 {

@@ -2,12 +2,14 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"sync"
 	"testing"
 	"time"
 
 	"flodni/internal/gostorm/native"
 	"flodni/internal/gostorm/torr"
+	"flodni/internal/library"
 	"flodni/internal/warmup"
 
 	"github.com/anacrolix/torrent/metainfo"
@@ -16,8 +18,8 @@ import (
 // watchPath registers a path as the open file (hash, fileID), as Open does.
 func watchPath(t *testing.T, path, hash string, fileID int, size int64) {
 	t.Helper()
-	tailFillTargets.Store(path, tailFillTarget{hash: hash, fileID: fileID, size: size})
-	t.Cleanup(func() { tailFillTargets.Delete(path) })
+	notePathFile(path, hash, fileID)
+	t.Cleanup(func() { forgetPathFiles(path) })
 }
 
 // stubSpans replaces the engine's mapping of a torrent range to file ranges.
@@ -220,5 +222,78 @@ func TestPieceDropDelayFollowsTheFetchTimeout(t *testing.T) {
 	}
 	if native.FetchBlockTimeout() <= 0 {
 		t.Fatal("the fetch timeout is not positive")
+	}
+}
+
+// A handle whose hash resolves late (Open found no metadata; the pump resolves it) has no
+// tailFillTargets entry, and its chunks sit in the read-ahead cache under its path all the
+// same. The drop must find them.
+func TestPieceDropReachesAPumpWhoseHashResolvedLate(t *testing.T) {
+	useEngineReadPath(t)
+	const hash = "0123456789abcdef0123456789abcdef01234567"
+	const path = "/m/late.mkv"
+	const size = 10 * mb
+	prev := engineFileList
+	engineFileList = func(string) []library.TorrentFile {
+		return []library.TorrentFile{{Index: 3, Path: "late.mkv", Length: size}}
+	}
+	t.Cleanup(func() { engineFileList = prev })
+
+	h, ps := pumpHandle(path, size)
+	h.hash, h.fileID = "", 0 // Open did not resolve it
+	h.url = "http://engine/stream?link=" + hash + "&index=3"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rd := &fakeReader{readFn: func(_ int, p []byte, off int64) (int, error) {
+		cancel() // one chunk is enough
+		fillPattern(p, off)
+		return len(p), nil
+	}}
+	takeSlot(h)
+	h.nativePump(ctx, rd, 0, ps)
+	if h.hash != hash || h.fileID != 3 {
+		t.Fatalf("setup: the pump resolved (%q, %d)", h.hash, h.fileID)
+	}
+	if _, ok := tailFillTargets.Load(path); ok {
+		t.Fatal("setup: the late path has a tailFillTargets entry; this test is about the one that has none")
+	}
+	if !raCache.Exists(path, 0) {
+		t.Fatal("setup: the pump cached nothing")
+	}
+	t.Cleanup(func() { forgetPathFiles(path) })
+
+	stubSpans(t, func(string, int64, int64) []torr.FileSpan {
+		return []torr.FileSpan{{FileID: 3, Lo: 0, Hi: mb, Size: size}}
+	})
+	stubDropTimer(t)
+	onPieceHashFailed(metainfo.NewHashFromHex(hash), 0, mb)
+
+	if raCache.Exists(path, 0) {
+		t.Fatal("the chunk of a late-resolved path survived the hash failure")
+	}
+}
+
+// The registry holds a path once however often a handle names it, and unlink forgets it.
+func TestPathFileRegistryIsBoundedAndForgotten(t *testing.T) {
+	const hash = "0123456789abcdef0123456789abcdef01234567"
+	count := func() (n int) {
+		openPathFiles.Range(func(k, _ any) bool {
+			if k.(pathFile).path == "/m/reg.mkv" {
+				n++
+			}
+			return true
+		})
+		return n
+	}
+	notePathFile("/m/reg.mkv", hash, 3)
+	notePathFile("/m/reg.mkv", hash, 3)
+	notePathFile("/m/reg.mkv", hash, 4) // the stub now resolves to another file
+	if count() != 2 {
+		t.Fatalf("registry holds %d entries for the path, want 2", count())
+	}
+	forgetPathFiles("/m/reg.mkv")
+	forgetPathFiles("/m/never-seen.mkv")
+	if count() != 0 {
+		t.Fatal("unlink left entries behind")
 	}
 }

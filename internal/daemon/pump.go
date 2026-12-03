@@ -211,6 +211,7 @@ func (h *MkvHandle) startNativePump(finalHash string, fileIdx int) {
 		// inside the goroutine raced with Release setting it to nil, and the resulting early
 		// return (before the teardown defer) leaked the master slot.
 		pumpReader := nativeBridge.NewStreamReader(finalHash, fileIdx, h.size)
+		notePathFile(h.path, finalHash, fileIdx) // its chunks are cached under h.path
 		h.mu.Lock()
 		h.nativeReader = pumpReader
 		h.mu.Unlock()
