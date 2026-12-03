@@ -148,6 +148,25 @@ func TestDropRangeIsNilSafe(t *testing.T) {
 	}
 }
 
+// A hash with a path element names no file of the cache: DropRange refuses it and leaves the
+// files of the cache alone, the invalid-hash fallback included.
+func TestDropRangeRefusesAHashWithAPathElement(t *testing.T) {
+	d := indexCache(t, t.TempDir())
+	d.processWrite(invalidHashName, 1, make([]byte, 4096), 0)
+	before := d.headSize(d.filePath(invalidHashName, 1))
+	if before == 0 {
+		t.Fatal("setup: no head written")
+	}
+	for _, h := range []string{"../x", "a/b", `a\b`, ".."} {
+		if headCut, tailDropped := d.DropRange(h, 1, 0, 10, 1<<20); headCut != 0 || tailDropped {
+			t.Fatalf("hash %q: DropRange = (%d, %v), want nothing dropped", h, headCut, tailDropped)
+		}
+	}
+	if got := d.headSize(d.filePath(invalidHashName, 1)); got != before {
+		t.Fatalf("head of the fallback name is %d bytes, want %d", got, before)
+	}
+}
+
 // Legacy mode, end to end for the SSD copy: bytes written with no gate are served until a
 // failed piece takes them away (the phase-1 characterization, TestLegacyModeWritesUnverifiedBytesToday,
 // shows they get there).

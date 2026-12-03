@@ -1682,6 +1682,14 @@ func (d *DiskWarmupCache) DropRange(hash string, fileID int, off, end, size int6
 	if d == nil || end <= off || off < 0 {
 		return 0, false
 	}
+	// The hash names the files this truncates and removes: never one with a path element
+	// (filePath and tailPath map such a hash elsewhere; this refuses it outright).
+	if strings.Contains(hash, "..") {
+		return 0, false
+	}
+	if strings.ContainsAny(hash, `/\`) {
+		return 0, false
+	}
 	d.tailMu.Lock()
 	defer d.tailMu.Unlock()
 
