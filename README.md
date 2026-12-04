@@ -1753,6 +1753,19 @@ file opened last.
   always did.
 - **One stream** behaves as before: what the player has passed goes first, what
   is ahead stays.
+- **A piece that fails its hash.** With `ResponsiveMode` on (the default), reads
+  hand out bytes before their piece is checked, so the cache can hold bytes that
+  turn out bad. When a piece that held data fails its hash, its chunks are
+  dropped for every path of the file, a pump read in flight over it ends with
+  nothing and retries, and a pump stream positioned on it restarts. The drop
+  runs again after the fetch timeout (8 s) plus 500 ms, for a fetch that started
+  before the failure. Legacy mode (`warmup_dir` empty) also cuts the SSD head at
+  the failed range and drops an overlapping tail, since nothing verified those
+  bytes; the head then refills only from the start. Index mode keeps its SSD:
+  it holds only verified bytes. Its gate still trusts the bytes a caller hands
+  it, so a fetch that spans the failure and the repair can still write stale
+  ones; the drop makes that rare, not impossible. Each drop logs one
+  `[HashFail]` line.
 - **Metrics.** `flodni_readahead_evictions_total` is split by `reason` (`idle`,
   `behind`, `ahead`). `flodni_readahead_evictions_near_player_total` counts the
   harmful drops (a chunk within the player's fair share of the budget) and

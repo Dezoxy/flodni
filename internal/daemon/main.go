@@ -368,6 +368,8 @@ func Run() {
 	// torrent's records are forgotten.
 	addWarmer = warmer.New(addWarmerDeps(fileStates, backgroundStopChan))
 	warmup.OnHashRemoved = onHashRemoved(addWarmer, fileStates)
+	// Before the engine can hash a piece: a piece that fails drops the daemon's copies of it.
+	installPieceDropHook()
 	warmup.SetEvictionOrder(gc().WarmupEvictionOrder) // "written" unless the owner opted in
 	warmup.InitDiskWarmup(warmup.Options{
 		QuotaGB: gc().DiskWarmupQuotaGB,

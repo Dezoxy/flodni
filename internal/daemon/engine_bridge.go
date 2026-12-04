@@ -26,6 +26,7 @@ type streamReader interface {
 	Close() error
 	Interrupt()
 	SetPieceLen(n int64)
+	Invalidate(hash string, fileID int, off, end int64) bool
 }
 
 // nativeEngine adapts *native.NativeClient to engineBridge. Only NewStreamReader needs

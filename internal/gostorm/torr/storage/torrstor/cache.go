@@ -57,6 +57,8 @@ type Cache struct {
 
 	pieceLength int64
 	pieceCount  int
+	// totalLength is the torrent's size: the last piece is shorter than pieceLength.
+	totalLength int64
 
 	pieces map[int]*Piece
 
@@ -210,6 +212,7 @@ func (c *Cache) Init(info *metainfo.Info, hash metainfo.Hash) {
 
 	c.pieceLength = info.PieceLength
 	c.pieceCount = info.NumPieces()
+	c.totalLength = info.TotalLength()
 	c.hash = hash
 	// A byte budget, not a piece count: the cleaner evicts at most once per second, so a
 	// batch is throughput/second worth of pieces - about 8 at 63MB/s with 8MB pieces. Sizing

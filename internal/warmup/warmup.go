@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flodni/internal/flog"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1124,6 +1125,13 @@ func (d *DiskWarmupCache) ReadAt(hash string, fileID int, buf []byte, off int64)
 	if readLostToClose(ch, err) {
 		return 0, nil
 	}
+	// buf was cut to the recorded size, so a read that still comes back short with EOF found
+	// the file shorter than the record: DropRange cut it (or an eviction truncated it) after
+	// the size check above. A short success would be zero-filled by FUSE and cached by the
+	// kernel; it is a miss, as when the handle is lost, and the caller goes to the engine.
+	if n < len(buf) && errors.Is(err, io.EOF) {
+		return 0, nil
+	}
 	if n > 0 {
 		d.noteRead(hash, fileID)
 	}
@@ -1650,4 +1658,99 @@ func (d *DiskWarmupCache) fillIndexTail(job tailJob) {
 	if d.TailReady(job.hash, job.fileID) {
 		logf.Info(fmt.Sprintf("[DiskWarmup] TAIL COMPLETE %s (index, %.1fMB)", filepath.Base(job.path), float64(tailLen)/(1<<20)), "file", filepath.Base(job.path))
 	}
+}
+
+// DropRange stops the cache serving [off, end) of file fileID, a piece range that failed its
+// hash, and reports the head bytes it cut and whether it dropped the tail (Dezoxy fork). size
+// is the media file's size, which places the tail window.
+//
+// It is for legacy mode only (no RangeVerified): there nothing verified the bytes before they
+// were written. In index mode the cache holds only verified bytes, and a failed refetch must
+// not take the one good copy, so the daemon never calls it.
+//
+//   - Head: dense from 0, so a range inside it cuts the file at off and everything after goes
+//     with it. The cut runs under tailMu, as every head write does, and the size, the quota
+//     ledger and the head index follow it; from its return no read reports or serves a byte
+//     at or past off. A write already queued for the worker lands after it and is the second
+//     drop's to take: the daemon repeats the drop after the fetch bound.
+//   - Tail: sparse, with coverage per span; the tail file goes whole when the range touches
+//     its window, with its coverage and its cover file, rather than keep spans whose bytes
+//     were written beside the failed ones.
+//
+// Nil-safe.
+func (d *DiskWarmupCache) DropRange(hash string, fileID int, off, end, size int64) (headCut int64, tailDropped bool) {
+	if d == nil || end <= off || off < 0 {
+		return 0, false
+	}
+	// The hash names the files this truncates and removes: never one with a path element
+	// (filePath and tailPath map such a hash elsewhere; this refuses it outright).
+	if strings.Contains(hash, "..") {
+		return 0, false
+	}
+	if strings.ContainsAny(hash, `/\`) {
+		return 0, false
+	}
+	// The paths join the configured directory, so they are clean unless that directory is
+	// relative and climbs out of the working directory: refuse to cut or remove there.
+	hpath, tpath := d.filePath(hash, fileID), d.tailPath(hash, fileID)
+	if strings.Contains(hpath, "..") || strings.Contains(tpath, "..") {
+		logf.Warn(fmt.Sprintf("[DiskWarmup] WARNING: not dropping %s file %d: cache path %q climbs out of its directory", hash, fileID, hpath), "hash", hash, "file", fileID)
+		return 0, false
+	}
+	d.tailMu.Lock()
+	defer d.tailMu.Unlock()
+
+	if d.headSize(hpath) > off {
+		headCut = d.cutHeadLocked(hpath, off)
+	}
+	if size > 0 && off < size {
+		if start, _ := d.tailWindow(tpath, size); end > start {
+			tailDropped = d.dropTailLocked(tpath)
+		}
+	}
+	return headCut, tailDropped
+}
+
+// cutHeadLocked cuts the head file at off (0 removes it) and returns the bytes it cut. tailMu
+// held.
+func (d *DiskWarmupCache) cutHeadLocked(path string, off int64) int64 {
+	had := d.headSize(path)
+	if off <= 0 {
+		d.closeHandle(path)
+		d.sizeCache.Delete(path)
+		if removed(path) {
+			d.debit(path)
+		}
+		d.missing.Store(path, time.Now())
+		return had
+	}
+	if err := os.Truncate(path, off); err != nil {
+		logf.Info(fmt.Sprintf("[DiskWarmup] cut of %s at %d failed: %v", filepath.Base(path), off, err), "file", filepath.Base(path), "off", off, "err", err)
+		return 0
+	}
+	alloc := off
+	if fi, err := os.Stat(path); err == nil {
+		alloc = max(allocatedBytes(fi), off) // a dense head holds at least its length
+	}
+	d.credit(path, alloc)
+	d.sizeCache.Store(path, sizeEntry{size: off, updatedAt: time.Now()})
+	return had - off
+}
+
+// dropTailLocked removes a tail file with its coverage and cover file, and reports whether
+// there was one. tailMu held.
+func (d *DiskWarmupCache) dropTailLocked(path string) bool {
+	_, tracked := d.tailCoverage.Load(path)
+	_, statErr := os.Stat(path)
+	if !tracked && statErr != nil {
+		return false
+	}
+	d.closeHandle(path)
+	d.sizeCache.Delete(path)
+	d.tailCoverage.Delete(path)
+	if removed(path) {
+		d.debit(path)
+	}
+	removeFile(path + coverSuffix)
+	return true
 }

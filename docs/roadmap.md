@@ -1312,14 +1312,20 @@ code, not a reproduction. In merge order, one pull request each:
    built, so a status read in between can dereference a nil file list; and a
    failed metadata attempt replaces the channel earlier callers wait on, so a
    later success leaves them waiting until their timeout. Upstream 130a9ad.
-3. **A piece that fails its hash.** [PLANNED] With responsive reads (on by
-   default) the pump can hand bytes to the read-ahead cache before the piece is
-   checked, and nothing drops them when it fails. Test first: the in-flight
-   pump read, the RAM cache, and the disk warm copy. Index mode holds a write
-   until the range verifies, but if the piece was already repaired when an
-   older RAM copy reaches `WriteChunk`, the check passes and the old bytes are
-   written; the legacy disk cache has no gate at all. Whether invalidating the
-   SSD copy belongs in the fix follows from the tests. Upstream 71393a5.
+3. **A piece that fails its hash.** [FINISHED] With responsive reads (on by
+   default) bytes reach the read-ahead cache before their piece is checked,
+   and nothing dropped them when it failed. Tests first showed where the bad
+   bytes travel: a stale RAM chunk reaches the SSD through the pump's
+   covered-skip once the piece is repaired (index mode's gate checks the
+   piece, not the bytes), and legacy mode writes unverified bytes. Now a
+   failed piece that held data drops its RAM chunks for every path of the
+   file, ends pump reads over it and restarts a stream positioned on it, and
+   drops again after the fetch bound. Only legacy mode cuts the SSD: index
+   mode holds only verified bytes, the one good copy a failed refetch must
+   not take. Residual: index mode's gate still trusts a caller's bytes, so a
+   fetch spanning the failure and the repair can still write stale ones; no
+   test drives a live engine's hash failure end to end. Adapted from upstream
+   71393a5 and its `piecedrop` design.
 4. **Short read-ahead chunks.** [PLANNED] A chunk under half the base size (an
    aborted fill, a file's end) gets a buffer of its own size instead of a
    whole pooled one, which the budget did not count. Adaptive chunks are

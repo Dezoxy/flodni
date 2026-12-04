@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
 
 	"flodni/internal/gostorm/log"
@@ -52,6 +53,43 @@ func ResetShield() {
 	shieldActive.Store(false)
 	isWatchdogRunning.Store(false)
 	staticCorruptionCount.Store(0)
+}
+
+// pieceFailHook is told, once per piece, that a piece holding data failed its hash
+// (Dezoxy fork). Responsive reads hand out bytes before their piece is hashed, so copies of
+// them live in the daemon's caches; the hook is how the daemon learns which range to drop.
+var pieceFailHook atomic.Pointer[func(hash metainfo.Hash, off, n int64)]
+
+// SetPieceFailHook sets the function MarkNotComplete calls when a piece that held data
+// failed its hash, with the torrent's hash and the piece's byte range in the torrent
+// (off, n). nil clears it. The function runs on its own goroutine: the engine calls
+// MarkNotComplete with its client lock held.
+func SetPieceFailHook(f func(hash metainfo.Hash, off, n int64)) {
+	if f == nil {
+		pieceFailHook.Store(nil)
+		return
+	}
+	pieceFailHook.Store(&f)
+}
+
+// notifyHashFailed tells the hook which bytes of the torrent the piece covers. The last
+// piece is shorter than the others: its range stops at the torrent's end.
+func (p *Piece) notifyHashFailed() {
+	hook := pieceFailHook.Load()
+	if hook == nil {
+		return
+	}
+	c := p.cache
+	off := int64(p.Id) * c.pieceLength
+	n := c.pieceLength
+	if c.totalLength > 0 && off+n > c.totalLength {
+		n = c.totalLength - off
+	}
+	if n <= 0 {
+		return
+	}
+	fn, hash := *hook, c.hash
+	safeGo(func() { fn(hash, off, n) })
 }
 
 type Piece struct {
@@ -131,6 +169,10 @@ func (p *Piece) MarkNotComplete() error {
 	if !hasData {
 		return nil
 	}
+
+	// Past the guard only: the storage wrapper's read of an evicted piece reaches this method
+	// with no buffer and must drop nothing.
+	p.notifyHashFailed()
 
 	// V303: Adaptive Responsive Shield
 	// Corruption detected: update last seen Unix timestamp

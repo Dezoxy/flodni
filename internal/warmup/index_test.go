@@ -224,3 +224,80 @@ func TestIndexTailFillWaitsAndWritesTheWholeWindow(t *testing.T) {
 		t.Fatalf("tail read n=%d first=%d", n, buf[0])
 	}
 }
+
+// The two tests below are characterization tests, not specifications: they pin what the
+// verification gate does today when the bytes handed to it predate a failed hash, as
+// evidence for the design of a drop. The "Today" suffix says so; when a drop exists they
+// are to be replaced, not kept.
+
+// The gate asks one question, whether the range is verified now. It never asks whether the
+// bytes in hand are the ones that were verified. A RAM copy taken before a hash failure,
+// handed over after the piece was repaired, therefore passes and replaces the SSD bytes.
+func TestStaleBytesPassTheGateOfARepairedPieceToday(t *testing.T) {
+	d := indexCache(t, t.TempDir())
+	const verifiedByte, staleByte = 2, 1
+
+	var refetches atomic.Int32
+	RangeVerified = func(string, int, int64, int64) bool { return true } // the piece was repaired
+	TailFetch = func(_ string, _ int, _ int64, buf []byte) (int, error) {
+		refetches.Add(1)
+		for i := range buf {
+			buf[i] = verifiedByte
+		}
+		return len(buf), nil
+	}
+
+	// The verified bytes reach the SSD first.
+	d.WriteChunk("h", 8, bytes.Repeat([]byte{verifiedByte}, 1<<20), 0)
+	waitFor(t, "verified head write", func() bool { return d.GetAvailableRange("h", 8) == 1<<20 })
+	buf := make([]byte, 16)
+	if n, _ := d.ReadAt("h", 8, buf, 0); n != 16 || buf[0] != verifiedByte {
+		t.Fatalf("setup: n=%d first=%d", n, buf[0])
+	}
+
+	// A stale RAM copy of the same range arrives after the repair: the gate lets it
+	// through and it overwrites the covered, verified bytes.
+	d.WriteChunk("h", 8, bytes.Repeat([]byte{staleByte}, 1<<20), 0)
+	waitFor(t, "stale bytes served", func() bool {
+		n, _ := d.ReadAt("h", 8, buf, 0)
+		return n == 16 && buf[0] == staleByte
+	})
+	if refetches.Load() != 0 {
+		t.Fatalf("the gate re-read the range %d times: it can tell old bytes from new now, update this test", refetches.Load())
+	}
+	if d.GetAvailableRange("h", 8) != 1<<20 {
+		t.Fatalf("coverage changed: %d", d.GetAvailableRange("h", 8))
+	}
+}
+
+// Without a warmup_dir the daemon never wires RangeVerified, so the gate is open: every
+// block is written as handed over, verified or not, head and tail alike. The cache here
+// comes from indexCache (index-mode window sizes, RangeVerified nil), not from a legacy
+// InitDiskWarmup: the gate is the only difference the test depends on.
+func TestLegacyModeWritesUnverifiedBytesToday(t *testing.T) {
+	d := indexCache(t, t.TempDir())
+	if RangeVerified != nil {
+		t.Fatal("legacy mode is RangeVerified == nil")
+	}
+	var refetches atomic.Int32
+	TailFetch = func(string, int, int64, []byte) (int, error) { refetches.Add(1); return 0, nil }
+
+	const fileSize = 10 << 20
+	d.WriteChunk("h", 9, bytes.Repeat([]byte{1}, 1<<20), 0)
+	d.WriteTail("h", 9, bytes.Repeat([]byte{1}, 1<<20), fileSize-(1<<20), fileSize)
+	waitFor(t, "unverified head write", func() bool { return d.GetAvailableRange("h", 9) == 1<<20 })
+	if !d.TailReady("h", 9) {
+		t.Fatal("legacy tail not written")
+	}
+
+	buf := make([]byte, 16)
+	if n, _ := d.ReadAt("h", 9, buf, 0); n != 16 || buf[0] != 1 {
+		t.Fatalf("head read n=%d first=%d", n, buf[0])
+	}
+	if n, _ := d.ReadTail("h", 9, buf, fileSize-16, fileSize); n != 16 || buf[0] != 1 {
+		t.Fatalf("tail read n=%d first=%d", n, buf[0])
+	}
+	if refetches.Load() != 0 {
+		t.Fatalf("legacy mode fetched %d times", refetches.Load())
+	}
+}

@@ -39,6 +39,7 @@ func installOpenFileHook() { warmup.IsOpen = isFileOpen }
 // holdFile counts h as holding the file (hash, fileID). It does nothing for a handle that
 // already holds a file or was released, and takes no lock, so callers may hold h.mu.
 func (h *MkvHandle) holdFile(hash string, fileID int) {
+	notePathFile(h.path, hash, fileID) // the read-ahead cache is keyed by path: see piece_drop.go
 	k := warmup.FileKey{Hash: hash, FileIdx: fileID}
 	v, ok := openFiles.Load(k)
 	if !ok {
