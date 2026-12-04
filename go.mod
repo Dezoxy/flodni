@@ -10,18 +10,18 @@ replace (
 )
 
 require (
-	github.com/anacrolix/dht/v2 v2.24.0
-	github.com/anacrolix/log v0.17.1-0.20260908045853-8c4d2cc1c9e2
+	github.com/anacrolix/dht/v2 v2.25.0
+	github.com/anacrolix/log v0.18.0
 	github.com/anacrolix/missinggo/v2 v2.13.0
 	github.com/anacrolix/publicip v0.3.1
-	github.com/anacrolix/torrent v1.55.0
+	github.com/anacrolix/torrent v1.61.0
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/gin-contrib/location/v2 v2.0.5
 	github.com/gin-gonic/gin v1.12.0
 	github.com/pkg/errors v0.9.1
 	github.com/wlynxg/anet v0.0.5
 	go.etcd.io/bbolt v1.5.0
-	golang.org/x/exp v0.0.0-20261128033645-f63ec7c7eed0
+	golang.org/x/exp v0.0.0-20261201173642-769317750722
 	golang.org/x/sys v0.50.0
 	golang.org/x/time v0.16.0
 	modernc.org/sqlite v1.64.0
@@ -30,7 +30,6 @@ require (
 require (
 	github.com/RoaringBitmap/roaring/v2 v2.30.0 // indirect
 	github.com/ajwerner/btree v0.3.0 // indirect
-	github.com/alecthomas/atomic v0.1.0-alpha2 // indirect
 	github.com/anacrolix/chansync v0.8.0 // indirect
 	github.com/anacrolix/envpprof v1.6.0 // indirect
 	github.com/anacrolix/generics v0.2.0 // indirect
@@ -39,7 +38,6 @@ require (
 	github.com/anacrolix/missinggo/perf v1.0.0 // indirect
 	github.com/anacrolix/mmsg v1.0.1 // indirect
 	github.com/anacrolix/multiless v0.4.0 // indirect
-	github.com/anacrolix/stm v0.5.0 // indirect
 	github.com/anacrolix/sync v0.6.0 // indirect
 	github.com/anacrolix/upnp v0.1.4 // indirect
 	github.com/anacrolix/utp v0.2.0 // indirect
