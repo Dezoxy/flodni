@@ -2,7 +2,7 @@
 
 What is being worked on, in order. Each step is one pull request, merged only
 when every required check passes. [ideas.md](ideas.md) holds what is not
-planned yet; it has been empty since 2026-11-14.
+planned yet.
 
 ## Trim to the streaming core
 
@@ -1410,6 +1410,84 @@ reproduction.
   pieces it had completed and evicted. It rarely costs a stall, so it matters
   only where download volume counts, as on a private tracker's downloaded total.
   Not measured further.
+
+## Beyond the read path (after v2026.12.2)
+
+From the owner's question of 2026-12-04: what would make Flodni better
+besides fewer stalls. The value check above found little left to gain in the
+read path: outside four abandoned plays 0.4 % of watch time stalled, and
+those four had a swarm too slow for the file, which no change to reading
+repairs. These steps aim at knowing sooner, downloading less and maintaining
+less. Every step is designed, not built, and each measures before it changes
+anything. In order:
+
+1. **A report that can be run again.** [PLANNED] The value check was a
+   one-off: a script outside this repository read a week of `[Play]` and
+   `[Session]` lines and seven days of metrics. Make it a tracked tool that
+   reads a log file and prints the same table: plays, watch hours, stalls per
+   watch hour by origin and role, the share the worst plays hold, and, from a
+   Prometheus address given on the command line, the bytes fetched again and
+   the bytes readers without a confirmed play took. It reads only: no route
+   and no change to the daemon. Its first run is the measurement the value
+   check left designed, the peer verdicts of the `pump_behind` stalls alone.
+   A dashboard and alerts on the same series belong to a deployment, not to
+   this repository.
+2. **The rate a warm fill reached, on the record.** [PLANNED] Four plays held
+   59 % of a week's stalls, and nothing said before the viewer pressed play
+   that their swarm was too slow. Flodni knows no duration, so it cannot
+   judge a bitrate; a tool outside that knows the runtime can, given a rate.
+   The warmer records every attempt per file (README, "Per-file records") but
+   not how fast it went. Add what the fill measured: its bytes, its seconds
+   and the peers connected when it ended. Measure first, from one week: did
+   the files of the worst plays fill more slowly than the rest? If the rate
+   at add does not tell the bad plays apart, the step ends there and says so.
+   Flodni gives no verdict (the ADR of "Readability evidence", step 1): the
+   rate is a fact about one fill, not about the swarm now.
+3. **Download volume on a private tracker.** [PLANNED] In seven days the
+   engine fetched 168 GB again for pieces it had completed and evicted, and
+   readers without a confirmed play read 75 GB past the windows (bytes read,
+   not bytes downloaded). An idle torrent is closed, so it uploads nothing
+   back. This counts only where a tracker counts the downloaded total, which
+   is the owner's call per deployment. Phase a, no code: turn
+   `refuse_unconfirmed_reads` on for a week on one deployment (built and
+   tested end to end, off by default) and compare both counters and the
+   stalls with the week before, using step 1's report. A refused scan ends
+   with EIO at the margin, so what the media server's analysis loses is part
+   of the result. Phase b, only if the refetch stays large: a design for
+   keeping completed pieces longer than the engine's cache does, with its
+   disk cost, before any code. Neither phase gives a torrent a tracker or a
+   peer source it would not have had (hard rule 3).
+4. **Warm the next episode against real plays.** [PLANNED]
+   `warm_next_episode` is built, off by default and has not run against real
+   plays. Turn it on for a week on one deployment (it needs `warm_on_add` and
+   `warmup_dir`) and read `flodni_warm_next_episode_total` and step 1's
+   report: how many next episodes were filled, how many of those were then
+   played, and how their first byte compares. It downloads the windows of
+   episodes nobody goes on to watch, which pulls against step 3; the week's
+   numbers decide whether it stays on. No code unless the run finds a defect.
+5. **Less to maintain.** [PLANNED] Two pull requests. (a) Three parts of
+   `GET /api/torrents/health` are still marked experimental: `files`, `swarm`
+   and the part of `scrape` outside its stable fields. For each, name its
+   consumer and make it part of the contract, or remove it; a removal goes on
+   the release's `Breaking:` line. (b) The README is over 3,000 lines. Move
+   its reference sections to pages under `docs/`, each linked from the
+   README's documentation table, and leave the README with what Flodni is,
+   how to run it and where to read on. A pure move: no sentence changes its
+   meaning.
+6. **Left over from v2026.12.2.** [PLANNED] Two small things.
+   - A pump with no live handle. A Release that lands just after a pump
+     registers, during a confirmed playback, skips the grace timer (V306).
+     The pump then parks at its lead limit and holds a slot until a stop
+     webhook, the idle timeout or the 15 minute sweep ends it.
+     `TestAReleaseRacingPumpCreationLeavesNoCountAndNoPump` fails on it about
+     1 to 5 times in 100 under the race detector. Decide whether such a pump
+     ends sooner; either way the test stops depending on the race.
+   - Hard rule 3 in `CLAUDE.md` and `AGENTS.md` names DHT, PEX and public
+     trackers. Since step 5 of "Upstream v1.14.5 and dev" the guard also
+     covers holepunch. The wording is the owner's.
+
+"Short read-ahead chunks" stays where it is planned: "Upstream v1.14.5 and
+dev", step 4.
 
 ## Done
 
