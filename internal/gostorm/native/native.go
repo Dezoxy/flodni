@@ -305,6 +305,7 @@ type NativeReader struct {
 	lastActivity     time.Time
 	interrupted      atomic.Bool // V286: set by Interrupt(), cleared by next startStream
 	pipeReaderAtomic atomic.Pointer[io.PipeReader]
+	pipeWriterAtomic atomic.Pointer[io.PipeWriter] // Close loads it without mu
 	pieceLen         atomic.Int64
 
 	// invMu guards the range of the ReadAt in flight and the invalidated flag, apart from mu:
@@ -590,6 +591,7 @@ func (r *NativeReader) startStream(off int64) error {
 	r.pipeReader = pr
 	r.pipeReaderAtomic.Store(pr)
 	r.pipeWriter = pw
+	r.pipeWriterAtomic.Store(pw)
 	r.offset = off
 
 	// V460: Use a context that we can cancel explicitly on Close()
@@ -631,6 +633,7 @@ func (r *NativeReader) closeStream() {
 		r.pipeReader = nil
 	}
 	if r.pipeWriter != nil {
+		r.pipeWriterAtomic.Store(nil)
 		r.pipeWriter.Close()
 		r.pipeWriter = nil
 	}
@@ -638,7 +641,7 @@ func (r *NativeReader) closeStream() {
 
 func (r *NativeReader) Close() error {
 	// Close pipeWriter BEFORE lock to unblock io.ReadFull in ReadAt goroutine
-	if pw := r.pipeWriter; pw != nil {
+	if pw := r.pipeWriterAtomic.Load(); pw != nil {
 		pw.Close()
 	}
 	r.mu.Lock()

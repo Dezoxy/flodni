@@ -183,6 +183,7 @@ func fakeStartStream(serve func(w http.ResponseWriter)) func(*NativeReader, int6
 		r.pipeReader = pr
 		r.pipeReaderAtomic.Store(pr)
 		r.pipeWriter = pw
+		r.pipeWriterAtomic.Store(pw)
 		r.offset = off
 		w := &PipeResponseWriter{writer: pw, header: make(http.Header)}
 		go func() {
