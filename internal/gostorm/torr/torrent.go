@@ -496,7 +496,7 @@ func (t *Torrent) SetAggressiveMode(enabled bool, masterLimit int) {
 }
 
 func (t *Torrent) Files() []*torrent.File {
-	if t.Torrent != nil && t.Torrent.Info() != nil {
+	if t.Torrent != nil && InfoReady(t.Torrent) {
 		files := t.Torrent.Files()
 		return files
 	}
@@ -514,7 +514,7 @@ func (t *Torrent) Hash() metainfo.Hash {
 }
 
 func (t *Torrent) Length() int64 {
-	if t.Info() == nil {
+	if !InfoReady(t.Torrent) {
 		return 0
 	}
 	return t.Torrent.Length()
@@ -643,7 +643,7 @@ func (t *Torrent) Status() *state.TorrentStatus {
 		st.Hash = t.TorrentSpec.InfoHash.HexString()
 	}
 
-	if t.Torrent != nil && t.Torrent.Info() != nil {
+	if t.Torrent != nil && InfoReady(t.Torrent) {
 		if t.cachedFileStats == nil {
 			files := t.Files()
 			sort.Slice(files, func(i, j int) bool {
@@ -686,7 +686,7 @@ func (t *Torrent) Status() *state.TorrentStatus {
 		st.ConnectedSeeders = tst.ConnectedSeeders
 		st.HalfOpenPeers = tst.HalfOpenPeers
 
-		if torr.Info() != nil {
+		if InfoReady(torr) {
 			st.TorrentSize = torr.Length()
 
 			th := torrshash.New(st.Hash)

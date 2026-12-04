@@ -45,7 +45,7 @@ func (t *Torrent) FileSpans(off, n int64) []FileSpan {
 		return nil
 	}
 	tt := t.Torrent // drop() may nil the field; use one snapshot throughout
-	if tt == nil || tt.Info() == nil {
+	if !InfoReady(tt) {
 		return nil
 	}
 	ids := map[string]int{}
