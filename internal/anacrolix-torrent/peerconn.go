@@ -1303,8 +1303,11 @@ func (c *PeerConn) useful() bool {
 	return false
 }
 
-func makeBuiltinLtepProtocols(pex bool) LocalLtepProtocolMap {
-	ps := []pp.ExtensionName{pp.ExtensionNameMetadata, utHolepunch.ExtensionName}
+func makeBuiltinLtepProtocols(pex, holepunch bool) LocalLtepProtocolMap {
+	ps := []pp.ExtensionName{pp.ExtensionNameMetadata}
+	if holepunch {
+		ps = append(ps, utHolepunch.ExtensionName)
+	}
 	if pex {
 		ps = append(ps, pp.ExtensionNamePex)
 	}
@@ -1315,8 +1318,8 @@ func makeBuiltinLtepProtocols(pex bool) LocalLtepProtocolMap {
 }
 
 func (c *PeerConn) addBuiltinLtepProtocols(pex bool) {
-	if !pex || c.t.isPrivate() {
-		// A private torrent's peers must not be offered ut_pex (BEP 27).
+	if c.t.isPrivate() {
+		// A private torrent's peers must not be offered ut_pex (BEP 27) or ut_holepunch.
 		c.LocalLtepProtocolMap = &c.t.cl.privateLocalLtepProtocolMap
 		return
 	}

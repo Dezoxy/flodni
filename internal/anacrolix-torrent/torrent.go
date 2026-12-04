@@ -3801,6 +3801,12 @@ func incHolepunchMessagesSent(msg utHolepunch.Msg) {
 
 func (t *Torrent) handleReceivedUtHolepunchMsg(msg utHolepunch.Msg, sender *PeerConn) error {
 	incHolepunchMessagesReceived(msg)
+	if t.isPrivate() {
+		// A private torrent's peers come from its tracker only (BEP 27): neither dial an address a
+		// peer relays nor relay one. The peer may have learnt our id before the info said private.
+		torrent.Add("holepunch messages dropped on a private torrent", 1)
+		return nil
+	}
 	switch msg.MsgType {
 	case utHolepunch.Rendezvous:
 		t.logger.Printf("got holepunch rendezvous request for %v from %p", msg.AddrPort, sender)
@@ -3889,6 +3895,11 @@ func addrPortProtocolStr(addrPort netip.AddrPort) string {
 }
 
 func (t *Torrent) trySendHolepunchRendezvous(addrPort netip.AddrPort) error {
+	if t.isPrivate() {
+		// No peer is asked to relay an address for a private torrent (BEP 27). Not an error: the
+		// one caller ignores the result, and there is nothing to retry.
+		return nil
+	}
 	rzsSent := 0
 	for pc := range t.conns {
 		if !pc.supportsExtension(utHolepunch.ExtensionName) {

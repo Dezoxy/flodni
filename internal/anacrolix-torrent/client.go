@@ -94,7 +94,7 @@ type Client struct {
 	clientHolepunchAddrSets
 
 	defaultLocalLtepProtocolMap LocalLtepProtocolMap
-	// Without ut_pex, for private torrents (BEP 27) when PEX is on for the rest.
+	// Without ut_pex or ut_holepunch, for private torrents (BEP 27).
 	privateLocalLtepProtocolMap LocalLtepProtocolMap
 }
 
@@ -221,8 +221,8 @@ func (cl *Client) init(cfg *ClientConfig) {
 			MaxConnsPerHost: 10,
 		}
 	}
-	cl.defaultLocalLtepProtocolMap = makeBuiltinLtepProtocols(!cfg.DisablePEX)
-	cl.privateLocalLtepProtocolMap = makeBuiltinLtepProtocols(false)
+	cl.defaultLocalLtepProtocolMap = makeBuiltinLtepProtocols(!cfg.DisablePEX, true)
+	cl.privateLocalLtepProtocolMap = makeBuiltinLtepProtocols(false, false)
 }
 
 func NewClient(cfg *ClientConfig) (cl *Client, err error) {

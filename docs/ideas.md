@@ -13,15 +13,8 @@ None.
 
 Bugs and data-loss risks.
 
-- **Holepunch on a private torrent** (from the upstream v1.14.5 review,
-  2026-12-03). A decision for the owner, not built. The engine advertises
-  `ut_holepunch` whether or not a torrent is private
-  (`makeBuiltinLtepProtocols` in `peerconn.go` drops only PEX), and a connect
-  request makes it dial an address another peer relayed, not one the private
-  tracker returned. BEP 27 limits a private torrent to the tracker's peers,
-  so this reads as a peer source hard rule 3 does not yet pin. Turning it off
-  once the metadata says private costs reach to peers behind NAT. Wants an
-  advisor review and a `Private*` test either way.
+None. Holepunch on a private torrent, listed here on 2026-12-03, was built:
+roadmap "Upstream v1.14.5 and dev", step 5.
 
 ## Should improve
 

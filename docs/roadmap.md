@@ -1362,12 +1362,22 @@ code, not a reproduction. In merge order, one pull request each:
    aborted fill, a file's end) gets a buffer of its own size instead of a
    whole pooled one, which the budget did not count. Adaptive chunks are
    always over half the base, so they stay poolable. Upstream 8283d88.
+5. **No holepunch on a private torrent.** [FINISHED] The owner's decision of
+   2026-12-04, after the review above left it open. A private torrent's peers
+   are no longer offered `ut_holepunch`, so a peer cannot relay it an address
+   to dial; a holepunch message on a private torrent is dropped and counted
+   (it neither dials a relayed address nor relays one), and a failed dial
+   asks no peer for a rendezvous. The last two cover a peer that saw the
+   extension before the metadata said private. Public torrents keep it. Costs
+   reach to peers behind NAT, which matters little while the peer port is
+   reachable. Pinned by four `TestPrivate*` tests in
+   `internal/anacrolix-torrent/private_guard_test.go`.
 
 Not taken: the vendored magnet fixes for padded base32 hashes and `xs` and
 `as` sources (`fromMagnet` already keeps only hash, name and trackers); TV
 sync and the UI; the in-place decryption change on `dev`, until profiling
-shows a need. Holepunch on a private torrent is a separate decision, not
-made here; it is in [ideas.md](ideas.md) under "Must fix".
+shows a need. Holepunch on a private torrent was a separate decision, made
+afterwards: step 5.
 
 ## Value check (after v2026.12.0)
 
