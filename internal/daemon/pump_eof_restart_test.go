@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"io"
 	"strings"
 	"sync/atomic"
@@ -337,5 +338,52 @@ func TestAPumpCreatorWhosePumpEndedBalancesTheOpenCountOnRelease(t *testing.T) {
 	a.release() // idempotent
 	if got := globalOpenTracker.CountByPath(path); got != 0 {
 		t.Errorf("open count after a second Release = %d, want 0", got)
+	}
+}
+
+// A pump that ends in the middle of Release must not leave the count behind. The handle
+// holds its slot and the pump is registered at Release's first look; the seam ends the pump
+// before the second, as a pump at its end-of-file does: it removes its entry, then (a creator)
+// returns its slot.
+func TestAReleaseWhosePumpEndsMidwayGivesTheOpenCountBack(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(a *App, h *MkvHandle, path string)
+	}{
+		{"the entry is removed", func(a *App, _ *MkvHandle, path string) { a.activePumps.Delete(path) }},
+		{"the entry is removed and the slot returned", func(a *App, h *MkvHandle, path string) {
+			a.activePumps.Delete(path)
+			h.hasSlot.Store(false)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTestApp(t)
+			const path = "/test/release-midway.mkv"
+			ps := &NativePumpState{path: path, cancel: func() {}}
+			a.activePumps.Store(path, ps)
+			h := newTestHandle(path)
+			registerHandle(t, h)
+			if !h.attachToExistingPump(ps) {
+				t.Fatal("attach must succeed: the scenario is not set up")
+			}
+			if got := globalOpenTracker.CountByPath(path); got != 1 {
+				t.Fatalf("open count with the handle attached = %d, want 1: the scenario is not set up", got)
+			}
+			old := releasePumpLooked
+			t.Cleanup(func() {
+				releasePumpLooked = old
+				stopTimer(&a.pumpTimers, path)
+				stopTimer(&a.priorityTimers, path)
+				a.activePumps.Delete(path)
+				h.uncountOpen()
+			})
+			releasePumpLooked = func() { tc.end(a, h, path) }
+
+			h.Release(context.Background())
+
+			if got := globalOpenTracker.CountByPath(path); got != 0 {
+				t.Errorf("open count after a Release whose pump ended midway = %d, want 0", got)
+			}
+		})
 	}
 }

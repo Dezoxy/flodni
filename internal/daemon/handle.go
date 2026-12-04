@@ -1011,6 +1011,11 @@ func (h *MkvHandle) sweepOrphan() {
 	_ = h.releaseResources()
 }
 
+// releasePumpLooked runs in releaseResources between the first decision (give the count back
+// when no pump is left) and the block that drops the pump reference. A test ends the pump
+// there, as a pump at its end-of-file does: it removes its entry, then returns its slot.
+var releasePumpLooked = func() {}
+
 // releaseResources is Release's work. The pump reference and the open count are dropped once
 // per attach (refDropped); the rest may run twice (the sweep, then the kernel's Release).
 func (h *MkvHandle) releaseResources() syscall.Errno {
@@ -1024,11 +1029,17 @@ func (h *MkvHandle) releaseResources() syscall.Errno {
 	// since (a creator whose pump ended, an attached handle whose pump is gone) gives the
 	// count back here: the block below only runs while a pump is registered and the handle
 	// still holds its slot.
-	if _, live := app.activePumps.Load(h.path); !h.hasSlot.Load() || !live {
+	// One look at the registry and one at the slot serve both decisions: a pump that ends
+	// between two looks (it removes its own entry at its end-of-file, then returns its slot)
+	// would leave neither branch to give the count back.
+	val, ok := app.activePumps.Load(h.path)
+	hasSlot := h.hasSlot.Load()
+	if !hasSlot || !ok {
 		h.uncountOpen()
 	}
+	releasePumpLooked()
 
-	if val, ok := app.activePumps.Load(h.path); ok {
+	if ok {
 		ps := val.(*NativePumpState)
 		// Only primary handles persist position; secondary probes have arbitrary offsets.
 		if h.isPrimaryHandle.Load() {
@@ -1037,7 +1048,7 @@ func (h *MkvHandle) releaseResources() syscall.Errno {
 			}
 		}
 		// Only decrement if this handle acquired a slot; probe/header reads must not decrement.
-		if !h.hasSlot.Load() {
+		if !hasSlot {
 			return 0
 		}
 		if !h.refDropped.CompareAndSwap(false, true) {
