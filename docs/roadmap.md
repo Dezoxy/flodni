@@ -764,7 +764,11 @@ designed, not built.
     default off, that refuses a first URL resolving to a loopback, private or
     link-local address, and checks the dialled IP so DNS rebinding does not get
     around it. It is opt-in because a link to a LAN indexer is a legitimate
-    use. Designed, not built.
+    use. Designed, not built. Not worth building, the owner decided on
+    2026-12-04: the deployment's callers send the torrent file or a magnet to
+    the add, never a URL for Flodni to fetch, so the block would guard a path
+    nothing uses. Look again if a caller starts sending URLs, or the control
+    API is opened to anyone but the owner.
 22. **A body cap on `/torrent/upload`.** [FINISHED] Built (#293): a
     `MaxBytesReader` at 32 MiB on the upload route, with a handler test that
     drives the real upload and add handlers together. An upload with no usable
@@ -1384,8 +1388,8 @@ reproduction.
   reader" 3 and 5, and the rest of step 3 in "Ideas from upstream v1.11.16 to
   v1.13.1". Deferred: "A second reader" 4. Each step above says why. No
   handle was swept by the idle collector in the week, so the swept-handle
-  case needs no fix. Durable records 21 is not a question of data: it is the
-  owner's, on who can call an add with a URL.
+  case needs no fix. Durable records 21 is not a question of data; the owner
+  dropped it the same day, since no caller sends the add a URL to fetch.
 - **What no step covers.** Plays the swarm cannot keep up with. The peer
   verdicts so far (124 stalls) mostly found several willing peers and slots
   free, which points at per-peer throughput or request depth rather than
