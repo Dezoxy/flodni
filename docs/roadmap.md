@@ -1000,13 +1000,21 @@ briefly leaves the window unprotected. Measurement comes before each change.
    gauge of allocated piece-buffer bytes. Judged on the heap peak. The
    deployment side (a lower `GOGC`, a `GOMEMLIMIT` near the real need) goes in
    the README's tuning notes, not in code.
+   Measured 2026-12-04, not worth building: `evicted` stalls were 2.8 % of the
+   stalls of 174 plays, and the deployment already sets `GOMEMLIMIT`; the
+   container's daily memory peak stayed at or under 9.8 GiB from 2026-11-27,
+   with no OOM kill. Look again if `evicted` passes 10 % (see "Value check"
+   below).
 5. **Break down the stalls at a stream's start.** Measured 2026-11-23 over 33.7
    playback hours: a stream's first 5 minutes are about 14 % of playback minutes
    and hold 38 % of the confirmed stalls (162 of 430), 34.8 an hour against 8.8
    later. Split them by `origin`, `role` and `cause`, and separate the stalls
    that delayed the picture from those a client's buffer absorbed. Queries
    first, no code, and no fix until the split shows what viewers actually see.
-   Designed, not run.
+   Designed, not run. Answered another way on 2026-12-04 (see "Value check"
+   below): most stalls came from a few plays the swarm could not keep up
+   with, each abandoned within 22 minutes; a play's first byte took 261 ms at
+   p90, and 3.9 % of confirmed stalls followed a seek.
 
 Needs the owner's decision, not ordered yet:
 
@@ -1071,6 +1079,9 @@ The steps below measure per reader first, then tighten the guard that exists.
    were behind a reader, 6 % had no reader and 4 % were `ahead_unread`. Two
    thirds of the `ahead_unread` ones had one reader, so the second reader does
    not explain them all. The whole-file split waits for step 1's data.
+   Measured 2026-12-04, not worth continuing: `evicted` was 2.8 % of play
+   stalls (54 of 1,959), and 1.8 % of confirmed playback stalls in seven days
+   of metrics.
 4. **Close the holes in the primary-promotion guard** (`pump.go`). The
    incumbent counts only if it read within the last 6 s; once a usurper
    releases no primary exists and the proof drops to 3 reads, which a reader
@@ -1083,16 +1094,21 @@ The steps below measure per reader first, then tighten the guard that exists.
    promotes quickly; a usurper's release leaves no primary; a transcoder
    that is the player reads ahead of real time; a forward seek on a new
    handle still promotes. Judged on step 1's role split.
+   Deferred 2026-12-04: second readers held 6.6 % of play stalls (129 of
+   1,959), between the 3 % drop line and the 10 % build line set before the
+   count. Look again if it passes 10 %.
 5. **Pace a second reader, only if the link still saturates after step 4.**
    The `bulk` fill class paces pump fills only; a second reader fetches per
    FUSE read. Pacing it means a wait in `Read()`, capped at a multiple of the
    primary's measured read rate with a floor, and the wait must not count as
    a stall. It holds FUSE threads while it waits.
+   Not built: it waits on step 4, deferred 2026-12-04.
 
 Order across this section, the next one and "Where it hurts": steps 1 to 3
 here; step 4; the inode guard (next section, step 1); "Where it hurts" step 4,
 after step 3 here because it changes eviction pressure; step 5 here if still
-needed; then the upstream checks.
+needed; then the upstream checks. Since the value check of 2026-12-04
+(below), none of these steps is ordered.
 
 ## Ideas from upstream v1.11.16 to v1.13.1 (after v2026.11.3)
 
@@ -1128,6 +1144,9 @@ designed until it says built.
    files first, then the oldest write; last use needs
    `warmup_eviction_order=read` and is lost at a restart. Complete tails
    survive a restart in index mode only. Upstream v1.13.1.
+   Remainder measured 2026-12-04, not worth building: 15 of 174 plays
+   started without a warm head, and their median start was about 0.2 s
+   slower than a warm one.
 4. **Release a torrent only when nothing references it.** [FINISHED] Already
    built: `dropTorrentIfUnused` (`internal/library/manager.go`) keeps a torrent
    while any stub links to it or a stub cannot be read. It checks stubs on
@@ -1336,6 +1355,38 @@ Not taken: the vendored magnet fixes for padded base32 hashes and `xs` and
 sync and the UI; the in-place decryption change on `dev`, until profiling
 shows a need. Holepunch on a private torrent is a separate decision, not
 made here; it is in [ideas.md](ideas.md) under "Must fix".
+
+## Value check (after v2026.12.0)
+
+What the open steps above would gain, measured on 2026-12-04 from one
+deployment's log (2026-11-27 to 2026-12-04: 174 confirmed plays, 59.6 watch
+hours) and seven days of its metrics. Each step was scored against a build
+line and a drop line set before the data was read. A measurement, not a
+reproduction.
+
+- **Where the stalls are.** 1,959 play stalls, 1.7 % of watch time. Four
+  plays, abandoned after 3 to 22 minutes, hold 59 % of them, nearly all
+  `pump_behind` with almost no direct fetch: the swarm could not feed the
+  play's bitrate. The worst 17 plays hold 83 %; the other 157 stalled for
+  0.4 % of their watch time.
+  By origin: `pump_behind` 69 %, `swarm` 26 %, `evicted` 2.8 %, `no_pump`
+  2.3 %; by role, second readers 6.6 %.
+- **Verdicts.** Not worth building: "Where it hurts" 4 and 5, "A second
+  reader" 3 and 5, and the rest of step 3 in "Ideas from upstream v1.11.16 to
+  v1.13.1". Deferred: "A second reader" 4. Each step above says why. No
+  handle was swept by the idle collector in the week, so the swept-handle
+  case needs no fix. Durable records 21 is not a question of data: it is the
+  owner's, on who can call an add with a URL.
+- **What no step covers.** Plays the swarm cannot keep up with. The peer
+  verdicts so far (124 stalls) mostly found several willing peers and slots
+  free, which points at per-peer throughput or request depth rather than
+  refusals, but most of the bad plays predate them. Next, a measurement
+  only: a week of `[Play]` lines from v2026.12.0, peer verdicts of the
+  `pump_behind` stalls alone. Designed, not run.
+- **Re-download volume.** The engine fetched 168 GB again in seven days, for
+  pieces it had completed and evicted. It rarely costs a stall, so it matters
+  only where download volume counts, as on a private tracker's downloaded total.
+  Not measured further.
 
 ## Done
 
