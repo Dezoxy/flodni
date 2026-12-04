@@ -55,7 +55,7 @@ go-check:
 ## go-test         Go tests with the race detector (Linux, libfuse3-dev)
 go-test:
 	go test -race -count=1 $(GO_PKGS)
-	cd internal/anacrolix-torrent && go test -race -count=1 -run 'Private|PeerRequestServer|PeerWake|ProcessCounters|Malformed|RefillV2|RefillFlagOff|ForgetPartial|CompletePieces|Forced|AnnounceTracked|StallPeers|ChokeState|SetPeerChoking|HedgeOutcome|Holepunch|PieceAvailability|RequestedChunkLengthKey' .
+	cd internal/anacrolix-torrent && go test -race -count=1 -run 'Private|PeerRequestServer|PeerWake|ProcessCounters|Malformed|RefillV2|RefillFlagOff|ForgetPartial|CompletePieces|Forced|AnnounceTracked|StallPeers|ChokeState|SetPeerChoking|HedgeOutcome|Holepunch|PieceAvailability|RequestedChunkLengthKey|MetadataRetry' .
 	cd internal/anacrolix-torrent && go test -race -count=1 -run 'Malformed|MinInterval' ./tracker/http ./webseed
 	cd internal/anacrolix-torrent && go test -race -count=1 -run 'DecodeDepth|DecodeErrorBound' ./bencode
 	cd internal/anacrolix-torrent && go test -race -count=1 -run DuplicateResponse ./tracker/udp

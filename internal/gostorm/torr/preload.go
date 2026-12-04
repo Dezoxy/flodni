@@ -65,7 +65,7 @@ func (t *Torrent) Preload(ctx context.Context, index int, size int64) {
 		size = file.Length()
 	}
 
-	if t.Info() == nil {
+	if !InfoReady(t.Torrent) {
 		return
 	}
 

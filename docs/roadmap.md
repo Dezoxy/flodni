@@ -1308,10 +1308,19 @@ code, not a reproduction. In merge order, one pull request each:
    address gets one error reply, and connect requests stop at the half-open
    limits. From `dev`: peer-chosen request lengths share one counter key unless
    they are a power of two, and bencode errors quote at most 64 bytes of input.
-2. **Metadata readiness.** [PLANNED] `Info()` is set before the file list is
-   built, so a status read in between can dereference a nil file list; and a
-   failed metadata attempt replaces the channel earlier callers wait on, so a
-   later success leaves them waiting until their timeout. Upstream 130a9ad.
+2. **Metadata readiness.** [FINISHED] `Info()` is set before the file list is
+   built, so a status read in between could dereference a nil file list; and a
+   failed metadata attempt replaced the channel earlier callers wait on, so a
+   later success left them waiting until their timeout. Now the vendored
+   engine keeps that channel through a failed attempt, and the gostorm guards
+   that go on to the files, the length or the pieces (`Files()`, `Length()`,
+   `Status()`, file spans, verify, preload and the wake's metadata wait) ask
+   whether `GotInfo()` has closed instead of whether `Info()` is set. Tests
+   first: a waiter that took the channel before a wrong-hash attempt is woken
+   by the retry, and a storage callback inside the install sees the wrapper
+   report no files and no length. Residual: no test reaches the instant
+   between the info pointer and the file list, which has no callback; the
+   tests pin the guard that closes it. Upstream 130a9ad.
 3. **A piece that fails its hash.** [FINISHED] With responsive reads (on by
    default) bytes reach the read-ahead cache before their piece is checked,
    and nothing dropped them when it failed. Tests first showed where the bad

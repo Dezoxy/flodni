@@ -198,7 +198,7 @@ func (c *NativeClient) Wake(ctx context.Context, magnetUrl string, fileIdx int) 
 		// One synchronised snapshot: the wrapper nils its torrent on drop, so reading the
 		// field repeatedly around a wait of up to 45s races with Close().
 		tor := t.UnderlyingTorrent()
-		if tor != nil && tor.Info() == nil {
+		if tor != nil && !torr.InfoReady(tor) {
 			// Metadata NOT ready yet - wait with 45s timeout (Resilience)
 			timer := time.NewTimer(45 * time.Second)
 			defer timer.Stop()
