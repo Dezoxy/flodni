@@ -46,13 +46,31 @@ func TestConfigExampleCarriesTheOptInSwitchesOff(t *testing.T) {
 	if err := json.Unmarshal(raw, &c); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"unconfirmed_readahead_clamp", "attribute_fills_to_reader", "redial_dropped_peer", "engine_refill_v2", "engine_cold_boost", "tracker_tls_insecure", "scrape_on_failure"} {
+	for _, key := range []string{"unconfirmed_readahead_clamp", "attribute_fills_to_reader", "redial_dropped_peer", "engine_refill_v2", "engine_cold_boost", "tracker_tls_insecure", "scrape_on_failure", "hide_embedded_subtitles"} {
 		if !strings.Contains(string(raw), `"`+key+`": false`) {
 			t.Errorf(`config.json.example must carry "%s": false`, key)
 		}
 	}
 	if c.UnconfirmedReadaheadClamp || c.AttributeFillsToReader || c.RedialDroppedPeer || c.EngineRefillV2 || c.EngineColdBoost || c.TrackerTLSInsecure || c.ScrapeOnFailure {
 		t.Error("config.json.example turns a switch on")
+	}
+}
+
+func TestHideEmbeddedSubtitlesConfig(t *testing.T) {
+	const key = "hide_embedded_subtitles"
+	cfg := loadCfg(t)
+	if on, known := cfg.OptInSwitches()[key]; on || !known {
+		t.Fatalf("default %s = %v, registered = %v", key, on, known)
+	}
+	if err := json.Unmarshal([]byte(`{"hide_embedded_subtitles":true}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(cfg.Redacted())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.OptInSwitches()[key] || !strings.Contains(string(data), `"hide_embedded_subtitles":true`) {
+		t.Fatal("enabled setting did not survive the panel config round trip")
 	}
 }
 
@@ -69,10 +87,10 @@ func TestTrackerTLSInsecureParses(t *testing.T) {
 
 // OptInSwitches is the one list of opt-in switches: its keys are the JSON names.
 func TestOptInSwitchesListsEverySwitchUnderItsJSONName(t *testing.T) {
-	all := &Config{UnconfirmedReadaheadClamp: true, AttributeFillsToReader: true, RedialDroppedPeer: true, EngineRefillV2: true, EngineColdBoost: true, TrackerTLSInsecure: true, ScrapeOnFailure: true}
+	all := &Config{UnconfirmedReadaheadClamp: true, AttributeFillsToReader: true, RedialDroppedPeer: true, EngineRefillV2: true, EngineColdBoost: true, TrackerTLSInsecure: true, ScrapeOnFailure: true, HideEmbeddedSubtitles: true}
 	got := all.OptInSwitches()
-	if len(got) != 7 {
-		t.Fatalf("OptInSwitches has %d entries, want 7: %v", len(got), got)
+	if len(got) != 8 {
+		t.Fatalf("OptInSwitches has %d entries, want 8: %v", len(got), got)
 	}
 	b, err := json.Marshal(*all)
 	if err != nil {

@@ -807,6 +807,14 @@ func (c *NativeClient) FetchAhead(hash string, fileID int, offset int64, buf, de
 
 // FetchBlock performs an atomic, stateless read from the Torrent Core.
 func (c *NativeClient) FetchBlock(hash string, fileID int, offset int64, p []byte) (int, error) {
+	return c.FetchBlockContext(context.Background(), hash, fileID, offset, p)
+}
+
+// FetchBlockContext is a stateless range fetch that also stops when the caller leaves.
+func (c *NativeClient) FetchBlockContext(parent context.Context, hash string, fileID int, offset int64, p []byte) (int, error) {
+	if err := parent.Err(); err != nil {
+		return 0, err
+	}
 	// V255: Use PeekTorrent — same reasoning as startStream above.
 	t := torr.PeekTorrent(hash)
 	if t == nil || t.Torrent == nil {
@@ -816,7 +824,7 @@ func (c *NativeClient) FetchBlock(hash string, fileID int, offset int64, p []byt
 	pr, pw := io.Pipe()
 	// V283: 8s timeout (was 30s). 6 retries × 30s = 180s FUSE block → smbd D-state.
 	// 3 retries × 8s = 27s max → under 60s watchdog threshold.
-	ctx, cancel := context.WithTimeout(context.Background(), fetchBlockTimeout)
+	ctx, cancel := context.WithTimeout(parent, fetchBlockTimeout)
 	defer cancel()
 
 	req, _ := http.NewRequestWithContext(ctx, "GET", "/stream", nil)
@@ -844,6 +852,9 @@ func (c *NativeClient) FetchBlock(hash string, fileID int, offset int64, p []byt
 
 	n, err := io.ReadFull(pr, p)
 	pr.Close()
+	if err != nil && parent.Err() != nil {
+		return n, parent.Err()
+	}
 
 	if err == io.ErrUnexpectedEOF {
 		if n < len(p) {

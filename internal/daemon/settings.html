@@ -590,6 +590,14 @@
                                 <div class="hint">FUSE virtual mount point exposed to Samba/Plex. Overrides the CLI
                                     argument — requires service restart.</div>
                             </div>
+                            <div class="form-group" style="grid-column: 1 / -1;">
+                                <label for="hide-embedded-subtitles">Hide embedded subtitles</label>
+                                <label class="switch">
+                                    <input type="checkbox" name="hide_embedded_subtitles" id="hide-embedded-subtitles">
+                                    <span class="slider"></span>
+                                </label>
+                                <div class="hint">Hide embedded Matroska subtitle tracks in the FUSE mount. Save and restart Flodni to apply.</div>
+                            </div>
                         </div>
                     </div>
 
@@ -654,25 +662,25 @@
                                 <label>Media Server URL</label>
                                 <input type="text" name="plex_url" data-nested="plex.url" oninput="syncPlexTokenRequired()"
                                     placeholder="http://192.168.1.10:32400">
-                                <div class="hint">Base URL of the Plex server. Used only for the library refresh after a library add; nothing is discovered automatically.</div>
+                                <div class="hint">Base URL of the Plex server for library refreshes and analysis after a subtitle setting change.</div>
                             </div>
                             <div class="form-group" style="grid-column: 1 / -1;">
                                 <label>Media Server Token</label>
                                 <input type="password" name="plex_token" data-nested="plex.token" autocomplete="new-password">
-                                <div class="hint" id="plex-token-hint">A Plex token. Needed for the library refresh after
-                                    a library add. It is never shown: leave the field empty to keep the stored one, type to replace it.
+                                <div class="hint" id="plex-token-hint">A Plex token for library refreshes and per-item analysis.
+                                    Leave the field empty to keep the stored token, or enter a new one to replace it.
                                     To remove it, delete <code>plex.token</code> from config.json.</div>
                                 <div class="hint" id="plex-token-warn" style="display:none;">You changed the URL: re-enter the Plex token.</div>
                             </div>
                             <div class="form-group">
                                 <label>Movies Library ID</label>
                                 <input type="number" name="plex_library_id" data-nested="plex.library_id">
-                                <div class="hint">Plex library ID for movies. Only gates the Plex refresh call after a library add (0 = skip refresh).</div>
+                                <div class="hint">Plex library ID for movie refresh and analysis (0 = skip).</div>
                             </div>
                             <div class="form-group">
                                 <label>Series TV Library ID</label>
                                 <input type="number" name="plex_tv_library_id" data-nested="plex.tv_library_id">
-                                <div class="hint">Plex library ID for TV series. Only gates the Plex refresh call after a library add (0 = skip refresh).</div>
+                                <div class="hint">Plex library ID for TV refresh and episode analysis (0 = skip).</div>
                             </div>
                         </div>
                     </div>
@@ -1144,6 +1152,7 @@
 
         const ENGINE_ROOT_KEYS = [
             'physical_source_path', 'fuse_mount_path',
+            'hide_embedded_subtitles',
             'master_concurrency_limit', 'read_ahead_budget_mb',
             'streaming_threshold_kb',
             'fuse_block_size_bytes', 'attr_timeout_seconds', 'entry_timeout_seconds',
@@ -1180,6 +1189,8 @@
                     const input = document.querySelector(`[name="${k}"]`);
                     if (input && input.type === 'range') {
                         loadRange(input, originalEngine[k], ' MB');
+                    } else if (input && input.type === 'checkbox') {
+                        input.checked = originalEngine[k] === true;
                     } else if (input) {
                         input.value = originalEngine[k] ?? "";
                         // A <select> shows blank when the stored value matches no option;
@@ -1199,8 +1210,8 @@
                     originalPlexURL = p.url || p.URL || "";
                     tokenInput.placeholder = src === 'env' ? 'A token is set (from the environment)'
                         : src === 'file' ? 'A token is set (in config.json)' : 'No token set';
-                    form.querySelector('[data-nested="plex.library_id"]').value = p.library_id || p.LibraryID || 0;
-                    form.querySelector('[data-nested="plex.tv_library_id"]').value = p.tv_library_id || p.TVLibraryID || 0;
+                    form.querySelector('[data-nested="plex.library_id"]').value = p.library_id ?? p.LibraryID ?? 0;
+                    form.querySelector('[data-nested="plex.tv_library_id"]').value = p.tv_library_id ?? p.TVLibraryID ?? 0;
                 }
                 markCouplingLoaded();
             } catch (e) { console.error("Engine load error", e); }
@@ -1213,6 +1224,10 @@
             const data = { ...originalEngine };
 
             ENGINE_ROOT_KEYS.forEach(k => {
+                if (e.target.elements[k]?.type === 'checkbox') {
+                    data[k] = formData.has(k);
+                    return;
+                }
                 let v = formData.get(k);
 
                 // Every field keeps the original value so a blank input cannot wipe a default.
@@ -1234,12 +1249,14 @@
             delete data.plex_token_source;
             const plexKey = originalEngine.plex ? 'plex' : 'Plex';
             const oldPlex = originalEngine[plexKey] || {};
+            const movieSection = parseInt(formData.get('plex_library_id'), 10);
+            const tvSection = parseInt(formData.get('plex_tv_library_id'), 10);
             data[plexKey] = {
                 url: formData.get('plex_url') || oldPlex.url || oldPlex.URL || "",
                 // Empty keeps the stored token on the server; only a typed one replaces it.
                 token: formData.get('plex_token') || "",
-                library_id: parseInt(formData.get('plex_library_id')) || oldPlex.library_id || oldPlex.LibraryID || 0,
-                tv_library_id: parseInt(formData.get('plex_tv_library_id')) || oldPlex.tv_library_id || oldPlex.TVLibraryID || 0
+                library_id: Number.isNaN(movieSection) ? (oldPlex.library_id ?? oldPlex.LibraryID ?? 0) : movieSection,
+                tv_library_id: Number.isNaN(tvSection) ? (oldPlex.tv_library_id ?? oldPlex.TVLibraryID ?? 0) : tvSection
             };
 
             const res = await api('/api/config', {

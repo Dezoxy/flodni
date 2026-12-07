@@ -61,9 +61,10 @@ type fakeEngine struct {
 	woke    []string
 	wakeFn  func(ctx context.Context, magnet string, fileIdx int) error // scripts Wake's answer; nil = success
 
-	blockFn func(i int, off int64, p []byte) (int, error)
-	aheadFn func(i int, off int64, buf, dest []byte, onFill func(int, bool, error)) (int, error)
-	newRead func() *fakeReader
+	blockFn        func(i int, off int64, p []byte) (int, error)
+	blockContextFn func(context.Context, string, int, int64, []byte) (int, error)
+	aheadFn        func(i int, off int64, buf, dest []byte, onFill func(int, bool, error)) (int, error)
+	newRead        func() *fakeReader
 
 	torrents  []native.TorrentStats
 	hashesCut int
@@ -80,6 +81,13 @@ func (f *fakeEngine) FetchBlock(hash string, fileID int, off int64, p []byte) (i
 	}
 	fillPattern(p, off)
 	return len(p), nil
+}
+
+func (f *fakeEngine) FetchBlockContext(ctx context.Context, hash string, fileID int, off int64, p []byte) (int, error) {
+	if f.blockContextFn != nil {
+		return f.blockContextFn(ctx, hash, fileID, off, p)
+	}
+	return f.FetchBlock(hash, fileID, off, p)
 }
 
 func (f *fakeEngine) FetchAhead(hash string, fileID int, off int64, buf, dest []byte, onFill func(int, bool, error)) (int, error) {
