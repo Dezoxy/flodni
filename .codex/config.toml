@@ -1,0 +1,7 @@
+[shell_environment_policy]
+inherit = "core"
+
+[shell_environment_policy.set]
+GATEGUARD_BASH_ROUTINE_DISABLED = "1"
+GATEGUARD_EXEMPT_GLOBS = "**/*.md,docs/**,**/docs/**,tests/**,**/tests/**,.context/**,/private/tmp/claude-*/**,/tmp/claude-*/**"
+ECC_SKIP_LLM_SUMMARY = "1"
