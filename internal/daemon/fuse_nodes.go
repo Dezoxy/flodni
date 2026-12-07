@@ -126,7 +126,8 @@ func fillAttrFromMetadata(m *vfs.Metadata, out *fuse.Attr) {
 // VirtualMkvRoot - nodo radice per file virtuali .mkv
 type VirtualMkvRoot struct {
 	fs.Inode
-	sourcePath string
+	sourcePath    string
+	subtitleMount *subtitleMount // fixed for this mount's kernel page cache
 }
 
 // Compile-time interface checks - verificano che implementiamo correttamente le interfacce
@@ -161,7 +162,7 @@ func (r *VirtualMkvRoot) Lookup(ctx context.Context, name string, out *fuse.Entr
 		if err == nil {
 			addFileToInodeMap(fullPath, meta.URL)
 			ino := getFileInodeFromMap(fullPath)
-			node := &VirtualMkvNode{vMeta: meta}
+			node := &VirtualMkvNode{vMeta: meta, subtitleMount: r.subtitleMount}
 			stable := fs.StableAttr{
 				Mode: syscall.S_IFREG,
 				Ino:  ino,
@@ -181,7 +182,7 @@ func (r *VirtualMkvRoot) Lookup(ctx context.Context, name string, out *fuse.Entr
 	}
 
 	if (st.Mode & syscall.S_IFMT) == syscall.S_IFDIR {
-		node := &VirtualDirNode{physicalPath: fullPath}
+		node := &VirtualDirNode{physicalPath: fullPath, subtitleMount: r.subtitleMount}
 		dirIno := getDirInodeFromMap(fullPath)
 		stable := fs.StableAttr{
 			Mode: syscall.S_IFDIR,
@@ -304,7 +305,8 @@ func (r *VirtualMkvRoot) Statfs(ctx context.Context, out *fuse.StatfsOut) syscal
 // VirtualDirNode - nodo per directory (movies, tv) con file .mkv virtuali
 type VirtualDirNode struct {
 	fs.Inode
-	physicalPath string // Path fisico della directory (es. /mnt/torrserver/movies)
+	physicalPath  string // Path fisico della directory (es. /mnt/torrserver/movies)
+	subtitleMount *subtitleMount
 }
 
 // Compile-time interface checks for VirtualDirNode
@@ -383,7 +385,7 @@ func (d *VirtualDirNode) Lookup(ctx context.Context, name string, out *fuse.Entr
 		if err == nil {
 			addFileToInodeMap(fullPath, meta.URL)
 			ino := getFileInodeFromMap(fullPath)
-			node := &VirtualMkvNode{vMeta: meta}
+			node := &VirtualMkvNode{vMeta: meta, subtitleMount: d.subtitleMount}
 			stable := fs.StableAttr{
 				Mode: syscall.S_IFREG,
 				Ino:  ino,
@@ -403,7 +405,7 @@ func (d *VirtualDirNode) Lookup(ctx context.Context, name string, out *fuse.Entr
 	}
 
 	if (st.Mode & syscall.S_IFMT) == syscall.S_IFDIR {
-		node := &VirtualDirNode{physicalPath: fullPath}
+		node := &VirtualDirNode{physicalPath: fullPath, subtitleMount: d.subtitleMount}
 		dirIno := getDirInodeFromMap(fullPath)
 		stable := fs.StableAttr{
 			Mode: syscall.S_IFDIR,
@@ -465,6 +467,7 @@ func forceCloseVirtualFile(fullPath string) {
 	app.activeHandles.Range(func(key, value interface{}) bool {
 		h := key.(*MkvHandle)
 		if h.path == fullPath {
+			h.cancelSubtitleView()
 			h.mu.Lock()
 			reader := h.nativeReader
 			h.mu.Unlock()
@@ -575,8 +578,9 @@ func (d *VirtualDirNode) Unlink(ctx context.Context, name string) syscall.Errno 
 // VirtualMkvNode - nodo per singolo file .mkv virtuale
 type VirtualMkvNode struct {
 	fs.Inode
-	vMeta *vfs.Metadata
-	wake  func(context.Context, string, int) error // per-node activation dependency; wired at Open after RED
+	vMeta         *vfs.Metadata
+	wake          func(context.Context, string, int) error // per-node activation dependency; wired at Open after RED
+	subtitleMount *subtitleMount
 }
 
 // Compile-time interface checks
@@ -760,6 +764,9 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 		lastActivityTime: now,       // Initialize activity tracking
 		hasWarmup:        headReady, // Eligibility for fast SSD probes
 		usesWarmup:       true,
+	}
+	if m := n.subtitleMount; m != nil {
+		h.subtitleView = newSubtitleView(m)
 	}
 	h.state.Store(stateWarmup) // Initial state; transitions to stateStreaming on seek/resume.
 

@@ -464,7 +464,7 @@ func TestStartupReportOptInSwitches(t *testing.T) {
 	prev := globalConfig.Load()
 	t.Cleanup(func() { globalConfig.Store(prev) })
 	for _, on := range []bool{false, true} {
-		globalConfig.Store(&config.Config{ScrapeOnFailure: on})
+		globalConfig.Store(&config.Config{ScrapeOnFailure: on, HideEmbeddedSubtitles: on})
 		b, err := json.Marshal(buildStartupReport(startupFacts{}))
 		if err != nil {
 			t.Fatal(err)
@@ -479,16 +479,18 @@ func TestStartupReportOptInSwitches(t *testing.T) {
 		if got.Schema != 1 {
 			t.Errorf("schema = %d, want 1", got.Schema)
 		}
-		if len(got.OptIn) != 7 {
-			t.Errorf("opt_in has %d entries, want 7: %s", len(got.OptIn), b)
+		if len(got.OptIn) != 8 {
+			t.Errorf("opt_in has %d entries, want 8: %s", len(got.OptIn), b)
 		}
-		v, ok := got.OptIn["scrape_on_failure"]
-		if !ok || v != on {
-			t.Errorf("opt_in.scrape_on_failure = %v (present %v), want %v: %s", v, ok, on, b)
-		}
-		want := fmt.Sprintf(`"scrape_on_failure":%v`, on)
-		if !strings.Contains(string(b), want) {
-			t.Errorf("report lacks %s: %s", want, b)
+		for _, key := range []string{"scrape_on_failure", "hide_embedded_subtitles"} {
+			v, ok := got.OptIn[key]
+			if !ok || v != on {
+				t.Errorf("opt_in.%s = %v (present %v), want %v: %s", key, v, ok, on, b)
+			}
+			want := fmt.Sprintf(`"%s":%v`, key, on)
+			if !strings.Contains(string(b), want) {
+				t.Errorf("report lacks %s: %s", want, b)
+			}
 		}
 	}
 }

@@ -1489,6 +1489,21 @@ anything. In order:
 "Short read-ahead chunks" stays where it is planned: "Upstream v1.14.5 and
 dev", step 4.
 
+## Embedded subtitle presentation
+
+**[FINISHED]** `hide_embedded_subtitles` is off by default and applies after
+a restart. Torrent-backed Matroska files in the mount present embedded
+subtitle tracks as opaque metadata, with the original file length, media
+blocks and offsets. The first read identifies the container and prepares
+the view before FUSE returns bytes. Flodni uses the Matroska seek index
+where possible and extends layout discovery for recordings that need a
+walk of the EBML element headers. That walk can fetch much of a torrent
+before playback and can be interrupted. Plex can re-analyze existing items
+whose parts all resolve to Flodni stubs and restore its stream list after
+rollback. The [operator guide](../README.md#hide-embedded-subtitles) covers
+metadata limits, Plex path and credential requirements, and progress
+reporting.
+
 ## Done
 
 - 2026-11-11, trim step 1: telemetry, the update check, the MCP server and

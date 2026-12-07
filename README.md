@@ -105,6 +105,105 @@ never affected. The pages stay valid because a file's inode number comes
 from its torrent file (hash and index), so a replacement release has another
 inode and its own cache.
 
+### Hide embedded subtitles
+
+Set `"hide_embedded_subtitles": true` in `config.json` or enable **Hide embedded
+subtitles** in the control panel. Save and restart Flodni. The default is
+`false`. The restart gives every reader and the kernel page cache the same
+view for the lifetime of the mount.
+
+In this view, Flodni presents embedded Matroska subtitle tracks as opaque
+metadata. This covers text and bitmap tracks regardless of audio language or
+release. File lengths, offsets, audio and video bytes, and media blocks stay
+intact. Subtitle payloads remain in their original blocks. The torrent and
+Flodni's caches retain the original bytes, and external subtitle files can
+still be used. Flodni identifies the actual container by its header. Other
+containers pass through byte for byte even if the stub ends in `.mkv`.
+
+The first read identifies the container, fetching its header if needed.
+Flodni projects each copy of Matroska `Tracks`. A known-size `Segment` can
+use its leading `SeekHead` to locate every copy, as required by the Matroska
+index format. Otherwise Flodni walks EBML element headers to find the copies,
+verify late indexed positions and locate the end of an unknown-size
+`Segment`. It skips size-declared `Clusters` by length and uses child headers
+to find the boundary of an unknown-size `Cluster`.
+
+If the initial probe needs an extended scan, the first read waits while
+Flodni follows these boundaries. This can fetch much of the torrent before
+playback, especially for recordings with many small blocks or distant
+metadata. Nearby headers in an unknown-size `Cluster` are read in windows
+of up to 16 KiB. Flodni logs the start and result of an extended scan.
+Canceling the read or stopping the mount can interrupt it, and each fetch
+has a timeout. Track and EBML header metadata retain a 1 MiB read budget and
+an element count limit. Flodni supports up to 16 concatenated Matroska
+documents. Malformed or unsupported metadata and failed fetches return
+`EIO`. A later read can retry a temporary fetch failure.
+
+Concurrent opens of the same resolved torrent file share the probe. The
+mount remembers up to 64 successful plans by torrent hash, file index and
+size, so Plex can reopen an analyzed recording without repeating the scan
+while its plan is retained. Shared plans use bytes from the resolved
+torrent file or its hash-keyed warmup cache. A replaced release gets its
+own plan.
+
+Extended scans also respect `refuse_unconfirmed_reads` when enabled and
+armed by a matched play webhook. Cached metadata and fetches inside the
+warmup windows remain available. Metadata fetched outside those windows
+counts toward the unconfirmed reader's margin. Once the margin is reached,
+a metadata cache miss outside the windows waits for a late play webhook
+under the normal reader-budget grace period. If the hold expires, the read
+returns `EIO` without an engine fetch.
+
+Plex may have saved an earlier list of embedded tracks. After mounting,
+Flodni can ask Plex to **Analyze** the affected movies and episodes one at
+a time. To enable automatic analysis, configure `plex.url`, `plex.token`
+and the relevant `plex.library_id` or `plex.tv_library_id`. Flodni shares
+these section IDs with its regular Plex refreshes after library additions
+and removals. To keep those refreshes disabled, leave the IDs at `0` and
+run Plex's per-item **Analyze** once for each affected item after the
+restart. The existing `FLODNI_PLEX_URL` and `FLODNI_PLEX_TOKEN` overrides
+also work. The mounted files must be readable by Plex.
+
+Flodni checks every part of every version against its own stubs and targets
+only items it can verify. Plex media identified as another container are
+skipped even when the path ends in `.mkv`. If Plex uses a different mount
+path, add its prefix to `plex_path_map`. For a separate library of symlinks,
+map its Plex prefix to the directory visible to Flodni and ensure each link
+resolves to its mount. Map or section changes take effect at restart.
+
+New analysis requests wait while Flodni has a webhook-confirmed play or
+Plex reports active work. The enabling pass requests analysis only for
+verified items whose Plex details still advertise embedded tracks. It then
+checks every ten seconds for up to two minutes for those tracks to disappear
+from Plex's catalogue. Missing stream details are retried and reported.
+
+Flodni records each attempt in `plex-subtitle-migration.jsonl` in its state
+directory before it sends the request. A restart resumes outstanding checks
+and preserves completed progress. A missing response leaves the attempt
+recorded and can be resolved if the expected change appears in Plex. A
+definitive authorization or rate-limit rejection pauses the pass for five
+minutes before retrying. In either direction, three consecutive ambiguous
+or unconfirmed verification attempts pause the pass for 30 minutes. This
+cooldown survives a restart. Look for `[Plex subtitles]` in the daemon log
+for verified outcomes, accepted requests awaiting proof, ambiguous
+submissions, and failures. For an item the pass missed or could not verify,
+use Plex's per-item **Analyze** after Flodni has mounted with the desired
+setting.
+
+To roll back, set `hide_embedded_subtitles` to `false` and restart Flodni.
+The mount serves the original streams again. Flodni first checks unchanged
+media with evidence of embedded tracks from the enabling pass. If Plex
+already reports the original count, Flodni records the item as restored.
+Otherwise, it requests analysis, waits 30 seconds before the first check,
+and polls for up to 140 seconds. A result is verified only when Plex reports
+at least the original observed embedded-track count.
+
+New, replaced, and other verified Flodni items with no such evidence follow
+with at least 30 seconds between requests. An item without embedded tracks
+in Plex's catalogue may already have been analyzed while the filter was on.
+Flodni reports successful responses for these items as accepted fallback
+requests. Check Plex's subtitle menu for an individual result.
+
 ### Scoped tokens (`auth_tokens_file`)
 
 One shared `api_token` opens every route. A tokens file gives each caller its
@@ -662,7 +761,7 @@ raises it.
 | `invalid_stubs` | Stubs that parse but declare a size out of range. |
 | `alarms` | Ids of the alarm conditions that fired, `[]` when none. |
 | `auth` | `mode` (`open`, `legacy_token` or `scoped`), `tokens` (count), `scopes` (the sorted union in use) and `jwt`; no name, hash or path. |
-| `opt_in` | The seven opt-in switches (`unconfirmed_readahead_clamp`, `attribute_fills_to_reader`, `redial_dropped_peer`, `engine_refill_v2`, `engine_cold_boost`, `tracker_tls_insecure`, `scrape_on_failure`), each `true` or `false`. |
+| `opt_in` | The eight opt-in switches (`unconfirmed_readahead_clamp`, `attribute_fills_to_reader`, `redial_dropped_peer`, `engine_refill_v2`, `engine_cold_boost`, `tracker_tls_insecure`, `scrape_on_failure`, `hide_embedded_subtitles`), each `true` or `false`. |
 
 Alarm ids: `config_parse_failed`, `config_paths_differ`, `settings_migrated`,
 `settings_corrupt`, `torrents_migrated` (a legacy `torrserver.db` was carried

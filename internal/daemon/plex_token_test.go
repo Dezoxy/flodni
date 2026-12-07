@@ -277,3 +277,17 @@ func TestPanelRequiresTheTokenWhenThePlexURLChanges(t *testing.T) {
 		t.Error("the panel must require the token field when the Plex URL changes, with a hint")
 	}
 }
+
+func TestPanelPostsExplicitZeroAndKeepsBlankPlexSectionIDs(t *testing.T) {
+	html := string(settingsHTML)
+	for _, want := range []string{
+		`const movieSection = parseInt(formData.get('plex_library_id'), 10);`,
+		`const tvSection = parseInt(formData.get('plex_tv_library_id'), 10);`,
+		`library_id: Number.isNaN(movieSection) ? (oldPlex.library_id ?? oldPlex.LibraryID ?? 0) : movieSection`,
+		`tv_library_id: Number.isNaN(tvSection) ? (oldPlex.tv_library_id ?? oldPlex.TVLibraryID ?? 0) : tvSection`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("the panel lacks explicit zero handling %q", want)
+		}
+	}
+}

@@ -324,6 +324,9 @@ type Config struct {
 	// MediaServerType is kept only so an old config.json still parses. Plex is the only
 	// media server; any value but "" or "plex" (Jellyfin was removed) logs a warning.
 	MediaServerType string `json:"media_server_type"`
+	// HideEmbeddedSubtitles exposes Matroska files without selectable embedded subtitles
+	// through FUSE. Off by default. Effective for the lifetime of the mount.
+	HideEmbeddedSubtitles bool `json:"hide_embedded_subtitles"`
 
 	// PumpOnOpen starts the read-ahead pump as soon as a file is opened (upstream's
 	// behaviour). Off, a file opened by a scanner (Plex, Sonarr/Radarr's ffprobe,
@@ -348,6 +351,7 @@ func (c *Config) OptInSwitches() map[string]bool {
 		"engine_cold_boost":           c.EngineColdBoost,
 		"tracker_tls_insecure":        c.TrackerTLSInsecure,
 		"scrape_on_failure":           c.ScrapeOnFailure,
+		"hide_embedded_subtitles":     c.HideEmbeddedSubtitles,
 	}
 }
 

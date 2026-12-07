@@ -92,6 +92,8 @@ type MkvHandle struct {
 
 	// The cache file this handle holds open, for quota eviction to skip (open_files.go).
 	openFile atomic.Pointer[openFileCount]
+
+	subtitleView *subtitleView // nil on mounts which expose the original bytes
 }
 
 // Compile-time interface checks for MkvHandle
@@ -108,13 +110,26 @@ func shortAwayFromEOF(n, want int, off, size int64) bool {
 // readInnerCall is a test seam: Read's short-read repair is driven by a fake in tests.
 var readInnerCall = (*MkvHandle).readInner
 
-// Read never hands the kernel a short read away from EOF. FUSE here runs on the kernel page
+// Read applies the mount's subtitle view only to the assembled FUSE output. Both normal
+// and repaired reads write into dest, which is independent of every underlying cache.
+func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	defer noteReadInFlight(h.path)()
+	res, errno := h.readRaw(fuseCtx, dest, off)
+	if errno != 0 || res == nil || h.subtitleView == nil || res.Size() == 0 {
+		return res, errno
+	}
+	if errno := h.presentSubtitleView(fuseCtx, dest[:res.Size()], off, subtitleSourceKey(res)); errno != 0 {
+		return nil, errno
+	}
+	return res, 0
+}
+
+// readRaw never hands the kernel a short read away from EOF. FUSE here runs on the kernel page
 // cache (no direct_io), and Linux zero-fills the tail of a short read and marks the page
 // uptodate — that region would then serve zeros for the life of the mount. Missing bytes are
 // refetched; if they still cannot be produced, EIO is returned, which the kernel does not
 // cache, so the read is retried instead of a hole being made permanent.
-func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
-	defer noteReadInFlight(h.path)()
+func (h *MkvHandle) readRaw(fuseCtx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	res, errno := readInnerCall(h, fuseCtx, dest, off)
 	if errno == errnoBudgetRefused || errno == errnoWakeRefused {
 		return nil, syscall.EIO // before the failure accounting below: not the swarm failing
@@ -132,6 +147,7 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (fuse.
 	// already gathered stay valid and only the tail needs filling.
 	fuseShortReadCount.Add(1)
 	deadline := time.Now().Add(shortReadRefillBudget)
+	source := subtitleSourceKey(res)
 
 	for attempt := 0; attempt < shortReadRefillAttempts && shortAwayFromEOF(total, len(dest), off, h.size); attempt++ {
 		if fuseCtx.Err() != nil {
@@ -154,6 +170,9 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (fuse.
 		if m == 0 {
 			break
 		}
+		if source.hash != "" && subtitleSourceKey(sub) != source {
+			source = subtitleFileKey{}
+		}
 		total += m
 	}
 
@@ -165,6 +184,9 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (fuse.
 	}
 
 	fuseShortReadRepaired.Add(1)
+	if source.hash != "" {
+		return subtitleSourceRead{fuse.ReadResultData(dest[:total]), source}, 0
+	}
 	return fuse.ReadResultData(dest[:total]), 0
 }
 
@@ -425,10 +447,10 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	// Serve warmup zone from SSD (up to 80MB with boundary chunk); stateWarmup gate skips SSD on resume/seek.
 	// A scan read takes it in any state: a probe that went to the tail and back to the head
 	// is still a probe (Dezoxy fork).
-	if h.usesWarmup && warmup.DiskWarmup != nil && h.hash != "" && (h.state.Load() == stateWarmup || isScanRead(h)) {
-		warmupCoverage := warmup.DiskWarmup.GetAvailableRange(h.hash, h.fileID)
-		if off < warmupCoverage {
-			n, _ := warmup.DiskWarmup.ReadAt(h.hash, h.fileID, dest, off)
+	if h.usesWarmup && warmup.DiskWarmup != nil && (h.state.Load() == stateWarmup || isScanRead(h)) {
+		source := h.subtitleTarget()
+		if source.hash != "" && off < warmup.DiskWarmup.GetAvailableRange(source.hash, source.fileID) {
+			n, _ := warmup.DiskWarmup.ReadAt(source.hash, source.fileID, dest, off)
 			if n > 0 {
 				timing.UsedCache = true
 				timing.BytesRead = n
@@ -442,7 +464,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 				h.lastTime = now
 				h.mu.Unlock()
 				ttffRead(h.path, srcWarmupHead, time.Since(now), n, off, stallRoleOf(h, probe))
-				return fuse.ReadResultData(dest[:n]), 0
+				return h.sourceReadResult(dest[:n], source), 0
 			}
 		}
 	}
@@ -454,7 +476,8 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	// 2026-08-06). ReadTail is range-safe: returns (0,nil) when the tail file's coverage
 	// doesn't include the offset.
 	if h.usesWarmup && warmup.DiskWarmup != nil && shouldServeTailFromSSD(off, h.size, warmup.TailWarmupSize) {
-		n, _ := warmup.DiskWarmup.ReadTail(h.hash, h.fileID, dest, off, h.size)
+		source := h.subtitleTarget()
+		n, _ := warmup.DiskWarmup.ReadTail(source.hash, source.fileID, dest, off, source.size)
 		if n > 0 {
 			timing.UsedCache = true
 			timing.BytesRead = n
@@ -462,18 +485,18 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			h.lastLen, h.lastTime = n, now
 			h.mu.Unlock()
 			ttffRead(h.path, srcWarmupTail, time.Since(now), n, off, stallRoleOf(h, probe))
-			return fuse.ReadResultData(dest[:n]), 0
+			return h.sourceReadResult(dest[:n], source), 0
 		}
 
 		// On SSD tail miss, use stateless FetchBlock to preserve head pump.
-		nFetch, err := nativeBridge.FetchBlock(h.hash, h.fileID, off, dest)
+		nFetch, err := nativeBridge.FetchBlock(source.hash, source.fileID, off, dest)
 		if err == nil && nFetch > 0 {
 			if h.usesWarmup && warmup.DiskWarmup != nil {
-				warmup.DiskWarmup.WriteTail(h.hash, h.fileID, dest[:nFetch], off, h.size)
+				warmup.DiskWarmup.WriteTail(source.hash, source.fileID, dest[:nFetch], off, source.size)
 				// The tail pieces are in memory now: complete the window so the next scan of
 				// this file never reaches the swarm (index cache, Dezoxy fork).
 				if gc().WarmupDir != "" && isScanRead(h) {
-					warmup.DiskWarmup.EnsureTail(h.hash, h.fileID, h.size)
+					warmup.DiskWarmup.EnsureTail(source.hash, source.fileID, source.size)
 				}
 			}
 
@@ -483,7 +506,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			h.lastLen, h.lastTime = nFetch, now
 			h.mu.Unlock()
 			ttffRead(h.path, srcFetchBlock, time.Since(now), nFetch, off, stallRoleOf(h, probe))
-			return fuse.ReadResultData(dest[:nFetch]), 0
+			return h.sourceReadResult(dest[:nFetch], source), 0
 		}
 	}
 	end := off + int64(len(dest)) - 1
@@ -713,6 +736,7 @@ pumpSlotResolved:
 	// FALLBACK: Data Fetch with V265 Retry
 	// If cache miss, use FetchAhead. Retry up to 3 times if torrent not ready (async Wake).
 	var n int
+	var fetchSource subtitleFileKey
 
 	// releaseFlight is set when this read leads the singleflight below. The read-ahead window
 	// keeps filling after this function returns, so the flight is released from the fill's
@@ -821,6 +845,7 @@ pumpSlotResolved:
 		fetchStart := time.Now()
 
 		for attempt := 0; attempt < 3; attempt++ {
+			fetchSource = h.subtitleTarget()
 			bufPtr := readBufferPool.Get().(*[]byte)
 
 			limit := fetchSize
@@ -832,7 +857,7 @@ pumpSlotResolved:
 			// The window keeps filling after this read returns. Re-cache on every step so the
 			// reads queued behind this one find their bytes as they land instead of waiting for
 			// the whole window; the buffer goes back to the pool only once the fill is done.
-			nFetch, err := nativeBridge.FetchAhead(h.hash, h.fileID, off, buf, dest[:target],
+			nFetch, err := nativeBridge.FetchAhead(fetchSource.hash, fetchSource.fileID, off, buf, dest[:target],
 				func(total int, done bool, _ error) {
 					if total > 0 && !probe {
 						raCache.Put(h.path, off, off+int64(total)-1, buf[:total])
@@ -953,7 +978,7 @@ DATA_READY:
 			}
 		}
 
-		return fuse.ReadResultData(dest[:n]), 0
+		return h.sourceReadResult(dest[:n], fetchSource), 0
 	}
 
 	return fuse.ReadResultData(dest[:0]), 0
@@ -997,6 +1022,7 @@ func (h *MkvHandle) Release(fuseCtx context.Context) syscall.Errno {
 	if !h.released.CompareAndSwap(false, true) {
 		return 0
 	}
+	h.cancelSubtitleView()
 	ttffReleaseClose(h.path)
 	logger.Info(fmt.Sprintf("=== RELEASE VIRTUAL === path=%s", h.path), "path", h.path)
 	return h.releaseResources()

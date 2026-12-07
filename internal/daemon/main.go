@@ -863,7 +863,10 @@ func Run() {
 	}()
 
 	// Crea root node virtuale
-	rootData := &VirtualMkvRoot{sourcePath: source}
+	rootData := &VirtualMkvRoot{sourcePath: source, subtitleMount: newSubtitleMount(gc().HideEmbeddedSubtitles, backgroundStopChan)}
+	if rootData.subtitleMount != nil {
+		defer rootData.subtitleMount.cancel()
+	}
 
 	if w := fuseTTLWarning(gc()); w != "" {
 		logger.Warn(w)
@@ -876,6 +879,7 @@ func Run() {
 
 	flog.Printf(logger, fuseMountedFmt, mount)
 	app.startup.markMounted(mount)
+	startSubtitleMigration(gc(), GetStateDir(), source, mount, rootData.subtitleMount != nil, backgroundStopChan, logger)
 	go observeMountBDI(mount)
 
 	go ttffCleanupLoop()

@@ -68,7 +68,11 @@ func readMetadataFromFile(path string, limits SizeLimits) (*FileMetadata, error)
 	if err != nil {
 		return nil, fmt.Errorf("read file: %w", err)
 	}
+	return ParseMetadata(data, info, path, limits)
+}
 
+// ParseMetadata validates stub data already read by a caller from an opened file.
+func ParseMetadata(data []byte, info os.FileInfo, path string, limits SizeLimits) (*FileMetadata, error) {
 	content := string(data)
 	trimmed := strings.TrimSpace(content)
 
