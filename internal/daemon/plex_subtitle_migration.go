@@ -77,6 +77,10 @@ func newSubtitleMigration(cfg *config.Config, state, source, mount string, hide 
 // value latched by that mount. Saving config alone cannot switch the migration
 // direction while the old mount still presents the opposite bytes.
 func startSubtitleMigration(cfg *config.Config, state, source, mount string, hide bool, stop <-chan struct{}, log *slog.Logger) {
+	if cfg.PausePlexSubtitleMigration {
+		log.Info("[Plex subtitles] automatic migration paused by config")
+		return
+	}
 	m := newSubtitleMigration(cfg, state, source, mount, hide, log)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

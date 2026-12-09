@@ -19,8 +19,129 @@ import (
 	"testing"
 	"time"
 
+	"flodni/internal/catalog/mediaserver"
 	"flodni/internal/config"
+	"flodni/internal/library"
 )
+
+func TestStartSubtitleMigrationPauseConfig(t *testing.T) {
+	for _, prefix := range []string{"FLODNI_", "TIRAMISU_", "GOSTREAM_", ""} {
+		t.Setenv(prefix+"PLEX_URL", "")
+		t.Setenv(prefix+"PLEX_TOKEN", "")
+	}
+	for _, tt := range []struct {
+		name        string
+		hide, pause bool
+	}{
+		{name: "default runs", hide: true},
+		{name: "pause hiding", hide: true, pause: true},
+		{name: "pause restoring", pause: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			journal := filepath.Join(root, "plex-subtitle-migration.jsonl")
+			before := fmt.Appendf(nil, "{\"version\":1,\"hide\":%t}\n"+
+				"{\"key\":42,\"state\":\"intent\",\"baseline\":2}\n"+
+				"{\"key\":42,\"state\":\"submitted\"}\n", !tt.hide)
+			if tt.pause {
+				if err := os.WriteFile(journal, before, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var migrationRequests, refreshRequests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/library/sections/1/refresh":
+					refreshRequests.Add(1)
+					w.WriteHeader(http.StatusOK)
+				case "/identity":
+					migrationRequests.Add(1)
+					_, _ = io.WriteString(w, `<MediaContainer machineIdentifier="fixture-server"/>`)
+				case "/library/sections/1/all":
+					migrationRequests.Add(1)
+					_, _ = io.WriteString(w, `<MediaContainer size="0" totalSize="0"/>`)
+				default:
+					migrationRequests.Add(1)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			pause := ""
+			if tt.pause {
+				pause = `"pause_plex_subtitle_migration":true,`
+			}
+			body := fmt.Appendf(nil, `{%s"hide_embedded_subtitles":%t,"plex":{"url":%q,"token":"fixture-token","library_id":1}}`,
+				pause, tt.hide, srv.URL)
+			configPath := filepath.Join(root, "config.json")
+			if err := os.WriteFile(configPath, body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("MKV_PROXY_CONFIG_PATH", configPath)
+			cfg := loadCfg(t)
+			if cfg.Plex.URL != srv.URL || cfg.Plex.Token != "fixture-token" {
+				t.Fatal("Plex environment overrides replaced the test server configuration")
+			}
+
+			var paused, complete atomic.Bool
+			log := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{
+				ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
+					if attr.Key == slog.MessageKey {
+						switch attr.Value.String() {
+						case "[Plex subtitles] automatic migration paused by config":
+							paused.Store(true)
+						case "[Plex subtitles] migration pass complete":
+							complete.Store(true)
+						}
+					}
+					return attr
+				},
+			}))
+			stop := make(chan struct{})
+			defer close(stop)
+			mount := newSubtitleMount(cfg.HideEmbeddedSubtitles, stop)
+			if (mount != nil) != tt.hide {
+				t.Fatalf("subtitle mount active = %t, want %t", mount != nil, tt.hide)
+			}
+			startSubtitleMigration(&cfg, root, root, root, mount != nil, stop, log)
+
+			if !tt.pause {
+				waitUntil(t, "the default startup migration to complete", complete.Load)
+				if migrationRequests.Load() == 0 {
+					t.Fatal("the default startup migration made no Plex requests")
+				}
+				return
+			}
+			if !paused.Load() {
+				t.Fatal("startup did not report that the migration was paused")
+			}
+
+			stub := filepath.Join(root, "movie.mkv")
+			// A legacy stub without a torrent ID still triggers the section refresh.
+			if err := os.WriteFile(stub, []byte("http://127.0.0.1:8090/legacy"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			manager := library.New(library.Config{
+				MoviesDir: root, MovieSection: cfg.Plex.LibraryID, RefreshDelay: time.Millisecond, Logger: log,
+				MediaServer: mediaserver.New(cfg.Plex.URL, cfg.Plex.Token),
+			})
+			if _, err := manager.Remove(t.Context(), library.RemoveRequest{Path: stub}); err != nil {
+				t.Fatalf("remove movie: %v", err)
+			}
+			waitUntil(t, "a regular Plex refresh after removal", func() bool { return refreshRequests.Load() > 0 })
+			if got := migrationRequests.Load(); got != 0 {
+				t.Errorf("paused migration made %d Plex requests", got)
+			}
+			if after, err := os.ReadFile(journal); err != nil || string(after) != string(before) {
+				t.Errorf("paused migration changed the journal: %s (%v)", after, err)
+			}
+			if _, err := os.Stat(journal + ".lock"); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("paused migration should not open a journal lock file: %v", err)
+			}
+		})
+	}
+}
 
 func TestSubtitleMigrationRecognizesOnlyProvenMountPaths(t *testing.T) {
 	root := t.TempDir()

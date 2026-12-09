@@ -48,6 +48,7 @@
   "tracker_scrape_pace_ms": 1000,
   "scrape_on_failure": false,
   "hide_embedded_subtitles": false,
+  "pause_plex_subtitle_migration": false,
   "plex_path_map": {},
   "plex": {
     "url": "http://127.0.0.1:32400",
