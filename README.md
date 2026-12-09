@@ -178,17 +178,26 @@ checks every ten seconds for up to two minutes for those tracks to disappear
 from Plex's catalogue. Missing stream details are retried and reported.
 
 Flodni records each attempt in `plex-subtitle-migration.jsonl` in its state
-directory before it sends the request. A restart resumes outstanding checks
-and preserves completed progress. A missing response leaves the attempt
-recorded and can be resolved if the expected change appears in Plex. A
-definitive authorization or rate-limit rejection pauses the pass for five
-minutes before retrying. In either direction, three consecutive ambiguous
-or unconfirmed verification attempts pause the pass for 30 minutes. This
-cooldown survives a restart. Look for `[Plex subtitles]` in the daemon log
+directory before it sends the request. With automatic migration enabled,
+a restart resumes outstanding checks and preserves completed progress.
+A missing response leaves the attempt recorded and can be resolved if
+the expected change appears in Plex. A definitive authorization or
+rate-limit rejection pauses the pass for five minutes before retrying.
+In either direction, three consecutive ambiguous or unconfirmed
+verification attempts pause the pass for 30 minutes. This cooldown
+survives a restart. Look for `[Plex subtitles]` in the daemon log
 for verified outcomes, accepted requests awaiting proof, ambiguous
 submissions, and failures. For an item the pass missed or could not verify,
 use Plex's per-item **Analyze** after Flodni has mounted with the desired
 setting.
+
+Save any pending control panel edits before changing `config.json`.
+To pause the automatic Analyze pass in either direction, set
+`"pause_plex_subtitle_migration": true` in `config.json` and restart Flodni
+when idle. Flodni continues to serve the configured subtitle view, refresh
+Plex after library changes, and retain the migration journal. Plex may
+finish Analyze requests it already accepted. Set the pause switch back to
+`false` (the default) and restart when idle to resume.
 
 To roll back, set `hide_embedded_subtitles` to `false` and restart Flodni.
 The mount serves the original streams again. Flodni first checks unchanged
@@ -761,7 +770,7 @@ raises it.
 | `invalid_stubs` | Stubs that parse but declare a size out of range. |
 | `alarms` | Ids of the alarm conditions that fired, `[]` when none. |
 | `auth` | `mode` (`open`, `legacy_token` or `scoped`), `tokens` (count), `scopes` (the sorted union in use) and `jwt`; no name, hash or path. |
-| `opt_in` | The eight opt-in switches (`unconfirmed_readahead_clamp`, `attribute_fills_to_reader`, `redial_dropped_peer`, `engine_refill_v2`, `engine_cold_boost`, `tracker_tls_insecure`, `scrape_on_failure`, `hide_embedded_subtitles`), each `true` or `false`. |
+| `opt_in` | The nine opt-in switches (`unconfirmed_readahead_clamp`, `attribute_fills_to_reader`, `redial_dropped_peer`, `engine_refill_v2`, `engine_cold_boost`, `tracker_tls_insecure`, `scrape_on_failure`, `hide_embedded_subtitles`, `pause_plex_subtitle_migration`), each `true` or `false`. |
 
 Alarm ids: `config_parse_failed`, `config_paths_differ`, `settings_migrated`,
 `settings_corrupt`, `torrents_migrated` (a legacy `torrserver.db` was carried

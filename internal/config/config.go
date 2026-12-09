@@ -327,6 +327,9 @@ type Config struct {
 	// HideEmbeddedSubtitles exposes Matroska files without selectable embedded subtitles
 	// through FUSE. Off by default. Effective for the lifetime of the mount.
 	HideEmbeddedSubtitles bool `json:"hide_embedded_subtitles"`
+	// PausePlexSubtitleMigration skips the automatic Analyze pass in either
+	// direction. Off by default. Read at startup.
+	PausePlexSubtitleMigration bool `json:"pause_plex_subtitle_migration"`
 
 	// PumpOnOpen starts the read-ahead pump as soon as a file is opened (upstream's
 	// behaviour). Off, a file opened by a scanner (Plex, Sonarr/Radarr's ffprobe,
@@ -344,14 +347,15 @@ type Config struct {
 // switch is added here.
 func (c *Config) OptInSwitches() map[string]bool {
 	return map[string]bool{
-		"unconfirmed_readahead_clamp": c.UnconfirmedReadaheadClamp,
-		"attribute_fills_to_reader":   c.AttributeFillsToReader,
-		"redial_dropped_peer":         c.RedialDroppedPeer,
-		"engine_refill_v2":            c.EngineRefillV2,
-		"engine_cold_boost":           c.EngineColdBoost,
-		"tracker_tls_insecure":        c.TrackerTLSInsecure,
-		"scrape_on_failure":           c.ScrapeOnFailure,
-		"hide_embedded_subtitles":     c.HideEmbeddedSubtitles,
+		"unconfirmed_readahead_clamp":   c.UnconfirmedReadaheadClamp,
+		"attribute_fills_to_reader":     c.AttributeFillsToReader,
+		"redial_dropped_peer":           c.RedialDroppedPeer,
+		"engine_refill_v2":              c.EngineRefillV2,
+		"engine_cold_boost":             c.EngineColdBoost,
+		"tracker_tls_insecure":          c.TrackerTLSInsecure,
+		"scrape_on_failure":             c.ScrapeOnFailure,
+		"hide_embedded_subtitles":       c.HideEmbeddedSubtitles,
+		"pause_plex_subtitle_migration": c.PausePlexSubtitleMigration,
 	}
 }
 
