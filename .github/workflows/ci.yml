@@ -29,21 +29,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install pinned Cosign and GitHub CLI
-        run: |
-          cd "$RUNNER_TEMP"
-          curl -fsSLo cosign https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
-          curl -fsSLo gh.tar.gz https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_linux_amd64.tar.gz
-          sha256sum -c <<'CHECKSUMS'
-          318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  cosign
-          1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d  gh.tar.gz
-          CHECKSUMS
-          chmod +x cosign
-          tar -xzf gh.tar.gz gh_2.106.1_linux_amd64/bin/gh
-          printf '%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP/gh_2.106.1_linux_amd64/bin" >> "$GITHUB_PATH"
-
       - name: Build and push the scratch image by digest
-        id: image
+        id: push
         run: |
           docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
             --build-arg SOURCE_DATE_EPOCH=0 --metadata-file "$RUNNER_TEMP/image.json" \
@@ -56,11 +43,44 @@ jobs:
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
           printf 'Probe image %s@%s\n' "$IMAGE" "$digest"
 
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        env:
+          # renovate: datasource=github-releases depName=sigstore/cosign
+          COSIGN_VERSION: v3.1.6
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Install ORAS
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          token: ''
+
+      - name: Install GitHub CLI with Rekor v2 support
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # renovate: datasource=github-releases depName=cli/cli extractVersion=^v(?<version>.+)$
+          GH_VERSION: "2.106.1"
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          release="gh_${GH_VERSION}_linux_amd64"
+          curl --retry 3 -fsSLo "$release.tar.gz" "https://github.com/cli/cli/releases/download/v${GH_VERSION}/$release.tar.gz"
+          gh release verify-asset "v${GH_VERSION}" "$release.tar.gz" --repo cli/cli
+          tar -xzf "$release.tar.gz" "$release/bin/gh"
+          printf '%s\n' "$RUNNER_TEMP/$release/bin" >> "$GITHUB_PATH"
+
       - name: Sign SLSA provenance with Rekor v2
         env:
-          DIGEST: ${{ steps.image.outputs.digest }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
-          cosign version
+          set -euo pipefail
+          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)
+          if [ "$visibility" != public ]; then
+            echo '::error::Public Sigstore signing requires a public repository'
+            exit 1
+          fi
           cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
           # Match the GitHub Actions provenance predicate for this non-reusable workflow.
           workflow_path=${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY"/}
@@ -101,29 +121,61 @@ jobs:
             and any(.verificationMaterial.timestampVerificationData.rfc3161Timestamps[]?; .signedTimestamp != null)' \
             "$RUNNER_TEMP/bundle.json"
 
-      - name: Register the attestation with GitHub
+      - name: Publish the provenance bundle
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
-          jq '{bundle: .}' "$RUNNER_TEMP/bundle.json" |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          media_type=$(jq -er '.mediaType' bundle.json)
+          oras attach --artifact-type "$media_type" \
+            --annotation dev.sigstore.bundle.content=dsse-envelope \
+            --annotation dev.sigstore.bundle.predicateType=https://slsa.dev/provenance/v1 \
+            "$IMAGE@$DIGEST" "bundle.json:$media_type"
+          jq '{bundle: .}' bundle.json |
             gh api "repos/$GITHUB_REPOSITORY/attestations" --method POST --input - --jq .id
 
-      - name: Verify the registry image and its GitHub attestation
+      - name: Verify published provenance
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DIGEST: ${{ steps.image.outputs.digest }}
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
-          gh version
-          gh attestation verify "oci://$IMAGE@$DIGEST" --repo Dezoxy/flodni \
-            --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" \
-            --signer-workflow Dezoxy/flodni/.github/workflows/ci.yml \
-            --format json > "$RUNNER_TEMP/verified.json"
-          jq -e --arg name "$IMAGE" --arg digest "${DIGEST#sha256:}" '
-            .[]
-            | select(any(.verificationResult.statement.subject[]?;
-                .name == $name and .digest.sha256 == $digest))
-            | select(any(.verificationResult.verifiedTimestamps[]?; .type == "TimestampAuthority"))
-            | .attestation.bundle.verificationMaterial.tlogEntries[]
-            | select(.kindVersion.kind == "hashedrekord" and .kindVersion.version == "0.0.2")
-            | {kindVersion, logIndex, checkpoint: (.inclusionProof.checkpoint.envelope | split("\n")[0])}
-          ' "$RUNNER_TEMP/verified.json"
+          set -euo pipefail
+          signature=$(jq -er '.dsseEnvelope.signatures[0].sig | select(type == "string" and length > 0)' "$RUNNER_TEMP/bundle.json")
+          verify_provenance() {
+            gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+              --format json "$@" |
+              jq -e --arg name "$IMAGE" --arg digest "${DIGEST#sha256:}" --arg signature "$signature" '
+                .[]
+                | select(any(.attestation.bundle.dsseEnvelope.signatures[]?; .sig == $signature))
+                | select(any(.verificationResult.statement.subject[]?;
+                    .name == $name and .digest.sha256 == $digest))
+                | select(any(.verificationResult.verifiedTimestamps[]?; .type == "TimestampAuthority"))
+                | .attestation.bundle.verificationMaterial.tlogEntries[]?
+                | select(.kindVersion.kind == "hashedrekord" and .kindVersion.version == "0.0.2")
+                | select(.inclusionProof.checkpoint.envelope | type == "string" and length > 0)
+                | {kindVersion, logIndex, checkpoint: (.inclusionProof.checkpoint.envelope | split("\n")[0])}
+              '
+          }
+          verify_provenance
+          verify_provenance --bundle-from-oci
+
+      - name: Tag the verified digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAGS: ghcr.io/dezoxy/flodni-rekor-v2-probe:verified-${{ github.sha }}
+          PROBE_TAG: verified-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          GITHUB_REF_NAME=$PROBE_TAG
+          args=()
+          while IFS= read -r tag; do [ -n "$tag" ] && args+=(-t "$tag"); done <<< "$TAGS"
+          docker buildx imagetools create --prefer-index=false "${args[@]}" "$IMAGE@$DIGEST"
+          published_digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:$GITHUB_REF_NAME")
+          if [ "$published_digest" != "$DIGEST" ]; then
+            echo "::error::Image tag $GITHUB_REF_NAME points to $published_digest, expected $DIGEST"
+            exit 1
+          fi
