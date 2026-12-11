@@ -153,6 +153,90 @@ func TestOverwriteAccounting(t *testing.T) {
 	}
 }
 
+func TestPutShortChunkUsesExactCapacity(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		base   int64
+		size   int
+		seeded bool
+	}{
+		{"empty pool", testBase, testBase/2 - 1, false},
+		{"seeded pool", testBase, testBase/2 - 1, true},
+		{"default base", 0, 100, false},
+		{"odd base", testBase + 1, testBase / 2, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newTestCache(t, 1<<20)
+			c.cfg.Base = func() int64 { return tt.base }
+			if tt.seeded {
+				c.Put("seed", 0, testBase-1, pattern(testBase, 1))
+				c.Drop("seed", 0, testBase)
+				if len(c.pool) != 1 {
+					t.Fatal("full-size setup chunk did not seed the pool")
+				}
+			}
+			pooled := len(c.pool)
+			const path = "short"
+			end := int64(tt.size - 1)
+			// Use an adaptive chunk size so the threshold is checked against the base.
+			c.SetPieceLen(path, 300)
+			data := pattern(tt.size, 2)
+			c.Put(path, 0, end, data)
+			clear(data)
+
+			if got := cap(c.getShard(path).buffers[c.chunkKey(path, 0)].data); got != tt.size {
+				t.Errorf("stored capacity = %d, want %d", got, tt.size)
+			}
+			if got := len(c.pool); got != pooled {
+				t.Errorf("pool size after Put = %d, want %d", got, pooled)
+			}
+			if got := c.Get(path, 0, end); !bytes.Equal(got, pattern(tt.size, 2)) {
+				t.Error("cached bytes changed when the input was cleared")
+			}
+			if used, _, entries := c.Stats(); used != int64(tt.size) || entries != 1 {
+				t.Errorf("Stats = (%d bytes, %d entries), want (%d, 1)", used, entries, tt.size)
+			}
+			c.Drop(path, 0, end+1)
+			if got := len(c.pool); got != pooled {
+				t.Errorf("pool size after Drop = %d, want %d", got, pooled)
+			}
+		})
+	}
+}
+
+func TestPutPoolableChunksReuseBuffer(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		pieceLen int64
+		size     int
+	}{
+		{"exactly half the base", 0, testBase / 2},
+		{"adaptive chunk", 300, 900},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newTestCache(t, 1<<20)
+			const path = "poolable"
+			c.SetPieceLen(path, tt.pieceLen)
+			end := int64(tt.size - 1)
+			c.Put(path, 0, end, pattern(tt.size, 1))
+			key := c.chunkKey(path, 0)
+			shard := c.getShard(path)
+			first := shard.buffers[key].data
+			if got := cap(first); got != testBase {
+				t.Fatalf("stored capacity = %d, want pool capacity %d", got, testBase)
+			}
+			c.Drop(path, 0, end+1)
+			if got := len(c.pool); got != 1 {
+				t.Fatalf("pool size after Drop = %d, want 1", got)
+			}
+			c.Put(path, 0, end, pattern(tt.size, 2))
+			if got := shard.buffers[key].data; &got[0] != &first[0] {
+				t.Error("Put did not reuse the recycled buffer")
+			}
+		})
+	}
+}
+
 func TestPieceLenChunkSize(t *testing.T) {
 	c := newTestCache(t, 1<<20)
 	tests := []struct {
