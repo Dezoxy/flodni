@@ -382,7 +382,7 @@ func (c *Cache) Put(p string, start, end int64, d []byte) {
 			if int64(cap(buf)) >= dataSize {
 				dataCopy = buf[:dataSize]
 			} else {
-				// The buffer may predate a base increase. Let GC take it.
+				// Let GC reclaim a buffer too small for this write.
 				dataCopy = allocChunk(dataSize, poolCap)
 			}
 		default:
@@ -511,9 +511,9 @@ func (c *Cache) removeLocked(s *raShard, key string, b *raBuffer) {
 }
 
 // Drop removes every chunk of path that overlaps [off, end) and reports how many and how many
-// bytes. The range is half-open: a chunk ending at off or starting at end stays. A chunk
-// leaves like any evicted one (removeLocked: the shard and global byte counts, and the buffer
-// back to the pool), so the accounting stays exact. All chunks of a path live in one shard.
+// bytes. The range is half-open: a chunk ending at off or starting at end stays.
+// removeLocked updates the shard and global byte counts and recycles eligible buffers.
+// All chunks of a path live in one shard.
 // Used when bytes that were cached before their piece was hashed turn out to be bad; the pump
 // and the reads fill the range again from the engine.
 func (c *Cache) Drop(path string, off, end int64) (chunks int, bytes int64) {
