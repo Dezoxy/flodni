@@ -1,506 +1,119 @@
-# CI for Flodni: test every change, publish images only from release tags.
-name: CI
+name: Disposable Rekor v2 probe
 
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
-    branches: [main]
+    branches:
+      - test/rekor-v2-disposable-125
 
-permissions:
-  contents: read
-
-concurrency:
-  group: ci-${{ github.ref }}
-  # Never cancel a tag build halfway through publishing
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
-
-env:
-  IMAGE: ghcr.io/dezoxy/flodni
+permissions: {}
 
 jobs:
-  # Docs-only pull requests skip the Go build, the image and the end-to-end jobs. A
-  # workflow-level path filter would leave those required checks unreported and block the
-  # pull request; a job skipped by its `if` reports as passed. The filter fails open: any
-  # event but a pull request, a failed lookup or a failed job here runs everything
-  # (`!= 'false'` is true for an empty output). docs.yml checks the docs on every change.
-  changes:
-    name: Changed paths
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    outputs:
-      code: ${{ steps.filter.outputs.code }}
-    steps:
-      # The file list comes from the event's own SHAs, not the live pull request: no API
-      # cap, no race with a later push, and --no-renames lists both sides of a rename.
-      # blob:none fetches history and trees only.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request'
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          filter: blob:none
-          persist-credentials: false
-      - name: Code or docs only
-        id: filter
-        env:
-          EVENT: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          code=true
-          if [ "$EVENT" = "pull_request" ] &&
-            files=$(git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA") &&
-            [ -n "$files" ] &&
-            ! printf '%s\n' "$files" | grep -qvE '^docs/|\.md$'; then
-            code=false
-          fi
-          echo "docs only: $([ "$code" = false ] && echo yes || echo no)"
-          echo "code=$code" >> "$GITHUB_OUTPUT"
-
-  build-test:
-    name: Build and test
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    # The image's own build stage: the same Go and Debian packages as docker/Dockerfile,
-    # and no dependency on the runner's Ubuntu mirror, which failed to resolve for hours.
-    container:
-      image: golang:1.27-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: FUSE headers for the cgo build
-        run: |
-          apt-get update -o Acquire::Retries=3
-          apt-get install -y --no-install-recommends -o Acquire::Retries=3 libfuse3-dev pkg-config
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      # The vendored anacrolix fork keeps its own project's formatting.
-      - name: Check formatting
-        run: |
-          set -eu
-          unformatted=$(gofmt -l . | grep -v '^internal/anacrolix-torrent/' || true)
-          if [ -n "$unformatted" ]; then
-            echo "::error::these files are not gofmt clean:"
-            echo "$unformatted"
-            exit 1
-          fi
-      - run: go build ./...
-      - name: Vet
-        run: go list ./... | grep -v 'internal/anacrolix-torrent' | xargs -r go vet
-      - name: Unchecked errors
-        run: make errcheck
-      - name: Check the module files are tidy
-        run: go mod tidy -diff
-      # Say how many test files ran: the suite is still small.
-      - name: Test
-        run: |
-          set -eu
-          count=$(find . -name '*_test.go' -not -path './.git/*' -not -path './internal/anacrolix-torrent/*' | wc -l | tr -d ' ')
-          echo "### Tests: $count test file(s) outside the vendored engine" >> "$GITHUB_STEP_SUMMARY"
-          go list ./... | grep -v 'internal/anacrolix-torrent' | xargs -r go test -race -count=1
-      # The vendored engine is its own module, so ./... above never reaches it. Its
-      # private-torrent guards pin CLAUDE.md hard rule 3, its malformed-input tests pin the
-      # refusal of bad peer, tracker and webseed input.
-      - name: Engine private-torrent, request-server and malformed-input tests
-        working-directory: internal/anacrolix-torrent
-        run: |
-          go test -race -count=1 -run 'Private|PeerRequestServer|PeerWake|ProcessCounters|Malformed|RefillV2|RefillFlagOff|ForgetPartial|CompletePieces|Forced|AnnounceTracked' .
-          go test -race -count=1 -run 'Malformed|MinInterval' ./tracker/http ./webseed
-          go test -race -count=1 -run DecodeDepth ./bencode
-
-  workflow-lint:
-    name: Workflow lint (actionlint, zizmor)
-    runs-on: ubuntu-latest
+  probe:
+    if: github.repository == 'Dezoxy/flodni' && github.ref == 'refs/heads/test/rekor-v2-disposable-125'
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: actionlint
-        run: |
-          docker run --rm -v "$PWD:/repo" --workdir /repo \
-            rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
-      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
-        with:
-          # No version input: the default reads a hash-locked file inside the pinned action,
-          # so zizmor moves with the action's SHA. A version newer than the action has no lock.
-          advanced-security: false # fail this job on findings instead of only uploading them
-
-  dependency-scan:
-    name: Dependency scan (Trivy)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
     permissions:
-      contents: read
-      security-events: write # upload results to the Security tab
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/dezoxy/flodni-rekor-v2-probe
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Report HIGH and CRITICAL to code scanning
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln
-          severity: HIGH,CRITICAL
-          format: sarif
-          output: trivy-fs.sarif
-      - name: Upload to code scanning
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
-        with:
-          sarif_file: trivy-fs.sarif
-          category: trivy-dependencies
-      # The vendored engine's own go.mod lists modules the main build never links (in Nov 2026,
-      # grpc v1.56.3: "main module does not need module google.golang.org/grpc"). It is still
-      # reported above; the image scan of the compiled binary is the gate for what ships.
-      - name: Fail on fixable CRITICAL
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln
-          severity: CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
-          skip-dirs: internal/anacrolix-torrent
-          skip-setup-trivy: true
-
-  dependency-review:
-    name: Dependency review
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
-        with:
-          fail-on-severity: high
-
-  image-build:
-    name: Image build
-    # Image and end-to-end jobs run on pull requests and release tags only. A push to
-    # main is a squash of a pull request whose identical tree already passed them (the
-    # merge flow checks the tree), and a release tag runs them again before publishing.
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')) }}
-    # Builds the code under test with no write permission and no secret, beside the checks.
-    # The end-to-end matrix starts as soon as the images are saved here; the smoke test and
-    # the scan (job "image") run beside it on the same images.
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: docker/Dockerfile
-          platforms: linux/amd64
-          load: true
-          tags: flodni:ci
-          build-args: APP_VERSION=dev-${{ github.sha }}
-          # Never shared with the publish job, which builds without any cache.
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      # The seeder is the far side of the end-to-end test; it never ships. It shares the
-      # modules and source layers of the build above (stage "src" in the Dockerfile, which
-      # takes no build argument), so only its own small compile runs here.
-      - name: Build e2e seeder
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: docker/Dockerfile
-          target: e2e-seeder
-          platforms: linux/amd64
-          load: true
-          tags: flodni-e2e-seeder:ci
-          cache-from: type=gha
-
-      # Both images go to the end-to-end matrix and to the smoke test as one artifact, so
-      # every consumer tests the exact image built here, and no other job rebuilds or
-      # writes the cache.
-      - name: Save the images for the other jobs
-        run: docker save flodni:ci flodni-e2e-seeder:ci | gzip -1 > "$RUNNER_TEMP/e2e-images.tar.gz"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-images
-          path: ${{ runner.temp }}/e2e-images.tar.gz
-          retention-days: 1
-          compression-level: 0
-
-  # The required check "Image (build, smoke test, scan)". It runs even when the build job
-  # failed or was cancelled (a skipped job could count as passing) and fails then, so the
-  # name is red unless the build, the smoke test and the scan all passed. It loads the
-  # artifact instead of rebuilding from the cache: a download of the saved image takes
-  # seconds, a cache restore plus buildx setup takes minutes, and it tests the same bytes
-  # the end-to-end jobs run.
-  image:
-    name: Image (build, smoke test, scan)
-    needs: [changes, image-build]
-    if: ${{ always() && needs.changes.outputs.code != 'false' && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - name: The image build passed
-        env:
-          RESULT: ${{ needs.image-build.result }}
-        run: |
-          echo "image build: $RESULT"
-          [ "$RESULT" = "success" ]
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: e2e-images
-          path: ${{ runner.temp }}
-      - name: Load the images
-        run: gunzip -c "$RUNNER_TEMP/e2e-images.tar.gz" | docker load
-
-      # The FUSE mount needs the same privileges as on the host; the Control Panel answering
-      # proves the engine, the FUSE layer and the HTTP server all started.
-      - name: Smoke test
-        run: |
-          echo '{"telemetry": false, "telemetry_url": "", "scheduler": {"enabled": false}}' > config.json
-          docker run -d --name flodni-smoke -p 9080:9080 \
-            --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:unconfined \
-            -v "$PWD/config.json:/config.json" flodni:ci
-          for _ in $(seq 1 60); do
-            if curl -fsS -o /dev/null http://127.0.0.1:9080/control; then
-              if docker exec flodni-smoke mountpoint -q /mnt/flodni-virtual; then
-                # The engine may lag the mount: retry the health check briefly.
-                for _ in $(seq 1 15); do
-                  docker exec flodni-smoke flodni healthcheck && exit 0
-                  sleep 2
-                done
-              fi
-            fi
-            sleep 2
-          done
-          docker logs flodni-smoke
-          exit 1
-
-      - name: Vulnerability scan
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: flodni:ci
-          severity: CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
-
-  # One runner per variant: wall time stays near the longest variant, and containers and
-  # networks (named after the variant) cannot collide. Add a variant to the list below and
-  # to want_variant in tests/e2e/run.sh together.
-  e2e:
-    name: End-to-end (${{ matrix.variant }})
-    needs: image-build
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        variant:
-          - default
-          - slow-seeder
-          - index-cache
-          - warm-on-add
-          - warm-lifecycle
-          - catch-up
-          - late-confirm
-          - keep-alive
-          - budget-refusal
-          - replacement
-          - removal
-          - scoped
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: e2e-images
-          path: ${{ runner.temp }}
-      - name: Load the images
-        run: gunzip -c "$RUNNER_TEMP/e2e-images.tar.gz" | docker load
-      # A local seeder seeds a private torrent on an internal network; the image adds it
-      # and the file is read back through FUSE and compared by sha256.
-      - name: End-to-end stream
-        env:
-          E2E_ONLY: ${{ matrix.variant }}
-        run: bash tests/e2e/run.sh flodni:ci flodni-e2e-seeder:ci
-
-  # The one stable name to require: matrix job names change with the variant list.
-  e2e-result:
-    name: End-to-end
-    needs: [changes, e2e]
-    if: ${{ always() && needs.changes.outputs.code != 'false' && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Every variant passed
-        env:
-          RESULT: ${{ needs.e2e.result }}
-        run: |
-          echo "end-to-end variants: $RESULT"
-          [ "$RESULT" = "success" ]
-
-  publish:
-    name: Publish (release tags only)
-    # Only a pushed release tag publishes, never a branch.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    # Every check, but not dependency-review: it runs only for pull requests, and a skipped
-    # dependency skips this job too. main changes only through pull requests, which ran it.
-    # The secret scan is docs.yml's job and is required on main by the branch ruleset.
-    needs: [build-test, workflow-lint, dependency-scan, image-build, image, e2e-result]
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    # Protected environment: deployments allowed only from v* tags.
-    environment: release
-    outputs:
-      digest: ${{ steps.push.outputs.digest }}
-    permissions:
-      contents: read
-      packages: write # push the image to GHCR
-      id-token: write # sign the provenance attestation
-      attestations: write # store the attestation
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Image metadata
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.IMAGE }}
-          tags: |
-            type=ref,event=tag
-            type=sha,format=long
-          labels: |
-            org.opencontainers.image.title=Flodni
-            org.opencontainers.image.licenses=GPL-3.0
-
-      # Pushed by digest only: no tag points at it until the scan below passes.
-      - name: Build and push by digest
-        id: push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: docker/Dockerfile
-          platforms: linux/amd64
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: APP_VERSION=${{ github.ref_name }}
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          provenance: mode=max
-          sbom: true
-          # No cache: a release never restores layers another run could have written.
-          no-cache: true
-
-      - name: Scan the pushed digest
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
-          severity: CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
-
-      - name: Tag the scanned digest
-        env:
-          DIGEST: ${{ steps.push.outputs.digest }}
-          TAGS: ${{ steps.meta.outputs.tags }}
+      - name: Install pinned Cosign and GitHub CLI
         run: |
-          set -eu
-          args=()
-          while IFS= read -r tag; do [ -n "$tag" ] && args+=(-t "$tag"); done <<< "$TAGS"
-          docker buildx imagetools create "${args[@]}" "${IMAGE}@${DIGEST}"
+          cd "$RUNNER_TEMP"
+          curl -fsSLo cosign https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          curl -fsSLo gh.tar.gz https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_linux_amd64.tar.gz
+          sha256sum -c <<'CHECKSUMS'
+          318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  cosign
+          1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d  gh.tar.gz
+          CHECKSUMS
+          chmod +x cosign
+          tar -xzf gh.tar.gz gh_2.106.1_linux_amd64/bin/gh
+          printf '%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP/gh_2.106.1_linux_amd64/bin" >> "$GITHUB_PATH"
 
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
-
-      - name: Summary
+      - name: Build and push the scratch image by digest
+        id: image
         run: |
-          {
-            echo "### Published"
-            echo '```'
-            echo "${IMAGE}:${GITHUB_REF_NAME}@${DIGEST}"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-        env:
-          DIGEST: ${{ steps.push.outputs.digest }}
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+            --build-arg SOURCE_DATE_EPOCH=0 --metadata-file "$RUNNER_TEMP/image.json" \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" - <<'DOCKERFILE'
+          FROM scratch
+          LABEL org.opencontainers.image.source="https://github.com/Dezoxy/flodni"
+          LABEL org.opencontainers.image.description="Disposable Rekor v2 probe"
+          DOCKERFILE
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/image.json")
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'Probe image %s@%s\n' "$IMAGE" "$digest"
 
-  github-release:
-    name: GitHub Release (release tags only)
-    # The release page is built from the annotated tag's message, after the image is published
-    # and attested, so a page never points at an image that does not exist. The tag stays the
-    # source of truth; this job only presents it. Re-running it updates the page in place.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [publish]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write # create or edit the release for this tag
-    steps:
-      - name: Create or update the release from the tag message
+      - name: Sign SLSA provenance with Rekor v2
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          cosign version
+          cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
+          jq -n --arg name "$IMAGE" --arg digest "${DIGEST#sha256:}" \
+            --arg repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" --arg event "$GITHUB_EVENT_NAME" \
+            --arg invocation "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
+            '{
+              _type: "https://in-toto.io/Statement/v1",
+              subject: [{name: $name, digest: {sha256: $digest}}],
+              predicateType: "https://slsa.dev/provenance/v1",
+              predicate: {
+                buildDefinition: {
+                  buildType: "https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1",
+                  externalParameters: {workflow: {ref: $ref, repository: $repo, path: ".github/workflows/ci.yml"}},
+                  internalParameters: {github: {event_name: $event}},
+                  resolvedDependencies: [{uri: ("git+" + $repo + "@" + $ref), digest: {gitCommit: $sha}}]
+                },
+                runDetails: {
+                  builder: {id: "https://github.com/actions/runner/github-hosted"},
+                  metadata: {invocationId: $invocation}
+                }
+              }
+            }' > "$RUNNER_TEMP/statement.json"
+          cosign attest-blob --yes --oidc-provider github-actions \
+            --signing-config "$RUNNER_TEMP/signing-config.json" \
+            --statement "$RUNNER_TEMP/statement.json" --bundle "$RUNNER_TEMP/bundle.json"
+          jq -e 'any(.verificationMaterial.tlogEntries[]?;
+            .kindVersion.kind == "hashedrekord" and .kindVersion.version == "0.0.2")
+            and any(.verificationMaterial.timestampVerificationData.rfc3161Timestamps[]?; .signedTimestamp != null)' \
+            "$RUNNER_TEMP/bundle.json"
+
+      - name: Register the attestation with GitHub
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-          DIGEST: ${{ needs.publish.outputs.digest }}
         run: |
-          set -eu
-          sha=$(gh api "repos/${REPO}/git/ref/tags/${TAG}" -q '.object.sha')
-          type=$(gh api "repos/${REPO}/git/ref/tags/${TAG}" -q '.object.type')
-          if [ "$type" != "tag" ]; then echo "::error::${TAG} is not an annotated tag"; exit 1; fi
-          msg=$(gh api "repos/${REPO}/git/tags/${sha}" -q '.message')
-          title=$(printf '%s\n' "$msg" | head -n1)
-          {
-            printf '%s\n' "$msg" | tail -n +2
-            echo
-            echo "## Image"
-            echo
-            echo '```'
-            echo "${IMAGE}@${DIGEST}"
-            echo '```'
-            echo
-            echo "Verify the build provenance:"
-            echo
-            echo '```'
-            echo "gh attestation verify oci://${IMAGE}@${DIGEST} -R ${REPO}"
-            echo '```'
-          } > notes.md
-          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
-            gh release edit "$TAG" -R "$REPO" --title "$title" --notes-file notes.md
-          else
-            gh release create "$TAG" -R "$REPO" --verify-tag --title "$title" --notes-file notes.md --latest
-          fi
+          jq '{bundle: .}' "$RUNNER_TEMP/bundle.json" |
+            gh api "repos/$GITHUB_REPOSITORY/attestations" --method POST --input - --jq .id
+
+      - name: Verify the registry image and its GitHub attestation
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          gh version
+          gh attestation verify "oci://$IMAGE@$DIGEST" --repo Dezoxy/flodni \
+            --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" \
+            --signer-workflow Dezoxy/flodni/.github/workflows/ci.yml \
+            --format json > "$RUNNER_TEMP/verified.json"
+          jq -e --arg name "$IMAGE" --arg digest "${DIGEST#sha256:}" '
+            .[]
+            | select(any(.verificationResult.statement.subject[]?;
+                .name == $name and .digest.sha256 == $digest))
+            | select(any(.verificationResult.verifiedTimestamps[]?; .type == "TimestampAuthority"))
+            | .attestation.bundle.verificationMaterial.tlogEntries[]
+            | select(.kindVersion.kind == "hashedrekord" and .kindVersion.version == "0.0.2")
+            | {kindVersion, logIndex, checkpoint: (.inclusionProof.checkpoint.envelope | split("\n")[0])}
+          ' "$RUNNER_TEMP/verified.json"
