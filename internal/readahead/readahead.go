@@ -199,9 +199,8 @@ func (c *Cache) getShard(path string) *raShard {
 	return c.shards[xxhash.Sum64String(path)&c.shardMask]
 }
 
-// allocChunk allocates a chunk buffer with capacity rounded up to base so recycle() can pool
-// it regardless of the file's adaptive chunk size. Sizes above base (shouldn't happen for
-// pump chunks) fall back to an exact, unpoolable allocation.
+// allocChunk rounds capacity up to base for buffers on the pool path, including adaptive
+// chunks. Sizes above base (unexpected for pump chunks) get an exact, unpoolable allocation.
 func allocChunk(size, base int64) []byte {
 	if size < base {
 		return make([]byte, size, base)
@@ -216,7 +215,7 @@ func (c *Cache) recycle(b []byte) {
 	}
 	// Match on cap, not len: adaptive chunks (see SetPieceLen) have len < base for torrents
 	// whose piece length doesn't divide base evenly (~25% of the library uses non-power-of-two
-	// piece lengths), but Put always allocates them with cap == base so they stay poolable.
+	// piece lengths), but Put allocates them with cap == base so they stay poolable.
 	if cap(b) == chunkSize {
 		select {
 		case c.pool <- b[:chunkSize]:
@@ -367,26 +366,28 @@ func (c *Cache) Put(p string, start, end int64, d []byte) {
 	key := c.chunkKey(p, start)
 	dataSize := int64(len(d))
 
-	// Pooled buffers all have cap == ReadAheadBase; adaptive chunk sizes are always <= base
-	// (guaranteed by SetPieceLen), so a pooled buffer resliced to dataSize serves any chunk.
-	// Fresh allocations get cap rounded up to base too, so recycle() can pool them later —
-	// previously a size mismatch both discarded the pooled buffer and allocated an
-	// unpoolable one, permanently draining the pool on non-power-of-two-piece torrents.
 	poolCap := int64(c.cfg.Base())
 	if poolCap == 0 {
 		poolCap = 16 * 1024 * 1024
 	}
 	var dataCopy []byte
-	select {
-	case buf := <-c.pool:
-		if int64(cap(buf)) >= dataSize {
-			dataCopy = buf[:dataSize]
-		} else {
-			// Buffer predates a smaller base config; too small now, let GC take it.
+	// Short fills use their own buffer so they don't retain a full chunk's capacity.
+	// Round the comparison point up so a payload below half an odd base also qualifies.
+	if dataSize < poolCap/2+poolCap%2 {
+		dataCopy = make([]byte, dataSize)
+	} else {
+		// Reslicing base-size buffers keeps full and adaptive chunks on the same pool path.
+		select {
+		case buf := <-c.pool:
+			if int64(cap(buf)) >= dataSize {
+				dataCopy = buf[:dataSize]
+			} else {
+				// The buffer may predate a base increase. Let GC take it.
+				dataCopy = allocChunk(dataSize, poolCap)
+			}
+		default:
 			dataCopy = allocChunk(dataSize, poolCap)
 		}
-	default:
-		dataCopy = allocChunk(dataSize, poolCap)
 	}
 	copy(dataCopy, d)
 

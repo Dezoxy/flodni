@@ -1358,10 +1358,10 @@ code, not a reproduction. In merge order, one pull request each:
    fetch spanning the failure and the repair can still write stale ones; no
    test drives a live engine's hash failure end to end. Adapted from upstream
    71393a5 and its `piecedrop` design.
-4. **Short read-ahead chunks.** [PLANNED] A chunk under half the base size (an
-   aborted fill, a file's end) gets a buffer of its own size instead of a
-   whole pooled one, which the budget did not count. Adaptive chunks are
-   always over half the base, so they stay poolable. Upstream 8283d88.
+4. **Short read-ahead chunks.** [FINISHED] A chunk under half the base size,
+   such as a partial fill at the end of a file, uses a buffer sized to its
+   data and bypasses the pool. Full adaptive chunks still use pooled buffers.
+   Adapted from upstream 8283d88.
 5. **No holepunch on a private torrent.** [FINISHED] The owner's decision of
    2026-12-04, after the review above left it open. A private torrent's peers
    are no longer offered `ut_holepunch`, so a peer cannot relay it an address
@@ -1485,9 +1485,6 @@ anything. In order:
    - Hard rule 3 in `CLAUDE.md` and `AGENTS.md` names DHT, PEX and public
      trackers. Since step 5 of "Upstream v1.14.5 and dev" the guard also
      covers holepunch. The wording is the owner's.
-
-"Short read-ahead chunks" stays where it is planned: "Upstream v1.14.5 and
-dev", step 4.
 
 ## Embedded subtitle presentation
 
