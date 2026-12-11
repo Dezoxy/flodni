@@ -62,9 +62,14 @@ jobs:
         run: |
           cosign version
           cosign signing-config create --with-default-rekor-v2 --out "$RUNNER_TEMP/signing-config.json"
+          # Match the GitHub Actions provenance predicate for this non-reusable workflow.
+          workflow_path=${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY"/}
           jq -n --arg name "$IMAGE" --arg digest "${DIGEST#sha256:}" \
             --arg repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" --arg event "$GITHUB_EVENT_NAME" \
+            --arg path "${workflow_path%@*}" --arg builder "$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF" \
+            --arg repository_id "$GITHUB_REPOSITORY_ID" --arg repository_owner_id "$GITHUB_REPOSITORY_OWNER_ID" \
+            --arg runner_environment "$RUNNER_ENVIRONMENT" \
             --arg invocation "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
             '{
               _type: "https://in-toto.io/Statement/v1",
@@ -72,13 +77,18 @@ jobs:
               predicateType: "https://slsa.dev/provenance/v1",
               predicate: {
                 buildDefinition: {
-                  buildType: "https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1",
-                  externalParameters: {workflow: {ref: $ref, repository: $repo, path: ".github/workflows/ci.yml"}},
-                  internalParameters: {github: {event_name: $event}},
+                  buildType: "https://actions.github.io/buildtypes/workflow/v1",
+                  externalParameters: {workflow: {ref: $ref, repository: $repo, path: $path}},
+                  internalParameters: {github: {
+                    event_name: $event,
+                    repository_id: $repository_id,
+                    repository_owner_id: $repository_owner_id,
+                    runner_environment: $runner_environment
+                  }},
                   resolvedDependencies: [{uri: ("git+" + $repo + "@" + $ref), digest: {gitCommit: $sha}}]
                 },
                 runDetails: {
-                  builder: {id: "https://github.com/actions/runner/github-hosted"},
+                  builder: {id: $builder},
                   metadata: {invocationId: $invocation}
                 }
               }
