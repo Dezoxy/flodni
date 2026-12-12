@@ -66,6 +66,7 @@ var routeTable = []Route{
 	{Control, "POST", "/api/library/add", ActionNone, ScopeLibrary},
 	{Control, "POST", "/api/library/remove", ActionNone, ScopeLibrary},
 	{Control, "POST", "/api/library/confirm", ActionNone, ScopeLibrary},
+	{Control, "POST", "/api/library/policy", ActionNone, ScopeLibrary},
 	{Control, "POST", "/api/library/inspect", ActionNone, ScopeLibrary}, // contacts the engine, so the swarm
 	{Control, "POST", "/api/library/probe", ActionNone, ScopeEngine},
 	{Control, "POST", "/api/torrents/scrape", ActionNone, ScopeScrape},

@@ -2,6 +2,8 @@ package torr
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -236,6 +238,39 @@ func TestServeFileContentHeadersOnEveryStatus(t *testing.T) {
 					t.Errorf("Content-Type = %q, want multipart/byteranges", resp.Header.Get("Content-Type"))
 				}
 			})
+		}
+	}
+}
+
+type countingReadSeeker struct {
+	io.ReadSeeker
+	bytesRead int
+}
+
+func (s *countingReadSeeker) Read(p []byte) (int, error) {
+	n, err := s.ReadSeeker.Read(p)
+	s.bytesRead += n
+	return n, err
+}
+
+func TestServeStreamExactDemandDoesNotReadPastLargeRange(t *testing.T) {
+	data := bytes.Repeat([]byte("abcd"), streamBufferSize)
+	const start, length = 99, streamBufferSize + 123
+	for _, exact := range []bool{false, true} {
+		source := &countingReadSeeker{ReadSeeker: bytes.NewReader(data)}
+		req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+length-1))
+		rec := httptest.NewRecorder()
+		serveStream(rec, req, "a.mkv", time.Unix(0, 0), time.Second, true, exact,
+			func(context.Context) io.ReadSeeker { return source })
+		if rec.Code != http.StatusPartialContent || !bytes.Equal(rec.Body.Bytes(), data[start:start+length]) {
+			t.Fatalf("exact=%t: wrong status or data for large range, HTTP %d n=%d", exact, rec.Code, rec.Body.Len())
+		}
+		if exact && source.bytesRead != length {
+			t.Errorf("exact source read %d bytes, wanted %d", source.bytesRead, length)
+		}
+		if !exact && source.bytesRead <= length {
+			t.Errorf("ordinary stream read just %d bytes, wanted the normal buffered read", source.bytesRead)
 		}
 	}
 }

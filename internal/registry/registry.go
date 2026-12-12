@@ -94,21 +94,20 @@ func syncRegistryWithDB() {
 		return
 	}
 
-	removed := 0
+	missing := 0
 	for _, entry := range entries {
 		if _, err := os.Stat(entry.FilePath); err != nil {
-			if err := registryDB.DeleteEpisode(entry.EpisodeKey); err != nil {
-				logger.Error(fmt.Sprintf("[Registry] ERROR: failed to delete episode %s: %v", entry.EpisodeKey, err), "episode_key", entry.EpisodeKey, "err", err)
-			} else {
-				removed++
+			missing++
+			if err := registryDB.DeleteEpisodesByFilePath(entry.FilePath); err != nil {
+				logger.Error("[Registry] ERROR: could not unregister the missing stub", "file", filepath.Base(entry.FilePath), "err", err)
 			}
 		}
 	}
 
-	if removed == 0 {
+	if missing == 0 {
 		logger.Info(fmt.Sprintf("[Registry] Audit complete: 0 ghost entries found (Total: %d)", len(entries)))
 	} else {
-		logger.Info(fmt.Sprintf("[Registry] Self-Healing (StateDB): Purged %d ghost entries. Remaining: %d", removed, len(entries)-removed), "removed", removed)
+		logger.Info("[Registry] Self-Healing (StateDB): Checked missing entries", "missing", missing, "initial_count", len(entries))
 	}
 }
 
@@ -169,16 +168,8 @@ func RemoveFromRegistry(filePath string) {
 }
 
 func removeFromRegistryDB(filePath string) {
-	entries, err := registryDB.EpisodesByFilePath(filePath)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		if err := registryDB.DeleteEpisode(entry.EpisodeKey); err != nil {
-			logger.Error(fmt.Sprintf("[Registry] ERROR: failed to delete episode %s: %v", entry.EpisodeKey, err), "episode_key", entry.EpisodeKey, "err", err)
-		} else {
-			logger.Info(fmt.Sprintf("[Registry] Real-time (StateDB): Removed deleted file from registry: %s", filepath.Base(filePath)), "file", filepath.Base(filePath))
-		}
+	if err := registryDB.DeleteEpisodesByFilePath(filePath); err != nil {
+		logger.Error("[Registry] ERROR: could not unregister the deleted stub", "file", filepath.Base(filePath), "err", err)
 	}
 }
 

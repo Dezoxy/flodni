@@ -17,6 +17,7 @@ control GET /api/library/audit - read
 control POST /api/library/add - library
 control POST /api/library/remove - library
 control POST /api/library/confirm - library
+control POST /api/library/policy - library
 control POST /api/library/inspect - library
 control POST /api/library/probe - engine
 control POST /api/torrents/scrape - scrape

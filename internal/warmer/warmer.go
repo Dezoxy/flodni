@@ -124,6 +124,11 @@ type Update struct {
 type Deps struct {
 	// Enabled is read at enqueue.
 	Enabled func() bool
+	// WarmContext is cancelled when a release becomes cold. It stays cancelled
+	// if the release later returns to normal. Nil means all releases are eligible.
+	WarmContext func(hash string) context.Context
+	// PolicySkipped counts files excluded from automatic warming.
+	PolicySkipped func(trigger string, files int)
 	// PlaybackOpen reports a playback in progress. It may cache; it is polled by every
 	// worker before it takes a job and by each fill every 500 ms.
 	PlaybackOpen func() bool
@@ -206,12 +211,33 @@ type file struct {
 }
 
 type job struct {
-	hash  string
-	files []*file // still to do, in order
-	all   []warmup.FileKey
-	epoch uint64
+	hash   string
+	files  []*file // still to do, in order
+	all    []warmup.FileKey
+	epoch  uint64
+	guards []context.Context // the destination and, for next episode, the source
 	// noPause is a next-episode job: a playback does not stop its fill.
 	noPause bool
+}
+
+func blocked(ctx context.Context) bool { return ctx != nil && ctx.Err() != nil }
+
+func (j *job) policyBlocked() bool {
+	for _, ctx := range j.guards {
+		if blocked(ctx) {
+			return true
+		}
+	}
+	return false
+}
+
+func (j *job) policyCancelled() bool {
+	for _, ctx := range j.guards {
+		if warmup.PolicyCancelled(ctx) {
+			return true
+		}
+	}
+	return false
 }
 
 // nextJob is one next-episode fill waiting for the next-episode worker.
@@ -322,6 +348,19 @@ func zeroed(keys []string) map[string]int64 {
 	return m
 }
 
+func (w *Warmer) warmContext(hash string) context.Context {
+	if w.d.WarmContext == nil {
+		return nil
+	}
+	return w.d.WarmContext(hash)
+}
+
+func (w *Warmer) skip(trigger string, files int) {
+	if w.d.PolicySkipped != nil {
+		w.d.PolicySkipped(trigger, files)
+	}
+}
+
 // Add queues the files of an added title. It enqueues in memory, after Deps.Queued has
 // marked the files (the one write it can wait for). It does nothing while the switch is
 // off. Calls for one hash merge, so a pack filed
@@ -331,6 +370,13 @@ func (w *Warmer) Add(hash string, files []File) {
 		return
 	}
 	hash = strings.ToLower(hash)
+	guard := w.warmContext(hash)
+	if blocked(guard) {
+		if warmup.PolicyCancelled(guard) {
+			w.skip(Trigger, len(files))
+		}
+		return
+	}
 	if w.d.Queued != nil {
 		var keys []warmup.FileKey
 		for _, f := range files {
@@ -347,26 +393,51 @@ func (w *Warmer) Add(hash string, files []File) {
 	if w.closed {
 		return
 	}
+	if blocked(guard) {
+		if warmup.PolicyCancelled(guard) {
+			w.skip(Trigger, len(files))
+		}
+		return
+	}
+	w.markAddedLocked(hash)
+	w.enqueueFilesLocked(hash, files, Trigger, guard)
+}
+
+// MarkAdded clears removal and missing-record state for a successfully filed
+// release without scheduling work. The removal epoch still rejects older jobs.
+func (w *Warmer) MarkAdded(hash string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.markAddedLocked(strings.ToLower(hash))
+	w.mu.Unlock()
+}
+
+func (w *Warmer) markAddedLocked(hash string) {
 	delete(w.tomb, hash)
-	delete(w.refused, hash) // a re-add stores the torrent again
-	w.enqueueFilesLocked(hash, files, Trigger)
+	delete(w.refused, hash)
 }
 
 // AddCatchup queues files of the library that were never warmed (Readiness step 3) and
 // returns how many it took, queued already included. Unlike Add it never clears a
 // removal's tombstone: a removed hash is not a candidate. A file of the hash that warm
 // on add has queued stays an add file. The Feeder (catchup.go) is its only caller.
-func (w *Warmer) AddCatchup(hash string, files []File) int {
+func (w *Warmer) AddCatchup(hash string, files []File, earlier ...context.Context) int {
 	if w == nil || !w.d.Enabled() {
 		return 0
 	}
 	hash = strings.ToLower(hash)
+	guard := w.warmContext(hash)
+	if len(earlier) > 0 && earlier[0] != nil {
+		guard = earlier[0]
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed || w.tomb[hash] {
 		return 0
 	}
-	return w.enqueueFilesLocked(hash, files, TriggerCatchup)
+	return w.enqueueFilesLocked(hash, files, TriggerCatchup, guard)
 }
 
 // AddNext queues one file for a next-episode fill (roadmap step 23) and reports whether
@@ -374,19 +445,29 @@ func (w *Warmer) AddCatchup(hash string, files []File) int {
 // pause it: that is its purpose. It never evicts (EvictNone), and a cache-side failure
 // is not retried. A removed hash is not a candidate, like AddCatchup's. done, if set,
 // runs once when the fill is over, whatever its outcome; it is not called when AddNext
-// reports false.
-func (w *Warmer) AddNext(hash string, f File, done func()) bool {
+// reports false. The caller can supply policy guards captured before it checked cache
+// room, including the playing episode's release.
+func (w *Warmer) AddNext(hash string, f File, done func(), guards ...context.Context) bool {
 	if w == nil || !w.d.Enabled() || f.Size <= 0 || f.Index < 0 {
 		return false
 	}
 	hash = strings.ToLower(hash)
+	j := &job{hash: hash, noPause: true, guards: append([]context.Context{w.warmContext(hash)}, guards...)}
 	w.mu.Lock()
 	if w.closed || w.tomb[hash] {
 		w.mu.Unlock()
 		return false
 	}
+	if j.policyBlocked() {
+		w.mu.Unlock()
+		if j.policyCancelled() {
+			w.skip(TriggerNext, 1)
+		}
+		return false
+	}
+	j.epoch = w.epoch[hash]
 	nj := nextJob{
-		j:    &job{hash: hash, epoch: w.epoch[hash], noPause: true},
+		j:    j,
 		f:    &file{idx: f.Index, size: f.Size, trigger: TriggerNext},
 		done: done,
 	}
@@ -422,7 +503,7 @@ func (w *Warmer) runNext(nj nextJob) {
 	nj.j.files = []*file{nj.f}
 	nj.j.all = []warmup.FileKey{{Hash: nj.j.hash, FileIdx: nj.f.idx}}
 	if w.cancelled(nj.j) {
-		w.cleanup(nj.j)
+		w.abandon(nj.j)
 		return
 	}
 	w.setProtected(nj.j, 1)
@@ -430,19 +511,25 @@ func (w *Warmer) runNext(nj nextJob) {
 	// A fill that stops (shutdown, removal, switch off) is dropped, not requeued: the
 	// next confirmed play asks again.
 	if w.attemptSafe(nj.j, nj.f) == actCancelled {
-		w.cleanup(nj.j)
+		w.abandon(nj.j)
 	}
 }
 
 // enqueueFilesLocked queues the valid files for the hash under the trigger, counts the
 // ones the full queue dropped, and returns how many it took.
-func (w *Warmer) enqueueFilesLocked(hash string, files []File, trigger string) int {
+func (w *Warmer) enqueueFilesLocked(hash string, files []File, trigger string, guard context.Context) int {
+	if blocked(guard) {
+		if warmup.PolicyCancelled(guard) {
+			w.skip(trigger, len(files))
+		}
+		return 0
+	}
 	dropped, taken := 0, 0
 	for _, f := range files {
 		if f.Size <= 0 || f.Index < 0 {
 			continue
 		}
-		if w.enqueueLocked(hash, &file{idx: f.Index, size: f.Size, trigger: trigger}) {
+		if w.enqueueLocked(hash, &file{idx: f.Index, size: f.Size, trigger: trigger}, guard) {
 			taken++
 		} else {
 			dropped++
@@ -456,7 +543,7 @@ func (w *Warmer) enqueueFilesLocked(hash string, files []File, trigger string) i
 // enqueueLocked adds one file to the hash's pending job, creating it. It reports false
 // when the queue is full. A file already queued for the hash is kept as it is, except
 // that an add of a file queued by catch-up upgrades it to the add trigger.
-func (w *Warmer) enqueueLocked(hash string, f *file) bool {
+func (w *Warmer) enqueueLocked(hash string, f *file, guard context.Context) bool {
 	j := w.pending[hash]
 	if j != nil {
 		for _, q := range j.files {
@@ -472,7 +559,7 @@ func (w *Warmer) enqueueLocked(hash string, f *file) bool {
 		return false
 	}
 	if j == nil {
-		j = &job{hash: hash, epoch: w.epoch[hash]}
+		j = &job{hash: hash, epoch: w.epoch[hash], guards: []context.Context{guard}}
 		w.pending[hash] = j
 		w.fifo = append(w.fifo, hash)
 	}
@@ -503,6 +590,31 @@ func (w *Warmer) Cancel(hash string) {
 	w.mu.Lock()
 	w.tomb[hash] = true
 	w.epoch[hash]++
+	w.dropPendingLocked(hash)
+	w.mu.Unlock()
+	// An attempt writing its records finishes first, so the forget that follows this
+	// call, and the library's delete of the per-torrent row, come after them.
+	w.recMu.Lock()
+	w.recMu.Unlock() //nolint:staticcheck // a barrier, not a critical section
+}
+
+// DiscardBlocked removes queued files for an invalidated policy context. Running
+// work and delayed retries observe that same cancellation. Unlike Cancel it
+// creates no removal tombstone and leaves cache and records alone.
+func (w *Warmer) DiscardBlocked(hash string) {
+	if w == nil {
+		return
+	}
+	hash = strings.ToLower(hash)
+	w.mu.Lock()
+	if j := w.pending[hash]; j != nil && j.policyBlocked() {
+		w.skipCancelledJob(j)
+		w.dropPendingLocked(hash)
+	}
+	w.mu.Unlock()
+}
+
+func (w *Warmer) dropPendingLocked(hash string) {
 	if j := w.pending[hash]; j != nil {
 		w.queued -= len(j.files)
 		delete(w.pending, hash)
@@ -513,11 +625,6 @@ func (w *Warmer) Cancel(hash string) {
 			}
 		}
 	}
-	w.mu.Unlock()
-	// An attempt writing its records finishes first, so the forget that follows this
-	// call, and the library's delete of the per-torrent row, come after them.
-	w.recMu.Lock()
-	w.recMu.Unlock() //nolint:staticcheck // a barrier, not a critical section
 }
 
 // Stats returns a snapshot. A nil Warmer reports every series at 0.
@@ -605,9 +712,13 @@ func (w *Warmer) NotStored(hash string) bool {
 	return w.refused[strings.ToLower(hash)]
 }
 
-// cancelledLocked: the job's hash was removed since the job was queued. A tombstone
-// cleared by a later Add does not revive an older job: its epoch is stale.
+// cancelledLocked reports removal or policy cancellation since the job was queued.
+// A later Add or a return to normal cannot revive it.
 func (w *Warmer) cancelledLocked(j *job) bool {
+	return w.removedLocked(j) || j.policyBlocked()
+}
+
+func (w *Warmer) removedLocked(j *job) bool {
 	return w.tomb[j.hash] || w.epoch[j.hash] != j.epoch
 }
 
@@ -764,7 +875,7 @@ const (
 	actRequeue                   // paused: put this file and the rest back
 	actSkipRest                  // the swarm or the wake failed: leave the job's other files
 	actSkipCatchup               // a catch-up file found no room: leave the job's other catch-up files
-	actCancelled                 // the hash was removed
+	actCancelled                 // the hash was removed or the policy cancelled this job
 	actClosed                    // shutdown
 )
 
@@ -777,7 +888,7 @@ func (w *Warmer) runJob(j *job) {
 			return // switched off: the rest of the queue is dropped
 		}
 		if w.cancelled(j) {
-			w.cleanup(j)
+			w.abandon(j)
 			return
 		}
 		if w.pausedNow() {
@@ -819,8 +930,21 @@ func (w *Warmer) runJob(j *job) {
 		case actClosed:
 			return
 		case actCancelled:
-			w.cleanup(j)
+			w.abandon(j)
 			return
+		}
+	}
+}
+
+func (w *Warmer) abandon(j *job) {
+	w.skipCancelledJob(j)
+	w.cleanup(j)
+}
+
+func (w *Warmer) skipCancelledJob(j *job) {
+	if j.policyCancelled() {
+		for _, f := range j.files {
+			w.skip(f.trigger, 1)
 		}
 	}
 }
@@ -843,11 +967,12 @@ func (w *Warmer) requeue(j *job) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed || w.cancelledLocked(j) {
+		w.skipCancelledJob(j)
 		return
 	}
 	p := w.pending[j.hash]
 	if p == nil {
-		p = &job{hash: j.hash, epoch: j.epoch}
+		p = &job{hash: j.hash, epoch: j.epoch, guards: j.guards}
 		w.pending[j.hash] = p
 		w.fifo = append([]string{j.hash}, w.fifo...)
 	}
@@ -877,14 +1002,16 @@ func (w *Warmer) scheduleRetry(j *job, f *file) {
 	}
 	delay := w.d.RetryDelays[f.retries]
 	f.retries++
-	epoch := j.epoch
 	time.AfterFunc(delay, func() {
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		if w.closed || w.tomb[j.hash] || w.epoch[j.hash] != epoch {
+		if w.closed || w.cancelledLocked(j) {
+			if j.policyCancelled() {
+				w.skip(f.trigger, 1)
+			}
 			return
 		}
-		if !w.enqueueLocked(j.hash, f) {
+		if !w.enqueueLocked(j.hash, f, j.guards[0]) {
 			w.count(f.trigger, OutcomeDroppedQueueFull, 1)
 			return
 		}
@@ -936,6 +1063,28 @@ func (w *Warmer) stopFill(j *job) bool {
 		return false
 	}
 	return w.pausedNow()
+}
+
+// wake gives the engine the worker's shutdown context and the job's policy
+// cancellations. An already-running engine call can finish an issued request,
+// but cancelling its wait releases the worker and prevents a subsequent fill.
+func (w *Warmer) wake(j *job) error {
+	ctx, cancel := context.WithCancel(w.ctx)
+	defer cancel()
+	for _, guard := range j.guards {
+		if guard == nil {
+			continue
+		}
+		stop := context.AfterFunc(guard, cancel)
+		defer stop()
+		if blocked(guard) {
+			cancel()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return w.d.WakeStored(ctx, j.hash)
 }
 
 // evictedSince polls the eviction mark for up to EvictWait: the evictor sets it after it
@@ -1013,7 +1162,7 @@ func (w *Warmer) preflight(j *job, f *file, key warmup.FileKey, line *logLine, s
 	policy := w.policyFor(f.trigger)
 	res, err := w.d.Fill(warmup.FillRequest{
 		Key: key, FileSize: f.size, Policy: policy, Trigger: f.trigger,
-		Protect: w.protectFor(f.trigger, policy), RoomOnly: true,
+		Protect: w.protectFor(f.trigger, policy), RoomOnly: true, Stop: j.policyBlocked,
 	})
 	switch {
 	case w.cancelled(j):
@@ -1048,6 +1197,9 @@ func (w *Warmer) catchupNoRoom(f *file, line *logLine, started time.Time) action
 // file is first checked by preflight, so nothing is woken for a warm file or a full
 // quota with insufficient reclaimable space.
 func (w *Warmer) attempt(j *job, f *file) action {
+	if w.cancelled(j) {
+		return actCancelled
+	}
 	key := warmup.FileKey{Hash: j.hash, FileIdx: f.idx}
 	started := time.Now()
 	line := logLine{Hash: j.hash, File: f.idx, Trigger: f.trigger}
@@ -1067,12 +1219,12 @@ func (w *Warmer) attempt(j *job, f *file) action {
 	settled := warm || preErr != nil // the pre-flight answered: no wake, no fill
 
 	// Wake: only a torrent the engine closed, and only through WakeStored, which
-	// refuses a hash it no longer stores. The tombstone is checked on both sides.
+	// refuses a hash it no longer stores. Cancellation is checked on both sides.
 	if !settled && !w.d.Live(j.hash) {
 		if w.cancelled(j) {
 			return actCancelled
 		}
-		if err := w.d.WakeStored(w.ctx, j.hash); err != nil {
+		if err := w.wake(j); err != nil {
 			if w.isClosed() {
 				return actClosed
 			}
@@ -1081,7 +1233,9 @@ func (w *Warmer) attempt(j *job, f *file) action {
 			}
 			if errors.Is(err, ErrNotStored) {
 				w.mu.Lock()
-				w.refused[j.hash] = true
+				if !w.cancelledLocked(j) {
+					w.refused[j.hash] = true
+				}
 				w.mu.Unlock()
 			}
 			w.count(f.trigger, OutcomeWakeError, 1)
@@ -1098,6 +1252,9 @@ func (w *Warmer) attempt(j *job, f *file) action {
 	res, err := pre, preErr
 	policy := warmup.EvictNone
 	if !settled {
+		if w.cancelled(j) {
+			return actCancelled
+		}
 		policy = w.policyFor(f.trigger)
 		trigger := f.trigger
 		if f.trigger == Trigger {
@@ -1210,7 +1367,10 @@ func (w *Warmer) attempt(j *job, f *file) action {
 		return actCancelled
 	}
 	w.logAttempt(line, f.delivered, started)
-	if w.cancelled(j) {
+	w.mu.Lock()
+	removed := w.removedLocked(j)
+	w.mu.Unlock()
+	if removed {
 		return actCancelled
 	}
 	return act

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -120,7 +121,7 @@ type fakeTarget struct {
 	hold      chan struct{} // set: after the first feed Idle is false until it is closed
 }
 
-func (f *fakeTarget) AddCatchup(hash string, files []warmer.File) int {
+func (f *fakeTarget) AddCatchup(hash string, files []warmer.File, _ ...context.Context) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var idx []string

@@ -90,6 +90,10 @@ func (f *fakeEngine) FetchBlockContext(ctx context.Context, hash string, fileID 
 	return f.FetchBlock(hash, fileID, off, p)
 }
 
+func (f *fakeEngine) FetchDemand(ctx context.Context, hash string, fileID int, size, off int64, p []byte) (int, error) {
+	return f.FetchBlockContext(ctx, hash, fileID, off, p)
+}
+
 func (f *fakeEngine) FetchAhead(hash string, fileID int, off int64, buf, dest []byte, onFill func(int, bool, error)) (int, error) {
 	f.mu.Lock()
 	i := len(f.aheads)

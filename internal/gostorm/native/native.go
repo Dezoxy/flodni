@@ -827,12 +827,25 @@ func (c *NativeClient) FetchBlock(hash string, fileID int, offset int64, p []byt
 
 // FetchBlockContext is a stateless range fetch that also stops when the caller leaves.
 func (c *NativeClient) FetchBlockContext(parent context.Context, hash string, fileID int, offset int64, p []byte) (int, error) {
+	return c.fetchBlock(parent, hash, fileID, 0, offset, p)
+}
+
+// FetchDemand serves only the requested range of a cold file and requires the
+// live file at fileID to still have the resolved size.
+func (c *NativeClient) FetchDemand(parent context.Context, hash string, fileID int, size, offset int64, p []byte) (int, error) {
+	if size <= 0 || offset < 0 || len(p) == 0 || offset > size-int64(len(p)) {
+		return 0, torr.ErrProbeFile
+	}
+	return c.fetchBlock(parent, hash, fileID, size, offset, p)
+}
+
+func (c *NativeClient) fetchBlock(parent context.Context, hash string, fileID int, demandSize, offset int64, p []byte) (int, error) {
 	if err := parent.Err(); err != nil {
 		return 0, err
 	}
 	// V255: Use PeekTorrent — same reasoning as startStream above.
 	t := torr.PeekTorrent(hash)
-	if t == nil || t.Torrent == nil {
+	if t == nil || t.UnderlyingTorrent() == nil {
 		return 0, fmt.Errorf("torrent not found")
 	}
 
@@ -853,6 +866,12 @@ func (c *NativeClient) FetchBlockContext(parent context.Context, hash string, fi
 
 	go func() {
 		defer pw.Close()
+		if demandSize > 0 {
+			if err := t.StreamDemand(fileID, demandSize, req, resp); err != nil {
+				_ = pw.CloseWithError(err)
+			}
+			return
+		}
 		if err := t.Stream(fileID, req, resp); err != nil {
 			log.Printf("[NativeReader] FetchBlock stream error hash=%s fileID=%d: %v", hash, fileID, err)
 		}

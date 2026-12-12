@@ -1014,7 +1014,7 @@ func TestListReportsStubsWithTheirParsedFields(t *testing.T) {
 	if st, err := os.Stat(files[0].Path); err != nil || !mt.Equal(st.ModTime()) || mt.IsZero() {
 		t.Fatalf("ModTime = %v, want the stub's mtime (stat err %v)", mt, err)
 	}
-	want := Item{Path: files[0].Path, FusePath: files[0].FusePath, Size: 10, Hash: charPackHash, FileIndex: 1, Season: 1, Episode: 1, ModTime: mt}
+	want := Item{Path: files[0].Path, FusePath: files[0].FusePath, Size: 10, Hash: charPackHash, FileIndex: 1, Season: 1, Episode: 1, ModTime: mt, WarmPolicy: WarmNormal}
 	if items[0] != want {
 		t.Fatalf("item = %+v, want %+v", items[0], want)
 	}

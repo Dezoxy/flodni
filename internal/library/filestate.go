@@ -68,16 +68,17 @@ type FileWarm struct {
 // FileStateResponse is the answer of GET /api/library/file: the facts apart, and one
 // summary state because a file is warm and played at once.
 type FileStateResponse struct {
-	Hash      string        `json:"hash"`
-	FileIndex int           `json:"file_index"`
-	State     string        `json:"state"`
-	Stub      FileStub      `json:"stub"`
-	Registry  *FileRegistry `json:"registry"`
-	Warm      FileWarm      `json:"warm"`
-	PlayedAt  *string       `json:"played_at"`
-	Protected bool          `json:"protected"`
-	Evicted   bool          `json:"evicted"`
-	Confirmed bool          `json:"confirmed"`
+	Hash       string        `json:"hash"`
+	FileIndex  int           `json:"file_index"`
+	State      string        `json:"state"`
+	Stub       FileStub      `json:"stub"`
+	Registry   *FileRegistry `json:"registry"`
+	Warm       FileWarm      `json:"warm"`
+	PlayedAt   *string       `json:"played_at"`
+	Protected  bool          `json:"protected"`
+	Evicted    bool          `json:"evicted"`
+	Confirmed  bool          `json:"confirmed"`
+	WarmPolicy string        `json:"warm_policy"`
 }
 
 // summarize picks the one word. The order is what a caller most needs to act on: a
@@ -144,6 +145,7 @@ func (m *Manager) FileState(hash string, fileIndex int) (*FileStateResponse, err
 
 	resp := &FileStateResponse{
 		Hash: hash, FileIndex: fileIndex,
+		WarmPolicy: m.cfg.WarmPolicies.policy(hash),
 		Stub: FileStub{Path: stub.Path, FusePath: stub.FusePath, Size: stub.Size, Type: kind,
 			Season: stub.Season, Episode: stub.Episode},
 		Warm: FileWarm{Readability: "unknown", Cache: "unknown"},
@@ -162,6 +164,9 @@ func (m *Manager) FileState(hash string, fileIndex int) (*FileStateResponse, err
 	var facts FileFacts
 	if m.cfg.FileState != nil {
 		facts = m.cfg.FileState(hash, fileIndex)
+	}
+	if resp.WarmPolicy == WarmCold {
+		facts.Queued = false
 	}
 	if facts.Readability != "" {
 		resp.Warm.Readability = facts.Readability

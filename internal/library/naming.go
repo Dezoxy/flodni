@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"flodni/internal/atomicfile"
 )
@@ -222,6 +223,35 @@ func ParseSeasonEpisode(filename string) (int, int) {
 	return 0, 0
 }
 
+// Absolute numbering uses only an exact EP token in the video basename. The
+// six-digit limit keeps labels bounded. Multiple labels and numeric ranges do
+// not identify one episode.
+var reAbsoluteRange = regexp.MustCompile(`(?i)ep[0-9]+\s*[-–—]\s*[0-9]+(?:[._ \t()\[\]-]|$)`)
+
+func absoluteEpisode(filename string) int {
+	name := filepath.Base(filename)
+	name = strings.TrimSuffix(name, filepath.Ext(name))
+	if reAbsoluteRange.MatchString(name) {
+		return 0
+	}
+	found := 0
+	for token := range strings.FieldsFuncSeq(name, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("._-–—()[]", r)
+	}) {
+		if len(token) <= 2 || !strings.EqualFold(token[:2], "ep") || !isASCIIDigits(token[2:]) {
+			continue
+		}
+		if found > 0 || len(token) > 8 {
+			return 0
+		}
+		found, _ = strconv.Atoi(token[2:])
+		if found == 0 {
+			return 0
+		}
+	}
+	return found
+}
+
 // Dezoxy fork: scene packs number an episode 806 (season 8, episode 6), glue that number
 // to the show's abbreviation (ttscc109), write 01e02 without the S, or keep S05E01 only in
 // the episode's folder name.
@@ -309,16 +339,7 @@ func marshalStub(fields interface{}) ([]byte, error) { return json.Marshal(field
 // declared size. It takes the info hash, not a magnet, so a caller cannot hand it
 // tracker URLs: the stub's magnet is always StubMagnet(hash).
 func WriteStub(path, streamURL string, size int64, hash, imdbID string) error {
-	magnet, ok := StubMagnet(hash)
-	if !ok {
-		return fmt.Errorf("stub needs a 40-hex info hash")
-	}
-	data, err := marshalStub(map[string]interface{}{
-		"url":    streamURL,
-		"size":   size,
-		"magnet": magnet,
-		"imdb":   imdbID,
-	})
+	data, err := encodeStub(streamURL, size, hash, imdbID)
 	if err != nil {
 		return err
 	}
@@ -331,4 +352,17 @@ func WriteStub(path, streamURL string, size int64, hash, imdbID string) error {
 		return nil
 	}
 	return atomicfile.WriteFile(path, data, 0644)
+}
+
+func encodeStub(streamURL string, size int64, hash, imdbID string) ([]byte, error) {
+	magnet, ok := StubMagnet(hash)
+	if !ok {
+		return nil, fmt.Errorf("stub needs a 40-hex info hash")
+	}
+	return marshalStub(map[string]interface{}{
+		"url":    streamURL,
+		"size":   size,
+		"magnet": magnet,
+		"imdb":   imdbID,
+	})
 }

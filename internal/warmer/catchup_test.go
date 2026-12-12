@@ -1,6 +1,7 @@
 package warmer
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -27,7 +28,7 @@ type fakeTarget struct {
 	onFeed   func(t *fakeTarget, hash string) // runs under mu
 }
 
-func (t *fakeTarget) AddCatchup(hash string, files []File) int {
+func (t *fakeTarget) AddCatchup(hash string, files []File, _ ...context.Context) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.fed = append(t.fed, fedCall{hash, files, time.Now()})
@@ -165,7 +166,15 @@ func TestFeederRechecksEachCandidateJustBeforeFeeding(t *testing.T) {
 	ft := &fakeTarget{}
 	ft.autoDone(nil)
 	fd, _ := newFeeder(ft, perHourFor1ms)
-	fd.Still = func(hash string, f File) bool { return !(hash == "bb" || (hash == "aa" && f.Index == 2)) }
+	fd.Recheck = func(c Candidate) []File {
+		var files []File
+		for _, f := range c.Files {
+			if !(c.Hash == "bb" || (c.Hash == "aa" && f.Index == 2)) {
+				files = append(files, f)
+			}
+		}
+		return files
+	}
 	res := fd.Pass([]Candidate{{"aa", fl(3)}, {"bb", fl(2)}, {"cc", fl(1)}})
 	ft.mu.Lock()
 	defer ft.mu.Unlock()

@@ -228,7 +228,13 @@ func (r subtitleProbe) ReadAt(p []byte, off int64) (int, error) {
 			return 0, fmt.Errorf("wake subtitle source: %w", err)
 		}
 	}
-	n, err := nativeBridge.FetchBlockContext(ctx, r.hash, r.fileID, off, p)
+	var n int
+	var err error
+	if r.h.cold != nil && (isScanRead(r.h) || r.h.shadowsActivePlayer()) {
+		n, err = nativeBridge.FetchDemand(ctx, r.hash, r.fileID, r.h.size, off, p)
+	} else {
+		n, err = nativeBridge.FetchBlockContext(ctx, r.hash, r.fileID, off, p)
+	}
 	if s := enforcedSession(r.h.path); s != nil && n > 0 {
 		s.countUnconfirmed(srcFetchBlock, n, off)
 	}

@@ -366,16 +366,19 @@ func Run() {
 	warmup.OnEvicted = fileStates.OnEvicted
 	// Warm on add (idle until warm_on_add is set): a removal cancels it before the
 	// torrent's records are forgotten.
+	warmPolicyUnavailable.Store(gc().EnableStateDB)
 	addWarmer = warmer.New(addWarmerDeps(fileStates, backgroundStopChan))
 	warmup.OnHashRemoved = onHashRemoved(addWarmer, fileStates)
 	// Before the engine can hash a piece: a piece that fails drops the daemon's copies of it.
 	installPieceDropHook()
 	warmup.SetEvictionOrder(gc().WarmupEvictionOrder) // "written" unless the owner opted in
 	warmup.InitDiskWarmup(warmup.Options{
-		QuotaGB: gc().DiskWarmupQuotaGB,
-		Dir:     gc().WarmupDir,
-		HeadMB:  gc().WarmupHeadSizeMB,
-		TailMB:  gc().WarmupTailSizeMB,
+		QuotaGB:     gc().DiskWarmupQuotaGB,
+		Dir:         gc().WarmupDir,
+		HeadMB:      gc().WarmupHeadSizeMB,
+		TailMB:      gc().WarmupTailSizeMB,
+		TailContext: backgroundWarmContext,
+		TailSkipped: func() { countWarmPolicySkip(triggerTail, 1) },
 	})
 	// Index mode (Dezoxy fork): nothing reaches the SSD before its pieces pass their
 	// checksum, and scans fetch only the pieces they touch.
@@ -513,6 +516,17 @@ func Run() {
 				})
 			}
 		}
+	}
+
+	policies, policyErr := library.LoadWarmPolicies(stateDB, warmPolicyChanged)
+	switch {
+	case policyErr != nil:
+		logger.Warn("Cannot load release warm policies. Automatic warming is disabled.", "err", policyErr)
+	case gc().EnableStateDB && policies == nil:
+		logger.Warn("State DB unavailable. Automatic warming is disabled.")
+	default:
+		warmPolicies.Store(policies)
+		warmPolicyUnavailable.Store(false)
 	}
 
 	startWebhookStatus(webhookStatus, backgroundStopChan)
@@ -701,6 +715,7 @@ func Run() {
 			GoStormURL:     gc().GoStormBaseURL,
 			GoStorm:        newLibraryEngineClient(),
 			Registry:       registry,
+			WarmPolicies:   policies,
 			StoredFiles:    func(hash string) []library.TorrentFile { return storedFileList(hash) },
 			StoredRecords:  storedRecordList,
 			Linked:         func() map[string]struct{} { return app.linked.current() },
@@ -750,6 +765,9 @@ func Run() {
 			MovieSection: gc().Plex.LibraryID,
 			TVSection:    gc().Plex.TVLibraryID,
 		})
+		if err := libMgr.InitializeWarmPolicies(); err != nil {
+			logger.Warn("Cannot count filed cold releases at startup.", "err", err)
+		}
 		// rm through the mount removes the stub the same way the API does, and drops
 		// the torrent only when no other stub uses it.
 		unlinkRemove = func(ctx context.Context, path string) error {
@@ -775,6 +793,7 @@ func Run() {
 		ctl.LibraryAudit = libHandler.Audit
 		ctl.LibraryFile = libHandler.File
 		ctl.LibraryConfirm = libHandler.Confirm
+		ctl.LibraryPolicy = libHandler.Policy
 	}
 
 	// Control server: metrics, dashboard API and the library API.

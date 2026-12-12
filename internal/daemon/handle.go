@@ -94,6 +94,7 @@ type MkvHandle struct {
 	openFile atomic.Pointer[openFileCount]
 
 	subtitleView *subtitleView // nil on mounts which expose the original bytes
+	cold         *coldScan     // only files belonging to an explicitly cold release
 }
 
 // Compile-time interface checks for MkvHandle
@@ -114,13 +115,29 @@ var readInnerCall = (*MkvHandle).readInner
 // and repaired reads write into dest, which is independent of every underlying cache.
 func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	defer noteReadInFlight(h.path)()
+	if h.cold != nil {
+		if h.cold.ctx.Err() != nil {
+			return nil, syscall.EINTR
+		}
+		ctx, cancel := context.WithCancel(fuseCtx)
+		defer cancel()
+		stop := context.AfterFunc(h.cold.ctx, cancel)
+		defer stop()
+		fuseCtx = ctx
+	}
 	res, errno := h.readRaw(fuseCtx, dest, off)
-	if errno != 0 || res == nil || h.subtitleView == nil || res.Size() == 0 {
+	if h.cold != nil && (fuseCtx.Err() != nil || h.cold.ctx.Err() != nil) {
+		return nil, syscall.EINTR
+	}
+	if errno != 0 || res == nil || res.Size() == 0 {
 		return res, errno
 	}
-	if errno := h.presentSubtitleView(fuseCtx, dest[:res.Size()], off, subtitleSourceKey(res)); errno != 0 {
-		return nil, errno
+	if h.subtitleView != nil {
+		if errno := h.presentSubtitleView(fuseCtx, dest[:res.Size()], off, subtitleSourceKey(res)); errno != 0 {
+			return nil, errno
+		}
 	}
+	h.noteColdReadProgress(off, res.Size())
 	return res, 0
 }
 
@@ -234,9 +251,24 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		return nil, errnoWakeRefused
 	}
 
+	coldDemand := false
+	if h.cold != nil {
+		if len(dest) == 0 {
+			return fuse.ReadResultData(nil), 0
+		}
+		if off < 0 {
+			return nil, syscall.EINVAL
+		}
+		dest = dest[:min(int64(len(dest)), h.size-off)]
+		if errno := h.prepareColdRead(fuseCtx, off, len(dest)); errno != 0 {
+			return nil, errno
+		}
+		coldDemand = isScanRead(h)
+	}
+
 	h.mu.Lock()
 	// Late hash recovery: if Open() failed to resolve (metadata lag), retry now.
-	if h.hash == "" && h.url != "" {
+	if h.cold == nil && h.hash == "" && h.url != "" {
 		if hash, fileID, err := resolveTargetFile(h.url, h.size, h.path); err == nil {
 			h.hash = hash
 			h.fileID = fileID
@@ -252,6 +284,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	isFirstBlock := (off == 0) || (idleTime > time.Duration(gc().WarmStartIdleSeconds)*time.Second)
 	h.lastActivityTime = now
 	h.lastRead.Store(now.UnixNano())
+	lastLen := h.lastLen
 
 	// V750: Update PlaybackState inference tracking
 	if val, ok := app.playbackRegistry.Load(h.path); ok {
@@ -279,12 +312,15 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	atomic.StoreInt64(&h.lastOff, off)
 
 	h.noteTailHold(prevOff, off, len(dest))
-	h.promoteIfStreaming(prevOff, off, len(dest))
+	if !coldDemand {
+		h.promoteIfStreaming(prevOff, off, len(dest))
+	}
 
 	// A probe is a second handle on a file somebody is watching that is not that player's
 	// successor: it reads what it asked for and leaves the shared pump, the primary and the
 	// read-ahead cache alone.
 	probe := h.shadowsActivePlayer()
+	coldDemand = coldDemand || (h.cold != nil && probe)
 	h.boostColdStart(off, probe)
 
 	// An opening MKV Cues probe can visit the SSD tail before returning to the head.
@@ -328,7 +364,8 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			// WarmLanding on new handle: pre-fetch chunk at resume position while pump catches
 			// up. Fires only for new handles (prevOff==-1) since V286b covers existing handles.
 			// A scanner's first read past the head is a probe, not a resume (Dezoxy fork).
-			if prevOff == -1 && h.hash != "" && !probe && !isScanRead(h) && !budgetBlocksFetch(h.path, off, int64(len(dest)), h.size) {
+			if prevOff == -1 && h.hash != "" && !coldDemand && !probe && !isScanRead(h) &&
+				(h.cold == nil || torrentLive(h.hash)) && !budgetBlocksFetch(h.path, off, int64(len(dest)), h.size) {
 				warmChunk := raCache.ChunkSize(h.path)
 				warmStart := (off / warmChunk) * warmChunk
 				// Unified with predictive-prefetch key format to avoid double-fetching the same chunk.
@@ -382,7 +419,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	h.mu.Lock()
 	seekReader := h.nativeReader // capture: a concurrent Release nils the field
 	h.mu.Unlock()
-	if seekReader != nil && shouldInterruptPump(prevOff, off, budget, inTail || backToHead || h.tailHold.Load() > 0) {
+	if seekReader != nil && !coldDemand && shouldInterruptPump(prevOff, off, budget, inTail || backToHead || h.tailHold.Load() > 0) {
 		// Promote to primary on a genuine seek once playback is confirmed/inferred - mirrors the
 		// refCount 0->1 "primary reconnect" promotion at attach time (main.go:1030): a secondary
 		// (attached) handle doing a real seek during confirmed playback IS the player, and needs
@@ -492,25 +529,28 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			return h.sourceReadResult(dest[:n], source), 0
 		}
 
-		// On SSD tail miss, use stateless FetchBlock to preserve head pump.
-		nFetch, err := nativeBridge.FetchBlock(source.hash, source.fileID, off, dest)
-		if err == nil && nFetch > 0 {
-			if h.usesWarmup && warmup.DiskWarmup != nil {
-				warmup.DiskWarmup.WriteTail(source.hash, source.fileID, dest[:nFetch], off, source.size)
-				// The tail pieces are in memory now: complete the window so the next scan of
-				// this file never reaches the swarm (index cache, Dezoxy fork).
-				if gc().WarmupDir != "" && isScanRead(h) {
-					warmup.DiskWarmup.EnsureTail(source.hash, source.fileID, source.size)
+		// On SSD tail miss, use stateless FetchBlock to preserve the head pump.
+		// A cold scan's miss goes through the budget and stored wake below.
+		if !coldDemand {
+			nFetch, err := nativeBridge.FetchBlock(source.hash, source.fileID, off, dest)
+			if err == nil && nFetch > 0 {
+				if h.usesWarmup && warmup.DiskWarmup != nil {
+					warmup.DiskWarmup.WriteTail(source.hash, source.fileID, dest[:nFetch], off, source.size)
+					// The tail pieces are in memory now: complete the window so the next scan of
+					// this file never reaches the swarm (index cache, Dezoxy fork).
+					if gc().WarmupDir != "" && isScanRead(h) {
+						warmup.DiskWarmup.EnsureTail(source.hash, source.fileID, source.size)
+					}
 				}
-			}
 
-			timing.UsedCache = false
-			timing.BytesRead = nFetch
-			h.mu.Lock()
-			h.lastLen, h.lastTime = nFetch, now
-			h.mu.Unlock()
-			ttffRead(h.path, srcFetchBlock, time.Since(now), nFetch, off, stallRoleOf(h, probe))
-			return h.sourceReadResult(dest[:nFetch], source), 0
+				timing.UsedCache = false
+				timing.BytesRead = nFetch
+				h.mu.Lock()
+				h.lastLen, h.lastTime = nFetch, now
+				h.mu.Unlock()
+				ttffRead(h.path, srcFetchBlock, time.Since(now), nFetch, off, stallRoleOf(h, probe))
+				return h.sourceReadResult(dest[:nFetch], source), 0
+			}
 		}
 	}
 	end := off + int64(len(dest)) - 1
@@ -527,7 +567,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		chunkSize := raCache.ChunkSize(h.path)
 		nextChunkStart := (off/chunkSize + 1) * chunkSize
 
-		if !probe && !isScanRead(h) && (!h.hasSlot.Load() || (nextChunkStart-off < chunkSize/4)) && !raCache.Exists(h.path, nextChunkStart) &&
+		if !coldDemand && !probe && !isScanRead(h) && (!h.hasSlot.Load() || (nextChunkStart-off < chunkSize/4)) && !raCache.Exists(h.path, nextChunkStart) &&
 			!budgetBlocksFetch(h.path, nextChunkStart, chunkSize, h.size) {
 			prefetchKey := fmt.Sprintf("%s:%d", h.path, nextChunkStart)
 			if _, loaded := app.inFlightPrefetches.LoadOrStore(prefetchKey, true); !loaded {
@@ -590,9 +630,25 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 
 	target := int(end - off + 1)
 	lastOff := atomic.LoadInt64(&h.lastOff)
-	isSeq := (off == lastOff+int64(h.lastLen)) || (lastOff >= 0 && abs(off-(lastOff+int64(h.lastLen))) <= gc().SequentialTolerance)
+	isSeq := (off == lastOff+int64(lastLen)) || (lastOff >= 0 && abs(off-(lastOff+int64(lastLen))) <= gc().SequentialTolerance)
 	isStreaming := (len(dest) >= int(gc().StreamingThreshold)) || isSeq
 	timing.IsStreaming = isStreaming
+	if coldDemand {
+		source := h.subtitleTarget()
+		n, errno := h.readColdDemand(fuseCtx, source, dest, off, isStreaming)
+		if errno != 0 {
+			return nil, errno
+		}
+		timing.BytesRead = n
+		return h.sourceReadResult(dest[:n], source), 0
+	}
+	if h.cold != nil {
+		// A promoted cold handle can reach this branch without ever activating if
+		// its prior reads were served from disk. Wake before starting a pump.
+		if errno := h.wakeColdRead(fuseCtx, h.hash, h.fileID); errno != 0 {
+			return nil, errno
+		}
+	}
 
 	fetchEnd := end
 	var fetchSize int64 = int64(target)
@@ -649,7 +705,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		} else {
 			// On-the-fly pump upgrade for confirmed playback with available slot.
 			// A read held in the tail zone (an index probe) leaves the pump to the player's own reads.
-			if isStreaming && h.hash != "" && !probe && h.tailHold.Load() == 0 {
+			if (isStreaming || h.cold != nil) && h.hash != "" && !probe && h.tailHold.Load() == 0 {
 				if val, ok := app.playbackRegistry.Load(h.path); ok {
 					if ps, ok := val.(*PlaybackState); ok && (ps.GetStatus() || ps.IsInferredPlayback()) {
 						select {
@@ -674,12 +730,15 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 							h.pumpState = sharedState
 							h.mu.Unlock()
 							h.countOpen()
+							if h.cold != nil {
+								becomePrimary(h, promotePumpCreator, off, h.seqAdvances.Load())
+							}
 							if h.released.Load() { // as in attachRef; and no pump is left for a handle that is gone
 								h.uncountOpen()
 								pumpCancel()
 							}
 
-							logger.Info(fmt.Sprintf("[Pump] Upgraded on-the-fly for confirmed playback: %s", filepath.Base(h.path)), "file", filepath.Base(h.path))
+							logger.Info(fmt.Sprintf("[Pump] Upgraded on-the-fly for playback: %s", filepath.Base(h.path)), "file", filepath.Base(h.path))
 
 							hHash := metainfo.NewHashFromHex(h.hash)
 							if t := web.BTS.GetTorrent(hHash); t != nil {
@@ -1026,6 +1085,12 @@ func (h *MkvHandle) Release(fuseCtx context.Context) syscall.Errno {
 	if !h.released.CompareAndSwap(false, true) {
 		return 0
 	}
+	if h.cold != nil {
+		h.cold.cancel()
+		// A resolver already publishing the target finishes before the session closes.
+		h.mu.Lock()
+		h.mu.Unlock()
+	}
 	h.cancelSubtitleView()
 	ttffReleaseClose(h.path)
 	logger.Info(fmt.Sprintf("=== RELEASE VIRTUAL === path=%s", h.path), "path", h.path)
@@ -1054,6 +1119,12 @@ func (h *MkvHandle) releaseResources() syscall.Errno {
 	// handle checks (anyLiveHandleFor*) and cleanup's activePaths trust the map.
 	app.activeHandles.Delete(h)
 	h.dropFile() // quota eviction may take the file again
+	if h.cold != nil {
+		h.cold.unregister()
+		if !h.cold.resolved.Load() {
+			return 0
+		}
+	}
 
 	// A handle that counted itself open when it took a pump reference and has lost the pump
 	// since (a creator whose pump ended, an attached handle whose pump is gone) gives the

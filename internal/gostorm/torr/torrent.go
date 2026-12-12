@@ -618,6 +618,25 @@ func (t *Torrent) Close() bool {
 	return true
 }
 
+// CachedResidentFileLength checks a canonical 1-based file ID using the
+// existing Status file table. It reports no match if the torrent has closed,
+// the table is not ready, or the ID cannot be verified in its expected slot.
+func (t *Torrent) CachedResidentFileLength(id int) (int64, bool) {
+	if t == nil || id <= 0 {
+		return 0, false
+	}
+	t.muTorrent.Lock()
+	defer t.muTorrent.Unlock()
+	if t.Torrent == nil || t.Stat == state.TorrentClosed || t.Stat == state.TorrentInDB || id > len(t.cachedFileStats) {
+		return 0, false
+	}
+	f := t.cachedFileStats[id-1]
+	if f == nil || f.Id != id {
+		return 0, false
+	}
+	return f.Length, true
+}
+
 func (t *Torrent) Status() *state.TorrentStatus {
 	st := new(state.TorrentStatus)
 

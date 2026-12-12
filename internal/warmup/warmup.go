@@ -1,6 +1,7 @@
 package warmup
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flodni/internal/flog"
@@ -71,6 +72,19 @@ type Options struct {
 	Dir     string // index mode: warmup lives here regardless of UseDisk
 	HeadMB  int64
 	TailMB  int64
+	// TailContext controls independent EnsureTail jobs. A cancelled context
+	// excludes new work or stops an admitted job. A nil function allows all.
+	TailContext func(hash string) context.Context
+	TailSkipped func()
+}
+
+// ErrWarmWorkRemoved marks cancellation due to release removal. Automatic work
+// stops for either cancellation cause, but removal is not a cold-policy skip.
+var ErrWarmWorkRemoved = errors.New("release removed")
+
+// PolicyCancelled reports whether a context stopped because its policy changed.
+func PolicyCancelled(ctx context.Context) bool {
+	return ctx != nil && ctx.Err() != nil && !errors.Is(context.Cause(ctx), ErrWarmWorkRemoved)
 }
 
 const (
@@ -333,6 +347,8 @@ type DiskWarmupCache struct {
 	fillAllocExtra map[string]int64    // measured excess for the next rolling admission; under tailMu
 	tailQueue      chan tailJob        // index-mode tail fills, one worker
 	tailQueueOnce  sync.Once
+	tailContext    func(hash string) context.Context
+	tailSkipped    func()
 	removals       atomic.Int64 // bumped by every removal; a waiter older than one drops its block
 	walks          atomic.Int64 // quota walks of the directory; tests count them to prove the low-water mark spares the next head write one
 	warmupStarts   sync.Map     // path -> time.Time (STARTING timestamp, for duration histogram)
@@ -463,9 +479,11 @@ func InitDiskWarmup(opts Options) {
 
 	var info StartInfo
 	DiskWarmup = &DiskWarmupCache{
-		dir:      dir,
-		indexDir: opts.Dir,
-		writeCh:  make(chan warmupWrite, 32),
+		dir:         dir,
+		indexDir:    opts.Dir,
+		writeCh:     make(chan warmupWrite, 32),
+		tailContext: opts.TailContext,
+		tailSkipped: opts.TailSkipped,
 	}
 
 	// One-shot migration: head files written before the density invariant may hold holes
@@ -1425,15 +1443,23 @@ func (d *DiskWarmupCache) EnsureTail(hash string, fileID int, fileSize int64) {
 	if d == nil || TailFetch == nil || hash == "" || fileSize <= 0 {
 		return
 	}
+	job := tailJob{hash: hash, fileID: fileID, fileSize: fileSize}
+	if d.tailContext != nil {
+		job.context = d.tailContext(hash)
+	}
+	if d.tailBlocked(job) {
+		return
+	}
 	if d.TailReady(hash, fileID) {
 		return
 	}
 	path := d.tailPath(hash, fileID)
+	job.path = path
 	if _, busy := d.tailFills.LoadOrStore(path, true); busy {
 		return
 	}
 	if persistTails {
-		d.queueIndexTail(path, hash, fileID, fileSize)
+		d.queueIndexTail(job)
 		return
 	}
 
@@ -1448,6 +1474,9 @@ func (d *DiskWarmupCache) EnsureTail(hash string, fileID int, fileSize int64) {
 		var fetched int64
 		buf := make([]byte, tailFillChunk)
 		for rel := int64(0); rel < tailLen; {
+			if d.tailBlocked(job) {
+				return
+			}
 			end := rel + tailFillChunk
 			if end > tailLen {
 				end = tailLen
@@ -1457,6 +1486,9 @@ func (d *DiskWarmupCache) EnsureTail(hash string, fileID int, fileSize int64) {
 				continue
 			}
 			n, err := TailFetch(hash, fileID, tailStart+rel, buf[:end-rel])
+			if d.tailBlocked(job) {
+				return
+			}
 			if err != nil || n <= 0 {
 				logf.Info(fmt.Sprintf("[DiskWarmup] Tail fill stopped at %.1f/%.1fMB for %s: %v", float64(rel)/(1<<20), float64(tailLen)/(1<<20), filepath.Base(path), err), "file", filepath.Base(path), "err", err)
 				return
@@ -1642,19 +1674,20 @@ type tailJob struct {
 	path, hash string
 	fileID     int
 	fileSize   int64
+	context    context.Context
 }
 
 const tailQueueLen = 8192
 
-func (d *DiskWarmupCache) queueIndexTail(path, hash string, fileID int, fileSize int64) {
+func (d *DiskWarmupCache) queueIndexTail(job tailJob) {
 	d.tailQueueOnce.Do(func() {
 		d.tailQueue = make(chan tailJob, tailQueueLen)
 		go d.indexTailWorker()
 	})
 	select {
-	case d.tailQueue <- tailJob{path, hash, fileID, fileSize}:
+	case d.tailQueue <- job:
 	default:
-		d.tailFills.Delete(path) // full: the next scan of the file queues it again
+		d.tailFills.Delete(job.path) // full: the next scan of the file queues it again
 	}
 }
 
@@ -1665,6 +1698,17 @@ func (d *DiskWarmupCache) indexTailWorker() {
 	}
 }
 
+// tailBlocked counts a policy-cancelled tail job at the point it is dropped.
+func (d *DiskWarmupCache) tailBlocked(job tailJob) bool {
+	if job.context == nil || job.context.Err() == nil {
+		return false
+	}
+	if d.tailSkipped != nil && PolicyCancelled(job.context) {
+		d.tailSkipped()
+	}
+	return true
+}
+
 // fillIndexTail writes one whole tail window once every piece under it has verified.
 func (d *DiskWarmupCache) fillIndexTail(job tailJob) {
 	defer func() {
@@ -1672,16 +1716,22 @@ func (d *DiskWarmupCache) fillIndexTail(job tailJob) {
 			logf.Info(fmt.Sprintf("[DiskWarmup] index tail fill panicked for %s: %v", filepath.Base(job.path), r), "file", filepath.Base(job.path), "r", r)
 		}
 	}()
-	if d.TailReady(job.hash, job.fileID) || TailFetch == nil {
+	if d.tailBlocked(job) || d.TailReady(job.hash, job.fileID) || TailFetch == nil {
 		return
 	}
 	tailStart, tailLen := d.tailWindow(job.path, job.fileSize)
 	if RangeVerified != nil {
+		if d.tailBlocked(job) {
+			return
+		}
 		if RequestPieces != nil {
 			RequestPieces(job.hash, job.fileID, tailStart, tailLen)
 		}
 		deadline := time.Now().Add(verifyWaitMax)
 		for !RangeVerified(job.hash, job.fileID, tailStart, tailLen) {
+			if d.tailBlocked(job) {
+				return
+			}
 			if time.Now().After(deadline) {
 				atomic.AddInt64(&unverifiedDrops, 1)
 				logf.Info(fmt.Sprintf("[DiskWarmup] Tail of %s did not verify in %s", filepath.Base(job.path), verifyWaitMax), "file", filepath.Base(job.path), "verify_wait_max", verifyWaitMax)
@@ -1691,7 +1741,13 @@ func (d *DiskWarmupCache) fillIndexTail(job tailJob) {
 		}
 	}
 	buf := make([]byte, tailLen)
+	if d.tailBlocked(job) {
+		return
+	}
 	n, err := TailFetch(job.hash, job.fileID, tailStart, buf)
+	if d.tailBlocked(job) {
+		return
+	}
 	if err != nil || int64(n) != tailLen {
 		logf.Info(fmt.Sprintf("[DiskWarmup] Tail fill of %s failed: %d/%d bytes, %v", filepath.Base(job.path), n, tailLen, err), "file", filepath.Base(job.path), "n", n, "tail_len", tailLen, "err", err)
 		return

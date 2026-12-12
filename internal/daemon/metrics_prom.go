@@ -294,6 +294,7 @@ func collectWarmupProm(w *promtext.Writer) {
 			promSample(warmFillsMountCached.Load(), lbl("trigger", "mount"), lbl("outcome", "cached")),
 		}, addWarmFillSamples(add)...)...)
 	collectAddWarmProm(w, add)
+	collectWarmPolicyProm(w)
 	collectCatchupProm(w, catchupFiles)
 	collectWarmNextProm(w, warmNext)
 }
