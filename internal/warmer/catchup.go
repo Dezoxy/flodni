@@ -3,15 +3,14 @@ package warmer
 import "time"
 
 // The catch-up feeder (Dezoxy fork, Readiness step 3): it hands the library's
-// never-warmed files to the warmer a hash at a time, slowly, and ends a pass when the
-// cache has no room or its disk misbehaves. It only paces and stops: which files are
-// candidates is the caller's list, and every fill, wake and record is the warmer's, so
-// a catch-up file is woken only through Deps.WakeStored and never evicts (hard rule 3,
-// docs/roadmap.md). The daemon runs it from warm_catchup.go.
+// eligible files to the warmer a hash at a time, slowly, and ends a pass when the
+// cache cannot make room or its disk misbehaves. The daemon selects candidates in
+// warm_catchup.go. The warmer applies the eviction policy, wakes torrents only
+// through Deps.WakeStored (hard rule 3), fills the windows and records the outcome.
 
 // States of the files a pass left, the keys of PassResult.Left.
 const (
-	LeftNoRoom        = "left_no_room"        // the cache is full: catch-up never evicts
+	LeftNoRoom        = "left_no_room"        // the cache cannot make room under the catch-up policy
 	LeftNotStored     = "not_stored"          // the engine refused to wake the hash
 	LeftNoLonger      = "no_longer_candidate" // Still said no just before the feed
 	LeftCacheFailures = "left_cache_failures" // the pass ended on its third cache-side failure
@@ -23,7 +22,7 @@ const (
 // files end a pass: a failing disk would otherwise be tried file after file.
 const MaxCacheFailures = 3
 
-// Candidate is the never-warmed files of one hash.
+// Candidate lists the eligible files of one hash in feed order.
 type Candidate struct {
 	Hash  string
 	Files []File
@@ -73,8 +72,8 @@ type PassResult struct {
 
 // Pass feeds the candidates in order. It feeds one hash only once the warmer is idle
 // (nothing queued, nothing running, no pause) and the previous feed's k files have had
-// k intervals, so adds are never queued behind it. It ends early on the no-room flag
-// (catch-up never evicts), on MaxCacheFailures cache-side failures of its own files,
+// k intervals, so adds are never queued behind it. It ends early on the no-room flag,
+// on MaxCacheFailures cache-side failures of its own files,
 // on a pace of 0 and on Stop. It waits for the last hash to finish, so the flag and the
 // refusals of the last feed are in the result.
 func (fd *Feeder) Pass(cands []Candidate) PassResult {

@@ -450,6 +450,10 @@ func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evic
 			d.lastRead.Delete(u.key)
 		}
 		if headGone+tailGone > 0 {
+			if opts.trigger == TriggerCatchup {
+				catchupEvictions.Add(1)
+				catchupEvictedBytes.Add(headGone + tailGone)
+			}
 			// Reported with the bytes actually removed: a head gone with its tail stuck
 			// is still an eviction of that head.
 			evicted = append(evicted, Eviction{Key: u.key, HeadBytes: headGone, TailBytes: tailGone,

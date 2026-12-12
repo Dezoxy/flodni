@@ -221,6 +221,12 @@ func collectWarmupProm(w *promtext.Writer) {
 	w.Counter("flodni_warmup_evicted_bytes_total", "Bytes (allocated size) removed by quota eviction, by window.",
 		promSample(st.EvictedHeadBytes, lbl("window", "head")),
 		promSample(st.EvictedTailBytes, lbl("window", "tail")))
+	w.Counter("flodni_warm_catchup_evictions_total",
+		"Media files from which catch-up evicted one or both cache windows.",
+		promSample(st.CatchupEvictions))
+	w.Counter("flodni_warm_catchup_evicted_bytes_total",
+		"Allocated bytes removed by catch-up eviction.",
+		promSample(st.CatchupEvictedBytes))
 	w.Counter("flodni_warmup_unverified_drops_total",
 		"Warmup blocks, head or tail, never written because their pieces did not verify in time.",
 		promSample(warmup.UnverifiedDrops()))

@@ -73,6 +73,43 @@ func TestWarmPolicyNeedsTheStoreAndAPlay(t *testing.T) {
 	})
 }
 
+func TestWarmPolicyTracksRemainingPlayedFiles(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		drop func(*fileStateIndex, string)
+	}{
+		{"library removal", (*fileStateIndex).ForgetHash},
+		{"startup prune", (*fileStateIndex).ForgetMemory},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			x := warmIndex(t)
+			x.MarkPlayed(fk("aa", 1))
+			st := &fakeWarmStore{rows: []metadb.FileState{
+				{Hash: "AA", FileIdx: 1, LastPlayedAt: 5},
+				{Hash: "aa", FileIdx: 2, LastPlayedAt: 6},
+				{Hash: "bb", FileIdx: 1, LastPlayedAt: 7},
+				{Hash: "cc", FileIdx: 1, EvictedAt: 8},
+			}}
+			if err := x.attach(st); err != nil {
+				t.Fatal(err)
+			}
+			x.MarkPlayed(fk("AA", 1))
+			tt.drop(x, "AA")
+			if !x.PlayRecorded() || x.WarmPolicy() != warmup.EvictNeverPlayed {
+				t.Fatal("removing one pack lost the other recorded play")
+			}
+			tt.drop(x, "bb")
+			if x.PlayRecorded() || x.WarmPolicy() != warmup.EvictNone {
+				t.Fatal("eviction remains enabled after removing the last played file")
+			}
+			x.MarkPlayed(fk("cc", 1))
+			if x.WarmPolicy() != warmup.EvictNeverPlayed {
+				t.Fatal("a new play did not restore eviction")
+			}
+		})
+	}
+}
+
 // ---- EvictedSince: the eviction time in memory ----
 
 func TestEvictedSinceUsesTheTimeOfTheLastEviction(t *testing.T) {

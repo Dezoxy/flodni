@@ -9,10 +9,11 @@
 // records an outcome, so a file a restart or a wake error left is still known. Two workers take one hash at a time. Playback pauses all of it.
 //
 // Catch-up (Readiness step 3) is a second trigger on the same queue: AddCatchup takes
-// files of the library that were never warmed, and the Feeder in catchup.go hands them in
+// eligible library files, and the Feeder in catchup.go hands them in
 // one hash at a time, slowly, only while the warmer is idle. Catch-up checks for room
 // before waking a torrent and leaves the pass if it cannot make room. By default it
-// evicts nothing. If enabled, it uses the same evidence-gated policy as warm on add.
+// evicts nothing. If enabled, it requires current play evidence like warm on add
+// and protects even files whose play has expired.
 // Which files are candidates, and the passes, are the daemon's (warm_catchup.go).
 package warmer
 
@@ -134,7 +135,7 @@ type Deps struct {
 	// Policy is the eviction policy in force now: never EvictAny.
 	Policy func() warmup.EvictPolicy
 	// CatchupEvictNeverPlayed allows catch-up to use Policy (nil: disabled).
-	// It is checked at preflight and again at fill, including retries.
+	// Checked at preflight, fill and victim selection, including retries.
 	CatchupEvictNeverPlayed func() bool
 	// CatchupEverPlayed protects files whose recorded play predates the cache's
 	// playback protection period. Catch-up eviction requires this check.
@@ -573,8 +574,7 @@ func (w *Warmer) Idle() bool {
 	return idle && !w.d.PlaybackOpen()
 }
 
-// NoRoom reports that a catch-up file found the quota full since ResetNoRoom: catch-up
-// never evicts, so the feeder ends its pass.
+// NoRoom reports that catch-up could not make room since ResetNoRoom.
 func (w *Warmer) NoRoom() bool {
 	if w == nil {
 		return false
@@ -800,7 +800,7 @@ func (w *Warmer) runJob(j *job) {
 			}
 			return
 		case actSkipCatchup:
-			// Catch-up found the quota full and never evicts. An add file merged into
+			// Catch-up could not make room. An add file merged into
 			// this job may still evict under its own policy, so only the catch-up
 			// files are left.
 			var keep []*file
@@ -994,7 +994,9 @@ func (w *Warmer) policyFor(trigger string) warmup.EvictPolicy {
 func (w *Warmer) protectFor(trigger string, policy warmup.EvictPolicy) func(warmup.FileKey) bool {
 	if trigger == TriggerCatchup && policy == warmup.EvictNeverPlayed {
 		return func(k warmup.FileKey) bool {
-			return w.protect(k) || w.d.CatchupEverPlayed(k)
+			// A fetch can outlive the last recorded play. The final victim check
+			// runs under the lock that publishes changes to play protection.
+			return w.protect(k) || w.d.CatchupEverPlayed(k) || w.policyFor(trigger) != warmup.EvictNeverPlayed
 		}
 	}
 	return w.protect

@@ -109,11 +109,11 @@ type FillResult struct {
 // FillWindows completes the head window (up to min(FileSize, req.FileSize) from offset
 // 0) and the tail window of one file. It returns AlreadyWarm without fetching when both
 // are complete. Otherwise it checks room first, for every missing byte of both windows
-// before any fetch. A rolling catch-up fill defers eviction until its first verified
-// chunk is ready. For each chunk it asks for the pieces, reads through TailFetch to
-// drive the download and keep the torrent alive, waits for RangeVerified, reads the
-// whole chunk again,
-// checks RangeVerified once more and only then writes. It never uses WriteChunk's
+// before any fetch. A rolling catch-up fill stages every missing range on disk
+// before it can evict anything. For each chunk it asks for the pieces, reads
+// through TailFetch to drive the download and keep the torrent alive, waits for
+// RangeVerified, reads the whole chunk again, checks RangeVerified once more
+// and only then writes. It never uses WriteChunk's
 // EvictAny and never fires OnWarmupStateChange. It adds no peer discovery: it reads a
 // torrent the engine already has (hard rule 3).
 //
@@ -151,6 +151,9 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	}
 
 	catchup := req.Trigger == TriggerCatchup
+	if catchup && (d.indexDir == "" || d.indexDir != d.dir) {
+		return res, ErrCacheDir
+	}
 	rolling := catchup && req.Policy == EvictNeverPlayed
 	missing := func() int64 {
 		have := d.headSize(hpath)
@@ -195,23 +198,6 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	}
 	if req.RoomOnly {
 		return res, nil
-	}
-
-	// Rolling catch-up proves that the swarm can supply the first verified chunk
-	// before displacing anything.
-	admitted := !rolling
-	admit := func() error {
-		if rolling && stopped() {
-			return ErrStopped
-		}
-		if admitted {
-			return nil
-		}
-		if !roomCheck(false) {
-			return ErrNoRoom
-		}
-		admitted = true
-		return nil
 	}
 
 	write := d.writeWindow
@@ -281,6 +267,36 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		}
 	}
 
+	// A later chunk can time out even after the first one has verified.
+	// Keep the old files until both windows can be served without the swarm.
+	var tailBefore any
+	if rolling {
+		tailBefore, _ = d.tailCoverage.Load(tpath)
+		scratch, err := os.CreateTemp(d.indexDir, fillStagePrefix+"*")
+		if err != nil {
+			return res, err
+		}
+		defer func() { _ = scratch.Close() }()
+		// Keep only the descriptor so cancellation and a crash both free the space.
+		if err := os.Remove(scratch.Name()); err != nil {
+			return res, err
+		}
+		get, err = stageRollingWindows(scratch, buf, get, headHave, headTarget, tailStart, d.tailGaps(tpath, tailLen))
+		if err != nil {
+			return res, err
+		}
+		if stopped() {
+			return res, ErrStopped
+		}
+		tailNow, _ := d.tailCoverage.Load(tpath)
+		if d.headSize(hpath) < headHave || (tailBefore != nil && tailBefore != tailNow) {
+			return res, ErrEvicted
+		}
+		if !roomCheck(false) {
+			return res, ErrNoRoom
+		}
+	}
+
 	// Head: from what is on disk upward. The size is re-read each loop, so a scan fill
 	// that ran meanwhile is skipped over, and a size below what this fill wrote means
 	// the file was evicted: it is never re-created.
@@ -300,10 +316,11 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		if err := get(size, n); err != nil {
 			return res, err
 		}
-		if err := admit(); err != nil {
-			return res, err
-		}
 		d.tailMu.Lock()
+		if rolling && d.headSize(hpath) != size {
+			d.tailMu.Unlock()
+			continue // re-read the remaining range after a concurrent write
+		}
 		d.writeHeadWith(hpath, size, buf[:n], write)
 		d.tailMu.Unlock()
 		if writeErr != nil {
@@ -342,9 +359,6 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		if err := get(tailStart+rel, n); err != nil {
 			return res, err
 		}
-		if err := admit(); err != nil {
-			return res, err
-		}
 		// The wait can be long: check again before a write that would re-create it.
 		d.tailMu.Lock()
 		if covered, _ := d.tailCovered(tpath); covered < tailFloor || headGone() {
@@ -352,6 +366,10 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 			return res, ErrEvicted
 		}
 		val, ok := d.tailCoverage.Load(tpath)
+		if tailBefore != nil && tailBefore != val {
+			d.tailMu.Unlock()
+			return res, ErrEvicted
+		}
 		if !ok || !val.(*tailRange).covers(rel, rel+n) {
 			d.writeTailWith(hash, id, buf[:n], tailStart+rel, req.FileSize, write)
 		}
@@ -367,6 +385,49 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		res.TailBytes += n
 	}
 	return res, nil
+}
+
+// stageRollingWindows downloads the union of missing media ranges once, even
+// when a short file's windows overlap. A scan can fill part of a gap during the
+// download. Replay by media offset, never by chunk number or a sequential cursor.
+func stageRollingWindows(f *os.File, buf []byte, fetch func(int64, int64) error, headHave, headTarget, tailStart int64, gaps []tailSpan) (func(int64, int64) error, error) {
+	for i := range gaps {
+		gaps[i].start += tailStart
+		gaps[i].end += tailStart
+	}
+	staged := &tailRange{ranges: gaps}
+	staged.add(headHave, headTarget)
+	// Omit the middle of a large file so scratch offsets stay within the
+	// size of both windows. The ranges guard against reading sparse holes.
+	offset := func(off int64) int64 {
+		if off >= tailStart {
+			return off - max(0, tailStart-headTarget)
+		}
+		return off
+	}
+	for _, span := range staged.ranges {
+		for off := span.start; off < span.end; {
+			n := min(fillChunk, span.end-off)
+			if err := fetch(off, n); err != nil {
+				return nil, err
+			}
+			if _, err := f.WriteAt(buf[:n], offset(off)); err != nil {
+				return nil, err
+			}
+			off += n
+		}
+	}
+	// Surface delayed allocation errors before giving up any current window.
+	if err := f.Sync(); err != nil {
+		return nil, err
+	}
+	return func(off, n int64) error {
+		if !staged.covers(off, off+n) {
+			return ErrEvicted
+		}
+		_, err := f.ReadAt(buf[:n], offset(off))
+		return err
+	}, nil
 }
 
 // A windowWriter runs under tailMu and returns the handle that owns the written bytes.
@@ -445,7 +506,7 @@ func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []b
 		}()
 	}
 
-	stage, err := os.CreateTemp(d.dir, fillStagePrefix+"*")
+	stage, err := os.CreateTemp(d.indexDir, fillStagePrefix+"*")
 	if err != nil {
 		return ch, 0, err
 	}

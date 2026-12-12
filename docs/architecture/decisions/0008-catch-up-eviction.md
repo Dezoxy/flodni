@@ -25,12 +25,17 @@ period other cache writers use has expired.
 
 Before waking a torrent, catch-up checks whether free space and eligible
 victims can cover the missing windows without evicting or reserving space.
-The fill waits for its first verified chunk before evicting. It evicts only
-the whole files needed to fit the missing windows within the quota. Later
-writes enforce the quota without further evictions.
+The fill stages all missing verified bytes before evicting. It rechecks
+play evidence and victim protection before removing only enough whole
+files to fit the missing windows. Later writes enforce the quota without
+further evictions. Packs with eligible re-warms take priority over packs
+with only ordinary retries.
 
 ## Consequences
 
 Opted-in catch-up can continue past a full cache while enough eligible space
 remains. Evicted windows may need to be fetched from the swarm on a later
 play. Catch-up stops when it cannot make room under this policy.
+The filesystem needs temporary space outside the committed quota.
+A failed download leaves victims intact. A failure during installation
+can leave a partial fill because each window is replaced separately.

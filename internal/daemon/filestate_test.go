@@ -69,6 +69,31 @@ func TestFileStateWorksInMemoryWithNoStore(t *testing.T) {
 	}
 }
 
+type checkingPlayStore struct {
+	fakeWarmStore
+	check func()
+}
+
+func (s *checkingPlayStore) MarkFilePlayed(string, int, time.Time) error {
+	s.check()
+	return nil
+}
+
+func TestPlayedWriteIsOrderedWithRemoval(t *testing.T) {
+	x := warmIndex(t)
+	x.store = &checkingPlayStore{check: func() {
+		if x.warmMu.TryLock() {
+			x.warmMu.Unlock()
+			t.Error("ForgetHash could delete the row before the play write landed")
+		}
+		if !x.mu.TryLock() {
+			t.Fatal("a store write must not block eviction's memory checks")
+		}
+		x.mu.Unlock()
+	}}
+	x.MarkPlayed(fk("aa", 1))
+}
+
 func TestFileStateSurvivesAReloadThroughTheDatabase(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.db")
 	db := testStore(t, path)

@@ -47,7 +47,7 @@ type fileStateIndex struct {
 	logf    func(format string, v ...interface{})
 	m       map[warmup.FileKey]*fileStateEntry
 
-	// warmMu orders the store writes of the warm record and of eviction marks: it is
+	// warmMu orders the store writes of warm, play and eviction records with removal. It is
 	// held from computing a record to writing it, so two writers cannot reach the store
 	// in the opposite order of the memory update. Taken before mu, never inside it.
 	warmMu sync.Mutex
@@ -55,9 +55,9 @@ type fileStateIndex struct {
 	pending     map[warmup.FileKey]int64
 	wake        chan struct{}
 	deliveredAt func(k warmup.FileKey, fileSize int64) time.Time
-	// playLatch is set once any play is recorded, here or in the store. Warm on add
-	// evicts only with that evidence: without it every file ranks as never played.
-	playLatch bool
+	// playedFiles counts entries in m with a recorded play, even an expired one.
+	// Without this evidence every file would rank as never played.
+	playedFiles int
 }
 
 func newFileStateIndex(store fileStateStore, protectionDays int) *fileStateIndex {
@@ -106,10 +106,10 @@ func (x *fileStateIndex) attach(store fileStateStore) error {
 			e.evictedAt = max(e.evictedAt, r.EvictedAt)
 			e.warm.merge(r)
 			if t := time.Unix(r.LastPlayedAt, 0); r.LastPlayedAt > 0 && t.After(e.lastPlayed) {
+				if e.lastPlayed.IsZero() {
+					x.playedFiles++
+				}
 				e.lastPlayed = t
-			}
-			if r.LastPlayedAt > 0 {
-				x.playLatch = true
 			}
 		}
 	})
@@ -142,7 +142,7 @@ func (x *fileStateIndex) IsPlayed(k warmup.FileKey) bool {
 func (x *fileStateIndex) PlayRecorded() bool {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	return x.playLatch
+	return x.playedFiles > 0
 }
 
 // EverPlayed reports whether any confirmed play was ever recorded for the file, expired
@@ -163,13 +163,13 @@ func (x *fileStateIndex) HasEvictedMark(k warmup.FileKey) bool {
 	return e != nil && e.evicted
 }
 
-// WarmPolicy is the eviction policy warm on add may use: EvictNeverPlayed only when the
-// state database is attached and some play was recorded (step 1 decision 6). Without
+// WarmPolicy permits EvictNeverPlayed only when the state database is attached
+// and a play remains recorded in the library (step 1 decision 6). Without
 // that evidence "never played" is every file, so it evicts nothing: EvictNone.
 func (x *fileStateIndex) WarmPolicy() warmup.EvictPolicy {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if x.store != nil && x.playLatch {
+	if x.store != nil && x.playedFiles > 0 {
 		return warmup.EvictNeverPlayed
 	}
 	return warmup.EvictNone
@@ -188,6 +188,9 @@ func (x *fileStateIndex) EvictedSince(k warmup.FileKey, since time.Time) bool {
 // MarkPlayed records a confirmed play.
 func (x *fileStateIndex) MarkPlayed(k warmup.FileKey) {
 	k = normKey(k)
+	// A delayed store write must not recreate a removed torrent's play on restart.
+	x.warmMu.Lock()
+	defer x.warmMu.Unlock()
 	now := x.now()
 	var st fileStateStore
 	warmup.UpdateEvictionProtection(func() {
@@ -197,8 +200,10 @@ func (x *fileStateIndex) MarkPlayed(k warmup.FileKey) {
 			e = &fileStateEntry{}
 			x.m[k] = e
 		}
+		if e.lastPlayed.IsZero() {
+			x.playedFiles++
+		}
 		e.lastPlayed = now
-		x.playLatch = true
 		st = x.store
 		x.mu.Unlock()
 	})
@@ -264,18 +269,25 @@ func (x *fileStateIndex) ClearEvicted(k warmup.FileKey) bool {
 // ForgetMemory drops the in-memory entries of a torrent.
 func (x *fileStateIndex) ForgetMemory(hash string) {
 	hash = strings.ToLower(hash)
-	x.mu.Lock()
-	for k := range x.m {
-		if k.Hash == hash {
-			delete(x.m, k)
+	// Losing the last play protects every file from catch-up eviction. Publish
+	// that change under the same lock as the final victim check and removal.
+	warmup.UpdateEvictionProtection(func() {
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		for k, e := range x.m {
+			if k.Hash == hash {
+				if !e.lastPlayed.IsZero() {
+					x.playedFiles--
+				}
+				delete(x.m, k)
+			}
 		}
-	}
-	for k := range x.pending {
-		if k.Hash == hash {
-			delete(x.pending, k)
+		for k := range x.pending {
+			if k.Hash == hash {
+				delete(x.pending, k)
+			}
 		}
-	}
-	x.mu.Unlock()
+	})
 }
 
 // ForgetHash drops a torrent that left the library, in memory and in the store.

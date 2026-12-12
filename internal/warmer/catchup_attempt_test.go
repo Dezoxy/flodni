@@ -131,6 +131,29 @@ func TestCatchupEvictionRequiresOptInAndPlaybackEvidence(t *testing.T) {
 	}
 }
 
+func TestCatchupRechecksPlayEvidenceAtVictimSelection(t *testing.T) {
+	e := newEnv(t, func(d *Deps) {
+		d.Workers = 1
+		d.CatchupEvictNeverPlayed = func() bool { return true }
+		d.CatchupEverPlayed = func(warmup.FileKey) bool { return false }
+	})
+	e.set(func() { e.policy = warmup.EvictNeverPlayed })
+	e.catchupFill(roomAvailable, func(req warmup.FillRequest) (warmup.FillResult, error) {
+		victim := warmup.FileKey{Hash: "bb", FileIdx: 1}
+		if req.Policy != warmup.EvictNeverPlayed || req.Protect(victim) {
+			t.Error("eligible victim protected at the start of the fill")
+		}
+		// The last played title left the library during the fetch.
+		e.set(func() { e.policy = warmup.EvictNone })
+		if !req.Protect(victim) {
+			t.Error("stale policy allowed eviction after losing playback evidence")
+		}
+		return warmup.FillResult{}, warmup.ErrNoRoom
+	})
+	e.w.AddCatchup("aa", []File{f(1)})
+	e.until("the catch-up pass to stop", func() bool { return e.w.NoRoom() && e.w.Idle() })
+}
+
 func TestCatchupRechecksPolicyAfterWakeAndStopsIfRoomDisappears(t *testing.T) {
 	var enabled atomic.Bool
 	enabled.Store(true)

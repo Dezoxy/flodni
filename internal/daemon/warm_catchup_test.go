@@ -215,6 +215,41 @@ func TestAPassFeedsTheNewestStubFirstAndEachHashOnce(t *testing.T) {
 	}
 }
 
+func TestAPassPrioritisesRewarmsWithinAndAcrossPacks(t *testing.T) {
+	e := rewarmEnv(t)
+	e.c.scope = func() string { return scopeRetries }
+	e.items = []library.Item{
+		stub("aa", 1, 400), stub("bb", 1, 300), stub("bb", 2, 300),
+		stub("bb", 3, 300), stub("cc", 1, 200), stub("dd", 1, 100),
+	}
+	for _, k := range []warmup.FileKey{fk("aa", 1), fk("bb", 1), fk("bb", 3), fk("cc", 1)} {
+		e.x.RecordWarm(warmUpdate{key: k, cache: cacheDroppedQuota})
+	}
+	for _, k := range []warmup.FileKey{fk("bb", 2), fk("dd", 1)} {
+		e.x.MarkPlayed(k)
+		e.x.OnEvicted([]warmup.Eviction{{Key: k}})
+	}
+	e.c.runPass()
+	const want = "bb/2,1,3 dd/1 aa/1 cc/1"
+	if got := strings.Join(e.tg.feeds(), " "); got != want {
+		t.Fatalf("fed %q, want %q", got, want)
+	}
+}
+
+func TestARewarmInTheSameSecondAsThePlayDoesNotRepeat(t *testing.T) {
+	e := rewarmEnv(t)
+	e.items = []library.Item{stub("aa", 1, 100)}
+	k := fk("aa", 1)
+	e.x.MarkPlayed(k)
+	e.x.RecordWarm(warmUpdate{key: k, cache: cacheCached, attemptAt: e.now})
+	e.x.OnEvicted([]warmup.Eviction{{Key: k}})
+	e.advance(24 * time.Hour)
+	e.c.runPass()
+	if got := e.tg.feeds(); len(got) != 0 {
+		t.Fatalf("repeated the attempt without another play: %v", got)
+	}
+}
+
 func TestAPassSkipsWarmFilesAndWritesTheCachedRecordWithoutAWake(t *testing.T) {
 	e := newCatchupEnv(t)
 	e.items = []library.Item{stub("aa", 1, 100), stub("aa", 2, 100)}

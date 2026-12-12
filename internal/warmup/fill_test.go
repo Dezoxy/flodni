@@ -868,8 +868,9 @@ func TestRollingCatchupStopsWhenAnotherWriterTakesTheRoom(t *testing.T) {
 		return originalFetch(hash, id, off, dst)
 	}
 	res, err := d.FillWindows(req)
-	if !errors.Is(err, ErrNoRoom) || res.Evicted != 1 || res.HeadBytes != 9*mb || res.TailBytes != 0 ||
-		d.TrackedBytes() != quota-3*mb || !exists(d.filePath(held, 1)) || !exists(d.filePath("concurrent", 1)) {
+	if !errors.Is(err, ErrNoRoom) || res.Evicted != 0 || res.HeadBytes != 0 || res.TailBytes != 0 ||
+		d.TrackedBytes() != quota+4*mb || !exists(d.filePath(held, 1)) || !exists(d.filePath(victim, 1)) ||
+		!exists(d.filePath("concurrent", 1)) {
 		t.Fatalf("fill with competing write: res=%+v err=%v tracked=%d", res, err, d.TrackedBytes())
 	}
 }
@@ -971,17 +972,17 @@ func TestRollingCatchupMeasuresStagedTailAllocation(t *testing.T) {
 	// including metadata, and the protected baseline cannot be evicted to fit it.
 	d.credit(path, 4*tailPage)
 	setTotal(d, quota-6*tailPage)
-	fetch := TailFetch
+	req := fillReq()
+	req.FileSize, req.Trigger = 9*tailPage, TriggerCatchup
+	// Compete after admission, when the head has been committed.
 	wrote := false
-	TailFetch = func(hash string, id int, off int64, dst []byte) (int, error) {
+	req.Stop = func() bool {
 		if !wrote && d.headSize(hpath) == tailPage {
 			wrote = true
 			d.writeTail("competing", 1, s.data[:3*tailPage], 0, 3*tailPage)
 		}
-		return fetch(hash, id, off, dst)
+		return false
 	}
-	req := fillReq()
-	req.FileSize, req.Trigger = 9*tailPage, TriggerCatchup
 	req.Protect = func(k FileKey) bool { return k.Hash == baseHash }
 	res, err := d.FillWindows(req)
 	if !errors.Is(err, ErrNoRoom) || res.Evicted != 0 || res.HeadBytes != tailPage || res.TailBytes != 0 ||
@@ -1086,5 +1087,109 @@ func TestCatchupStartupRemovesStagesAndRechecksExistingAllocation(t *testing.T) 
 	if !errors.Is(err, ErrNoRoom) || res.HeadBytes != 9*mb || res.TailBytes != 4*mb ||
 		d.TrackedBytes() != quota-mb+tailPage {
 		t.Fatalf("catch-up after restart: res=%+v err=%v tracked=%d", res, err, d.TrackedBytes())
+	}
+}
+
+func TestRollingCatchupLateDownloadFailureKeepsBothWindowsAndVictim(t *testing.T) {
+	s := newSwarm(fillFile).allArrive()
+	delete(s.arrive, 31) // only the final tail chunk cannot verify
+	d := fillEnv(t, s)
+	victim, held := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	sparseFile(t, d.filePath(victim, 1), 16*mb, 2*time.Hour)
+	sparseFile(t, d.filePath(held, 1), quota-16*mb-mb-mb/2, time.Hour)
+	d.writeHeadLocked(d.filePath(fillKey.Hash, fillKey.FileIdx), 0, s.data[:mb])
+	start := TailStart(fillFile)
+	d.writeTail(fillKey.Hash, fillKey.FileIdx, s.data[start:start+mb/2], start, fillFile)
+	setTotal(d, quota)
+	req := fillReq()
+	req.Trigger = TriggerCatchup
+	req.Protect = func(k FileKey) bool { return k.Hash == held }
+	res, err := d.FillWindows(req)
+	if !errors.Is(err, ErrTimeout) || !s.asked[31] {
+		t.Fatalf("want timeout on final piece, got %+v %v", res, err)
+	}
+	tail := make([]byte, mb/2)
+	n, readErr := d.ReadTail(fillKey.Hash, fillKey.FileIdx, tail, start, fillFile)
+	if readErr != nil || n != len(tail) || !bytes.Equal(tail, s.data[start:start+mb/2]) {
+		t.Fatalf("lost the original tail: n=%d err=%v", n, readErr)
+	}
+	if res.Evicted != 0 || !exists(d.filePath(victim, 1)) || res.HeadBytes != 0 || res.TailBytes != 0 ||
+		!bytes.Equal(onDisk(t, d), s.data[:mb]) || d.TrackedBytes() != quota {
+		t.Fatalf("failed download changed the cache: %+v tracked=%d", res, d.TrackedBytes())
+	}
+	if stages, err := filepath.Glob(filepath.Join(d.dir, fillStagePrefix+"*")); err != nil || len(stages) > 0 {
+		t.Fatalf("scratch files after failure: %v %v", stages, err)
+	}
+}
+
+func TestRollingCatchupReplaysOnlyRemainingGapsAtQuota(t *testing.T) {
+	s := newSwarm(fillFile).allArrive()
+	d := fillEnv(t, s)
+	diskQuotaGB = 128
+	// A simulated baseline leaves exactly enough room for both windows.
+	setTotal(d, quotaBytes()-FileSize-TailWarmupSize)
+	start := TailStart(fillFile)
+	s.onRequest = func(call int) {
+		if call == 2 {
+			d.writeHeadLocked(d.filePath(fillKey.Hash, fillKey.FileIdx), 0, s.data[:mb])
+			d.writeTail(fillKey.Hash, fillKey.FileIdx, s.data[start:start+mb], start, fillFile)
+		}
+	}
+	req := fillReq()
+	req.Trigger = TriggerCatchup
+	res, err := d.FillWindows(req)
+	if err != nil || res.HeadBytes != 8*mb || res.TailBytes != 4*mb || d.TrackedBytes() != 128<<30 {
+		t.Fatalf("fill after scan: %+v err=%v tracked=%d", res, err, d.TrackedBytes())
+	}
+	if !bytes.Equal(onDisk(t, d), s.data[:FileSize]) || !bytes.Equal(readTailWindow(t, d), s.data[start:]) {
+		t.Fatal("resumed window bytes differ from the torrent")
+	}
+}
+
+func TestRollingCatchupNeverRecreatesWindowsRemovedDuringFetch(t *testing.T) {
+	s := newSwarm(fillFile).allArrive()
+	d := fillEnv(t, s)
+	d.writeHeadLocked(d.filePath(fillKey.Hash, fillKey.FileIdx), 0, s.data[:mb])
+	s.onRequest = func(call int) {
+		if call == 3 {
+			d.removeHashFiles(fillKey.Hash)
+		}
+	}
+	req := fillReq()
+	req.Trigger = TriggerCatchup
+	res, err := d.FillWindows(req)
+	if !errors.Is(err, ErrEvicted) || res.HeadBytes != 0 || res.TailBytes != 0 ||
+		exists(d.filePath(fillKey.Hash, 1)) || exists(d.tailPath(fillKey.Hash, 1)) {
+		t.Fatalf("removed during fetch: %+v err=%v", res, err)
+	}
+}
+
+func TestRollingCatchupDownloadsOverlappingWindowsOnce(t *testing.T) {
+	s := newSwarm(tailPage).allArrive()
+	d := fillEnv(t, s)
+	req := fillReq()
+	req.FileSize, req.Trigger = tailPage, TriggerCatchup
+	res, err := d.FillWindows(req)
+	// One fetch drives the download, a second reads the verified piece.
+	if err != nil || s.fetchCount() != 2 || res.HeadBytes != tailPage || res.TailBytes != tailPage {
+		t.Fatalf("short file: res=%+v err=%v fetches=%d", res, err, s.fetchCount())
+	}
+	tail := make([]byte, tailPage)
+	n, err := d.ReadTail(fillKey.Hash, fillKey.FileIdx, tail, 0, tailPage)
+	if err != nil || n != len(tail) || !bytes.Equal(tail, s.data) || !bytes.Equal(onDisk(t, d), s.data) {
+		t.Fatalf("overlapping windows differ from the torrent: n=%d err=%v", n, err)
+	}
+}
+
+func TestCatchupRequiresTheConfiguredIndexDirectory(t *testing.T) {
+	s := newSwarm(tailPage).allArrive()
+	d := fillEnv(t, s)
+	req := fillReq()
+	req.FileSize, req.Trigger = tailPage, TriggerCatchup
+	for _, dir := range []string{"", t.TempDir()} {
+		d.indexDir = dir
+		if _, err := d.FillWindows(req); !errors.Is(err, ErrCacheDir) || s.fetchCount() != 0 {
+			t.Fatalf("unconfigured or mismatched index: err=%v fetches=%d", err, s.fetchCount())
+		}
 	}
 }

@@ -36,17 +36,17 @@ func TestRollingCatchupFragmentedTailOnLinux(t *testing.T) {
 	baseline := quota - 6*tailPage - diskBytes(info)
 	setTotal(d, baseline+d.TrackedBytes())
 
-	fetch := TailFetch
+	req := fillReq()
+	req.FileSize, req.Trigger = 9*tailPage, TriggerCatchup
+	// Compete after admission, when the head has been committed.
 	wrote := false
-	TailFetch = func(hash string, id int, off int64, dst []byte) (int, error) {
+	req.Stop = func() bool {
 		if !wrote && d.headSize(head) == tailPage {
 			wrote = true
 			d.writeTail("competing", 1, s.data[:3*tailPage], 0, 3*tailPage)
 		}
-		return fetch(hash, id, off, dst)
+		return false
 	}
-	req := fillReq()
-	req.FileSize, req.Trigger = 9*tailPage, TriggerCatchup
 	res, err := d.FillWindows(req)
 	if !errors.Is(err, ErrNoRoom) || res.Evicted != 0 || !wrote || d.TrackedBytes() > quota {
 		t.Fatalf("fragmented tail fill: res=%+v err=%v tracked=%d", res, err, d.TrackedBytes())

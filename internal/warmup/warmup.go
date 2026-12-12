@@ -316,6 +316,7 @@ func (d *DiskWarmupCache) noteWrite(hash string, fileID int) {
 // DiskWarmupCache persists the first 128MB of each streamed file to SSD.
 type DiskWarmupCache struct {
 	dir            string
+	indexDir       string              // explicit index directory only, never the legacy engine's save path
 	headsChecked   int                 // heads the start-up hole check looked at (set once, before the workers run)
 	headsHoley     int                 // ...and the ones it dropped
 	mu             sync.Mutex          // protects quota enforcement
@@ -462,8 +463,9 @@ func InitDiskWarmup(opts Options) {
 
 	var info StartInfo
 	DiskWarmup = &DiskWarmupCache{
-		dir:     dir,
-		writeCh: make(chan warmupWrite, 32),
+		dir:      dir,
+		indexDir: opts.Dir,
+		writeCh:  make(chan warmupWrite, 32),
 	}
 
 	// One-shot migration: head files written before the density invariant may hold holes
@@ -524,8 +526,8 @@ func (d *DiskWarmupCache) scanExisting(checkHeads bool) (total int64, dropped, r
 	for _, e := range entries {
 		name := e.Name()
 		full := filepath.Join(dir, name)
-		if strings.HasPrefix(name, fillStagePrefix) && e.Type().IsRegular() {
-			removeFile(full) // a crash interrupted a catch-up commit
+		if d.indexDir != "" && d.indexDir == dir && strings.HasPrefix(name, fillStagePrefix) && e.Type().IsRegular() {
+			removeFile(filepath.Join(d.indexDir, name)) // a crash interrupted a catch-up commit
 			continue
 		}
 		if strings.HasSuffix(name, coverSuffix) {
@@ -622,28 +624,29 @@ func (d *DiskWarmupCache) handleReaper() {
 // bytes in production) lives until quota pressure, passes for warm coverage, and
 // falsifies every "it has a warmup" reading.
 func (d *DiskWarmupCache) reapIdle(max time.Duration) {
-	now := time.Now()
+	cutoff := time.Now().Add(-max).UnixNano()
 	d.handles.Range(func(key, val interface{}) bool {
-		path := key.(string)
 		ch := val.(*cachedHandle)
-		if now.UnixNano()-ch.lastUsedNano.Load() <= max.Nanoseconds() {
-			return true
-		}
-		// V2.0: Use LoadAndDelete + double-check to prevent TOCTOU with getHandle.
-		// If getHandle updated lastUsedNano between Range and delete, re-insert.
-		if actual, loaded := d.handles.LoadAndDelete(path); loaded {
-			ac := actual.(*cachedHandle)
-			if now.UnixNano()-ac.lastUsedNano.Load() < max.Nanoseconds() {
-				d.handles.Store(path, ac)
-				return true
-			}
-			ac.closed.Store(true)
-			_ = ac.f.Close() // never written through this handle
-			d.warmupStarts.Delete(path)
-			d.dropResidue(path)
+		if ch.lastUsedNano.Load() < cutoff {
+			d.reapHandle(key.(string), ch, cutoff)
 		}
 		return true
 	})
+}
+
+// Recheck after any write in progress. Never put a refreshed handle back:
+// catch-up may have replaced its inode and published coverage for new bytes.
+func (d *DiskWarmupCache) reapHandle(path string, ch *cachedHandle, cutoff int64) {
+	d.tailMu.Lock()
+	if ch.lastUsedNano.Load() >= cutoff || !d.handles.CompareAndDelete(path, ch) {
+		d.tailMu.Unlock()
+		return
+	}
+	ch.closed.Store(true)
+	_ = ch.f.Close()
+	d.warmupStarts.Delete(path)
+	d.tailMu.Unlock()
+	d.dropResidue(path)
 }
 
 // dropResidue removes a head file that stayed below the ready floor: the shape of an
@@ -1262,7 +1265,7 @@ func (d *DiskWarmupCache) writeTailWith(hash string, fileID int, data []byte, ab
 	_, pending := d.pendingAlloc[path]
 	// Stage data is already synced, but its rename must also be durable before a
 	// new sidecar can vouch for ranges absent from the previous inode.
-	synced := persistTails && (pending || syncFillDirectory(d.dir)) &&
+	synced := persistTails && (pending || syncFillDirectory(d.indexDir)) &&
 		d.saveCoverage(ch.f, path, tailStart, tailLen, tr)
 	if pending {
 		covered, _ := tr.snapshot()
@@ -1358,8 +1361,9 @@ func quotaBytes() int64 {
 // quota eviction moves the eviction ones: RemoveHash, dropResidue and the corrupt
 // file removal are not evictions.
 var (
-	evictedHeads, evictedHeadBytes atomic.Int64
-	evictedTails, evictedTailBytes atomic.Int64
+	evictedHeads, evictedHeadBytes        atomic.Int64
+	evictedTails, evictedTailBytes        atomic.Int64
+	catchupEvictions, catchupEvictedBytes atomic.Int64
 	// writeQueueDrops counts head chunks dropped because writeCh was full.
 	writeQueueDrops atomic.Int64
 )
@@ -1370,6 +1374,8 @@ type Stats struct {
 	EvictedHeads, EvictedTails int64
 	EvictedHeadBytes           int64
 	EvictedTailBytes           int64
+	CatchupEvictions           int64
+	CatchupEvictedBytes        int64
 	WriteQueueDrops            int64
 }
 
@@ -1377,12 +1383,14 @@ type Stats struct {
 // cache is enabled.
 func CounterStats() Stats {
 	return Stats{
-		QuotaBytes:       quotaBytes(),
-		EvictedHeads:     evictedHeads.Load(),
-		EvictedTails:     evictedTails.Load(),
-		EvictedHeadBytes: evictedHeadBytes.Load(),
-		EvictedTailBytes: evictedTailBytes.Load(),
-		WriteQueueDrops:  writeQueueDrops.Load(),
+		QuotaBytes:          quotaBytes(),
+		EvictedHeads:        evictedHeads.Load(),
+		EvictedTails:        evictedTails.Load(),
+		EvictedHeadBytes:    evictedHeadBytes.Load(),
+		EvictedTailBytes:    evictedTailBytes.Load(),
+		CatchupEvictions:    catchupEvictions.Load(),
+		CatchupEvictedBytes: catchupEvictedBytes.Load(),
+		WriteQueueDrops:     writeQueueDrops.Load(),
 	}
 }
 
