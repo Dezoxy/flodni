@@ -27,4 +27,6 @@ func (d *DiskWarmupCache) credit(path string, now int64) {
 func (d *DiskWarmupCache) debit(path string) {
 	atomic.AddInt64(&d.totalSize, -d.ledger[path])
 	delete(d.ledger, path)
+	delete(d.pendingAlloc, path)
+	delete(d.fillAllocExtra, path)
 }

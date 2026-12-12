@@ -91,34 +91,38 @@ func (x *fileStateIndex) attach(store fileStateStore) error {
 	if err != nil {
 		return err
 	}
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	x.store = store
-	for _, r := range rows {
-		k := normKey(warmup.FileKey{Hash: r.Hash, FileIdx: r.FileIdx})
-		e := x.m[k]
-		if e == nil {
-			e = &fileStateEntry{}
-			x.m[k] = e
+	warmup.UpdateEvictionProtection(func() {
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		x.store = store
+		for _, r := range rows {
+			k := normKey(warmup.FileKey{Hash: r.Hash, FileIdx: r.FileIdx})
+			e := x.m[k]
+			if e == nil {
+				e = &fileStateEntry{}
+				x.m[k] = e
+			}
+			e.evicted = e.evicted || r.EvictedAt > 0
+			e.evictedAt = max(e.evictedAt, r.EvictedAt)
+			e.warm.merge(r)
+			if t := time.Unix(r.LastPlayedAt, 0); r.LastPlayedAt > 0 && t.After(e.lastPlayed) {
+				e.lastPlayed = t
+			}
+			if r.LastPlayedAt > 0 {
+				x.playLatch = true
+			}
 		}
-		e.evicted = e.evicted || r.EvictedAt > 0
-		e.evictedAt = max(e.evictedAt, r.EvictedAt)
-		e.warm.merge(r)
-		if t := time.Unix(r.LastPlayedAt, 0); r.LastPlayedAt > 0 && t.After(e.lastPlayed) {
-			e.lastPlayed = t
-		}
-		if r.LastPlayedAt > 0 {
-			x.playLatch = true
-		}
-	}
+	})
 	return nil
 }
 
 // setProtectionDays sets how long a play protects its file; 0 means forever.
 func (x *fileStateIndex) setProtectionDays(days int) {
-	x.mu.Lock()
-	x.protect = time.Duration(days) * 24 * time.Hour
-	x.mu.Unlock()
+	warmup.UpdateEvictionProtection(func() {
+		x.mu.Lock()
+		x.protect = time.Duration(days) * 24 * time.Hour
+		x.mu.Unlock()
+	})
 }
 
 // IsPlayed reports whether a confirmed play protects the file now. After the
@@ -185,16 +189,19 @@ func (x *fileStateIndex) EvictedSince(k warmup.FileKey, since time.Time) bool {
 func (x *fileStateIndex) MarkPlayed(k warmup.FileKey) {
 	k = normKey(k)
 	now := x.now()
-	x.mu.Lock()
-	e := x.m[k]
-	if e == nil {
-		e = &fileStateEntry{}
-		x.m[k] = e
-	}
-	e.lastPlayed = now
-	x.playLatch = true
-	st := x.store
-	x.mu.Unlock()
+	var st fileStateStore
+	warmup.UpdateEvictionProtection(func() {
+		x.mu.Lock()
+		e := x.m[k]
+		if e == nil {
+			e = &fileStateEntry{}
+			x.m[k] = e
+		}
+		e.lastPlayed = now
+		x.playLatch = true
+		st = x.store
+		x.mu.Unlock()
+	})
 	if st != nil {
 		if err := st.MarkFilePlayed(k.Hash, k.FileIdx, now); err != nil {
 			x.logf("WARNING: file state: cannot store the play of %s/%d: %v", k.Hash, k.FileIdx, err)

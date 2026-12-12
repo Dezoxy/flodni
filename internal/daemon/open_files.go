@@ -37,19 +37,22 @@ func isFileOpen(k warmup.FileKey) bool {
 func installOpenFileHook() { warmup.IsOpen = isFileOpen }
 
 // holdFile counts h as holding the file (hash, fileID). It does nothing for a handle that
-// already holds a file or was released, and takes no lock, so callers may hold h.mu.
+// already holds a file or was released. Callers may hold h.mu because eviction
+// never takes a FUSE handle lock.
 func (h *MkvHandle) holdFile(hash string, fileID int) {
 	notePathFile(h.path, hash, fileID) // the read-ahead cache is keyed by path: see piece_drop.go
 	k := warmup.FileKey{Hash: hash, FileIdx: fileID}
-	v, ok := openFiles.Load(k)
-	if !ok {
-		v, _ = openFiles.LoadOrStore(k, &openFileCount{})
-	}
-	c := v.(*openFileCount)
-	c.n.Add(1)
-	if !h.openFile.CompareAndSwap(nil, c) {
-		c.n.Add(-1) // already counted, or released
-	}
+	warmup.UpdateEvictionProtection(func() {
+		v, ok := openFiles.Load(k)
+		if !ok {
+			v, _ = openFiles.LoadOrStore(k, &openFileCount{})
+		}
+		c := v.(*openFileCount)
+		c.n.Add(1)
+		if !h.openFile.CompareAndSwap(nil, c) {
+			c.n.Add(-1) // already counted, or released
+		}
+	})
 }
 
 // dropFile gives h's count back, once whatever calls it and however often. It is safe

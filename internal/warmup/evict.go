@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -94,6 +95,21 @@ var IsPlayed func(FileKey) bool
 // and tailMu, so it must read memory only, never block, never take a lock a reader
 // holds while it calls the cache, and never call a cache writer. Nil: no file is open.
 var IsOpen func(FileKey) bool
+
+// evictionProtectionMu linearizes catch-up's final victim selection and unlink
+// with publication of the protection those checks read. The lock order is the
+// cache's mu and tailMu, then evictionProtectionMu, then protection state locks.
+var evictionProtectionMu sync.Mutex
+
+// UpdateEvictionProtection publishes a change to the memory consulted by the
+// catch-up victim checks. Changes that only remove protection may proceed
+// independently. The update must never enter the cache or do I/O, and victim
+// checks must never publish protection themselves.
+func UpdateEvictionProtection(update func()) {
+	evictionProtectionMu.Lock()
+	defer evictionProtectionMu.Unlock()
+	update()
+}
 
 // OnEvicted, if set, receives the files one quota check evicted. It runs after the
 // cache's locks are released, so it may write to a database.
@@ -260,14 +276,18 @@ func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evic
 	for _, e := range entries {
 		name := e.Name()
 		isTail := strings.HasSuffix(name, tailSuffix)
-		if !isTail && !strings.HasSuffix(name, warmupSuffix) {
+		suffix := warmupSuffix
+		if isTail {
+			suffix = tailSuffix
+		}
+		stem, ok := strings.CutSuffix(name, suffix)
+		if !ok {
 			continue
 		}
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
-		stem := strings.TrimSuffix(strings.TrimSuffix(name, tailSuffix), warmupSuffix)
 		u := units[stem]
 		if u == nil {
 			u = &evictUnit{key: splitCacheName(stem)}
@@ -363,19 +383,38 @@ func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evic
 		return a.key.Hash+"-"+strconv.Itoa(a.key.FileIdx) < b.key.Hash+"-"+strconv.Itoa(b.key.FileIdx)
 	})
 
+	if opts.trigger == TriggerCatchup {
+		evictionProtectionMu.Lock()
+		defer evictionProtectionMu.Unlock()
+
+		// Confirm that the still-eligible set can make room before any unlink.
+		// Protection publishers cannot change the result during removal. An
+		// unlink failure can still leave some windows removed and room short.
+		eligible := victims[:0]
+		var available int64
+		for _, u := range victims {
+			if (IsOpen != nil && IsOpen(u.key)) || (opts.protect != nil && opts.protect(u.key)) ||
+				(IsPlayed != nil && IsPlayed(u.key)) {
+				continue
+			}
+			available += u.size()
+			eligible = append(eligible, u)
+			if available >= over {
+				break
+			}
+		}
+		if available < over {
+			return nil, false
+		}
+		victims = eligible
+	}
+
 	now := time.Now()
 	d.removals.Add(1)
 	failed := 0
 	for _, u := range victims {
 		if diskTotal+needed <= quota && (u.played || diskTotal+needed <= lowWater) {
 			break
-		}
-		// Playback, open handles and the in-flight set can change during the walk
-		// or a previous unlink. Check again immediately before evicting this unit.
-		if opts.trigger == TriggerCatchup &&
-			((IsOpen != nil && IsOpen(u.key)) || (opts.protect != nil && opts.protect(u.key)) ||
-				(IsPlayed != nil && IsPlayed(u.key))) {
-			continue
 		}
 		// A failed unlink is not an eviction: its bytes stay counted, and nothing is
 		// reported, so the state database does not mark a file that is still there.
@@ -394,6 +433,8 @@ func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evic
 			d.sizeCache.Delete(p)
 			d.tailCoverage.Delete(p)
 			delete(d.ledger, p)
+			delete(d.pendingAlloc, p)
+			delete(d.fillAllocExtra, p)
 			if i == 0 {
 				headGone = u.headBytes
 				evictedHeads.Add(1)

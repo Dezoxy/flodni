@@ -681,14 +681,16 @@ func (w *Warmer) protect(k warmup.FileKey) bool {
 }
 
 func (w *Warmer) setProtected(j *job, delta int) {
-	w.protectMu.Lock()
-	for _, k := range j.all {
-		w.protected[k] += delta
-		if w.protected[k] <= 0 {
-			delete(w.protected, k)
+	warmup.UpdateEvictionProtection(func() {
+		w.protectMu.Lock()
+		for _, k := range j.all {
+			w.protected[k] += delta
+			if w.protected[k] <= 0 {
+				delete(w.protected, k)
+			}
 		}
-	}
-	w.protectMu.Unlock()
+		w.protectMu.Unlock()
+	})
 }
 
 func (w *Warmer) worker() {

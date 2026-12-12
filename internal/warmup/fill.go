@@ -3,6 +3,7 @@ package warmup
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -30,7 +31,8 @@ const (
 
 const (
 	// fillChunk is the most one fetch holds: neither window is ever allocated whole.
-	fillChunk = 4 << 20
+	fillChunk       = 4 << 20
+	fillStagePrefix = ".warmup-fill-"
 )
 
 // How long one chunk and one file may take. Vars so tests don't wait them out.
@@ -148,10 +150,11 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		return res, fmt.Errorf("%w: %v", ErrCacheDir, err)
 	}
 
-	rolling := req.Trigger == TriggerCatchup && req.Policy == EvictNeverPlayed
+	catchup := req.Trigger == TriggerCatchup
+	rolling := catchup && req.Policy == EvictNeverPlayed
 	missing := func() int64 {
 		have := d.headSize(hpath)
-		if rolling {
+		if catchup {
 			return max(0, fillBlockEnd(headTarget)-fillBlockEnd(have)) + d.tailBlockGrowth(tpath, 0, tailLen)
 		}
 		bytes := max(0, headTarget-have)
@@ -166,8 +169,13 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	}
 	roomCheck := func(checkOnly bool) bool {
 		d.mu.Lock()
+		d.tailMu.Lock()
 		needed := missing()
-		if rolling && needed == 0 {
+		if rolling {
+			needed += d.fillAllocExtra[hpath] + d.fillAllocExtra[tpath]
+		}
+		d.tailMu.Unlock()
+		if catchup && needed == 0 {
 			d.mu.Unlock()
 			return true
 		}
@@ -182,7 +190,7 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	if rolling && !req.RoomOnly && stopped() {
 		return res, ErrStopped
 	}
-	if !roomCheck(req.RoomOnly || rolling) {
+	if !roomCheck(req.RoomOnly || catchup) {
 		return res, ErrNoRoom
 	}
 	if req.RoomOnly {
@@ -204,6 +212,16 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		}
 		admitted = true
 		return nil
+	}
+
+	write := d.writeWindow
+	var writeErr error
+	if catchup {
+		write = func(path string, ch *cachedHandle, data []byte, off int64, spans []tailSpan) (*cachedHandle, int, error) {
+			var n int
+			ch, n, writeErr = d.stageFillWrite(path, ch, data, off, spans)
+			return ch, n, writeErr
+		}
 	}
 
 	fileDeadline := time.Now().Add(fillFileTimeout)
@@ -286,15 +304,11 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 			return res, err
 		}
 		d.tailMu.Lock()
-		if rolling {
-			have := max(fillBlockEnd(d.headSize(hpath)), d.ledger[hpath])
-			if max(0, fillBlockEnd(size+n)-have) > max(0, quotaBytes()-d.TrackedBytes()) {
-				d.tailMu.Unlock()
-				return res, ErrNoRoom
-			}
-		}
-		d.writeHead(hpath, size, buf[:n])
+		d.writeHeadWith(hpath, size, buf[:n], write)
 		d.tailMu.Unlock()
+		if writeErr != nil {
+			return res, writeErr
+		}
 		if d.headSize(hpath) < size+n { // evicted or refused between the check and the write
 			return res, ErrEvicted
 		}
@@ -339,13 +353,12 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		}
 		val, ok := d.tailCoverage.Load(tpath)
 		if !ok || !val.(*tailRange).covers(rel, rel+n) {
-			if rolling && d.tailBlockGrowth(tpath, rel, rel+n) > max(0, quotaBytes()-d.TrackedBytes()) {
-				d.tailMu.Unlock()
-				return res, ErrNoRoom
-			}
-			d.writeTailLocked(hash, id, buf[:n], tailStart+rel, req.FileSize)
+			d.writeTailWith(hash, id, buf[:n], tailStart+rel, req.FileSize, write)
 		}
 		d.tailMu.Unlock()
+		if writeErr != nil {
+			return res, writeErr
+		}
 		val, ok = d.tailCoverage.Load(tpath)
 		if !ok || !val.(*tailRange).covers(rel, rel+n) || headGone() {
 			return res, ErrEvicted
@@ -356,28 +369,194 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	return res, nil
 }
 
+// A windowWriter runs under tailMu and returns the handle that owns the written bytes.
+type windowWriter func(path string, ch *cachedHandle, data []byte, off int64, spans []tailSpan) (*cachedHandle, int, error)
+
+func (d *DiskWarmupCache) writeWindow(path string, ch *cachedHandle, data []byte, off int64, _ []tailSpan) (*cachedHandle, int, error) {
+	n, err := ch.f.WriteAt(data, off)
+	if n > 0 {
+		d.markAllocationPending(path)
+		delete(d.fillAllocExtra, path)
+	}
+	return ch, n, err
+}
+
+func (d *DiskWarmupCache) markAllocationPending(path string) {
+	if d.pendingAlloc == nil {
+		d.pendingAlloc = make(map[string]struct{})
+	}
+	d.pendingAlloc[path] = struct{}{}
+}
+
+// refreshAllocation settles delayed allocation from ordinary writes before a catch-up
+// commit. A quota walk can record the pre-writeback block count, so paths remain pending
+// even when that walk replaces the ledger.
+func (d *DiskWarmupCache) refreshAllocation(path string) error {
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		d.debit(path)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	d.credit(path, allocatedBytes(fi))
+	delete(d.pendingAlloc, path)
+	return nil
+}
+
+// stageFillWrite keeps the live inode and its coverage intact until a synced sibling
+// file proves that its allocation fits. Filesystem metadata and delayed allocation can
+// make the actual block count differ from the admission estimate.
+func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []byte, off int64, spans []tailSpan) (*cachedHandle, int, error) {
+	for pending := range d.pendingAlloc {
+		if err := d.refreshAllocation(pending); err != nil {
+			return ch, 0, fmt.Errorf("warmup fill: settle cache allocation: %w", err)
+		}
+	}
+	fi, err := ch.f.Stat()
+	if err != nil {
+		return ch, 0, err
+	}
+	d.credit(path, allocatedBytes(fi))
+
+	// A refused first write should leave no empty cache window behind.
+	committed := false
+	if fi.Size() == 0 {
+		defer func() {
+			if !committed && removed(path) {
+				d.closeHandle(path)
+				extra := d.fillAllocExtra[path]
+				d.debit(path)
+				if extra > 0 {
+					d.fillAllocExtra[path] = extra
+				}
+				d.sizeCache.Delete(path)
+				d.tailCoverage.Delete(path)
+			}
+		}()
+	}
+
+	stage, err := os.CreateTemp(d.dir, fillStagePrefix+"*")
+	if err != nil {
+		return ch, 0, err
+	}
+	name := stage.Name()
+	defer func() {
+		if stage != nil {
+			_ = stage.Close()
+			_ = os.Remove(name)
+		}
+	}()
+
+	// Write ranges in offset order so the allocator can merge adjacent writes.
+	copySpan := func(start, end int64) error {
+		if end <= start {
+			return nil
+		}
+		_, err := io.CopyN(io.NewOffsetWriter(stage, start), io.NewSectionReader(ch.f, start, end-start), end-start)
+		return err
+	}
+	for _, span := range spans {
+		if err := copySpan(span.start, min(span.end, off)); err != nil {
+			return ch, 0, err
+		}
+	}
+	if _, err := stage.WriteAt(data, off); err != nil {
+		return ch, 0, err
+	}
+	for _, span := range spans {
+		if err := copySpan(max(span.start, off+int64(len(data))), span.end); err != nil {
+			return ch, 0, err
+		}
+	}
+
+	if err := stage.Chmod(fi.Mode().Perm()); err != nil {
+		return ch, 0, err
+	}
+	if err := stage.Sync(); err != nil {
+		return ch, 0, err
+	}
+	newSize, ok := fileAllocated(stage)
+	if !ok {
+		return ch, 0, errors.New("warmup fill: cannot measure staged allocation")
+	}
+	available := quotaBytes() - d.TrackedBytes()
+	growth := newSize - d.ledger[path]
+	if growth > available {
+		estimate := fillBlockGrowth(off, off+int64(len(data)), spans)
+		if estimate <= available && growth > estimate {
+			// Give the next admission the measured excess. The current fill
+			// never evicts again after its first chunk was admitted.
+			if d.fillAllocExtra == nil {
+				d.fillAllocExtra = make(map[string]int64)
+			}
+			d.fillAllocExtra[path] = growth - estimate
+		}
+		return ch, 0, ErrNoRoom
+	}
+	if err := os.Rename(name, path); err != nil {
+		return ch, 0, err
+	}
+
+	next := &cachedHandle{f: stage}
+	next.lastUsedNano.Store(time.Now().UnixNano())
+	d.replaceHandle(path, next)
+	d.credit(path, newSize)
+	delete(d.fillAllocExtra, path)
+	committed = true
+	stage = nil
+	return next, len(data), nil
+}
+
+// syncFillDirectory makes the staged rename durable before publishing new tail coverage.
+func syncFillDirectory(dir string) bool {
+	f, err := os.Open(dir)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	return f.Sync() == nil
+}
+
 // fillBlockEnd rounds a file offset up to the end of its allocation page.
 func fillBlockEnd(off int64) int64 { return (off + tailPage - 1) &^ (tailPage - 1) }
 
 // tailBlockGrowth estimates the blocks a tail write adds. An uncovered byte
 // range can share blocks with earlier writes, including on both sides of a gap.
 func (d *DiskWarmupCache) tailBlockGrowth(path string, start, end int64) int64 {
-	pos, end := start&^(tailPage-1), fillBlockEnd(end)
-	growth := end - pos
 	if val, ok := d.tailCoverage.Load(path); ok {
 		tr := val.(*tailRange)
 		tr.mu.Lock()
 		defer tr.mu.Unlock()
-		for _, r := range tr.ranges {
-			first := max(pos, r.start&^(tailPage-1))
-			last := min(end, fillBlockEnd(r.end))
-			if first < last {
-				growth -= last - first
-				pos = last
-			}
-			if pos >= end || first >= end {
-				break
-			}
+		return fillBlockGrowth(start, end, tr.ranges)
+	}
+	return fillBlockGrowth(start, end, nil)
+}
+
+func fillBlockGrowth(start, end int64, spans []tailSpan) int64 {
+	pos, end := start&^(tailPage-1), fillBlockEnd(end)
+	growth := end - pos
+	for _, r := range spans {
+		if r.start == r.end {
+			continue
+		}
+		first := max(pos, r.start&^(tailPage-1))
+		last := min(end, fillBlockEnd(r.end))
+		if first < last {
+			growth -= last - first
+			pos = last
+		}
+		if pos >= end || first >= end {
+			break
 		}
 	}
 	return growth

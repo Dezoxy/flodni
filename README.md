@@ -2662,13 +2662,23 @@ closed torrent and reports the engine's state for it before the pass).
     when it starts. A settings API update that omits it keeps its saved value.
     Before waking a torrent, catch-up checks whether free space and eligible
     victims can cover the missing windows. That check leaves the cache intact.
-    After the first chunk verifies, catch-up evicts only enough whole files to
-    fit the missing windows within the quota. The separate 95% low-water
-    mark for ordinary cache writes does not apply. If the cache cannot make
-    room, the pass ends, the file counts as `no_room`, and
+    After the first chunk verifies, catch-up rechecks the oldest eligible
+    files together. If a new play, open handle or warm fill protects one of
+    them and the remaining files cannot make enough room, it keeps them all.
+    Otherwise it evicts only enough whole files to fit the missing windows.
+    The separate 95% low-water mark for ordinary cache writes does not apply.
+    If the cache cannot make room, the pass ends, the file counts as `no_room`, and
     `flodni_warm_catchup_files{state="left_no_room"}` holds what the pass left.
-    Another writer can consume the available space during the fill. Each
-    subsequent catch-up write checks the quota without evicting more files.
+    Each catch-up write stages the updated head or tail, syncs it to disk
+    and measures its allocated blocks before replacing the cached window.
+    This check also runs when catch-up has no play history and cannot evict.
+    If another writer takes the space during the fill, catch-up stops before
+    publishing a window that would exceed the quota. A fill can evict
+    only at its initial admission. If allocation costs more than estimated,
+    a later pass can use the measured difference when choosing victims.
+    The quota counts
+    committed head and tail files. The cache filesystem also needs temporary
+    room for one replacement window and space for coverage records.
     A pass also ends after three cache-side failures (`lost`, `write_failed`)
     of its own files.
   - **Retries.** There is no new state: the 20 hours and the 4 failed
