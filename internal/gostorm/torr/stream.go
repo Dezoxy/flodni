@@ -205,15 +205,19 @@ func newStreamContext(parent context.Context, d time.Duration, idle bool) (conte
 // nothing for timeout; a bounded range or a HEAD ends that long after it started. engine builds
 // the context-bound engine reader; its context is the one the deadline cancels.
 func serveStream(resp http.ResponseWriter, req *http.Request, filePath string, modTime time.Time,
-	timeout time.Duration, bounded bool, engine func(context.Context) io.ReadSeeker) {
+	timeout time.Duration, bounded, exact bool, engine func(context.Context) io.ReadSeeker) {
 	openEnded := !bounded
 	ctx, idle, stop := newStreamContext(req.Context(), timeout, openEnded && req.Method == http.MethodGet)
 	defer stop()
 	req = req.WithContext(ctx)
 	rec := &endRecorder{}
 	wrappedResp := &contextResponseWriter{ResponseWriter: resp, ctx: ctx}
-	content := &recordingContent{ReadSeeker: &progressContent{ReadSeeker: engine(ctx), dl: idle}, rec: rec}
-	serveFileContent(wrappedResp, req, filePath, modTime, streamContent(content, req.Header.Get("Range")))
+	var content io.ReadSeeker = &recordingContent{ReadSeeker: &progressContent{ReadSeeker: engine(ctx), dl: idle}, rec: rec}
+	// A buffer refill can read past ServeContent's last copy of an exact range.
+	if !exact {
+		content = streamContent(content, req.Header.Get("Range"))
+	}
+	serveFileContent(wrappedResp, req, filePath, modTime, content)
 	countStreamEnd(openEnded, req.Method, rec, context.Cause(ctx))
 }
 
@@ -285,6 +289,19 @@ func attachmentDisposition(filePath string) string {
 }
 
 func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter) error {
+	return t.stream(fileID, 0, req, resp)
+}
+
+// StreamDemand is the in-process cold read path. It clamps the reader independent
+// of the configured playback read-ahead and checks the live file identity's length.
+func (t *Torrent) StreamDemand(fileID int, size int64, req *http.Request, resp http.ResponseWriter) error {
+	if size <= 0 {
+		return ErrProbeFile
+	}
+	return t.stream(fileID, size, req, resp)
+}
+
+func (t *Torrent) stream(fileID int, demandSize int64, req *http.Request, resp http.ResponseWriter) error {
 	// Increment active streams counter
 	streamID := atomic.AddInt32(&activeStreams, 1)
 	defer atomic.AddInt32(&activeStreams, -1)
@@ -330,6 +347,10 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 	if file == nil {
 		return fmt.Errorf("file with id %v not found", fileID)
 	}
+	end, bounded := boundedRangeEnd(req.Header.Get("Range"), file.Length())
+	if demandSize > 0 && (!bounded || file.Length() != demandSize) {
+		return ErrProbeFile
+	}
 	// Check file size limit
 	if int64(sets.MaxSize) > 0 && file.Length() > int64(sets.MaxSize) {
 		err := fmt.Errorf("file size exceeded max allowed %d bytes", sets.MaxSize)
@@ -352,11 +373,10 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 	}
 	// A bounded range (FetchBlock, FetchAhead) needs no read-ahead past its end; the pump
 	// asks for an open-ended one and keeps the full window (Dezoxy fork).
-	end, bounded := boundedRangeEnd(req.Header.Get("Range"), file.Length())
 	if bounded {
 		reader.SetBounded(end) // metrics and protection, with the read-ahead clamp on or off
 	}
-	if torrstor.BoundedReadahead && bounded {
+	if bounded && (torrstor.BoundedReadahead || demandSize > 0) {
 		reader.SetRangeEnd(end)
 	}
 	// Log connection
@@ -392,7 +412,7 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 		resp.Header().Set("Accept-Ranges", "bytes")
 	}
 	serveStream(resp, req, file.Path(), time.Unix(t.Timestamp, 0),
-		time.Duration(streamTimeout)*time.Second, bounded,
+		time.Duration(streamTimeout)*time.Second, bounded, demandSize > 0,
 		func(ctx context.Context) io.ReadSeeker { return &ctxReader{Reader: reader, ctx: ctx} })
 
 	if sets.BTsets.EnableDebug {

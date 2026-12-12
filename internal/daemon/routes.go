@@ -18,7 +18,7 @@ type controlHandlers struct {
 	Health, Live, Panel                                                  func(http.ResponseWriter, *http.Request)
 	WarmupEvict, Config, GostormSettings, Restart                        func(http.ResponseWriter, *http.Request)
 	LibraryAdd, LibraryRemove, LibraryList, LibraryInspect, LibraryAudit func(http.ResponseWriter, *http.Request)
-	LibraryFile, LibraryConfirm, LibraryProbe                            func(http.ResponseWriter, *http.Request)
+	LibraryFile, LibraryConfirm, LibraryProbe, LibraryPolicy             func(http.ResponseWriter, *http.Request)
 	Login, Logout                                                        func(http.ResponseWriter, *http.Request)
 }
 
@@ -53,6 +53,7 @@ func registerControlRoutes(r *apiauth.Registrar, h controlHandlers) {
 	r.Handle("/api/library/audit", h.LibraryAudit)
 	r.Handle("/api/library/file", h.LibraryFile)
 	r.Handle("/api/library/confirm", h.LibraryConfirm)
+	r.Handle("/api/library/policy", h.LibraryPolicy)
 }
 
 // handleLive answers GET /api/live: the process serves. It checks nothing, so a

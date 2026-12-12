@@ -134,6 +134,10 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	if req.FileSize <= 0 {
 		return res, errors.New("warmup fill: file size must be positive")
 	}
+	stopped := func() bool { return req.Stop != nil && req.Stop() }
+	if stopped() {
+		return res, ErrStopped
+	}
 
 	hash, id := req.Key.Hash, req.Key.FileIdx
 	hpath, tpath := d.filePath(hash, id), d.tailPath(hash, id)
@@ -170,7 +174,6 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	if trigger == "" {
 		trigger = TriggerWarmAdd
 	}
-	stopped := func() bool { return req.Stop != nil && req.Stop() }
 	var tailBefore any
 	roomCheck := func(checkOnly bool) error {
 		d.mu.Lock()
@@ -225,7 +228,7 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		}
 		return nil
 	}
-	if rolling && !req.RoomOnly && stopped() {
+	if stopped() {
 		return res, ErrStopped
 	}
 	if err := roomCheck(req.RoomOnly || catchup); err != nil {
@@ -277,7 +280,13 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 					request(hash, id, off, n)
 				}
 				// A reader drives the download and keeps the torrent from expiring.
+				if stopped() {
+					return ErrStopped
+				}
 				_, lastErr = fetch(hash, id, off, buf[:n])
+				if stopped() {
+					return ErrStopped
+				}
 				if !verify(hash, id, off, n) {
 					// Closing that reader clears the priorities the cache set under it,
 					// the request included: ask again.
@@ -295,6 +304,9 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 				counted = true
 			}
 			// Verified before and after the read: the bytes come from hashed pieces.
+			if stopped() {
+				return ErrStopped
+			}
 			if got, err := fetch(hash, id, off, buf[:n]); err == nil && int64(got) == n && verify(hash, id, off, n) {
 				return nil
 			}
@@ -346,6 +358,9 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		if err := get(size, n); err != nil {
 			return res, err
 		}
+		if stopped() {
+			return res, ErrStopped
+		}
 		d.tailMu.Lock()
 		if rolling && d.headSize(hpath) != size {
 			d.tailMu.Unlock()
@@ -388,6 +403,9 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		rel, n := gaps[0].start, min(fillChunk, gaps[0].end-gaps[0].start)
 		if err := get(tailStart+rel, n); err != nil {
 			return res, err
+		}
+		if stopped() {
+			return res, ErrStopped
 		}
 		// The wait can be long: check again before a write that would re-create it.
 		d.tailMu.Lock()

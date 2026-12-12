@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"flodni/internal/flog"
 	"sort"
@@ -181,15 +182,49 @@ func (x *fileStateIndex) CatchupFact(k warmup.FileKey) (fileWarm, bool) {
 
 // catchupGauge is flodni_warm_catchup_files: the backlog as of the last pass.
 type catchupGauge struct {
-	mu    sync.Mutex
-	m     map[string]int64
-	scope string // the scope of the last pass; "" before the first
+	mu     sync.Mutex
+	m      map[string]int64
+	byHash map[string]catchupGroupCounts
+	scope  string // the scope of the last pass; "" before the first
 }
 
-func (g *catchupGauge) set(m map[string]int64) {
+type catchupGroupCounts struct {
+	counts map[string]int64
+	guard  context.Context
+}
+
+func (g *catchupGauge) set(batch map[string]catchupGroupCounts, noRoom bool) map[string]int64 {
 	g.mu.Lock()
+	m := map[string]int64{}
+	g.byHash = make(map[string]catchupGroupCounts, len(batch))
+	for hash, group := range batch {
+		if warmContextBlocked(group.guard) {
+			continue
+		}
+		if noRoom {
+			group.counts[stateLeftNoRoom] = group.counts[statePending]
+			delete(group.counts, statePending)
+		}
+		for state, n := range group.counts {
+			m[state] += n
+		}
+		g.byHash[hash] = group
+	}
 	g.m = m
+	out := copyCatchupCounts(m)
 	g.mu.Unlock()
+	return out
+}
+
+// forget removes a newly cold release from the last pass's backlog without
+// reclassifying the library. It is considered afresh on a later pass.
+func (g *catchupGauge) forget(hash string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for state, n := range g.byHash[hash].counts {
+		g.m[state] -= n
+	}
+	delete(g.byHash, hash)
 }
 
 func (g *catchupGauge) setScope(s string) {
@@ -207,8 +242,12 @@ func (g *catchupGauge) getScope() string {
 func (g *catchupGauge) get() map[string]int64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return copyCatchupCounts(g.m)
+}
+
+func copyCatchupCounts(m map[string]int64) map[string]int64 {
 	out := map[string]int64{}
-	for k, v := range g.m {
+	for k, v := range m {
 		out[k] = v
 	}
 	return out
@@ -229,7 +268,7 @@ func collectCatchupProm(w *promtext.Writer, g *catchupGauge) {
 		promSample(b2i(sc == scopeAll), lbl("scope", scopeAll)),
 		promSample(b2i(sc == scopeRetries), lbl("scope", scopeRetries)))
 	w.Gauge("flodni_warm_catchup_files",
-		"Library files catch-up has not warmed, as of the last pass, by state: pending (candidates, also those a pass left because it was stopped, the pace was set to 0 or its disk failed), retry_wait (attempted under 20 hours ago, or a file of the same torrent failed), gave_up (4 failed attempts, or a file of the same torrent gave up on the swarm and nothing was delivered since), evicted (quota eviction removed it: left to its next play, unless it was played within played_protection_days; those are fed again as pending, see the README), not_stored (the engine refused to wake the torrent), out_of_scope (scope retries only: files warm on add never attempted, left to a play or to scope all) and left_no_room (candidates the last pass left because the cache was full). Already warm files are not counted.",
+		"Library files catch-up has not warmed, as of the last pass, by state: pending (candidates, also those a pass left because it was stopped, the pace was set to 0 or its disk failed), retry_wait (attempted under 20 hours ago, or a file of the same torrent failed), gave_up (4 failed attempts, or a file of the same torrent gave up on the swarm and nothing was delivered since), evicted (quota eviction removed it: left to its next play, unless it was played within played_protection_days; those are fed again as pending, see the README), not_stored (the engine refused to wake the torrent), out_of_scope (scope retries only: files warm on add never attempted, left to a play or to scope all) and left_no_room (candidates the last pass left because the cache was full). Excludes already warm files and releases with explicit cold policy.",
 		s...)
 }
 
@@ -253,6 +292,8 @@ func catchupRequirement(x *fileStateIndex) string {
 		return catchupSwitchOff
 	case c.WarmupDir == "":
 		return "warmup_dir is not set"
+	case warmPolicyUnavailable.Load():
+		return "the warm policy store is unavailable"
 	case x.storeRef() == nil:
 		return "the state database is not attached"
 	}
@@ -262,19 +303,21 @@ func catchupRequirement(x *fileStateIndex) string {
 // catchup is the pass loop. Everything it touches is a field, so a test needs no
 // engine, library or database.
 type catchup struct {
-	list     func() ([]library.Item, error)
-	complete func(warmup.FileKey) bool
-	facts    func(warmup.FileKey) (fileWarm, bool)
-	played   func(warmup.FileKey) (time.Time, bool) // last confirmed play and whether it is within played_protection_days; nil means never
-	record   func(warmUpdate)
-	target   warmer.Target
-	perHour  func() int
-	scope    func() string // warm_catchup_scope; nil means "all"
-	now      func() time.Time
-	stop     <-chan struct{}
-	poll     time.Duration // the feeder's wait for an idle warmer; 0 means 1 s
-	logf     func(format string, v ...interface{})
-	gauge    *catchupGauge
+	list        func() ([]library.Item, error)
+	complete    func(warmup.FileKey) bool
+	facts       func(warmup.FileKey) (fileWarm, bool)
+	played      func(warmup.FileKey) (time.Time, bool) // last confirmed play and whether it is within played_protection_days; nil means never
+	record      func(warmUpdate)
+	target      warmer.Target
+	perHour     func() int
+	scope       func() string // warm_catchup_scope; nil means "all"
+	now         func() time.Time
+	stop        <-chan struct{}
+	poll        time.Duration // the feeder's wait for an idle warmer; 0 means 1 s
+	logf        func(format string, v ...interface{})
+	gauge       *catchupGauge
+	warmContext func(hash string) context.Context
+	policySkip  func(files int)
 
 	passMu     sync.Mutex // held for a whole pass: the no-room flag is shared
 	passScope  string     // the scope the running pass reads once at its start
@@ -303,10 +346,12 @@ func newCatchup(w *warmer.Warmer, x *fileStateIndex, list func() ([]library.Item
 			}
 			return scopeAll
 		},
-		now:   time.Now,
-		stop:  backgroundStopChan,
-		logf:  func(f string, v ...interface{}) { flog.Printf(logger, f, v...) },
-		gauge: catchupFiles,
+		now:         time.Now,
+		stop:        backgroundStopChan,
+		logf:        func(f string, v ...interface{}) { flog.Printf(logger, f, v...) },
+		gauge:       catchupFiles,
+		warmContext: backgroundWarmContext,
+		policySkip:  func(files int) { countWarmPolicySkip(warmer.TriggerCatchup, files) },
 	}
 }
 
@@ -478,14 +523,22 @@ func (c *catchup) classify(g *group) ([]warmer.File, map[string]int64) {
 
 // plan feeds packs with re-warms first, newest first in each class. Keep a
 // mixed pack together so the feeder only needs to wake a hash once per pass.
-func (c *catchup) plan(gs []*group) ([]warmer.Candidate, map[string]int64) {
+func (c *catchup) plan(gs []*group, countSkips bool) ([]warmer.Candidate, map[string]catchupGroupCounts) {
 	var rewarms, cands []warmer.Candidate
-	total := map[string]int64{}
+	batch := make(map[string]catchupGroupCounts, len(gs))
 	for _, g := range gs {
-		pending, counts := c.classify(g)
-		for k, v := range counts {
-			total[k] += v
+		var guard context.Context
+		if c.warmContext != nil {
+			guard = c.warmContext(g.hash)
 		}
+		if warmContextBlocked(guard) {
+			if countSkips && c.policySkip != nil && warmup.PolicyCancelled(guard) {
+				c.policySkip(len(g.files))
+			}
+			continue
+		}
+		pending, counts := c.classify(g)
+		batch[g.hash] = catchupGroupCounts{counts: counts, guard: guard}
 		if counts[stateRewarm] > 0 {
 			rewarms = append(rewarms, warmer.Candidate{Hash: g.hash, Files: pending})
 		} else if len(pending) > 0 {
@@ -493,9 +546,9 @@ func (c *catchup) plan(gs []*group) ([]warmer.Candidate, map[string]int64) {
 		}
 	}
 	if len(rewarms) == 0 {
-		return cands, total
+		return cands, batch
 	}
-	return append(rewarms, cands...), total
+	return append(rewarms, cands...), batch
 }
 
 // logLine writes one "[WarmCatchup] {json}" line. It carries counts only: no path, no
@@ -528,8 +581,8 @@ func (c *catchup) runPass() bool {
 	for _, g := range gs {
 		byHash[g.hash] = g
 	}
-	cands, counts := c.plan(gs)
-	c.gauge.set(counts)
+	cands, batch := c.plan(gs, true)
+	counts := c.gauge.set(batch, false)
 	files := 0
 	for _, cd := range cands {
 		files += len(cd.Files)
@@ -539,24 +592,27 @@ func (c *catchup) runPass() bool {
 		"not_stored": counts[stateNotStored], "out_of_scope": counts[stateOutOfScope]})
 
 	fd := &warmer.Feeder{
-		Target:  c.target,
-		PerHour: c.perHour,
-		Stop:    c.stop,
-		Poll:    c.poll,
+		Target:        c.target,
+		PerHour:       c.perHour,
+		Stop:          c.stop,
+		Poll:          c.poll,
+		WarmContext:   func(hash string) context.Context { return batch[hash].guard },
+		PolicySkipped: c.policySkip,
 		// Fresh facts just before the feed: a file warmed, evicted or attempted since the
 		// list was made is not fed.
-		Still: func(hash string, f warmer.File) bool {
-			g := byHash[hash]
-			if g == nil {
-				return false
-			}
-			pending, _ := c.classify(g)
+		Recheck: func(candidate warmer.Candidate) []warmer.File {
+			pending, _ := c.classify(byHash[candidate.Hash])
+			still := make(map[int]bool, len(pending))
 			for _, p := range pending {
-				if p.Index == f.Index {
-					return true
+				still[p.Index] = true
+			}
+			var files []warmer.File
+			for _, f := range candidate.Files {
+				if still[f.Index] {
+					files = append(files, f)
 				}
 			}
-			return false
+			return files
 		},
 	}
 	res := fd.Pass(cands)
@@ -565,16 +621,8 @@ func (c *catchup) runPass() bool {
 	// pass left for lack of room moved out of pending. Files it left stopped, at pace 0
 	// or on a failing disk stay in pending; files it fed and that failed show as
 	// retry_wait.
-	_, after := c.plan(gs)
-	noRoom := int64(res.Left[warmer.LeftNoRoom])
-	if res.NoRoom {
-		// The pass ended on a full cache: the title that found it full (counted
-		// no_room and skipped, with no record) is left for room like the rest.
-		noRoom = after[statePending]
-	}
-	after[statePending] -= noRoom
-	after[stateLeftNoRoom] = noRoom
-	c.gauge.set(after)
+	_, final := c.plan(gs, false)
+	after := c.gauge.set(final, res.NoRoom)
 	c.logLine(map[string]interface{}{"event": "pass_end", "scope": c.passScope, "fed_hashes": res.Hashes, "fed": res.Fed, "no_room": res.NoRoom,
 		"left": res.Left, "pending": after[statePending], "retry_wait": after[stateRetryWait], "gave_up": after[stateGaveUp],
 		"evicted": after[stateEvicted], "not_stored": after[stateNotStored], "out_of_scope": after[stateOutOfScope], "seconds": int(time.Since(started).Seconds())})

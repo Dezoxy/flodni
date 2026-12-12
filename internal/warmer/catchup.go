@@ -1,6 +1,11 @@
 package warmer
 
-import "time"
+import (
+	"context"
+	"time"
+
+	"flodni/internal/warmup"
+)
 
 // The catch-up feeder (Dezoxy fork, Readiness step 3): it hands the library's
 // eligible files to the warmer a hash at a time, slowly, and ends a pass when the
@@ -30,7 +35,7 @@ type Candidate struct {
 
 // Target is what the feeder needs of the warmer; *Warmer is one.
 type Target interface {
-	AddCatchup(hash string, files []File) int
+	AddCatchup(hash string, files []File, earlier ...context.Context) int
 	Idle() bool
 	NoRoom() bool
 	ResetNoRoom()
@@ -50,10 +55,12 @@ func (w *Warmer) CatchupCacheFailures() int64 {
 // Feeder runs passes. Fields are set before the first Pass and not changed.
 type Feeder struct {
 	Target Target
-	// Still reports that the file is still a candidate. It runs just before the feed,
-	// so a file warmed, evicted or removed since the list was made is not fed. Nil
-	// means every file is.
-	Still func(hash string, f File) bool
+	// Recheck filters one candidate's files just before the feed, so a file warmed,
+	// evicted or removed since the list was made is not fed. Nil leaves all files.
+	Recheck func(Candidate) []File
+	// WarmContext can exclude a release and release its pacing wait on cancellation.
+	WarmContext   func(hash string) context.Context
+	PolicySkipped func(files int)
 	// PerHour is the files started per hour, read on each feed; 0 or less stops the
 	// pass. The wait after a feed is the files fed times an hour over this.
 	PerHour func() int
@@ -82,6 +89,7 @@ func (fd *Feeder) Pass(cands []Candidate) PassResult {
 	t.ResetNoRoom()
 	baseFailures := t.CatchupCacheFailures()
 	var next time.Time // when the previous feed's files have had their intervals
+	var paceDone <-chan struct{}
 	var last Candidate // the hash fed last, until its outcome is read
 	var lastFed int
 	settle := func() {
@@ -122,7 +130,7 @@ func (fd *Feeder) Pass(cands []Candidate) PassResult {
 			left(LeftCacheFailures, i)
 			return finish()
 		}
-		if !fd.sleepUntil(next) || !fd.waitIdle() {
+		if !fd.sleepUntil(next, paceDone) || !fd.waitIdle() {
 			left(LeftStopped, i)
 			return finish()
 		}
@@ -131,21 +139,30 @@ func (fd *Feeder) Pass(cands []Candidate) PassResult {
 			left(LeftRateOff, i)
 			return finish()
 		}
+		var guard context.Context
+		if fd.WarmContext != nil {
+			guard = fd.WarmContext(c.Hash)
+		}
+		if blocked(guard) {
+			if fd.PolicySkipped != nil && warmup.PolicyCancelled(guard) {
+				fd.PolicySkipped(len(c.Files))
+			}
+			res.Left[LeftNoLonger] += len(c.Files)
+			continue
+		}
 		if t.NotStored(c.Hash) {
 			res.Left[LeftNotStored] += len(c.Files)
 			continue
 		}
-		var files []File
-		for _, f := range c.Files {
-			if fd.Still == nil || fd.Still(c.Hash, f) {
-				files = append(files, f)
-			}
+		files := c.Files
+		if fd.Recheck != nil {
+			files = fd.Recheck(c)
 		}
 		res.Left[LeftNoLonger] += len(c.Files) - len(files)
 		if len(files) == 0 {
 			continue
 		}
-		k := t.AddCatchup(c.Hash, files)
+		k := t.AddCatchup(c.Hash, files, guard)
 		if k == 0 {
 			res.Left[LeftNoLonger] += len(files) // switched off or removed: nothing queued
 			continue
@@ -154,6 +171,10 @@ func (fd *Feeder) Pass(cands []Candidate) PassResult {
 		res.Fed += k
 		last, lastFed = c, k
 		next = time.Now().Add(time.Duration(k) * (time.Hour / time.Duration(perHour)))
+		paceDone = nil
+		if guard != nil {
+			paceDone = guard.Done()
+		}
 	}
 	if !fd.waitIdle() {
 		settle()
@@ -163,8 +184,9 @@ func (fd *Feeder) Pass(cands []Candidate) PassResult {
 	return finish()
 }
 
-// sleepUntil waits for the time, false if Stop closed first.
-func (fd *Feeder) sleepUntil(at time.Time) bool {
+// sleepUntil waits for the time or the last release's policy cancellation. It
+// returns false if the feeder was stopped.
+func (fd *Feeder) sleepUntil(at time.Time, paceDone <-chan struct{}) bool {
 	d := time.Until(at)
 	if d <= 0 {
 		return true
@@ -173,6 +195,8 @@ func (fd *Feeder) sleepUntil(at time.Time) bool {
 	defer timer.Stop()
 	select {
 	case <-timer.C:
+		return true
+	case <-paceDone:
 		return true
 	case <-fd.Stop:
 		return false

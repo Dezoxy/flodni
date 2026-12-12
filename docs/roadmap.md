@@ -1921,3 +1921,7 @@ reporting.
 - 2026-12-12, [ADR 8](architecture/decisions/0008-catch-up-eviction.md):
   catch-up can opt in to evicting cached windows of files without a recorded
   play. Free-space-only catch-up remains the default.
+- 2026-12-12, [ADR 9](architecture/decisions/0009-cold-releases.md):
+  implemented a persistent per-release cold policy, deferred activation on
+  the mount and optional absolute episode numbering. A simulated pack of
+  5,228 episodes exercises filing, retry, restart and removal.

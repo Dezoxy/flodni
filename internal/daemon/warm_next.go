@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"flodni/internal/flog"
 	"path/filepath"
@@ -45,9 +46,11 @@ type nextEpisodeWarm struct {
 	list func() ([]library.Item, error)
 	// room asks the cache, fetching and evicting nothing: whether both windows are warm
 	// already, or ErrNoRoom when the windows would not fit.
-	room func(k warmup.FileKey, size int64) (alreadyWarm bool, err error)
-	add  func(hash string, f warmer.File, done func()) bool
-	logf func(format string, v ...interface{})
+	room        func(k warmup.FileKey, size int64) (alreadyWarm bool, err error)
+	add         func(hash string, f warmer.File, done func(), guards ...context.Context) bool
+	logf        func(format string, v ...interface{})
+	warmContext func(hash string) context.Context
+	policySkip  func()
 
 	mu       sync.Mutex
 	inflight map[string]bool // by show directory
@@ -72,7 +75,7 @@ var warnWarmNextNoWarmOnAdd sync.Once
 // which is warm on add's (warm_on_add and warmup_dir).
 func warmNextEnabled() (enabled, sameTorrent bool) {
 	c := gc()
-	if c == nil || !c.WarmNextEpisode {
+	if c == nil || !c.WarmNextEpisode || warmPolicyUnavailable.Load() {
 		return false, false
 	}
 	if !warmOnAddActive() {
@@ -98,7 +101,9 @@ func startWarmNext(m *library.Manager) {
 			RoomOnly: true})
 		return res.AlreadyWarm, err
 	}
-	n.add = func(hash string, f warmer.File, done func()) bool { return addWarmer.AddNext(hash, f, done) }
+	n.add = addWarmer.AddNext
+	n.warmContext = backgroundWarmContext
+	n.policySkip = func() { countWarmPolicySkip(warmer.TriggerNext, 1) }
 	n.logf = flog.Logf(logger)
 	warmNext = n
 }
@@ -130,6 +135,22 @@ func nextOf(items []library.Item, show string, season, episode int) (library.Ite
 	return best, found
 }
 
+func (n *nextEpisodeWarm) contextFor(hash string) context.Context {
+	if n.warmContext == nil {
+		return nil
+	}
+	return n.warmContext(strings.ToLower(hash))
+}
+
+func (n *nextEpisodeWarm) skipPolicy(guards ...context.Context) {
+	for _, guard := range guards {
+		if n.policySkip != nil && warmup.PolicyCancelled(guard) {
+			n.policySkip()
+			return
+		}
+	}
+}
+
 // onConfirmedPlay is called, off the webhook's goroutine, for the single file a
 // webhook-confirmed play started. It does nothing with the switch off. A file that is
 // not an episode of the library (a movie) is no show and counts nothing.
@@ -138,7 +159,16 @@ func (n *nextEpisodeWarm) onConfirmedPlay(k warmup.FileKey) {
 	if !enabled {
 		return
 	}
+	sourceGuard := n.contextFor(k.Hash)
+	if warmContextBlocked(sourceGuard) {
+		n.skipPolicy(sourceGuard)
+		return
+	}
 	items, err := n.list()
+	if warmContextBlocked(sourceGuard) {
+		n.skipPolicy(sourceGuard)
+		return
+	}
 	if err != nil {
 		n.count(nextError)
 		n.logf("WARNING: [WarmNext] cannot list the library: %v", err)
@@ -161,6 +191,14 @@ func (n *nextEpisodeWarm) onConfirmedPlay(k warmup.FileKey) {
 		n.count(nextNone)
 		return
 	}
+	destGuard := n.contextFor(next.Hash)
+	blocked := func() bool {
+		return warmContextBlocked(sourceGuard) || warmContextBlocked(destGuard)
+	}
+	if blocked() {
+		n.skipPolicy(sourceGuard, destGuard)
+		return
+	}
 	if strings.EqualFold(next.Hash, k.Hash) && !sameTorrent {
 		n.count(nextSameTorrent)
 		return
@@ -180,8 +218,17 @@ func (n *nextEpisodeWarm) onConfirmedPlay(k warmup.FileKey) {
 	}
 
 	nk := warmup.FileKey{Hash: strings.ToLower(next.Hash), FileIdx: next.FileIndex}
+	if blocked() {
+		release()
+		n.skipPolicy(sourceGuard, destGuard)
+		return
+	}
 	warm, err := n.room(nk, next.Size)
 	switch {
+	case blocked():
+		release()
+		n.skipPolicy(sourceGuard, destGuard)
+		return
 	case errors.Is(err, warmup.ErrNoRoom):
 		release()
 		n.count(nextNoRoom)
@@ -196,9 +243,11 @@ func (n *nextEpisodeWarm) onConfirmedPlay(k warmup.FileKey) {
 		n.count(nextAlreadyWarm)
 		return
 	}
-	if !n.add(nk.Hash, warmer.File{Index: nk.FileIdx, Size: next.Size}, release) {
+	if !n.add(nk.Hash, warmer.File{Index: nk.FileIdx, Size: next.Size}, release, sourceGuard, destGuard) {
 		release()
-		n.count(nextError)
+		if !blocked() {
+			n.count(nextError)
+		}
 		return
 	}
 	n.count(nextQueued)

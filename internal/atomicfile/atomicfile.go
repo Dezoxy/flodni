@@ -2,6 +2,7 @@
 package atomicfile
 
 import (
+	"crypto/rand"
 	"os"
 	"path/filepath"
 )
@@ -14,18 +15,36 @@ import (
 // the FUSE layer and the library walks (isStubPath in internal/daemon/fuse_nodes.go) never take it
 // for a stub. The temporary file is removed on any error. The directory fsync
 // is best effort: the rename has happened by then.
-func WriteFile(path string, data []byte, perm os.FileMode) (err error) {
+func WriteFile(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
+	return publish(tmp, tmp.Name(), path, data, perm, os.Open, os.Rename, os.Remove)
+}
+
+// WriteFileAt is WriteFile with every path resolved inside root. The parent
+// directory must already exist, and path is relative to root.
+func WriteFileAt(root *os.Root, path string, data []byte, perm os.FileMode) error {
+	if !filepath.IsLocal(path) || path == "." {
+		return os.ErrInvalid
+	}
+	dir := filepath.Dir(path)
+	tmpName := filepath.Join(dir, ".stub-tmp-"+rand.Text())
+	tmp, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	return publish(tmp, tmpName, path, data, perm, root.Open, root.Rename, root.Remove)
+}
+
+func publish(tmp *os.File, tmpName, path string, data []byte, perm os.FileMode, open func(string) (*os.File, error), rename func(string, string) error, remove func(string) error) (err error) {
 	defer func() {
 		if err != nil {
 			// The write error is the one to report; cleanup is best effort.
 			_ = tmp.Close()
-			_ = os.Remove(tmpName)
+			_ = remove(tmpName)
 		}
 	}()
 
@@ -42,10 +61,10 @@ func WriteFile(path string, data []byte, perm os.FileMode) (err error) {
 	if err = tmp.Close(); err != nil {
 		return err
 	}
-	if err = os.Rename(tmpName, path); err != nil {
+	if err = rename(tmpName, path); err != nil {
 		return err
 	}
-	if d, derr := os.Open(dir); derr == nil {
+	if d, derr := open(filepath.Dir(path)); derr == nil {
 		_ = d.Sync() // best effort, see above
 		_ = d.Close()
 	}

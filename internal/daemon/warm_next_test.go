@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -60,7 +61,7 @@ func newNextEnv(items ...library.Item) *nextEnv {
 	n.on = func() (bool, bool) { return e.enabled, e.same }
 	n.list = func() ([]library.Item, error) { e.listed++; return e.items, nil }
 	n.room = func(warmup.FileKey, int64) (bool, error) { return e.warm, e.roomErr }
-	n.add = func(hash string, f warmer.File, done func()) bool {
+	n.add = func(hash string, f warmer.File, done func(), _ ...context.Context) bool {
 		if !e.addOK {
 			return false
 		}

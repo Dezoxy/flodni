@@ -321,5 +321,15 @@ CREATE TABLE IF NOT EXISTS metadata_failures (
 	}
 	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (16, 'add file_state.queued_at')`)
 
-	return nil
+	// Schema 17, additive: a row means this release opts out of automatic warming.
+	// No row is the normal policy, including for all releases filed by older builds.
+	// Index stub paths so deleting a large pack can look up each row directly.
+	_, err = d.db.Exec(`
+		CREATE TABLE IF NOT EXISTS cold_releases (
+		    hash TEXT NOT NULL PRIMARY KEY CHECK(length(hash) = 40 AND hash NOT GLOB '*[^0-9a-f]*')
+		);
+		CREATE INDEX IF NOT EXISTS idx_tv_file_path ON tv_episodes(file_path);
+		INSERT OR IGNORE INTO schema_version (version, description) VALUES (17, 'add cold_releases table');
+	`)
+	return err
 }

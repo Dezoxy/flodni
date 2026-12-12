@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -74,6 +75,14 @@ func (r *memRegistry) GetEpisode(k string) (*metadb.EpisodeEntry, bool, error) {
 	return &e, true, nil
 }
 func (r *memRegistry) DeleteEpisode(k string) error { delete(r.rows, k); return nil }
+func (r *memRegistry) DeleteEpisodesByFilePath(path string) error {
+	for key, row := range r.rows {
+		if row.FilePath == path {
+			delete(r.rows, key)
+		}
+	}
+	return nil
+}
 func (r *memRegistry) EpisodesByFilePath(p string) ([]metadb.EpisodeEntry, error) {
 	var out []metadb.EpisodeEntry
 	for _, e := range r.rows {
@@ -110,6 +119,103 @@ func addPack(m *Manager) (*AddResponse, error) {
 	return m.Add(context.Background(), AddRequest{
 		Type: "tv", Title: "Show", Hash: newHash, Season: 1, MetadataWait: 1,
 	})
+}
+
+type replacesDuringUnregister struct {
+	*metadb.DB
+	replacement metadb.EpisodeEntry
+}
+
+func (r *replacesDuringUnregister) DeleteEpisodesByFilePath(path string) error {
+	if err := r.UpsertEpisode(r.replacement.EpisodeKey, r.replacement); err != nil {
+		return err
+	}
+	return r.DB.DeleteEpisodesByFilePath(path)
+}
+
+func TestRemovalDoesNotUnregisterAReplacement(t *testing.T) {
+	m, oldStub, reg := replaceFixture(t, &replaceEngine{})
+	db, err := metadb.New(filepath.Join(t.TempDir(), "state.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	key := EpisodeKey("Show", 1, 1)
+	if err := db.UpsertEpisode(key, reg.rows[key]); err != nil {
+		t.Fatal(err)
+	}
+	newStub := filepath.Join(filepath.Dir(oldStub), EpisodeFilename("Show", 1, 1, newHash[:8]))
+	replacement := metadb.EpisodeEntry{EpisodeKey: key, Hash: newHash, FilePath: newStub, Source: "api"}
+	m.cfg.Registry = &replacesDuringUnregister{DB: db, replacement: replacement}
+	if _, err := m.Remove(t.Context(), RemoveRequest{Path: oldStub}); err != nil {
+		t.Fatal(err)
+	}
+	row, found, err := db.GetEpisode(key)
+	if err != nil || !found || *row != replacement {
+		t.Fatalf("replacement row = %+v, exists = %v, err = %v", row, found, err)
+	}
+}
+
+type failSecondEpisodeRegistry struct {
+	*metadb.DB
+	beforeFailure func() error
+}
+
+func (r *failSecondEpisodeRegistry) UpsertEpisode(key string, entry metadb.EpisodeEntry) error {
+	if key == EpisodeKey("Show", 1, 2) {
+		if err := r.beforeFailure(); err != nil {
+			return err
+		}
+		return errors.New("injected registry failure")
+	}
+	return r.DB.UpsertEpisode(key, entry)
+}
+
+func TestReplacementRollbackKeepsOnlyApplicablePriorRow(t *testing.T) {
+	for _, removedDuringAdd := range []bool{false, true} {
+		name := "row initially lacked a stub"
+		if removedDuringAdd {
+			name = "stub was removed during add"
+		}
+		t.Run(name, func(t *testing.T) {
+			m, oldStub, reg := replaceFixture(t, &replaceEngine{})
+			db, err := metadb.New(filepath.Join(t.TempDir(), "state.db"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := db.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			key := EpisodeKey("Show", 1, 1)
+			old := reg.rows[key]
+			if err := db.UpsertEpisode(key, old); err != nil {
+				t.Fatal(err)
+			}
+			beforeFailure := func() error { return nil }
+			if removedDuringAdd {
+				beforeFailure = func() error {
+					_, err := m.Remove(t.Context(), RemoveRequest{Path: oldStub})
+					return err
+				}
+			} else if err := os.Remove(oldStub); err != nil {
+				t.Fatal(err)
+			}
+			m.cfg.Registry = &failSecondEpisodeRegistry{DB: db, beforeFailure: beforeFailure}
+			if _, err := addPack(m); err == nil || !strings.Contains(err.Error(), "injected registry failure") {
+				t.Fatalf("add error = %v, want injected registry failure", err)
+			}
+			row, found, err := db.GetEpisode(key)
+			if err != nil || found == removedDuringAdd || (found && *row != old) {
+				t.Fatalf("registry row = %+v, exists = %v, err = %v", row, found, err)
+			}
+		})
+	}
 }
 
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }

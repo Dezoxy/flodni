@@ -150,7 +150,8 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		// name matched; nil with the key empty.
 		mappedNames := lazyPathMapStubNames(files)
 		exactMatch, exactState, matchRule := findExactMatchRule(
-			exactMatchKeys{imdbID: webhookImdbID, basenames: basenames, mappedBasenames: mappedNames, linked: snap},
+			exactMatchKeys{imdbID: webhookImdbID, basenames: basenames, mappedBasenames: mappedNames, linked: snap,
+				section: payload.Metadata.LibrarySectionType, season: payload.Metadata.ParentIndex, episode: payload.Metadata.Index},
 			snapshotPlaybackEntries(),
 		)
 
@@ -172,7 +173,8 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 				app.playbackRegistry.Range(func(key, value interface{}) bool {
 					path := key.(string)
 					state := value.(*PlaybackState)
-					if strings.Contains(path, sectionDir) && state.GetImdbID() == "" {
+					if strings.Contains(path, sectionDir) && state.GetImdbID() == "" &&
+						playbackEpisodeAgrees(path, state, payload.Metadata.LibrarySectionType, payload.Metadata.ParentIndex, payload.Metadata.Index) {
 						bootPath = path
 						bootState = state
 						bootCount++
@@ -281,7 +283,8 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		// Pass 1: Exact matches (filename, plex_path_map stub name, IMDB ID) — never the
 		// shared hash suffix.
 		stopMatch, stopState, stopRule := findExactMatchRule(
-			exactMatchKeys{imdbID: stopImdbID, basenames: basenames, mappedBasenames: lazyPathMapStubNames(files), linked: snap},
+			exactMatchKeys{imdbID: stopImdbID, basenames: basenames, mappedBasenames: lazyPathMapStubNames(files), linked: snap,
+				section: payload.Metadata.LibrarySectionType, season: payload.Metadata.ParentIndex, episode: payload.Metadata.Index},
 			snapshotPlaybackEntries(),
 		)
 
@@ -401,6 +404,9 @@ func fuzzyMatch(snap linkedSnap, section, targetTitle, seriesTitle string, year,
 	var best fuzzyPick
 	app.playbackRegistry.Range(func(key, value interface{}) bool {
 		path := key.(string)
+		if !playbackEpisodeAgrees(path, value.(*PlaybackState), section, season, episode) {
+			return true
+		}
 		filename := strings.ToLower(filepath.Base(path))
 		level := 0
 
