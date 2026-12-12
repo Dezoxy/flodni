@@ -290,9 +290,11 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	// An opening MKV Cues probe can visit the SSD tail before returning to the head.
 	// Neither leg is a seek for warmup or the pump. Once streaming, a jump back to
 	// the head is a real seek again.
+	diskWarmup := h.usesWarmup && warmup.DiskWarmup != nil
 	warming := h.state.Load() == stateWarmup
 	inTail := shouldServeTailFromSSD(off, h.size, warmup.TailWarmupSize)
-	backToHead := warming && off < warmup.FileSize && shouldServeTailFromSSD(prevOff, h.size, warmup.TailWarmupSize)
+	tailWarmup := diskWarmup && inTail
+	backToHead := diskWarmup && warming && off < warmup.FileSize && shouldServeTailFromSSD(prevOff, h.size, warmup.TailWarmupSize)
 
 	// Otherwise transition WARMUP→STREAMING on resume, seek (jump > budget),
 	// or plain sequential progression past the warmup zone (no seek ever happens during linear
@@ -300,7 +302,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	// entire rest of playback, paying GetAvailableRange's uncached filepath.Join/Clean cost on
 	// every single read instead of the cheap steady-state path; found via CPU profiling a 4K HDR
 	// stream where this uncached path work reached ~29% of total CPU).
-	if warming && !inTail && !backToHead {
+	if warming && !tailWarmup && !backToHead {
 		isSeek := false
 		naturalProgression := false
 		if prevOff == -1 {
@@ -453,7 +455,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	// Serve warmup zone from SSD (up to 80MB with boundary chunk); stateWarmup gate skips SSD on resume/seek.
 	// A scan read takes it in any state: a probe that went to the tail and back to the head
 	// is still a probe (Dezoxy fork).
-	if h.usesWarmup && warmup.DiskWarmup != nil && (h.state.Load() == stateWarmup || isScanRead(h)) {
+	if diskWarmup && (h.state.Load() == stateWarmup || isScanRead(h)) {
 		source := h.subtitleTarget()
 		if source.hash != "" && off < warmup.DiskWarmup.GetAvailableRange(source.hash, source.fileID) {
 			n, _ := warmup.DiskWarmup.ReadAt(source.hash, source.fileID, dest, off)
@@ -477,7 +479,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 
 	// Serve the SSD tail even after streaming starts. ReadTail returns (0, nil)
 	// when the tail file's coverage doesn't include the offset.
-	if h.usesWarmup && warmup.DiskWarmup != nil && inTail {
+	if tailWarmup {
 		source := h.subtitleTarget()
 		n, _ := warmup.DiskWarmup.ReadTail(source.hash, source.fileID, dest, off, source.size)
 		if n > 0 {

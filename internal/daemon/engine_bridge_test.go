@@ -783,6 +783,8 @@ func TestReadInnerWarmupExits(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			useFreshReadPath(t)
 			h := readHandle("/test/warmup-exit.mkv", size)
+			useDiskWarmup(t)
+			h.usesWarmup = true
 			h.state.Store(tc.initial)
 			rd := &fakeReader{}
 			h.lastOff, h.nativeReader = tc.prev, rd
