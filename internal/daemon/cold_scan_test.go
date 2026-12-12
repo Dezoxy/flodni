@@ -125,6 +125,9 @@ func TestColdScanDemandReadsOnlyRequestedBytesAtResolvedID(t *testing.T) {
 	if got := engine.aheadCalls(); len(got) != 0 {
 		t.Fatalf("cold scan started read-ahead: %+v", got)
 	}
+	if got := engine.demand.Load(); int(got) != len(offsets) {
+		t.Fatalf("exact demand calls = %d, want %d", got, len(offsets))
+	}
 	if got := engine.blockCalls(); len(got) != len(offsets) {
 		t.Fatalf("demand calls = %+v, want one per read", got)
 	} else {

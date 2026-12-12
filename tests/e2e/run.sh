@@ -743,9 +743,16 @@ run_replacement() {
 
   wait_for_file "$out/a.path" "$WAIT_SECONDS" replacement
   echo "step add A: $((SECONDS - t0))s since start" >&2
-  local path_a path_b
+  local path_a path_b policy_status
   path_a="$MOUNT_PATH/$(cat "$out/a.path")"
-  check_sha "A read" "$path_a" "$(cat "$out/a.sha256")"
+  policy_status=$(library_set_cold "$(cat "$out/a.hash")")
+  if ! grep -Eq '^HTTP/1\.[01] 200 ' <<<"$policy_status"; then
+    echo "FAIL (replacement): mark A cold: $policy_status, want HTTP 200" >&2
+    dump_diagnostics
+    return 1
+  fi
+  lc_wait replacement "A filed cold" 10 flodni_warm_policy_cold_files 1 || { dump_diagnostics; return 1; }
+  check_sha "cold A read" "$path_a" "$(cat "$out/a.sha256")"
   : >"$out/go-b"
 
   t0=$SECONDS
@@ -762,6 +769,7 @@ run_replacement() {
     dump_diagnostics
     return 1
   fi
+  lc_wait replacement "cold A removed" 10 flodni_warm_policy_cold_files 0 || { dump_diagnostics; return 1; }
   check_sha "B read" "$path_b" "$(cat "$out/b.sha256")"
   : >"$out/go-c"
 
@@ -994,6 +1002,14 @@ library_remove() {
   docker exec "$flodni" bash -c 'b="{\"hash\":\"$1\"}"
     exec 3<>/dev/tcp/127.0.0.1/9080
     printf "POST /api/library/remove HTTP/1.0\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${#b}\r\n\r\n%s" "$b" >&3
+    head -n 1 <&3' _ "$1" 2>/dev/null || true
+}
+
+# library_set_cold hash: POST /api/library/policy in the open replacement fixture.
+library_set_cold() {
+  docker exec "$flodni" bash -c 'b="{\"hash\":\"$1\",\"warm_policy\":\"cold\"}"
+    exec 3<>/dev/tcp/127.0.0.1/9080
+    printf "POST /api/library/policy HTTP/1.0\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${#b}\r\n\r\n%s" "$b" >&3
     head -n 1 <&3' _ "$1" 2>/dev/null || true
 }
 
