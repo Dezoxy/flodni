@@ -3,8 +3,35 @@ package atomicfile
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestWriteFileAtKeepsWritesRootedAndSupportsLongNames(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	name := strings.Repeat("x", 246) + ".mkv"
+	if err := WriteFileAt(root, name, []byte("episode"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil || string(data) != "episode" {
+		t.Fatalf("read rooted destination: %q, %v", data, err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAt(root, filepath.Join("escape", "outside.mkv"), []byte("episode"), 0o644); err == nil {
+		t.Fatal("write followed a parent outside the root")
+	}
+	if entries := names(t, outside); len(entries) != 0 {
+		t.Fatalf("write changed the outside directory: %v", entries)
+	}
+}
 
 func names(t *testing.T, dir string) []string {
 	t.Helper()

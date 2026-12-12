@@ -339,16 +339,7 @@ func marshalStub(fields interface{}) ([]byte, error) { return json.Marshal(field
 // declared size. It takes the info hash, not a magnet, so a caller cannot hand it
 // tracker URLs: the stub's magnet is always StubMagnet(hash).
 func WriteStub(path, streamURL string, size int64, hash, imdbID string) error {
-	magnet, ok := StubMagnet(hash)
-	if !ok {
-		return fmt.Errorf("stub needs a 40-hex info hash")
-	}
-	data, err := marshalStub(map[string]interface{}{
-		"url":    streamURL,
-		"size":   size,
-		"magnet": magnet,
-		"imdb":   imdbID,
-	})
+	data, err := encodeStub(streamURL, size, hash, imdbID)
 	if err != nil {
 		return err
 	}
@@ -361,4 +352,17 @@ func WriteStub(path, streamURL string, size int64, hash, imdbID string) error {
 		return nil
 	}
 	return atomicfile.WriteFile(path, data, 0644)
+}
+
+func encodeStub(streamURL string, size int64, hash, imdbID string) ([]byte, error) {
+	magnet, ok := StubMagnet(hash)
+	if !ok {
+		return nil, fmt.Errorf("stub needs a 40-hex info hash")
+	}
+	return marshalStub(map[string]interface{}{
+		"url":    streamURL,
+		"size":   size,
+		"magnet": magnet,
+		"imdb":   imdbID,
+	})
 }

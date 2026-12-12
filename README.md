@@ -2572,16 +2572,18 @@ Repeated requests still ask the engine for metadata. Import, the response,
 startup inventory and directory walks all scale with file count. A change
 of policy takes one database write and leaves the stubs alone.
 
-Keep the source directories for regular stub files. The library reads at
-most 64 KiB of stub content and rejects larger files, symlinks and special
-files as stubs. Media library symlinks into the FUSE mount still work. An
-unreadable stub can prevent cleanup of a release because it might still
-refer to that hash.
+Use ordinary directories for shows and seasons under the configured TV
+root. Episode lookup, backup, writes and rollback stay within that root.
+An absolute symlink inside it or a link that leads outside it can prevent
+filing. Media library symlinks into the FUSE mount still work.
+The library reads at most 64 KiB of stub content and rejects larger files,
+symlinks and special files as stubs. An unreadable stub can prevent cleanup
+of a release because it might still refer to that hash.
 
 **Simulated.** `TestColdAbsolutePackSQLiteRoundTrip` uses a fake engine,
 real SQLite and 5,228 temporary stubs. In one Linux container run without
-the race detector the first request took 4.39 s, the unchanged retry 0.23 s.
-Go allocated about 69 MB cumulatively during the first request, including
+the race detector the first request took 5.29 s, the unchanged retry 0.24 s.
+Go allocated about 68 MB cumulatively during the first request, including
 the test client decoding the response. Peak memory was unmeasured. Add
 and list responses were about 1.25 and 1.69 MB respectively. Paths,
 storage speed and metadata acquisition affect these figures. The test

@@ -1,6 +1,7 @@
 package library
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -676,11 +677,27 @@ func (m *Manager) alreadyPresent(kind, hash string, req AddRequest) ([]AddedFile
 	path := filepath.Join(m.cfg.TVDir, ShowFolderName(req.Title, req.FirstAirDate),
 		fmt.Sprintf("Season.%02d", req.Season),
 		EpisodeFilename(req.Title, req.Season, req.Episode, hash[:8]))
-	if _, err := os.Stat(path); err != nil {
+	root, err := m.openTVRoot()
+	if err != nil {
+		return nil, errf(http.StatusInternalServerError, "cannot open the TV library: %v", err)
+	}
+	if root == nil {
 		return nil, nil
 	}
+	defer func() { _ = root.Close() }()
+	rel, err := localMediaPath(m.cfg.TVDir, path)
+	if err != nil {
+		return nil, err
+	}
+	data, _, err := vfs.ReadStubBytesAt(root, rel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errf(http.StatusInternalServerError, "cannot open the existing episode stub: %v", err)
+	}
 	// The name carries only eight digits of the hash: the stub's link says whose it is.
-	st, _ := readStub(path)
+	st, _ := parseStub(data)
 	if st.Hash != canonicalHashKey(hash) {
 		return nil, nil
 	}
@@ -973,6 +990,15 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		return wanted[i].episode < wanted[j].episode
 	})
 
+	tvRoot, err := m.openTVRoot()
+	if err != nil {
+		return addResult{}, errf(http.StatusInternalServerError, "cannot open the TV library: %v", err)
+	}
+	defer func() {
+		if tvRoot != nil {
+			_ = tvRoot.Close()
+		}
+	}()
 	// One planning read per episode settles the legacy key, replace policy
 	// and readability sample. Read the row again only at the write boundary.
 	showDir := filepath.Join(m.cfg.TVDir, ShowFolderName(req.Title, req.FirstAirDate))
@@ -993,13 +1019,19 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			return addResult{}, errf(http.StatusServiceUnavailable, "cannot read the registry entry for %s: %v", key, err)
 		}
 		if req.Replace != ReplaceAlways {
-			if v := episodeReplacement(req.Replace, w.path, req.QualityScore, prev); v.refused {
+			v, err := m.episodeReplacement(tvRoot, req.Replace, w.path, req.QualityScore, prev)
+			if err != nil {
+				return addResult{}, err
+			}
+			if v.refused {
 				skipped = append(skipped, SkippedFile{Season: w.season, Episode: w.episode, Reason: v.reason})
 				continue
 			}
 		}
 		if replacing < 0 && prev != nil && prev.FilePath != "" && prev.FilePath != w.path {
-			replacing = len(allowed)
+			if _, err := localMediaPath(m.cfg.TVDir, prev.FilePath); err == nil {
+				replacing = len(allowed)
+			}
 		}
 		allowed = append(allowed, w)
 	}
@@ -1026,6 +1058,12 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		}
 	}
 
+	if tvRoot == nil {
+		tvRoot, err = m.openTVRootForWrite()
+		if err != nil {
+			return addResult{}, errf(http.StatusInternalServerError, "cannot open the TV library: %v", err)
+		}
+	}
 	var out, written, complete []AddedFile
 	// Keep the previous state needed to undo this call without touching healthy
 	// stubs and rows that were skipped.
@@ -1038,6 +1076,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		stubBytes       []byte
 		stubMode        fs.FileMode
 		path            string
+		rel             string
 		key             string
 	}
 	var prior []previous
@@ -1046,9 +1085,9 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			if p.stubWritten {
 				var err error
 				if p.stubBytes == nil {
-					err = m.deleteStub(ctx, p.path)
+					err = m.removeStub(p.path, func() error { return tvRoot.Remove(p.rel) })
 				} else {
-					err = atomicfile.WriteFile(p.path, p.stubBytes, p.stubMode)
+					err = atomicfile.WriteFileAt(tvRoot, p.rel, p.stubBytes, p.stubMode)
 				}
 				if err != nil {
 					m.cfg.Logger.Warn("cannot undo the stub", "path", p.path, "err", err)
@@ -1059,7 +1098,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			}
 			var err error
 			if p.hadEntry {
-				err = m.restoreEpisode(p.key, p.entry, p.hadOtherStub)
+				err = m.restoreEpisode(tvRoot, p.key, p.entry, p.hadOtherStub)
 			} else {
 				err = m.cfg.Registry.DeleteEpisode(p.key)
 			}
@@ -1069,10 +1108,16 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		}
 	}
 
+	readyDirs := make(map[string]bool)
 	for _, w := range wanted {
 		path, key := w.path, w.key
-		p := previous{path: path, key: key}
-		prev, hadOtherStub, err := m.episodeBeforeWrite(key, path)
+		rel, err := localMediaPath(m.cfg.TVDir, path)
+		if err != nil {
+			rollback()
+			return addResult{}, err
+		}
+		p := previous{path: path, rel: rel, key: key}
+		prev, hadOtherStub, err := m.episodeBeforeWrite(tvRoot, key, path)
 		if err != nil {
 			rollback()
 			return addResult{}, errf(http.StatusServiceUnavailable, "cannot read the registry entry for %s: %v", key, err)
@@ -1082,7 +1127,11 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			p.hadOtherStub = hadOtherStub
 		}
 		// Recheck before writing. A changed row must never bypass the policy.
-		v := episodeReplacement(req.Replace, path, req.QualityScore, prev)
+		v, err := m.episodeReplacement(tvRoot, req.Replace, path, req.QualityScore, prev)
+		if err != nil {
+			rollback()
+			return addResult{}, err
+		}
 		if v.refused || (v.replacing != nil && replacing < 0) {
 			rollback()
 			return addResult{}, errf(http.StatusConflict, "the registry entry for %s changed during the add", key)
@@ -1092,16 +1141,8 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		complete = append(complete, f)
 		keepRow := retry && p.hadEntry && canonicalHashKey(p.entry.Hash) == hash && p.entry.FilePath == path
 		keepStub := false
-		if fi, err := os.Lstat(path); err == nil {
-			if !fi.Mode().IsRegular() {
-				rollback()
-				return addResult{}, errf(http.StatusInternalServerError, "cannot write the stub for S%02dE%02d: path is occupied", w.season, w.episode)
-			}
-			p.stubBytes, _, err = vfs.ReadStubBytes(path)
-			if err != nil {
-				rollback()
-				return addResult{}, errf(http.StatusInternalServerError, "cannot back up the stub for S%02dE%02d: %v", w.season, w.episode, err)
-			}
+		if data, fi, err := vfs.ReadStubBytesAt(tvRoot, rel); err == nil {
+			p.stubBytes = data
 			st, rerr := parseStub(p.stubBytes)
 			keepStub = retry && rerr == nil && st.Hash == hash && st.FileIndex == f.FileIndex && st.Size == f.Size && st.IMDB == ""
 			if retry && st.Hash != "" && st.Hash != hash {
@@ -1114,7 +1155,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			p.stubMode = fi.Mode().Perm()
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			rollback()
-			return addResult{}, errf(http.StatusInternalServerError, "cannot inspect the stub for S%02dE%02d: %v", w.season, w.episode, err)
+			return addResult{}, errf(http.StatusInternalServerError, "cannot back up the stub for S%02dE%02d: %v", w.season, w.episode, err)
 		}
 		if keepStub && keepRow {
 			continue
@@ -1125,11 +1166,29 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		}
 		if !keepStub {
 			// Episode stubs leave imdb_id empty for the playback webhook matcher.
-			if err := m.writeStub(path, m.streamURL(hash, w.file.ID), w.file.Length, hash, ""); err != nil {
+			data, err := encodeStub(m.streamURL(hash, w.file.ID), w.file.Length, hash, "")
+			if err != nil {
 				rollback()
 				return addResult{}, errf(http.StatusInternalServerError, "cannot write the stub for S%02dE%02d: %v", w.season, w.episode, err)
 			}
-			p.stubWritten = true
+			if !bytes.Equal(p.stubBytes, data) {
+				parent := filepath.Dir(rel)
+				if !readyDirs[parent] {
+					if err := tvRoot.MkdirAll(parent, 0755); err != nil {
+						rollback()
+						return addResult{}, errf(http.StatusInternalServerError, "cannot create the season directory: %v", err)
+					}
+					readyDirs[parent] = true
+				}
+				resume := m.suspendProbes(path)
+				err := atomicfile.WriteFileAt(tvRoot, rel, data, 0644)
+				resume()
+				if err != nil {
+					rollback()
+					return addResult{}, errf(http.StatusInternalServerError, "cannot write the stub for S%02dE%02d: %v", w.season, w.episode, err)
+				}
+				p.stubWritten = true
+			}
 			written = append(written, f)
 		}
 		out = append(out, f)
@@ -1171,12 +1230,18 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		if !p.hadEntry || p.entry.FilePath == "" || p.entry.FilePath == p.path {
 			continue
 		}
+		oldRel, err := localMediaPath(m.cfg.TVDir, p.entry.FilePath)
+		if err != nil {
+			// A persisted row can still name the previous TV directory.
+			continue
+		}
 		oldHash := canonicalHashKey(p.entry.Hash)
 		unlock := m.removalLocks.Lock(oldHash)
-		old := ReplacedFile{Path: p.entry.FilePath, Hash: p.entry.Hash, FileIndex: stubIndex(p.entry.FilePath)}
-		_, statErr := os.Stat(p.entry.FilePath)
+		st, _ := readStubAt(tvRoot, oldRel)
+		old := ReplacedFile{Path: p.entry.FilePath, Hash: p.entry.Hash, FileIndex: st.FileIndex}
+		_, statErr := tvRoot.Lstat(oldRel)
 		stubWasThere := statErr == nil
-		if err := m.deleteStub(ctx, p.entry.FilePath); err != nil {
+		if err := m.removeStub(p.entry.FilePath, func() error { return tvRoot.Remove(oldRel) }); err != nil {
 			unlock()
 			// Leaving it there keeps its torrent alive, which is the safe half of the
 			// failure, but it is a leak either way.
@@ -1215,27 +1280,46 @@ func (m *Manager) replaceVerdict(policy, key, path string, score int) (replaceDe
 	if err != nil {
 		return replaceDecision{}, errf(http.StatusServiceUnavailable, "cannot read the registry entry for %s: %v", key, err)
 	}
-	return episodeReplacement(policy, path, score, prev), nil
+	if prev == nil || prev.FilePath == "" || prev.FilePath == path {
+		return replaceDecision{}, nil
+	}
+	root, err := m.openTVRoot()
+	if err != nil {
+		return replaceDecision{}, errf(http.StatusInternalServerError, "cannot open the TV library: %v", err)
+	}
+	if root != nil {
+		defer func() { _ = root.Close() }()
+	}
+	return m.episodeReplacement(root, policy, path, score, prev)
 }
 
-func episodeReplacement(policy, path string, score int, prev *metadb.EpisodeEntry) replaceDecision {
+func (m *Manager) episodeReplacement(root *os.Root, policy, path string, score int, prev *metadb.EpisodeEntry) (replaceDecision, error) {
 	if prev == nil || prev.FilePath == "" || prev.FilePath == path {
-		return replaceDecision{}
+		return replaceDecision{}, nil
+	}
+	rel, err := localMediaPath(m.cfg.TVDir, prev.FilePath)
+	if err != nil {
+		return replaceDecision{}, nil
+	}
+	if root == nil {
+		return replaceDecision{}, nil
 	}
 	// A row whose stub is gone holds no release: there is nothing to keep or replace.
-	if _, serr := os.Stat(prev.FilePath); os.IsNotExist(serr) {
-		return replaceDecision{}
+	if _, err := root.Lstat(rel); errors.Is(err, fs.ErrNotExist) {
+		return replaceDecision{}, nil
+	} else if err != nil {
+		return replaceDecision{}, errf(http.StatusInternalServerError, "cannot inspect the previous episode stub: %v", err)
 	}
 	switch policy {
 	case ReplaceNever:
-		return replaceDecision{refused: true, reason: "replace=never: the episode is already filed"}
+		return replaceDecision{refused: true, reason: "replace=never: the episode is already filed"}, nil
 	case ReplaceIfBetter:
 		if score <= 0 || score <= prev.QualityScore {
 			return replaceDecision{refused: true, reason: fmt.Sprintf(
-				"replace=if-better: quality_score %d is not greater than the stored %d", score, prev.QualityScore)}
+				"replace=if-better: quality_score %d is not greater than the stored %d", score, prev.QualityScore)}, nil
 		}
 	}
-	return replaceDecision{replacing: prev}
+	return replaceDecision{replacing: prev}, nil
 }
 
 // dryRun answers a dry-run add from the stubs and the registry alone. It makes no
@@ -1281,7 +1365,7 @@ func (m *Manager) dryRun(req AddRequest, kind, hash string) (*AddResponse, error
 	if v.replacing != nil {
 		resp.Decision = DecisionReplaced
 		resp.Replaced = []ReplacedFile{{Path: v.replacing.FilePath, Hash: v.replacing.Hash,
-			FileIndex: stubIndex(v.replacing.FilePath)}}
+			FileIndex: m.tvStubIndex(v.replacing.FilePath)}}
 	}
 	return resp, nil
 }
@@ -1296,10 +1380,10 @@ func (m *Manager) singleEpisodePath(req AddRequest, hash string) string {
 		EpisodeFilename(req.Title, req.Season, req.Episode, hash[:8]))
 }
 
-// deleteStub removes one stub and drops the FUSE layer's cached state for it.
-func (m *Manager) deleteStub(_ context.Context, path string) error {
+// removeStub removes one stub and drops the FUSE layer's cached state for it.
+func (m *Manager) removeStub(path string, remove func() error) error {
 	defer m.suspendProbes(path)()
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+	if err := remove(); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	if m.cfg.InvalidatePath != nil {
@@ -1547,15 +1631,19 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*RemoveRespons
 	}
 	var targets []string
 	var hash string
+	var pathRoot *os.Root
+	var pathRel string
 
 	switch {
 	case req.Path != "":
-		path, err := m.resolveInsideMediaDirs(req.Path)
+		path, root, rel, err := m.resolveInsideMediaDirs(req.Path)
 		if err != nil {
 			return nil, err
 		}
 		targets = []string{path}
-		st, _ := readStub(path)
+		pathRoot, pathRel = root, rel
+		defer func() { _ = pathRoot.Close() }()
+		st, _ := readStubAt(pathRoot, pathRel)
 		hash = st.Hash
 		if hash != "" {
 			defer m.lockHash(hash)()
@@ -1585,12 +1673,28 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*RemoveRespons
 
 	resp := &RemoveResponse{Removed: []string{}}
 	var failed []string
+	walkRoots := make(map[string]*os.Root)
+	defer func() {
+		for _, root := range walkRoots {
+			_ = root.Close()
+		}
+	}()
 	for _, path := range targets {
-		st, _ := readStub(path)
+		root, rel := pathRoot, pathRel
+		if root == nil {
+			var err error
+			root, rel, err = m.openWalkedMediaStub(path, walkRoots)
+			if err != nil {
+				m.cfg.Logger.Warn("cannot open the media root for removal", "path", path, "err", err)
+				failed = append(failed, path)
+				continue
+			}
+		}
+		st, _ := readStubAt(root, rel)
 		if st.Hash != hash && st.Hash != "" {
 			return nil, errf(http.StatusConflict, "the release at the requested path changed during removal")
 		}
-		if err := m.deleteStub(ctx, path); err != nil {
+		if err := m.removeStub(path, func() error { return root.Remove(rel) }); err != nil {
 			m.cfg.Logger.Warn(fmt.Sprintf("[LibraryAPI] WARNING: cannot delete %s: %v", path, err), "path", path, "err", err)
 			failed = append(failed, path)
 			continue
@@ -1649,13 +1753,17 @@ func (m *Manager) forgetEpisode(path string) {
 
 // episodeBeforeWrite distinguishes an already-stubless row from a previous
 // stub a concurrent removal might delete before rollback.
-func (m *Manager) episodeBeforeWrite(key, path string) (*metadb.EpisodeEntry, bool, error) {
+func (m *Manager) episodeBeforeWrite(root *os.Root, key, path string) (*metadb.EpisodeEntry, bool, error) {
 	entry, _, err := m.cfg.Registry.GetEpisode(key)
 	if err != nil || entry == nil || entry.FilePath == "" || entry.FilePath == path {
 		return entry, false, err
 	}
+	rel, err := localMediaPath(m.cfg.TVDir, entry.FilePath)
+	if err != nil {
+		return entry, false, nil
+	}
 	defer m.removalLocks.Lock(canonicalHashKey(entry.Hash))()
-	if _, err := os.Lstat(entry.FilePath); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := root.Lstat(rel); !errors.Is(err, fs.ErrNotExist) {
 		return entry, true, err
 	}
 	// If removal won the lock after the first read, its conditional delete
@@ -1664,11 +1772,15 @@ func (m *Manager) episodeBeforeWrite(key, path string) (*metadb.EpisodeEntry, bo
 	return entry, false, err
 }
 
-func (m *Manager) restoreEpisode(key string, entry metadb.EpisodeEntry, hadOtherStub bool) error {
+func (m *Manager) restoreEpisode(root *os.Root, key string, entry metadb.EpisodeEntry, hadOtherStub bool) error {
 	if hadOtherStub {
+		rel, err := localMediaPath(m.cfg.TVDir, entry.FilePath)
+		if err != nil {
+			return err
+		}
 		hash := canonicalHashKey(entry.Hash)
 		defer m.removalLocks.Lock(hash)()
-		st, err := readStub(entry.FilePath)
+		st, err := readStubAt(root, rel)
 		if errors.Is(err, fs.ErrNotExist) || (st.Hash != "" && st.Hash != hash) {
 			// Its removal must survive this replacement's rollback.
 			return m.cfg.Registry.DeleteEpisode(key)
@@ -1680,9 +1792,9 @@ func (m *Manager) restoreEpisode(key string, entry metadb.EpisodeEntry, hadOther
 // resolveInsideMediaDirs accepts an absolute path, a path relative to a media
 // directory, or the fuse_path the add response returned ("movies/x.mkv"), and refuses
 // anything that escapes the configured directories.
-func (m *Manager) resolveInsideMediaDirs(path string) (string, error) {
+func (m *Manager) resolveInsideMediaDirs(path string) (string, *os.Root, string, error) {
 	if strings.TrimSpace(path) == "" {
-		return "", errf(http.StatusBadRequest, "empty path")
+		return "", nil, "", errf(http.StatusBadRequest, "empty path")
 	}
 	candidates := []string{path}
 	if !filepath.IsAbs(path) {
@@ -1709,20 +1821,25 @@ func (m *Manager) resolveInsideMediaDirs(path string) (string, error) {
 			escapes = escapes || !missing
 			continue
 		}
-		if info, err := os.Stat(clean); err == nil {
-			if info.IsDir() || !strings.HasSuffix(strings.ToLower(clean), ".mkv") {
-				return "", errf(http.StatusBadRequest, "%s is not a stub file", path)
+		if root, rel, err := m.openAliasedMediaStub(clean); err == nil {
+			info, err := root.Lstat(rel)
+			if err == nil {
+				if info.IsDir() || !strings.HasSuffix(strings.ToLower(clean), ".mkv") {
+					_ = root.Close()
+					return "", nil, "", errf(http.StatusBadRequest, "%s is not a stub file", path)
+				}
+				return clean, root, rel, nil
 			}
-			return clean, nil
+			_ = root.Close()
 		}
 		if inBounds == "" {
 			inBounds = clean
 		}
 	}
 	if inBounds != "" && !escapes {
-		return "", errf(http.StatusNotFound, "no stub at %s", path)
+		return "", nil, "", errf(http.StatusNotFound, "no stub at %s", path)
 	}
-	return "", errf(http.StatusBadRequest, "%s is outside the media directories", path)
+	return "", nil, "", errf(http.StatusBadRequest, "%s is outside the media directories", path)
 }
 
 func (m *Manager) insideMediaDirs(clean string) bool {
@@ -1860,9 +1977,18 @@ type stub struct {
 	FileIndex int
 }
 
-// stubIndex is the file index a stub carries, 0 when it cannot be read.
-func stubIndex(path string) int {
-	st, _ := readStub(path)
+// tvStubIndex is the file index a TV stub carries, 0 when it cannot be read.
+func (m *Manager) tvStubIndex(path string) int {
+	rel, err := localMediaPath(m.cfg.TVDir, path)
+	if err != nil {
+		return 0
+	}
+	root, err := m.openTVRoot()
+	if err != nil || root == nil {
+		return 0
+	}
+	defer func() { _ = root.Close() }()
+	st, _ := readStubAt(root, rel)
 	return st.FileIndex
 }
 
