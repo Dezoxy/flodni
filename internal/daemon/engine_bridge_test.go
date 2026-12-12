@@ -729,6 +729,75 @@ func TestReadInnerServesTheHeadFromTheSSDWarmup(t *testing.T) {
 	}
 }
 
+func TestReadInnerCuesProbeKeepsTheSSDHead(t *testing.T) {
+	// Use a nonzero return offset so the special case for reads at zero
+	// cannot hide a spurious backward seek.
+	const size = 10*gb + 123
+	tail := warmup.TailStart(size)
+	for _, tc := range []struct {
+		name string
+		offs []int64
+	}{
+		{"head then Cues", []int64{0, tail, tail + 4096, 4096}},
+		{"Cues first", []int64{tail, 4096}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fe := useEngineReadPath(t)
+			h := engineHandle("/test/cues.mkv", size)
+			rd := &fakeReader{}
+			h.hash, h.usesWarmup, h.nativeReader = useDiskWarmup(t), true, rd
+			writeHead(t, h.hash, h.fileID, 8192)
+			warmup.DiskWarmup.WriteTail(h.hash, h.fileID, wantPattern(8192, tail), tail, size)
+
+			for _, off := range tc.offs {
+				if got := readBytes(t, h, 4096, off); !bytes.Equal(got, wantPattern(4096, off)) {
+					t.Fatalf("wrong bytes at %d", off)
+				}
+				if h.state.Load() != stateWarmup {
+					t.Errorf("left WARMUP at %d", off)
+				}
+			}
+			if n := rd.interrupts.Load(); n != 0 {
+				t.Errorf("Cues probe interrupted the pump %d times", n)
+			}
+			if len(fe.aheadCalls())+len(fe.blockCalls()) != 0 {
+				t.Error("reading the warm head and tail touched the engine")
+			}
+		})
+	}
+}
+
+func TestReadInnerWarmupExits(t *testing.T) {
+	const size = 10 * gb
+	for _, tc := range []struct {
+		name       string
+		initial    uint32
+		prev, off  int64
+		interrupts int32
+	}{
+		{"resume", stateWarmup, -1, 96 * mb, 0},
+		{"seek after Cues", stateWarmup, warmup.TailStart(size), 96 * mb, 1},
+		{"sequential", stateWarmup, warmup.FileSize - 4096, warmup.FileSize, 0},
+		{"seek back while streaming", stateStreaming, warmup.TailStart(size), 16 * mb, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useFreshReadPath(t)
+			h := readHandle("/test/warmup-exit.mkv", size)
+			h.state.Store(tc.initial)
+			rd := &fakeReader{}
+			h.lastOff, h.nativeReader = tc.prev, rd
+			raCache.Put(h.path, tc.off, tc.off+4095, wantPattern(4096, tc.off))
+			readBytes(t, h, 4096, tc.off)
+			if h.state.Load() != stateStreaming {
+				t.Error("expected STREAMING")
+			}
+			if got := rd.interrupts.Load(); got != tc.interrupts {
+				t.Errorf("Interrupt calls = %d, want %d", got, tc.interrupts)
+			}
+		})
+	}
+}
+
 func TestReadInnerFillsTheHeadWarmupFromAFetch(t *testing.T) {
 	fe := useEngineReadPath(t)
 	hash := useDiskWarmup(t)

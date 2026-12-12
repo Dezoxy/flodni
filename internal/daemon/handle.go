@@ -287,14 +287,20 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	probe := h.shadowsActivePlayer()
 	h.boostColdStart(off, probe)
 
-	// Transition WARMUP→STREAMING on resume (first read >= warmup.FileSize), seek (jump > budget),
+	// An opening MKV Cues probe can visit the SSD tail before returning to the head.
+	// Neither leg is a seek for warmup or the pump. Once streaming, a jump back to
+	// the head is a real seek again.
+	warming := h.state.Load() == stateWarmup
+	inTail := shouldServeTailFromSSD(off, h.size, warmup.TailWarmupSize)
+	backToHead := warming && off < warmup.FileSize && shouldServeTailFromSSD(prevOff, h.size, warmup.TailWarmupSize)
+
+	// Otherwise transition WARMUP→STREAMING on resume, seek (jump > budget),
 	// or plain sequential progression past the warmup zone (no seek ever happens during linear
 	// playback from offset 0 - without this case, h.state stayed stuck in stateWarmup for the
 	// entire rest of playback, paying GetAvailableRange's uncached filepath.Join/Clean cost on
 	// every single read instead of the cheap steady-state path; found via CPU profiling a 4K HDR
 	// stream where this uncached path work reached ~29% of total CPU).
-	// Checked after SSD path above so initial reads within warmup zone are still served.
-	if h.state.Load() == stateWarmup {
+	if warming && !inTail && !backToHead {
 		isSeek := false
 		naturalProgression := false
 		if prevOff == -1 {
@@ -374,7 +380,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	h.mu.Lock()
 	seekReader := h.nativeReader // capture: a concurrent Release nils the field
 	h.mu.Unlock()
-	if seekReader != nil && shouldInterruptPump(prevOff, off, budget, shouldServeTailFromSSD(off, h.size, warmup.TailWarmupSize) || h.tailHold.Load() > 0) {
+	if seekReader != nil && shouldInterruptPump(prevOff, off, budget, inTail || backToHead || h.tailHold.Load() > 0) {
 		// Promote to primary on a genuine seek once playback is confirmed/inferred - mirrors the
 		// refCount 0->1 "primary reconnect" promotion at attach time (main.go:1030): a secondary
 		// (attached) handle doing a real seek during confirmed playback IS the player, and needs
@@ -469,13 +475,9 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		}
 	}
 
-	// Serve tail from SSD whenever the read lands in the tail warmup coverage, regardless
-	// of handle state: the WARMUP→STREAMING seek/resume transition above runs before any
-	// state-gated tail check could - a resume in the last 16MB was served by network
-	// FetchBlock instead of the complete SSD tail file (~16s TTFF on a 36.6GB remux,
-	// 2026-08-06). ReadTail is range-safe: returns (0,nil) when the tail file's coverage
-	// doesn't include the offset.
-	if h.usesWarmup && warmup.DiskWarmup != nil && shouldServeTailFromSSD(off, h.size, warmup.TailWarmupSize) {
+	// Serve the SSD tail even after streaming starts. ReadTail returns (0, nil)
+	// when the tail file's coverage doesn't include the offset.
+	if h.usesWarmup && warmup.DiskWarmup != nil && inTail {
 		source := h.subtitleTarget()
 		n, _ := warmup.DiskWarmup.ReadTail(source.hash, source.fileID, dest, off, source.size)
 		if n > 0 {
