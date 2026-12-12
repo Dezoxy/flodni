@@ -85,3 +85,30 @@ func TestTVAddSupersedesRegistryFromPreviousDirectory(t *testing.T) {
 			e.reg.rows[key], resp, e.eng.reads, exists(oldStub))
 	}
 }
+
+func TestReplaceNeverKeepsARegisteredDanglingStubSymlink(t *testing.T) {
+	e := newCharEnv(t, FileStat{ID: 1, Path: "Series.EP1.mkv", Length: 1 << 30})
+	season := filepath.Join(e.tv, "Series", "Season.01")
+	rmMkdir(t, season)
+	oldStub := filepath.Join(season, EpisodeFilename("Series", 1, 1, charOtherHash[:8]))
+	target := filepath.Join(season, "missing.mkv")
+	rmLink(t, target, oldStub)
+	key := EpisodeKey("Series", 1, 1)
+	prior := metadb.EpisodeEntry{EpisodeKey: key, Hash: charOtherHash, FilePath: oldStub, QualityScore: 5}
+	e.reg.rows[key] = prior
+
+	resp, err := e.add(AddRequest{Type: "tv", Title: "Series", Hash: charPackHash, Season: 1,
+		EpisodeNumbering: "absolute", Replace: ReplaceNever, QualityScore: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Decision != DecisionKept || len(resp.Skipped) != 1 || len(resp.Files) != 0 || e.eng.reads != 0 {
+		t.Fatalf("dangling stub should occupy the episode: response = %+v, read samples = %d", resp, e.eng.reads)
+	}
+	if got, err := os.Readlink(oldStub); err != nil || got != target {
+		t.Fatalf("previous stub link = %q, want %q, err = %v", got, target, err)
+	}
+	if len(e.reg.rows) != 1 || e.reg.rows[key] != prior {
+		t.Fatalf("replace=never changed the registry: %+v", e.reg.rows)
+	}
+}

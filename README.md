@@ -2283,13 +2283,15 @@ so the torrent is kept and one line names the first such path. A stub that reads
 fine and links to no hash is still skipped, as before.
 
 A `path` is absolute, relative to a media directory, or the `fuse_path` an add
-returned. Its parent folder, with symlinks resolved, must lie in a media
-directory (resolved too), so a folder symlink cannot carry the delete outside
-them. Anything behind such a link, or behind a dangling one, answers 400 whether
-or not it exists there; a stub that is simply missing answers 404. The stub
-itself may be a symlink: the link is removed, never its target. Unit-tested. A
-folder swapped for a link between the check and the delete is not guarded
-against, and an add still writes through a folder symlink.
+returned. Its parent folder, with symlinks resolved, must lie in a configured
+media directory. A link to an outside or missing parent gives 400. A missing
+stub in an ordinary directory gives 404. Flodni checks, reads and removes
+the entry relative to the same open media directory.
+
+If the final `.mkv` entry itself is a symlink, explicit removal by path
+unlinks it without following it. This also applies to a dangling link or a
+link to a directory. The target stays intact. A symlink in the physical
+stub directory cannot supply a release hash. These rules are unit-tested.
 
 ## Replacing a release
 
@@ -2307,6 +2309,12 @@ the old stubs and registry rows stay, the new torrent is dropped, and the log
 names the release. A release with one file is checked on that file; an add that
 replaces nothing is not checked. A private torrent is read through its own
 peer sources only.
+
+Keep regular files in the physical stub directory. With `replace: "never"`,
+a registered entry still occupies its path even if it is a dangling symlink.
+Check the entry before removing a broken link by path. If the TV root has
+moved, a registry row pointing outside the new root can be superseded.
+Flodni leaves the file at the old location alone.
 
 The trade-off: the check samples, it does not prove. A pack whose middle
 episodes are dead but whose sampled files read still replaces the old stubs,

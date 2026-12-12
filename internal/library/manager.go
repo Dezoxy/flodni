@@ -1859,16 +1859,16 @@ func insideAny(dirs []string, clean string) bool {
 
 // parentResolvesInside reports whether clean's parent directory, with symlinks
 // resolved, lies inside a media directory that is resolved too: a symlinked directory
-// under the media directories must not carry a removal out of them. Only the parent is
-// resolved, as os.Remove unlinks a final symlink without following it.
+// under the media directories must not carry a removal out of them. This classifies
+// candidates. The caller uses the same open root and relative path to inspect, read
+// and remove the final entry without following a final symlink.
 //
 // Resolution starts at the nearest ancestor that exists, so what lies behind a link
 // never shows in the answer: everything past a link that leaves the media directories,
 // a dangling link included, is not inside and not missing. Missing means nothing can be
 // deleted there and the caller answers 404: a gap or a file used as a directory inside
 // the media directories, or a media directory that is absent or a dangling link. The walk
-// never climbs above a media directory. A swap between the check and the remove is not
-// guarded against.
+// never climbs above a media directory.
 func (m *Manager) parentResolvesInside(clean string) (inside, missing bool) {
 	dirs := m.mediaDirs()
 	parent := filepath.Dir(clean)

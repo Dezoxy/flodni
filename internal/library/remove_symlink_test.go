@@ -227,6 +227,26 @@ func TestRemoveRefusesPathsThatLeaveTheMediaDirsThroughSymlinks(t *testing.T) {
 				rmLink(t, filepath.Join(outside, "missing.mkv"), link)
 				return rmScenario{req: link, lexical: link, gone: link}
 			}},
+		{"final element is a symlink to a directory", 0,
+			func(t *testing.T, e *charEnv, outside string) rmScenario {
+				rmMkdir(t, e.movies, e.tv)
+				target := filepath.Join(outside, "directory")
+				rmMkdir(t, target)
+				marker := filepath.Join(target, "marker.txt")
+				const markerText = "keep this directory intact"
+				if err := os.WriteFile(marker, []byte(markerText), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					data, err := os.ReadFile(marker)
+					if err != nil || string(data) != markerText {
+						t.Errorf("target directory marker = %q, err = %v", data, err)
+					}
+				})
+				link := filepath.Join(e.movies, "final.mkv")
+				rmLink(t, target, link)
+				return rmScenario{req: link, lexical: link, gone: link, kept: []string{target, marker}}
+			}},
 		{"a missing tv dir does not stop a movie removal", 0,
 			func(t *testing.T, e *charEnv, _ string) rmScenario {
 				rmMkdir(t, e.movies)
