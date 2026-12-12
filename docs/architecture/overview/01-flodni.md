@@ -33,8 +33,9 @@ the on-disk index cache; everything else comes from the torrent engine, which
 talks to the swarm. The library manager owns the stub files. When warm on add
 is switched on, the warmer fills the cache's windows for each newly filed file
 in the background, and a slow catch-up pass does the same for the files
-already in the library, never evicting. The control API is the only way in
-besides the mount.
+already in the library. Catch-up uses free cache space by default and can
+optionally evict windows of files with no recorded play. The control API is
+the only way in besides the mount.
 
 ![Component view: the parts of the daemon](embed:Daemon)
 

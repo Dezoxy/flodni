@@ -16,10 +16,10 @@ import (
 
 // Catch-up (Dezoxy fork, Readiness step 3): the wiring of warmer.Feeder to the library.
 // A pass lists the stubs, keeps the files that are not warm on disk, not evicted and not
-// failing, and feeds them to the warmer slowly, newest first. It never evicts: a full
-// cache ends the pass. It needs warm_on_add, warmup_dir and the state database.
+// failing, and feeds them to the warmer slowly, newest first. The pass ends when
+// the cache cannot make room. It needs warm_on_add, warmup_dir and the state database.
 // An evicted file played within played_protection_days is fed again, only into room
-// (catch-up never evicts) and once per play: the re-warm is an attempt, and an attempt
+// under the catch-up eviction policy and once per play: the re-warm is an attempt, and an attempt
 // after the last play ends it. With warm_catchup_scope "retries" (roadmap, step 8) it keeps only the files warm on
 // add attempted and did not finish; the cold backlog is left alone.
 

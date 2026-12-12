@@ -27,11 +27,15 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == "POST" {
-		var newCfg config.Config
-		if err := json.NewDecoder(r.Body).Decode(&newCfg); err != nil {
+		var posted struct {
+			config.Config
+			CatchupEvictNeverPlayed *bool `json:"warm_catchup_evict_never_played"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&posted); err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
+		newCfg := posted.Config
 		// No token enforced: any client that reaches the port could choose the token
 		// the next start enforces. Setting it needs the environment or the file, so a
 		// posted token is refused whatever its value (comparing it with a pending one
@@ -63,6 +67,11 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			refuseOpenPort(w, r, http.StatusConflict,
 				"config.json cannot be read or parsed; fix it before saving through the API")
 			return
+		}
+		// Keep the opt-in when an older config client does not send the setting.
+		newCfg.WarmCatchupEvictNeverPlayed = onDisk.WarmCatchupEvictNeverPlayed
+		if posted.CatchupEvictNeverPlayed != nil {
+			newCfg.WarmCatchupEvictNeverPlayed = *posted.CatchupEvictNeverPlayed
 		}
 		// Scoped mode holds the auth settings at the copy read at start (refuseScopedSave).
 		// The other modes keep the file's own values, as before.

@@ -10,9 +10,10 @@
 //
 // Catch-up (Readiness step 3) is a second trigger on the same queue: AddCatchup takes
 // files of the library that were never warmed, and the Feeder in catchup.go hands them in
-// one hash at a time, slowly, only while the warmer is idle. A catch-up file never
-// evicts, asks for room before it wakes anything, and leaves the pass when the cache is
-// full. Which files are candidates, and the passes, are the daemon's (warm_catchup.go).
+// one hash at a time, slowly, only while the warmer is idle. Catch-up checks for room
+// before waking a torrent and leaves the pass if it cannot make room. By default it
+// evicts nothing. If enabled, it uses the same evidence-gated policy as warm on add.
+// Which files are candidates, and the passes, are the daemon's (warm_catchup.go).
 package warmer
 
 import (
@@ -31,7 +32,7 @@ import (
 const Trigger = "add"
 
 // TriggerCatchup labels the fills of catch-up (Readiness step 3): files of the library
-// that were never warmed, handed in by AddCatchup. A catch-up file never evicts.
+// that were never warmed, handed in by AddCatchup.
 const TriggerCatchup = "catchup"
 
 // TriggerNext labels the fills of the next episode (roadmap step 23, opt-in): while an
@@ -118,7 +119,7 @@ type Update struct {
 }
 
 // Deps is everything the warmer needs from outside. Every func is required except
-// those with a default (Now, Log, Classify, EvictedSince).
+// those with documented defaults.
 type Deps struct {
 	// Enabled is read at enqueue.
 	Enabled func() bool
@@ -132,6 +133,12 @@ type Deps struct {
 	WakeStored func(ctx context.Context, hash string) error
 	// Policy is the eviction policy in force now: never EvictAny.
 	Policy func() warmup.EvictPolicy
+	// CatchupEvictNeverPlayed allows catch-up to use Policy (nil: disabled).
+	// It is checked at preflight and again at fill, including retries.
+	CatchupEvictNeverPlayed func() bool
+	// CatchupEverPlayed protects files whose recorded play predates the cache's
+	// playback protection period. Catch-up eviction requires this check.
+	CatchupEverPlayed func(warmup.FileKey) bool
 	// Fill is warmup.FillWindows.
 	Fill func(warmup.FillRequest) (warmup.FillResult, error)
 	// DeliveredAt is the time the swarm delivered a piece under the file's windows,
@@ -973,17 +980,36 @@ func (w *Warmer) logAttempt(l logLine, delivered time.Time, started time.Time) {
 	w.d.Log("[Warm] " + string(b))
 }
 
-// preflight is a catch-up file's first step, before any wake: RoomOnly asks the cache
-// whether the windows are warm and whether there is room, and fetches nothing. It
+func (w *Warmer) policyFor(trigger string) warmup.EvictPolicy {
+	if trigger == Trigger || (trigger == TriggerCatchup &&
+		w.d.CatchupEverPlayed != nil &&
+		w.d.CatchupEvictNeverPlayed != nil && w.d.CatchupEvictNeverPlayed()) {
+		return w.d.Policy()
+	}
+	return warmup.EvictNone
+}
+
+func (w *Warmer) protectFor(trigger string, policy warmup.EvictPolicy) func(warmup.FileKey) bool {
+	if trigger == TriggerCatchup && policy == warmup.EvictNeverPlayed {
+		return func(k warmup.FileKey) bool {
+			return w.protect(k) || w.d.CatchupEverPlayed(k)
+		}
+	}
+	return w.protect
+}
+
+// preflight runs before any wake for catch-up and next-episode files. RoomOnly
+// checks whether the windows are warm and whether the policy could make room. It
 // returns warm when both windows are complete (the caller records cache=cached and
 // wakes nothing). It returns done with an action when the job's file is over: no room
 // (nothing recorded, flag raised, the job's other catch-up files left) or a removal.
 // Any other error is returned: the attempt wakes nothing and records it as a
 // cache-side failure.
 func (w *Warmer) preflight(j *job, f *file, key warmup.FileKey, line *logLine, started time.Time) (warm bool, preErr error, act action, done bool) {
+	policy := w.policyFor(f.trigger)
 	res, err := w.d.Fill(warmup.FillRequest{
-		Key: key, FileSize: f.size, Policy: warmup.EvictNone, Trigger: f.trigger,
-		Protect: w.protect, RoomOnly: true,
+		Key: key, FileSize: f.size, Policy: policy, Trigger: f.trigger,
+		Protect: w.protectFor(f.trigger, policy), RoomOnly: true,
 	})
 	switch {
 	case w.cancelled(j):
@@ -998,8 +1024,8 @@ func (w *Warmer) preflight(j *job, f *file, key warmup.FileKey, line *logLine, s
 	return res.AlreadyWarm, nil, actNext, false
 }
 
-// catchupNoRoom ends a catch-up file that found the quota full. Catch-up never evicts,
-// and the full quota says nothing about the file: it counts the outcome, records
+// catchupNoRoom ends a catch-up file that could not make room.
+// The full quota says nothing about the file: it counts the outcome, records
 // nothing (no cache state, above all not dropped_no_evidence), raises the flag for the
 // feeder and leaves the job's other catch-up files (add files of the job still run).
 func (w *Warmer) catchupNoRoom(f *file, line *logLine, started time.Time) action {
@@ -1016,17 +1042,17 @@ func (w *Warmer) catchupNoRoom(f *file, line *logLine, started time.Time) action
 
 // attempt warms one file: wake if needed, fill, then record the outcome. A catch-up
 // file is first checked by preflight, so nothing is woken for a warm file or a full
-// quota, and it always fills under EvictNone, never the policy warm on add reads.
+// quota with insufficient reclaimable space.
 func (w *Warmer) attempt(j *job, f *file) action {
 	key := warmup.FileKey{Hash: j.hash, FileIdx: f.idx}
 	started := time.Now()
 	line := logLine{Hash: j.hash, File: f.idx, Trigger: f.trigger}
-	catchup := f.trigger != Trigger // catch-up and next-episode fills never evict
+	needsPreflight := f.trigger != Trigger
 
 	var pre warmup.FillResult
 	var preErr error
 	warm := false
-	if catchup {
+	if needsPreflight {
 		var act action
 		var done bool
 		if warm, preErr, act, done = w.preflight(j, f, key, &line, started); done {
@@ -1068,13 +1094,14 @@ func (w *Warmer) attempt(j *job, f *file) action {
 	res, err := pre, preErr
 	policy := warmup.EvictNone
 	if !settled {
+		policy = w.policyFor(f.trigger)
 		trigger := f.trigger
-		if !catchup {
-			policy, trigger = w.d.Policy(), warmup.TriggerWarmAdd
+		if f.trigger == Trigger {
+			trigger = warmup.TriggerWarmAdd
 		}
 		res, err = w.d.Fill(warmup.FillRequest{
 			Key: key, FileSize: f.size, Policy: policy, Trigger: trigger,
-			Protect: w.protect, Stop: func() bool { return w.stopFill(j) },
+			Protect: w.protectFor(f.trigger, policy), Stop: func() bool { return w.stopFill(j) },
 		})
 	}
 	w.smu.Lock()
@@ -1113,7 +1140,7 @@ func (w *Warmer) attempt(j *job, f *file) action {
 		return actCancelled
 	}
 
-	if catchup && errors.Is(err, warmup.ErrNoRoom) { // the room went between pre-flight and fill
+	if needsPreflight && errors.Is(err, warmup.ErrNoRoom) { // the room went between pre-flight and fill
 		return w.catchupNoRoom(f, &line, started)
 	}
 

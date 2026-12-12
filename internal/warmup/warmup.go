@@ -826,7 +826,11 @@ func (d *DiskWarmupCache) processWrite(hash string, fileID int, data []byte, off
 func (d *DiskWarmupCache) writeHeadLocked(path string, off int64, data []byte) (started, completed bool) {
 	d.tailMu.Lock()
 	defer d.tailMu.Unlock()
+	return d.writeHead(path, off, data)
+}
 
+// writeHead writes a verified head chunk with tailMu held.
+func (d *DiskWarmupCache) writeHead(path string, off int64, data []byte) (started, completed bool) {
 	if val, ok := d.sizeCache.Load(path); ok {
 		if entry := val.(sizeEntry); entry.size > FileSize {
 			return
@@ -1160,18 +1164,21 @@ func (d *DiskWarmupCache) WriteTail(hash string, fileID int, data []byte, absolu
 
 // writeTail stores a tail write that already passed the verification gate.
 func (d *DiskWarmupCache) writeTail(hash string, fileID int, data []byte, absoluteOffset, fileSize int64) {
-	path := d.tailPath(hash, fileID)
+	// One tail write at a time, and never beside a removal: two creators would truncate
+	// each other's bytes while both record them as covered (Dezoxy fork).
+	d.tailMu.Lock()
+	defer d.tailMu.Unlock()
+	d.writeTailLocked(hash, fileID, data, absoluteOffset, fileSize)
+}
 
+// writeTailLocked writes a verified tail chunk with tailMu held.
+func (d *DiskWarmupCache) writeTailLocked(hash string, fileID int, data []byte, absoluteOffset, fileSize int64) {
+	path := d.tailPath(hash, fileID)
 	tailStart, tailLen := d.tailWindow(path, fileSize)
 	relOffset, clipped, ok := clipToTail(data, absoluteOffset, tailStart, tailLen)
 	if !ok {
 		return
 	}
-
-	// One tail write at a time, and never beside a removal: two creators would truncate
-	// each other's bytes while both record them as covered (Dezoxy fork).
-	d.tailMu.Lock()
-	defer d.tailMu.Unlock()
 
 	tr := d.tailRangeFor(path)
 	tr.setWindow(tailStart, tailLen, fileSize)

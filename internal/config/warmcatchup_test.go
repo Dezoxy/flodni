@@ -177,3 +177,26 @@ func TestWarmNextEpisodeIsOffByDefault(t *testing.T) {
 		t.Fatalf("explicit true became %v / %v", c.WarmNextEpisode, c.WarmNextEpisodeSameTorrent)
 	}
 }
+
+func TestWarmCatchupEvictNeverPlayedDefaultsOff(t *testing.T) {
+	if loadCfg(t).WarmCatchupEvictNeverPlayed {
+		t.Fatal("catch-up eviction must default off")
+	}
+	if !loadWith(t, `{"warm_catchup_evict_never_played":true}`).WarmCatchupEvictNeverPlayed {
+		t.Fatal("explicit opt-in must enable catch-up eviction")
+	}
+
+	raw, err := os.ReadFile("../../config.json.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var example struct {
+		Evict *bool `json:"warm_catchup_evict_never_played"`
+	}
+	if err := json.Unmarshal(raw, &example); err != nil {
+		t.Fatal(err)
+	}
+	if example.Evict == nil || *example.Evict {
+		t.Fatal("config.json.example must explicitly default catch-up eviction off")
+	}
+}

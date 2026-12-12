@@ -33,6 +33,7 @@ to a media server.
 - [0005 FUSE timeouts, splice, readahead](decisions/0005-fuse-timeouts-splice-readahead.md) (accepted)
 - [0006 Calendar versioning (vYYYY.M.N)](decisions/0006-calendar-versioning.md) (accepted)
 - [0007 Stay on Flodni's engine, not Tentacle](decisions/0007-stay-off-tentacle.md) (accepted)
+- [0008 Allow catch-up to evict never-played files](decisions/0008-catch-up-eviction.md) (accepted)
 
 New ADR: copy [templates/adr.md](templates/adr.md) to
 `decisions/NNNN-short-title.md`. Keep this index up to date; there is

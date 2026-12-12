@@ -349,7 +349,11 @@ func TestResumedFillKeepsTheEarlierDeliveryTime(t *testing.T) {
 }
 
 func TestFillRequestCarriesThePolicyTheTriggerAndTheProtectSet(t *testing.T) {
-	e := newEnv(t, func(d *Deps) { d.Workers = 1 })
+	e := newEnv(t, func(d *Deps) {
+		d.Workers = 1
+		d.CatchupEvictNeverPlayed = func() bool { return true }
+		d.CatchupEverPlayed = func(warmup.FileKey) bool { return true }
+	})
 	e.set(func() { e.policy = warmup.EvictNone })
 	e.w.Add("aa", []File{f(1)})
 	e.until("the first fill", func() bool { return e.nRecs() == 1 })

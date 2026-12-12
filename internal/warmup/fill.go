@@ -21,8 +21,12 @@ import (
 // reader so the torrent can expire while it waits, and needs the whole window verified
 // in the engine's RAM cache at once.
 
-// TriggerWarmAdd is the trigger of an eviction made to make room for warm on add.
-const TriggerWarmAdd = "warm_add"
+const (
+	// TriggerWarmAdd identifies evictions made for warm on add.
+	TriggerWarmAdd = "warm_add"
+	// TriggerCatchup identifies evictions made for catch-up.
+	TriggerCatchup = "catchup"
+)
 
 const (
 	// fillChunk is the most one fetch holds: neither window is ever allocated whole.
@@ -44,7 +48,7 @@ var PiecesVerified func(hash string, fileID int, off, n int64) (verified, total 
 
 var (
 	// ErrNoRoom means the quota has no room for the windows and the policy forbids
-	// evicting enough. Nothing was fetched or evicted for it.
+	// evicting enough, or another writer used the available room during a rolling fill.
 	ErrNoRoom = errors.New("warmup fill: no room in the cache")
 	// ErrStopped means the Stop func asked the fill to end. What it wrote stays.
 	ErrStopped = errors.New("warmup fill: stopped")
@@ -81,8 +85,8 @@ type FillRequest struct {
 	// RoomOnly returns after the already-warm check and the room check, before any
 	// fetch or request: nil when there is room, AlreadyWarm in the result when both
 	// windows are complete, ErrNoRoom when there is none. It is catch-up's pre-flight,
-	// so a torrent is woken only for a file that can be filled. With EvictNone it
-	// evicts nothing; with another policy the room check evicts as it does for a fill.
+	// so a torrent is woken only for a file that can be filled. The check considers
+	// eligible victims without evicting them or reserving room.
 	RoomOnly bool
 }
 
@@ -102,16 +106,17 @@ type FillResult struct {
 
 // FillWindows completes the head window (up to min(FileSize, req.FileSize) from offset
 // 0) and the tail window of one file. It returns AlreadyWarm without fetching when both
-// are complete. Otherwise it makes room first, for every missing byte of both windows
-// and before any fetch (tail writes never enforce the quota themselves), then works in
-// chunks: it asks for the pieces, reads through TailFetch to drive the download and keep
-// the torrent alive, waits for RangeVerified, reads again requiring the whole chunk,
+// are complete. Otherwise it checks room first, for every missing byte of both windows
+// before any fetch. A rolling catch-up fill defers eviction until its first verified
+// chunk is ready. For each chunk it asks for the pieces, reads through TailFetch to
+// drive the download and keep the torrent alive, waits for RangeVerified, reads the
+// whole chunk again,
 // checks RangeVerified once more and only then writes. It never uses WriteChunk's
 // EvictAny and never fires OnWarmupStateChange. It adds no peer discovery: it reads a
 // torrent the engine already has (hard rule 3).
 //
-// The room check is advisory, as in processWrite: a writer that lands meanwhile can
-// still push the cache over the quota until the next head creation enforces it.
+// The initial room check can lose capacity to another writer during a fetch. A
+// rolling catch-up write checks the quota again without evicting extra files.
 func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	var res FillResult
 	verify, fetch, request, pieces := RangeVerified, TailFetch, RequestPieces, PiecesVerified
@@ -121,8 +126,8 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	if req.Key.Hash == "" {
 		return res, errors.New("warmup fill: empty hash")
 	}
-	if req.Policy == EvictAny {
-		return res, errors.New("warmup fill: EvictAny is not a fill policy: it evicts played files")
+	if req.Policy != EvictNone && req.Policy != EvictNeverPlayed {
+		return res, fmt.Errorf("warmup fill: unsupported eviction policy %d", req.Policy)
 	}
 	if req.FileSize <= 0 {
 		return res, errors.New("warmup fill: file size must be positive")
@@ -143,30 +148,66 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		return res, fmt.Errorf("%w: %v", ErrCacheDir, err)
 	}
 
-	missing := max(0, headTarget-headHave)
-	for _, g := range d.tailGaps(tpath, tailLen) {
-		missing += g.end - g.start
+	rolling := req.Trigger == TriggerCatchup && req.Policy == EvictNeverPlayed
+	missing := func() int64 {
+		have := d.headSize(hpath)
+		if rolling {
+			return max(0, fillBlockEnd(headTarget)-fillBlockEnd(have)) + d.tailBlockGrowth(tpath, 0, tailLen)
+		}
+		bytes := max(0, headTarget-have)
+		for _, g := range d.tailGaps(tpath, tailLen) {
+			bytes += g.end - g.start
+		}
+		return bytes
 	}
 	trigger := req.Trigger
 	if trigger == "" {
 		trigger = TriggerWarmAdd
 	}
-	d.mu.Lock()
-	evicted, room := d.enforceQuotaLocked(missing, evictOpts{
-		policy: req.Policy, exclude: req.Key, protect: req.Protect, trigger: trigger})
-	d.mu.Unlock()
-	reportEvictions(evicted) // after the locks: it may write to a database
-	res.Evicted = len(evicted)
-	if !room {
+	roomCheck := func(checkOnly bool) bool {
+		d.mu.Lock()
+		needed := missing()
+		if rolling && needed == 0 {
+			d.mu.Unlock()
+			return true
+		}
+		evicted, room := d.enforceQuotaLocked(needed, evictOpts{
+			policy: req.Policy, exclude: req.Key, protect: req.Protect, trigger: trigger, checkOnly: checkOnly})
+		d.mu.Unlock()
+		reportEvictions(evicted) // after the locks: it may write to a database
+		res.Evicted += len(evicted)
+		return room
+	}
+	stopped := func() bool { return req.Stop != nil && req.Stop() }
+	if rolling && !req.RoomOnly && stopped() {
+		return res, ErrStopped
+	}
+	if !roomCheck(req.RoomOnly || rolling) {
 		return res, ErrNoRoom
 	}
 	if req.RoomOnly {
 		return res, nil
 	}
 
+	// Rolling catch-up proves that the swarm can supply the first verified chunk
+	// before displacing anything.
+	admitted := !rolling
+	admit := func() error {
+		if rolling && stopped() {
+			return ErrStopped
+		}
+		if admitted {
+			return nil
+		}
+		if !roomCheck(false) {
+			return ErrNoRoom
+		}
+		admitted = true
+		return nil
+	}
+
 	fileDeadline := time.Now().Add(fillFileTimeout)
 	buf := make([]byte, fillChunk)
-	stopped := func() bool { return req.Stop != nil && req.Stop() }
 
 	// get leaves the verified bytes of [off, off+n) of the file in buf[:n].
 	get := func(off, n int64) error {
@@ -241,7 +282,19 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		if err := get(size, n); err != nil {
 			return res, err
 		}
-		d.writeHeadLocked(hpath, size, buf[:n])
+		if err := admit(); err != nil {
+			return res, err
+		}
+		d.tailMu.Lock()
+		if rolling {
+			have := max(fillBlockEnd(d.headSize(hpath)), d.ledger[hpath])
+			if max(0, fillBlockEnd(size+n)-have) > max(0, quotaBytes()-d.TrackedBytes()) {
+				d.tailMu.Unlock()
+				return res, ErrNoRoom
+			}
+		}
+		d.writeHead(hpath, size, buf[:n])
+		d.tailMu.Unlock()
 		if d.headSize(hpath) < size+n { // evicted or refused between the check and the write
 			return res, ErrEvicted
 		}
@@ -275,12 +328,25 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		if err := get(tailStart+rel, n); err != nil {
 			return res, err
 		}
+		if err := admit(); err != nil {
+			return res, err
+		}
 		// The wait can be long: check again before a write that would re-create it.
+		d.tailMu.Lock()
 		if covered, _ := d.tailCovered(tpath); covered < tailFloor || headGone() {
+			d.tailMu.Unlock()
 			return res, ErrEvicted
 		}
-		d.writeTail(hash, id, buf[:n], tailStart+rel, req.FileSize)
 		val, ok := d.tailCoverage.Load(tpath)
+		if !ok || !val.(*tailRange).covers(rel, rel+n) {
+			if rolling && d.tailBlockGrowth(tpath, rel, rel+n) > max(0, quotaBytes()-d.TrackedBytes()) {
+				d.tailMu.Unlock()
+				return res, ErrNoRoom
+			}
+			d.writeTailLocked(hash, id, buf[:n], tailStart+rel, req.FileSize)
+		}
+		d.tailMu.Unlock()
+		val, ok = d.tailCoverage.Load(tpath)
 		if !ok || !val.(*tailRange).covers(rel, rel+n) || headGone() {
 			return res, ErrEvicted
 		}
@@ -288,6 +354,33 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		res.TailBytes += n
 	}
 	return res, nil
+}
+
+// fillBlockEnd rounds a file offset up to the end of its allocation page.
+func fillBlockEnd(off int64) int64 { return (off + tailPage - 1) &^ (tailPage - 1) }
+
+// tailBlockGrowth estimates the blocks a tail write adds. An uncovered byte
+// range can share blocks with earlier writes, including on both sides of a gap.
+func (d *DiskWarmupCache) tailBlockGrowth(path string, start, end int64) int64 {
+	pos, end := start&^(tailPage-1), fillBlockEnd(end)
+	growth := end - pos
+	if val, ok := d.tailCoverage.Load(path); ok {
+		tr := val.(*tailRange)
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		for _, r := range tr.ranges {
+			first := max(pos, r.start&^(tailPage-1))
+			last := min(end, fillBlockEnd(r.end))
+			if first < last {
+				growth -= last - first
+				pos = last
+			}
+			if pos >= end || first >= end {
+				break
+			}
+		}
+	}
+	return growth
 }
 
 // tailCovered returns the bytes of the tail window written so far, and whether the file

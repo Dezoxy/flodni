@@ -6,6 +6,8 @@ Date: 2026-11-12
 
 Accepted
 
+Amended by [8. Allow catch-up to evict never-played files](0008-catch-up-eviction.md)
+
 ## Context
 
 A deployment around the engine ran jobs outside it to cover three gaps.

@@ -2603,8 +2603,8 @@ closed torrent and reports the engine's state for it before the pass).
     only `cached`), a file warm on disk and an evicted file (except the
     re-warm below, which both scopes run) are never fed, and the gauge
     counts the never-attempted ones as `out_of_scope`. The
-    rest of the rules below (20 hours, the cap, never evicting, the quota
-    stop) apply in both scopes. An unknown value is logged and replaced by
+    rest of the rules below (20 hours, the cap and the quota policy) apply
+    in both scopes. An unknown value is logged and replaced by
     `"all"`. Evidence does not change with the scope: a retried read the
     swarm served, failed or not, counts as it does today, and
     `dropped_quota`, `write_failed`, `lost` and a refused wake never do and
@@ -2642,9 +2642,8 @@ closed torrent and reports the engine's state for it before the pass).
     recorded since that play. It then goes through the same rules as any
     candidate (the 20-hour wait, the cap, the engine refusing the hash, a
     title given up as a whole, which a re-warm never overrides) and
-    the same pace, and, like all catch-up, only into free room: a full
-    cache leaves it, counted `no_room`, never evicting another file. A file
-    never played, or last played longer ago than the protection time, stays
+    the same pace and quota policy as any catch-up candidate. A file never
+    played, or last played longer ago than the protection time, stays
     evicted until its next play. A re-warm is an attempt, so a file warmed
     again and evicted again, or one whose re-warm failed, is not fed again
     until it is played again. Under scope `"retries"` the re-warm is fed too:
@@ -2653,9 +2652,23 @@ closed torrent and reports the engine's state for it before the pass).
     `flodni_warm_catchup_files` (and as `left_no_room` when the pass left it
     for room), and the `pass_start` line carries `"rewarm"`, how many of the
     pending files are re-warms. Files left evicted stay `evicted`.
-  - **Never evicts.** It checks for room before it wakes anything. At a full
-    cache the pass ends: the file is counted `no_room`, nothing is recorded, and
+  - **Quota.** Catch-up fills only free space by default. Set
+    `warm_catchup_evict_never_played` to `true` in config.json or the control
+    panel to let it evict cached windows of files without a confirmed play.
+    It needs the state database and at least one confirmed play in the
+    library to evict. Plays confirmed by the playback webhook or the
+    library confirm API protect their files from catch-up eviction, including
+    plays older than `played_protection_days`. Each fill reads the setting
+    when it starts. A settings API update that omits it keeps its saved value.
+    Before waking a torrent, catch-up checks whether free space and eligible
+    victims can cover the missing windows. That check leaves the cache intact.
+    After the first chunk verifies, catch-up evicts only enough whole files to
+    fit the missing windows within the quota. The separate 95% low-water
+    mark for ordinary cache writes does not apply. If the cache cannot make
+    room, the pass ends, the file counts as `no_room`, and
     `flodni_warm_catchup_files{state="left_no_room"}` holds what the pass left.
+    Another writer can consume the available space during the fill. Each
+    subsequent catch-up write checks the quota without evicting more files.
     A pass also ends after three cache-side failures (`lost`, `write_failed`)
     of its own files.
   - **Retries.** There is no new state: the 20 hours and the 4 failed

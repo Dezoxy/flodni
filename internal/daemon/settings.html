@@ -656,6 +656,18 @@
                     </div>
 
                     <div class="form-section">
+                        <div class="form-section-title">Cache Catch-up</div>
+                        <div class="form-group">
+                            <div class="switch-item">
+                                <label for="warm_catchup_evict_never_played">Evict never-played files during catch-up</label>
+                                <label class="switch"><input type="checkbox" id="warm_catchup_evict_never_played"
+                                    name="warm_catchup_evict_never_played" aria-describedby="catchup-eviction-hint"><span class="slider"></span></label>
+                            </div>
+                            <div class="hint" id="catchup-eviction-hint">Allows background catch-up to free space by evicting cached windows of files without a recorded play.</div>
+                        </div>
+                    </div>
+
+                    <div class="form-section">
                         <div class="form-section-title">Media Server</div>
                         <div class="form-grid">
                             <div class="form-group" style="grid-column: 1 / -1;">
@@ -1160,6 +1172,7 @@
             'max_retry_attempts',
             'retry_delay_ms', 'gostorm_url',
             'metrics_port', 'disk_warmup_quota_gb',
+            'warm_catchup_evict_never_played',
             'log_level'
         ];
 
