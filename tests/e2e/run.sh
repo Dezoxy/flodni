@@ -62,7 +62,7 @@ set -euo pipefail
 FLODNI_IMAGE=${1:-flodni:ci}
 SEEDER_IMAGE=${2:-flodni-e2e-seeder:ci}
 # renovate: datasource=docker depName=prom/prometheus
-PROMTOOL_IMAGE=${PROMTOOL_IMAGE:-prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06}
+PROMTOOL_IMAGE=${PROMTOOL_IMAGE:-prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c}
 SOURCE_PATH=/mnt/flodni-real
 MOUNT_PATH=/mnt/flodni-virtual
 WAIT_SECONDS=180
