@@ -448,7 +448,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # renovate: datasource=github-releases depName=cli/cli extractVersion=^v(?<version>.+)$
-          GH_VERSION: "2.106.1"
+          GH_VERSION: "2.107.0"
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"

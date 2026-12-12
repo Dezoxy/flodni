@@ -17,7 +17,7 @@ MERMAID_IMAGE     ?= minlag/mermaid-cli:12.0.1
 # promtool, for the metrics check in `make e2e`: `promtool check metrics` reads the
 # scrape. Pinned by digest; the tag is for the reader.
 # renovate: datasource=docker depName=prom/prometheus
-PROMTOOL_IMAGE    ?= prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+PROMTOOL_IMAGE    ?= prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
 
 # ── paths ────────────────────────────────────────────────────────────────────
 ARCH_DIR  ?= docs/architecture
