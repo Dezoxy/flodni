@@ -182,8 +182,12 @@ func TestWarmCatchupEvictNeverPlayedDefaultsOff(t *testing.T) {
 	if loadCfg(t).WarmCatchupEvictNeverPlayed {
 		t.Fatal("catch-up eviction must default off")
 	}
-	if !loadWith(t, `{"warm_catchup_evict_never_played":true}`).WarmCatchupEvictNeverPlayed {
+	cfg := loadWith(t, `{"warm_catchup_evict_never_played":true}`)
+	if !cfg.WarmCatchupEvictNeverPlayed {
 		t.Fatal("explicit opt-in must enable catch-up eviction")
+	}
+	if !cfg.OptInSwitches()["warm_catchup_evict_never_played"] {
+		t.Fatal("enabling catch-up eviction alone must appear in the startup switches")
 	}
 
 	raw, err := os.ReadFile("../../config.json.example")

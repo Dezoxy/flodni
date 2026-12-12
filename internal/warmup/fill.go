@@ -170,31 +170,66 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	if trigger == "" {
 		trigger = TriggerWarmAdd
 	}
-	roomCheck := func(checkOnly bool) bool {
+	stopped := func() bool { return req.Stop != nil && req.Stop() }
+	var tailBefore any
+	roomCheck := func(checkOnly bool) error {
 		d.mu.Lock()
 		d.tailMu.Lock()
+		if rolling && !checkOnly {
+			// Settle the backlog before choosing victims. Poll Stop outside
+			// both locks. If new writes keep pace with a batch, defer the fill.
+			for len(d.pendingAlloc) > 0 {
+				before := len(d.pendingAlloc)
+				err := d.settleAllocations(64)
+				d.tailMu.Unlock()
+				d.mu.Unlock()
+				if err != nil {
+					return err
+				}
+				if stopped() {
+					return ErrStopped
+				}
+				d.mu.Lock()
+				d.tailMu.Lock()
+				if len(d.pendingAlloc) >= before {
+					d.tailMu.Unlock()
+					d.mu.Unlock()
+					return ErrNoRoom
+				}
+			}
+			tailNow, _ := d.tailCoverage.Load(tpath)
+			if d.headSize(hpath) < headHave || (tailBefore != nil && tailBefore != tailNow) {
+				d.tailMu.Unlock()
+				d.mu.Unlock()
+				return ErrEvicted
+			}
+		}
+		// A tail writer can close the last gap, so size and admit under
+		// the same locks. Otherwise a stale estimate can evict a whole file.
 		needed := missing()
 		if rolling {
 			needed += d.fillAllocExtra[hpath] + d.fillAllocExtra[tpath]
 		}
-		d.tailMu.Unlock()
-		if catchup && needed == 0 {
-			d.mu.Unlock()
-			return true
+		var evicted []Eviction
+		room := catchup && needed == 0
+		if !room {
+			evicted, room = d.enforceQuotaBothLocked(needed, evictOpts{
+				policy: req.Policy, exclude: req.Key, protect: req.Protect, trigger: trigger, checkOnly: checkOnly})
 		}
-		evicted, room := d.enforceQuotaLocked(needed, evictOpts{
-			policy: req.Policy, exclude: req.Key, protect: req.Protect, trigger: trigger, checkOnly: checkOnly})
+		d.tailMu.Unlock()
 		d.mu.Unlock()
 		reportEvictions(evicted) // after the locks: it may write to a database
 		res.Evicted += len(evicted)
-		return room
+		if !room {
+			return ErrNoRoom
+		}
+		return nil
 	}
-	stopped := func() bool { return req.Stop != nil && req.Stop() }
 	if rolling && !req.RoomOnly && stopped() {
 		return res, ErrStopped
 	}
-	if !roomCheck(req.RoomOnly || catchup) {
-		return res, ErrNoRoom
+	if err := roomCheck(req.RoomOnly || catchup); err != nil {
+		return res, err
 	}
 	if req.RoomOnly {
 		return res, nil
@@ -269,7 +304,6 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 
 	// A later chunk can time out even after the first one has verified.
 	// Keep the old files until both windows can be served without the swarm.
-	var tailBefore any
 	if rolling {
 		tailBefore, _ = d.tailCoverage.Load(tpath)
 		scratch, err := os.CreateTemp(d.indexDir, fillStagePrefix+"*")
@@ -288,12 +322,8 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		if stopped() {
 			return res, ErrStopped
 		}
-		tailNow, _ := d.tailCoverage.Load(tpath)
-		if d.headSize(hpath) < headHave || (tailBefore != nil && tailBefore != tailNow) {
-			return res, ErrEvicted
-		}
-		if !roomCheck(false) {
-			return res, ErrNoRoom
+		if err := roomCheck(false); err != nil {
+			return res, err
 		}
 	}
 
@@ -474,14 +504,26 @@ func (d *DiskWarmupCache) refreshAllocation(path string) error {
 	return nil
 }
 
+// settleAllocations refreshes up to limit ordinary writes under tailMu.
+func (d *DiskWarmupCache) settleAllocations(limit int) error {
+	for pending := range d.pendingAlloc {
+		if err := d.refreshAllocation(pending); err != nil {
+			return fmt.Errorf("warmup fill: settle cache allocation: %w", err)
+		}
+		limit--
+		if limit == 0 {
+			break
+		}
+	}
+	return nil
+}
+
 // stageFillWrite keeps the live inode and its coverage intact until a synced sibling
 // file proves that its allocation fits. Filesystem metadata and delayed allocation can
 // make the actual block count differ from the admission estimate.
 func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []byte, off int64, spans []tailSpan) (*cachedHandle, int, error) {
-	for pending := range d.pendingAlloc {
-		if err := d.refreshAllocation(pending); err != nil {
-			return ch, 0, fmt.Errorf("warmup fill: settle cache allocation: %w", err)
-		}
+	if err := d.settleAllocations(len(d.pendingAlloc)); err != nil {
+		return ch, 0, err
 	}
 	fi, err := ch.f.Stat()
 	if err != nil {

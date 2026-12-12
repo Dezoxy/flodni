@@ -1193,3 +1193,76 @@ func TestCatchupRequiresTheConfiguredIndexDirectory(t *testing.T) {
 		}
 	}
 }
+
+func TestRollingCatchupSettlesPendingWritesBeforeEviction(t *testing.T) {
+	for _, outcome := range []string{"error", "cancel", "tail filled"} {
+		t.Run(outcome, func(t *testing.T) {
+			s := newSwarm(2 * tailPage).allArrive()
+			d := fillEnv(t, s)
+			FileSize, TailWarmupSize = tailPage, tailPage
+			victim, held := strings.Repeat("a", 40), strings.Repeat("b", 40)
+			vpath, pending := d.filePath(victim, 1), d.filePath(held, 1)
+			sparseFile(t, vpath, tailPage, time.Hour)
+			base := quota - 2*tailPage
+			if outcome == "tail filled" {
+				base -= tailPage
+			}
+			sparseFile(t, pending, base, time.Hour)
+			d.credit(pending, base)
+			d.credit(vpath, tailPage)
+			d.writeHeadLocked(d.filePath(fillKey.Hash, fillKey.FileIdx), 0, s.data[:tailPage])
+			req := fillReq()
+			req.FileSize, req.Trigger = 2*tailPage, TriggerCatchup
+			req.Protect = func(k FileKey) bool { return k.Hash == held }
+			downloading := false
+			s.onRequest = func(_ int) {
+				downloading = true
+				if outcome == "error" {
+					// Opening a child of a regular file fails with ENOTDIR.
+					d.markAllocationPending(filepath.Join(pending, "bad"))
+				} else {
+					d.markAllocationPending(pending)
+				}
+			}
+			refreshed := false
+			allocatedBytes = func(fi os.FileInfo) int64 {
+				if downloading && fi.Name() == filepath.Base(pending) {
+					refreshed = true
+				}
+				return fi.Size()
+			}
+			wrote := false
+			req.Stop = func() bool {
+				if !refreshed {
+					return false
+				}
+				if outcome == "cancel" {
+					return true
+				}
+				if outcome == "tail filled" && !wrote {
+					wrote = true
+					d.writeTail(fillKey.Hash, fillKey.FileIdx, s.data[tailPage:], tailPage, req.FileSize)
+				}
+				return false
+			}
+			res, err := d.FillWindows(req)
+			if res.Evicted != 0 || !exists(vpath) {
+				t.Fatalf("evicted before settling pending writes: %+v %v", res, err)
+			}
+			switch outcome {
+			case "error":
+				if err == nil || errors.Is(err, ErrNoRoom) {
+					t.Fatalf("want refresh error, got %v", err)
+				}
+			case "cancel":
+				if !errors.Is(err, ErrStopped) {
+					t.Fatalf("want stopped after refresh, got %v", err)
+				}
+			case "tail filled":
+				if err != nil || !wrote || res.TailBytes != 0 || !d.TailReady(fillKey.Hash, fillKey.FileIdx) {
+					t.Fatalf("concurrent tail fill: %+v %v wrote=%t", res, err, wrote)
+				}
+			}
+		})
+	}
+}

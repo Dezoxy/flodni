@@ -53,6 +53,9 @@ const (
 
 var evictByRead atomic.Bool
 
+// Tests can fail a single stat independently of the directory read.
+var quotaEntryInfo = os.DirEntry.Info
+
 // SetEvictionOrder selects the order inside each class: EvictOrderRead, or anything
 // else for EvictOrderWritten. Read at each quota walk, so it takes effect at once.
 func SetEvictionOrder(order string) { evictByRead.Store(order == EvictOrderRead) }
@@ -241,21 +244,24 @@ const lowWaterPercent = 95
 func lowWaterBytes(quota int64) int64 { return quota / 100 * lowWaterPercent }
 
 func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evicted []Eviction, room bool) {
+	// A new head with room for its whole window needs no walk or tail lock.
+	if !opts.request && d.TrackedBytes()+needed <= quotaBytes() {
+		return nil, true
+	}
+	d.tailMu.Lock()
+	defer d.tailMu.Unlock()
+	return d.enforceQuotaBothLocked(needed, opts)
+}
+
+// enforceQuotaBothLocked requires d.mu followed by tailMu. Keep both through
+// the walk and eviction so the total and the fill's missing ranges stay current.
+func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (evicted []Eviction, room bool) {
 	quota := quotaBytes()
 	if opts.request {
 		quota = opts.limit
-	}
-
-	totalSize := atomic.LoadInt64(&d.totalSize)
-	if !opts.request && totalSize+needed <= quota {
+	} else if d.TrackedBytes()+needed <= quota {
 		return nil, true
 	}
-
-	// The walk stores an absolute total, so no write or removal may change totalSize
-	// between the walk and the store: tailMu is held from before the walk to the end,
-	// after d.mu as everywhere.
-	d.tailMu.Lock()
-	defer d.tailMu.Unlock()
 
 	if !opts.checkOnly {
 		d.walks.Add(1)
@@ -284,9 +290,14 @@ func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evic
 		if !ok {
 			continue
 		}
-		info, err := e.Info()
-		if err != nil {
+		info, err := quotaEntryInfo(e)
+		if os.IsNotExist(err) {
 			continue
+		}
+		if err != nil {
+			// A partial walk would replace the ledger with an underestimate.
+			logf.Warn(fmt.Sprintf("[DiskWarmup] quota walk cannot stat %s: %v: total kept, nothing evicted", name, err), "name", name, "err", err)
+			return nil, false
 		}
 		u := units[stem]
 		if u == nil {

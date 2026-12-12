@@ -1,6 +1,7 @@
 package warmup
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -111,5 +112,33 @@ func TestCatchupDoesNotTreatLookalikeAsCanonicalTail(t *testing.T) {
 	if !room || len(evictions) != 1 || evictions[0].HeadBytes != 3*mb || evictions[0].TailBytes != 5*mb ||
 		exists(head) || exists(tail) || !exists(lookalike) || !exists(heldPath) || d.TrackedBytes() != quota-8*mb {
 		t.Fatalf("canonical eviction with lookalike: room=%t evictions=%v tracked=%d", room, evictions, d.TrackedBytes())
+	}
+}
+
+func TestCatchupQuotaWalkRejectsIncompleteAccounting(t *testing.T) {
+	d := evictEnv(t)
+	victim, other := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	path, tail := d.filePath(victim, 1), d.tailPath(other, 1)
+	sparseFile(t, path, quota-mb, time.Hour)
+	sparseFile(t, tail, mb, time.Hour)
+	d.credit(path, quota-mb)
+	d.credit(tail, mb)
+
+	original := quotaEntryInfo
+	t.Cleanup(func() { quotaEntryInfo = original })
+	quotaEntryInfo = func(e os.DirEntry) (os.FileInfo, error) {
+		if strings.HasSuffix(e.Name(), tailSuffix) {
+			return nil, os.ErrPermission
+		}
+		return e.Info()
+	}
+	for _, checkOnly := range []bool{true, false} {
+		d.mu.Lock()
+		evicted, room := d.enforceQuotaLocked(mb, evictOpts{
+			trigger: TriggerCatchup, policy: EvictNeverPlayed, checkOnly: checkOnly})
+		d.mu.Unlock()
+		if room || len(evicted) != 0 || !exists(path) || d.TrackedBytes() != quota || d.ledger[tail] != mb {
+			t.Fatalf("checkOnly=%v room=%v evicted=%v tracked=%d ledger=%v", checkOnly, room, evicted, d.TrackedBytes(), d.ledger)
+		}
 	}
 }

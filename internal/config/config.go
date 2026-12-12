@@ -350,15 +350,16 @@ type Config struct {
 // switch is added here.
 func (c *Config) OptInSwitches() map[string]bool {
 	return map[string]bool{
-		"unconfirmed_readahead_clamp":   c.UnconfirmedReadaheadClamp,
-		"attribute_fills_to_reader":     c.AttributeFillsToReader,
-		"redial_dropped_peer":           c.RedialDroppedPeer,
-		"engine_refill_v2":              c.EngineRefillV2,
-		"engine_cold_boost":             c.EngineColdBoost,
-		"tracker_tls_insecure":          c.TrackerTLSInsecure,
-		"scrape_on_failure":             c.ScrapeOnFailure,
-		"hide_embedded_subtitles":       c.HideEmbeddedSubtitles,
-		"pause_plex_subtitle_migration": c.PausePlexSubtitleMigration,
+		"unconfirmed_readahead_clamp":     c.UnconfirmedReadaheadClamp,
+		"attribute_fills_to_reader":       c.AttributeFillsToReader,
+		"redial_dropped_peer":             c.RedialDroppedPeer,
+		"engine_refill_v2":                c.EngineRefillV2,
+		"engine_cold_boost":               c.EngineColdBoost,
+		"tracker_tls_insecure":            c.TrackerTLSInsecure,
+		"scrape_on_failure":               c.ScrapeOnFailure,
+		"hide_embedded_subtitles":         c.HideEmbeddedSubtitles,
+		"pause_plex_subtitle_migration":   c.PausePlexSubtitleMigration,
+		"warm_catchup_evict_never_played": c.WarmCatchupEvictNeverPlayed,
 	}
 }
 
