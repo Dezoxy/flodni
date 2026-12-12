@@ -25,6 +25,7 @@
   "warm_on_add": false,
   "warm_catchup_per_hour": 20,
   "warm_catchup_scope": "all",
+  "warm_catchup_evict_never_played": false,
   "played_protection_days": 90,
   "warmup_eviction_order": "written",
   "warm_next_episode": false,

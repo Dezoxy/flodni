@@ -15,13 +15,11 @@ import (
 )
 
 // Catch-up (Dezoxy fork, Readiness step 3): the wiring of warmer.Feeder to the library.
-// A pass lists the stubs, keeps the files that are not warm on disk, not evicted and not
-// failing, and feeds them to the warmer slowly, newest first. It never evicts: a full
-// cache ends the pass. It needs warm_on_add, warmup_dir and the state database.
-// An evicted file played within played_protection_days is fed again, only into room
-// (catch-up never evicts) and once per play: the re-warm is an attempt, and an attempt
-// after the last play ends it. With warm_catchup_scope "retries" (roadmap, step 8) it keeps only the files warm on
-// add attempted and did not finish; the cold backlog is left alone.
+// A pass lists the stubs and feeds eligible files to the warmer slowly, re-warms
+// first. It ends when the cache cannot make room. It needs warm_on_add, warmup_dir
+// and the state database. A play within played_protection_days makes an evicted
+// file eligible for one re-warm. With warm_catchup_scope "retries" (roadmap, step 8)
+// the other candidates are files warm on add attempted and did not finish.
 
 const (
 	// catchupRetryWait is how long a file or its hash is left alone after an attempt.
@@ -419,10 +417,11 @@ func (c *catchup) rewarmable(k warmup.FileKey, w fileWarm) bool {
 		return false
 	}
 	at, ok := c.played(k)
-	return ok && w.lastAttemptAt <= at.Unix()
+	// The store records whole seconds. A tie cannot prove a new play.
+	return ok && w.lastAttemptAt < at.Unix()
 }
 
-// classify applies the predicate to a group. It returns the pending files by index and
+// classify returns re-warms first, then other pending files, each by index, and
 // the count of every state. A file that is warm on disk but whose record does not say
 // cached gets that record, with no wake.
 func (c *catchup) classify(g *group) ([]warmer.File, map[string]int64) {
@@ -448,22 +447,22 @@ func (c *catchup) classify(g *group) ([]warmer.File, map[string]int64) {
 	packDead := packGaveUp(warms)
 	notStored := c.target.NotStored(g.hash)
 	counts := map[string]int64{}
-	var pending []warmer.File
+	var rewarms, pending []warmer.File
 	for _, i := range idx {
 		key := warmup.FileKey{Hash: g.hash, FileIdx: i}
 		f := facts[i]
 		st := catchupState(catchupFile{complete: c.complete(key), warm: f.w, evicted: f.evicted,
 			hashFailedRecently: hashFailed, packGaveUp: packDead, notStored: notStored, retriesOnly: c.passScope == scopeRetries,
 			rewarmable: c.rewarmable(key, f.w)}, now)
-		if st == stateRewarm {
-			counts[stateRewarm]++
-			st = statePending // fed and gauged as pending
-		}
 		switch st {
 		case stateWarm:
 			if f.w.cache != cacheCached {
 				c.record(warmUpdate{key: key, cache: cacheCached})
 			}
+		case stateRewarm:
+			rewarms = append(rewarms, warmer.File{Index: i, Size: g.files[i]})
+			counts[stateRewarm]++
+			counts[statePending]++ // fed and gauged as pending
 		case statePending:
 			pending = append(pending, warmer.File{Index: i, Size: g.files[i]})
 			counts[st]++
@@ -471,23 +470,32 @@ func (c *catchup) classify(g *group) ([]warmer.File, map[string]int64) {
 			counts[st]++
 		}
 	}
-	return pending, counts
+	if len(rewarms) == 0 {
+		return pending, counts
+	}
+	return append(rewarms, pending...), counts
 }
 
-// plan classifies every group: the candidates in feed order and the counts.
+// plan feeds packs with re-warms first, newest first in each class. Keep a
+// mixed pack together so the feeder only needs to wake a hash once per pass.
 func (c *catchup) plan(gs []*group) ([]warmer.Candidate, map[string]int64) {
-	var cands []warmer.Candidate
+	var rewarms, cands []warmer.Candidate
 	total := map[string]int64{}
 	for _, g := range gs {
 		pending, counts := c.classify(g)
 		for k, v := range counts {
 			total[k] += v
 		}
-		if len(pending) > 0 {
+		if counts[stateRewarm] > 0 {
+			rewarms = append(rewarms, warmer.Candidate{Hash: g.hash, Files: pending})
+		} else if len(pending) > 0 {
 			cands = append(cands, warmer.Candidate{Hash: g.hash, Files: pending})
 		}
 	}
-	return cands, total
+	if len(rewarms) == 0 {
+		return cands, total
+	}
+	return append(rewarms, cands...), total
 }
 
 // logLine writes one "[WarmCatchup] {json}" line. It carries counts only: no path, no

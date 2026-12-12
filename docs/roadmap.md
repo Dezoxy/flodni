@@ -1918,3 +1918,6 @@ reporting.
   step 3 (#293 to #295, released in v2026.11.5): a 32 MiB upload body cap, a
   400 for an upload with no usable torrent, quota eviction that skips open
   files, and a warm read racing a close served as a cache miss.
+- 2026-12-12, [ADR 8](architecture/decisions/0008-catch-up-eviction.md):
+  catch-up can opt in to evicting cached windows of files without a recorded
+  play. Free-space-only catch-up remains the default.

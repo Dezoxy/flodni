@@ -112,11 +112,12 @@ func TestTailCountSurvivesRestartWalk(t *testing.T) {
 
 func TestTailFirstWriteAtOffsetDoesNotCountTheHole(t *testing.T) {
 	d := indexCache(t, t.TempDir())
-	const fileSize = 8 << 20
-	d.writeTail("h", 1, bytes.Repeat([]byte{1}, 128<<10), fileSize-1<<20+256<<10, fileSize)
-	// The quota counts allocated blocks: the hole below the data is not on disk.
-	if got := tailTotal(d); got != 128<<10 {
-		t.Fatalf("total = %d, want %d (the data only, not the hole)", got, 128<<10)
+	const fileSize, hole, dataSize = 128 << 20, 32 << 20, 128 << 10
+	TailWarmupSize = 64 << 20
+	d.writeTail("h", 1, bytes.Repeat([]byte{1}, dataSize), TailStart(fileSize)+hole, fileSize)
+	// Use a gap large enough for an actual sparse extent, including on APFS.
+	if got := tailTotal(d); got != dataSize {
+		t.Fatalf("total = %d, want %d (the data only, not the %d-byte hole)", got, dataSize, hole)
 	}
 }
 

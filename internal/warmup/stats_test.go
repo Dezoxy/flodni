@@ -3,6 +3,7 @@ package warmup
 import (
 	"bytes"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +16,39 @@ func countApparent(t *testing.T) {
 	old := allocatedBytes
 	allocatedBytes = func(fi os.FileInfo) int64 { return fi.Size() }
 	t.Cleanup(func() { allocatedBytes = old })
+}
+
+func TestCatchupEvictionCounters(t *testing.T) {
+	d := evictEnv(t)
+	hash := strings.Repeat("a", 40)
+	sparseFile(t, d.filePath(hash, 1), 2*mb, time.Hour)
+	sparseFile(t, d.tailPath(hash, 1), 3*mb, time.Hour)
+	sparseFile(t, d.filePath(hash, 2), quota-5*mb, time.Minute)
+	setTotal(d, quota)
+	before := CounterStats()
+	check := func(files, freed int64) {
+		t.Helper()
+		st := CounterStats()
+		if st.CatchupEvictions-before.CatchupEvictions != files || st.CatchupEvictedBytes-before.CatchupEvictedBytes != freed {
+			t.Fatalf("want +%d files and +%d bytes, got %+v -> %+v", files, freed, before, st)
+		}
+	}
+	for _, only := range []bool{true, false} {
+		d.mu.Lock()
+		_, room := d.enforceQuotaLocked(mb, evictOpts{trigger: TriggerCatchup, policy: EvictNeverPlayed, checkOnly: only})
+		d.mu.Unlock()
+		if !room {
+			t.Fatalf("no room, checkOnly=%t", only)
+		}
+		if only {
+			check(0, 0)
+		}
+	}
+	check(1, 5*mb) // a head and a tail on one media file
+	if res := d.EvictTo(0); res.Files != 1 {
+		t.Fatalf("ordinary eviction: %+v", res)
+	}
+	check(1, 5*mb)
 }
 
 // sparseFile makes a file of the given apparent size and age, and has the quota count

@@ -121,6 +121,7 @@ func TestHandlePrometheus(t *testing.T) {
 		"flodni_seek_read_duration_seconds", "flodni_read_duration_seconds", "flodni_read_bytes_total",
 		"flodni_sessions_closed_total", "flodni_dead_swarm_verdicts_total",
 		"flodni_warmup_evictions_total", "flodni_warmup_evicted_bytes_total",
+		"flodni_warm_catchup_evictions_total", "flodni_warm_catchup_evicted_bytes_total",
 		"flodni_playback_starts_total", "flodni_played_marks_total", "flodni_warmup_cold_reopen_total",
 		"flodni_warmup_unverified_drops_total", "flodni_warmup_write_queue_drops_total",
 		"flodni_readahead_cache_bytes", "flodni_readahead_cache_active_bytes", "flodni_readahead_cache_entries",
@@ -230,6 +231,11 @@ func TestHandlePrometheus(t *testing.T) {
 	} {
 		if !strings.Contains(body, want+" ") {
 			t.Errorf("series %s missing", want)
+		}
+	}
+	for _, name := range []string{"flodni_warm_catchup_evictions_total", "flodni_warm_catchup_evicted_bytes_total"} {
+		if !strings.Contains(body, "\n"+name+" 0\n") {
+			t.Errorf("expected unlabelled %s at zero before any catch-up eviction", name)
 		}
 	}
 

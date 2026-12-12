@@ -3,8 +3,10 @@ package warmup
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -681,5 +683,586 @@ func TestFillRoomOnlyWithEvictNoneReportsNoRoomAndEvictsNothing(t *testing.T) {
 		if !exists(d.dir+"/"+stem+warmupSuffix) || !exists(d.dir+"/"+stem+tailSuffix) {
 			t.Fatalf("%s was evicted", stem)
 		}
+	}
+}
+
+func TestRollingCatchupRoomOnlyUsesTheRealVictimRules(t *testing.T) {
+	for _, eligible := range []bool{false, true} {
+		name := "blocked"
+		if eligible {
+			name = "room"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := newSwarm(fillFile).allArrive()
+			d := fillEnv(t, s)
+			played, open, protected, victim := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("d", 40)
+			stems := []string{"malformed-1", played + "-1", open + "-1", protected + "-1", victim + "-1"}
+			for i, stem := range stems {
+				sparseFile(t, d.dir+"/"+stem+warmupSuffix, 205*mb, time.Duration(len(stems)-i)*time.Hour)
+			}
+			candidate := FileKey{Hash: strings.Repeat("e", 40), FileIdx: 1}
+			sparseFile(t, d.filePath(candidate.Hash, candidate.FileIdx), mb, 10*time.Hour)
+			setTotal(d, 1026*mb)
+			IsPlayed = func(k FileKey) bool { return k.Hash == played }
+			oldOpen := IsOpen
+			t.Cleanup(func() { IsOpen = oldOpen })
+			IsOpen = func(k FileKey) bool { return k.Hash == open }
+			req := fillReq()
+			req.Key, req.Trigger, req.RoomOnly = candidate, TriggerCatchup, true
+			req.Protect = func(k FileKey) bool { return k.Hash == protected || (!eligible && k.Hash == victim) }
+			var evicted []Eviction
+			OnEvicted = func(ev []Eviction) {
+				if s.fetchCount() == 0 {
+					t.Error("eviction before the first verified fetch")
+				}
+				evicted = append(evicted, ev...)
+			}
+			walks := d.walks.Load()
+			res, err := d.FillWindows(req)
+			if (eligible && err != nil) || (!eligible && !errors.Is(err, ErrNoRoom)) {
+				t.Fatalf("preflight: res=%+v err=%v", res, err)
+			}
+			if res != (FillResult{}) || len(evicted) != 0 || s.fetchCount() != 0 || s.requestCount() != 0 || d.TrackedBytes() != 1026*mb || d.walks.Load() != walks {
+				t.Fatalf("preflight changed state: res=%+v evictions=%v tracked=%d", res, evicted, d.TrackedBytes())
+			}
+			for _, stem := range stems {
+				if !exists(d.dir + "/" + stem + warmupSuffix) {
+					t.Fatalf("preflight removed %s", stem)
+				}
+			}
+
+			req.RoomOnly = false
+			res, err = d.FillWindows(req)
+			if eligible {
+				if err != nil || len(evicted) != 1 || evicted[0].Key.Hash != victim || d.TrackedBytes() > quota || res.HeadBytes != 8*mb || res.TailBytes != 5*mb {
+					t.Fatalf("fill: res=%+v err=%v evictions=%v tracked=%d", res, err, evicted, d.TrackedBytes())
+				}
+			} else if !errors.Is(err, ErrNoRoom) || len(evicted) != 0 || s.fetchCount() != 0 {
+				t.Fatalf("blocked fill: res=%+v err=%v evictions=%v", res, err, evicted)
+			}
+			for i, stem := range stems {
+				want := !eligible || i < len(stems)-1
+				if exists(d.dir+"/"+stem+warmupSuffix) != want {
+					t.Fatalf("fill: %s presence, want %v", stem, want)
+				}
+			}
+		})
+	}
+}
+
+func TestRollingCatchupOnlyMakesTheRoomItNeeds(t *testing.T) {
+	s := newSwarm(fillFile).allArrive()
+	d := fillEnv(t, s)
+	oldest, next, held := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	sparseFile(t, d.filePath(oldest, 1), 16*mb, 3*time.Hour)
+	sparseFile(t, d.filePath(next, 1), 16*mb, 2*time.Hour)
+	sparseFile(t, d.filePath(held, 1), quota-32*mb, time.Hour)
+	setTotal(d, quota)
+
+	req := fillReq()
+	req.Trigger = TriggerCatchup
+	req.Protect = func(k FileKey) bool { return k.Hash == held }
+	originalFetch := TailFetch
+	stop := false
+	req.Stop = func() bool { return stop }
+	TailFetch = func(hash string, id int, off int64, dst []byte) (int, error) {
+		stop = true // stop after bytes arrive, before any eviction
+		return originalFetch(hash, id, off, dst)
+	}
+	if res, err := d.FillWindows(req); !errors.Is(err, ErrStopped) || res.Evicted != 0 || !exists(d.filePath(oldest, 1)) {
+		t.Fatalf("stopped fill: res=%+v err=%v", res, err)
+	}
+
+	TailFetch = originalFetch
+	stop = false
+	if res, err := d.FillWindows(req); err != nil || res.Evicted != 1 || !exists(d.filePath(next, 1)) || d.TrackedBytes() != quota-2*mb {
+		t.Fatalf("fill: res=%+v err=%v tracked=%d", res, err, d.TrackedBytes())
+	}
+}
+
+func TestRollingCatchupRechecksProtectionBeforeRemovingVictim(t *testing.T) {
+	s := newSwarm(fillFile).allArrive()
+	d := fillEnv(t, s)
+	oldest, next, held := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	sparseFile(t, d.filePath(oldest, 1), 16*mb, 3*time.Hour)
+	sparseFile(t, d.filePath(next, 1), 16*mb, 2*time.Hour)
+	sparseFile(t, d.filePath(held, 1), quota-32*mb, time.Hour)
+	setTotal(d, quota)
+
+	req := fillReq()
+	req.Trigger = TriggerCatchup
+	checks := 0
+	req.Protect = func(k FileKey) bool {
+		if k.Hash == oldest {
+			checks++
+			return checks >= 3 // eligible in both walks, newly protected at unlink
+		}
+		return k.Hash == held
+	}
+	if res, err := d.FillWindows(req); err != nil || res.Evicted != 1 || !exists(d.filePath(oldest, 1)) || exists(d.filePath(next, 1)) {
+		t.Fatalf("fill with newly protected file: res=%+v err=%v checks=%d", res, err, checks)
+	}
+}
+
+func TestRollingCatchupExactSwapWithPartialBlocks(t *testing.T) {
+	s := newSwarm(fillFile).allArrive()
+	d := fillEnv(t, s)
+	victim, held := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	head, tail := 9*mb, 5*mb
+	sparseFile(t, d.filePath(victim, 1), head+tail-2*tailPage, 2*time.Hour)
+	sparseFile(t, d.filePath(held, 1), quota-head-tail, time.Hour)
+
+	// A partial page in each window is already allocated. Preserve that existing
+	// contribution when computing room for the rest of the two windows.
+	d.writeHeadLocked(d.filePath(fillKey.Hash, fillKey.FileIdx), 0, s.data[:1])
+	d.writeTail(fillKey.Hash, fillKey.FileIdx, s.data[fillFile-tail:fillFile-tail+1], fillFile-tail, fillFile)
+	setTotal(d, quota)
+	oldAllocated := allocatedBytes
+	t.Cleanup(func() { allocatedBytes = oldAllocated })
+	allocatedBytes = func(fi os.FileInfo) int64 { return fillBlockEnd(fi.Size()) }
+
+	req := fillReq()
+	req.Trigger = TriggerCatchup
+	req.Protect = func(k FileKey) bool { return k.Hash == held }
+	if res, err := d.FillWindows(req); err != nil || res.Evicted != 1 || d.TrackedBytes() != quota || !d.TailReady(fillKey.Hash, fillKey.FileIdx) {
+		t.Fatalf("exact swap: res=%+v err=%v tracked=%d", res, err, d.TrackedBytes())
+	}
+}
+
+func TestRollingCatchupWritesAlreadyAllocatedBlocksAtQuota(t *testing.T) {
+	s := newSwarm(tailPage).allArrive()
+	d := fillEnv(t, s)
+	FileSize, TailWarmupSize = tailPage, tailPage
+	allocatedBytes = diskBytes
+	d.writeHeadLocked(d.filePath(fillKey.Hash, fillKey.FileIdx), 0, s.data[:1])
+	d.writeTail(fillKey.Hash, fillKey.FileIdx, s.data[:1], 0, tailPage)
+	if got := d.TrackedBytes(); got != 2*tailPage {
+		t.Skipf("test requires two allocated 4 KiB blocks, filesystem reported %d bytes", got)
+	}
+	setTotal(d, quota) // remaining capacity is held by other cache entries
+	req := fillReq()
+	req.FileSize, req.Trigger = tailPage, TriggerCatchup
+	if res, err := d.FillWindows(req); err != nil || res.HeadBytes != tailPage-1 || res.TailBytes != tailPage-1 || d.TrackedBytes() != quota {
+		t.Fatalf("fill in place: res=%+v err=%v tracked=%d", res, err, d.TrackedBytes())
+	}
+}
+
+func TestRollingCatchupStopsWhenAnotherWriterTakesTheRoom(t *testing.T) {
+	s := newSwarm(fillFile).allArrive()
+	d := fillEnv(t, s)
+	victim, held := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	sparseFile(t, d.filePath(victim, 1), 16*mb, 2*time.Hour)
+	sparseFile(t, d.filePath(held, 1), quota-16*mb, time.Hour)
+	setTotal(d, quota)
+
+	req := fillReq()
+	req.Trigger = TriggerCatchup
+	req.Protect = func(k FileKey) bool { return k.Hash == held }
+	originalFetch := TailFetch
+	wrote := false
+	TailFetch = func(hash string, id int, off int64, dst []byte) (int, error) {
+		if off >= TailStart(fillFile) && !wrote {
+			wrote = true
+			d.writeHeadLocked(d.filePath("concurrent", 1), 0, s.data[:4*mb])
+		}
+		return originalFetch(hash, id, off, dst)
+	}
+	res, err := d.FillWindows(req)
+	if !errors.Is(err, ErrNoRoom) || res.Evicted != 0 || res.HeadBytes != 0 || res.TailBytes != 0 ||
+		d.TrackedBytes() != quota+4*mb || !exists(d.filePath(held, 1)) || !exists(d.filePath(victim, 1)) ||
+		!exists(d.filePath("concurrent", 1)) {
+		t.Fatalf("fill with competing write: res=%+v err=%v tracked=%d", res, err, d.TrackedBytes())
+	}
+}
+
+func TestCatchupWithoutEvidenceStopsWhenAnotherWriterTakesTheRoom(t *testing.T) {
+	s := newSwarm(fillFile).allArrive()
+	d := fillEnv(t, s)
+	setTotal(d, quota-14*mb)
+	req := fillReq()
+	req.Trigger, req.Policy = TriggerCatchup, EvictNone
+	fetch := TailFetch
+	wrote := false
+	TailFetch = func(hash string, id int, off int64, dst []byte) (int, error) {
+		if !wrote {
+			wrote = true
+			d.writeHeadLocked(d.filePath("competing", 1), 0, s.data[:4*mb])
+		}
+		return fetch(hash, id, off, dst)
+	}
+
+	res, err := d.FillWindows(req)
+	if !errors.Is(err, ErrNoRoom) || res.Evicted != 0 || res.HeadBytes != 9*mb || res.TailBytes != 0 ||
+		d.TrackedBytes() != quota-mb || !exists(d.filePath("competing", 1)) || exists(d.tailPath(fillKey.Hash, fillKey.FileIdx)) {
+		t.Fatalf("fill with competing write: res=%+v err=%v tracked=%d", res, err, d.TrackedBytes())
+	}
+}
+
+func TestCatchupSettlesDelayedAllocationBeforeWriting(t *testing.T) {
+	for _, policy := range []EvictPolicy{EvictNone, EvictNeverPlayed} {
+		t.Run(fmt.Sprint(policy), func(t *testing.T) {
+			s := newSwarm(tailPage).allArrive()
+			d := fillEnv(t, s)
+			persistTails = false // both ordinary writes are still awaiting writeback
+			FileSize, TailWarmupSize = tailPage, tailPage
+			head, tail := d.filePath(fillKey.Hash, fillKey.FileIdx), d.tailPath(fillKey.Hash, fillKey.FileIdx)
+			d.writeHeadLocked(head, 0, s.data[:1])
+			d.writeTail(fillKey.Hash, fillKey.FileIdx, s.data[:1], 0, tailPage)
+
+			// The initial ledger saw only the one-byte fallback. Model both pages
+			// becoming reportable later, while another writer already holds the rest.
+			allocatedBytes = func(fi os.FileInfo) int64 { return fillBlockEnd(fi.Size()) }
+			setTotal(d, quota)
+			req := fillReq()
+			req.FileSize, req.Trigger, req.Policy = tailPage, TriggerCatchup, policy
+			res, err := d.FillWindows(req)
+			if !errors.Is(err, ErrNoRoom) || res.HeadBytes != 0 || res.TailBytes != 0 || d.headSize(head) != 1 {
+				t.Fatalf("stale accounting allowed a write: res=%+v err=%v", res, err)
+			}
+			if covered, _ := d.tailCovered(tail); covered != 1 {
+				t.Fatalf("tail coverage after rejection: %d bytes", covered)
+			}
+			if d.TrackedBytes() != quota+2*(tailPage-1) {
+				t.Fatalf("stale allocation was not reconciled: tracked=%d", d.TrackedBytes())
+			}
+		})
+	}
+}
+
+func TestRollingCatchupMeasuresStagedTailAllocation(t *testing.T) {
+	s := newSwarm(9 * tailPage).allArrive()
+	d := fillEnv(t, s)
+	FileSize, TailWarmupSize = tailPage, 9*tailPage
+	hpath, path := d.filePath(fillKey.Hash, fillKey.FileIdx), d.tailPath(fillKey.Hash, fillKey.FileIdx)
+	baseHash := strings.Repeat("a", 40)
+	base := d.filePath(baseHash, 1)
+	sparseFile(t, base, quota-10*tailPage, time.Hour)
+	for _, page := range []int64{2, 4, 6, 8} {
+		d.writeTail(fillKey.Hash, fillKey.FileIdx, s.data[page*tailPage:(page+1)*tailPage], page*tailPage, 9*tailPage)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_SYNC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.replaceHandle(path, &cachedHandle{f: f})
+
+	// Model an extent metadata block charged when the first two-page gap is
+	// closed. Apply it to both the staging inode and an in-place tail write.
+	allocatedBytes = func(fi os.FileInfo) int64 {
+		switch {
+		case fi.Name() == filepath.Base(base):
+			return fi.Size()
+		case fi.Size() == 9*tailPage:
+			n := int64(4 * tailPage)
+			data := make([]byte, 1)
+			if fi.Name() == filepath.Base(path) {
+				if _, err := f.ReadAt(data, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if strings.HasPrefix(fi.Name(), fillStagePrefix) || data[0] != 0 {
+				n += 3 * tailPage
+			}
+			return n
+		default:
+			return fillBlockEnd(fi.Size())
+		}
+	}
+	// The late writer leaves two pages free. The first tail write needs three
+	// including metadata, and the protected baseline cannot be evicted to fit it.
+	d.credit(path, 4*tailPage)
+	setTotal(d, quota-6*tailPage)
+	req := fillReq()
+	req.FileSize, req.Trigger = 9*tailPage, TriggerCatchup
+	// Compete after admission, when the head has been committed.
+	wrote := false
+	req.Stop = func() bool {
+		if !wrote && d.headSize(hpath) == tailPage {
+			wrote = true
+			d.writeTail("competing", 1, s.data[:3*tailPage], 0, 3*tailPage)
+		}
+		return false
+	}
+	req.Protect = func(k FileKey) bool { return k.Hash == baseHash }
+	res, err := d.FillWindows(req)
+	if !errors.Is(err, ErrNoRoom) || res.Evicted != 0 || res.HeadBytes != tailPage || res.TailBytes != 0 ||
+		d.TrackedBytes() != quota-2*tailPage {
+		t.Fatalf("tail allocation exceeded available room: res=%+v err=%v tracked=%d ledger=%v", res, err, d.TrackedBytes(), d.ledger)
+	}
+	if covered, _ := d.tailCovered(path); covered != 4*tailPage {
+		t.Fatalf("rejected write changed tail coverage: %d bytes", covered)
+	}
+	got := make([]byte, tailPage)
+	if n, err := d.ReadTail(fillKey.Hash, fillKey.FileIdx, got, 2*tailPage, 9*tailPage); err != nil || n != len(got) ||
+		!bytes.Equal(got, s.data[2*tailPage:3*tailPage]) {
+		t.Fatalf("rejected write lost a verified extent: n=%d err=%v", n, err)
+	}
+}
+
+func TestCatchupCreditsMeasuredAllocation(t *testing.T) {
+	s := newSwarm(fillFile).allArrive()
+	d := fillEnv(t, s)
+	// Model allocation below logical length, as on a compressing filesystem.
+	allocatedBytes = func(fi os.FileInfo) int64 {
+		if strings.HasPrefix(fi.Name(), fillStagePrefix) {
+			return fi.Size() / 2
+		}
+		return fi.Size()
+	}
+	setTotal(d, quota-14*mb)
+	fetch := TailFetch
+	wrote := false
+	TailFetch = func(hash string, id int, off int64, dst []byte) (int, error) {
+		if !wrote {
+			wrote = true
+			d.writeHeadLocked(d.filePath("competing", 1), 0, s.data[:7*mb])
+		}
+		return fetch(hash, id, off, dst)
+	}
+	req := fillReq()
+	req.Trigger, req.Policy = TriggerCatchup, EvictNone
+	res, err := d.FillWindows(req)
+	if err != nil || res.HeadBytes != 9*mb || res.TailBytes != 5*mb || d.TrackedBytes() != quota {
+		t.Fatalf("measured exact fit: res=%+v err=%v tracked=%d", res, err, d.TrackedBytes())
+	}
+}
+
+func TestRollingCatchupUsesMeasuredExcessOnTheNextPass(t *testing.T) {
+	s := newSwarm(2 * tailPage).allArrive()
+	d := fillEnv(t, s)
+	FileSize, TailWarmupSize = tailPage, 2*tailPage
+	older, newer, held := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	sparseFile(t, d.filePath(older, 1), 2*tailPage, 3*time.Hour)
+	sparseFile(t, d.filePath(newer, 1), tailPage, 2*time.Hour)
+	sparseFile(t, d.filePath(held, 1), quota-4*tailPage, time.Hour)
+	setTotal(d, quota-tailPage)
+	allocatedBytes = func(fi os.FileInfo) int64 {
+		if fi.Size() == 2*tailPage && strings.HasPrefix(fi.Name(), fillStagePrefix) {
+			return 3 * tailPage
+		}
+		return fi.Size()
+	}
+	req := fillReq()
+	req.FileSize, req.Trigger = 2*tailPage, TriggerCatchup
+	req.Protect = func(k FileKey) bool { return k.Hash == held }
+	res, err := d.FillWindows(req)
+	if !errors.Is(err, ErrNoRoom) || res.Evicted != 1 || res.TailBytes != 0 ||
+		exists(d.filePath(older, 1)) || !exists(d.filePath(newer, 1)) {
+		t.Fatalf("first pass: res=%+v err=%v tracked=%d", res, err, d.TrackedBytes())
+	}
+
+	res, err = d.FillWindows(req)
+	if err != nil || res.Evicted != 1 || res.HeadBytes != 0 || res.TailBytes != 2*tailPage ||
+		exists(d.filePath(newer, 1)) || d.TrackedBytes() != quota {
+		t.Fatalf("second pass: res=%+v err=%v tracked=%d", res, err, d.TrackedBytes())
+	}
+}
+
+func TestCatchupStartupRemovesStagesAndRechecksExistingAllocation(t *testing.T) {
+	s := newSwarm(fillFile).allArrive()
+	d := fillEnv(t, s)
+	head := d.filePath("existing", 1)
+	stage := filepath.Join(d.dir, fillStagePrefix+"interrupted")
+	for _, path := range []string{head, stage} {
+		if err := os.WriteFile(path, s.data[:headReadyFloor], 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	total, _, _, err := d.scanAtStart(false)
+	if err != nil || total != headReadyFloor || exists(stage) {
+		t.Fatalf("startup scan: total=%d stage exists=%t err=%v", total, exists(stage), err)
+	}
+
+	// Model an existing window whose block count settled after the scan.
+	allocatedBytes = func(fi os.FileInfo) int64 {
+		if fi.Name() == filepath.Base(head) {
+			return fi.Size() + tailPage
+		}
+		return fi.Size()
+	}
+	setTotal(d, quota-14*mb)
+	req := fillReq()
+	req.Trigger, req.Policy = TriggerCatchup, EvictNone
+	res, err := d.FillWindows(req)
+	if !errors.Is(err, ErrNoRoom) || res.HeadBytes != 9*mb || res.TailBytes != 4*mb ||
+		d.TrackedBytes() != quota-mb+tailPage {
+		t.Fatalf("catch-up after restart: res=%+v err=%v tracked=%d", res, err, d.TrackedBytes())
+	}
+}
+
+func TestRollingCatchupLateDownloadFailureKeepsBothWindowsAndVictim(t *testing.T) {
+	s := newSwarm(fillFile).allArrive()
+	delete(s.arrive, 31) // only the final tail chunk cannot verify
+	d := fillEnv(t, s)
+	victim, held := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	sparseFile(t, d.filePath(victim, 1), 16*mb, 2*time.Hour)
+	sparseFile(t, d.filePath(held, 1), quota-16*mb-mb-mb/2, time.Hour)
+	d.writeHeadLocked(d.filePath(fillKey.Hash, fillKey.FileIdx), 0, s.data[:mb])
+	start := TailStart(fillFile)
+	d.writeTail(fillKey.Hash, fillKey.FileIdx, s.data[start:start+mb/2], start, fillFile)
+	setTotal(d, quota)
+	req := fillReq()
+	req.Trigger = TriggerCatchup
+	req.Protect = func(k FileKey) bool { return k.Hash == held }
+	res, err := d.FillWindows(req)
+	if !errors.Is(err, ErrTimeout) || !s.asked[31] {
+		t.Fatalf("want timeout on final piece, got %+v %v", res, err)
+	}
+	tail := make([]byte, mb/2)
+	n, readErr := d.ReadTail(fillKey.Hash, fillKey.FileIdx, tail, start, fillFile)
+	if readErr != nil || n != len(tail) || !bytes.Equal(tail, s.data[start:start+mb/2]) {
+		t.Fatalf("lost the original tail: n=%d err=%v", n, readErr)
+	}
+	if res.Evicted != 0 || !exists(d.filePath(victim, 1)) || res.HeadBytes != 0 || res.TailBytes != 0 ||
+		!bytes.Equal(onDisk(t, d), s.data[:mb]) || d.TrackedBytes() != quota {
+		t.Fatalf("failed download changed the cache: %+v tracked=%d", res, d.TrackedBytes())
+	}
+	if stages, err := filepath.Glob(filepath.Join(d.dir, fillStagePrefix+"*")); err != nil || len(stages) > 0 {
+		t.Fatalf("scratch files after failure: %v %v", stages, err)
+	}
+}
+
+func TestRollingCatchupReplaysOnlyRemainingGapsAtQuota(t *testing.T) {
+	s := newSwarm(fillFile).allArrive()
+	d := fillEnv(t, s)
+	diskQuotaGB = 128
+	// A simulated baseline leaves exactly enough room for both windows.
+	setTotal(d, quotaBytes()-FileSize-TailWarmupSize)
+	start := TailStart(fillFile)
+	s.onRequest = func(call int) {
+		if call == 2 {
+			d.writeHeadLocked(d.filePath(fillKey.Hash, fillKey.FileIdx), 0, s.data[:mb])
+			d.writeTail(fillKey.Hash, fillKey.FileIdx, s.data[start:start+mb], start, fillFile)
+		}
+	}
+	req := fillReq()
+	req.Trigger = TriggerCatchup
+	res, err := d.FillWindows(req)
+	if err != nil || res.HeadBytes != 8*mb || res.TailBytes != 4*mb || d.TrackedBytes() != 128<<30 {
+		t.Fatalf("fill after scan: %+v err=%v tracked=%d", res, err, d.TrackedBytes())
+	}
+	if !bytes.Equal(onDisk(t, d), s.data[:FileSize]) || !bytes.Equal(readTailWindow(t, d), s.data[start:]) {
+		t.Fatal("resumed window bytes differ from the torrent")
+	}
+}
+
+func TestRollingCatchupNeverRecreatesWindowsRemovedDuringFetch(t *testing.T) {
+	s := newSwarm(fillFile).allArrive()
+	d := fillEnv(t, s)
+	d.writeHeadLocked(d.filePath(fillKey.Hash, fillKey.FileIdx), 0, s.data[:mb])
+	s.onRequest = func(call int) {
+		if call == 3 {
+			d.removeHashFiles(fillKey.Hash)
+		}
+	}
+	req := fillReq()
+	req.Trigger = TriggerCatchup
+	res, err := d.FillWindows(req)
+	if !errors.Is(err, ErrEvicted) || res.HeadBytes != 0 || res.TailBytes != 0 ||
+		exists(d.filePath(fillKey.Hash, 1)) || exists(d.tailPath(fillKey.Hash, 1)) {
+		t.Fatalf("removed during fetch: %+v err=%v", res, err)
+	}
+}
+
+func TestRollingCatchupDownloadsOverlappingWindowsOnce(t *testing.T) {
+	s := newSwarm(tailPage).allArrive()
+	d := fillEnv(t, s)
+	req := fillReq()
+	req.FileSize, req.Trigger = tailPage, TriggerCatchup
+	res, err := d.FillWindows(req)
+	// One fetch drives the download, a second reads the verified piece.
+	if err != nil || s.fetchCount() != 2 || res.HeadBytes != tailPage || res.TailBytes != tailPage {
+		t.Fatalf("short file: res=%+v err=%v fetches=%d", res, err, s.fetchCount())
+	}
+	tail := make([]byte, tailPage)
+	n, err := d.ReadTail(fillKey.Hash, fillKey.FileIdx, tail, 0, tailPage)
+	if err != nil || n != len(tail) || !bytes.Equal(tail, s.data) || !bytes.Equal(onDisk(t, d), s.data) {
+		t.Fatalf("overlapping windows differ from the torrent: n=%d err=%v", n, err)
+	}
+}
+
+func TestCatchupRequiresTheConfiguredIndexDirectory(t *testing.T) {
+	s := newSwarm(tailPage).allArrive()
+	d := fillEnv(t, s)
+	req := fillReq()
+	req.FileSize, req.Trigger = tailPage, TriggerCatchup
+	for _, dir := range []string{"", t.TempDir()} {
+		d.indexDir = dir
+		if _, err := d.FillWindows(req); !errors.Is(err, ErrCacheDir) || s.fetchCount() != 0 {
+			t.Fatalf("unconfigured or mismatched index: err=%v fetches=%d", err, s.fetchCount())
+		}
+	}
+}
+
+func TestRollingCatchupSettlesPendingWritesBeforeEviction(t *testing.T) {
+	for _, outcome := range []string{"error", "cancel", "tail filled"} {
+		t.Run(outcome, func(t *testing.T) {
+			s := newSwarm(2 * tailPage).allArrive()
+			d := fillEnv(t, s)
+			FileSize, TailWarmupSize = tailPage, tailPage
+			victim, held := strings.Repeat("a", 40), strings.Repeat("b", 40)
+			vpath, pending := d.filePath(victim, 1), d.filePath(held, 1)
+			sparseFile(t, vpath, tailPage, time.Hour)
+			base := quota - 2*tailPage
+			if outcome == "tail filled" {
+				base -= tailPage
+			}
+			sparseFile(t, pending, base, time.Hour)
+			d.credit(pending, base)
+			d.credit(vpath, tailPage)
+			d.writeHeadLocked(d.filePath(fillKey.Hash, fillKey.FileIdx), 0, s.data[:tailPage])
+			req := fillReq()
+			req.FileSize, req.Trigger = 2*tailPage, TriggerCatchup
+			req.Protect = func(k FileKey) bool { return k.Hash == held }
+			downloading := false
+			s.onRequest = func(_ int) {
+				downloading = true
+				if outcome == "error" {
+					// Opening a child of a regular file fails with ENOTDIR.
+					d.markAllocationPending(filepath.Join(pending, "bad"))
+				} else {
+					d.markAllocationPending(pending)
+				}
+			}
+			refreshed := false
+			allocatedBytes = func(fi os.FileInfo) int64 {
+				if downloading && fi.Name() == filepath.Base(pending) {
+					refreshed = true
+				}
+				return fi.Size()
+			}
+			wrote := false
+			req.Stop = func() bool {
+				if !refreshed {
+					return false
+				}
+				if outcome == "cancel" {
+					return true
+				}
+				if outcome == "tail filled" && !wrote {
+					wrote = true
+					d.writeTail(fillKey.Hash, fillKey.FileIdx, s.data[tailPage:], tailPage, req.FileSize)
+				}
+				return false
+			}
+			res, err := d.FillWindows(req)
+			if res.Evicted != 0 || !exists(vpath) {
+				t.Fatalf("evicted before settling pending writes: %+v %v", res, err)
+			}
+			switch outcome {
+			case "error":
+				if err == nil || errors.Is(err, ErrNoRoom) {
+					t.Fatalf("want refresh error, got %v", err)
+				}
+			case "cancel":
+				if !errors.Is(err, ErrStopped) {
+					t.Fatalf("want stopped after refresh, got %v", err)
+				}
+			case "tail filled":
+				if err != nil || !wrote || res.TailBytes != 0 || !d.TailReady(fillKey.Hash, fillKey.FileIdx) {
+					t.Fatalf("concurrent tail fill: %+v %v wrote=%t", res, err, wrote)
+				}
+			}
+		})
 	}
 }

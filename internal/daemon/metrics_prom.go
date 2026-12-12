@@ -221,6 +221,12 @@ func collectWarmupProm(w *promtext.Writer) {
 	w.Counter("flodni_warmup_evicted_bytes_total", "Bytes (allocated size) removed by quota eviction, by window.",
 		promSample(st.EvictedHeadBytes, lbl("window", "head")),
 		promSample(st.EvictedTailBytes, lbl("window", "tail")))
+	w.Counter("flodni_warm_catchup_evictions_total",
+		"Media files from which catch-up evicted one or both cache windows.",
+		promSample(st.CatchupEvictions))
+	w.Counter("flodni_warm_catchup_evicted_bytes_total",
+		"Allocated bytes removed by catch-up eviction.",
+		promSample(st.CatchupEvictedBytes))
 	w.Counter("flodni_warmup_unverified_drops_total",
 		"Warmup blocks, head or tail, never written because their pieces did not verify in time.",
 		promSample(warmup.UnverifiedDrops()))
@@ -229,7 +235,7 @@ func collectWarmupProm(w *promtext.Writer) {
 		promSample(st.WriteQueueDrops))
 	add := addWarmer.Stats()
 	w.Counter("flodni_warm_fills_total",
-		"Warm fills by trigger and outcome. trigger=mount: per-file records written when reads through the mount completed a file's windows (outcome=warmed when the engine holds a swarm delivery stamp, cached when it does not; needs the state database and index mode). trigger=add: attempts of warm on add (warm_on_add), one per file attempt; trigger=catchup: attempts of catch-up for files already in the library (warm_catchup_per_hour), which never evicts, so a full cache counts no_room; trigger=next: fills of the next episode during a playback (warm_next_episode), which never evicts and does not pause for a playback; every outcome of these triggers is present from the start; a pause, a shutdown and a removal count nothing.",
+		"Warm fills by trigger and outcome. trigger=mount: per-file records written when reads through the mount completed a file's windows (outcome=warmed when the engine holds a swarm delivery stamp, cached when it does not; needs the state database and index mode). trigger=add: attempts of warm on add (warm_on_add), one per file attempt; trigger=catchup: attempts of catch-up for files already in the library (warm_catchup_per_hour), which counts no_room when the cache cannot make room under its eviction policy; trigger=next: fills of the next episode during a playback (warm_next_episode), which never evicts and does not pause for a playback; every outcome of these triggers is present from the start; a pause, a shutdown and a removal count nothing.",
 		append([]promtext.Sample{
 			promSample(warmFillsMountWarmed.Load(), lbl("trigger", "mount"), lbl("outcome", "warmed")),
 			promSample(warmFillsMountCached.Load(), lbl("trigger", "mount"), lbl("outcome", "cached")),

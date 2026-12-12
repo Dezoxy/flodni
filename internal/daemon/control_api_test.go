@@ -473,3 +473,37 @@ func TestStartupOnlyWhenTheFileNamesATokensFile(t *testing.T) {
 		t.Fatalf("file holds %q (was %s)", got, before)
 	}
 }
+
+func TestCatchupEvictionSettingPersistsAndAppliesLive(t *testing.T) {
+	h, _, _ := controlAPIServer(t, "", "")
+	deps := addWarmerDeps(&fileStateIndex{}, nil)
+	if deps.CatchupEvictNeverPlayed() {
+		t.Fatal("catch-up eviction must default off")
+	}
+
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{
+		{`{"warm_catchup_evict_never_played":true}`, true},
+		{`{"log_level":"info"}`, true},
+		{`{"warm_catchup_evict_never_played":false}`, false},
+	} {
+		if code, body := doControl(h, "/api/config", tc.body, ""); code != http.StatusOK {
+			t.Fatalf("POST %s: status %d (%s)", tc.body, code, body)
+		}
+		code, body := getConfig(h, "")
+		var got struct {
+			Evict *bool `json:"warm_catchup_evict_never_played"`
+		}
+		if err := json.Unmarshal([]byte(body), &got); code != http.StatusOK || err != nil || got.Evict == nil || *got.Evict != tc.want {
+			t.Fatalf("GET after POST %s: status %d (%s)", tc.body, code, body)
+		}
+		if deps.CatchupEvictNeverPlayed() != tc.want {
+			t.Fatalf("existing warmer dependencies must see live setting %v", tc.want)
+		}
+		if got := loadCfg(t).WarmCatchupEvictNeverPlayed; got != tc.want {
+			t.Fatalf("setting loaded back from disk = %v, want %v", got, tc.want)
+		}
+	}
+}

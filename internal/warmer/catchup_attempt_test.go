@@ -82,6 +82,106 @@ func TestACatchupFileIsPreflightedBeforeTheWakeThenFilledUnderEvictNone(t *testi
 	}
 }
 
+func TestCatchupEvictionRequiresOptInAndPlaybackEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		optIn     bool
+		hasLookup bool
+		addPolicy warmup.EvictPolicy
+		want      warmup.EvictPolicy
+	}{
+		{"enabled with evidence", true, true, warmup.EvictNeverPlayed, warmup.EvictNeverPlayed},
+		{"disabled with evidence", false, true, warmup.EvictNeverPlayed, warmup.EvictNone},
+		{"enabled without evidence", true, true, warmup.EvictNone, warmup.EvictNone},
+		{"enabled without a played lookup", true, false, warmup.EvictNeverPlayed, warmup.EvictNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldPlay := warmup.FileKey{Hash: "bb", FileIdx: 1}
+			neverPlayed := warmup.FileKey{Hash: "cc", FileIdx: 1}
+			e := newEnv(t, func(d *Deps) {
+				d.Workers = 1
+				d.Policy = func() warmup.EvictPolicy { return tc.addPolicy }
+				d.CatchupEvictNeverPlayed = func() bool { return tc.optIn }
+				if tc.hasLookup {
+					d.CatchupEverPlayed = func(k warmup.FileKey) bool { return k == oldPlay }
+				}
+			})
+			e.set(func() {
+				e.fill = func(call int, req warmup.FillRequest) (warmup.FillResult, error) {
+					if req.Policy != tc.want || req.Trigger != TriggerCatchup || req.RoomOnly != (call == 1) {
+						t.Errorf("request %d = %+v, want catch-up policy %v", call, req, tc.want)
+					}
+					if req.Protect == nil {
+						t.Error("fill request has no protection callback")
+					} else if !req.Protect(req.Key) || req.Protect(neverPlayed) ||
+						req.Protect(oldPlay) != (tc.want == warmup.EvictNeverPlayed) {
+						t.Error("unexpected protection for the in-flight, never-played, or previously played file")
+					}
+					return warmup.FillResult{}, nil
+				}
+			})
+			e.w.AddCatchup("aa", []File{f(1)})
+			e.until("the catch-up record", func() bool { return e.nRecs() == 1 })
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if len(e.reqs) != 2 {
+				t.Fatalf("got %d requests, want a preflight and fill", len(e.reqs))
+			}
+		})
+	}
+}
+
+func TestCatchupRechecksPlayEvidenceAtVictimSelection(t *testing.T) {
+	e := newEnv(t, func(d *Deps) {
+		d.Workers = 1
+		d.CatchupEvictNeverPlayed = func() bool { return true }
+		d.CatchupEverPlayed = func(warmup.FileKey) bool { return false }
+	})
+	e.set(func() { e.policy = warmup.EvictNeverPlayed })
+	e.catchupFill(roomAvailable, func(req warmup.FillRequest) (warmup.FillResult, error) {
+		victim := warmup.FileKey{Hash: "bb", FileIdx: 1}
+		if req.Policy != warmup.EvictNeverPlayed || req.Protect(victim) {
+			t.Error("eligible victim protected at the start of the fill")
+		}
+		// The last played title left the library during the fetch.
+		e.set(func() { e.policy = warmup.EvictNone })
+		if !req.Protect(victim) {
+			t.Error("stale policy allowed eviction after losing playback evidence")
+		}
+		return warmup.FillResult{}, warmup.ErrNoRoom
+	})
+	e.w.AddCatchup("aa", []File{f(1)})
+	e.until("the catch-up pass to stop", func() bool { return e.w.NoRoom() && e.w.Idle() })
+}
+
+func TestCatchupRechecksPolicyAfterWakeAndStopsIfRoomDisappears(t *testing.T) {
+	var enabled atomic.Bool
+	enabled.Store(true)
+	e := newEnv(t, func(d *Deps) {
+		d.Workers = 1
+		d.CatchupEvictNeverPlayed = enabled.Load
+		d.CatchupEverPlayed = func(warmup.FileKey) bool { return false }
+	})
+	e.set(func() {
+		e.live = false
+		e.wakeHook = func(string) { enabled.Store(false) }
+	})
+	e.catchupFill(roomAvailable, func(warmup.FillRequest) (warmup.FillResult, error) {
+		return warmup.FillResult{}, warmup.ErrNoRoom
+	})
+	e.w.AddCatchup("aa", []File{f(1), f(2)})
+	e.until("the catch-up pass to stop", func() bool { return e.w.NoRoom() && e.w.Idle() })
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.reqs) != 2 || !e.reqs[0].RoomOnly || e.reqs[0].Policy != warmup.EvictNeverPlayed ||
+		e.reqs[1].RoomOnly || e.reqs[1].Policy != warmup.EvictNone {
+		t.Fatalf("requests = %+v, want eviction allowed at preflight and disabled at fill", e.reqs)
+	}
+	if len(e.wakes) != 1 || len(e.recs) != 0 {
+		t.Fatalf("wakes = %v, records = %+v, want one wake and no records", e.wakes, e.recs)
+	}
+}
+
 func TestACatchupFileThatIsAlreadyWarmRecordsCachedAndWakesNothing(t *testing.T) {
 	e := newEnv(t, func(d *Deps) { d.Workers = 1 })
 	e.set(func() { e.live = false })
@@ -189,6 +289,33 @@ func TestACatchupRetryKeepsItsTriggerAndEvictNone(t *testing.T) {
 	}
 	if c := e.w.Stats().ByTrigger[TriggerCatchup]; c.Fills[OutcomeWriteFailed] != 2 {
 		t.Fatalf("catch-up stats = %+v", c)
+	}
+}
+
+func TestCatchupRetryReadsTheCurrentEvictionPolicy(t *testing.T) {
+	var enabled atomic.Bool
+	e := newEnv(t, func(d *Deps) {
+		d.Workers = 1
+		d.RetryDelays = []time.Duration{time.Millisecond}
+		d.CatchupEvictNeverPlayed = enabled.Load
+		d.CatchupEverPlayed = func(warmup.FileKey) bool { return false }
+	})
+	e.catchupFill(roomAvailable, func(warmup.FillRequest) (warmup.FillResult, error) {
+		enabled.Store(true)
+		return warmup.FillResult{}, errDisk
+	})
+	e.w.AddCatchup("aa", []File{f(1)})
+	e.until("the retry's fill", func() bool { return e.nRecs() == 2 })
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	want := []warmup.EvictPolicy{warmup.EvictNone, warmup.EvictNone, warmup.EvictNeverPlayed, warmup.EvictNeverPlayed}
+	if len(e.reqs) != len(want) {
+		t.Fatalf("requests = %d, want preflight and fill twice", len(e.reqs))
+	}
+	for i, r := range e.reqs {
+		if r.Policy != want[i] || r.Trigger != TriggerCatchup || r.RoomOnly != (i%2 == 0) {
+			t.Fatalf("request %d = %+v, want catch-up policy %v", i, r, want[i])
+		}
 	}
 }
 

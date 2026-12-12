@@ -68,9 +68,14 @@ func onHashRemoved(w *warmer.Warmer, x *fileStateIndex) func(string) {
 // addWarmerDeps wires the warmer to the package globals and the file index x.
 func addWarmerDeps(x *fileStateIndex, stop <-chan struct{}) warmer.Deps {
 	return warmer.Deps{
-		Enabled:      warmOnAddActive,
-		PlaybackOpen: playbackOpen,
-		Live:         func(hash string) bool { return torrentLive(hash) },
+		Enabled: warmOnAddActive,
+		CatchupEvictNeverPlayed: func() bool {
+			c := gc()
+			return c != nil && c.WarmCatchupEvictNeverPlayed
+		},
+		CatchupEverPlayed: x.EverPlayed,
+		PlaybackOpen:      playbackOpen,
+		Live:              func(hash string) bool { return torrentLive(hash) },
 		WakeStored: func(ctx context.Context, hash string) error {
 			if warmWake == nil {
 				return errors.New("no engine client")

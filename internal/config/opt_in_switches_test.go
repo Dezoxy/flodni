@@ -20,7 +20,11 @@ func TestOptInSwitchesDefaultToOff(t *testing.T) {
 }
 
 func TestOptInSwitchesSurviveThePanelRoundTrip(t *testing.T) {
-	in := Config{UnconfirmedReadaheadClamp: true, AttributeFillsToReader: true, RedialDroppedPeer: true, EngineRefillV2: true, EngineColdBoost: true, TrackerTLSInsecure: true, ScrapeOnFailure: true, WarmupDir: "/cache"}
+	in := Config{
+		UnconfirmedReadaheadClamp: true, AttributeFillsToReader: true, RedialDroppedPeer: true,
+		EngineRefillV2: true, EngineColdBoost: true, TrackerTLSInsecure: true, ScrapeOnFailure: true,
+		WarmCatchupEvictNeverPlayed: true, WarmupDir: "/cache",
+	}
 	b, err := json.Marshal(in.Redacted())
 	if err != nil {
 		t.Fatal(err)
@@ -30,7 +34,11 @@ func TestOptInSwitchesSurviveThePanelRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ = json.Marshal(out)
-	for _, key := range []string{"unconfirmed_readahead_clamp", "attribute_fills_to_reader", "redial_dropped_peer", "engine_refill_v2", "engine_cold_boost", "tracker_tls_insecure", "scrape_on_failure"} {
+	for _, key := range []string{
+		"unconfirmed_readahead_clamp", "attribute_fills_to_reader", "redial_dropped_peer",
+		"engine_refill_v2", "engine_cold_boost", "tracker_tls_insecure", "scrape_on_failure",
+		"warm_catchup_evict_never_played",
+	} {
 		if !strings.Contains(string(b), `"`+key+`":true`) {
 			t.Errorf("%s lost in the round trip: %s", key, b)
 		}
@@ -46,7 +54,11 @@ func TestConfigExampleCarriesTheOptInSwitchesOff(t *testing.T) {
 	if err := json.Unmarshal(raw, &c); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"unconfirmed_readahead_clamp", "attribute_fills_to_reader", "redial_dropped_peer", "engine_refill_v2", "engine_cold_boost", "tracker_tls_insecure", "scrape_on_failure", "hide_embedded_subtitles", "pause_plex_subtitle_migration"} {
+	for _, key := range []string{
+		"unconfirmed_readahead_clamp", "attribute_fills_to_reader", "redial_dropped_peer",
+		"engine_refill_v2", "engine_cold_boost", "tracker_tls_insecure", "scrape_on_failure",
+		"hide_embedded_subtitles", "pause_plex_subtitle_migration", "warm_catchup_evict_never_played",
+	} {
 		if !strings.Contains(string(raw), `"`+key+`": false`) {
 			t.Errorf(`config.json.example must carry "%s": false`, key)
 		}
@@ -87,10 +99,14 @@ func TestTrackerTLSInsecureParses(t *testing.T) {
 
 // OptInSwitches is the one list of opt-in switches: its keys are the JSON names.
 func TestOptInSwitchesListsEverySwitchUnderItsJSONName(t *testing.T) {
-	all := &Config{UnconfirmedReadaheadClamp: true, AttributeFillsToReader: true, RedialDroppedPeer: true, EngineRefillV2: true, EngineColdBoost: true, TrackerTLSInsecure: true, ScrapeOnFailure: true, HideEmbeddedSubtitles: true, PausePlexSubtitleMigration: true}
+	all := &Config{
+		UnconfirmedReadaheadClamp: true, AttributeFillsToReader: true, RedialDroppedPeer: true,
+		EngineRefillV2: true, EngineColdBoost: true, TrackerTLSInsecure: true, ScrapeOnFailure: true,
+		HideEmbeddedSubtitles: true, PausePlexSubtitleMigration: true, WarmCatchupEvictNeverPlayed: true,
+	}
 	got := all.OptInSwitches()
-	if len(got) != 9 {
-		t.Fatalf("OptInSwitches has %d entries, want 9: %v", len(got), got)
+	if len(got) != 10 {
+		t.Fatalf("OptInSwitches has %d entries, want 10: %v", len(got), got)
 	}
 	b, err := json.Marshal(*all)
 	if err != nil {

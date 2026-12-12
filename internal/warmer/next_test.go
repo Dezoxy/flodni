@@ -17,7 +17,10 @@ func nextFills(e *env, outcome string) int64 {
 }
 
 func TestAddNextFillsDuringAPlaybackAndNeverEvicts(t *testing.T) {
-	e := newEnv(t, nil)
+	e := newEnv(t, func(d *Deps) {
+		d.CatchupEvictNeverPlayed = func() bool { return true }
+		d.CatchupEverPlayed = func(warmup.FileKey) bool { return true }
+	})
 	e.set(func() { e.openFn = func() bool { return true } }) // a playback is open throughout
 	var done atomic.Int32
 	if !e.w.AddNext("AA", f(2), func() { done.Add(1) }) {
@@ -28,15 +31,15 @@ func TestAddNextFillsDuringAPlaybackAndNeverEvicts(t *testing.T) {
 	defer e.mu.Unlock()
 	var real []warmup.FillRequest
 	for _, r := range e.reqs {
+		if r.Policy != warmup.EvictNone || r.Trigger != TriggerNext {
+			t.Fatalf("policy = %v, trigger = %q, want EvictNone and next", r.Policy, r.Trigger)
+		}
 		if !r.RoomOnly {
 			real = append(real, r)
 		}
 	}
 	if len(real) != 1 || real[0].Key != (warmup.FileKey{Hash: "aa", FileIdx: 2}) {
 		t.Fatalf("fills = %+v, want one for aa/2", e.reqs)
-	}
-	if real[0].Policy != warmup.EvictNone || real[0].Trigger != TriggerNext {
-		t.Fatalf("policy = %v, trigger = %q, want EvictNone and next", real[0].Policy, real[0].Trigger)
 	}
 	if got := nextFills(e, OutcomeWarmed); got != 1 {
 		t.Fatalf("next warmed = %d, want 1", got)

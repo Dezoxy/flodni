@@ -1,6 +1,7 @@
 package warmup
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"flodni/internal/flog"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -24,7 +26,7 @@ type FileKey struct {
 // and what every head creation uses. The other two are for background warming (see
 // docs/roadmap.md, Readiness steps 2 and 3): FillWindows (fill.go) passes them, and
 // the warmer (internal/warmer) is its only caller: warm on add with EvictNeverPlayed,
-// catch-up with EvictNone (its RoomOnly pre-flight evicts nothing).
+// catch-up with EvictNone or EvictNeverPlayed. RoomOnly never evicts.
 type EvictPolicy int
 
 const (
@@ -50,6 +52,9 @@ const (
 )
 
 var evictByRead atomic.Bool
+
+// Tests can fail a single stat independently of the directory read.
+var quotaEntryInfo = os.DirEntry.Info
 
 // SetEvictionOrder selects the order inside each class: EvictOrderRead, or anything
 // else for EvictOrderWritten. Read at each quota walk, so it takes effect at once.
@@ -94,6 +99,21 @@ var IsPlayed func(FileKey) bool
 // holds while it calls the cache, and never call a cache writer. Nil: no file is open.
 var IsOpen func(FileKey) bool
 
+// evictionProtectionMu linearizes catch-up's final victim selection and unlink
+// with publication of the protection those checks read. The lock order is the
+// cache's mu and tailMu, then evictionProtectionMu, then protection state locks.
+var evictionProtectionMu sync.Mutex
+
+// UpdateEvictionProtection publishes a change to the memory consulted by the
+// catch-up victim checks. Changes that only remove protection may proceed
+// independently. The update must never enter the cache or do I/O, and victim
+// checks must never publish protection themselves.
+func UpdateEvictionProtection(update func()) {
+	evictionProtectionMu.Lock()
+	defer evictionProtectionMu.Unlock()
+	update()
+}
+
 // OnEvicted, if set, receives the files one quota check evicted. It runs after the
 // cache's locks are released, so it may write to a database.
 var OnEvicted func([]Eviction)
@@ -110,10 +130,11 @@ type Eviction struct {
 
 // evictOpts is what one quota check needs to know about its caller.
 type evictOpts struct {
-	policy  EvictPolicy
-	exclude FileKey            // the file being created; never a victim
-	protect func(FileKey) bool // files that are never victims, such as those a fill has in flight
-	trigger string
+	policy    EvictPolicy
+	exclude   FileKey            // the file being created; never a victim
+	protect   func(FileKey) bool // files that are never victims, such as those a fill has in flight
+	trigger   string
+	checkOnly bool // test capacity without changing accounting or deleting windows
 	// A request (EvictTo) evicts down to its own size instead of the configured quota,
 	// and walks the disk even when the running total looks low.
 	request bool
@@ -157,17 +178,31 @@ func reportEvictions(evs []Eviction) {
 
 // evictUnit is one media file's windows on disk.
 type evictUnit struct {
-	key       FileKey
-	headPath  string
-	tailPath  string
-	headBytes int64
-	tailBytes int64
-	newest    time.Time
-	rank      time.Time // what a class is sorted by: newest, or a later cache hit with the "read" order
-	played    bool
+	key        FileKey
+	headPath   string
+	tailPath   string
+	headBytes  int64
+	tailBytes  int64
+	newest     time.Time
+	rank       time.Time // what a class is sorted by: newest, or a later cache hit with the "read" order
+	played     bool
+	nonregular bool // at least one path is not a regular cache window
 }
 
 func (u *evictUnit) size() int64 { return u.headBytes + u.tailBytes }
+
+// catchupVictimKey requires a canonical cache name so the played-history lookup
+// can identify the entry.
+func catchupVictimKey(stem string, key FileKey) bool {
+	if key.FileIdx < 0 || len(key.Hash) != 40 || stem != key.Hash+"-"+strconv.Itoa(key.FileIdx) {
+		return false
+	}
+	if key.Hash != strings.ToLower(key.Hash) {
+		return false
+	}
+	_, err := hex.DecodeString(key.Hash)
+	return err == nil
+}
 
 // splitCacheName parses "<hash>-<idx>" from a cache file name without its suffix.
 func splitCacheName(stem string) FileKey {
@@ -209,29 +244,36 @@ const lowWaterPercent = 95
 func lowWaterBytes(quota int64) int64 { return quota / 100 * lowWaterPercent }
 
 func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evicted []Eviction, room bool) {
+	// A new head with room for its whole window needs no walk or tail lock.
+	if !opts.request && d.TrackedBytes()+needed <= quotaBytes() {
+		return nil, true
+	}
+	d.tailMu.Lock()
+	defer d.tailMu.Unlock()
+	return d.enforceQuotaBothLocked(needed, opts)
+}
+
+// enforceQuotaBothLocked requires d.mu followed by tailMu. Keep both through
+// the walk and eviction so the total and the fill's missing ranges stay current.
+func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (evicted []Eviction, room bool) {
 	quota := quotaBytes()
 	if opts.request {
 		quota = opts.limit
-	}
-
-	totalSize := atomic.LoadInt64(&d.totalSize)
-	if !opts.request && totalSize+needed <= quota {
+	} else if d.TrackedBytes()+needed <= quota {
 		return nil, true
 	}
 
-	// The walk stores an absolute total, so no write or removal may change totalSize
-	// between the walk and the store: tailMu is held from before the walk to the end,
-	// after d.mu as everywhere.
-	d.tailMu.Lock()
-	defer d.tailMu.Unlock()
-
-	d.walks.Add(1)
+	if !opts.checkOnly {
+		d.walks.Add(1)
+	}
 	walkStart := time.Now()
 	entries, err := os.ReadDir(d.dir)
 	if err != nil {
 		// A vanished or unreadable directory proves nothing about the total: keep the
 		// old one rather than store 0, which would undercount until the next restart.
-		logf.Info(fmt.Sprintf("[DiskWarmup] quota walk of %s failed: %v: total kept, nothing evicted", d.dir, err), "dir", d.dir, "err", err)
+		if !opts.checkOnly {
+			logf.Info(fmt.Sprintf("[DiskWarmup] quota walk of %s failed: %v: total kept, nothing evicted", d.dir, err), "dir", d.dir, "err", err)
+		}
 		return nil, false
 	}
 	units := map[string]*evictUnit{}
@@ -240,20 +282,30 @@ func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evic
 	for _, e := range entries {
 		name := e.Name()
 		isTail := strings.HasSuffix(name, tailSuffix)
-		if !isTail && !strings.HasSuffix(name, warmupSuffix) {
+		suffix := warmupSuffix
+		if isTail {
+			suffix = tailSuffix
+		}
+		stem, ok := strings.CutSuffix(name, suffix)
+		if !ok {
 			continue
 		}
-		info, err := e.Info()
+		info, err := quotaEntryInfo(e)
+		if os.IsNotExist(err) {
+			continue
+		}
 		if err != nil {
-			continue
+			// A partial walk would replace the ledger with an underestimate.
+			logf.Warn(fmt.Sprintf("[DiskWarmup] quota walk cannot stat %s: %v: total kept, nothing evicted", name, err), "name", name, "err", err)
+			return nil, false
 		}
-		stem := strings.TrimSuffix(strings.TrimSuffix(name, tailSuffix), warmupSuffix)
 		u := units[stem]
 		if u == nil {
 			u = &evictUnit{key: splitCacheName(stem)}
 			units[stem] = u
 		}
 		full := filepath.Join(d.dir, name)
+		u.nonregular = u.nonregular || !info.Mode().IsRegular()
 		if isTail {
 			u.tailPath, u.tailBytes = full, allocatedBytes(info)
 		} else {
@@ -266,10 +318,12 @@ func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evic
 		ledger[full] = allocatedBytes(info)
 	}
 
-	atomic.StoreInt64(&d.totalSize, diskTotal)
-	d.ledger = ledger
+	if !opts.checkOnly {
+		atomic.StoreInt64(&d.totalSize, diskTotal)
+		d.ledger = ledger
+	}
 	// tailMu is held for the whole walk, and a head write waits on it: say when it is slow.
-	if dur := time.Since(walkStart); dur > 50*time.Millisecond {
+	if dur := time.Since(walkStart); !opts.checkOnly && dur > 50*time.Millisecond {
 		logf.Info(fmt.Sprintf("[DiskWarmup] quota walk held tailMu for %v over %d files", dur.Round(time.Millisecond), len(ledger)))
 	}
 	if diskTotal+needed <= quota {
@@ -280,9 +334,12 @@ func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evic
 	}
 
 	var victims []*evictUnit
-	var neverPlayedBytes int64
+	var eligibleBytes int64
 	byRead := evictByRead.Load()
-	for _, u := range units {
+	for stem, u := range units {
+		if opts.trigger == TriggerCatchup && (u.nonregular || !catchupVictimKey(stem, u.key)) {
+			continue
+		}
 		u.rank = u.newest
 		if byRead {
 			// No lock is taken for this: lastRead is a sync.Map, so the quota walk's
@@ -309,9 +366,7 @@ func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evic
 		if u.played && opts.policy == EvictNeverPlayed {
 			continue
 		}
-		if !u.played {
-			neverPlayedBytes += u.size()
-		}
+		eligibleBytes += u.size()
 		victims = append(victims, u)
 	}
 	over := diskTotal + needed - quota
@@ -319,10 +374,13 @@ func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evic
 	// room. A request names its own target. Only files never played give headroom
 	// past the quota: a played file goes only as far as the quota needs (see below).
 	lowWater := quota
-	if !opts.request {
+	if !opts.request && opts.trigger != TriggerCatchup {
 		lowWater = lowWaterBytes(quota)
 	}
-	if opts.policy == EvictNeverPlayed && neverPlayedBytes < over {
+	if opts.checkOnly {
+		return nil, eligibleBytes >= over
+	}
+	if opts.policy == EvictNeverPlayed && eligibleBytes < over {
 		return nil, false
 	}
 	sort.Slice(victims, func(i, j int) bool {
@@ -335,6 +393,32 @@ func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evic
 		}
 		return a.key.Hash+"-"+strconv.Itoa(a.key.FileIdx) < b.key.Hash+"-"+strconv.Itoa(b.key.FileIdx)
 	})
+
+	if opts.trigger == TriggerCatchup {
+		evictionProtectionMu.Lock()
+		defer evictionProtectionMu.Unlock()
+
+		// Confirm that the still-eligible set can make room before any unlink.
+		// Protection publishers cannot change the result during removal. An
+		// unlink failure can still leave some windows removed and room short.
+		eligible := victims[:0]
+		var available int64
+		for _, u := range victims {
+			if (IsOpen != nil && IsOpen(u.key)) || (opts.protect != nil && opts.protect(u.key)) ||
+				(IsPlayed != nil && IsPlayed(u.key)) {
+				continue
+			}
+			available += u.size()
+			eligible = append(eligible, u)
+			if available >= over {
+				break
+			}
+		}
+		if available < over {
+			return nil, false
+		}
+		victims = eligible
+	}
 
 	now := time.Now()
 	d.removals.Add(1)
@@ -360,6 +444,8 @@ func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evic
 			d.sizeCache.Delete(p)
 			d.tailCoverage.Delete(p)
 			delete(d.ledger, p)
+			delete(d.pendingAlloc, p)
+			delete(d.fillAllocExtra, p)
 			if i == 0 {
 				headGone = u.headBytes
 				evictedHeads.Add(1)
@@ -375,6 +461,10 @@ func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evic
 			d.lastRead.Delete(u.key)
 		}
 		if headGone+tailGone > 0 {
+			if opts.trigger == TriggerCatchup {
+				catchupEvictions.Add(1)
+				catchupEvictedBytes.Add(headGone + tailGone)
+			}
 			// Reported with the bytes actually removed: a head gone with its tail stuck
 			// is still an eviction of that head.
 			evicted = append(evicted, Eviction{Key: u.key, HeadBytes: headGone, TailBytes: tailGone,

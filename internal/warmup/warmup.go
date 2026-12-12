@@ -315,26 +315,29 @@ func (d *DiskWarmupCache) noteWrite(hash string, fileID int) {
 
 // DiskWarmupCache persists the first 128MB of each streamed file to SSD.
 type DiskWarmupCache struct {
-	dir           string
-	headsChecked  int              // heads the start-up hole check looked at (set once, before the workers run)
-	headsHoley    int              // ...and the ones it dropped
-	mu            sync.Mutex       // protects quota enforcement
-	totalSize     int64            // V288: Tracked total allocated size of all warmup files in bytes; changes under tailMu
-	missing       sync.Map         // path -> time.Time (negative cache for missing files)
-	handles       sync.Map         // path -> *cachedHandle (cached file descriptors)
-	sizeCache     sync.Map         // V264: path -> sizeEntry (cached file sizes with TTL)
-	tailCoverage  sync.Map         // V265: path -> *tailRange (written range tracking)
-	tailFills     sync.Map         // path -> true while a sequential tail fill is running
-	pendingVerify sync.Map         // block key -> true while it waits for its pieces to verify
-	tailMu        sync.Mutex       // serializes tail writes with each other and with removals
-	ledger        map[string]int64 // path -> allocated bytes counted in totalSize; under tailMu (see credit)
-	tailQueue     chan tailJob     // index-mode tail fills, one worker
-	tailQueueOnce sync.Once
-	removals      atomic.Int64 // bumped by every removal; a waiter older than one drops its block
-	walks         atomic.Int64 // quota walks of the directory; tests count them to prove the low-water mark spares the next head write one
-	warmupStarts  sync.Map     // path -> time.Time (STARTING timestamp, for duration histogram)
-	lastRead      sync.Map     // FileKey -> *atomic.Int64 (unix nanoseconds of the last cache hit); kept only with the "read" eviction order
-	writeCh       chan warmupWrite
+	dir            string
+	indexDir       string              // explicit index directory only, never the legacy engine's save path
+	headsChecked   int                 // heads the start-up hole check looked at (set once, before the workers run)
+	headsHoley     int                 // ...and the ones it dropped
+	mu             sync.Mutex          // protects quota enforcement
+	totalSize      int64               // V288: Tracked total allocated size of all warmup files in bytes; changes under tailMu
+	missing        sync.Map            // path -> time.Time (negative cache for missing files)
+	handles        sync.Map            // path -> *cachedHandle (cached file descriptors)
+	sizeCache      sync.Map            // V264: path -> sizeEntry (cached file sizes with TTL)
+	tailCoverage   sync.Map            // V265: path -> *tailRange (written range tracking)
+	tailFills      sync.Map            // path -> true while a sequential tail fill is running
+	pendingVerify  sync.Map            // block key -> true while it waits for its pieces to verify
+	tailMu         sync.Mutex          // serializes tail writes with each other and with removals
+	ledger         map[string]int64    // path -> allocated bytes counted in totalSize; under tailMu (see credit)
+	pendingAlloc   map[string]struct{} // ordinary writes awaiting final allocation accounting; under tailMu
+	fillAllocExtra map[string]int64    // measured excess for the next rolling admission; under tailMu
+	tailQueue      chan tailJob        // index-mode tail fills, one worker
+	tailQueueOnce  sync.Once
+	removals       atomic.Int64 // bumped by every removal; a waiter older than one drops its block
+	walks          atomic.Int64 // quota walks of the directory; tests count them to prove the low-water mark spares the next head write one
+	warmupStarts   sync.Map     // path -> time.Time (STARTING timestamp, for duration histogram)
+	lastRead       sync.Map     // FileKey -> *atomic.Int64 (unix nanoseconds of the last cache hit); kept only with the "read" eviction order
+	writeCh        chan warmupWrite
 }
 
 // InitDiskWarmup creates the global warmup cache if UseDisk is enabled.
@@ -460,8 +463,9 @@ func InitDiskWarmup(opts Options) {
 
 	var info StartInfo
 	DiskWarmup = &DiskWarmupCache{
-		dir:     dir,
-		writeCh: make(chan warmupWrite, 32),
+		dir:      dir,
+		indexDir: opts.Dir,
+		writeCh:  make(chan warmupWrite, 32),
 	}
 
 	// One-shot migration: head files written before the density invariant may hold holes
@@ -522,6 +526,10 @@ func (d *DiskWarmupCache) scanExisting(checkHeads bool) (total int64, dropped, r
 	for _, e := range entries {
 		name := e.Name()
 		full := filepath.Join(dir, name)
+		if d.indexDir != "" && d.indexDir == dir && strings.HasPrefix(name, fillStagePrefix) && e.Type().IsRegular() {
+			removeFile(filepath.Join(d.indexDir, name)) // a crash interrupted a catch-up commit
+			continue
+		}
 		if strings.HasSuffix(name, coverSuffix) {
 			if _, serr := os.Stat(strings.TrimSuffix(full, coverSuffix)); serr != nil {
 				removeFile(full) // coverage without its tail file
@@ -597,6 +605,9 @@ func (d *DiskWarmupCache) scanned(path string, info os.FileInfo) int64 {
 		d.ledger = map[string]int64{}
 	}
 	d.ledger[path] = n
+	if info.Mode().IsRegular() {
+		d.markAllocationPending(path)
+	}
 	return n
 }
 
@@ -613,28 +624,29 @@ func (d *DiskWarmupCache) handleReaper() {
 // bytes in production) lives until quota pressure, passes for warm coverage, and
 // falsifies every "it has a warmup" reading.
 func (d *DiskWarmupCache) reapIdle(max time.Duration) {
-	now := time.Now()
+	cutoff := time.Now().Add(-max).UnixNano()
 	d.handles.Range(func(key, val interface{}) bool {
-		path := key.(string)
 		ch := val.(*cachedHandle)
-		if now.UnixNano()-ch.lastUsedNano.Load() <= max.Nanoseconds() {
-			return true
-		}
-		// V2.0: Use LoadAndDelete + double-check to prevent TOCTOU with getHandle.
-		// If getHandle updated lastUsedNano between Range and delete, re-insert.
-		if actual, loaded := d.handles.LoadAndDelete(path); loaded {
-			ac := actual.(*cachedHandle)
-			if now.UnixNano()-ac.lastUsedNano.Load() < max.Nanoseconds() {
-				d.handles.Store(path, ac)
-				return true
-			}
-			ac.closed.Store(true)
-			_ = ac.f.Close() // never written through this handle
-			d.warmupStarts.Delete(path)
-			d.dropResidue(path)
+		if ch.lastUsedNano.Load() < cutoff {
+			d.reapHandle(key.(string), ch, cutoff)
 		}
 		return true
 	})
+}
+
+// Recheck after any write in progress. Never put a refreshed handle back:
+// catch-up may have replaced its inode and published coverage for new bytes.
+func (d *DiskWarmupCache) reapHandle(path string, ch *cachedHandle, cutoff int64) {
+	d.tailMu.Lock()
+	if ch.lastUsedNano.Load() >= cutoff || !d.handles.CompareAndDelete(path, ch) {
+		d.tailMu.Unlock()
+		return
+	}
+	ch.closed.Store(true)
+	_ = ch.f.Close()
+	d.warmupStarts.Delete(path)
+	d.tailMu.Unlock()
+	d.dropResidue(path)
 }
 
 // dropResidue removes a head file that stayed below the ready floor: the shape of an
@@ -826,7 +838,15 @@ func (d *DiskWarmupCache) processWrite(hash string, fileID int, data []byte, off
 func (d *DiskWarmupCache) writeHeadLocked(path string, off int64, data []byte) (started, completed bool) {
 	d.tailMu.Lock()
 	defer d.tailMu.Unlock()
+	return d.writeHead(path, off, data)
+}
 
+// writeHead writes a verified head chunk with tailMu held.
+func (d *DiskWarmupCache) writeHead(path string, off int64, data []byte) (started, completed bool) {
+	return d.writeHeadWith(path, off, data, d.writeWindow)
+}
+
+func (d *DiskWarmupCache) writeHeadWith(path string, off int64, data []byte, write windowWriter) (started, completed bool) {
 	if val, ok := d.sizeCache.Load(path); ok {
 		if entry := val.(sizeEntry); entry.size > FileSize {
 			return
@@ -884,7 +904,7 @@ func (d *DiskWarmupCache) writeHeadLocked(path string, off int64, data []byte) (
 	}
 
 	// The quota counts allocated blocks: the write credits the file's size after it.
-	n, err := ch.f.WriteAt(data, off)
+	ch, n, err := write(path, ch, data, off, []tailSpan{{0, prevSize}})
 	if err != nil {
 		logf.Info(fmt.Sprintf("[DiskWarmup] WriteAt error for %s: %v", filepath.Base(path), err), "file", filepath.Base(path), "err", err)
 		return
@@ -899,8 +919,10 @@ func (d *DiskWarmupCache) writeHeadLocked(path string, off int64, data []byte) (
 		currentSize = prevSize
 	}
 	// A head is dense, so it holds at least its length; st_blocks may lag the write.
-	alloc, _ := fileAllocated(ch.f)
-	d.credit(path, max(alloc, currentSize))
+	if _, pending := d.pendingAlloc[path]; pending {
+		alloc, _ := fileAllocated(ch.f)
+		d.credit(path, max(alloc, currentSize))
+	}
 
 	d.sizeCache.Store(path, sizeEntry{size: currentSize, updatedAt: time.Now()})
 
@@ -1160,18 +1182,25 @@ func (d *DiskWarmupCache) WriteTail(hash string, fileID int, data []byte, absolu
 
 // writeTail stores a tail write that already passed the verification gate.
 func (d *DiskWarmupCache) writeTail(hash string, fileID int, data []byte, absoluteOffset, fileSize int64) {
-	path := d.tailPath(hash, fileID)
+	// One tail write at a time, and never beside a removal: two creators would truncate
+	// each other's bytes while both record them as covered (Dezoxy fork).
+	d.tailMu.Lock()
+	defer d.tailMu.Unlock()
+	d.writeTailLocked(hash, fileID, data, absoluteOffset, fileSize)
+}
 
+// writeTailLocked writes a verified tail chunk with tailMu held.
+func (d *DiskWarmupCache) writeTailLocked(hash string, fileID int, data []byte, absoluteOffset, fileSize int64) {
+	d.writeTailWith(hash, fileID, data, absoluteOffset, fileSize, d.writeWindow)
+}
+
+func (d *DiskWarmupCache) writeTailWith(hash string, fileID int, data []byte, absoluteOffset, fileSize int64, write windowWriter) {
+	path := d.tailPath(hash, fileID)
 	tailStart, tailLen := d.tailWindow(path, fileSize)
 	relOffset, clipped, ok := clipToTail(data, absoluteOffset, tailStart, tailLen)
 	if !ok {
 		return
 	}
-
-	// One tail write at a time, and never beside a removal: two creators would truncate
-	// each other's bytes while both record them as covered (Dezoxy fork).
-	d.tailMu.Lock()
-	defer d.tailMu.Unlock()
 
 	tr := d.tailRangeFor(path)
 	tr.setWindow(tailStart, tailLen, fileSize)
@@ -1222,17 +1251,29 @@ func (d *DiskWarmupCache) writeTail(hash string, fileID int, data []byte, absolu
 	// sparse file add nothing until they are written.
 	// Tail growth is counted here but not enforced: the quota is enforced on the next
 	// head creation, so a background tail write never evicts anything itself.
-	n, _ := ch.f.WriteAt(clipped, relOffset)
+	// tailMu keeps the spans stable while staging. Readers may still check
+	// existing coverage while the staged file is being copied and synced.
+	tr.mu.Lock()
+	spans := tr.ranges
+	tr.mu.Unlock()
+	ch, n, _ := write(path, ch, clipped, relOffset, spans)
 	if n <= 0 {
 		return
 	}
 	tr.add(relOffset, relOffset+int64(n))
-	covered, _ := tr.snapshot()
-	alloc, _ := fileAllocated(ch.f)
-	d.credit(path, max(alloc, covered)) // st_blocks may lag: never below the bytes written
 	d.sizeCache.Store(path, sizeEntry{size: relOffset + int64(n), updatedAt: time.Now()})
-	if persistTails {
+	_, pending := d.pendingAlloc[path]
+	// Stage data is already synced, but its rename must also be durable before a
+	// new sidecar can vouch for ranges absent from the previous inode.
+	synced := persistTails && (pending || syncFillDirectory(d.indexDir)) &&
 		d.saveCoverage(ch.f, path, tailStart, tailLen, tr)
+	if pending {
+		covered, _ := tr.snapshot()
+		alloc, ok := fileAllocated(ch.f)
+		d.credit(path, max(alloc, covered)) // st_blocks may lag: never below the bytes written
+		if synced && ok {
+			delete(d.pendingAlloc, path)
+		}
 	}
 }
 
@@ -1320,8 +1361,9 @@ func quotaBytes() int64 {
 // quota eviction moves the eviction ones: RemoveHash, dropResidue and the corrupt
 // file removal are not evictions.
 var (
-	evictedHeads, evictedHeadBytes atomic.Int64
-	evictedTails, evictedTailBytes atomic.Int64
+	evictedHeads, evictedHeadBytes        atomic.Int64
+	evictedTails, evictedTailBytes        atomic.Int64
+	catchupEvictions, catchupEvictedBytes atomic.Int64
 	// writeQueueDrops counts head chunks dropped because writeCh was full.
 	writeQueueDrops atomic.Int64
 )
@@ -1332,6 +1374,8 @@ type Stats struct {
 	EvictedHeads, EvictedTails int64
 	EvictedHeadBytes           int64
 	EvictedTailBytes           int64
+	CatchupEvictions           int64
+	CatchupEvictedBytes        int64
 	WriteQueueDrops            int64
 }
 
@@ -1339,12 +1383,14 @@ type Stats struct {
 // cache is enabled.
 func CounterStats() Stats {
 	return Stats{
-		QuotaBytes:       quotaBytes(),
-		EvictedHeads:     evictedHeads.Load(),
-		EvictedTails:     evictedTails.Load(),
-		EvictedHeadBytes: evictedHeadBytes.Load(),
-		EvictedTailBytes: evictedTailBytes.Load(),
-		WriteQueueDrops:  writeQueueDrops.Load(),
+		QuotaBytes:          quotaBytes(),
+		EvictedHeads:        evictedHeads.Load(),
+		EvictedTails:        evictedTails.Load(),
+		EvictedHeadBytes:    evictedHeadBytes.Load(),
+		EvictedTailBytes:    evictedTailBytes.Load(),
+		CatchupEvictions:    catchupEvictions.Load(),
+		CatchupEvictedBytes: catchupEvictedBytes.Load(),
+		WriteQueueDrops:     writeQueueDrops.Load(),
 	}
 }
 
@@ -1525,7 +1571,7 @@ type coverFile struct {
 
 // saveCoverage makes the tail's written ranges durable: the data first, then the
 // coverage that vouches for it, replaced atomically.
-func (d *DiskWarmupCache) saveCoverage(f *os.File, path string, tailStart, tailLen int64, tr *tailRange) {
+func (d *DiskWarmupCache) saveCoverage(f *os.File, path string, tailStart, tailLen int64, tr *tailRange) (synced bool) {
 	// Snapshot first, then sync: every range in the snapshot was written before the sync,
 	// so the cover never vouches for bytes still in the page cache.
 	tr.mu.Lock()
@@ -1535,19 +1581,20 @@ func (d *DiskWarmupCache) saveCoverage(f *os.File, path string, tailStart, tailL
 	}
 	tr.mu.Unlock()
 	if err := f.Sync(); err != nil {
-		return
+		return false
 	}
 	raw, err := json.Marshal(cf)
 	if err != nil {
-		return
+		return true
 	}
 	tmp := path + coverSuffix + ".tmp"
 	if os.WriteFile(tmp, raw, 0644) != nil {
-		return
+		return true
 	}
 	if os.Rename(tmp, path+coverSuffix) != nil {
 		_ = os.Remove(tmp) // the rename failure leaves the old coverage in place
 	}
+	return true
 }
 
 // loadCoverage restores a tail file's coverage from its .cover file. It refuses one

@@ -3,6 +3,7 @@ package warmup
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,12 +21,26 @@ func indexCache(t *testing.T, dir string) *DiskWarmupCache {
 	})
 	FileSize, TailWarmupSize = 1<<20, 1<<20
 	headBoundaryChunk, persistTails, RangeVerified, TailFetch = false, true, nil, nil
-	d := &DiskWarmupCache{dir: dir, writeCh: make(chan warmupWrite, 32)}
+	d := &DiskWarmupCache{dir: dir, indexDir: dir, writeCh: make(chan warmupWrite, 32)}
 	stopped := make(chan struct{})
 	go func() { d.writeWorker(); close(stopped) }()
 	// Registered after the restore above, so it runs first: the worker reads the globals.
 	t.Cleanup(func() { close(d.writeCh); <-stopped })
 	return d
+}
+
+func TestLegacyStartupLeavesCatchupScratchNamesAlone(t *testing.T) {
+	d := &DiskWarmupCache{dir: t.TempDir()}
+	path := filepath.Join(d.dir, fillStagePrefix+"unrelated")
+	if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := d.scanAtStart(false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "keep" {
+		t.Fatalf("legacy scan touched unrelated file: %q, %v", got, err)
+	}
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {

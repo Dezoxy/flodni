@@ -770,7 +770,7 @@ raises it.
 | `invalid_stubs` | Stubs that parse but declare a size out of range. |
 | `alarms` | Ids of the alarm conditions that fired, `[]` when none. |
 | `auth` | `mode` (`open`, `legacy_token` or `scoped`), `tokens` (count), `scopes` (the sorted union in use) and `jwt`; no name, hash or path. |
-| `opt_in` | The nine opt-in switches (`unconfirmed_readahead_clamp`, `attribute_fills_to_reader`, `redial_dropped_peer`, `engine_refill_v2`, `engine_cold_boost`, `tracker_tls_insecure`, `scrape_on_failure`, `hide_embedded_subtitles`, `pause_plex_subtitle_migration`), each `true` or `false`. |
+| `opt_in` | The ten opt-in switches (`unconfirmed_readahead_clamp`, `attribute_fills_to_reader`, `redial_dropped_peer`, `engine_refill_v2`, `engine_cold_boost`, `tracker_tls_insecure`, `scrape_on_failure`, `hide_embedded_subtitles`, `pause_plex_subtitle_migration`, `warm_catchup_evict_never_played`), each `true` or `false`. |
 
 Alarm ids: `config_parse_failed`, `config_paths_differ`, `settings_migrated`,
 `settings_corrupt`, `torrents_migrated` (a legacy `torrserver.db` was carried
@@ -2585,9 +2585,11 @@ closed torrent and reports the engine's state for it before the pass).
     running pass. `0` turns catch-up and its day-scale retries off; a negative
     value is logged and replaced by 20. A pace raised from 0, or `warm_on_add`
     switched on, takes effect at the next pass: up to 6 hours later, or at a
-    restart. A pass feeds one title at a time, newest stub first, only while
-    the warmer is idle, so it holds at most one of the two workers: an add is
-    never queued behind a backlog, and a playback pauses it like any fill.
+    restart. A pass feeds one title at a time while the warmer is idle.
+    Titles with eligible re-warms go first, newest stub first within each
+    group. A pack stays together, with its re-warms before ordinary retries.
+    The pass uses at most one of the two workers. Adds skip the backlog
+    and playback pauses catch-up like any fill.
   - **Scope.** `warm_catchup_scope` is `"all"` (the default; the rule below
     unchanged) or `"retries"`. Use `"retries"` with `warm_on_add` on and no
     backlog to walk: catch-up then feeds only files warm on add attempted
@@ -2603,8 +2605,8 @@ closed torrent and reports the engine's state for it before the pass).
     only `cached`), a file warm on disk and an evicted file (except the
     re-warm below, which both scopes run) are never fed, and the gauge
     counts the never-attempted ones as `out_of_scope`. The
-    rest of the rules below (20 hours, the cap, never evicting, the quota
-    stop) apply in both scopes. An unknown value is logged and replaced by
+    rest of the rules below (20 hours, the cap and the quota policy) apply
+    in both scopes. An unknown value is logged and replaced by
     `"all"`. Evidence does not change with the scope: a retried read the
     swarm served, failed or not, counts as it does today, and
     `dropped_quota`, `write_failed`, `lost` and a refused wake never do and
@@ -2642,9 +2644,8 @@ closed torrent and reports the engine's state for it before the pass).
     recorded since that play. It then goes through the same rules as any
     candidate (the 20-hour wait, the cap, the engine refusing the hash, a
     title given up as a whole, which a re-warm never overrides) and
-    the same pace, and, like all catch-up, only into free room: a full
-    cache leaves it, counted `no_room`, never evicting another file. A file
-    never played, or last played longer ago than the protection time, stays
+    the same pace and quota policy as any catch-up candidate. A file never
+    played, or last played longer ago than the protection time, stays
     evicted until its next play. A re-warm is an attempt, so a file warmed
     again and evicted again, or one whose re-warm failed, is not fed again
     until it is played again. Under scope `"retries"` the re-warm is fed too:
@@ -2653,9 +2654,37 @@ closed torrent and reports the engine's state for it before the pass).
     `flodni_warm_catchup_files` (and as `left_no_room` when the pass left it
     for room), and the `pass_start` line carries `"rewarm"`, how many of the
     pending files are re-warms. Files left evicted stay `evicted`.
-  - **Never evicts.** It checks for room before it wakes anything. At a full
-    cache the pass ends: the file is counted `no_room`, nothing is recorded, and
+  - **Quota.** Catch-up fills only free space by default. Set
+    `warm_catchup_evict_never_played` to `true` in config.json or the control
+    panel to let it evict cached windows of files without a confirmed play.
+    It needs the state database and at least one confirmed play in the
+    library to evict. Plays confirmed by the playback webhook or the
+    library confirm API protect their files from catch-up eviction, including
+    plays older than `played_protection_days`. Each fill reads the setting
+    when it starts. A settings API update that omits it keeps its saved value.
+    Before waking a torrent, catch-up checks whether free space and eligible
+    victims can cover the missing windows. That check leaves the cache intact.
+    When eviction is enabled and authorised, catch-up stages all missing
+    verified bytes for both windows before it can evict. A failed download
+    leaves existing windows intact. It checks for remaining play evidence
+    and rechecks the oldest eligible files together before removal.
+    If a new play, open handle or warm fill protects one of
+    them and the remaining files cannot make enough room, it keeps them all.
+    Otherwise it evicts only enough whole files to fit the missing windows.
+    The separate 95% low-water mark for ordinary cache writes does not apply.
+    If the cache cannot make room, the pass ends, the file counts as `no_room`, and
     `flodni_warm_catchup_files{state="left_no_room"}` holds what the pass left.
+    Each catch-up write stages the updated head or tail, syncs it to disk
+    and measures its allocated blocks before replacing the cached window.
+    This check also runs when catch-up has no play history and cannot evict.
+    If another writer takes the space during the fill, catch-up stops before
+    publishing a window that would exceed the quota. A fill can evict
+    only at its initial admission. If allocation costs more than estimated,
+    a later pass can use the measured difference when choosing victims.
+    The quota counts committed head and tail files. Allow temporary disk
+    space for the missing bytes of both windows per rolling fill, one
+    replacement window and coverage records. Replacement is atomic per
+    window. A disk failure after eviction can leave a partial fill.
     A pass also ends after three cache-side failures (`lost`, `write_failed`)
     of its own files.
   - **Retries.** There is no new state: the 20 hours and the 4 failed
@@ -2971,6 +3000,8 @@ scraper on the same host or Docker network.
 | `flodni_warmup_cache_quota_bytes` | gauge | none | Its size limit; only with the cache enabled. |
 | `flodni_warmup_evictions_total` | counter | `window` | Files removed by quota eviction, `head` or `tail`. |
 | `flodni_warmup_evicted_bytes_total` | counter | `window` | Their allocated size in bytes. |
+| `flodni_warm_catchup_evictions_total` | counter | none | Media files that lost cached data to catch-up eviction, counted once per victim even when both windows were removed. |
+| `flodni_warm_catchup_evicted_bytes_total` | counter | none | Allocated bytes freed by catch-up eviction. These also count in the per-window totals above. |
 | `flodni_warm_fills_total` | counter | `trigger`, `outcome` | Warm fills. `trigger="mount"`: per-file records the mount path wrote, `outcome` `warmed` (the engine holds a swarm delivery stamp) or `cached` (it does not); needs the state database and index mode. `trigger="add"`, `trigger="catchup"` and `trigger="next"`: warm on add, catch-up and next-episode attempts, `outcome` as in "Warm on add", every value present from 0. |
 | `flodni_warm_next_episode_total` | counter | `outcome` | Confirmed plays of a library episode seen with `warm_next_episode` on: `queued`, `no_next`, `same_torrent`, `no_room`, `already_warm`, `in_flight`, `error`; every value present from 0. See "Warm the next episode". |
 | `flodni_warm_fill_bytes_total` | counter | `trigger`, `window` | Bytes warm on add and catch-up wrote, `window` `head` or `tail`, also by fills that did not finish. |

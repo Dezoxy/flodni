@@ -164,7 +164,7 @@ type Config struct {
 	WarmOnAdd bool `json:"warm_on_add"`
 	// WarmCatchupPerHour is the pace of catch-up (Readiness step 3): the library files
 	// whose windows were never warmed are fed to the warmer at this many files per hour,
-	// newest first, never evicting. It runs only with WarmOnAdd on and WarmupDir set,
+	// newest first. It runs only with WarmOnAdd on and WarmupDir set,
 	// and needs the state database. 0 turns catch-up off, with its day-scale retries;
 	// a negative value is refused at load and replaced by the default (20). Read on
 	// each feed.
@@ -175,6 +175,9 @@ type Config struct {
 	// read, dropped_quota, lost, write_failed, or queued for over an hour with no
 	// outcome), never the cold backlog. An unknown value is replaced by "all" at load.
 	WarmCatchupScope string `json:"warm_catchup_scope"`
+	// WarmCatchupEvictNeverPlayed allows catch-up to make room by evicting only
+	// never-played windows. Off by default. Read on each attempt.
+	WarmCatchupEvictNeverPlayed bool `json:"warm_catchup_evict_never_played"`
 	// WarmupEvictionOrder is how the quota ranks files inside each class (never played
 	// first, then played): "written" (the default) takes the oldest written first;
 	// "read" (opt-in, roadmap step 22) takes the least recently read first, by an
@@ -347,15 +350,16 @@ type Config struct {
 // switch is added here.
 func (c *Config) OptInSwitches() map[string]bool {
 	return map[string]bool{
-		"unconfirmed_readahead_clamp":   c.UnconfirmedReadaheadClamp,
-		"attribute_fills_to_reader":     c.AttributeFillsToReader,
-		"redial_dropped_peer":           c.RedialDroppedPeer,
-		"engine_refill_v2":              c.EngineRefillV2,
-		"engine_cold_boost":             c.EngineColdBoost,
-		"tracker_tls_insecure":          c.TrackerTLSInsecure,
-		"scrape_on_failure":             c.ScrapeOnFailure,
-		"hide_embedded_subtitles":       c.HideEmbeddedSubtitles,
-		"pause_plex_subtitle_migration": c.PausePlexSubtitleMigration,
+		"unconfirmed_readahead_clamp":     c.UnconfirmedReadaheadClamp,
+		"attribute_fills_to_reader":       c.AttributeFillsToReader,
+		"redial_dropped_peer":             c.RedialDroppedPeer,
+		"engine_refill_v2":                c.EngineRefillV2,
+		"engine_cold_boost":               c.EngineColdBoost,
+		"tracker_tls_insecure":            c.TrackerTLSInsecure,
+		"scrape_on_failure":               c.ScrapeOnFailure,
+		"hide_embedded_subtitles":         c.HideEmbeddedSubtitles,
+		"pause_plex_subtitle_migration":   c.PausePlexSubtitleMigration,
+		"warm_catchup_evict_never_played": c.WarmCatchupEvictNeverPlayed,
 	}
 }
 
