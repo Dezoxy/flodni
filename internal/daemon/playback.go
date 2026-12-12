@@ -30,12 +30,21 @@ type PlaybackState struct {
 	ReadCount   int64
 	LastSeekOff int64
 	LastReadAt  time.Time
+
+	coldStub       *coldStub // enough identity for a webhook before the first read
+	coldInferredAt time.Time // observed contiguous reads, independently of the resume offset
+	coldConfirmed  bool      // a play/resume was confirmed, so a later stop must be persisted
 }
 
 func (ps *PlaybackState) SetHealthy(healthy bool) {
 	ps.mu.Lock()
 	ps.IsHealthy = healthy
 	ps.ConfirmedAt = time.Now()
+	if !healthy {
+		ps.coldInferredAt = time.Time{}
+	} else if ps.coldStub != nil {
+		ps.coldConfirmed = true
+	}
 	ps.mu.Unlock()
 	// V750: Persist to SQLite
 	savePlaybackStateToDB(ps)
@@ -50,10 +59,23 @@ func (ps *PlaybackState) IsInferredPlayback() bool {
 		return false
 	}
 	now := time.Now()
+	if ps.coldStub != nil {
+		return !ps.coldInferredAt.IsZero() && now.Sub(ps.coldInferredAt) < 10*time.Minute
+	}
 	active := !ps.LastReadAt.IsZero() && now.Sub(ps.LastReadAt) < 10*time.Minute
 	significantReads := ps.ReadCount >= 3
 	streaming := ps.LastSeekOff > 2*1024*1024 // >2MB offset = real playback, not scanner
 	return active && significantReads && streaming
+}
+
+func (ps *PlaybackState) coldIdentity() *coldStub {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	return ps.coldStub
+}
+
+func playbackEpisodeAgrees(path string, ps *PlaybackState, section string, season, episode optInt) bool {
+	return section != "show" || ps.coldIdentity() == nil || fileAgrees(path, section, season, episode, optInt{})
 }
 
 func (ps *PlaybackState) GetOpenedAt() time.Time {
@@ -126,11 +148,17 @@ func computePlaybackOpen() bool {
 	}
 	app.playbackRegistry.Range(func(k, v any) bool {
 		ps, ok := v.(*PlaybackState)
-		if ok && (ps.GetStatus() || ps.IsInferredPlayback()) && anyLiveHandleFor(k.(string)) {
-			open = true
-			return false
+		if !ok {
+			return true
 		}
-		return true
+		confirmed := ps.GetStatus()
+		if !confirmed && !ps.IsInferredPlayback() {
+			return true
+		}
+		open = anyLiveHandleMatching(k.(string), func(h *MkvHandle) bool {
+			return h.cold == nil || h.cold.resolved.Load() && (confirmed || h.cold.proved.Load())
+		})
+		return !open
 	})
 	return open
 }
@@ -162,18 +190,20 @@ func startPumpAtOpen(pumpOnOpen, confirmedPlayback bool) bool {
 	return pumpOnOpen || confirmedPlayback
 }
 
-// playbackConfirmed reports a webhook-confirmed (healthy) playback for path.
-// isScanRead reports whether a handle is being probed, not played (Dezoxy fork): no pump
-// is attached and nothing says playback, neither a webhook nor the read pattern. Scan
-// reads fetch only what they need and fill the index windows. With pump_on_open every
-// open gets a pump, so upstream's behaviour is unchanged.
+// isScanRead reports whether a handle is being probed. Cold releases require playback
+// evidence regardless of pump_on_open. Other handles retain the existing pump behavior.
 func isScanRead(h *MkvHandle) bool {
-	if gc().PumpOnOpen || h.hasSlot.Load() {
+	if h.cold == nil && (gc().PumpOnOpen || h.hasSlot.Load()) {
 		return false
 	}
 	if val, ok := app.playbackRegistry.Load(h.path); ok {
-		if ps, ok := val.(*PlaybackState); ok && (ps.GetStatus() || ps.IsInferredPlayback()) {
-			return false
+		if ps, ok := val.(*PlaybackState); ok {
+			if ps.GetStatus() {
+				return false
+			}
+			if h.cold == nil || h.cold.proved.Load() {
+				return !ps.IsInferredPlayback()
+			}
 		}
 	}
 	return true
@@ -196,6 +226,7 @@ func scanFetchSize(off, target, headSize, readAhead int64) int64 {
 	return size
 }
 
+// playbackConfirmed reports a webhook-confirmed (healthy) playback for path.
 func playbackConfirmed(path string) bool {
 	if val, ok := app.playbackRegistry.Load(path); ok {
 		if ps, ok := val.(*PlaybackState); ok {
@@ -213,8 +244,10 @@ type exactMatchEntry struct {
 
 // exactMatchKeys carries the webhook-side keys used by pass-1 matching.
 type exactMatchKeys struct {
-	imdbID    string
-	basenames []string
+	imdbID          string
+	basenames       []string
+	section         string
+	season, episode optInt
 	// mappedBasenames is asked only when no basename matched, before the IMDB id: the
 	// stub names the library's symlinks point to (pathMapStubNames). Nil means off.
 	mappedBasenames func() []string
@@ -264,7 +297,8 @@ func findExactMatchRule(keys exactMatchKeys, entries []exactMatchEntry) (string,
 			if e.state == nil {
 				continue
 			}
-			if imdb := e.state.GetImdbID(); imdb != "" && imdb == keys.imdbID {
+			if imdb := e.state.GetImdbID(); imdb == keys.imdbID &&
+				playbackEpisodeAgrees(e.path, e.state, keys.section, keys.season, keys.episode) {
 				same = append(same, e)
 			}
 		}
@@ -368,9 +402,16 @@ func snapshotPlaybackEntries() []exactMatchEntry {
 // tracker is not decremented when media.stop deletes the pump before Release, so it can
 // latch a stale count and would block stops forever.
 func anyLiveHandleFor(path string) bool {
+	return anyLiveHandleMatching(path, nil)
+}
+
+// A warmer also checks that a confirmed cold handle has started reading, or
+// that the specific reader earned the inferred playback.
+func anyLiveHandleMatching(path string, accepts func(*MkvHandle) bool) bool {
 	found := false
 	app.activeHandles.Range(func(key, _ interface{}) bool {
-		if key.(*MkvHandle).path == path {
+		h := key.(*MkvHandle)
+		if h.path == path && (accepts == nil || accepts(h)) {
 			found = true
 			return false
 		}
@@ -417,6 +458,10 @@ func savePlaybackStateToDB(ps *PlaybackState) {
 		return
 	}
 	ps.mu.RLock()
+	if ps.coldStub != nil && !ps.coldConfirmed {
+		ps.mu.RUnlock()
+		return // a cold scan must not turn thousands of untouched files into playback rows
+	}
 	rec := &metadb.PlaybackRecord{
 		Path:        ps.Path,
 		Hash:        ps.Hash,

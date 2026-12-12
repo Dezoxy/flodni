@@ -45,16 +45,17 @@ type playedKeys struct {
 	linked linkedSnap
 }
 
-// playedCandidate is a file the mount has opened: only files with a resolved hash and
-// index can be marked.
+// playedCandidate is a file the mount has opened. A cold file's index is
+// resolved without waking, only if the webhook picks it.
 type playedCandidate struct {
 	path   string
 	imdbID string
 	key    warmup.FileKey
+	cold   *coldStub
 }
 
 var (
-	reSeasonEpisode = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])s(\d{1,2})[ ._-]?e(\d{1,3})(?:[^0-9]|$)`)
+	reSeasonEpisode = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])s(\d{1,2})[ ._-]?e(\d+)(?:[^0-9]|$)`)
 	reNxNN          = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(\d{1,2})x(\d{2,3})(?:[^0-9]|$)`)
 )
 
@@ -95,9 +96,9 @@ func hasTokens(have, want []string) bool {
 func fileSeasonEpisode(name string) (season, episode int, ok bool) {
 	for _, re := range []*regexp.Regexp{reSeasonEpisode, reNxNN} {
 		if m := re.FindStringSubmatch(name); m != nil {
-			s, _ := strconv.Atoi(m[1])
-			e, _ := strconv.Atoi(m[2])
-			return s, e, true
+			s, seasonErr := strconv.Atoi(m[1])
+			e, episodeErr := strconv.Atoi(m[2])
+			return s, e, seasonErr == nil && episodeErr == nil
 		}
 	}
 	return 0, 0, false
@@ -125,7 +126,18 @@ func choosePlayedFile(k playedKeys, cands []playedCandidate) (playedCandidate, b
 	var none playedCandidate
 	only := func(m []playedCandidate) (playedCandidate, bool) {
 		if len(m) == 1 {
-			return m[0], true
+			c := m[0]
+			if c.cold != nil {
+				if !c.cold.stillCurrent() {
+					return none, false
+				}
+				target, err := c.cold.target(knownFiles(c.cold.hash))
+				if err != nil {
+					return none, false
+				}
+				c.key = warmup.FileKey{Hash: target.Hash, FileIdx: target.FileIndex}
+			}
+			return c, true
 		}
 		return none, false
 	}
@@ -139,7 +151,7 @@ func choosePlayedFile(k playedKeys, cands []playedCandidate) (playedCandidate, b
 				paths[i] = c.path
 			}
 			if i, ok := k.linked.pickPath(paths); ok {
-				return m[i], true
+				return only(m[i : i+1])
 			}
 		}
 		return only(m)
@@ -229,12 +241,19 @@ func choosePlayedFile(k playedKeys, cands []playedCandidate) (playedCandidate, b
 	return none, false
 }
 
-// playedCandidates lists the registry's files that have a resolved hash and index.
+// playedCandidates lists opened files with a target or a cold stub to resolve.
 func playedCandidates() []playedCandidate {
 	var out []playedCandidate
 	for _, e := range snapshotPlaybackEntries() {
+		if e.state == nil {
+			continue
+		}
+		if cold := e.state.coldIdentity(); cold != nil {
+			out = append(out, playedCandidate{path: e.path, imdbID: e.state.GetImdbID(), cold: cold})
+			continue
+		}
 		v, ok := tailFillTargets.Load(e.path)
-		if !ok || e.state == nil {
+		if !ok {
 			continue
 		}
 		t := v.(tailFillTarget)

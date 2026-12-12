@@ -68,3 +68,26 @@ func TestNewReaderSetsEngineReadaheadImmediately(t *testing.T) {
 		}
 	}
 }
+
+func TestDemandReaderKeepsItsRangeWithGlobalClampOff(t *testing.T) {
+	old := BoundedReadahead
+	BoundedReadahead = false
+	t.Cleanup(func() { BoundedReadahead = old })
+	underlying := &raRecorder{}
+	r := &Reader{Reader: underlying, cache: &Cache{}, isUse: true}
+	r.SetReadahead(8 << 20)
+	if len(underlying.set) != 1 {
+		t.Fatal("ordinary reader should keep its usual read-ahead")
+	}
+	r.SetRangeEnd(5000)
+	r.SetReadahead(16 << 20) // a later cache adjustment must also clamp
+	if underlying.fn == nil {
+		t.Fatal("explicit demand range did not install a clamp")
+	}
+	if got := underlying.fn(torrent.ReadaheadContext{CurrentPos: 4096}); got != 904 {
+		t.Errorf("read-ahead inside range = %d, want 904", got)
+	}
+	if got := underlying.fn(torrent.ReadaheadContext{CurrentPos: 5000}); got != 0 {
+		t.Errorf("read-ahead at range end = %d, want zero", got)
+	}
+}

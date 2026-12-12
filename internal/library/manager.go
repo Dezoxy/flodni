@@ -22,7 +22,9 @@ import (
 	"syscall"
 	"time"
 
+	"flodni/internal/atomicfile"
 	"flodni/internal/metadb"
+	"flodni/internal/vfs"
 )
 
 const (
@@ -58,16 +60,18 @@ type EpisodeRegistry interface {
 	UpsertEpisode(key string, entry metadb.EpisodeEntry) error
 	GetEpisode(key string) (*metadb.EpisodeEntry, bool, error)
 	DeleteEpisode(key string) error
+	DeleteEpisodesByFilePath(path string) error
 	EpisodesByFilePath(path string) ([]metadb.EpisodeEntry, error)
 }
 
 // Config wires the manager to the on-disk layout and the engine.
 type Config struct {
-	MoviesDir  string
-	TVDir      string
-	GoStormURL string
-	GoStorm    GoStorm
-	Registry   EpisodeRegistry
+	MoviesDir    string
+	TVDir        string
+	GoStormURL   string
+	GoStorm      GoStorm
+	Registry     EpisodeRegistry
+	WarmPolicies *WarmPolicies
 	// InvalidatePath, when set, drops the FUSE layer's cached state for a removed stub.
 	InvalidatePath func(string)
 	// Blacklist, when set, records a removed release the way the FUSE unlink handler
@@ -122,6 +126,10 @@ type Manager struct {
 	mu        sync.Mutex
 	hashLocks *keyLocks // one lock per info hash
 	showLocks *keyLocks // one per show: exclusive for packs, shared for single episodes
+	// A replacement can delete a stub of another hash while it holds its own hash
+	// and show locks. Its removal lock protects that deletion against snapshots and
+	// removals of the replaced hash without nesting two hash locks.
+	removalLocks *keyLocks
 
 	// Protected by mu. A writer cancels the probe for its stub before changing it.
 	probes  map[string]*activeProbe
@@ -140,7 +148,7 @@ func New(cfg Config) *Manager {
 		cfg.Logger = flog.New(os.Stdout, "", true)
 	}
 	cfg.GoStormURL = strings.TrimRight(cfg.GoStormURL, "/")
-	return &Manager{cfg: cfg, hashLocks: newKeyLocks(), showLocks: newKeyLocks()}
+	return &Manager{cfg: cfg, hashLocks: newKeyLocks(), showLocks: newKeyLocks(), removalLocks: newKeyLocks()}
 }
 
 // Error carries the HTTP status the handler should answer with.
@@ -196,6 +204,10 @@ type AddRequest struct {
 	Season       int    `json:"season"`
 	Episode      int    `json:"episode"` // 0 with Season set means "season pack"
 	FirstAirDate string `json:"first_air_date"`
+	// EpisodeNumbering opts a TV pack into EP<number> labels scoped to Season.
+	EpisodeNumbering string `json:"episode_numbering"`
+	// WarmPolicy chooses a new release's policy. Omission inherits any override.
+	WarmPolicy string `json:"warm_policy"`
 	// FileIndex picks one file inside the torrent; 0 means the largest video file.
 	FileIndex int `json:"file_index"`
 	// TorrentFile is the release's .torrent (base64 in JSON), when the caller fetched
@@ -263,10 +275,10 @@ type SkippedFile struct {
 	Reason  string `json:"reason"`
 }
 
-// AddResponse is the answer to an add. Files lists only the stubs this request wrote
-// (or, for already_present, the ones already there): callers link each entry that
-// carries a fuse_path. Decision, Replaced and Skipped are answered only to a request
-// that carries the replace field; any other request gets the v0.1.0 body.
+// AddResponse is the answer to an add. Files lists the allowed stubs, including
+// intact stubs when an opt-in pack is retried. Callers link each entry that
+// carries a fuse_path. A request opts into Decision, Replaced and Skipped with
+// the replace or dry_run field.
 type AddResponse struct {
 	Hash           string         `json:"hash"`
 	Title          string         `json:"title"`
@@ -276,6 +288,7 @@ type AddResponse struct {
 	Decision       string         `json:"decision,omitempty"`
 	Replaced       []ReplacedFile `json:"replaced,omitempty"`
 	Skipped        []SkippedFile  `json:"skipped,omitempty"`
+	WarmPolicy     string         `json:"warm_policy,omitempty"`
 	// DryRun and Readability are set only by a dry run: nothing was written or asked.
 	DryRun      bool   `json:"dry_run,omitempty"`
 	Readability string `json:"readability,omitempty"`
@@ -283,9 +296,11 @@ type AddResponse struct {
 
 // addResult is what filing the episodes of one torrent produced.
 type addResult struct {
-	files    []AddedFile
-	replaced []ReplacedFile
-	skipped  []SkippedFile
+	files     []AddedFile // all allowed stubs, including intact stubs on retry
+	written   []AddedFile // newly written stubs only
+	unchanged bool
+	replaced  []ReplacedFile
+	skipped   []SkippedFile
 }
 
 type RemoveRequest struct {
@@ -343,21 +358,21 @@ func (m *Manager) ListGaps() ([]Gap, int, error) {
 
 type RemoveResponse struct {
 	Removed []string `json:"removed"`
-	// Warnings names removals asked for good whose release could not be blacklisted:
-	// the sync may add those titles back.
+	// Warnings reports a failed blacklist or warm policy cleanup after removal.
 	Warnings []string `json:"warnings,omitempty"`
 }
 
 // Item is one stub as reported by List.
 type Item struct {
-	Path      string `json:"path"`
-	FusePath  string `json:"fuse_path"`
-	Size      int64  `json:"size"`
-	Hash      string `json:"hash"`
-	IMDB      string `json:"imdb,omitempty"`
-	FileIndex int    `json:"file_index"`
-	Season    int    `json:"season,omitempty"`
-	Episode   int    `json:"episode,omitempty"`
+	Path       string `json:"path"`
+	FusePath   string `json:"fuse_path"`
+	Size       int64  `json:"size"`
+	Hash       string `json:"hash"`
+	IMDB       string `json:"imdb,omitempty"`
+	FileIndex  int    `json:"file_index"`
+	Season     int    `json:"season,omitempty"`
+	Episode    int    `json:"episode,omitempty"`
+	WarmPolicy string `json:"warm_policy"`
 	// ModTime is the stub's mtime, which orders the catch-up feeder (newest first). It
 	// is not part of the API answer.
 	ModTime time.Time `json:"-"`
@@ -428,8 +443,8 @@ func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error)
 	dropped := map[string]bool{}
 	defer func() {
 		// The engine keys torrents by hex; a base32 request spelling would match nothing.
-		for h := range dropped {
-			m.dropTorrentIfUnused(ctx, canonicalHashKey(h))
+		for h, replaced := range dropped {
+			m.cleanupUnusedTorrent(ctx, canonicalHashKey(h), replaced)
 		}
 	}()
 
@@ -443,6 +458,24 @@ func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error)
 	// title already present.
 	unlock := m.lockHash(hash)
 	defer unlock()
+	policies := m.cfg.WarmPolicies
+	warmPolicy := policies.policy(hash)
+	if req.WarmPolicy != "" && req.WarmPolicy != warmPolicy {
+		existing, err := m.filedRelease(hash)
+		if err != nil {
+			return nil, err
+		}
+		if len(existing) > 0 || warmPolicy == WarmCold {
+			return nil, errf(http.StatusConflict, "the release uses warm_policy %s; change it with POST /api/library/policy", warmPolicy)
+		}
+		warmPolicy = req.WarmPolicy
+	}
+	// Legacy adds carry no normal policy field unless the caller asked to use the
+	// new controls. An omitted policy still reports an inherited cold override.
+	responsePolicy := warmPolicy
+	if warmPolicy == WarmNormal && req.WarmPolicy == "" && req.EpisodeNumbering == "" {
+		responsePolicy = ""
+	}
 
 	// Two releases of the same episode arriving at once carry different hashes, so the
 	// lock above does not cover them: they would both write and race on the registry
@@ -479,7 +512,7 @@ func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error)
 	if existing, err := m.alreadyPresent(kind, hash, req); err != nil {
 		return nil, err
 	} else if len(existing) > 0 {
-		resp := &AddResponse{Hash: hash, Title: req.Title, Type: kind, Files: existing, AlreadyPresent: true,
+		resp := &AddResponse{Hash: hash, Title: req.Title, Type: kind, Files: existing, AlreadyPresent: true, WarmPolicy: responsePolicy,
 			Decision: DecisionAlreadyPresent}
 		if req.DryRun {
 			resp.DryRun, resp.Readability = true, ReadabilityUnchecked
@@ -491,7 +524,11 @@ func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error)
 	}
 
 	if req.DryRun {
-		return m.dryRun(req, kind, hash)
+		resp, err := m.dryRun(req, kind, hash)
+		if resp != nil {
+			resp.WarmPolicy = responsePolicy
+		}
+		return resp, err
 	}
 
 	// A single episode is decided here, under its lock and before the engine is
@@ -510,7 +547,7 @@ func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error)
 		}
 		if v.refused {
 			m.cfg.Logger.Info(fmt.Sprintf("[LibraryAPI] Kept %s S%02dE%02d: %s", req.Title, req.Season, req.Episode, v.reason), "title", req.Title, "season", req.Season, "episode", req.Episode, "reason", v.reason)
-			return &AddResponse{Hash: hash, Title: req.Title, Type: kind, Files: []AddedFile{}, Decision: DecisionKept,
+			return &AddResponse{Hash: hash, Title: req.Title, Type: kind, Files: []AddedFile{}, Decision: DecisionKept, WarmPolicy: responsePolicy,
 				Skipped: []SkippedFile{{Season: req.Season, Episode: req.Episode, Reason: v.reason}}}, nil
 		}
 	}
@@ -524,7 +561,6 @@ func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error)
 		magnet = releaseMagnet(hash, req.Title, file)
 	}
 
-	requestedHash := hash
 	if err := m.uploadReleaseFile(ctx, file, req.Title); err != nil {
 		return nil, err
 	}
@@ -533,27 +569,25 @@ func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error)
 	if err != nil || addedHash == "" {
 		// An interrupted request may still have been taken, and the engine saves it;
 		// dropTorrentIfUnused spares a torrent another stub already uses.
-		dropped[requestedHash] = true
+		dropped[hash] = false
 		return nil, addFailure(wait, err)
 	}
 	// The filename builders slice the hash, so a malformed answer must stop here.
-	hash = strings.ToLower(strings.TrimSpace(addedHash))
-	if !reInfoHash.MatchString(hash) {
+	engineHash := canonicalHashKey(addedHash)
+	if !reInfoHash.MatchString(engineHash) {
 		// The torrent is hydrated under the hash we asked for; drop it rather than
 		// leaving it running with no stub pointing at it.
-		dropped[requestedHash] = true
+		dropped[hash] = false
 		return nil, errf(http.StatusBadGateway, "gostorm returned a malformed info hash %q", addedHash)
 	}
-	// A base32 magnet comes back in hex: everything from here on is keyed on the
-	// spelling the engine reported, so the lock has to cover it too, or a cleanup
-	// elsewhere sees the hash free and removes the torrent from under this add.
-	if hash != requestedHash {
-		defer m.lockHash(hash)()
+	if engineHash != hash {
+		dropped[hash] = false
+		return nil, errf(http.StatusBadGateway, "gostorm returned an info hash that does not match the request")
 	}
 
 	info, err := m.cfg.GoStorm.GetTorrentInfo(ctx, hash, wait)
 	if err != nil || info == nil {
-		dropped[hash] = true
+		dropped[hash] = false
 		return nil, errf(http.StatusGatewayTimeout, "no metadata after %ds: %v", wait, err)
 	}
 
@@ -563,43 +597,70 @@ func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error)
 			paths = append(paths, f.Path)
 		}
 		if err := req.AcceptFiles(paths); err != nil {
-			dropped[hash] = true
+			dropped[hash] = false
 			return nil, &Error{Status: http.StatusUnprocessableEntity, Message: err.Error(), Err: err}
 		}
 	}
 
+	// Persist before writing any stub. A process interrupted between these steps
+	// leaves a cold override for the retry, even if it wrote only part of the pack.
+	startedCold := false
+	needsCold := warmPolicy == WarmCold && !policies.Cold(hash)
+	prepare := func() error {
+		if !needsCold || startedCold {
+			return nil
+		}
+		if err := policies.set(hash, true, nil); err != nil {
+			m.cfg.Logger.Warn("cannot persist the release warm policy", "hash", hash, "err", err)
+			return errf(http.StatusServiceUnavailable, "cannot persist the release warm policy")
+		}
+		startedCold = true
+		return nil
+	}
 	var res addResult
 	if kind == "tv" {
-		res, err = m.addEpisodes(ctx, req, hash, info, dropped)
+		retry := req.Episode <= 0 && (warmPolicy == WarmCold || req.WarmPolicy != "" || req.EpisodeNumbering != "")
+		res, err = m.addEpisodes(ctx, req, hash, info, dropped, retry, prepare)
 	} else {
-		res.files, err = m.addMovie(req, hash, info)
+		res.files, err = m.addMovie(req, hash, info, prepare)
+		res.written = res.files
 	}
 	if err != nil {
-		dropped[hash] = true
+		dropped[hash] = startedCold
 		return nil, err
 	}
 	if len(res.files) == 0 && len(res.skipped) > 0 {
 		// Every episode of the pack was refused: nothing was written, so nothing is
 		// announced and the torrent goes unless another stub uses it. The metadata fetch
 		// already happened: only a single episode is refused before any engine contact.
-		dropped[hash] = true
+		dropped[hash] = false
 		m.cfg.Logger.Info(fmt.Sprintf("[LibraryAPI] Kept %s: every episode of %s refused by replace=%s", req.Title, hash[:8], req.Replace), "title", req.Title, "hash", hash[:8], "replace", req.Replace)
 		return &AddResponse{Hash: hash, Title: req.Title, Type: kind, Files: []AddedFile{},
-			Decision: DecisionKept, Skipped: res.skipped}, nil
+			Decision: DecisionKept, Skipped: res.skipped, WarmPolicy: responsePolicy}, nil
 	}
 	files := res.files
 
-	if m.cfg.OnAdded != nil {
-		m.cfg.OnAdded(hash, files)
+	policies.recordFiles(hash, res.written)
+	if startedCold {
+		policies.notify(hash, true)
 	}
-	m.scheduleRefresh(m.section(kind))
+	if res.unchanged {
+		return &AddResponse{Hash: hash, Title: req.Title, Type: kind, Files: files, AlreadyPresent: true,
+			Decision: DecisionAlreadyPresent, Skipped: res.skipped, WarmPolicy: responsePolicy}, nil
+	}
+	if len(res.written) > 0 {
+		if m.cfg.OnAdded != nil {
+			m.cfg.OnAdded(hash, res.written)
+		}
+		m.scheduleRefresh(m.section(kind))
+	}
 	m.cfg.Logger.Info(fmt.Sprintf("[LibraryAPI] Added %s %q (%s): %d file(s)", kind, req.Title, hash[:8], len(files)), "kind", kind, "title", req.Title, "hash", hash[:8])
 	decision := DecisionAdded
 	if len(res.replaced) > 0 {
 		decision = DecisionReplaced
 	}
 	return &AddResponse{Hash: hash, Title: req.Title, Type: kind, Files: files,
-		Decision: decision, Replaced: res.replaced, Skipped: res.skipped}, nil
+		Decision: decision, Replaced: res.replaced, Skipped: res.skipped, WarmPolicy: responsePolicy}, nil
 }
 
 // alreadyPresent reports the stubs this request would create that are already on disk.
@@ -630,7 +691,7 @@ func (m *Manager) alreadyPresent(kind, hash string, req AddRequest) ([]AddedFile
 }
 
 // lockHash serialises work on one info hash.
-func (m *Manager) lockHash(hash string) func() { return m.hashLocks.Lock(hash) }
+func (m *Manager) lockHash(hash string) func() { return m.hashLocks.Lock(canonicalHashKey(hash)) }
 
 // validate normalises the request and returns the content kind and the info hash.
 func (m *Manager) validate(req *AddRequest) (string, string, error) {
@@ -651,6 +712,21 @@ func (m *Manager) validate(req *AddRequest) (string, string, error) {
 	case ReplaceNever, ReplaceIfBetter, ReplaceAlways:
 	default:
 		return "", "", errf(http.StatusBadRequest, "unknown replace %q: use never, if-better or always", req.Replace)
+	}
+	req.WarmPolicy = strings.ToLower(strings.TrimSpace(req.WarmPolicy))
+	switch req.WarmPolicy {
+	case "":
+	case WarmNormal, WarmCold:
+		if m.cfg.WarmPolicies == nil {
+			return "", "", errf(http.StatusServiceUnavailable, "the release warm policy store is unavailable")
+		}
+	default:
+		return "", "", errf(http.StatusBadRequest, "warm_policy must be normal or cold")
+	}
+
+	req.EpisodeNumbering = strings.ToLower(strings.TrimSpace(req.EpisodeNumbering))
+	if req.EpisodeNumbering != "" && (req.EpisodeNumbering != "absolute" || kind != "tv" || req.Season <= 0 || req.Episode != 0) {
+		return "", "", errf(http.StatusBadRequest, "episode_numbering absolute requires a tv season pack")
 	}
 
 	req.Title = strings.TrimSpace(req.Title)
@@ -713,16 +789,19 @@ func (m *Manager) validate(req *AddRequest) (string, string, error) {
 	} else if m.cfg.MoviesDir == "" {
 		return "", "", errf(http.StatusServiceUnavailable, "no movies directory configured")
 	}
-	return kind, hash, nil
+	return kind, canonicalHashKey(hash), nil
 }
 
-func (m *Manager) addMovie(req AddRequest, hash string, info *TorrentStats) ([]AddedFile, error) {
+func (m *Manager) addMovie(req AddRequest, hash string, info *TorrentStats, prepare func() error) ([]AddedFile, error) {
 	file, err := m.pickFile(req.FileIndex, info.FileStats)
 	if err != nil {
 		return nil, err
 	}
 
 	path := m.moviePath(req, hash)
+	if err := prepare(); err != nil {
+		return nil, err
+	}
 	if err := m.writeStub(path, m.streamURL(hash, file.ID), file.Length, hash, req.IMDB); err != nil {
 		return nil, errf(http.StatusInternalServerError, "cannot write %s: %v", filepath.Base(path), err)
 	}
@@ -834,12 +913,13 @@ func (m *Manager) readReplacementSample(ctx context.Context, hash string, files 
 	return first
 }
 
-func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, info *TorrentStats, dropped map[string]bool) (addResult, error) {
+func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, info *TorrentStats, dropped map[string]bool, retry bool, prepare func() error) (addResult, error) {
 	type episodeFile struct {
 		file    FileStat
 		season  int
 		episode int
 		key     string
+		path    string
 	}
 	var wanted []episodeFile
 
@@ -856,7 +936,12 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			}
 			// Season 0 with an episode is an explicit S00Exx special: it keeps season 0
 			// and is filed under Season.00, never under the requested season.
-			season, episode := PackEpisode(f.Path, req.Season)
+			var season, episode int
+			if req.EpisodeNumbering == "absolute" {
+				season, episode = req.Season, absoluteEpisode(f.Path)
+			} else {
+				season, episode = PackEpisode(f.Path, req.Season)
+			}
 			if episode == 0 {
 				continue
 			}
@@ -888,65 +973,50 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		return wanted[i].episode < wanted[j].episode
 	})
 
-	// The registry key of each episode, read once: it is the folded key unless the
-	// show was registered under the older form (see episodeKey).
-	for i := range wanted {
-		key, err := m.episodeKey(req.Title, wanted[i].season, wanted[i].episode)
+	// One planning read per episode settles the legacy key, replace policy
+	// and readability sample. Read the row again only at the write boundary.
+	showDir := filepath.Join(m.cfg.TVDir, ShowFolderName(req.Title, req.FirstAirDate))
+	var skipped []SkippedFile
+	allowed := wanted[:0]
+	replacing := -1
+	for _, w := range wanted {
+		key, err := m.episodeKey(req.Title, w.season, w.episode)
 		if err != nil {
 			return addResult{}, errf(http.StatusServiceUnavailable, "cannot read the registry entry for %s: %v",
-				EpisodeKey(req.Title, wanted[i].season, wanted[i].episode), err)
+				EpisodeKey(req.Title, w.season, w.episode), err)
 		}
-		wanted[i].key = key
-	}
-
-	showDir := filepath.Join(m.cfg.TVDir, ShowFolderName(req.Title, req.FirstAirDate))
-
-	// The replace policy, per episode: an episode the registry already holds from a
-	// different release, and the policy refuses to replace, is not written. It goes in
-	// skipped, never in the files this request wrote. Nothing is read from the swarm
-	// for it: the readability gate below runs only for the episodes that replace.
-	var skipped []SkippedFile
-	if req.Replace != ReplaceAlways {
-		allowed := wanted[:0]
-		for _, w := range wanted {
-			path := filepath.Join(showDir, fmt.Sprintf("Season.%02d", w.season),
-				EpisodeFilename(req.Title, w.season, w.episode, hash[:8]))
-			v, err := m.replaceVerdict(req.Replace, w.key, path, req.QualityScore)
-			if err != nil {
-				return addResult{}, err
-			}
-			if v.refused {
+		w.key = key
+		w.path = filepath.Join(showDir, fmt.Sprintf("Season.%02d", w.season),
+			EpisodeFilename(req.Title, w.season, w.episode, hash[:8]))
+		prev, _, err := m.cfg.Registry.GetEpisode(key)
+		if err != nil {
+			return addResult{}, errf(http.StatusServiceUnavailable, "cannot read the registry entry for %s: %v", key, err)
+		}
+		if req.Replace != ReplaceAlways {
+			if v := episodeReplacement(req.Replace, w.path, req.QualityScore, prev); v.refused {
 				skipped = append(skipped, SkippedFile{Season: w.season, Episode: w.episode, Reason: v.reason})
 				continue
 			}
-			allowed = append(allowed, w)
 		}
-		wanted = allowed
-		if len(wanted) == 0 {
-			return addResult{skipped: skipped}, nil
+		if replacing < 0 && prev != nil && prev.FilePath != "" && prev.FilePath != w.path {
+			replacing = len(allowed)
 		}
+		allowed = append(allowed, w)
+	}
+	wanted = allowed
+	if len(wanted) == 0 {
+		return addResult{skipped: skipped}, nil
 	}
 
-	// The new release wins, but only once it has shown it can deliver bytes: a dead
-	// swarm must not cost the files that played. Nothing is written or removed
-	// before this check passes, so a failure needs no rollback. Re-adding a stub at
-	// its own path replaces nothing and is not checked.
-	for i, w := range wanted {
-		path := filepath.Join(showDir, fmt.Sprintf("Season.%02d", w.season),
-			EpisodeFilename(req.Title, w.season, w.episode, hash[:8]))
-		prev, ok, err := m.cfg.Registry.GetEpisode(w.key)
-		if err != nil {
-			return addResult{}, errf(http.StatusServiceUnavailable, "cannot read the registry entry for %s: %v", w.key, err)
-		}
-		if !ok || prev == nil || prev.FilePath == "" || prev.FilePath == path {
-			continue
-		}
+	// A replacing release must deliver before the first write. One bounded
+	// sample proves the release; later episodes need no second check.
+	if replacing >= 0 {
 		seasons := make([]int, len(wanted))
 		for k := range wanted {
 			seasons[k] = wanted[k].season
 		}
 		var sample []FileStat
-		for _, j := range replacementSample(seasons, i) {
+		for _, j := range replacementSample(seasons, replacing) {
 			sample = append(sample, wanted[j].file)
 		}
 		if err := m.readReplacementSample(ctx, hash, sample); err != nil {
@@ -954,112 +1024,142 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			return addResult{}, errf(http.StatusUnprocessableEntity,
 				"replacement release delivered no data (%v, limit %s); existing files kept", err, replacementReadTimeout)
 		}
-		break // one sample proves the release; later episodes need no second check
 	}
 
-	var out []AddedFile
-	// What this call found already in place. The stubs it overwrote must survive a
-	// rollback, and the episodes a previous release left elsewhere are only deleted
-	// once the whole pack is written: doing it as we go would leave a failure halfway
-	// with neither the old episode nor the new one.
+	var out, written, complete []AddedFile
+	// Keep the previous state needed to undo this call without touching healthy
+	// stubs and rows that were skipped.
 	type previous struct {
-		entry    metadb.EpisodeEntry
-		hadEntry bool
-		hadStub  bool
-		path     string
-		key      string
+		entry           metadb.EpisodeEntry
+		hadEntry        bool
+		hadOtherStub    bool
+		registryChanged bool
+		stubWritten     bool
+		stubBytes       []byte
+		stubMode        fs.FileMode
+		path            string
+		key             string
 	}
 	var prior []previous
-
 	rollback := func() {
-		for i, f := range out {
-			if !prior[i].hadStub {
-				if err := m.deleteStub(ctx, f.Path); err != nil {
-					m.cfg.Logger.Warn(fmt.Sprintf("[LibraryAPI] WARNING: cannot undo %s: %v", f.Path, err), "path", f.Path, "err", err)
+		for _, p := range prior {
+			if p.stubWritten {
+				var err error
+				if p.stubBytes == nil {
+					err = m.deleteStub(ctx, p.path)
+				} else {
+					err = atomicfile.WriteFile(p.path, p.stubBytes, p.stubMode)
+				}
+				if err != nil {
+					m.cfg.Logger.Warn("cannot undo the stub", "path", p.path, "err", err)
 				}
 			}
-			key := prior[i].key
+			if !p.registryChanged {
+				continue
+			}
 			var err error
-			if prior[i].hadEntry {
-				err = m.cfg.Registry.UpsertEpisode(key, prior[i].entry)
+			if p.hadEntry {
+				err = m.restoreEpisode(p.key, p.entry, p.hadOtherStub)
 			} else {
-				err = m.cfg.Registry.DeleteEpisode(key)
+				err = m.cfg.Registry.DeleteEpisode(p.key)
 			}
 			if err != nil {
-				m.cfg.Logger.Warn(fmt.Sprintf("[LibraryAPI] WARNING: cannot undo the registry entry for %s: %v", key, err), "key", key, "err", err)
+				m.cfg.Logger.Warn("cannot undo the registry entry", "key", p.key, "err", err)
 			}
 		}
 	}
 
 	for _, w := range wanted {
-		seasonDir := filepath.Join(showDir, fmt.Sprintf("Season.%02d", w.season))
-		path := filepath.Join(seasonDir, EpisodeFilename(req.Title, w.season, w.episode, hash[:8]))
-		key := w.key
-
-		// Read the previous state before touching anything: a registry we cannot read
-		// is a registry we cannot restore, so the add stops here rather than
-		// overwriting a row blind.
+		path, key := w.path, w.key
 		p := previous{path: path, key: key}
-		prev, ok, err := m.cfg.Registry.GetEpisode(key)
+		prev, hadOtherStub, err := m.episodeBeforeWrite(key, path)
 		if err != nil {
 			rollback()
 			return addResult{}, errf(http.StatusServiceUnavailable, "cannot read the registry entry for %s: %v", key, err)
 		}
-		if ok && prev != nil {
+		if prev != nil {
 			p.entry, p.hadEntry = *prev, true
+			p.hadOtherStub = hadOtherStub
 		}
-		// The policy read and this one must agree: the row about to be replaced is
-		// judged again, so a change between them cannot turn into a replacement the
-		// policy refused.
-		if req.Replace != ReplaceAlways {
-			if v, verr := m.replaceVerdict(req.Replace, key, path, req.QualityScore); verr != nil || v.refused {
+		// Recheck before writing. A changed row must never bypass the policy.
+		v := episodeReplacement(req.Replace, path, req.QualityScore, prev)
+		if v.refused || (v.replacing != nil && replacing < 0) {
+			rollback()
+			return addResult{}, errf(http.StatusConflict, "the registry entry for %s changed during the add", key)
+		}
+		f := AddedFile{Path: path, FusePath: m.fusePath(path), Size: w.file.Length,
+			FileIndex: w.file.ID, Season: w.season, Episode: w.episode}
+		complete = append(complete, f)
+		keepRow := retry && p.hadEntry && canonicalHashKey(p.entry.Hash) == hash && p.entry.FilePath == path
+		keepStub := false
+		if fi, err := os.Lstat(path); err == nil {
+			if !fi.Mode().IsRegular() {
 				rollback()
-				return addResult{}, errf(http.StatusConflict, "the registry entry for %s changed during the add", key)
+				return addResult{}, errf(http.StatusInternalServerError, "cannot write the stub for S%02dE%02d: path is occupied", w.season, w.episode)
+			}
+			p.stubBytes, _, err = vfs.ReadStubBytes(path)
+			if err != nil {
+				rollback()
+				return addResult{}, errf(http.StatusInternalServerError, "cannot back up the stub for S%02dE%02d: %v", w.season, w.episode, err)
+			}
+			st, rerr := parseStub(p.stubBytes)
+			keepStub = retry && rerr == nil && st.Hash == hash && st.FileIndex == f.FileIndex && st.Size == f.Size && st.IMDB == ""
+			if retry && st.Hash != "" && st.Hash != hash {
+				rollback()
+				return addResult{}, errf(http.StatusConflict, "the stub for S%02dE%02d belongs to another release", w.season, w.episode)
+			}
+			if keepStub {
+				p.stubBytes = nil
+			}
+			p.stubMode = fi.Mode().Perm()
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			rollback()
+			return addResult{}, errf(http.StatusInternalServerError, "cannot inspect the stub for S%02dE%02d: %v", w.season, w.episode, err)
+		}
+		if keepStub && keepRow {
+			continue
+		}
+		if err := prepare(); err != nil {
+			rollback()
+			return addResult{}, err
+		}
+		if !keepStub {
+			// Episode stubs leave imdb_id empty for the playback webhook matcher.
+			if err := m.writeStub(path, m.streamURL(hash, w.file.ID), w.file.Length, hash, ""); err != nil {
+				rollback()
+				return addResult{}, errf(http.StatusInternalServerError, "cannot write the stub for S%02dE%02d: %v", w.season, w.episode, err)
+			}
+			p.stubWritten = true
+			written = append(written, f)
+		}
+		out = append(out, f)
+		prior = append(prior, p)
+		// Preserve the show id already set by an earlier add. A correct row
+		// also keeps its original score, source and creation time on repair.
+		if !keepRow {
+			prior[len(prior)-1].registryChanged = true
+			if err := m.cfg.Registry.UpsertEpisode(key, metadb.EpisodeEntry{
+				EpisodeKey: key, QualityScore: req.QualityScore, Hash: hash,
+				FilePath: path, Source: "api", Created: time.Now().Unix(), ShowIMDB: p.entry.ShowIMDB,
+			}); err != nil {
+				rollback()
+				return addResult{}, errf(http.StatusInternalServerError, "cannot register S%02dE%02d: %v", w.season, w.episode, err)
 			}
 		}
-		if _, err := os.Stat(path); err == nil {
-			p.hadStub = true
-		}
-
-		// Episode stubs carry no imdb id, as the TV sync writes them: the webhook
-		// matcher pairs a Plex episode event with an open file by looking at states
-		// whose id is empty, and a series id here takes the episode out of it.
-		if err := m.writeStub(path, m.streamURL(hash, w.file.ID), w.file.Length, hash, ""); err != nil {
-			rollback()
-			return addResult{}, errf(http.StatusInternalServerError, "cannot write the stub for S%02dE%02d: %v", w.season, w.episode, err)
-		}
-		out = append(out, AddedFile{
-			Path: path, FusePath: m.fusePath(path), Size: w.file.Length,
-			FileIndex: w.file.ID, Season: w.season, Episode: w.episode,
-		})
-		prior = append(prior, p)
-
-		// UpsertEpisode replaces the row, so the show id a previous sync stored would
-		// be wiped by an add through the API. It is carried over instead: the id is
-		// how a dead release is traced back to TMDB, and this path has none of its own.
-		// Reuse the row already read above: reading again would cost a query per
-		// episode and, on error, blank the id this very block exists to preserve.
-		showIMDB := p.entry.ShowIMDB
-		if err := m.cfg.Registry.UpsertEpisode(key, metadb.EpisodeEntry{
-			EpisodeKey: key, QualityScore: req.QualityScore, Hash: hash,
-			FilePath: path, Source: "api", Created: time.Now().Unix(), ShowIMDB: showIMDB,
-		}); err != nil {
-			rollback()
-			return addResult{}, errf(http.StatusInternalServerError, "cannot register S%02dE%02d: %v", w.season, w.episode, err)
-		}
-		// The episode is back on disk: an open gap for it is stale, and a client that
-		// read the gap list and added it here would otherwise keep seeing its own hole.
+	}
+	for i, f := range out {
+		// The episode is back on disk: an open gap for it is stale.
 		if gc, ok := m.cfg.Registry.(interface{ ClearEpisodeGap(string) error }); ok {
-			// A gap stored under the other key form is this episode's too.
+			key := prior[i].key
 			keys := []string{key}
-			if folded := EpisodeKey(req.Title, w.season, w.episode); folded != key {
+			if folded := EpisodeKey(req.Title, f.Season, f.Episode); folded != key {
 				keys = append(keys, folded)
-			} else if legacy := legacyEpisodeKey(req.Title, w.season, w.episode); legacy != key {
+			} else if legacy := legacyEpisodeKey(req.Title, f.Season, f.Episode); legacy != key {
 				keys = append(keys, legacy)
 			}
 			for _, k := range keys {
 				if err := gc.ClearEpisodeGap(k); err != nil {
-					m.cfg.Logger.Warn(fmt.Sprintf("[LibraryAPI] WARNING: cannot clear the gap for %s: %v", k, err), "k", k, "err", err)
+					m.cfg.Logger.Warn("cannot clear the gap", "key", k, "err", err)
 				}
 			}
 		}
@@ -1071,23 +1171,29 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		if !p.hadEntry || p.entry.FilePath == "" || p.entry.FilePath == p.path {
 			continue
 		}
+		oldHash := canonicalHashKey(p.entry.Hash)
+		unlock := m.removalLocks.Lock(oldHash)
 		old := ReplacedFile{Path: p.entry.FilePath, Hash: p.entry.Hash, FileIndex: stubIndex(p.entry.FilePath)}
 		_, statErr := os.Stat(p.entry.FilePath)
 		stubWasThere := statErr == nil
 		if err := m.deleteStub(ctx, p.entry.FilePath); err != nil {
+			unlock()
 			// Leaving it there keeps its torrent alive, which is the safe half of the
 			// failure, but it is a leak either way.
 			m.cfg.Logger.Warn(fmt.Sprintf("[LibraryAPI] WARNING: cannot remove the replaced stub %s: %v", p.entry.FilePath, err), "file_path", p.entry.FilePath, "err", err)
 			continue
 		}
+		m.cfg.WarmPolicies.forgetFile(oldHash, p.entry.FilePath)
+		unlock()
 		if stubWasThere { // a row whose stub was already gone replaced no file
 			replaced = append(replaced, old)
 		}
-		if p.entry.Hash != "" && p.entry.Hash != hash {
-			dropped[p.entry.Hash] = true
+		if oldHash != "" && oldHash != hash {
+			dropped[oldHash] = true
 		}
 	}
-	return addResult{files: out, replaced: replaced, skipped: skipped}, nil
+	return addResult{files: complete, written: written, unchanged: retry && len(out) == 0,
+		replaced: replaced, skipped: skipped}, nil
 }
 
 // replaceDecision is the registry's answer for one episode.
@@ -1105,27 +1211,31 @@ type replaceDecision struct {
 // registry only: no engine call, so it is safe before one, and a dry run is exactly
 // this.
 func (m *Manager) replaceVerdict(policy, key, path string, score int) (replaceDecision, error) {
-	prev, ok, err := m.cfg.Registry.GetEpisode(key)
+	prev, _, err := m.cfg.Registry.GetEpisode(key)
 	if err != nil {
 		return replaceDecision{}, errf(http.StatusServiceUnavailable, "cannot read the registry entry for %s: %v", key, err)
 	}
-	if !ok || prev == nil || prev.FilePath == "" || prev.FilePath == path {
-		return replaceDecision{}, nil
+	return episodeReplacement(policy, path, score, prev), nil
+}
+
+func episodeReplacement(policy, path string, score int, prev *metadb.EpisodeEntry) replaceDecision {
+	if prev == nil || prev.FilePath == "" || prev.FilePath == path {
+		return replaceDecision{}
 	}
 	// A row whose stub is gone holds no release: there is nothing to keep or replace.
 	if _, serr := os.Stat(prev.FilePath); os.IsNotExist(serr) {
-		return replaceDecision{}, nil
+		return replaceDecision{}
 	}
 	switch policy {
 	case ReplaceNever:
-		return replaceDecision{refused: true, reason: "replace=never: the episode is already filed"}, nil
+		return replaceDecision{refused: true, reason: "replace=never: the episode is already filed"}
 	case ReplaceIfBetter:
 		if score <= 0 || score <= prev.QualityScore {
 			return replaceDecision{refused: true, reason: fmt.Sprintf(
-				"replace=if-better: quality_score %d is not greater than the stored %d", score, prev.QualityScore)}, nil
+				"replace=if-better: quality_score %d is not greater than the stored %d", score, prev.QualityScore)}
 		}
 	}
-	return replaceDecision{replacing: prev}, nil
+	return replaceDecision{replacing: prev}
 }
 
 // dryRun answers a dry-run add from the stubs and the registry alone. It makes no
@@ -1208,36 +1318,60 @@ func (m *Manager) deleteStub(_ context.Context, path string) error {
 // removed; two concurrent Removes would both see the last stub gone and drop twice.
 // It reports whether the torrent was dropped.
 func (m *Manager) dropTorrentIfUnused(ctx context.Context, hash string) bool {
+	return m.cleanupUnusedTorrent(ctx, canonicalHashKey(hash), false)
+}
+
+func (m *Manager) cleanupUnusedTorrent(ctx context.Context, hash string, clearPolicy bool) bool {
 	// A stub that carries no hash identifies no torrent: the engine would be asked to
 	// remove the empty hash.
 	if hash == "" {
 		return false
 	}
-	// Never wait: whoever holds this hash is adding that same release right now, so
-	// either it needs the torrent or its own cleanup will drop it.
-	unlock, ok := m.hashLocks.TryLock(hash)
-	if !ok {
-		return false
+	// A persisted policy needs a fresh verdict after any in-flight mutation. For
+	// a normal release, its owner can decide whether the torrent is still needed.
+	if clearPolicy && m.cfg.WarmPolicies.Cold(hash) {
+		defer m.lockHash(hash)()
+	} else {
+		unlock, ok := m.hashLocks.TryLock(hash)
+		if !ok {
+			return false
+		}
+		defer unlock()
 	}
-	defer unlock()
+	defer m.removalLocks.Lock(hash)()
+	dropped, _ := m.dropTorrentIfUnusedLocked(ctx, hash, clearPolicy)
+	return dropped
+}
 
-	for _, kind := range []string{"movie", "tv"} {
+func (m *Manager) dropTorrentIfUnusedLocked(ctx context.Context, hash string, clearPolicy bool) (bool, string) {
+	for i, kind := range []string{"movie", "tv"} {
+		if i == 1 && m.cfg.TVDir == m.cfg.MoviesDir {
+			break
+		}
 		found, unreadable, err := m.scanByHash(kind, hash)
 		if err != nil {
 			m.cfg.Logger.Warn(fmt.Sprintf("[LibraryAPI] WARNING: keeping torrent %s, cannot check its stubs: %v", hash, err), "hash", hash, "err", err)
-			return false
+			return false, ""
 		}
 		if len(found) > 0 {
-			return false
+			m.cfg.WarmPolicies.recordFiles(hash, found)
+			return false, ""
 		}
 		// A stub that could not be read may be the one that links here (another
 		// episode of a pack): the torrent stays until it can be read.
 		if len(unreadable) > 0 {
 			m.cfg.Logger.Warn(fmt.Sprintf("[LibraryAPI] WARNING: keeping torrent %s, %d stub(s) could not be read and may use it (first: %s)", hash, len(unreadable), unreadable[0]), "hash", hash, "unreadable", len(unreadable), "first_unreadable", unreadable[0])
-			return false
+			return false, ""
 		}
 	}
-	return m.dropTorrent(ctx, hash)
+	var warning string
+	if clearPolicy && m.cfg.WarmPolicies.Cold(hash) {
+		if err := m.cfg.WarmPolicies.set(hash, false, nil); err != nil {
+			m.cfg.Logger.Warn("cannot clear the warm policy of the last removed stub", "hash", hash, "err", err)
+			warning = fmt.Sprintf("removed the last stub of %s but could not clear its warm policy; retry with warm_policy normal at POST /api/library/policy", hash)
+		}
+	}
+	return m.dropTorrent(ctx, hash), warning
 }
 
 // pickFileForEpisode prefers the file whose name carries the requested episode number;
@@ -1336,6 +1470,26 @@ func (m *Manager) findByHash(kind, hash string) ([]AddedFile, error) {
 	return out, err
 }
 
+// walkStubPaths visits a missing root as an empty library and skips children
+// removed during the walk. Other failures leave the walk incomplete.
+func walkStubPaths(dir string, visit func(string, fs.FileInfo) error) error {
+	if dir == "" {
+		return nil
+	}
+	return filepath.Walk(dir, func(path string, info fs.FileInfo, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.IsDir() || !strings.HasSuffix(strings.ToLower(path), ".mkv") {
+			return nil
+		}
+		return visit(path, info)
+	})
+}
+
 // scanByHash is findByHash that also returns the stubs it could not read (an I/O error
 // or unparseable content), which are neither matches nor known not to match. Only the
 // "is this torrent still used" check needs them; a stub that reads fine and carries no
@@ -1349,17 +1503,12 @@ func (m *Manager) scanByHash(kind, hash string) (out []AddedFile, unreadable []s
 	// also what a base32 request means.
 	hash = canonicalHashKey(hash)
 	skipped, firstSkipped := 0, ""
-	err = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			// A directory we cannot read would silently shrink the answer, and a
-			// missing stub here means a duplicate add.
-			return err
-		}
-		if info.IsDir() || !strings.HasSuffix(strings.ToLower(path), ".mkv") {
+	err = walkStubPaths(dir, func(path string, _ fs.FileInfo) error {
+		st, rerr := readStub(path)
+		if errors.Is(rerr, fs.ErrNotExist) {
 			return nil
 		}
-		st, rerr := readStub(path)
-		if rerr != nil && !errors.Is(rerr, fs.ErrNotExist) { // a stub that vanished uses nothing
+		if rerr != nil {
 			unreadable = append(unreadable, path)
 		}
 		if st.Hash == "" {
@@ -1382,7 +1531,7 @@ func (m *Manager) scanByHash(kind, hash string) (out []AddedFile, unreadable []s
 	if skipped > 0 {
 		m.cfg.Logger.Warn(fmt.Sprintf("[LibraryAPI] WARNING: skipped %d stub(s) under %s with no readable hash (first: %s)", skipped, dir, firstSkipped), "skipped", skipped, "dir", dir, "first_skipped", firstSkipped)
 	}
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil {
 		return nil, nil, errf(http.StatusInternalServerError, "cannot read %s: %v", dir, err)
 	}
 	return out, unreadable, nil
@@ -1397,6 +1546,7 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*RemoveRespons
 		return nil, errf(http.StatusBadRequest, "unknown type %q: use movie or tv", req.Type)
 	}
 	var targets []string
+	var hash string
 
 	switch {
 	case req.Path != "":
@@ -1405,19 +1555,26 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*RemoveRespons
 			return nil, err
 		}
 		targets = []string{path}
+		st, _ := readStub(path)
+		hash = st.Hash
+		if hash != "" {
+			defer m.lockHash(hash)()
+			defer m.removalLocks.Lock(hash)()
+		}
 	case req.Hash != "":
-		hash := strings.ToLower(strings.TrimSpace(req.Hash))
+		hash = strings.ToLower(strings.TrimSpace(req.Hash))
 		if !reInfoHash.MatchString(hash) {
 			return nil, errf(http.StatusBadRequest, "malformed info hash %q", hash)
 		}
-		for _, kind := range []string{"movie", "tv"} {
-			found, err := m.findByHash(kind, hash)
-			if err != nil {
-				return nil, err
-			}
-			for _, f := range found {
-				targets = append(targets, f.Path)
-			}
+		hash = canonicalHashKey(hash)
+		defer m.lockHash(hash)()
+		defer m.removalLocks.Lock(hash)()
+		found, err := m.filedRelease(hash)
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range found {
+			targets = append(targets, f.Path)
 		}
 		if len(targets) == 0 {
 			return nil, errf(http.StatusNotFound, "no stub carries hash %s", hash)
@@ -1428,18 +1585,17 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*RemoveRespons
 
 	resp := &RemoveResponse{Removed: []string{}}
 	var failed []string
-	hashes := map[string]bool{}
 	for _, path := range targets {
 		st, _ := readStub(path)
-		hash := st.Hash
+		if st.Hash != hash && st.Hash != "" {
+			return nil, errf(http.StatusConflict, "the release at the requested path changed during removal")
+		}
 		if err := m.deleteStub(ctx, path); err != nil {
 			m.cfg.Logger.Warn(fmt.Sprintf("[LibraryAPI] WARNING: cannot delete %s: %v", path, err), "path", path, "err", err)
 			failed = append(failed, path)
 			continue
 		}
-		if hash != "" {
-			hashes[hash] = true
-		}
+		m.cfg.WarmPolicies.forgetFile(hash, path)
 		if req.Blacklist {
 			if w := m.blacklist(path, hash); w != "" {
 				m.cfg.Logger.Warn(fmt.Sprintf("[LibraryAPI] WARNING: %s", w), "w", w)
@@ -1451,8 +1607,10 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*RemoveRespons
 	}
 
 	// Only now, with the stubs gone, is it safe to decide which torrents nobody needs.
-	for hash := range hashes {
-		m.dropTorrentIfUnused(ctx, hash)
+	if hash != "" && len(resp.Removed) > 0 {
+		if _, warning := m.dropTorrentIfUnusedLocked(ctx, hash, true); warning != "" {
+			resp.Warnings = append(resp.Warnings, warning)
+		}
 	}
 
 	for _, path := range resp.Removed {
@@ -1484,16 +1642,39 @@ func (m *Manager) forgetEpisode(path string) {
 	if m.cfg.Registry == nil {
 		return
 	}
-	entries, err := m.cfg.Registry.EpisodesByFilePath(path)
-	if err != nil {
-		m.cfg.Logger.Warn(fmt.Sprintf("[LibraryAPI] WARNING: registry lookup for %s: %v", path, err), "path", path, "err", err)
-		return
+	if err := m.cfg.Registry.DeleteEpisodesByFilePath(path); err != nil {
+		m.cfg.Logger.Warn("cannot unregister the removed stub", "path", path, "err", err)
 	}
-	for _, e := range entries {
-		if err := m.cfg.Registry.DeleteEpisode(e.EpisodeKey); err != nil {
-			m.cfg.Logger.Warn(fmt.Sprintf("[LibraryAPI] WARNING: cannot unregister %s: %v", e.EpisodeKey, err), "episode_key", e.EpisodeKey, "err", err)
+}
+
+// episodeBeforeWrite distinguishes an already-stubless row from a previous
+// stub a concurrent removal might delete before rollback.
+func (m *Manager) episodeBeforeWrite(key, path string) (*metadb.EpisodeEntry, bool, error) {
+	entry, _, err := m.cfg.Registry.GetEpisode(key)
+	if err != nil || entry == nil || entry.FilePath == "" || entry.FilePath == path {
+		return entry, false, err
+	}
+	defer m.removalLocks.Lock(canonicalHashKey(entry.Hash))()
+	if _, err := os.Lstat(entry.FilePath); !errors.Is(err, fs.ErrNotExist) {
+		return entry, true, err
+	}
+	// If removal won the lock after the first read, its conditional delete
+	// has completed. Only restore an orphaned row if it actually remains.
+	entry, _, err = m.cfg.Registry.GetEpisode(key)
+	return entry, false, err
+}
+
+func (m *Manager) restoreEpisode(key string, entry metadb.EpisodeEntry, hadOtherStub bool) error {
+	if hadOtherStub {
+		hash := canonicalHashKey(entry.Hash)
+		defer m.removalLocks.Lock(hash)()
+		st, err := readStub(entry.FilePath)
+		if errors.Is(err, fs.ErrNotExist) || (st.Hash != "" && st.Hash != hash) {
+			// Its removal must survive this replacement's rollback.
+			return m.cfg.Registry.DeleteEpisode(key)
 		}
 	}
+	return m.cfg.Registry.UpsertEpisode(key, entry)
 }
 
 // resolveInsideMediaDirs accepts an absolute path, a path relative to a media
@@ -1627,20 +1808,18 @@ func (m *Manager) List(kind string) ([]Item, error) {
 		linked = m.cfg.Linked()
 	}
 	unlinked := 0
-	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if info.IsDir() || !strings.HasSuffix(strings.ToLower(path), ".mkv") {
+	err := walkStubPaths(dir, func(path string, info fs.FileInfo) error {
+		st, rerr := readStub(path)
+		if errors.Is(rerr, fs.ErrNotExist) {
 			return nil
 		}
-		st, _ := readStub(path)
 		season, episode := ParseSeasonEpisode(filepath.Base(path))
 		it := Item{
 			Path: path, FusePath: m.fusePath(path), Size: st.Size, Hash: st.Hash,
 			IMDB: st.IMDB, FileIndex: st.FileIndex, Season: season, Episode: episode,
 			ModTime: info.ModTime(),
 		}
+		it.WarmPolicy = m.cfg.WarmPolicies.policy(st.Hash)
 		if linked != nil {
 			_, ok := linked[filepath.Base(path)]
 			it.Linked = &ok
@@ -1651,7 +1830,7 @@ func (m *Manager) List(kind string) ([]Item, error) {
 		items = append(items, it)
 		return nil
 	})
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil {
 		return nil, errf(http.StatusInternalServerError, "cannot read %s: %v", dir, err)
 	}
 	if linked != nil {
@@ -1692,12 +1871,15 @@ func stubIndex(path string) int {
 // read or is JSON that does not parse: such a stub is unknown, which is not the same as
 // a stub that reads fine and links to no hash (a nil error with an empty Hash).
 func readStub(path string) (stub, error) {
-	data, err := os.ReadFile(path)
+	data, _, err := vfs.ReadStubBytes(path)
 	if err != nil {
 		return stub{}, err
 	}
-	content := strings.TrimSpace(string(data))
+	return parseStub(data)
+}
 
+func parseStub(data []byte) (stub, error) {
+	content := strings.TrimSpace(string(data))
 	url := ""
 	out := stub{}
 	if strings.HasPrefix(content, "{") {

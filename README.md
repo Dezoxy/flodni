@@ -250,7 +250,7 @@ also holds `read`).
 | `webhook` | The two play webhooks (`POST`), the only routes that take `?token=`. |
 | `metrics` | `GET /metrics*` on the control port. |
 | `read` | Health detail, the startup report, sessions, the library list, file and audit. |
-| `library` | Library add, remove, confirm and inspect. |
+| `library` | Library add, remove, confirm, inspect and release warm policy. |
 | `scrape` | `POST /api/torrents/scrape` and its status. |
 | `engine` | The control port's library probe and the engine's torrent list, active and get, settings get, cache and streaming routes. `/stream` plays or reports a hash the engine already holds and never adds by link. |
 | `upload` | `POST /torrent/upload`, which adds a torrent. |
@@ -2316,8 +2316,8 @@ every replacement by the slowest episode of the pack.
 ## Listing stubs
 
 `GET /api/library/list` (control port, `type=movies` or `type=tv`) reports each
-stub with `path`, `fuse_path`, `size`, `hash`, `imdb`, `file_index`, `season` and
-`episode`, and `linked`:
+stub with `path`, `fuse_path`, `size`, `hash`, `imdb`, `file_index`, `season`,
+`episode`, [`warm_policy`](#cold-releases) and `linked`.
 
 | `linked` | Meaning |
 |---|---|
@@ -2364,13 +2364,13 @@ again, which writes the stub from the engine's current list.
 
 ## File lifecycle API
 
-Four additions to the library routes on the control port, decided in
-[ADR 3](docs/architecture/decisions/0003-file-lifecycle-api.md). They ride on
-the existing `api_token` bearer gate; `remove`, `list`, `inspect` and `audit`
-are unchanged.
+The library routes on the control port use the existing authentication gate.
+[ADR 3](docs/architecture/decisions/0003-file-lifecycle-api.md) covers the
+file lifecycle. [ADR 9](docs/architecture/decisions/0009-cold-releases.md)
+adds a [per-release warm policy](#cold-releases).
 
-**A request with none of the new fields behaves as it did.** An add without
-`replace` or `dry_run` returns the same body as v0.1.0: `hash`, `title`,
+**Existing clients keep their defaults.** A legacy add of a normal release
+without `replace` or `dry_run` keeps the v0.1.0 body with `hash`, `title`,
 `type`, `files`, `already_present`, nothing else (a golden test pins it).
 
 ### Replace policy
@@ -2404,12 +2404,13 @@ A request that names `replace` or `dry_run` also gets:
 | `replaced` | The stubs this add replaced (or, in a dry run, would): `path`, `hash`, `file_index`. Omitted when empty. |
 | `skipped` | Episodes the policy refused: `season`, `episode`, `reason`. Omitted when empty. |
 
-**`files` lists only what this request wrote** (for `already_present`, what was
-already there, as before): callers link every entry that has a `fuse_path`. A
-refused episode is in `skipped`, never in `files`; a `kept` answer is 200 with
-`"files": []`; a pack with every episode refused is the same. An empty `files`
-means nothing was filed by this request. Status is 201 only when something was
-written; `already_present`, `kept` and a dry run are 200.
+`files` lists what this request wrote or, for `already_present`, what was
+already there. A [pack retry](#file-a-large-tv-pack) also includes matching
+entries from the previous attempt. Callers can link each `fuse_path` once.
+A refused episode is in `skipped`, never in `files`. A `kept` answer is 200
+with `"files": []`, including a pack with every episode refused. Status is
+201 only when something was written. An unchanged retry, `kept` and a dry
+run are 200.
 
 ### Dry run
 
@@ -2425,12 +2426,11 @@ because its episodes are known only from the torrent's file list.
 
 ### State of a file
 
-`GET /api/library/file?hash=&file_index=` reads one file. It is a projection of
-records that exist (the stub, the registry row, the daemon's file state); there
-is no new store.
+`GET /api/library/file?hash=&file_index=` reads one file. It combines the
+stub, the registry row, the release policy and the daemon's file state.
 
 ```json
-{"hash": "...", "file_index": 3, "state": "played",
+{"hash": "...", "file_index": 3, "state": "played", "warm_policy": "normal",
  "stub": {"path": "...", "fuse_path": "...", "size": 1234, "type": "tv",
           "season": 1, "episode": 2},
  "registry": {"episode_key": "...", "quality_score": 42, "source": "api"},
@@ -2509,11 +2509,186 @@ change `api_token` (403), so confirm stays 403 until the service is started
 with a token. Other settings still save on an open port, so set `api_token`
 before exposing it.
 
+## Cold releases
+
+**Implemented, opt-in.** Choose `cold` when filing a release that should
+stay available without background downloads. The choice covers every file
+of one full info hash, even across seasons or multiple calls. A new hash
+defaults to `normal`. Specify the policy again on each replacement hash.
+Omitting the field leaves an existing choice alone.
+An add returns `warm_policy` when you supply either new field or the release
+is cold. List and file responses always include it.
+
+### File a large TV pack
+
+Send JSON to `POST /api/library/add` with the usual library credentials.
+This example assumes the engine already has the release's metadata.
+Substitute its full hash and the season that matches your catalogue.
+
+```json
+{
+  "type": "tv",
+  "title": "Example Series",
+  "season": 1,
+  "hash": "0123456789abcdef0123456789abcdef01234567",
+  "warm_policy": "cold",
+  "episode_numbering": "absolute",
+  "replace": "never"
+}
+```
+
+- `replace: "never"` keeps episodes already held from another release.
+  Normal replacement rules still apply if you choose to replace them,
+  including the [sample read](#replacing-a-release).
+- `episode_numbering: "absolute"` is independent of warming. Use it only
+  for a TV pack whose filenames carry explicit episode tokens such as
+  `Example Series EP5228.mkv`. That file becomes `S01E5228` here. Use one
+  standalone `EP` token with a positive number of up to six digits. Files
+  without a single usable token are ignored. The engine's `file_index`
+  still selects the bytes. Omit the option for
+  conventional season packs. Check the returned episode numbers, file
+  count and skipped entries before linking the files into a media library.
+  An absolute number alone cannot tell Flodni the aired season and episode.
+  Check the show's [Plex episode order](https://support.plex.tv/articles/naming-and-organizing-your-tv-show-files/)
+  and the media manager's order before exposing thousands of files.
+- The JSON body limit is 1 MiB. Base64 leaves less than 768 KiB for
+  `torrent_file`. For larger metadata, upload the original file to the
+  engine's `POST /torrent/upload` first (multipart fields `file` and
+  `save=true`, 32 MiB total body limit, `upload` scope). Check the returned
+  hash against the expected hash before adding it. Stop on failure. Keep
+  private metadata and tracker credentials out of logs and stubs.
+- The call is synchronous. Budget for metadata acquisition, local writes
+  and a JSON response with paths for each episode. Flodni's control server
+  has a 600 s write timeout. A client or proxy can give up earlier.
+  A timeout leaves the outcome unknown. Check `GET /api/library/list?type=tv`
+  and retry the same pack request to complete missing work. Each stub is
+  written atomically. The filesystem and SQLite share no transaction.
+  After a crash during replacement, check for old paths before removing
+  anything. Keep existing working files until the new ones are verified.
+
+Cold packs and packs that specify either new option skip intact stubs and
+registry rows on retry. Only newly written stubs trigger the add hook.
+Repeated requests still ask the engine for metadata. Import, the response,
+startup inventory and directory walks all scale with file count. A change
+of policy takes one database write and leaves the stubs alone.
+
+Keep the source directories for regular stub files. The library reads at
+most 64 KiB of stub content and rejects larger files, symlinks and special
+files as stubs. Media library symlinks into the FUSE mount still work. An
+unreadable stub can prevent cleanup of a release because it might still
+refer to that hash.
+
+**Simulated.** `TestColdAbsolutePackSQLiteRoundTrip` uses a fake engine,
+real SQLite and 5,228 temporary stubs. In one Linux container run without
+the race detector the first request took 4.39 s, the unchanged retry 0.23 s.
+Go allocated about 69 MB cumulatively during the first request, including
+the test client decoding the response. Peak memory was unmeasured. Add
+and list responses were about 1.25 and 1.69 MB respectively. Paths,
+storage speed and metadata acquisition affect these figures. The test
+fetches no media.
+
+### Change policy without filing again
+
+Send `POST /api/library/policy` with the `library` scope in scoped mode.
+
+```json
+{"hash":"0123456789abcdef0123456789abcdef01234567","warm_policy":"cold"}
+```
+
+The response echoes the canonical hash and policy. Repeat with `normal`
+to restore eligibility under the configured catch-up scope and pace.
+Changing policy does not replay the add, flush windows, change playback
+marks or request another media scan. It stops new automatic requests.
+Piece requests already issued to the engine under the previous policy
+can still transfer data later. Clearing shared piece priorities could
+interrupt a player reading the same release.
+Existing open handles keep their read mode until reopened.
+Invalid inputs return 400, an unknown hash returns 404 and unavailable
+policy storage returns 503. Use this route for an existing release. An add
+that conflicts with its existing policy returns 409. A crash after saving
+the policy but before filing the first stub can leave a cold override.
+Retry the original add to keep it or send `normal` to clear that override.
+
+Cold files skip warm on add, retries, catch-up, re-warming after eviction
+and automatic tail completion. Playing a cold episode cannot trigger a
+next-episode fill. A normal episode cannot warm a cold successor either.
+Use `warm_policy` on library list and file responses to filter external
+work. Cache occupancy and actual read failures still count. A cached file
+can be cold by policy and a normal file can have an empty cache.
+`flodni_warm_policy_cold_files` counts distinct hash and file index pairs.
+`flodni_warm_policy_skipped_total` counts skipped work by trigger. Use
+`flodni_warm_catchup_files` for the backlog. `flodni_readability_torrents`
+still describes actual swarm evidence, so a never-read cold release is
+expected there. Explicit tracker scrapes and metadata acquisition remain
+independent of window warming.
+
+### What a scan can still read
+
+Listing, stat and opening a cold file do not need a swarm read. The first
+data read can wake the torrent. Even with `pump_on_open` enabled, a cold
+handle defers read-ahead until a play event or sustained sequential reads
+indicate playback. A probe can use existing SSD windows. On a miss Flodni
+requests the needed range without starting a background verification
+or SSD fill for the probe. Repeating the same probe after the in-memory
+cache has gone can therefore cost another swarm read.
+
+A reader can still request arbitrary offsets, and the
+kernel and piece verification can require more bytes than a probe asked
+for. A long analysis can look like playback. The configured subtitle
+filter may need additional Matroska metadata on first read. Playback can
+populate the SSD cache and cause normal quota eviction. First play can
+take longer while the engine finds peers.
+
+- **Plex.** Flodni keeps the coalesced library refresh so new episodes can
+  appear. [Analysis](https://support.plex.tv/articles/200289336-analyze-media/)
+  can read the content. For a large collection, first expose a few
+  representative links, verify identification and playback, then publish
+  links in batches. A separate library lets you turn off
+  [preview thumbnails and intro detection](https://support.plex.tv/articles/advanced-setting-plex-tv-series-agent/)
+  for just that collection. [Credits detection](https://support.plex.tv/articles/credits-detection/)
+  can also be disabled for an individual show. Avoid bulk Analyze jobs.
+- **Sonarr and import bridges.** Prefer linking the returned `fuse_path`
+  over copying the mounted bytes. A symlink still forwards real reads.
+  Sonarr can check [samples on import](https://github.com/Sonarr/Sonarr/blob/develop/src/NzbDrone.Core/MediaFiles/EpisodeImport/ImportDecisionMaker.cs)
+  and [media information on rescan](https://github.com/Sonarr/Sonarr/blob/develop/src/NzbDrone.Core/MediaFiles/MediaInfo/UpdateMediaInfoService.cs).
+  Check that the importer sends both options when needed. A bridge that
+  omits them uses the existing defaults on the first add.
+- **Probes and repairs.** Exclude cold hashes from scheduled validation,
+  hashing, subtitle extraction and explicit library probes. Where a probe
+  is necessary, prefer one file and only the fields needed.
+  [ffprobe](https://ffmpeg.org/ffprobe.html) can seek or read to EOF when
+  counting frames or packets. A smaller probe size can miss streams and
+  does not cap total I/O. Inspect `/api/sessions` and unconfirmed read
+  metrics before expanding a batch. A process name or a missing webhook
+  cannot reliably distinguish a scan from a player.
+
+### Migration and rollback
+
+State database schema 17 adds a cold-release table and an index for finding
+episode rows by path. Existing releases need no backfill or config changes.
+SQLite uses a full sync for the policy write before the first stub becomes
+visible. Other writes keep their configured sync mode.
+Keep the database with the stubs across restarts. Explicitly disabling it
+restores the original defaults and prevents policy writes. If the enabled
+store fails to load, Flodni logs a warning and suspends automatic warming
+because it cannot identify cold releases. Restore the store before relying
+on the policy shown by the API or the cold read mode.
+
+Removing one episode preserves the choice for its siblings.
+Removing the last stub clears the override when Flodni can establish that
+no other stub uses it. Check removal `warnings` for policy write failures.
+After restoring database writes, retry the policy change to `normal` to
+clear a leftover override. To undo a policy on a filed release, set it to
+`normal`. Older binaries ignore cold overrides and can start warming the
+pack. Before a binary downgrade, plan for that traffic or pause background
+warming until a policy-aware version is running again. No schema downgrade
+or cache purge is needed.
+
 ## Warm on add
 
 **Experimental, off by default.** With `warm_on_add` set (and `warmup_dir`
-set, see below), Flodni completes the head and tail windows of each file the
-library API files (`POST /api/library/add`), in the background, so the first
+set, see below), Flodni completes head and tail windows for new files with
+the normal policy (`POST /api/library/add`) in the background, so the first
 play starts from the SSD instead of waiting for the swarm. It is implemented
 and tested against fakes and, for one title, end to end: `make e2e` adds a
 fixture with the switch on, waits for the fill, stops the seeder and reads both
@@ -2526,7 +2701,7 @@ closed torrent and reports the engine's state for it before the pass).
   window is page-aligned: its start is rounded down to a 4 KiB boundary, so it
   is up to 4095 bytes longer, and a read of exactly the last N MiB of a file
   stays inside it) from the
-  swarm for every file of every title added, played or not. A private tracker
+  swarm for each added file with normal policy, played or not. A private tracker
   may count that download against the account; that is why it is off by
   default. A pack added episode by episode warms each episode. Catch-up (below)
   does the same for the titles already in the library, until the cache is full
@@ -2615,9 +2790,11 @@ closed torrent and reports the engine's state for it before the pass).
   starts one interval after the daemon starts (3 minutes at the default
   pace), then a pass starts 6 hours after the previous one ended, from a fresh
   walk of the stubs; two passes never run at once.
-  - **Pace.** `warm_catchup_per_hour` (default 20) is the files started per
-    hour, read on each feed, so a change in the control panel applies to a
-    running pass. `0` turns catch-up and its day-scale retries off; a negative
+  - **Pace.** `warm_catchup_per_hour` (default 20) paces feeds by file count.
+    A pack can start many files together and delay the next title by that
+    many intervals. Consider this before switching a large pack to normal.
+    Each feed reads the setting again, so a control panel change applies to
+    a running pass. `0` turns catch-up and day-scale retries off. A negative
     value is logged and replaced by 20. A pace raised from 0, or `warm_on_add`
     switched on, takes effect at the next pass: up to 6 hours later, or at a
     restart. A pass feeds one title at a time while the warmer is idle.
@@ -2653,7 +2830,9 @@ closed torrent and reports the engine's state for it before the pass).
     and reads a swarm that already failed or a cache that was full, so
     there is nothing to hurry; at 6 an hour the first pass starts 10 minutes
     after the daemon starts. The default 20 is sized for walking a backlog.
-  - **Which files.** A file is skipped when both windows are complete on disk
+  - **Which files.** A [cold release](#cold-releases) skips both scopes,
+    including re-warming, and contributes nothing to the backlog.
+    A file is skipped when both windows are complete on disk
     (the disk decides, not the record; a record without `cache: cached` is
     written, with no wake). It is not warmed when its `cache` is `evicted`,
     or it carries an eviction mark or time, including a file evicted before
@@ -2745,7 +2924,7 @@ closed torrent and reports the engine's state for it before the pass).
   counted. `flodni_warm_catchup_scope{scope}` says which scope the last pass
   ran.
 - **Limits.** The queue and the retries are in memory. The eviction time is
-  kept in whole seconds. Without the state database the add warmer still fills,
+  kept in whole seconds. With the state database disabled the warmer fills,
   evicts nothing, and its records stay in memory and are not served; catch-up
   does not run. A wake that fails for a passing reason (the engine busy) also
   skips the title; catch-up feeds it again in a later pass, once its 20 hours
@@ -2767,6 +2946,7 @@ it off nothing is listed, queued or counted.
   season, else the first of the next season, by the season and episode in the
   stub names. The show is the stub's show directory. A file that is not a
   library episode (a movie) does nothing and counts nothing.
+  Both the playing episode and the next must allow automatic warming.
 - **One at a time.** At most one next-episode fill is in flight per playing
   show; a second confirmed play of the show meanwhile counts `in_flight`. The
   fills run on their own worker, one after another, and a playback does not
@@ -2862,7 +3042,9 @@ file. The ids are the engine's own (the list saved with the torrent's record
 and `Status()` serve the same ids): not the order of the metainfo and not a
 sort of the paths. An open compares the stub with that list by one rule: the
 stub's index wins when the engine's file there has the stub's length; else the
-file of that length (by name if several); else the open fails with `EIO`.
+file of that length (by name if several), or the open fails with `EIO`.
+[Cold releases](#cold-releases) make this check at the first data read
+instead, so a stale stub can open and fail on that read.
 
 - **The counter.** `flodni_stub_index_mismatch_total` counts the paths whose
   stub index differs from the file an open resolved, or names no file of the
@@ -3043,6 +3225,8 @@ scraper on the same host or Docker network.
 | `flodni_warm_next_episode_total` | counter | `outcome` | Confirmed plays of a library episode seen with `warm_next_episode` on: `queued`, `no_next`, `same_torrent`, `no_room`, `already_warm`, `in_flight`, `error`; every value present from 0. See "Warm the next episode". |
 | `flodni_warm_fill_bytes_total` | counter | `trigger`, `window` | Bytes warm on add and catch-up wrote, `window` `head` or `tail`, also by fills that did not finish. |
 | `flodni_warm_cache_failures_total` | counter | `reason` | Warm on add and catch-up attempts that lost a window or could not write it: `lost` or `write_failed`. |
+| `flodni_warm_policy_cold_files` | gauge | none | Distinct filed files with the cold release policy, including those cached by reads. |
+| `flodni_warm_policy_skipped_total` | counter | `trigger` | Automatic warming skipped for cold content, by `add`, `catchup`, `next` or `tail`. A file can be skipped on more than one pass. |
 | `flodni_warm_queue_files` | gauge | none | Files waiting for warm on add or catch-up. |
 | `flodni_warm_paused` | gauge | none | 1 while warm on add and catch-up are paused for a playback. |
 | `flodni_warm_catchup_files` | gauge | `state` | Library files catch-up has not warmed, as of the last pass: `pending`, `retry_wait`, `gave_up`, `evicted`, `not_stored`, `out_of_scope`, `left_no_room`; every state present from 0. See "Warm on add". |

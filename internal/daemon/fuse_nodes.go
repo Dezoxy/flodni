@@ -467,6 +467,10 @@ func forceCloseVirtualFile(fullPath string) {
 	app.activeHandles.Range(func(key, value interface{}) bool {
 		h := key.(*MkvHandle)
 		if h.path == fullPath {
+			if h.cold != nil {
+				h.cold.cancel()
+				h.cold.unregister()
+			}
 			h.cancelSubtitleView()
 			h.mu.Lock()
 			reader := h.nativeReader
@@ -603,6 +607,11 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 	if gc().LogLevel == "DEBUG" {
 		logger.Info(fmt.Sprintf("=== OPEN VIRTUAL === path=%s", n.vMeta.Path), "path", n.vMeta.Path)
 	}
+	hashStr, urlFileIdx := vfs.ExtractHashAndIndex(n.vMeta.URL)
+	if hashStr != "" && coldRelease(hashStr) {
+		return n.openCold(ctx, hashStr, urlFileIdx)
+	}
+
 	// PROACTIVE CLEANUP TRIGGER (V246): must be sync before any Read() can arrive.
 	raCache.SwitchContext(n.vMeta.Path)
 
@@ -613,8 +622,6 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 	if oldTimer, ok := app.priorityTimers.LoadAndDelete(n.vMeta.Path); ok {
 		oldTimer.(*time.Timer).Stop()
 	}
-
-	hashStr, urlFileIdx := vfs.ExtractHashAndIndex(n.vMeta.URL)
 
 	// headReady: the warm path (async Wake, direct ID injection, instant start) needs the
 	// head warmup file only. tailReady is not a gate; it feeds the [TTFF] line.
@@ -722,6 +729,7 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 			state.mu.Lock()
 			state.OpenedAt = time.Now()
 			state.IsStopped = false
+			state.coldStub = nil
 
 			// Restore priority only if webhook confirmed recently (<30m) to avoid zombie torrents.
 			recentlyConfirmed := !state.ConfirmedAt.IsZero() && time.Since(state.ConfirmedAt) < 30*time.Minute
@@ -802,6 +810,48 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 	}
 
 	return h, storeOpenHandle(h), 0
+}
+
+func (n *VirtualMkvNode) openCold(ctx context.Context, hash string, index int) (fs.FileHandle, uint32, syscall.Errno) {
+	if ctx.Err() != nil {
+		return nil, 0, syscall.EINTR
+	}
+	m := n.vMeta
+	stub := &coldStub{path: m.Path, url: m.URL, hash: hash, size: m.Size, index: index}
+	now := time.Now()
+	wake := n.wake
+	if wake == nil && nativeBridge != nil {
+		wake = nativeBridge.Wake
+	}
+	h := &MkvHandle{
+		url: m.URL, path: m.Path, size: m.Size, magnet: "magnet:?xt=urn:btih:" + hash, wake: wake,
+		openedAt: now, lastTime: now, lastActivityTime: now, lastOff: -1, usesWarmup: true,
+		cold: newColdScan(stub),
+	}
+	if n.subtitleMount != nil {
+		h.subtitleView = newSubtitleView(n.subtitleMount)
+	}
+	state := &PlaybackState{Path: m.Path, Hash: hash, ImdbID: m.ImdbID, OpenedAt: now, coldStub: stub}
+	val, loaded := app.playbackRegistry.LoadOrStore(m.Path, state)
+	if loaded {
+		prior := val.(*PlaybackState)
+		prior.mu.Lock()
+		if prior.Hash != hash || (prior.coldStub != nil && *prior.coldStub != *stub) {
+			app.playbackRegistry.CompareAndSwap(m.Path, prior, state)
+		} else {
+			prior.OpenedAt = now
+			prior.IsStopped = false
+			prior.coldStub = stub
+			prior.coldConfirmed = prior.coldConfirmed || prior.IsHealthy
+		}
+		prior.mu.Unlock()
+	}
+	if caller, ok := fuse.FromContext(ctx); ok {
+		h.cold.pid, h.cold.uid = caller.Pid, caller.Uid
+	}
+	open := h.cold.register()
+	app.activeHandles.Store(h, true)
+	return h, openFlags(open), 0
 }
 
 // openFlags decides the FUSE open flags (Dezoxy fork). Without FOPEN_KEEP_CACHE the

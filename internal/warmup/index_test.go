@@ -2,6 +2,7 @@ package warmup
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -314,5 +315,57 @@ func TestLegacyModeWritesUnverifiedBytesToday(t *testing.T) {
 	}
 	if refetches.Load() != 0 {
 		t.Fatalf("legacy mode fetched %d times", refetches.Load())
+	}
+}
+
+func TestColdPolicySkipsNewQueuedAndRunningTailFills(t *testing.T) {
+	d := indexCache(t, t.TempDir())
+	oldPoll, oldRequest := verifyPollInterval, RequestPieces
+	defer func() { verifyPollInterval, RequestPieces = oldPoll, oldRequest }()
+	verifyPollInterval = 5 * time.Millisecond
+	running, stopRunning := context.WithCancel(context.Background())
+	queued, stopQueued := context.WithCancel(context.Background())
+	cold, stopCold := context.WithCancel(context.Background())
+	stopCold()
+	d.tailContext = func(hash string) context.Context {
+		switch hash {
+		case "running":
+			return running
+		case "queued":
+			return queued
+		case "cold":
+			return cold
+		default:
+			return context.Background()
+		}
+	}
+	const fileSize = 10 << 20
+	started := make(chan struct{})
+	var requests, fetches atomic.Int64
+	RequestPieces = func(hash string, _ int, _, _ int64) {
+		requests.Add(1)
+		if hash == "running" {
+			close(started)
+		}
+	}
+	RangeVerified = func(hash string, _ int, _, _ int64) bool { return hash == "normal" }
+	TailFetch = func(_ string, _ int, _ int64, buf []byte) (int, error) {
+		fetches.Add(1)
+		return len(buf), nil
+	}
+	d.EnsureTail("running", 1, fileSize)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first fill did not request pieces")
+	}
+	d.EnsureTail("queued", 1, fileSize)
+	d.EnsureTail("cold", 1, fileSize)
+	d.EnsureTail("normal", 1, fileSize)
+	stopQueued()
+	stopRunning()
+	waitFor(t, "normal tail fill", func() bool { return !d.tailFillRunning("normal", 1) })
+	if !d.TailReady("normal", 1) || requests.Load() != 2 || fetches.Load() != 1 {
+		t.Fatalf("normal ready=%v requests=%d fetches=%d", d.TailReady("normal", 1), requests.Load(), fetches.Load())
 	}
 }

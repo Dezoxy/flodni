@@ -51,6 +51,13 @@ func (d *DB) DeleteEpisode(key string) error {
 	return err
 }
 
+// DeleteEpisodesByFilePath unregisters only episodes that still use the
+// removed stub. A replacement can update the episode key concurrently.
+func (d *DB) DeleteEpisodesByFilePath(path string) error {
+	_, err := d.db.Exec("DELETE FROM tv_episodes WHERE file_path = ?", path)
+	return err
+}
+
 // AllEpisodes returns all episode entries.
 func (d *DB) AllEpisodes() ([]EpisodeEntry, error) {
 	rows, err := d.db.Query(

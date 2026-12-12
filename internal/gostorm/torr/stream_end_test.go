@@ -224,7 +224,7 @@ func (c streamCase) run(t *testing.T, d time.Duration) (reason int, took time.Du
 	}
 	before := StreamEndCounts()
 	begin := time.Now()
-	serveStream(httptest.NewRecorder(), req, "a.mkv", time.Unix(0, 0), d, c.bounded,
+	serveStream(httptest.NewRecorder(), req, "a.mkv", time.Unix(0, 0), d, c.bounded, false,
 		func(ctx context.Context) io.ReadSeeker {
 			_, absolute = ctx.Deadline()
 			return c.mk(ctx)
@@ -341,7 +341,7 @@ func TestIdleStreamClientGone(t *testing.T) {
 	time.AfterFunc(30*time.Millisecond, gone)
 	req := httptest.NewRequest(http.MethodGet, "/stream", nil).WithContext(parent)
 	before := StreamEndCounts()
-	serveStream(httptest.NewRecorder(), req, "a.mkv", time.Unix(0, 0), time.Hour, false,
+	serveStream(httptest.NewRecorder(), req, "a.mkv", time.Unix(0, 0), time.Hour, false, false,
 		func(ctx context.Context) io.ReadSeeker { return &trickleContent{ctx: ctx} })
 	after := StreamEndCounts()
 	if after[streamEndCancel]-before[streamEndCancel] != 1 || after[streamEndTimeout] != before[streamEndTimeout] {

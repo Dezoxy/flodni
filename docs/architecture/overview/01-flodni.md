@@ -30,12 +30,15 @@ library, the engine's stores and one configuration file.
 
 A read enters through the virtual filesystem. Head and index bytes come from
 the on-disk index cache; everything else comes from the torrent engine, which
-talks to the swarm. The library manager owns the stub files. When warm on add
-is switched on, the warmer fills the cache's windows for each newly filed file
-in the background, and a slow catch-up pass does the same for the files
-already in the library. Catch-up uses free cache space by default and can
-optionally evict windows of files with no recorded play. The control API is
-the only way in besides the mount. Its authenticated library probe asks
+talks to the swarm. The library manager owns the stubs and the per-release
+warm policy. With warming enabled, the warmer fills eligible files on add
+and a catch-up pass covers the existing library. Catch-up uses free cache
+space by default and can optionally evict windows of files with no recorded
+play. [Cold releases](../decisions/0009-cold-releases.md) skip automatic
+fills. They can still cache data during playback. A scan can read existing
+windows and request missing ranges from the engine.
+
+The control API is the only way in besides the mount. Its library probe asks
 the engine for a bounded range of an existing file without starting a
 mount session or preparing subtitles. The probe records evidence of
 swarm readability. The caller decides when to retry or replace a release.

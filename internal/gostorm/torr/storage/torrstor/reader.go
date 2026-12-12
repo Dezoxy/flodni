@@ -20,6 +20,7 @@ type Reader struct {
 	// rangeEnd is the exclusive end of the bounded HTTP range this reader serves, 0 when
 	// open-ended (the pump). Read-ahead never reaches past it (Dezoxy fork).
 	rangeEnd int64
+	raMu     sync.Mutex // serializes installing the fixed or range-clamped read-ahead
 	// bounded is set by SetBounded for a reader serving a bounded HTTP range, whether or not
 	// BoundedReadahead clamps it. Only the metrics read it (metrics.go).
 	bounded atomic.Bool
@@ -191,6 +192,8 @@ func (r *Reader) SetReadahead(length int64) {
 	if r.cache == nil {
 		return
 	}
+	r.raMu.Lock()
+	defer r.raMu.Unlock()
 	// V255: Removed V244 85% clamp — it reduced prefetch by ~13MB without benefit.
 	// Cache eviction is LRU-based and doesn't use readahead boundaries.
 	// Unbounded readahead growth is now prevented by maxDefaultReadahead cap in anacrolix fork.
@@ -198,7 +201,7 @@ func (r *Reader) SetReadahead(length int64) {
 	if !r.isUse {
 		return
 	}
-	if !BoundedReadahead {
+	if !BoundedReadahead && atomic.LoadInt64(&r.rangeEnd) == 0 {
 		r.Reader.SetReadahead(length)
 		return
 	}
@@ -220,7 +223,7 @@ var BoundedReadahead bool
 // SetBounded marks the reader as serving a bounded range ending at end (exclusive file
 // offset, 0 when unknown). The reader then no longer counts in the protected-window divisor and
 // protects only its own range, current offset to end (getOffsetRange). It never changes the
-// engine read-ahead (SetRangeEnd does, when BoundedReadahead is on). It marks once: a reader
+// engine read-ahead (SetRangeEnd does). It marks once: a reader
 // starts open-ended. Call it right after the reader is created, before it is closed.
 func (r *Reader) SetBounded(end int64) {
 	c := r.cache
@@ -293,7 +296,7 @@ func (r *Reader) inUse() bool {
 // scanner's 64 KB probe then fetches only the pieces it touches, not the read-ahead the
 // stats loop hands every reader. Call before the first read.
 func (r *Reader) SetRangeEnd(end int64) {
-	if end <= 0 || !BoundedReadahead {
+	if end <= 0 {
 		return
 	}
 	atomic.StoreInt64(&r.rangeEnd, end)

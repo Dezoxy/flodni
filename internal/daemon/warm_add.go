@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,13 +35,21 @@ var warnWarmOnAddNoDir sync.Once
 // index cache (warmup_dir) the windows are written to.
 func warmOnAddActive() bool {
 	c := gc()
-	return c != nil && c.WarmOnAdd && c.WarmupDir != ""
+	return c != nil && c.WarmOnAdd && c.WarmupDir != "" && !warmPolicyUnavailable.Load()
 }
 
-// onLibraryAdded is library.Config.OnAdded: it only enqueues.
+// onLibraryAdded is library.Config.OnAdded. A cold add clears stale removal
+// state so the release is eligible if the owner later selects normal policy.
 func onLibraryAdded(hash string, files []library.AddedFile) {
 	c := gc()
-	if c == nil || !c.WarmOnAdd {
+	if coldRelease(strings.ToLower(hash)) {
+		addWarmer.MarkAdded(hash)
+		if c != nil && c.WarmOnAdd {
+			countWarmPolicySkip(warmer.Trigger, len(files))
+		}
+		return
+	}
+	if c == nil || !c.WarmOnAdd || warmPolicyUnavailable.Load() {
 		return
 	}
 	if c.WarmupDir == "" {
@@ -61,6 +70,7 @@ func onLibraryAdded(hash string, files []library.AddedFile) {
 func onHashRemoved(w *warmer.Warmer, x *fileStateIndex) func(string) {
 	return func(hash string) {
 		w.Cancel(hash)
+		warmReleaseRemoved(hash)
 		x.ForgetHash(hash)
 	}
 }
@@ -68,7 +78,9 @@ func onHashRemoved(w *warmer.Warmer, x *fileStateIndex) func(string) {
 // addWarmerDeps wires the warmer to the package globals and the file index x.
 func addWarmerDeps(x *fileStateIndex, stop <-chan struct{}) warmer.Deps {
 	return warmer.Deps{
-		Enabled: warmOnAddActive,
+		Enabled:       warmOnAddActive,
+		WarmContext:   backgroundWarmContext,
+		PolicySkipped: countWarmPolicySkip,
 		CatchupEvictNeverPlayed: func() bool {
 			c := gc()
 			return c != nil && c.WarmCatchupEvictNeverPlayed

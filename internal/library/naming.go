@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"flodni/internal/atomicfile"
 )
@@ -220,6 +221,35 @@ func ParseSeasonEpisode(filename string) (int, int) {
 		}
 	}
 	return 0, 0
+}
+
+// Absolute numbering uses only an exact EP token in the video basename. The
+// six-digit limit keeps labels bounded. Multiple labels and numeric ranges do
+// not identify one episode.
+var reAbsoluteRange = regexp.MustCompile(`(?i)ep[0-9]+\s*[-–—]\s*[0-9]+(?:[._ \t()\[\]-]|$)`)
+
+func absoluteEpisode(filename string) int {
+	name := filepath.Base(filename)
+	name = strings.TrimSuffix(name, filepath.Ext(name))
+	if reAbsoluteRange.MatchString(name) {
+		return 0
+	}
+	found := 0
+	for token := range strings.FieldsFuncSeq(name, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("._-–—()[]", r)
+	}) {
+		if len(token) <= 2 || !strings.EqualFold(token[:2], "ep") || !isASCIIDigits(token[2:]) {
+			continue
+		}
+		if found > 0 || len(token) > 8 {
+			return 0
+		}
+		found, _ = strconv.Atoi(token[2:])
+		if found == 0 {
+			return 0
+		}
+	}
+	return found
 }
 
 // Dezoxy fork: scene packs number an episode 806 (season 8, episode 6), glue that number
