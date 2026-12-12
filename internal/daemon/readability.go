@@ -36,6 +36,7 @@ const (
 	// failSourceMount: a reader through the FUSE mount. The verdict comes from any
 	// mount session of sessionVerdictFloor or more, scanners included.
 	failSourceMount = "mount"
+	failSourceProbe = "probe"
 
 	// classifyTimeout bounds the engine calls made on a failing FUSE read's way out:
 	// Stats() takes an engine lock, and that read is already late.
@@ -54,6 +55,8 @@ var deadSwarmVerdicts = struct {
 	{failReasonNotActive, failSourceMount}:      0,
 	{failReasonUnknown, failSourceMount}:        0,
 	{failReasonMetainfoTimeout, failSourceWake}: 0,
+	{failReasonNoPeers, failSourceProbe}:        0,
+	{failReasonTimeout, failSourceProbe}:        0,
 }}
 
 // readabilityNow is the clock of the metainfo-timeout window; tests replace it.

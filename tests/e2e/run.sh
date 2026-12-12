@@ -129,6 +129,36 @@ health_body() {
     exec 3<>/dev/tcp/127.0.0.1/9080 && printf "GET /api/torrents/health HTTP/1.0\r\nHost: x\r\n${h}\r\n" >&3 && cat <&3' 2>/dev/null || true
 }
 
+# The authenticated index-cache fixture has one private torrent. Verify the
+# midpoint against the live seeder before any process reads through the mount.
+check_swarm_probe() {
+  local hash=$1 fuse_path=$2 request raw health metrics
+  request=$(printf '{"hash":"%s","fuse_path":"%s"}' "$hash" "$fuse_path")
+  raw=$(docker exec "$flodni" bash -c '
+    exec 3<>/dev/tcp/127.0.0.1/9080 &&
+      printf "POST /api/library/probe HTTP/1.0\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" "$FLODNI_API_TOKEN" "${#1}" "$1" >&3 &&
+      cat <&3' _ "$request") || return 1
+  if ! grep -Eq '^HTTP/1\.[01] 200 ' <<<"$raw" ||
+    ! grep -qF "\"hash\":\"$hash\"" <<<"$raw" ||
+    ! grep -qF '"outcome":"served"' <<<"$raw" ||
+    ! grep -qF '"reason":"verified"' <<<"$raw"; then
+    echo "FAIL (index-cache): unexpected swarm probe response $raw" >&2
+    return 1
+  fi
+  health=$(health_body)
+  if ! grep -qF "\"hash\":\"$hash\"" <<<"$health" ||
+    ! grep -Eq '"last_swarm_read_at":"[0-9]' <<<"$health"; then
+    echo "FAIL (index-cache): verified probe missing in health $health" >&2
+    return 1
+  fi
+  metrics=$(prom_body)
+  if ! awk '/^flodni_read_bytes_total\{/ { n++; bytes += $2 } END { exit !(n && !bytes) }' <<<"$metrics"; then
+    echo "FAIL (index-cache): expected zero mount reads after probing" >&2
+    return 1
+  fi
+  echo "ok (index-cache): swarm probe verified, health updated, no mount reads" >&2
+}
+
 # check_files_record: after the full read through the mount, the per-file record
 # (experimental `files` array) of the fixture is printed, not asserted: the mount path
 # records a file once the recorder has run, so poll up to 30 s for a non-empty array.
@@ -614,6 +644,8 @@ run_variant() {
   if [ "${E2E_KILL_SEEDER_AFTER_ADD:-}" = "1" ]; then
     echo "E2E_KILL_SEEDER_AFTER_ADD: killing $seeder" >&2
     docker kill "$seeder" >/dev/null
+  elif [ "$variant" = index-cache ]; then
+    check_swarm_probe "$(cat "$dir/out/hash")" "$fuse_path" || { dump_diagnostics; return 1; }
   fi
 
   check_no_warning "$variant" || return 1

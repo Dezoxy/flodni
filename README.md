@@ -252,7 +252,7 @@ also holds `read`).
 | `read` | Health detail, the startup report, sessions, the library list, file and audit. |
 | `library` | Library add, remove, confirm and inspect. |
 | `scrape` | `POST /api/torrents/scrape` and its status. |
-| `engine` | The engine's torrent list, active and get, settings get, cache and the streaming routes. `/stream` plays or reports a hash the engine already holds and never adds by link. |
+| `engine` | The control port's library probe and the engine's torrent list, active and get, settings get, cache and streaming routes. `/stream` plays or reports a hash the engine already holds and never adds by link. |
 | `upload` | `POST /torrent/upload`, which adds a torrent. |
 | `admin` | Everything above, plus config reads and writes, restart, warmup evict, the engine's settings set, torrent add and removal on the engine, shutdown, and `/stream` that adds. |
 
@@ -1282,12 +1282,12 @@ line below is the one log format that is).
 | Field | Meaning |
 |---|---|
 | `hash` | Full info hash, lower-case hex. Join it with `GET /api/library/list`. |
-| `consecutive_failures` | Sessions in a row that ended with a failed read and nothing served by the swarm. A session counts once, and only if it lasted 25 s. |
+| `consecutive_failures` | Consecutive failures from mount sessions, wakes or [swarm probes](#checking-swarm-readability). A failed mount session counts once, after 25 s with nothing served by the swarm. |
 | `first_failure_at` | Start of the current run of failures; `null` when the count is 0. |
 | `last_failure_at` | Last recorded failure; kept after a reset. |
 | `last_failure_reason` | `no_peers`, `timeout` (peers connected, the read gave up), `not_active` (the engine did not have the torrent running), `unknown` (the engine did not answer in time), `metainfo_timeout` (the metainfo did not arrive within a wake's 45 s wait, see below), `not_stored` (the engine refused to wake the torrent because it keeps no record of it; not a failed read, see below); `null` for older records. |
-| `last_failure_source` | `mount`: a reader through the FUSE mount. `wake`: a wake whose metainfo never arrived (an open through the mount, or a warm-up). |
-| `last_swarm_read_at` | Close time of the last session in which the swarm served a read, or the delivery time of a warm-on-add fill that completed a file's windows from the swarm; `null` if none was recorded. |
+| `last_failure_source` | `mount` for a FUSE reader, `wake` for a wake whose metainfo never arrived, or `probe` for a failed library probe. |
+| `last_swarm_read_at` | The latest recorded swarm read from a mount session, a verified library probe or a warm fill with delivery evidence. `null` if none was recorded. |
 
 `?failing=1` keeps torrents with at least one consecutive failure,
 `?min_failures=N` those with at least N.
@@ -1321,8 +1321,9 @@ line below is the one log format that is).
   a torrent closed during the wait is not recorded.
 - A cancelled read, a read Flodni refuses for the reader
   budget, and an open that fails before any read are not recorded either.
-- Times are UTC and are taken when the session closes, up to two minutes
-  after its last read.
+- Times are UTC. A mount session records its result when it closes, up to
+  two minutes after its last read. A probe records its own result before
+  it replies.
 - An entry goes when the last stub of its torrent is removed through the
   library API, replaced by an add, or deleted through the mount. A session
   still open on that torrent is closed first, by the usual close rules (a
@@ -2449,6 +2450,40 @@ files are not kept, their rows go with their torrent. The state reads three
 stores written at different times, so a file can be `added` a moment before it
 is `warm`.
 
+### Checking swarm readability
+
+`POST /api/library/probe` on the control port tests whether the swarm
+can supply data for a filed torrent. It requires the `engine` scope or
+the legacy bearer token. Without authentication configured it refuses
+the request. Send the full hash and relative `fuse_path` from the same
+entry of `GET /api/library/list`.
+
+```json
+{"hash":"0123456789abcdef0123456789abcdef01234567","fuse_path":"movies/Example.mkv"}
+```
+
+Flodni checks the stub against the hash and uses only the stored torrent.
+It reads up to 1 MiB near the middle of the file through the engine.
+The probe skips the mount and embedded subtitle processing. It starts no
+playback session and returns no media bytes. Check playback through the
+mount separately if you need to verify the view a player receives.
+
+The server admits up to three concurrent probes and one per torrent.
+It returns HTTP 429 when busy. Allow 75 seconds for the stored wake and
+read. A failed verdict requires 25 seconds waiting for data without
+progress. A completed check returns HTTP 200 with the hash, an `outcome`
+and a `reason`.
+
+| Outcome | Meaning |
+|---|---|
+| `served` | The range verified with fresh swarm delivery (`verified`). Clears the failure streak. |
+| `failed` | The engine recorded a stalled read with `no_peers` or `timeout`. The failure source is `probe`. |
+| `inconclusive` | No reliable verdict. Examples include an already cached range, partial progress, missing state or a cancelled request. |
+
+Treat a rejected request, transport error or unrecognised response as
+inconclusive. Back off before retrying. An inconclusive result provides
+no reason to replace a release.
+
 ### Confirming a play
 
 `POST /api/library/confirm` with `{"hash": "...", "file_index": 3}` records a
@@ -2465,7 +2500,7 @@ as `manual`, the webhook's marks as `webhook`.
 **It fails closed.** With `api_token` unset the control port is open to anyone
 who can reach it, and a play mark changes what eviction protects, so the route
 answers 403 and records nothing. With a token, anyone holding it can protect
-any file. (`remove` and the other routes keep working without a token.)
+any file. The library probe also requires authentication.
 
 The gate is the token the control server was started with, the same value the
 bearer middleware enforces, including the `FLODNI_API_TOKEN` override: never the
@@ -2995,7 +3030,9 @@ scraper on the same host or Docker network.
 | `flodni_sessions_closed_total` | counter | `outcome` | Closed sessions: `served`, `probe`, `unserved`, `dead_swarm`. |
 | `flodni_plays_total` | counter | `stalled` | Confirmed plays that ended, one per `[Play]` line (see Logging). `stalled` is `true` when the play had at least one stall. Both from 0. |
 | `flodni_play_start_seconds` | histogram | none | Open to the first byte of the first session of each confirmed play that ended, in seconds: how long the viewer waited for it to start. |
-| `flodni_dead_swarm_verdicts_total` | counter | `reason`, `source` | Dead-swarm verdicts; `reason` as `last_failure_reason`, `source` is `mount`, or `wake` for `metainfo_timeout`. |
+| `flodni_dead_swarm_verdicts_total` | counter | `reason`, `source` | Dead-swarm verdicts by failure reason and source (`mount`, `wake` or `probe`). |
+| `flodni_swarm_probes_total` | counter | `outcome`, `reason` | Library probes by verdict and reason. No hash or path labels. |
+| `flodni_swarm_probe_duration_seconds` | histogram | `outcome` | Time spent checking swarm readability, including the wake. |
 | `flodni_warmup_cache_bytes` | gauge | none | Approximate size of the warmup cache; only with the cache enabled. |
 | `flodni_warmup_cache_quota_bytes` | gauge | none | Its size limit; only with the cache enabled. |
 | `flodni_warmup_evictions_total` | counter | `window` | Files removed by quota eviction, `head` or `tail`. |

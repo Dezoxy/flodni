@@ -32,6 +32,23 @@ func TestWakeStoredRefusesAHashTheEngineDoesNotStore(t *testing.T) {
 	}
 }
 
+func TestWakeStoredForProbeRefusesUnstoredOrMalformedHash(t *testing.T) {
+	engineFixture(t)
+	c := NewNativeClient()
+	const hash = "0123456789abcdef0123456789abcdef01234567"
+	previous := ReachabilityOutcome
+	t.Cleanup(func() { ReachabilityOutcome = previous })
+	ReachabilityOutcome = func(o Outcome) { t.Fatalf("probe wake reported %+v", o) }
+	for _, h := range []string{hash, storedMagnet(hash), hash + "&tr=http://example.invalid"} {
+		if err := c.WakeStoredForProbe(context.Background(), h); !errors.Is(err, ErrNotStored) {
+			t.Errorf("probe wake returned %v, want ErrNotStored", err)
+		}
+	}
+	if torr.PeekTorrent(hash) != nil {
+		t.Fatal("a probe created an unstored torrent")
+	}
+}
+
 // engineFixture starts an engine-less BTServer on a temporary state database, so a
 // wake reaches the real torr.LoadStored and its record lookup.
 func engineFixture(t *testing.T) {

@@ -67,6 +67,7 @@ var routeTable = []Route{
 	{Control, "POST", "/api/library/remove", ActionNone, ScopeLibrary},
 	{Control, "POST", "/api/library/confirm", ActionNone, ScopeLibrary},
 	{Control, "POST", "/api/library/inspect", ActionNone, ScopeLibrary}, // contacts the engine, so the swarm
+	{Control, "POST", "/api/library/probe", ActionNone, ScopeEngine},
 	{Control, "POST", "/api/torrents/scrape", ActionNone, ScopeScrape},
 	{Control, "GET", "/api/torrents/scrape/status", ActionNone, ScopeScrape},
 	{Control, "POST", "/api/warmup/evict", ActionNone, ScopeAdmin}, // drops cached data

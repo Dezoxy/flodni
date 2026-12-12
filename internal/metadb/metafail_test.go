@@ -1,6 +1,7 @@
 package metadb
 
 import (
+	"context"
 	"database/sql"
 	"log/slog"
 	"path/filepath"
@@ -51,6 +52,39 @@ func has(t *testing.T, d *DB, hash string) bool {
 }
 
 var t0 = time.Unix(1_700_000_000, 0)
+
+func TestRecordProbeFailurePreservesConcurrentRead(t *testing.T) {
+	d := openTest(t)
+	const hash = "abcd"
+	ctx := context.Background()
+	probe := func(start time.Time, want bool) {
+		t.Helper()
+		if recorded, err := d.RecordProbeFailure(ctx, hash, "no_peers", start, start.Add(25*time.Second)); err != nil || recorded != want {
+			t.Fatalf("recorded=%v err=%v, want %v", recorded, err, want)
+		}
+	}
+	probe(t0, true)
+	probe(t0.Add(time.Hour), true)
+	if row := one(t, d, hash); row.FailCount != 2 || row.LastSource != "probe" || row.LastReason != "no_peers" ||
+		row.FirstFail != t0.Add(25*time.Second).Unix() || row.LastFail != row.FirstFail+3600 {
+		t.Fatalf("probe streak = %+v", row)
+	}
+	at := t0.Add(2 * time.Hour)
+	if err := d.RecordSwarmRead(hash, at); err != nil {
+		t.Fatal(err)
+	}
+	probe(at.Add(-time.Second), false)
+	probe(at, false) // clocks have one-second resolution
+	if row := one(t, d, hash); row.FailCount != 0 || row.LastSwarmRead != at.Unix() {
+		t.Fatalf("concurrent read lost: %+v", row)
+	}
+	probe(at.Add(time.Second), true)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if recorded, err := d.RecordProbeFailure(canceled, hash, "timeout", at.Add(time.Hour), at.Add(2*time.Hour)); recorded || err == nil {
+		t.Fatalf("canceled write recorded=%v err=%v", recorded, err)
+	}
+}
 
 func TestStreakTransitions(t *testing.T) {
 	d := openTest(t)

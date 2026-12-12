@@ -1,6 +1,7 @@
 package metadb
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -15,8 +16,20 @@ import (
 // counted by the daemon's recorder as reason metainfo_timeout, once per occasion. The table name predates the readability record and is kept
 // for the databases already in production.
 func (d *DB) RecordMetadataFailure(hash, reason, source string, at time.Time) error {
+	_, err := d.recordFailure(context.Background(), hash, reason, source, at, 0)
+	return err
+}
+
+// RecordProbeFailure counts a stalled probe only if no concurrent swarm read
+// superseded it. The comparison and update belong in one statement. Ties at
+// the store's one-second resolution favour the successful read.
+func (d *DB) RecordProbeFailure(ctx context.Context, hash, reason string, started, at time.Time) (bool, error) {
+	return d.recordFailure(ctx, hash, reason, "probe", at, started.Unix())
+}
+
+func (d *DB) recordFailure(ctx context.Context, hash, reason, source string, at time.Time, before int64) (bool, error) {
 	now := at.Unix()
-	_, err := d.db.Exec(`
+	result, err := d.db.ExecContext(ctx, `
 		INSERT INTO metadata_failures (hash, fail_count, first_fail, last_fail, last_fail_reason, last_fail_source)
 		VALUES (?, 1, ?, ?, ?, ?)
 		ON CONFLICT(hash) DO UPDATE SET
@@ -24,9 +37,14 @@ func (d *DB) RecordMetadataFailure(hash, reason, source string, at time.Time) er
 			fail_count       = fail_count + 1,
 			last_fail        = excluded.last_fail,
 			last_fail_reason = excluded.last_fail_reason,
-			last_fail_source = excluded.last_fail_source`,
-		strings.ToLower(hash), now, now, reason, source)
-	return err
+			last_fail_source = excluded.last_fail_source
+		WHERE ? = 0 OR last_swarm_read < ?`,
+		strings.ToLower(hash), now, now, reason, source, before, before)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
 }
 
 // RecordNotStored notes that a wake was refused because the engine keeps no record of
