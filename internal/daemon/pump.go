@@ -1071,10 +1071,7 @@ func tailProbeZoneSize(size int64) int64 {
 // served from the tail warmup file (the last tailWarmupSize bytes). Pure gate for the
 // Read() path: ReadTail itself is range-safe (returns 0 outside coverage), so this
 // only decides whether the SSD tail is even a candidate. It deliberately does not
-// depend on handle state - any first read with off >= warmup.FileSize transitions
-// WARMUP→STREAMING (seek/resume detection) before a state-gated tail check could run.
-// A resume in the last 16MB was therefore served by network FetchBlock (~16s TTFF on
-// a 36.6GB remux, 2026-08-06) although the tail file was complete on SSD.
+// depend on handle state so a streaming handle can still use the SSD tail.
 func shouldServeTailFromSSD(off, size, tailWarmupSize int64) bool {
 	if size <= 0 || tailWarmupSize <= 0 {
 		return false
@@ -1112,14 +1109,10 @@ func resumeAnchorFromPersisted(lastSeekOff, size int64) (anchor int64, zeroed bo
 	return 0, false
 }
 
-// shouldInterruptPump decides whether a read should interrupt the pump. Reads served
-// from the SSD tail warmup (shouldServeTailFromSSD) never touch the pump - Interrupt()
-// + ResetShield() would only stall a pump the read does not need. The old isTailProbe
-// gate was unreachable dead state (any read in the tail zone first transitions
-// WARMUP→STREAMING), so a live scrub into the last 16MB interrupted the pump even
-// though the SSD served the read instantly.
-func shouldInterruptPump(prevOff, off, budget int64, tailServed bool) bool {
-	if tailServed {
+// shouldInterruptPump keeps the pump running across a tail probe, including
+// the return to the head during warmup.
+func shouldInterruptPump(prevOff, off, budget int64, tailProbe bool) bool {
+	if tailProbe {
 		return false
 	}
 	return shouldInterruptForSeek(prevOff, off, budget)
