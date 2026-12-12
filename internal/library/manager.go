@@ -92,6 +92,8 @@ type Config struct {
 	// FileState, when set, reports the daemon's per-file facts (warm record, played and
 	// eviction marks, an open session) for GET /api/library/file; nil reads as none.
 	FileState func(hash string, fileIndex int) FileFacts
+	// Probe checks a filed torrent directly, without opening the virtual file.
+	Probe func(context.Context, Item) ProbeResult
 	// Confirm, when set, records a play of the file the way a play webhook does for the
 	// file it resolves to (POST /api/library/confirm). TokenSet says whether the control
 	// port has an api_token; the route answers 403 unless it does.
@@ -120,6 +122,10 @@ type Manager struct {
 	mu        sync.Mutex
 	hashLocks *keyLocks // one lock per info hash
 	showLocks *keyLocks // one per show: exclusive for packs, shared for single episodes
+
+	// Protected by mu. A writer cancels the probe for its stub before changing it.
+	probes  map[string]*activeProbe
+	writers map[string]int
 
 	// unlinked is the count of stubs with linked=false in the last list of each kind
 	// (movies, tv); nil until listed, or when that list had no linked set.
@@ -717,7 +723,7 @@ func (m *Manager) addMovie(req AddRequest, hash string, info *TorrentStats) ([]A
 	}
 
 	path := m.moviePath(req, hash)
-	if err := WriteStub(path, m.streamURL(hash, file.ID), file.Length, hash, req.IMDB); err != nil {
+	if err := m.writeStub(path, m.streamURL(hash, file.ID), file.Length, hash, req.IMDB); err != nil {
 		return nil, errf(http.StatusInternalServerError, "cannot write %s: %v", filepath.Base(path), err)
 	}
 	return []AddedFile{{
@@ -1018,7 +1024,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		// Episode stubs carry no imdb id, as the TV sync writes them: the webhook
 		// matcher pairs a Plex episode event with an open file by looking at states
 		// whose id is empty, and a series id here takes the episode out of it.
-		if err := WriteStub(path, m.streamURL(hash, w.file.ID), w.file.Length, hash, ""); err != nil {
+		if err := m.writeStub(path, m.streamURL(hash, w.file.ID), w.file.Length, hash, ""); err != nil {
 			rollback()
 			return addResult{}, errf(http.StatusInternalServerError, "cannot write the stub for S%02dE%02d: %v", w.season, w.episode, err)
 		}
@@ -1182,6 +1188,7 @@ func (m *Manager) singleEpisodePath(req AddRequest, hash string) string {
 
 // deleteStub removes one stub and drops the FUSE layer's cached state for it.
 func (m *Manager) deleteStub(_ context.Context, path string) error {
+	defer m.suspendProbes(path)()
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}

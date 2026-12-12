@@ -35,7 +35,10 @@ is switched on, the warmer fills the cache's windows for each newly filed file
 in the background, and a slow catch-up pass does the same for the files
 already in the library. Catch-up uses free cache space by default and can
 optionally evict windows of files with no recorded play. The control API is
-the only way in besides the mount.
+the only way in besides the mount. Its authenticated library probe asks
+the engine for a bounded range of an existing file without starting a
+mount session or preparing subtitles. The probe records evidence of
+swarm readability. The caller decides when to retry or replace a release.
 
 ![Component view: the parts of the daemon](embed:Daemon)
 

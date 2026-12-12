@@ -1,6 +1,157 @@
 package torr
 
-import "testing"
+import (
+	"context"
+	"crypto/sha1"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/bencode"
+	"github.com/anacrolix/torrent/metainfo"
+	"github.com/anacrolix/torrent/storage"
+)
+
+// Exercise the real engine without a peer. Piece zero is already verified,
+// piece two must be requested, and cancellation must remove that request.
+func TestSwarmProbeSchedulesOnlyTargetAndReleasesIt(t *testing.T) {
+	const piece = 16 << 10
+	const size = 5 * piece
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "x"), make([]byte, size), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := torrent.NewDefaultClientConfig()
+	cfg.DefaultStorage = storage.NewFile(dir)
+	cfg.ListenPort = 0
+	cfg.DisableTrackers, cfg.NoDHT, cfg.NoDefaultPortForwarding, cfg.DisableUTP = true, true, true, true
+	cl, err := torrent.NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	hashes := make([]byte, 5*sha1.Size)
+	sum := sha1.Sum(make([]byte, piece))
+	copy(hashes, sum[:])
+	info, err := bencode.Marshal(metainfo.Info{Name: "x", Length: size, Pieces: hashes, PieceLength: piece, Private: ptr(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tor, err := cl.AddTorrent(&metainfo.MetaInfo{InfoBytes: info})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tor.VerifyData()
+	tr := &Torrent{Torrent: tor}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	buf := make([]byte, piece)
+	if _, err := tr.ProbeRange(ctx, 1, size-1, 0, buf, time.Second); !errors.Is(err, ErrProbeFile) {
+		t.Fatalf("mismatched size got %v", err)
+	}
+	if _, err := tr.ProbeRange(ctx, 2, size, 0, buf, time.Second); !errors.Is(err, ErrProbeFile) {
+		t.Fatalf("unknown index got %v", err)
+	}
+	if result, err := tr.ProbeRange(ctx, 1, size, 0, buf, time.Second); err != nil || !result.Cached {
+		t.Fatalf("cached range got %+v, %v", result, err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := tr.ProbeRange(ctx, 1, size, 2*piece, buf, 4*time.Second)
+		done <- err
+	}()
+	for tor.PieceState(2).Priority == torrent.PiecePriorityNone {
+		select {
+		case err := <-done:
+			t.Fatalf("probe ended without scheduling a read: %v", err)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	for _, i := range []int{1, 3, 4} {
+		if tor.PieceState(i).Priority != torrent.PiecePriorityNone {
+			t.Errorf("probe also requested piece %d", i)
+		}
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("probe returned %v", err)
+	}
+	if tor.PieceState(2).Priority != torrent.PiecePriorityNone {
+		t.Error("probe left its piece request behind")
+	}
+}
+
+type testProbeReader struct {
+	torrent.Reader
+	pos   int64
+	ahead torrent.ReadaheadFunc
+	delay time.Duration
+}
+
+func (r *testProbeReader) SetReadaheadFunc(f torrent.ReadaheadFunc) { r.ahead = f }
+func (r *testProbeReader) Seek(off int64, whence int) (int64, error) {
+	time.Sleep(r.delay)
+	if whence != io.SeekStart {
+		return 0, errors.New("unexpected seek")
+	}
+	r.pos = off
+	return off, nil
+}
+func (r *testProbeReader) ReadContext(ctx context.Context, b []byte) (int, error) {
+	if r.delay > 0 {
+		<-ctx.Done()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if r.ahead(torrent.ReadaheadContext{CurrentPos: r.pos}) != int64(len(b)) {
+		return 0, errors.New("reader escaped the requested range")
+	}
+	n := min(3, len(b))
+	r.pos += int64(n)
+	if n == len(b) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestSwarmProbeDeadlineStartsAfterSetup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			setup, wantRead time.Duration
+		}{
+			{30 * time.Second, 25 * time.Second},
+			{51 * time.Second, 0}, // insufficient budget left for a full read
+			{76 * time.Second, 0}, // deadline expired during setup
+		} {
+			ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
+			r := &testProbeReader{delay: tc.setup}
+			_, elapsed, err := readProbe(ctx, r, 100, make([]byte, 7), 25*time.Second)
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) || elapsed != tc.wantRead {
+				t.Fatalf("setup %s, read %s, err %v, want read %s", tc.setup, elapsed, err, tc.wantRead)
+			}
+		}
+	})
+}
+
+func TestSwarmProbeReadStrictAndBounded(t *testing.T) {
+	r := &testProbeReader{}
+	buf := make([]byte, 7)
+	if n, _, err := readProbe(context.Background(), r, 100, buf, time.Second); err != nil || n != len(buf) || r.pos != 107 {
+		t.Fatalf("read %d, position %d: %v", n, r.pos, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if n, _, err := readProbe(ctx, r, 100, buf, time.Second); n != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled read %d: %v", n, err)
+	}
+}
 
 // Dezoxy fork: the pieces a block depends on, for the verification gate.
 func TestPieceSpan(t *testing.T) {

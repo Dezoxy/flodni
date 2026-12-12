@@ -122,10 +122,21 @@ func storedMagnet(hash string) string { return "magnet:?xt=urn:btih:" + hash }
 // (Dezoxy fork, warm on add). Wake itself refuses a hash the engine does not store,
 // so this only validates the hash and delegates.
 func (c *NativeClient) WakeStored(ctx context.Context, hash string) error {
+	return c.wakeStored(ctx, hash, ReachabilityOutcome)
+}
+
+// WakeStoredForProbe uses the same stored-only wake as warm on add. A probe
+// records one result after the data read. Metadata alone must neither clear a
+// failure streak nor start one when this request times out.
+func (c *NativeClient) WakeStoredForProbe(ctx context.Context, hash string) error {
+	return c.wakeStored(ctx, hash, nil)
+}
+
+func (c *NativeClient) wakeStored(ctx context.Context, hash string, report func(Outcome)) error {
 	if !reHexHash.MatchString(hash) {
 		return fmt.Errorf("%w: malformed hash", ErrNotStored)
 	}
-	return c.Wake(ctx, storedMagnet(strings.ToLower(hash)), -1)
+	return c.wake(ctx, storedMagnet(strings.ToLower(hash)), report)
 }
 
 // Wake triggers the start of a torrent (Ghost -> Active) entirely in-memory
@@ -136,6 +147,10 @@ func (c *NativeClient) WakeStored(ctx context.Context, hash string) error {
 // The context bounds the call: a FUSE Open that the kernel already cancelled must not
 // keep the activation, and its semaphore token, alive for the metadata timeout.
 func (c *NativeClient) Wake(ctx context.Context, magnetUrl string, fileIdx int) error {
+	return c.wake(ctx, magnetUrl, ReachabilityOutcome)
+}
+
+func (c *NativeClient) wake(ctx context.Context, magnetUrl string, report func(Outcome)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -167,7 +182,7 @@ func (c *NativeClient) Wake(ctx context.Context, magnetUrl string, fileIdx int) 
 	var t *torr.Torrent
 	if _, ok := c.activeHashes.Load(hash); ok {
 		// V255: Use PeekTorrent to check RAM only, not re-activate from DB.
-		if existing := torr.PeekTorrent(hash); existing != nil && existing.Torrent != nil {
+		if existing := torr.PeekTorrent(hash); existing != nil && existing.UnderlyingTorrent() != nil {
 			t = existing
 			// A reused torrent may already be past its expiry: the ticker would close it
 			// between this wake and the first read.
@@ -208,8 +223,8 @@ func (c *NativeClient) Wake(ctx context.Context, magnetUrl string, fileIdx int) 
 				// Reported only here, where the metainfo demonstrably came from the swarm.
 				// Below it may just as well have been injected from the DB, which says
 				// nothing about whether anybody is still sharing the release.
-				if ReachabilityOutcome != nil {
-					ReachabilityOutcome(Outcome{Hash: hash, Kind: OutcomeMetainfo})
+				if report != nil {
+					report(Outcome{Hash: hash, Kind: OutcomeMetainfo})
 				}
 			case <-tor.Closed():
 				// Dropped while waiting: metadata will never arrive, so stop early
@@ -220,8 +235,8 @@ func (c *NativeClient) Wake(ctx context.Context, magnetUrl string, fileIdx int) 
 				// registers one only after a successful wake), so no session exists to
 				// condemn. Every attempt is reported; the recorder counts occasions, not
 				// attempts, because a player retries.
-				if ReachabilityOutcome != nil {
-					ReachabilityOutcome(Outcome{Hash: hash, Kind: OutcomeMetainfoTimeout})
+				if report != nil {
+					report(Outcome{Hash: hash, Kind: OutcomeMetainfoTimeout})
 				}
 				log.Printf("[NativeBridge] Metadata timeout for %s", hash)
 				return fmt.Errorf("torrent metadata timeout (45s): %s", hash)

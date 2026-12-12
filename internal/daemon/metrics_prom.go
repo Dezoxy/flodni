@@ -6,6 +6,7 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"flodni/internal/gostorm/settings"
 	"flodni/internal/gostorm/torr"
 	"flodni/internal/gostorm/torr/storage/torrstor"
+	"flodni/internal/library"
 	"flodni/internal/promtext"
 	"flodni/internal/readahead"
 	"flodni/internal/tlsverify"
@@ -67,6 +69,56 @@ func promSample(v int64, labels ...promtext.Label) promtext.Sample {
 }
 
 func lbl(name, value string) promtext.Label { return promtext.Label{Name: name, Value: value} }
+
+// Keep the full set of labels present at startup. No hash, path or engine
+// error becomes a label.
+var probeOutcomes = [...]struct {
+	name    string
+	reasons []string
+}{
+	{"served", []string{"verified"}},
+	{"failed", []string{failReasonNoPeers, failReasonTimeout}},
+	{"inconclusive", []string{"busy", "cached", "canceled", "invalid", "not_stored", "partial", "store_error", "unavailable", "unverified"}},
+}
+
+type probeMetrics struct {
+	counts    [len(probeOutcomes)]map[string]int64
+	durations [len(probeOutcomes)]TTFFHistogram
+	mu        sync.Mutex
+}
+
+var swarmProbeMetrics probeMetrics
+
+func (m *probeMetrics) observe(result library.ProbeResult, d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, o := range probeOutcomes {
+		if result.Outcome == o.name {
+			if m.counts[i] == nil {
+				m.counts[i] = make(map[string]int64)
+			}
+			m.counts[i][result.Reason]++
+			m.durations[i].Add(d)
+			return
+		}
+	}
+}
+
+func (m *probeMetrics) collect(w *promtext.Writer) {
+	var counts []promtext.Sample
+	var durations []promtext.Histogram
+	m.mu.Lock()
+	for i, o := range probeOutcomes {
+		label := lbl("outcome", o.name)
+		for _, reason := range o.reasons {
+			counts = append(counts, promSample(m.counts[i][reason], label, lbl("reason", reason)))
+		}
+		durations = append(durations, promHistogram(&m.durations[i], label))
+	}
+	m.mu.Unlock()
+	w.Counter("flodni_swarm_probes_total", "Admitted swarm probes by result and reason.", counts...)
+	w.Histogram("flodni_swarm_probe_duration_seconds", "Duration of admitted swarm probes including the stored wake and evidence update.", durations...)
+}
 
 // collectProm writes every series. Label values are emitted at 0 from the start so
 // a rate() has a series to start from.
@@ -146,6 +198,7 @@ func collectProm(w *promtext.Writer) {
 		"Dead-swarm verdicts by reason and source. Stays 0 when the state database is off.",
 		verdictSamples...)
 
+	swarmProbeMetrics.collect(w)
 	collectEngineReadsProm(w)
 	collectProcessProm(w)
 	w.Gauge("flodni_sessions_open", "Sessions open now: the open list of /api/sessions.",

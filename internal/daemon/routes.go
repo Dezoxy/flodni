@@ -18,7 +18,7 @@ type controlHandlers struct {
 	Health, Live, Panel                                                  func(http.ResponseWriter, *http.Request)
 	WarmupEvict, Config, GostormSettings, Restart                        func(http.ResponseWriter, *http.Request)
 	LibraryAdd, LibraryRemove, LibraryList, LibraryInspect, LibraryAudit func(http.ResponseWriter, *http.Request)
-	LibraryFile, LibraryConfirm                                          func(http.ResponseWriter, *http.Request)
+	LibraryFile, LibraryConfirm, LibraryProbe                            func(http.ResponseWriter, *http.Request)
 	Login, Logout                                                        func(http.ResponseWriter, *http.Request)
 }
 
@@ -49,6 +49,7 @@ func registerControlRoutes(r *apiauth.Registrar, h controlHandlers) {
 	r.Handle("/api/library/remove", h.LibraryRemove)
 	r.Handle("/api/library/list", h.LibraryList)
 	r.Handle("/api/library/inspect", h.LibraryInspect)
+	r.Handle("/api/library/probe", h.LibraryProbe)
 	r.Handle("/api/library/audit", h.LibraryAudit)
 	r.Handle("/api/library/file", h.LibraryFile)
 	r.Handle("/api/library/confirm", h.LibraryConfirm)

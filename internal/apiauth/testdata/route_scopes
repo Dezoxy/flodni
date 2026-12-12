@@ -18,6 +18,7 @@ control POST /api/library/add - library
 control POST /api/library/remove - library
 control POST /api/library/confirm - library
 control POST /api/library/inspect - library
+control POST /api/library/probe - engine
 control POST /api/torrents/scrape - scrape
 control GET /api/torrents/scrape/status - scrape
 control POST /api/warmup/evict - admin

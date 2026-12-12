@@ -690,8 +690,10 @@ func Run() {
 		// later POST /api/config must not make the two disagree.
 		app.controlToken = gc().APIToken
 		var registry library.EpisodeRegistry
+		var probeStore swarmProbeStore
 		if stateDB != nil {
 			registry = stateDB
+			probeStore = stateDB
 		}
 		libMgr := library.New(library.Config{
 			MoviesDir:      filepath.Join(gc().PhysicalSourcePath, "movies"),
@@ -703,6 +705,7 @@ func Run() {
 			StoredRecords:  storedRecordList,
 			Linked:         func() map[string]struct{} { return app.linked.current() },
 			FileState:      libraryFileFacts,
+			Probe:          newSwarmProbe(nativeClient, probeStore),
 			Confirm:        confirmPlayByHand,
 			TokenSet:       apiTokenSet,
 			InvalidatePath: invalidateSyncRemovedPath,
@@ -768,6 +771,7 @@ func Run() {
 		ctl.LibraryRemove = libHandler.Remove
 		ctl.LibraryList = libHandler.List
 		ctl.LibraryInspect = libHandler.Inspect
+		ctl.LibraryProbe = libHandler.Probe
 		ctl.LibraryAudit = libHandler.Audit
 		ctl.LibraryFile = libHandler.File
 		ctl.LibraryConfirm = libHandler.Confirm

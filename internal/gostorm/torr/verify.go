@@ -1,10 +1,117 @@
 package torr
 
 import (
+	"context"
+	"errors"
+	"io"
 	"time"
+
+	"flodni/internal/gostorm/settings"
 
 	"github.com/anacrolix/torrent"
 )
+
+// ProbeRead is evidence from a bounded read of a stored file. Only a fresh
+// completion in this range proves that the swarm supplied data. Useful bytes
+// arriving anywhere on the torrent rule out a negative verdict.
+type ProbeRead struct {
+	Bytes                      int
+	Cached, Verified, Progress bool
+	Peers                      int
+	ReadTime                   time.Duration // excludes setup, close and final status checks
+}
+
+var ErrProbeFile = errors.New("unavailable probe file or invalid range")
+
+// ProbeRange uses the engine's strict reader directly, independent of the
+// mount's responsive mode and playback read-ahead. It never sets persistent
+// piece priorities. The caller must bound the read.
+func (t *Torrent) ProbeRange(ctx context.Context, fileID int, size, off int64, p []byte, timeout time.Duration) (ProbeRead, error) {
+	until, bounded := ctx.Deadline()
+	if !bounded || timeout <= 0 || len(p) == 0 || len(p) > 1<<20 || off < 0 || size <= 0 ||
+		off > size-int64(len(p)) || settings.MaxSize > 0 && size > settings.MaxSize {
+		return ProbeRead{}, ErrProbeFile
+	}
+	if err := ctx.Err(); err != nil {
+		return ProbeRead{}, err
+	}
+	tt, f, ok := t.fileByID(fileID)
+	if !ok || f.Length() != size {
+		return ProbeRead{}, ErrProbeFile
+	}
+	first, last, ok := pieceSpan(f.Offset()+off, int64(len(p)), tt.Info().PieceLength)
+	if !ok {
+		return ProbeRead{}, ErrProbeFile
+	}
+	verified := func() int {
+		n := 0
+		for i := first; i <= last; i++ {
+			if tt.PieceState(i).Complete {
+				n++
+			}
+		}
+		return n
+	}
+	start := tt.Stats()
+	before := verified()
+	total := last - first + 1
+	if before == total {
+		return ProbeRead{Cached: true}, nil
+	}
+	// This reader doesn't participate in the playback cache's window or
+	// active-reader count, so explicitly keep the wrapper alive for the read.
+	t.AddExpiredTime(min(time.Until(until), timeout))
+	reader := f.NewReader()
+	n, elapsed, err := readProbe(ctx, reader, off, p, timeout)
+	// Even zero readahead leaves the reader interested in its next byte.
+	// Release that priority before taking the final engine snapshots.
+	_ = reader.Close()
+	if t.UnderlyingTorrent() != tt {
+		return ProbeRead{}, ErrProbeFile
+	}
+	after := verified()
+	end := tt.Stats()
+	return ProbeRead{
+		Bytes: n, ReadTime: elapsed, Verified: after == total, Peers: end.ActivePeers,
+		Progress: before != after || start.BytesReadUsefulData.Int64() != end.BytesReadUsefulData.Int64(),
+	}, err
+}
+
+func readProbe(ctx context.Context, r torrent.Reader, off int64, p []byte, timeout time.Duration) (int, time.Duration, error) {
+	end := off + int64(len(p))
+	r.SetReadaheadFunc(func(c torrent.ReadaheadContext) int64 {
+		return max(0, end-c.CurrentPos)
+	})
+	if _, err := r.Seek(off, io.SeekStart); err != nil {
+		return 0, 0, err
+	}
+	// Setup can block on engine locks. Only time waiting for data is
+	// evidence, and a shortened outer deadline cannot supply a full sample.
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	if until, ok := ctx.Deadline(); ok && time.Until(until) < timeout {
+		return 0, 0, context.DeadlineExceeded
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	total := 0
+	for total < len(p) {
+		n, err := r.ReadContext(ctx, p[total:])
+		total += n
+		if err != nil {
+			if err == io.EOF && total == len(p) {
+				return total, time.Since(start), nil
+			}
+			return total, time.Since(start), err
+		}
+		if n == 0 {
+			return total, time.Since(start), io.ErrNoProgress
+		}
+	}
+	return total, time.Since(start), nil
+}
 
 // RangeVerified reports whether every piece covering [off, off+n) of file fileID has
 // passed its checksum (Dezoxy fork). fileID is the 1-based id Status() gives the file,
@@ -129,7 +236,7 @@ func (t *Torrent) fileByID(fileID int) (*torrent.Torrent, *torrent.File, bool) {
 	if t == nil {
 		return nil, nil, false
 	}
-	tt := t.Torrent // drop() may nil the field; use one snapshot throughout
+	tt := t.UnderlyingTorrent() // drop() may nil the field; use one snapshot throughout
 	if !InfoReady(tt) {
 		return nil, nil, false
 	}
