@@ -59,6 +59,7 @@ const (
 	subtitleWriteQueueFull = iota
 	subtitleWriteUnsupported
 	subtitleWriteIO
+	subtitleWriteQuotaFull
 	subtitleWriteReasons
 )
 
@@ -145,9 +146,31 @@ func (m *subtitleStats) collect(w *promtext.Writer) {
 		"Subtitle plans skipped or lost on a failed disk save.",
 		promSample(m.writeFailures[subtitleWriteQueueFull].Load(), lbl("reason", "queue_full")),
 		promSample(m.writeFailures[subtitleWriteUnsupported].Load(), lbl("reason", "unsupported_plan")),
-		promSample(m.writeFailures[subtitleWriteIO].Load(), lbl("reason", "io_error")))
+		promSample(m.writeFailures[subtitleWriteIO].Load(), lbl("reason", "io_error")),
+		promSample(m.writeFailures[subtitleWriteQuotaFull].Load(), lbl("reason", "quota_full")))
 	w.Counter("flodni_subtitle_prepare_retries_total",
 		"Subtitle preparation attempts resumed from a paused parser.", promSample(m.retries.Load()))
 	w.Counter("flodni_subtitle_verified_fetch_bytes_total",
 		"Metadata bytes returned by verified torrent reads. Counts delivered bytes, including partial reads. This is not peer network traffic.", promSample(m.verifiedBytes.Load()))
+}
+
+func collectSubtitlePlanStorage(w *promtext.Writer) {
+	var stats subtitlePlanDiskStats
+	var quota int64
+	if app != nil {
+		if mount := app.subtitlePlanMount.Load(); mount != nil && mount.disk != nil {
+			stats = mount.disk.storageStats()
+			quota = mount.disk.quota
+		}
+	}
+	ready := int64(0)
+	if stats.ready {
+		ready = 1
+	}
+	w.Gauge("flodni_subtitle_plan_cache_bytes", "Accounted bytes charged for persistent subtitle plan records and staging.", promSample(stats.bytes))
+	w.Gauge("flodni_subtitle_plan_cache_quota_bytes", "Configured persistent subtitle record storage limit in bytes or zero when disabled.", promSample(quota))
+	w.Gauge("flodni_subtitle_plan_cache_inventory_ready", "One after the persistent subtitle cache inventory has finished successfully, zero otherwise.", promSample(ready))
+	w.Gauge("flodni_subtitle_plan_cache_records", "Stored subtitle plan record files by layout, prior to content validation.",
+		promSample(stats.legacy, lbl("layout", "legacy")),
+		promSample(stats.sharded, lbl("layout", "sharded")))
 }

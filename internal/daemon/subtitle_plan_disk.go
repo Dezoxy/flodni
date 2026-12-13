@@ -10,11 +10,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"flodni/internal/library"
 	"flodni/internal/mkvfilter"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -32,11 +35,24 @@ const (
 	subtitlePlanDiskHeaderSize = len(subtitlePlanDiskMagic) + sha256.Size
 )
 
+var (
+	errSubtitlePlanDiskUnavailable = errors.New("subtitle plan storage unavailable")
+	errSubtitlePlanDiskQueueFull   = errors.New("subtitle plan storage queue full")
+	errSubtitlePlanDiskUnsafePath  = errors.New("unsafe subtitle plan storage path")
+	errSubtitlePlanDiskFull        = errors.New("subtitle plan storage quota full")
+	errSubtitlePlanDiskUnsupported = errors.New("subtitle plan cannot be stored")
+	errSubtitlePlanDiskReadback    = errors.New("saved subtitle plan failed readback")
+)
+
 type subtitlePlanDisk struct {
-	ctx  context.Context
-	root *os.Root
-	jobs chan subtitlePlanDiskJob
-	done chan struct{}
+	ctx   context.Context
+	root  *os.Root
+	jobs  chan subtitlePlanDiskJob
+	done  chan struct{}
+	quota int64
+	stats atomic.Pointer[subtitlePlanDiskStats]
+
+	inventory *subtitlePlanInventory // disk worker only
 }
 
 type subtitlePlanDiskJob struct {
@@ -44,16 +60,22 @@ type subtitlePlanDiskJob struct {
 	size       int64
 	projection *mkvfilter.Projection
 	barrier    chan struct{}
-	lookupCtx  context.Context
-	lookup     chan subtitlePlanDiskResult
+	ctx        context.Context
+	read       bool
+	reply      chan subtitlePlanDiskResult
 }
 
 type subtitlePlanDiskResult struct {
 	projection *mkvfilter.Projection
 	hit        bool
+	err        error
 }
 
 func newSubtitlePlanDisk(ctx context.Context, warmupDir string) *subtitlePlanDisk {
+	return openSubtitlePlanDisk(ctx, warmupDir, subtitlePlanDiskQuota)
+}
+
+func openSubtitlePlanDisk(ctx context.Context, warmupDir string, quota int64) *subtitlePlanDisk {
 	if ctx == nil || ctx.Err() != nil || warmupDir == "" || filepath.Clean(warmupDir) == string(os.PathSeparator) {
 		return nil
 	}
@@ -67,20 +89,8 @@ func newSubtitlePlanDisk(ctx context.Context, warmupDir string) *subtitlePlanDis
 	if err != nil || rootErr != nil || os.SameFile(info, fsRoot) {
 		return nil
 	}
-	if err := warmup.Mkdir(subtitlePlanDiskDir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil
-	}
-	dirInfo, err := warmup.Lstat(subtitlePlanDiskDir)
-	if err != nil || !dirInfo.IsDir() || !privateSubtitlePlanPath(dirInfo) {
-		return nil
-	}
-	root, err := warmup.OpenRoot(subtitlePlanDiskDir)
+	root, err := openSubtitlePlanDir(warmup, subtitlePlanDiskDir, true)
 	if err != nil {
-		return nil
-	}
-	info, err = root.Stat(".")
-	if err != nil || !os.SameFile(dirInfo, info) || !privateSubtitlePlanPath(info) {
-		_ = root.Close()
 		return nil
 	}
 	lock := lockSubtitlePlanWriter(root)
@@ -96,15 +106,47 @@ func newSubtitlePlanDisk(ctx context.Context, warmupDir string) *subtitlePlanDis
 		return nil
 	}
 	disk := &subtitlePlanDisk{
-		ctx: ctx, root: root, jobs: make(chan subtitlePlanDiskJob, subtitlePlanDiskQueueLimit), done: make(chan struct{}),
+		ctx: ctx, root: root, jobs: make(chan subtitlePlanDiskJob, subtitlePlanDiskQueueLimit), done: make(chan struct{}), quota: quota,
 	}
 	go func() {
 		defer close(disk.done)
 		defer func() { _ = disk.root.Close() }()
 		defer func() { _ = lock.Close() }()
+		// The initial walk covers both cache layouts once. It never blocks
+		// mounting the filesystem or the foreground lookup deadline.
+		if err := disk.scanInventory(); err != nil && disk.ctx.Err() == nil {
+			logger.Warn("[Subtitles] Plan storage inventory failed", "err", err)
+		}
 		disk.work(disk.read)
 	}()
 	return disk
+}
+
+// Parent and child stay private. Check the directory opened by os.Root against
+// Lstat's identity before operating on it, just as for the cache root.
+func openSubtitlePlanDir(parent *os.Root, name string, create bool) (*os.Root, error) {
+	if create {
+		if err := parent.Mkdir(name, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+	}
+	info, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || !privateSubtitlePlanPath(info) {
+		return nil, errSubtitlePlanDiskUnsafePath
+	}
+	root, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := root.Stat(".")
+	if err != nil || !os.SameFile(info, opened) || !privateSubtitlePlanPath(opened) {
+		_ = root.Close()
+		return nil, errSubtitlePlanDiskUnsafePath
+	}
+	return root, nil
 }
 
 func privateSubtitlePlanPath(info os.FileInfo) bool {
@@ -148,10 +190,28 @@ func subtitlePlanKeyDigest(key subtitleFileKey) ([sha256.Size]byte, bool) {
 	return sha256.Sum256(identity[:]), true
 }
 
-// The first 16 digest bits choose one of 65,536 fixed slots. The complete
-// digest in the record turns any slot collision into an ordinary miss.
+// Legacy records remain readable in their original slots for rollback. Reading
+// one checks the full digest, so a different identity in the slot is a miss.
 func subtitlePlanSlotName(digest [sha256.Size]byte) string {
 	return hex.EncodeToString(digest[:2])
+}
+
+func subtitlePlanRecordName(digest [sha256.Size]byte) string {
+	return hex.EncodeToString(digest[:])
+}
+
+func subtitlePlanRecordPath(digest [sha256.Size]byte) string {
+	name := subtitlePlanRecordName(digest)
+	return filepath.Join(subtitlePlanDiskLayout, name[:2], name)
+}
+
+func (d *subtitlePlanDisk) openShard(digest [sha256.Size]byte, create bool) (*os.Root, error) {
+	v2, err := openSubtitlePlanDir(d.root, subtitlePlanDiskLayout, create)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = v2.Close() }()
+	return openSubtitlePlanDir(v2, hex.EncodeToString(digest[:1]), create)
 }
 
 func subtitlePlanRecord(digest [sha256.Size]byte, payload []byte) []byte {
@@ -182,51 +242,146 @@ func (d *subtitlePlanDisk) load(ctx context.Context, key subtitleFileKey) (proje
 	// off the FUSE path and treat a saturated queue or slow lookup as a miss.
 	ctx, cancel := context.WithTimeout(ctx, subtitlePlanDiskLookupLimit)
 	defer cancel()
-	reply := make(chan subtitlePlanDiskResult, 1)
-	select {
-	case d.jobs <- subtitlePlanDiskJob{digest: digest, size: key.size, lookupCtx: ctx, lookup: reply}:
-	default:
-		return nil, false
+	result := d.request(subtitlePlanDiskJob{ctx: ctx, digest: digest, size: key.size, read: true}, false)
+	return result.projection, result.hit
+}
+
+// lookupStored is for maintenance. Unlike the FUSE load, a saturated queue
+// waits on the caller's context and I/O or cancellation return an error.
+func (d *subtitlePlanDisk) lookupStored(ctx context.Context, key subtitleFileKey) (*mkvfilter.Projection, bool, error) {
+	digest, ok := subtitlePlanKeyDigest(key)
+	if !ok {
+		return nil, false, errSubtitlePlanDiskUnsupported
+	}
+	result := d.request(subtitlePlanDiskJob{ctx: ctx, digest: digest, size: key.size, read: true}, true)
+	return result.projection, result.hit, result.err
+}
+
+// persistVerified waits for a verified plan to be present and readable. The
+// caller provides the immutable result of a verified preparation, including a
+// nil projection when there are no edits.
+func (d *subtitlePlanDisk) persistVerified(ctx context.Context, key subtitleFileKey, projection *mkvfilter.Projection) error {
+	digest, ok := subtitlePlanKeyDigest(key)
+	if !ok {
+		return errSubtitlePlanDiskUnsupported
+	}
+	job := subtitlePlanDiskJob{ctx: ctx, digest: digest, size: key.size, projection: projection}
+	return d.request(job, true).err
+}
+
+func (d *subtitlePlanDisk) request(job subtitlePlanDiskJob, wait bool) subtitlePlanDiskResult {
+	ctx := job.ctx
+	job.reply = make(chan subtitlePlanDiskResult, 1)
+	if err := d.submit(ctx, job, wait); err != nil {
+		return subtitlePlanDiskResult{err: err}
 	}
 	select {
-	case result := <-reply:
+	case result := <-job.reply:
 		if ctx.Err() == nil && d.ctx.Err() == nil {
-			return result.projection, result.hit
+			return result
 		}
 	case <-ctx.Done():
 	case <-d.ctx.Done():
 	}
-	return nil, false
+	if err := ctx.Err(); err != nil {
+		return subtitlePlanDiskResult{err: err}
+	}
+	return subtitlePlanDiskResult{err: errSubtitlePlanDiskUnavailable}
 }
 
-func (d *subtitlePlanDisk) read(ctx context.Context, digest [sha256.Size]byte, size int64) (*mkvfilter.Projection, bool) {
-	name := subtitlePlanSlotName(digest)
-	info, err := d.root.Lstat(name)
-	if err != nil || ctx.Err() != nil || d.ctx.Err() != nil || !privateSubtitlePlanFile(info) {
-		return nil, false
+func (d *subtitlePlanDisk) submit(ctx context.Context, job subtitlePlanDiskJob, wait bool) error {
+	if d == nil || d.ctx.Err() != nil {
+		return errSubtitlePlanDiskUnavailable
 	}
-	f, err := d.root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !wait {
+		select {
+		case d.jobs <- job:
+			return nil
+		default:
+			return errSubtitlePlanDiskQueueFull
+		}
+	}
+	select {
+	case d.jobs <- job:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-d.ctx.Done():
+		return errSubtitlePlanDiskUnavailable
+	}
+}
+
+func (d *subtitlePlanDisk) read(ctx context.Context, digest [sha256.Size]byte, size int64) subtitlePlanDiskResult {
+	if err := d.ctx.Err(); err != nil {
+		return subtitlePlanDiskResult{err: err}
+	}
+	shard, err := d.openShard(digest, false)
+	var current subtitlePlanDiskResult
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		current.err = err
+	}
+	if shard != nil {
+		current = readSubtitlePlan(ctx, shard, subtitlePlanRecordName(digest), digest, size)
+		_ = shard.Close()
+		if current.hit {
+			return current
+		}
+	}
+	legacy := readSubtitlePlan(ctx, d.root, subtitlePlanSlotName(digest), digest, size)
+	if legacy.hit || legacy.err != nil {
+		return legacy
+	}
+	return current
+}
+
+func readSubtitlePlan(ctx context.Context, root *os.Root, name string, digest [sha256.Size]byte, size int64) subtitlePlanDiskResult {
+	if err := ctx.Err(); err != nil {
+		return subtitlePlanDiskResult{err: err}
+	}
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return subtitlePlanDiskResult{}
+	}
 	if err != nil {
-		return nil, false
+		return subtitlePlanDiskResult{err: err}
+	}
+	if !privateSubtitlePlanFile(info) || info.Size() > subtitlePlanDiskRecordLimit {
+		return subtitlePlanDiskResult{}
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return subtitlePlanDiskResult{err: err}
 	}
 	defer func() { _ = f.Close() }()
 	info, err = f.Stat()
-	if err != nil || ctx.Err() != nil || d.ctx.Err() != nil || !privateSubtitlePlanFile(info) || info.Size() > subtitlePlanDiskRecordLimit {
-		return nil, false
+	if err != nil {
+		return subtitlePlanDiskResult{err: err}
+	}
+	if !privateSubtitlePlanFile(info) || info.Size() > subtitlePlanDiskRecordLimit {
+		return subtitlePlanDiskResult{}
 	}
 	record, err := io.ReadAll(io.LimitReader(f, subtitlePlanDiskRecordLimit+1))
-	if err != nil || ctx.Err() != nil || d.ctx.Err() != nil ||
-		len(record) < subtitlePlanDiskHeaderSize+sha256.Size || len(record) > subtitlePlanDiskRecordLimit ||
+	if err != nil {
+		return subtitlePlanDiskResult{err: err}
+	}
+	if err := ctx.Err(); err != nil {
+		return subtitlePlanDiskResult{err: err}
+	}
+	if len(record) < subtitlePlanDiskHeaderSize+sha256.Size || len(record) > subtitlePlanDiskRecordLimit ||
 		!bytes.HasPrefix(record, []byte(subtitlePlanDiskMagic)) ||
 		!bytes.Equal(record[len(subtitlePlanDiskMagic):subtitlePlanDiskHeaderSize], digest[:]) {
-		return nil, false
+		return subtitlePlanDiskResult{}
 	}
 	bodyEnd := len(record) - sha256.Size
 	checksum := sha256.Sum256(record[:bodyEnd])
 	if !bytes.Equal(checksum[:], record[bodyEnd:]) {
-		return nil, false
+		return subtitlePlanDiskResult{}
 	}
-	return mkvfilter.DecodeCachedProjection(record[subtitlePlanDiskHeaderSize:bodyEnd], size)
+	projection, hit := mkvfilter.DecodeCachedProjection(record[subtitlePlanDiskHeaderSize:bodyEnd], size)
+	return subtitlePlanDiskResult{projection: projection, hit: hit}
 }
 
 // save enqueues only immutable successful plans. A busy writer may skip a save
@@ -239,14 +394,13 @@ func (d *subtitlePlanDisk) save(key subtitleFileKey, p *mkvfilter.Projection) {
 	if !ok {
 		return
 	}
-	select {
-	case d.jobs <- subtitlePlanDiskJob{digest: digest, size: key.size, projection: p}:
-	default:
+	job := subtitlePlanDiskJob{digest: digest, size: key.size, projection: p, ctx: d.ctx}
+	if err := d.submit(d.ctx, job, false); errors.Is(err, errSubtitlePlanDiskQueueFull) {
 		subtitleMetrics.writeFailures[subtitleWriteQueueFull].Add(1)
 	}
 }
 
-func (d *subtitlePlanDisk) work(read func(context.Context, [sha256.Size]byte, int64) (*mkvfilter.Projection, bool)) {
+func (d *subtitlePlanDisk) work(read func(context.Context, [sha256.Size]byte, int64) subtitlePlanDiskResult) {
 	for d.ctx.Err() == nil {
 		select {
 		case <-d.ctx.Done():
@@ -255,58 +409,149 @@ func (d *subtitlePlanDisk) work(read func(context.Context, [sha256.Size]byte, in
 			if d.ctx.Err() != nil {
 				return
 			}
-			switch {
-			case job.barrier != nil:
+			if job.barrier != nil {
 				close(job.barrier)
-			case job.lookup != nil:
-				if job.lookupCtx.Err() == nil {
-					projection, hit := read(job.lookupCtx, job.digest, job.size)
-					job.lookup <- subtitlePlanDiskResult{projection: projection, hit: hit}
-				}
-			default:
-				payload, ok := mkvfilter.EncodeCachedProjection(job.projection, job.size)
-				if ok && len(payload)+subtitlePlanDiskHeaderSize+sha256.Size <= subtitlePlanDiskRecordLimit {
-					d.write(subtitlePlanSlotName(job.digest), subtitlePlanRecord(job.digest, payload))
-				} else {
-					subtitleMetrics.writeFailures[subtitleWriteUnsupported].Add(1)
-				}
+				continue
+			}
+			if job.ctx.Err() != nil {
+				continue
+			}
+			var result subtitlePlanDiskResult
+			if job.read {
+				result = read(job.ctx, job.digest, job.size)
+			} else {
+				result.err = d.saveRecord(job)
+				noteSubtitlePlanWrite(result.err)
+			}
+			if job.reply != nil {
+				job.reply <- result
 			}
 		}
 	}
 }
 
+func noteSubtitlePlanWrite(err error) {
+	switch {
+	case err == nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, errSubtitlePlanDiskFull):
+		subtitleMetrics.writeFailures[subtitleWriteQuotaFull].Add(1)
+	case errors.Is(err, errSubtitlePlanDiskUnsupported):
+		subtitleMetrics.writeFailures[subtitleWriteUnsupported].Add(1)
+	default:
+		subtitleMetrics.writeFailures[subtitleWriteIO].Add(1)
+	}
+}
+
+func (d *subtitlePlanDisk) saveRecord(job subtitlePlanDiskJob) error {
+	payload, ok := mkvfilter.EncodeCachedProjection(job.projection, job.size)
+	if !ok || len(payload)+subtitlePlanDiskHeaderSize+sha256.Size > subtitlePlanDiskRecordLimit {
+		return errSubtitlePlanDiskUnsupported
+	}
+	// A retained legacy record is a durable hit too. Do not duplicate its
+	// allocation just to move it to the newer layout.
+	current := d.read(job.ctx, job.digest, job.size)
+	if current.hit || current.err != nil {
+		return current.err
+	}
+	if d.inventory == nil {
+		return errSubtitlePlanDiskUnavailable
+	}
+	if d.inventory.unit > d.quota-d.inventory.stats.bytes {
+		return errSubtitlePlanDiskFull
+	}
+	shard, err := d.openShard(job.digest, true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = shard.Close() }()
+	record := subtitlePlanRecord(job.digest, payload)
+	if err := d.write(job.ctx, shard, job.digest, record); err != nil {
+		return err
+	}
+	if job.reply != nil {
+		result := readSubtitlePlan(job.ctx, shard, subtitlePlanRecordName(job.digest), job.digest, job.size)
+		if result.err != nil {
+			return result.err
+		}
+		if !result.hit {
+			return errSubtitlePlanDiskReadback
+		}
+	}
+	return nil
+}
+
 // write publishes through one exclusive staging file under the writer lock.
 // An interrupted write or a failed rename leaves any old record intact.
-func (d *subtitlePlanDisk) write(name string, record []byte) {
-	if d.ctx.Err() != nil {
-		return
+func (d *subtitlePlanDisk) write(ctx context.Context, shard *os.Root, digest [sha256.Size]byte, record []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := d.ctx.Err(); err != nil {
+		return err
 	}
 	f, err := d.root.OpenFile(subtitlePlanDiskStage, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
-		subtitleMetrics.writeFailures[subtitleWriteIO].Add(1)
-		return
+		return err
 	}
-	defer func() { _ = d.root.Remove(subtitlePlanDiskStage) }()
-	if _, err := f.Write(record); err != nil || d.ctx.Err() != nil {
-		_ = f.Close()
-		if err != nil {
-			subtitleMetrics.writeFailures[subtitleWriteIO].Add(1)
+	i := d.inventory
+	i.set(subtitlePlanDiskStage, i.unit)
+	d.publishInventory()
+	defer func() {
+		if err := d.root.Remove(subtitlePlanDiskStage); err == nil || errors.Is(err, os.ErrNotExist) {
+			i.set(subtitlePlanDiskStage, 0)
+			d.publishInventory()
 		}
-		return
+	}()
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+		}
+	}()
+	if _, err := f.Write(record); err != nil {
+		return err
 	}
-	err = f.Sync()
-	if closeErr := f.Close(); err != nil || closeErr != nil {
-		subtitleMetrics.writeFailures[subtitleWriteIO].Add(1)
-		return
+	if err := f.Sync(); err != nil {
+		return err
 	}
-	if d.ctx.Err() != nil {
-		return
+	info, err := f.Stat()
+	if err != nil {
+		return err
 	}
-	// Only the writer touches the stage; a reader sees the old record or
-	// the new one. Cache entries can be rebuilt after a crash.
-	if err := d.root.Rename(subtitlePlanDiskStage, name); err != nil {
-		subtitleMetrics.writeFailures[subtitleWriteIO].Add(1)
+	charge := i.charge(info)
+	i.set(subtitlePlanDiskStage, charge)
+	if i.stats.bytes > d.quota {
+		return errSubtitlePlanDiskFull
 	}
+	err = f.Close()
+	f = nil
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := d.ctx.Err(); err != nil {
+		return err
+	}
+	// Publish into the checked shard, through directory descriptors, so a
+	// concurrent path replacement cannot redirect the rename through a link.
+	sourceDir, err := d.root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = sourceDir.Close() }()
+	destDir, err := shard.Open(".")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = destDir.Close() }()
+	if err := unix.Renameat(int(sourceDir.Fd()), subtitlePlanDiskStage, int(destDir.Fd()), subtitlePlanRecordName(digest)); err != nil {
+		return err
+	}
+	i.set(subtitlePlanDiskStage, 0)
+	i.set(subtitlePlanRecordPath(digest), charge)
+	d.publishInventory()
+	return nil
 }
 
 // drain waits for writes already queued before the barrier. Canceling the

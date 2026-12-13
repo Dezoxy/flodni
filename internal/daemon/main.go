@@ -842,6 +842,8 @@ func Run() {
 	}
 	rootData := &VirtualMkvRoot{sourcePath: source, subtitleMount: newConfiguredSubtitleMount(gc(), backgroundStopChan)}
 	defer stopSubtitleMount(rootData.subtitleMount)
+	app.subtitlePlanMount.Store(rootData.subtitleMount)
+	defer app.subtitlePlanMount.Store(nil)
 
 	go func() {
 		if err := controlSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

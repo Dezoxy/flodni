@@ -209,20 +209,25 @@ To reuse completed plans after a restart, set `persist_subtitle_plans`
 to `true` in `config.json` or enable **Keep subtitle plans across restarts**
 in the control panel, then restart. The default is `false`. This setting
 requires subtitle hiding and an existing `warmup_dir`. Flodni keeps the
-plans under `warmup_dir/subtitle-plans` in a private directory. The cache
-has 65,536 slots of up to 4 KiB each, for up to 256 MiB of records in
-addition to warmup index data, filesystem overhead and one staging file.
-The four hexadecimal characters in each slot name come from a digest of
-the torrent file identity. Records hold that digest and checksummed plans
-limited to 300 edit ranges and 1 MiB of total edited bytes. They contain
-no paths, titles, trackers, credentials or raw media bytes.
+plans under `warmup_dir/subtitle-plans` in a private directory. New
+records live at `subtitle-plans/v2/<prefix>/<full-digest>`, using the
+first two hexadecimal characters of the file identity digest as a shard.
+Records hold that digest and checksummed plans limited to 4 KiB per
+record, 300 edit ranges and 1 MiB of total edited bytes. The plan cache
+has its own 256 MiB record allocation limit. Evicting a file's cached
+media windows leaves its subtitle plan available. Records contain no
+paths, titles, trackers, credentials or raw media bytes.
 
 A disk cache hit skips metadata preparation. An offline read can still
 succeed when its raw media bytes are available in the warmup cache. Flodni
 waits up to 100 ms for a disk lookup. A busy or slow cache, or a missing,
-incompatible, invalid or displaced entry, falls back to preparation. A
-plan above the storage limits or a busy write queue can skip the disk
-write.
+incompatible or invalid entry, falls back to preparation. A compatible
+legacy record remains in place and may answer a lookup when there is no
+usable new record. The disk worker inventories both layouts once when it
+starts and charges at least one filesystem allocation unit per record,
+or the actual allocated size when larger. It reserves space for the
+staged record. A full store refuses new plans and retains existing ones.
+An oversized plan or a busy write queue can also skip the disk write.
 
 To disable reuse across restarts, turn `persist_subtitle_plans` off and
 restart. Existing cache files stay on disk and reusable scans still use
@@ -3349,7 +3354,11 @@ scraper on the same host or Docker network.
 | `flodni_subtitle_plan_cache_lookups_total` | counter | `layer`, `outcome` | `hit` or `miss` for `memory` or `disk`. Excludes settled handles and disabled disk persistence. |
 | `flodni_subtitle_prepare_retries_total` | counter | none | Parsing attempts that resume parked work. |
 | `flodni_subtitle_verified_fetch_bytes_total` | counter | none | Bytes returned by the verified metadata reader, including bytes already present in the torrent engine. |
-| `flodni_subtitle_plan_cache_write_failures_total` | counter | `reason` | Disk plans not saved due to `queue_full`, `unsupported_plan` or `io_error`. |
+| `flodni_subtitle_plan_cache_write_failures_total` | counter | `reason` | Disk plans not saved due to `queue_full`, `unsupported_plan`, `quota_full` or `io_error`. |
+| `flodni_subtitle_plan_cache_bytes` | gauge | none | Accounted plan record allocation across both layouts, including staging. |
+| `flodni_subtitle_plan_cache_quota_bytes` | gauge | none | Plan record allocation limit, 256 MiB when enabled. |
+| `flodni_subtitle_plan_cache_inventory_ready` | gauge | none | 1 after the disk worker completes its inventory. 0 while pending or after an inventory failure. |
+| `flodni_subtitle_plan_cache_records` | gauge | `layout` | Managed files in the `legacy` and `sharded` layouts. These counts describe storage occupancy. A lookup checks record validity. |
 | `flodni_sessions_closed_total` | counter | `outcome` | Closed sessions: `served`, `probe`, `unserved`, `dead_swarm`. |
 | `flodni_plays_total` | counter | `stalled` | Confirmed plays that ended, one per `[Play]` line (see Logging). `stalled` is `true` when the play had at least one stall. Both from 0. |
 | `flodni_play_start_seconds` | histogram | none | Open to the first raw byte of the first session of each confirmed play that ended, in seconds. Recorded before subtitle projection. |
