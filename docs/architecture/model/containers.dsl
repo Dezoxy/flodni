@@ -5,7 +5,7 @@
 flodni = softwareSystem "Flodni" "Presents torrents as ordinary media files and streams their bytes on demand, without downloading whole files to disk." {
 
     daemon = container "Flodni Daemon" "Single Go binary: mounts the virtual library, runs the torrent engine and serves the control API." "Go 1.27, cgo FUSE" "Layer Runtime" {
-        vfs = component "Virtual Filesystem" "Serves reads on stub files by asking the engine for the byte range. internal/vfs." "Go, libfuse3" "Layer Runtime"
+        vfs = component "Virtual Filesystem" "Serves stub file reads and applies the optional subtitle view. internal/daemon, internal/vfs, internal/mkvfilter." "Go, libfuse3" "Layer Runtime"
         engine = component "Torrent Engine" "GoStorm on a vendored anacrolix/torrent: sessions, piece priority, read-ahead and the piece cache. Its HTTP server on port 8090 is gated by the API auth gate, with the bearer header only. internal/gostorm." "Go" "Layer Runtime"
         library = component "Library Manager" "Files, replaces and removes stubs. Owns each release's warm policy. internal/library." "Go" "Layer Runtime"
         control = component "Control API and Panel" "HTTP API and control panel for configuration, library operations and metrics. Every route but the panel page and the health and liveness probes sits behind the API auth gate. internal/daemon, internal/library." "Go net/http" "Layer Runtime,Web UI"
@@ -15,13 +15,16 @@ flodni = softwareSystem "Flodni" "Presents torrents as ordinary media files and 
     }
 
     stubs = container "Stub Library" "Small files on the host, one per title, that name a torrent and a file inside it." "Files on disk" "Layer Data,Storage"
-    state = container "State Stores" "Torrent database, metadata index and the on-disk index cache." "bbolt, SQLite, files" "Layer Data,Database"
+    state = container "State Stores" "Torrent database, metadata index, on-disk index cache and optional subtitle plan cache." "bbolt, SQLite, files" "Layer Data,Database"
     tokenFile = container "Token File" "Named, scoped API tokens, stored as SHA-256 hashes and never as the token itself. Read once at start, never written by Flodni." "JSON file (auth_tokens_file)" "Layer Data,Storage"
     config = container "Configuration" "One JSON file with every setting. Holds tracker credentials, the legacy single api_token and the path of the token file." "config.json" "Layer Data,Storage"
+
+    daemon -> state "Stores torrents, metadata and caches in" "File I/O"
 
     daemon.vfs -> daemon.warmup "Reads head and index bytes from" "In-process"
     daemon.vfs -> daemon.engine "Requests byte ranges from" "In-process"
     daemon.vfs -> stubs "Lists and resolves" "File I/O"
+    daemon.vfs -> state "Reuses and stores completed subtitle plans when enabled" "File I/O"
     daemon.vfs -> daemon.library "Checks warm policy and delegates removal to" "In-process"
     daemon.library -> stubs "Writes, replaces and removes" "File I/O"
     daemon.library -> state "Stores episode records and cold overrides in" "SQLite"

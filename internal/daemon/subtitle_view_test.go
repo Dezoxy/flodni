@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"flodni/internal/cache"
+	"flodni/internal/gostorm/torr"
 	"flodni/internal/vfs"
 	"flodni/internal/warmup"
 
@@ -35,22 +36,44 @@ func subtitleViewFixture(t *testing.T) (data []byte, trackType int) {
 	return data, trackType
 }
 
-func TestEmbeddedSubtitleViewProjectsRAMReadAndPreservesOriginal(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		name := "disabled"
-		if enabled {
-			name = "enabled"
+func useVerifiedSubtitleMetadata(t *testing.T, engine *fakeEngine, data []byte) {
+	t.Helper()
+	engine.blockFn = func(_ int, off int64, p []byte) (int, error) {
+		return copy(p, data[off:]), nil
+	}
+	engine.blockContextFn = func(ctx context.Context, hash string, fileID int, off int64, p []byte) (int, error) {
+		if !torr.RequiresVerifiedDemand(ctx) {
+			t.Error("metadata request did not use verified demand")
+			return 0, errors.New("unverified metadata request")
 		}
-		t.Run(name, func(t *testing.T) {
-			useFreshReadPath(t) // A stray engine fetch would reach a nil bridge.
+		return engine.FetchBlock(hash, fileID, off, p)
+	}
+}
+
+func TestEmbeddedSubtitleViewProjectsRAMReadAndPreservesOriginal(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		enabled  bool
+		resolved bool
+	}{
+		{name: "disabled", resolved: true},
+		{name: "unresolved", enabled: true},
+		{name: "resolved", enabled: true, resolved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fe := useEngineReadPath(t)
 			data, trackType := subtitleViewFixture(t)
 			h := engineHandle("/test/subtitle-ram.mkv", int64(len(data)))
-			if enabled {
+			useVerifiedSubtitleMetadata(t, fe, data)
+			if !tc.resolved {
+				h.hash = ""
+			}
+			if tc.enabled {
 				h.subtitleView = new(subtitleView)
 			}
 			raCache.Put(h.path, 0, h.size-1, data)
 			got := readBytes(t, h, len(data), 0)
-			if enabled {
+			if tc.enabled {
 				if got[trackType] == data[trackType] || !bytes.Equal(got[:trackType], data[:trackType]) {
 					t.Fatalf("expected only the subtitle declaration to change, got %x", got)
 				}
@@ -64,19 +87,50 @@ func TestEmbeddedSubtitleViewProjectsRAMReadAndPreservesOriginal(t *testing.T) {
 			if cached := raCache.Get(h.path, 0, h.size-1); !bytes.Equal(cached, data) {
 				t.Fatal("projection changed the shared RAM cache")
 			}
+			if (len(fe.blockCalls()) > 0) != (tc.enabled && tc.resolved) {
+				t.Fatalf("unexpected metadata requests: %+v", fe.blockCalls())
+			}
 		})
 	}
 }
 
 func TestEmbeddedSubtitleViewUsesRealContainerMagic(t *testing.T) {
-	useFreshReadPath(t)
+	fe := useEngineReadPath(t)
 	data := []byte("\x00\x00\x00\x18ftypisommp41")
+	useVerifiedSubtitleMetadata(t, fe, data)
 	h := engineHandle("/test/non-matroska.mkv", int64(len(data)))
 	h.subtitleView = new(subtitleView)
 	raCache.Put(h.path, 0, h.size-1, data)
 	// Start past offset zero, as a scanner may. The raw RAM cache has the head.
 	if got := readBytes(t, h, len(data)-5, 5); !bytes.Equal(got, data[5:]) {
 		t.Fatalf("non-Matroska bytes changed: %x", got)
+	}
+	if calls := fe.blockCalls(); len(calls) != 1 || calls[0].off != 0 || calls[0].n != 4 {
+		t.Fatalf("container detection requests: %+v", calls)
+	}
+}
+
+func TestEmbeddedSubtitleViewDoesNotReuseAnUnresolvedResult(t *testing.T) {
+	useFreshReadPath(t) // Unresolved reads have no engine to consult.
+	data, trackType := subtitleViewFixture(t)
+	raw := bytes.Clone(data)
+	clear(raw[:4])
+	h := engineHandle("/test/subtitle-unresolved.mkv", int64(len(data)))
+	h.hash = ""
+	mount := newSubtitleMount(true, nil)
+	t.Cleanup(mount.cancel)
+	h.subtitleView = newSubtitleView(mount)
+	prev := readInnerCall
+	readInnerCall = func(_ *MkvHandle, _ context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+		return fuse.ReadResultData(dest[:copy(dest, raw[off:])]), 0
+	}
+	t.Cleanup(func() { readInnerCall = prev })
+	if got := readBytes(t, h, len(raw), 0); !bytes.Equal(got, raw) {
+		t.Fatal("the first unresolved non-Matroska sample changed")
+	}
+	raw = data
+	if got := readBytes(t, h, len(data), 0); got[trackType] != 0x21 {
+		t.Fatalf("the second unresolved sample reused the earlier no-op: got track type 0x%x", got[trackType])
 	}
 }
 
@@ -134,18 +188,19 @@ func TestEmbeddedSubtitleViewProjectsWarmReadAndPreservesOriginal(t *testing.T) 
 	fe := useEngineReadPath(t)
 	hash := useDiskWarmup(t)
 	data, trackType := subtitleViewFixture(t)
+	useVerifiedSubtitleMetadata(t, fe, data)
 	h := engineHandle("/test/subtitle-warm.mkv", int64(len(data)))
 	h.hash, h.usesWarmup, h.subtitleView = hash, true, new(subtitleView)
 	warmup.DiskWarmup.WriteChunk(hash, h.fileID, data, 0)
 	waitUntil(t, "the raw head write", func() bool {
 		return warmup.DiskWarmup.GetAvailableRange(hash, h.fileID) == int64(len(data))
 	})
-	// A one-byte first read at the subtitle type must probe the rest of the same raw head.
+	// The requested byte comes from SSD, while preparation checks the engine.
 	if got := readBytes(t, h, 1, int64(trackType)); got[0] == data[trackType] {
 		t.Fatal("warm read exposed the embedded subtitle track type")
 	}
-	if len(fe.aheadCalls())+len(fe.blockCalls()) != 0 {
-		t.Fatal("warm bytes should satisfy the whole metadata probe")
+	if len(fe.aheadCalls()) != 0 || len(fe.blockCalls()) == 0 {
+		t.Fatalf("expected the warm raw read and a separate verified probe, got %v, %v", fe.aheadCalls(), fe.blockCalls())
 	}
 	raw := make([]byte, len(data))
 	if n, err := warmup.DiskWarmup.ReadAt(hash, h.fileID, raw, 0); err != nil || n != len(data) || !bytes.Equal(raw, data) {
@@ -154,19 +209,24 @@ func TestEmbeddedSubtitleViewProjectsWarmReadAndPreservesOriginal(t *testing.T) 
 }
 
 func TestEmbeddedSubtitleViewProjectsShortReadRepair(t *testing.T) {
-	useFreshReadPath(t)
+	fe := useEngineReadPath(t)
 	data, trackType := subtitleViewFixture(t)
+	useVerifiedSubtitleMetadata(t, fe, data)
 	calls := fakeReadInner(t, data, trackType, len(data)-trackType)
 	h := engineHandle("/test/subtitle-repaired.mkv", int64(len(data)))
 	h.subtitleView = new(subtitleView)
 	if got := readBytes(t, h, len(data), 0); got[trackType] == data[trackType] || *calls != 2 {
 		t.Fatalf("repaired read exposed the subtitle type: type=%#x inner calls=%d", got[trackType], *calls)
 	}
+	if len(fe.blockCalls()) == 0 {
+		t.Fatal("repaired raw read bypassed verified preparation")
+	}
 }
 
 func TestEmbeddedSubtitleViewProjectsEngineReadAndPreservesOriginal(t *testing.T) {
 	fe := useEngineReadPath(t)
 	data, trackType := subtitleViewFixture(t)
+	useVerifiedSubtitleMetadata(t, fe, data)
 	fe.aheadFn = func(_ int, off int64, buf, dest []byte, onFill func(int, bool, error)) (int, error) {
 		n := copy(buf, data[off:])
 		onFill(n, true, nil)
@@ -179,8 +239,8 @@ func TestEmbeddedSubtitleViewProjectsEngineReadAndPreservesOriginal(t *testing.T
 	if got := readBytes(t, h, len(data), 0); got[trackType] == data[trackType] {
 		t.Fatal("engine read exposed the embedded subtitle track type")
 	}
-	if len(fe.aheadCalls()) != 1 || len(fe.blockCalls()) != 0 {
-		t.Fatalf("wanted one engine read and no second probe fetch, got %v, %v", fe.aheadCalls(), fe.blockCalls())
+	if len(fe.aheadCalls()) != 1 || len(fe.blockCalls()) == 0 {
+		t.Fatalf("wanted one ordinary read with separate verified metadata, got %v, %v", fe.aheadCalls(), fe.blockCalls())
 	}
 	if cached := raCache.Get(h.path, 0, h.size-1); !bytes.Equal(cached, data) {
 		t.Fatal("projection changed the original engine read-ahead data")
@@ -192,9 +252,7 @@ func TestEmbeddedSubtitleViewRejectsStalePathBytesForASharedPlan(t *testing.T) {
 	data, trackType := subtitleViewFixture(t)
 	mount := newSubtitleMount(true, nil)
 	t.Cleanup(mount.cancel)
-	fe.blockFn = func(_ int, off int64, p []byte) (int, error) {
-		return copy(p, data[off:]), nil
-	}
+	useVerifiedSubtitleMetadata(t, fe, data)
 	first := engineHandle("/test/replaced-stub.mkv", int64(len(data)))
 	first.subtitleView = newSubtitleView(mount)
 	// An unresolved handle can serve its local sample. Once resolved, neither
@@ -203,6 +261,9 @@ func TestEmbeddedSubtitleViewRejectsStalePathBytesForASharedPlan(t *testing.T) {
 	raCache.Put(first.path, 0, first.size-1, stale)
 	first.hash = ""
 	readBytes(t, first, len(stale), 0)
+	if len(fe.blockCalls()) != 0 {
+		t.Fatal("unresolved handle tried to verify an unknown torrent")
+	}
 	first.hash = testHash
 	readBytes(t, first, len(stale), 0)
 	fetches := len(fe.blockCalls())
@@ -217,6 +278,98 @@ func TestEmbeddedSubtitleViewRejectsStalePathBytesForASharedPlan(t *testing.T) {
 	}
 }
 
+func TestEmbeddedSubtitleViewUsesOnlyVerifiedMetadataAcrossRetries(t *testing.T) {
+	t.Run("memory only", func(t *testing.T) { testSubtitleVerifiedRetry(t, false) })
+	t.Run("persistent", func(t *testing.T) { testSubtitleVerifiedRetry(t, true) })
+}
+
+func testSubtitleVerifiedRetry(t *testing.T, persist bool) {
+	t.Helper()
+	fe := useEngineReadPath(t)
+	hash := useDiskWarmup(t)
+	data, trackType := subtitleViewFixture(t)
+	stale := bytes.Clone(data)
+	clear(stale[:4]) // A plan built from these bytes would persist a false no-op.
+	const path = "/test/subtitle-verified.mkv"
+	newHandle := func(mount *subtitleMount) *MkvHandle {
+		h := engineHandle(path, int64(len(data)))
+		h.hash, h.usesWarmup = hash, true
+		h.subtitleView = newSubtitleView(mount)
+		return h
+	}
+	const fileID = 3 // engineHandle resolves the fixture to file 3
+	warmup.DiskWarmup.WriteChunk(hash, fileID, stale, 0)
+	waitUntil(t, "the stale SSD write", func() bool {
+		return warmup.DiskWarmup.GetAvailableRange(hash, fileID) == int64(len(stale))
+	})
+	raCache.Put(path, 0, int64(len(data))-1, stale)
+
+	prev := readInnerCall
+	readInnerCall = func(_ *MkvHandle, _ context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+		return fuse.ReadResultData(dest[:copy(dest, stale[off:])]), 0
+	}
+	t.Cleanup(func() { readInnerCall = prev })
+	var magicReads, headerReads, reads int
+	fe.blockContextFn = func(ctx context.Context, gotHash string, gotFileID int, off int64, p []byte) (int, error) {
+		reads++
+		if !torr.RequiresVerifiedDemand(ctx) || gotHash != hash || gotFileID != fileID {
+			t.Error("metadata request did not use verified demand for the resolved source")
+			return 0, errors.New("unverified metadata request")
+		}
+		if off == 0 {
+			if len(p) == 4 {
+				magicReads++
+			} else {
+				headerReads++
+				if headerReads == 1 {
+					return 0, errors.New("temporarily unavailable verified metadata")
+				}
+			}
+		}
+		return copy(p, data[off:]), nil
+	}
+	cacheDir := t.TempDir()
+	open := func() *subtitleMount {
+		mount := newSubtitleMount(true, nil)
+		t.Cleanup(func() { stopSubtitleMount(mount) })
+		if persist {
+			mount.disk = newSubtitlePlanDisk(mount.ctx, cacheDir)
+			if mount.disk == nil {
+				t.Fatal("persistent subtitle cache did not start")
+			}
+		}
+		return mount
+	}
+	mount := open()
+	h := newHandle(mount)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if res, errno := h.Read(ctx, make([]byte, len(stale)), 0); res != nil || errno != syscall.EIO || magicReads != 1 || headerReads != 1 {
+		t.Fatalf("interrupted verified plan = %v, %v, %d magic reads and %d header reads", res, errno, magicReads, headerReads)
+	}
+	if !mount.disk.drain(ctx) {
+		t.Fatal("failed preparation did not leave the persistent cache idle")
+	}
+	if _, hit := mount.disk.load(ctx, h.subtitleTarget()); hit {
+		t.Fatal("incomplete verified preparation persisted a plan")
+	}
+	// A new handle resumes the verified preparation while the stale inputs remain available.
+	if got := readBytes(t, newHandle(mount), 1, int64(trackType)); got[0] != 0x21 || magicReads != 1 || headerReads != 2 {
+		t.Fatalf("resumed verified plan got %x, %d magic reads and %d header reads", got, magicReads, headerReads)
+	}
+	if persist {
+		if !mount.disk.drain(ctx) {
+			t.Fatal("completed verified plan was not written")
+		}
+		stopSubtitleMount(mount)
+		mount = open()
+	}
+	before := reads
+	if got := readBytes(t, newHandle(mount), 1, int64(trackType)); got[0] != 0x21 || reads != before {
+		t.Fatalf("reopened verified plan got %x and made %d metadata reads", got, reads-before)
+	}
+}
+
 func TestEmbeddedSubtitleViewReusesAPlanOnlyForTheSameFile(t *testing.T) {
 	fe := useEngineReadPath(t)
 	data, trackType := subtitleViewFixture(t)
@@ -224,9 +377,7 @@ func TestEmbeddedSubtitleViewReusesAPlanOnlyForTheSameFile(t *testing.T) {
 	mount := newSubtitleMount(true, nil)
 	t.Cleanup(mount.cancel)
 	mount.plans.limit = 1
-	fe.blockFn = func(_ int, off int64, p []byte) (int, error) {
-		return copy(p, data[off:]), nil
-	}
+	useVerifiedSubtitleMetadata(t, fe, data)
 	var first *MkvHandle
 	for i, path := range []string{"/test/original.mkv", "/test/another-name.mkv", "/test/original.mkv"} {
 		h := engineHandle(path, int64(len(data)))
@@ -255,9 +406,9 @@ func TestEmbeddedSubtitleViewCacheEvictsTheLeastRecentlyUsedResult(t *testing.T)
 	cache := subtitlePlanCache{limit: 2}
 	ctx := t.Context()
 	builds := 0
-	build := func() (*subtitleOutcome, bool) {
+	build := func(*subtitlePreparation) subtitleBuild {
 		builds++
-		return &subtitleOutcome{}, false
+		return subtitleBuild{outcome: &subtitleOutcome{}}
 	}
 	a := subtitleFileKey{hash: testHash, fileID: 1, size: 10}
 	b := subtitleFileKey{hash: testHash, fileID: 2, size: 10}
@@ -552,38 +703,52 @@ func TestEmbeddedSubtitleViewProbeWaitsForLatePlaybackConfirmation(t *testing.T)
 	}
 }
 
-func TestEmbeddedSubtitleViewWakesOnlyWhenMetadataMissesTheCache(t *testing.T) {
+func TestEmbeddedSubtitleViewWakesOnlyWhenThePlanIsMissing(t *testing.T) {
 	fe := useEngineReadPath(t)
-	h := engineHandle("/test/subtitle-warm-wake.mkv", 100*mb)
+	data, _ := subtitleViewFixture(t)
+	useVerifiedSubtitleMetadata(t, fe, data)
+	mount := newSubtitleMount(true, nil)
+	t.Cleanup(mount.cancel)
+	h := engineHandle("/test/subtitle-warm-wake.mkv", int64(len(data)))
+	h.subtitleView = newSubtitleView(mount)
 	h.magnet = "magnet:?xt=urn:btih:" + h.hash
 	prevLive := torrentLive
 	t.Cleanup(func() { torrentLive = prevLive })
 	woke := 0
-	torrentLive = func(string) bool { return woke > 0 }
+	live := false
+	torrentLive = func(string) bool { return live }
 	h.wake = func(ctx context.Context, magnet string, index int) error {
 		if ctx.Err() != nil || magnet != h.magnet || index != h.fileID {
 			t.Fatalf("invalid wake context or target for file %d", index)
 		}
 		woke++
+		live = true
 		return nil
 	}
-	probe := subtitleProbe{ctx: t.Context(), h: h, hash: h.hash, fileID: h.fileID, sample: make([]byte, 4), trusted: true}
-	if n, err := probe.ReadAt(make([]byte, 4), 0); n != 4 || err != nil || woke != 0 {
-		t.Fatalf("cached metadata read = %d, %v, wake calls = %d", n, err, woke)
+	first, err := h.subtitleView.plan(t.Context(), h, data, 0)
+	if first == nil || err != nil || woke != 1 || len(fe.blockCalls()) == 0 {
+		t.Fatalf("metadata miss = %v, %v, wake calls = %d, fetches = %d", first, err, woke, len(fe.blockCalls()))
 	}
-	if n, err := probe.ReadAt(make([]byte, 4), 16); n != 4 || err != nil || woke != 1 || len(fe.blockCalls()) != 1 {
-		t.Fatalf("metadata miss = %d, %v, wake calls = %d, fetches = %d", n, err, woke, len(fe.blockCalls()))
+	live = false // A cached projection can be used after the source goes idle.
+	before := len(fe.blockCalls())
+	h.subtitleView = newSubtitleView(mount)
+	if p, err := h.subtitleView.plan(t.Context(), h, nil, 0); p != first || err != nil || woke != 1 || len(fe.blockCalls()) != before {
+		t.Fatalf("cached plan = %v, %v, wake calls = %d, fetches = %d", p, err, woke, len(fe.blockCalls())-before)
 	}
 }
 
 func TestEmbeddedSubtitleViewFailsOnAmbiguousEBML(t *testing.T) {
-	useFreshReadPath(t)
+	fe := useEngineReadPath(t)
 	data := []byte{0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0, 0}
+	useVerifiedSubtitleMetadata(t, fe, data)
 	h := engineHandle("/test/ambiguous-ebml.mkv", int64(len(data)))
 	h.subtitleView = new(subtitleView)
 	raCache.Put(h.path, 0, h.size-1, data)
 	if res, errno := h.Read(context.Background(), make([]byte, len(data)), 0); res != nil || errno != syscall.EIO {
 		t.Fatalf("ambiguous EBML returned raw bytes or wrong errno: %v, %v", res, errno)
+	}
+	if len(fe.blockCalls()) == 0 {
+		t.Fatal("ambiguous EBML never reached the parser")
 	}
 }
 

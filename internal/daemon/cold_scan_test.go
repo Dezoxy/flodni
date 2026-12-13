@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"flodni/internal/gostorm/native"
+	"flodni/internal/gostorm/torr"
 	"flodni/internal/library"
 	"flodni/internal/vfs"
 	"flodni/internal/warmup"
@@ -412,12 +413,20 @@ func TestColdScanLinkedPlayedMarkResolvesTheSelectedStub(t *testing.T) {
 func TestColdScanSubtitleMetadataProbeAlsoUsesExactDemand(t *testing.T) {
 	node, engine := useColdScan(t, true, 2)
 	h := openColdScan(t, node)
+	var verified []bool
+	engine.blockContextFn = func(ctx context.Context, _ string, _ int, off int64, p []byte) (int, error) {
+		verified = append(verified, torr.RequiresVerifiedDemand(ctx))
+		return copy(p, wantPattern(len(p), off)), nil
+	}
 	readColdScan(t, h, 0, 4096)
-	probe := subtitleProbe{ctx: context.Background(), h: h, hash: testHash, fileID: 2, trusted: true}
+	probe := subtitleProbe{ctx: context.Background(), h: h, hash: testHash, fileID: 2}
 	buf := make([]byte, 32)
 	n, err := probe.ReadAt(buf, 1*mb)
 	if err != nil || n != 32 || !bytes.Equal(buf, wantPattern(32, 1*mb)) || engine.demand.Load() != 2 {
 		t.Fatalf("subtitle probe read %d err=%v exact demands=%d", n, err, engine.demand.Load())
+	}
+	if len(verified) != 2 || verified[0] || !verified[1] {
+		t.Fatalf("cold raw and metadata verification marker = %v, want [false true]", verified)
 	}
 }
 

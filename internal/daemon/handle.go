@@ -194,7 +194,7 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 		return res, errno
 	}
 	if h.subtitleView != nil {
-		if errno := h.presentSubtitleView(fuseCtx, dest[:res.Size()], off, subtitleSourceKey(res)); errno != 0 {
+		if errno := h.presentSubtitleView(fuseCtx, dest[:res.Size()], off); errno != 0 {
 			return nil, errno
 		}
 	}
@@ -237,7 +237,6 @@ func (h *MkvHandle) readRaw(fuseCtx context.Context, dest []byte, off int64) (fu
 	fuseShortReadCount.Add(1)
 	refillCtx, cancelRefill := context.WithTimeoutCause(fuseCtx, shortReadRefillBudget, errFuseRefillTimeout)
 	defer cancelRefill()
-	source := subtitleSourceKey(res)
 
 	for attempt := 0; attempt < shortReadRefillAttempts && shortAwayFromEOF(total, len(dest), off, h.size); attempt++ {
 		if fuseCtx.Err() != nil {
@@ -260,9 +259,6 @@ func (h *MkvHandle) readRaw(fuseCtx context.Context, dest []byte, off int64) (fu
 		if m == 0 {
 			break
 		}
-		if source.hash != "" && subtitleSourceKey(sub) != source {
-			source = subtitleFileKey{}
-		}
 		total += m
 	}
 
@@ -274,9 +270,6 @@ func (h *MkvHandle) readRaw(fuseCtx context.Context, dest []byte, off int64) (fu
 	}
 
 	fuseShortReadRepaired.Add(1)
-	if source.hash != "" {
-		return subtitleSourceRead{fuse.ReadResultData(dest[:total]), source}, 0
-	}
 	return fuse.ReadResultData(dest[:total]), 0
 }
 
@@ -582,7 +575,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 				h.lastTime = now
 				h.mu.Unlock()
 				ttffRead(h.path, srcWarmupHead, time.Since(now), n, off, stallRoleOf(h, probe))
-				return h.sourceReadResult(dest[:n], source), 0
+				return fuse.ReadResultData(dest[:n]), 0
 			}
 		}
 	}
@@ -599,7 +592,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			h.lastLen, h.lastTime = n, now
 			h.mu.Unlock()
 			ttffRead(h.path, srcWarmupTail, time.Since(now), n, off, stallRoleOf(h, probe))
-			return h.sourceReadResult(dest[:n], source), 0
+			return fuse.ReadResultData(dest[:n]), 0
 		}
 
 		// On SSD tail miss, use stateless FetchBlock to preserve the head pump.
@@ -626,7 +619,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 				h.lastLen, h.lastTime = nFetch, now
 				h.mu.Unlock()
 				ttffRead(h.path, srcFetchBlock, time.Since(now), nFetch, off, stallRoleOf(h, probe))
-				return h.sourceReadResult(dest[:nFetch], source), 0
+				return fuse.ReadResultData(dest[:nFetch]), 0
 			}
 		}
 	}
@@ -717,7 +710,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			return nil, errno
 		}
 		timing.BytesRead = n
-		return h.sourceReadResult(dest[:n], source), 0
+		return fuse.ReadResultData(dest[:n]), 0
 	}
 	if h.cold != nil {
 		// A promoted cold handle can reach this branch without ever activating if
@@ -879,7 +872,6 @@ pumpSlotResolved:
 	// FALLBACK: Data Fetch with V265 Retry
 	// If cache miss, use FetchAhead. Retry up to 3 times if torrent not ready (async Wake).
 	var n int
-	var fetchSource subtitleFileKey
 
 	// releaseFlight is set when this read leads the singleflight below. The read-ahead window
 	// keeps filling after this function returns, so the flight is released from the fill's
@@ -988,7 +980,7 @@ pumpSlotResolved:
 		fetchStart := time.Now()
 
 		for attempt := 0; attempt < 3; attempt++ {
-			fetchSource = h.subtitleTarget()
+			fetchSource := h.subtitleTarget()
 			bufPtr := readBufferPool.Get().(*[]byte)
 
 			limit := fetchSize
@@ -1127,7 +1119,7 @@ DATA_READY:
 			}
 		}
 
-		return h.sourceReadResult(dest[:n], fetchSource), 0
+		return fuse.ReadResultData(dest[:n]), 0
 	}
 
 	return fuse.ReadResultData(dest[:0]), 0

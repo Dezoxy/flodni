@@ -30,6 +30,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		var posted struct {
 			config.Config
 			CatchupEvictNeverPlayed *bool `json:"warm_catchup_evict_never_played"`
+			PersistSubtitlePlans    *bool `json:"persist_subtitle_plans"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&posted); err != nil {
 			http.Error(w, err.Error(), 400)
@@ -68,10 +69,14 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 				"config.json cannot be read or parsed; fix it before saving through the API")
 			return
 		}
-		// Keep the opt-in when an older config client does not send the setting.
+		// Keep opt-ins that an older config client does not send.
 		newCfg.WarmCatchupEvictNeverPlayed = onDisk.WarmCatchupEvictNeverPlayed
 		if posted.CatchupEvictNeverPlayed != nil {
 			newCfg.WarmCatchupEvictNeverPlayed = *posted.CatchupEvictNeverPlayed
+		}
+		newCfg.PersistSubtitlePlans = onDisk.PersistSubtitlePlans
+		if posted.PersistSubtitlePlans != nil {
+			newCfg.PersistSubtitlePlans = *posted.PersistSubtitlePlans
 		}
 		// Scoped mode holds the auth settings at the copy read at start (refuseScopedSave).
 		// The other modes keep the file's own values, as before.

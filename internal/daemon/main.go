@@ -30,7 +30,6 @@ import (
 	"flodni/internal/warmer"
 	"flodni/internal/warmup"
 	"fmt"
-	"golang.org/x/sys/cpu"
 	"net/http"
 	"os"
 	"os/signal"
@@ -42,6 +41,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/cpu"
 
 	"github.com/anacrolix/torrent"
 	"github.com/hanwen/go-fuse/v2/fs"
@@ -834,6 +835,9 @@ func Run() {
 		WriteTimeout:      600 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	rootData := &VirtualMkvRoot{sourcePath: source, subtitleMount: newConfiguredSubtitleMount(gc(), backgroundStopChan)}
+	defer stopSubtitleMount(rootData.subtitleMount)
+
 	go func() {
 		if err := controlSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Info(fmt.Sprintf("[Control] server on %s stopped: %v", controlSrv.Addr, err), "addr", controlSrv.Addr, "err", err)
@@ -878,6 +882,7 @@ func Run() {
 				if globalCleanupManager != nil {
 					globalCleanupManager.Stop()
 				}
+				stopSubtitleMount(rootData.subtitleMount)
 			},
 			unmount: func() error {
 				if server == nil {
@@ -894,18 +899,13 @@ func Run() {
 		os.Exit(code)
 	}()
 
-	// Crea root node virtuale
-	rootData := &VirtualMkvRoot{sourcePath: source, subtitleMount: newSubtitleMount(gc().HideEmbeddedSubtitles, backgroundStopChan)}
-	if rootData.subtitleMount != nil {
-		defer rootData.subtitleMount.cancel()
-	}
-
 	if w := fuseTTLWarning(gc()); w != "" {
 		logger.Warn(w)
 	}
 	server, err = fs.Mount(mount, rootData, fuseOptions(gc()))
 	if err != nil {
 		logger.Error("FUSE mount failed", "err", err)
+		stopSubtitleMount(rootData.subtitleMount)
 		os.Exit(1)
 	}
 
@@ -919,6 +919,34 @@ func Run() {
 	server.Wait()
 	if deferToShutdown() {
 		select {} // the shutdown goroutine exits with the right code by its deadline
+	}
+}
+
+// newConfiguredSubtitleMount snapshots both subtitle switches for this FUSE mount.
+func newConfiguredSubtitleMount(cfg *config.Config, stop <-chan struct{}) *subtitleMount {
+	mount := newSubtitleMount(cfg.HideEmbeddedSubtitles, stop)
+	if mount == nil || !cfg.PersistSubtitlePlans {
+		return mount
+	}
+	if cfg.WarmupDir == "" {
+		logger.Warn("[Subtitles] Persistent plan cache disabled because warmup_dir is unset")
+		return mount
+	}
+	mount.disk = newSubtitlePlanDisk(mount.ctx, cfg.WarmupDir)
+	if mount.disk == nil {
+		logger.Warn("[Subtitles] Persistent plan cache disabled because warmup_dir is unavailable")
+	} else {
+		logger.Info("[Subtitles] Persistent plan cache enabled")
+	}
+	return mount
+}
+
+func stopSubtitleMount(mount *subtitleMount) {
+	if mount != nil {
+		mount.cancel()
+		ctx, cancel := context.WithTimeout(context.Background(), subtitlePlanDiskStopLimit)
+		defer cancel()
+		mount.disk.wait(ctx)
 	}
 }
 

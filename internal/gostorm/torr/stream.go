@@ -272,10 +272,20 @@ func (c *progressContent) Read(p []byte) (int, error) {
 // alone calls context.Background(), which never unblocks on a piece that never arrives).
 type ctxReader struct {
 	*torrstor.Reader
-	ctx context.Context
+	ctx      context.Context
+	demand   bool
+	verified bool
 }
 
 func (r *ctxReader) Read(p []byte) (int, error) {
+	if r.demand {
+		if err := r.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	if r.verified {
+		return r.Reader.ReadVerifiedContext(r.ctx, p)
+	}
 	return r.Reader.ReadContext(r.ctx, p)
 }
 
@@ -323,9 +333,25 @@ func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter
 	return t.stream(fileID, 0, req, resp)
 }
 
-// StreamDemand is the in-process cold read path. It clamps the reader independent
-// of the configured playback read-ahead and checks the live file identity's length.
+type verifiedDemandKey struct{}
+
+// WithVerifiedDemand makes in-process demand reads wait for piece checksums.
+// Ordinary streams ignore this marker and public headers cannot set it.
+func WithVerifiedDemand(ctx context.Context) context.Context {
+	return context.WithValue(ctx, verifiedDemandKey{}, true)
+}
+
+// RequiresVerifiedDemand reports whether the caller marked this context.
+func RequiresVerifiedDemand(ctx context.Context) bool {
+	return ctx.Value(verifiedDemandKey{}) == true
+}
+
+// StreamDemand clamps in-process range reads independently of the configured
+// playback read-ahead and checks the live file identity's length.
 func (t *Torrent) StreamDemand(fileID int, size int64, req *http.Request, resp http.ResponseWriter) error {
+	if err := req.Context().Err(); err != nil {
+		return err
+	}
 	if size <= 0 {
 		return ErrProbeFile
 	}
@@ -336,6 +362,9 @@ func (t *Torrent) stream(fileID int, demandSize int64, req *http.Request, resp h
 	// Increment active streams counter
 	streamID := atomic.AddInt32(&activeStreams, 1)
 	defer atomic.AddInt32(&activeStreams, -1)
+	demand := demandSize > 0
+	verified := demand && RequiresVerifiedDemand(req.Context())
+	responsive := !verified && torrstor.IsResponsive()
 	// Stream disconnect timeout (same as torrent)
 	streamTimeout := sets.BTsets.TorrentDisconnectTimeout
 	// V800: In STRICT mode (non-responsive), pieces must complete SHA-1 verification before serving.
@@ -343,7 +372,7 @@ func (t *Torrent) stream(fileID int, demandSize int64, req *http.Request, resp h
 	// expires mid-piece on slow swarms, killing the stream and forcing reconnect thrashing.
 	// Doubling the timeout for STRICT mode gives pieces enough time to complete without affecting
 	// TorrentDisconnectTimeout's use elsewhere (torrent expiry, idle detection, AI Tuner).
-	if !torrstor.IsResponsive() {
+	if !responsive {
 		streamTimeout *= 2
 	}
 
@@ -379,7 +408,7 @@ func (t *Torrent) stream(fileID int, demandSize int64, req *http.Request, resp h
 		return fmt.Errorf("file with id %v not found", fileID)
 	}
 	end, bounded := boundedRangeEnd(req.Header.Get("Range"), file.Length())
-	if demandSize > 0 && (!bounded || file.Length() != demandSize) {
+	if demand && (!bounded || file.Length() != demandSize) {
 		return ErrProbeFile
 	}
 	// Check file size limit
@@ -388,6 +417,11 @@ func (t *Torrent) stream(fileID int, demandSize int64, req *http.Request, resp h
 		log.Printf("File %s size (%d) exceeded max allowed %d bytes", file.DisplayPath(), file.Length(), sets.MaxSize)
 		http.Error(resp, err.Error(), http.StatusForbidden)
 		return err
+	}
+	if demand {
+		if err := req.Context().Err(); err != nil {
+			return err
+		}
 	}
 	// Create reader with context for timeout
 	reader := t.NewReader(file)
@@ -398,8 +432,7 @@ func (t *Torrent) stream(fileID int, demandSize int64, req *http.Request, resp h
 	// Ensure reader is always closed
 	defer t.CloseReader(reader)
 
-	// V303: Use thread-safe AdaptiveShield check
-	if torrstor.IsResponsive() {
+	if responsive {
 		reader.SetResponsive()
 	}
 	// A bounded range (FetchBlock, FetchAhead) needs no read-ahead past its end; the pump
@@ -407,7 +440,7 @@ func (t *Torrent) stream(fileID int, demandSize int64, req *http.Request, resp h
 	if bounded {
 		reader.SetBounded(end) // metrics and protection, with the read-ahead clamp on or off
 	}
-	if bounded && (torrstor.BoundedReadahead || demandSize > 0) {
+	if bounded && (torrstor.BoundedReadahead || demand) {
 		reader.SetRangeEnd(end)
 	}
 	// Log connection
@@ -443,8 +476,10 @@ func (t *Torrent) stream(fileID int, demandSize int64, req *http.Request, resp h
 		resp.Header().Set("Accept-Ranges", "bytes")
 	}
 	serveStream(resp, req, file.Path(), time.Unix(t.Timestamp, 0),
-		time.Duration(streamTimeout)*time.Second, bounded, demandSize > 0,
-		func(ctx context.Context) io.ReadSeeker { return &ctxReader{Reader: reader, ctx: ctx} })
+		time.Duration(streamTimeout)*time.Second, bounded, demand,
+		func(ctx context.Context) io.ReadSeeker {
+			return &ctxReader{Reader: reader, ctx: ctx, demand: demand, verified: verified}
+		})
 
 	if sets.BTsets.EnableDebug {
 		if clerr != nil {

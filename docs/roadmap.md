@@ -1507,16 +1507,20 @@ reporting.
    Plan from the observed early Tracks. This relies on index completeness
    for Tracks copies in the skipped range. Ambiguous layouts use the
    structural walk, and transient source errors remain retryable.
-2. **Bounded reusable preparation.** [PLANNED] Prepare and reuse subtitle
-   plans under reader limits. Preserve useful preparation work across
-   individual reader timeouts, with bounded background effort,
-   cancellation and retry for temporary failures. Limit preparation
-   reads to the metadata needed for the plan and avoid unrestricted
-   background downloads.
-3. **Persistent projection cache.** [PLANNED] Optionally persist validated
-   plans in a versioned cache keyed by torrent hash, file index and size.
-   Invalidate incompatible entries and rebuild on a miss or invalid
-   entry using normal preparation.
+2. **Bounded reusable preparation.** [FINISHED] Share one preparation per
+   resolved torrent file. Later reads can resume work interrupted by
+   cancellation or a temporary source failure. Keep at most eight idle
+   preparations for five minutes. Only an active reader drives metadata
+   fetches, using its own deadline and reader budget. Reusable scans
+   verify metadata against completed RAM pieces even with persistence
+   disabled. A cold first open can take longer or need peers on a miss.
+3. **Persistent projection cache.** [FINISHED] With `persist_subtitle_plans`
+   enabled, store completed plans in a private, size-limited cache under
+   `warmup_dir`. Keys identify the torrent hash, file index and size.
+   A miss, incompatible version or invalid entry uses normal preparation.
+
+[ADR 0010](architecture/decisions/0010-reuse-subtitle-preparation.md) records
+the lifetime of resumable work and the persistent cache boundary.
 
 ## Done
 
