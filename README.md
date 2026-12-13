@@ -145,14 +145,29 @@ In this view, Flodni presents embedded Matroska subtitle tracks as opaque
 metadata. This covers text and bitmap tracks regardless of audio language or
 release. File lengths, offsets, audio and video bytes, and media blocks stay
 intact. Subtitle payloads remain in their original blocks. The torrent and
-Flodni's caches retain the original bytes, and external subtitle files can
-still be used. Flodni identifies the actual container by its header. Other
-containers pass through byte for byte even if the stub ends in `.mkv`.
+Flodni's raw media caches retain the original bytes. External subtitle
+files can still be used. Flodni identifies the actual container by its
+header. Other containers pass through byte for byte even if the stub ends
+in `.mkv`.
 
-The first read identifies the container, fetching its header if needed.
-Flodni can use a known-size `Segment`'s leading `SeekHead` when it directly
-indexes every observed `Tracks` element. It walks EBML element headers to
-verify any late indexed `Tracks` at a real element boundary.
+On a plan cache miss, the first read identifies the container from its
+header. Every reusable scan uses verified metadata, including when
+persistence is disabled. The torrent engine waits for piece checksums
+and compares the bytes it copied with the current completed pieces in
+RAM before giving them to the parser. If the bytes cannot be confirmed,
+a later read can retry within its own deadline. For a resolved torrent
+file, preparation bypasses the caller's buffer and the raw SSD windows.
+While the torrent identity is unresolved, a read may use its own sample
+and the in-memory read cache for that request alone. Flodni keeps the
+plan and parser only for resolved files. A cold first open can take
+longer. If required pieces are no longer in RAM after the torrent goes
+idle, preparation can need peers even with a warm head and tail on SSD.
+Ordinary raw media reads keep their usual data path and caches.
+
+Flodni can use a known-size `Segment`'s leading `SeekHead` when it
+directly indexes every observed `Tracks` element. It
+walks EBML element headers to verify any late indexed `Tracks` at a real
+element boundary.
 
 Flodni also recognizes a narrow layout where the leading `SeekHead` has a
 single pointer to a terminal `SeekHead` of at most 4 KiB. It requires
@@ -170,35 +185,56 @@ read can retry. The structural walk skips size-declared `Clusters` by
 length, uses child headers to find the boundary of an unknown-size
 `Cluster`, and locates the end of an unknown-size `Segment`.
 
-If the initial probe needs an extended scan, the first read waits while
-Flodni follows these boundaries. This can fetch much of the torrent before
-playback, especially for recordings with many small blocks or distant
-metadata. Nearby headers in an unknown-size `Cluster` are read in windows
-of up to 16 KiB. Flodni logs the start and result of an extended scan.
-Canceling the read or stopping the mount can interrupt it. Each source
-fetch has a deadline that includes waiting for a reader slot. The whole
-FUSE read, including subtitle preparation, has an 8-second deadline for
-scan reads and a 20-second deadline for playback reads. Track and EBML
-header metadata retain a 1 MiB read budget and an element count limit.
-Flodni supports up to 16 concatenated Matroska documents. Planning failures
-return `EIO`, and the whole-request deadline takes precedence with
-`ETIMEDOUT`. Either failure serves no unfiltered bytes. A later read can
-retry a temporary fetch failure.
+An extended scan follows element boundaries. This can fetch much of a torrent
+when metadata is distant or the file contains many small blocks. Each engine
+request is limited to the required metadata range, and nearby headers in an
+unknown-size `Cluster` are read in windows of up to 16 KiB. Torrent transfers
+still work in pieces. Each source fetch has a deadline that includes waiting
+for a reader slot. The whole FUSE read, including subtitle preparation, has
+an 8-second deadline for scan reads and a 20-second deadline for playback
+reads. Track and EBML header metadata retain a 1 MiB read budget and an
+element count limit. Flodni supports up to 16 concatenated Matroska documents.
+An unresolved subtitle view serves no bytes. Planning failures return
+`EIO`, and the whole-request deadline takes precedence with `ETIMEDOUT`.
 
-Concurrent opens of the same resolved torrent file share the probe. The
-mount remembers up to 64 successful plans in memory, keyed by torrent hash,
-file index and size. Plex can reopen an analyzed recording without
-repeating the scan while its plan is retained. Shared plans use bytes from
-the resolved torrent file or its hash-keyed warmup cache. A replaced
-release gets its own plan.
+Concurrent reads of the same resolved torrent file share the preparation. A
+later read can retry a temporary failure and resume an interrupted metadata
+scan. The mount retains up to eight idle preparations for five minutes
+each. A parked preparation issues no fetches and holds no reader slot. The
+mount also remembers up to 64 successful plans in memory, keyed by torrent
+hash, file index and size. A replaced release gets its own plan. Flodni
+logs the start and result of an extended scan.
+
+To reuse completed plans after a restart, set `persist_subtitle_plans`
+to `true` in `config.json` or enable **Keep subtitle plans across restarts**
+in the control panel, then restart. The default is `false`. This setting
+requires subtitle hiding and an existing `warmup_dir`. Flodni keeps the
+plans under `warmup_dir/subtitle-plans` in a private directory. The cache
+has 65,536 slots of up to 4 KiB each, for up to 256 MiB of records in
+addition to warmup index data, filesystem overhead and one staging file.
+The four hexadecimal characters in each slot name come from a digest of
+the torrent file identity. Records hold that digest and checksummed plans
+limited to 300 edit ranges and 1 MiB of total edited bytes. They contain
+no paths, titles, trackers, credentials or raw media bytes.
+
+A disk cache hit skips metadata preparation. An offline read can still
+succeed when its raw media bytes are available in the warmup cache. Flodni
+waits up to 100 ms for a disk lookup. A busy or slow cache, or a missing,
+incompatible, invalid or displaced entry, falls back to preparation. A
+plan above the storage limits or a busy write queue can skip the disk
+write.
+
+To disable reuse across restarts, turn `persist_subtitle_plans` off and
+restart. Existing cache files stay on disk and reusable scans still use
+verified metadata. To restore embedded subtitle tracks in the mount,
+follow the subtitle hiding rollback below.
 
 Extended scans also respect `refuse_unconfirmed_reads` when enabled and
-armed by a matched play webhook. Cached metadata and fetches inside the
-warmup windows remain available. Metadata fetched outside those windows
-counts toward the unconfirmed reader's margin. Once the margin is reached,
-a metadata cache miss outside the windows waits for a late play webhook
+armed by a matched play webhook. Metadata fetched outside the warmup
+windows counts toward the unconfirmed reader's margin. Once the margin is
+reached, a metadata fetch outside the windows waits for a late play webhook
 under the normal reader-budget grace period. If the hold expires, the read
-returns `EIO` without an engine fetch.
+returns `EIO` without an engine fetch for that range.
 
 Plex may have saved an earlier list of embedded tracks. After mounting,
 Flodni can ask Plex to **Analyze** the affected movies and episodes one at
@@ -816,7 +852,7 @@ raises it.
 | `invalid_stubs` | Stubs that parse but declare a size out of range. |
 | `alarms` | Ids of the alarm conditions that fired, `[]` when none. |
 | `auth` | `mode` (`open`, `legacy_token` or `scoped`), `tokens` (count), `scopes` (the sorted union in use) and `jwt`; no name, hash or path. |
-| `opt_in` | The ten opt-in switches (`unconfirmed_readahead_clamp`, `attribute_fills_to_reader`, `redial_dropped_peer`, `engine_refill_v2`, `engine_cold_boost`, `tracker_tls_insecure`, `scrape_on_failure`, `hide_embedded_subtitles`, `pause_plex_subtitle_migration`, `warm_catchup_evict_never_played`), each `true` or `false`. |
+| `opt_in` | The eleven opt-in switches (`unconfirmed_readahead_clamp`, `attribute_fills_to_reader`, `redial_dropped_peer`, `engine_refill_v2`, `engine_cold_boost`, `tracker_tls_insecure`, `scrape_on_failure`, `hide_embedded_subtitles`, `persist_subtitle_plans`, `pause_plex_subtitle_migration`, `warm_catchup_evict_never_played`), each `true` or `false`. |
 
 Alarm ids: `config_parse_failed`, `config_paths_differ`, `settings_migrated`,
 `settings_corrupt`, `torrents_migrated` (a legacy `torrserver.db` was carried
@@ -2689,17 +2725,20 @@ independent of window warming.
 Listing, stat and opening a cold file do not need a swarm read. The first
 data read can wake the torrent. Even with `pump_on_open` enabled, a cold
 handle defers read-ahead until a play event or sustained sequential reads
-indicate playback. A probe can use existing SSD windows. On a miss Flodni
-requests the needed range without starting a background verification
-or SSD fill for the probe. Repeating the same probe after the in-memory
-cache has gone can therefore cost another swarm read.
+indicate playback. An ordinary media probe can use existing SSD windows.
+On a miss Flodni requests the needed range without starting a background
+verification or SSD fill for that probe. Repeating the same probe after
+the in-memory cache has gone can therefore cost another swarm read.
 
 A reader can still request arbitrary offsets, and the
 kernel and piece verification can require more bytes than a probe asked
 for. A long analysis can look like playback. The configured subtitle
-filter may need additional Matroska metadata on first read. Playback can
-populate the SSD cache and cause normal quota eviction. First play can
-take longer while the engine finds peers.
+filter may need additional Matroska metadata on first read. With subtitle
+plan persistence active, even a warm file can need peers to verify that
+metadata for a reusable plan. Later reads can resume an interrupted
+preparation that is still in memory. Playback can populate the SSD cache
+and cause normal quota eviction. First play can take longer while the
+engine finds peers.
 
 - **Plex.** Flodni keeps the coalesced library refresh so new episodes can
   appear. [Analysis](https://support.plex.tv/articles/200289336-analyze-media/)

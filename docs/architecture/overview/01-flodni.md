@@ -38,6 +38,16 @@ play. [Cold releases](../decisions/0009-cold-releases.md) skip automatic
 fills. They can still cache data during playback. A scan can read existing
 windows and request missing ranges from the engine.
 
+With embedded subtitle hiding enabled, the virtual filesystem builds an
+overlay from Matroska metadata that keeps media bytes and offsets intact.
+An active read drives preparation under its normal limits. Reusable scans
+use verified torrent metadata even when persistence is disabled. Another
+read can resume the work after an interruption. Completed plans can
+optionally survive restarts in a bounded cache alongside the on-disk
+index. The virtual filesystem checks each cached plan against the resolved
+torrent file identity before use.
+[ADR 0010](../decisions/0010-reuse-subtitle-preparation.md)
+
 The control API is the only way in besides the mount. Its library probe asks
 the engine for a bounded range of an existing file without starting a
 mount session or preparing subtitles. The probe records evidence of

@@ -35,6 +35,7 @@ to a media server.
 - [0007 Stay on Flodni's engine, not Tentacle](decisions/0007-stay-off-tentacle.md) (accepted)
 - [0008 Allow catch-up to evict never-played files](decisions/0008-catch-up-eviction.md) (accepted)
 - [0009 Let the library keep a release cold until read](decisions/0009-cold-releases.md) (accepted)
+- [0010 Resume subtitle preparation and optionally keep completed plans](decisions/0010-reuse-subtitle-preparation.md) (accepted)
 
 New ADR: copy [templates/adr.md](templates/adr.md) to
 `decisions/NNNN-short-title.md`. Keep this index up to date; there is
