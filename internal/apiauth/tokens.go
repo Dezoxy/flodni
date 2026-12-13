@@ -24,10 +24,10 @@ import (
 // loader, and Lookup. It enforces nothing itself: the gate in apiauth.go consumes it.
 
 // The scope names are declared in scopes.go with the route table. A token holds the
-// eight real scopes, never ScopeOpen.
+// nine real scopes, never ScopeOpen.
 
 // AllScopes is every scope a token can hold, sorted by name.
-var AllScopes = []Scope{ScopeAdmin, ScopeEngine, ScopeLibrary, ScopeMetrics, ScopeRead, ScopeScrape, ScopeUpload, ScopeWebhook}
+var AllScopes = []Scope{ScopeAdmin, ScopeEngine, ScopeFileAction, ScopeLibrary, ScopeMetrics, ScopeRead, ScopeScrape, ScopeUpload, ScopeWebhook}
 
 // ScopeSet is a set of scopes.
 type ScopeSet uint16

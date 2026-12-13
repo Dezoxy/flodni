@@ -11,15 +11,16 @@ package apiauth
 type Scope string
 
 const (
-	ScopeOpen    Scope = "open" // no credential
-	ScopeWebhook Scope = "webhook"
-	ScopeMetrics Scope = "metrics"
-	ScopeRead    Scope = "read"
-	ScopeLibrary Scope = "library"
-	ScopeScrape  Scope = "scrape"
-	ScopeEngine  Scope = "engine"
-	ScopeUpload  Scope = "upload"
-	ScopeAdmin   Scope = "admin"
+	ScopeOpen       Scope = "open" // no credential
+	ScopeWebhook    Scope = "webhook"
+	ScopeMetrics    Scope = "metrics"
+	ScopeRead       Scope = "read"
+	ScopeLibrary    Scope = "library"
+	ScopeScrape     Scope = "scrape"
+	ScopeEngine     Scope = "engine"
+	ScopeFileAction Scope = "file_action"
+	ScopeUpload     Scope = "upload"
+	ScopeAdmin      Scope = "admin"
 )
 
 // Server names one of the two listeners.
@@ -67,6 +68,10 @@ var routeTable = []Route{
 	{Control, "POST", "/api/library/remove", ActionNone, ScopeLibrary},
 	{Control, "POST", "/api/library/confirm", ActionNone, ScopeLibrary},
 	{Control, "POST", "/api/library/policy", ActionNone, ScopeLibrary},
+	{Control, "POST", "/api/library/file-action/preview", ActionNone, ScopeRead},
+	{Control, "POST", "/api/library/file-action/retry-warmup", ActionNone, ScopeFileAction},
+	{Control, "POST", "/api/library/file-action/evict-cache", ActionNone, ScopeFileAction},
+	{Control, "POST", "/api/library/file-action/repair", ActionNone, ScopeFileAction},
 	{Control, "POST", "/api/library/inspect", ActionNone, ScopeLibrary}, // contacts the engine, so the swarm
 	{Control, "POST", "/api/library/probe", ActionNone, ScopeEngine},
 	{Control, "POST", "/api/torrents/scrape", ActionNone, ScopeScrape},

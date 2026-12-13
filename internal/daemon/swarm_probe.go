@@ -16,21 +16,28 @@ type swarmProbeStore interface {
 }
 
 type swarmProbe struct {
-	store swarmProbeStore
-	wake  func(context.Context, string) error
-	read  func(context.Context, library.Item, int64, []byte) (torr.ProbeRead, error)
-	now   func() time.Time
+	store            swarmProbeStore
+	wake             func(context.Context, string) error
+	read             func(context.Context, library.Item, int64, []byte) (torr.ProbeRead, error)
+	now              func() time.Time
+	verificationOnly bool
 }
 
-func newSwarmProbe(client *native.NativeClient, store swarmProbeStore) func(context.Context, library.Item) library.ProbeResult {
+func newSwarmProbe(client *native.NativeClient, store swarmProbeStore, requireStoredPath bool) func(context.Context, library.Item) library.ProbeResult {
 	p := swarmProbe{
 		store: store,
 		wake:  client.WakeStoredForProbe,
 		read: func(ctx context.Context, item library.Item, off int64, b []byte) (torr.ProbeRead, error) {
 			t := torr.PeekTorrent(item.Hash)
+			if requireStoredPath {
+				if t == nil || !probeFileMatches(item, filesFromStats(t.Status().FileStats)) {
+					return torr.ProbeRead{}, torr.ErrProbeFile
+				}
+			}
 			return t.ProbeRange(ctx, item.FileIndex, item.Size, off, b, sessionVerdictFloor)
 		},
-		now: time.Now,
+		now:              time.Now,
+		verificationOnly: requireStoredPath,
 	}
 	return func(ctx context.Context, item library.Item) library.ProbeResult {
 		start := time.Now()
@@ -38,6 +45,17 @@ func newSwarmProbe(client *native.NativeClient, store swarmProbeStore) func(cont
 		swarmProbeMetrics.observe(result, time.Since(start))
 		return result
 	}
+}
+
+// Compare the exact engine path as well as size and ID: waking a torrent can
+// expose a file list whose numbering differs from its stored record.
+func probeFileMatches(item library.Item, files []library.TorrentFile) bool {
+	for _, file := range files {
+		if file.Index == item.FileIndex {
+			return item.Path != "" && file.Path == item.Path && file.Length == item.Size
+		}
+	}
+	return false
 }
 
 func inconclusive(reason string) library.ProbeResult {
@@ -48,7 +66,7 @@ func inconclusive(reason string) library.ProbeResult {
 // in RAM, a stalled wake and a canceled or partly answered read all leave the
 // streak alone. A verdict on a missing swarm needs a full data-read deadline.
 func (p swarmProbe) run(ctx context.Context, item library.Item) library.ProbeResult {
-	if p.store == nil {
+	if p.store == nil && !p.verificationOnly {
 		return inconclusive("store_error")
 	}
 	if item.Size <= 0 || item.FileIndex <= 0 {
@@ -86,8 +104,10 @@ func (p swarmProbe) run(ctx context.Context, item library.Item) library.ProbeRes
 		if !result.Verified || !result.Progress {
 			return inconclusive("unverified")
 		}
-		if err := p.store.RecordSwarmRead(item.Hash, now); err != nil {
-			return inconclusive("store_error")
+		if !p.verificationOnly {
+			if err := p.store.RecordSwarmRead(item.Hash, now); err != nil {
+				return inconclusive("store_error")
+			}
 		}
 		return library.ProbeResult{Outcome: "served", Reason: "verified"}
 	case result.Bytes > 0 || result.Progress:
@@ -96,6 +116,11 @@ func (p swarmProbe) run(ctx context.Context, item library.Item) library.ProbeRes
 		return inconclusive("unavailable")
 	case hashConfirmed(item.Hash):
 		return inconclusive("busy")
+	}
+	if p.verificationOnly {
+		// A failed repair verification must not become negative evidence
+		// against every filed episode of the same release.
+		return inconclusive("unavailable")
 	}
 	reason := failReasonTimeout
 	if result.Peers == 0 {

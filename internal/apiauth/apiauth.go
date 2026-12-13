@@ -328,7 +328,7 @@ func (g *gater) logsName(r *http.Request, scope Scope) bool {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
 		return false
 	}
-	return scope == ScopeLibrary || scope == ScopeAdmin || scope == ScopeUpload
+	return scope == ScopeLibrary || scope == ScopeFileAction || scope == ScopeAdmin || scope == ScopeUpload
 }
 
 type denial struct {

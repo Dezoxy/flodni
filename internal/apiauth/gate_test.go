@@ -106,7 +106,7 @@ func (c *control) do(method, target, bearer string, hdr ...string) (*httptest.Re
 // rule "the scope or admin", written out in the fixture, not from the table.
 func TestControlScopeMatrix(t *testing.T) {
 	fx := authtest.New(t)
-	creds := []string{"", "wrong", "badshape", "admin", "engine", "library", "metrics", "read", "scrape", "upload", "webhook", "readlib"}
+	creds := []string{"", "wrong", "badshape", "admin", "engine", "file_action", "library", "metrics", "read", "scrape", "upload", "webhook", "readlib"}
 	for _, row := range authtest.Golden(t) {
 		if row.Server != "control" {
 			continue
@@ -1172,6 +1172,28 @@ func TestCheckAmbientEveryNonGetMethodNeedsTheFullRule(t *testing.T) {
 		}
 		if got := apiauth.CheckAmbient(g, false) == nil; got != ok {
 			t.Errorf("GET with Sec-Fetch-Site %q: accepted=%v, want %v", site, got, ok)
+		}
+	}
+}
+
+func TestFileActionTokensDoNotGrantBroaderScopes(t *testing.T) {
+	fx := authtest.New(t)
+	c := newControl(t, fx)
+	const base = "/api/library/file-action/"
+	for _, action := range []string{"retry-warmup", "evict-cache", "repair"} {
+		if got, _ := c.do("POST", base+action, fx.Token["read"]); got.Code != 403 {
+			t.Errorf("read token dispatch %s: %d", action, got.Code)
+		}
+		if got, _ := c.do("POST", base+action, fx.Token["file_action"]); got.Code != 204 {
+			t.Errorf("file action token dispatch %s: %d", action, got.Code)
+		}
+	}
+	if got, _ := c.do("POST", base+"preview", fx.Token["read"]); got.Code != 204 {
+		t.Errorf("read token preview: %d", got.Code)
+	}
+	for _, path := range []string{base + "preview", "/api/library/remove", "/api/warmup/evict", "/api/library/probe"} {
+		if got, _ := c.do("POST", path, fx.Token["file_action"]); got.Code != 403 {
+			t.Errorf("file action token on %s: %d", path, got.Code)
 		}
 	}
 }

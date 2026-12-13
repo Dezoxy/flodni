@@ -18,6 +18,10 @@ control POST /api/library/add - library
 control POST /api/library/remove - library
 control POST /api/library/confirm - library
 control POST /api/library/policy - library
+control POST /api/library/file-action/preview - read
+control POST /api/library/file-action/retry-warmup - file_action
+control POST /api/library/file-action/evict-cache - file_action
+control POST /api/library/file-action/repair - file_action
 control POST /api/library/inspect - library
 control POST /api/library/probe - engine
 control POST /api/torrents/scrape - scrape

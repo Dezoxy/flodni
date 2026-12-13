@@ -90,7 +90,7 @@ func TestControlMuxEnforcesTheScopesInScopedMode(t *testing.T) {
 		if row.Server != "control" {
 			continue
 		}
-		for _, cred := range []string{"", "wrong", "admin", "engine", "library", "metrics", "read", "scrape", "upload", "webhook", "readlib"} {
+		for _, cred := range []string{"", "wrong", "admin", "engine", "file_action", "library", "metrics", "read", "scrape", "upload", "webhook", "readlib"} {
 			bearer := s.fx.Token[cred]
 			if cred == "wrong" {
 				bearer = s.fx.Unknown()

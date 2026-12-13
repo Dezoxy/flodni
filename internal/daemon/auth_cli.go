@@ -19,7 +19,8 @@ import (
 )
 
 const authUsage = `usage: flodni auth new-token --name NAME --scopes a,b
-  NAME is [a-z0-9][a-z0-9_-]{0,31}; scopes: admin, engine, library, metrics, read, scrape, upload, webhook.
+  NAME is [a-z0-9][a-z0-9_-]{0,31}; scopes: admin, engine, file_action, library, metrics, read, scrape,
+  upload, webhook.
   Prints the token once (line 1 of stdout) and the JSON entry to add to the "tokens" array of the
   tokens file (line 2). It writes no file and starts no daemon.`
 

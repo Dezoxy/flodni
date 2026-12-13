@@ -144,3 +144,40 @@ func TestSwarmProbeMetrics(t *testing.T) {
 		}
 	}
 }
+
+func TestRepairProbeVerifiesTheResidentFilePath(t *testing.T) {
+	item := library.Item{FileIndex: 2, Path: "pack/episode-02.mkv", Size: 1 << 20}
+	files := []library.TorrentFile{
+		{Index: 2, Path: "pack/episode-01.mkv", Length: item.Size},
+		{Index: 3, Path: item.Path, Length: item.Size},
+	}
+	if probeFileMatches(item, files) {
+		t.Fatal("repair probe accepted a different, same-size episode")
+	}
+	files[0].Path = item.Path
+	if !probeFileMatches(item, files) {
+		t.Fatal("repair probe refused the exact resident file")
+	}
+}
+
+func TestRepairProbeDoesNotWriteReleaseReadability(t *testing.T) {
+	const mib = 1 << 20
+	item := library.Item{Hash: strings.Repeat("a", 40), FileIndex: 2, Size: 9 * mib}
+	for _, delivered := range []bool{false, true} {
+		store := &probeTestStore{}
+		p := swarmProbe{
+			store: store, now: time.Now, verificationOnly: true,
+			wake: func(context.Context, string) error { return nil },
+			read: func(context.Context, library.Item, int64, []byte) (torr.ProbeRead, error) {
+				if delivered {
+					return torr.ProbeRead{Bytes: mib, Verified: true, Progress: true}, nil
+				}
+				return torr.ProbeRead{ReadTime: sessionVerdictFloor}, context.DeadlineExceeded
+			},
+		}
+		result := p.run(context.Background(), item)
+		if (result.Outcome == "served") != delivered || store.reads != 0 || store.failures != 0 {
+			t.Fatalf("delivered=%t: result=%+v reads=%d failures=%d", delivered, result, store.reads, store.failures)
+		}
+	}
+}

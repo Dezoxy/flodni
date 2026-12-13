@@ -41,8 +41,11 @@ const TriggerCatchup = "catchup"
 // evicts and, unlike the others, does not pause for a playback.
 const TriggerNext = "next"
 
+// TriggerManual is a single operator-requested fill that may not evict other files.
+const TriggerManual = "manual"
+
 // Triggers lists every trigger, so the metrics can emit each at 0.
-var Triggers = []string{Trigger, TriggerCatchup, TriggerNext}
+var Triggers = []string{Trigger, TriggerCatchup, TriggerNext, TriggerManual}
 
 // ErrNotStored is what WakeStored returns for a hash the engine refuses to wake because
 // it no longer stores the torrent (hard rule 3). Any other wake error means busy or
@@ -438,6 +441,41 @@ func (w *Warmer) AddCatchup(hash string, files []File, earlier ...context.Contex
 		return 0
 	}
 	return w.enqueueFilesLocked(hash, files, TriggerCatchup, guard)
+}
+
+// RetryFile checks admission or queues a single file through the normal worker.
+func (w *Warmer) RetryFile(hash string, f File, execute bool) string {
+	if w == nil || !w.d.Enabled() {
+		return "warmup_unavailable"
+	}
+	guard := w.warmContext(hash)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if blocked(guard) || w.closed || w.tomb[hash] || w.refused[hash] {
+		return "warmup_unavailable"
+	}
+	if w.running[hash] != nil || w.protect(warmup.FileKey{Hash: hash, FileIdx: f.Index}) {
+		return "warmup_busy"
+	}
+	if pending := w.pending[hash]; pending != nil {
+		for _, file := range pending.files {
+			if file.idx == f.Index {
+				return "warmup_pending"
+			}
+		}
+	}
+	if w.queued >= w.d.MaxQueued {
+		return "warmup_queue_full"
+	}
+	if execute && w.enqueueFilesLocked(hash, []File{f}, TriggerManual, guard) != 1 {
+		return "warmup_unavailable"
+	}
+	return ""
+}
+
+// FileProtected reports whether a worker is filling the exact cache key.
+func (w *Warmer) FileProtected(key warmup.FileKey) bool {
+	return w != nil && w.protect(key)
 }
 
 // AddNext queues one file for a next-episode fill (roadmap step 23) and reports whether
@@ -1190,6 +1228,9 @@ func (w *Warmer) catchupNoRoom(f *file, line *logLine, started time.Time) action
 	}
 	line.Outcome = OutcomeNoRoom
 	w.logAttempt(*line, f.delivered, started)
+	if f.trigger == TriggerManual {
+		return actNext
+	}
 	return actSkipCatchup
 }
 
@@ -1231,7 +1272,7 @@ func (w *Warmer) attempt(j *job, f *file) action {
 			if w.cancelled(j) {
 				return actCancelled
 			}
-			if errors.Is(err, ErrNotStored) {
+			if errors.Is(err, ErrNotStored) && f.trigger != TriggerManual {
 				w.mu.Lock()
 				if !w.cancelledLocked(j) {
 					w.refused[j.hash] = true
@@ -1241,6 +1282,9 @@ func (w *Warmer) attempt(j *job, f *file) action {
 			w.count(f.trigger, OutcomeWakeError, 1)
 			line.Outcome, line.Reason = OutcomeWakeError, err.Error()
 			w.logAttempt(line, f.delivered, started)
+			if f.trigger == TriggerManual {
+				return actNext
+			}
 			return actSkipRest
 		}
 		if w.cancelled(j) {
@@ -1358,8 +1402,9 @@ func (w *Warmer) attempt(j *job, f *file) action {
 		delivered()
 	}
 	line.Cache = u.Cache
-	if f.trigger == TriggerNext {
-		retry = false // not retried: the next play asks again
+	if f.trigger == TriggerNext || f.trigger == TriggerManual {
+		retry = false // the next play or explicit request may ask again
+		act = actNext
 	}
 	if !w.record(j, f, u, line.Outcome, retry, stampSwarm) {
 		line.Outcome, line.Cache = "cancelled", ""

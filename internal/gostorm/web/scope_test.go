@@ -151,7 +151,7 @@ func goldenScope(rows []authtest.Row, method, pattern, action string) string {
 func TestEngineScopeMatrix(t *testing.T) {
 	e := newEngineRun(t)
 	rows := authtest.Golden(t)
-	creds := []string{"", "wrong", "admin", "engine", "library", "metrics", "read", "scrape", "upload", "webhook", "readlib"}
+	creds := []string{"", "wrong", "admin", "engine", "file_action", "library", "metrics", "read", "scrape", "upload", "webhook", "readlib"}
 	type reqSpec struct {
 		method, pattern, action string
 	}
