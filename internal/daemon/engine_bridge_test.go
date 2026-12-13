@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -94,7 +95,7 @@ func (f *fakeEngine) FetchDemand(ctx context.Context, hash string, fileID int, s
 	return f.FetchBlockContext(ctx, hash, fileID, off, p)
 }
 
-func (f *fakeEngine) FetchAhead(hash string, fileID int, off int64, buf, dest []byte, onFill func(int, bool, error)) (int, error) {
+func (f *fakeEngine) FetchAhead(ctx context.Context, hash string, fileID int, off int64, buf, dest []byte, onFill func(int, bool, error)) (int, error) {
 	f.mu.Lock()
 	i := len(f.aheads)
 	f.aheads = append(f.aheads, aheadCall{hash, fileID, off, len(buf), len(dest)})
@@ -515,6 +516,35 @@ func TestSecondReadOfTheSameChunkJoinsTheLeadersFetch(t *testing.T) {
 	if d := fetchFlightDedupCount.Load() - dedup0; d != 1 {
 		t.Errorf("fetchFlightDedupCount delta = %d, want 1", d)
 	}
+}
+
+func TestFuseReadFollowerTimesOutWithoutTakingOverAnActiveFlight(t *testing.T) {
+	fe := useEngineReadPath(t)
+	synctest.Test(t, func(t *testing.T) {
+		const path = "/test/stuck-flight.mkv"
+		const off = 50 * mb
+		h := engineHandle(path, 100*mb)
+		chunkSize := raCache.ChunkSize(path)
+		key := fmt.Sprintf("%s:%d", path, (off/chunkSize)*chunkSize)
+		flight := &fetchFlight{done: make(chan struct{})}
+		app.inFlightFetches.Store(key, flight)
+		defer app.inFlightFetches.Delete(key)
+
+		before := fuseReadTimeouts.Load()
+		start := time.Now()
+		if result, errno := h.Read(context.Background(), make([]byte, 256*1024), off); result != nil || errno != syscall.ETIMEDOUT {
+			t.Fatalf("got (%v, %v), want (nil, ETIMEDOUT)", result, errno)
+		}
+		if elapsed := time.Since(start); elapsed != fuseScanReadBudget {
+			t.Fatalf("follower waited %v, want %v", elapsed, fuseScanReadBudget)
+		}
+		if got, _ := app.inFlightFetches.Load(key); got != flight {
+			t.Error("timed-out follower must leave the leader's flight alone")
+		}
+		if len(fe.aheadCalls()) != 0 || fuseReadTimeouts.Load()-before != 1 {
+			t.Error("follower must count its timeout without starting a second fetch")
+		}
+	})
 }
 
 func TestFollowerFetchesItselfWhenTheLeaderFailsWithoutCoveringIt(t *testing.T) {

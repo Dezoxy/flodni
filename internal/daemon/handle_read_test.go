@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hanwen/go-fuse/v2/fuse"
@@ -412,4 +413,83 @@ func stopTimer(m interface {
 	if v, ok := m.LoadAndDelete(key); ok {
 		v.(*time.Timer).Stop()
 	}
+}
+
+func TestFuseReadDeadlineAndGauge(t *testing.T) {
+	newTestApp(t)
+	useTestGlobals(t)
+	for _, test := range []struct {
+		name     string
+		playback *PlaybackState
+		budget   time.Duration
+	}{
+		{name: "scan", budget: fuseScanReadBudget},
+		{name: "confirmed playback", playback: &PlaybackState{IsHealthy: true}, budget: fusePlaybackReadBudget},
+		{name: "inferred playback", playback: &PlaybackState{ReadCount: 3, LastSeekOff: 3 * mb}, budget: fusePlaybackReadBudget},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := readHandle("/test/stalled.mkv", 1000)
+				if test.playback != nil {
+					test.playback.LastReadAt = time.Now()
+					app.playbackRegistry.Store(h.path, test.playback)
+					defer app.playbackRegistry.Delete(h.path)
+				}
+				previous := readInnerCall
+				defer func() { readInnerCall = previous }()
+				readInnerCall = func(_ *MkvHandle, ctx context.Context, _ []byte, _ int64) (fuse.ReadResult, syscall.Errno) {
+					<-ctx.Done()
+					return nil, syscall.EINTR
+				}
+				before := fuseReadTimeouts.Load()
+				done := make(chan syscall.Errno, 1)
+				go func() {
+					_, errno := h.Read(context.Background(), make([]byte, 100), 0)
+					done <- errno
+				}()
+				synctest.Wait()
+				time.Sleep(test.budget - time.Second)
+				if age := oldestFuseRead(time.Now()); age != test.budget-time.Second {
+					t.Fatalf("oldest read age = %v, want %v", age, test.budget-time.Second)
+				}
+				time.Sleep(time.Second)
+				if got := <-done; got != syscall.ETIMEDOUT {
+					t.Fatalf("errno = %v, want ETIMEDOUT", got)
+				}
+				if got := fuseReadTimeouts.Load() - before; got != 1 {
+					t.Fatalf("timeout counter increment = %d, want 1", got)
+				}
+				if got := oldestFuseRead(time.Now()); got != 0 {
+					t.Fatalf("oldest read age after return = %v, want 0", got)
+				}
+			})
+		})
+	}
+}
+
+func TestFuseReadRefillStopsAtItsOwnDeadline(t *testing.T) {
+	useTestGlobals(t)
+	synctest.Test(t, func(t *testing.T) {
+		h := readHandle("/test/stalled-refill.mkv", 1000)
+		previous := readInnerCall
+		defer func() { readInnerCall = previous }()
+		readInnerCall = func(_ *MkvHandle, ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+			if off == 0 {
+				return fuse.ReadResultData(dest[:10]), 0
+			}
+			<-ctx.Done()
+			return nil, syscall.EINTR
+		}
+		before := fuseReadTimeouts.Load()
+		start := time.Now()
+		if result, errno := h.Read(context.Background(), make([]byte, 100), 0); result != nil || errno != syscall.EIO {
+			t.Fatalf("got (%v, %v), want (nil, EIO)", result, errno)
+		}
+		if elapsed := time.Since(start); elapsed != shortReadRefillBudget {
+			t.Fatalf("refill elapsed = %v, want %v", elapsed, shortReadRefillBudget)
+		}
+		if fuseReadTimeouts.Load() != before {
+			t.Error("refill deadline must not increment the whole-request timeout counter")
+		}
+	})
 }

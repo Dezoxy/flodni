@@ -15,7 +15,7 @@ type engineBridge interface {
 	FetchBlock(hash string, fileID int, offset int64, p []byte) (int, error)
 	FetchBlockContext(ctx context.Context, hash string, fileID int, offset int64, p []byte) (int, error)
 	FetchDemand(ctx context.Context, hash string, fileID int, size, offset int64, p []byte) (int, error)
-	FetchAhead(hash string, fileID int, offset int64, buf, dest []byte, onFill func(n int, done bool, err error)) (int, error)
+	FetchAhead(ctx context.Context, hash string, fileID int, offset int64, buf, dest []byte, onFill func(n int, done bool, err error)) (int, error)
 	NewStreamReader(hash string, fileID int, totalSize int64) streamReader
 	Wake(ctx context.Context, magnetUrl string, fileIdx int) error
 	ListTorrents() ([]native.TorrentStats, error)

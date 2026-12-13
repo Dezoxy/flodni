@@ -6,9 +6,12 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"flodni/internal/warmup"
+
+	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
 // refuseEnv arms the gate on a fresh budget session: the switch on, one matched play
@@ -123,6 +126,37 @@ func TestFloorIsSetEvenWhenTheSessionNeverCrossed(t *testing.T) {
 	if s.budgetFloor.Load() != 4<<20 {
 		t.Fatalf("budgetFloor = %d, want 4 MiB", s.budgetFloor.Load())
 	}
+}
+
+func TestFuseReadRefillInterruptedAtReaderBudgetDoesNotCountAsFailed(t *testing.T) {
+	s, h := refuseEnv(t, 0)
+	unconfirmedReadHold = 7 * time.Second
+	synctest.Test(t, func(t *testing.T) {
+		const off = 200 << 20
+		previous := readInnerCall
+		defer func() { readInnerCall = previous }()
+		readInnerCall = func(h *MkvHandle, ctx context.Context, dest []byte, offset int64) (fuse.ReadResult, syscall.Errno) {
+			if offset == off {
+				return fuse.ReadResultData(dest[:10]), 0
+			}
+			return nil, h.budgetGate(ctx, offset, len(dest))
+		}
+		counters := refuseSnapshot()
+		_, _, failed := shortReadCounters()
+		start := time.Now()
+		if result, errno := h.Read(context.Background(), make([]byte, 4096), off); result != nil || errno != syscall.EIO {
+			t.Fatalf("got (%v, %v), want (nil, EIO)", result, errno)
+		}
+		if elapsed := time.Since(start); elapsed != shortReadRefillBudget {
+			t.Fatalf("refill elapsed = %v, want %v", elapsed, shortReadRefillBudget)
+		}
+		if _, _, got := shortReadCounters(); got != failed || s.failedReads.Load() != 0 {
+			t.Error("the reader budget held the missing bytes; no swarm fetch failed")
+		}
+		if got := refuseSnapshot(); got != counters {
+			t.Errorf("the unfinished policy hold changed counters: %+v -> %+v", counters, got)
+		}
+	})
 }
 
 func TestGateIsANoOpWhenNothingBlocks(t *testing.T) {

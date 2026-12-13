@@ -681,21 +681,62 @@ var fetchBlockTimeout = 8 * time.Second
 // the daemon reads the bound this package enforces.
 func FetchBlockTimeout() time.Duration { return fetchBlockTimeout }
 
-// streamRangeFn opens a byte stream for [offset, offset+length) into pw and closes pw when the
-// stream ends. A var so FetchAhead can be exercised without a live torrent, the same injection
-// seam used by startStreamFn.
+// streamRangeFn opens a byte stream for [offset, offset+length) into pw. A
+// positive demandSize requires the stored file to keep that exact size.
 var streamRangeFn = streamRange
 
-func streamRange(ctx context.Context, hash string, fileID int, offset, length int64, pw *io.PipeWriter) error {
+// Range lookup can wait on an engine lock that does not observe context
+// cancellation. Bound outstanding setups and keep buffers out of their closure.
+var rangeSetupSlots = make(chan struct{}, 32)
+
+func openStreamRange(ctx context.Context, hash string, fileID int, offset, length, demandSize int64, pw *io.PipeWriter) error {
+	select {
+	case rangeSetupSlots <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	done := make(chan error, 1)
+	openRange := streamRangeFn
+	go func() {
+		defer func() { <-rangeSetupSlots }()
+		defer func() {
+			if r := recover(); r != nil {
+				done <- fmt.Errorf("range setup panic: %v", r)
+			}
+		}()
+		if err := ctx.Err(); err != nil {
+			done <- err
+			return
+		}
+		done <- openRange(ctx, hash, fileID, offset, length, demandSize, pw)
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-done:
+		return err
+	}
+}
+
+func streamRange(ctx context.Context, hash string, fileID int, offset, length, demandSize int64, pw *io.PipeWriter) error {
 	t := torr.PeekTorrent(hash)
-	if t == nil || t.Torrent == nil {
+	if t == nil || t.UnderlyingTorrent() == nil {
 		return fmt.Errorf("torrent not found")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	req, _ := http.NewRequestWithContext(ctx, "GET", "/stream", nil)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
 	resp := &PipeResponseWriter{writer: pw, header: make(http.Header)}
 	go func() {
 		defer pw.Close()
+		if demandSize > 0 {
+			if err := t.StreamDemand(fileID, demandSize, req, resp); err != nil {
+				_ = pw.CloseWithError(err)
+			}
+			return
+		}
 		if err := t.Stream(fileID, req, resp); err != nil {
 			log.Printf("[NativeReader] streamRange error hash=%s fileID=%d: %v", hash, fileID, err)
 		}
@@ -721,7 +762,7 @@ var (
 // was last handed. onFill(n, false, nil) fires as the window grows, so the caller can widen its
 // cache entry and let the reads behind this one land while the tail is still arriving; it fires
 // exactly once with done=true, including when the head itself fails.
-func (c *NativeClient) FetchAhead(hash string, fileID int, offset int64, buf, dest []byte, onFill func(n int, done bool, err error)) (int, error) {
+func (c *NativeClient) FetchAhead(parent context.Context, hash string, fileID int, offset int64, buf, dest []byte, onFill func(n int, done bool, err error)) (int, error) {
 	head := len(dest)
 	if head > len(buf) {
 		head = len(buf)
@@ -731,55 +772,73 @@ func (c *NativeClient) FetchAhead(hash string, fileID int, offset int64, buf, de
 		return 0, fmt.Errorf("empty read")
 	}
 
-	pr, pw := io.Pipe()
-	ctx, cancel := context.WithTimeout(context.Background(), fetchBlockTimeout)
-
-	if err := streamRangeFn(ctx, hash, fileID, offset, int64(len(buf)), pw); err != nil {
-		cancel()
-		pw.Close()
-		pr.Close()
+	if err := parent.Err(); err != nil {
 		onFill(0, true, err)
 		return 0, err
 	}
 
-	// Unblock the reads below if the stream stalls without closing the pipe.
-	go func() {
-		<-ctx.Done()
-		pr.Close()
-	}()
+	pr, pw := io.Pipe()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), fetchBlockTimeout)
+	// The FUSE request owns the head wait only. A successful head hands the
+	// same stream to the bounded background fill.
+	stopHeadCancel := context.AfterFunc(parent, cancel)
+	defer stopHeadCancel()
+
+	// Closing the pipe releases the worker's read even if the torrent stream
+	// fails to close it. The caller also selects on ctx in case setup stalls.
+	stopPipeClose := context.AfterFunc(ctx, func() { _ = pr.Close() })
 
 	type headResult struct {
 		n   int
 		err error
 	}
 	ready := make(chan headResult, 1)
+	headConsumed := make(chan struct{})
+	defer close(headConsumed)
 
 	go func() {
-		// The caller's onFill releases the buffer and unblocks the reads dedup'd behind this
-		// one; a panic escaping it must not leave them waiting for a done that never comes.
+		headSent := false
 		finished := false
 		finish := func(n int, err error) {
 			finished = true
 			onFill(n, true, err)
 		}
+		sendHead := func(n int, err error) {
+			ready <- headResult{n, err}
+			headSent = true
+			// Hold the pooled buffer until the caller has copied the head or left.
+			<-headConsumed
+		}
+		defer cancel()
+		defer stopPipeClose()
 		defer func() {
-			cancel()
+			_ = pr.Close()
+			_ = pw.Close()
 			if r := recover(); r != nil {
+				err := fmt.Errorf("fill panic: %v", r)
 				log.Printf("[NativeReader] FetchAhead fill panicked at off=%d: %v", offset, r)
+				if !headSent {
+					sendHead(0, err)
+				}
 				if !finished {
-					onFill(0, true, fmt.Errorf("fill panic: %v", r))
+					finish(0, err)
 				}
 			}
 		}()
+		if err := openStreamRange(ctx, hash, fileID, offset, int64(len(buf)), 0, pw); err != nil {
+			sendHead(0, err)
+			finish(0, err)
+			return
+		}
+
 		n, err := io.ReadFull(pr, buf[:head])
-		if err == io.ErrUnexpectedEOF || (err == io.EOF && n > 0) {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else if err == io.ErrUnexpectedEOF || (err == io.EOF && n > 0) {
 			shortReadFetch.Add(1)
 			err = nil
 		}
-		if err == nil && n > 0 {
-			copy(dest, buf[:n])
-		}
-		ready <- headResult{n, err}
+		sendHead(n, err)
 
 		if err != nil || n < head {
 			pr.Close()
@@ -816,8 +875,27 @@ func (c *NativeClient) FetchAhead(hash string, fileID int, offset int64, buf, de
 		finish(total, nil)
 	}()
 
-	r := <-ready
-	return r.n, r.err
+	select {
+	case <-parent.Done():
+		return 0, parent.Err()
+	case <-ctx.Done():
+		if err := parent.Err(); err != nil {
+			return 0, err
+		}
+		return 0, ctx.Err()
+	case r := <-ready:
+		stopHeadCancel()
+		if err := parent.Err(); err != nil {
+			return 0, err
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if r.err == nil && r.n > 0 {
+			copy(dest, buf[:r.n])
+		}
+		return r.n, r.err
+	}
 }
 
 // FetchBlock performs an atomic, stateless read from the Torrent Core.
@@ -843,51 +921,24 @@ func (c *NativeClient) fetchBlock(parent context.Context, hash string, fileID in
 	if err := parent.Err(); err != nil {
 		return 0, err
 	}
-	// V255: Use PeekTorrent — same reasoning as startStream above.
-	t := torr.PeekTorrent(hash)
-	if t == nil || t.UnderlyingTorrent() == nil {
-		return 0, fmt.Errorf("torrent not found")
-	}
-
-	pr, pw := io.Pipe()
-	// V283: 8s timeout (was 30s). 6 retries × 30s = 180s FUSE block → smbd D-state.
-	// 3 retries × 8s = 27s max → under 60s watchdog threshold.
 	ctx, cancel := context.WithTimeout(parent, fetchBlockTimeout)
 	defer cancel()
 
-	req, _ := http.NewRequestWithContext(ctx, "GET", "/stream", nil)
-	endRange := offset + int64(len(p)) - 1
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, endRange))
-
-	resp := &PipeResponseWriter{
-		writer: pw,
-		header: make(http.Header),
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+	if err := openStreamRange(ctx, hash, fileID, offset, int64(len(p)), demandSize, pw); err != nil {
+		return 0, err
 	}
 
-	go func() {
-		defer pw.Close()
-		if demandSize > 0 {
-			if err := t.StreamDemand(fileID, demandSize, req, resp); err != nil {
-				_ = pw.CloseWithError(err)
-			}
-			return
-		}
-		if err := t.Stream(fileID, req, resp); err != nil {
-			log.Printf("[NativeReader] FetchBlock stream error hash=%s fileID=%d: %v", hash, fileID, err)
-		}
-	}()
-
-	// V283-Fix: Ensure io.ReadFull is unblocked if context expires (8s timeout).
-	// Previously, if t.Stream() stalled without closing the pipe, FetchBlock would hang forever.
-	go func() {
-		<-ctx.Done()
-		pr.Close() // Force unblock io.ReadFull on timeout/cancel
-	}()
+	// Closing the read end releases io.ReadFull even if the stream has not
+	// closed the writer.
+	stopPipeClose := context.AfterFunc(ctx, func() { _ = pr.Close() })
+	defer stopPipeClose()
 
 	n, err := io.ReadFull(pr, p)
-	pr.Close()
-	if err != nil && parent.Err() != nil {
-		return n, parent.Err()
+	if ctx.Err() != nil {
+		return n, ctx.Err()
 	}
 
 	if err == io.ErrUnexpectedEOF {

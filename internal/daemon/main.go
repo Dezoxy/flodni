@@ -141,6 +141,14 @@ var fuseShortReadCount atomic.Int64
 var fuseShortReadRepaired atomic.Int64
 var fuseShortReadFailed atomic.Int64
 
+var fuseReadTimeouts atomic.Int64
+
+// Bound cooperative waits across the whole request, including retries and refills.
+const (
+	fuseScanReadBudget     = 8 * time.Second
+	fusePlaybackReadBudget = 20 * time.Second
+)
+
 // A blocked FUSE read puts smbd in D-state, which is why fetch timeouts were cut to 8s in
 // V283; the refill must stay well inside that budget rather than stacking another 8s on top.
 const (

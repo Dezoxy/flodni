@@ -91,6 +91,24 @@ added to the blacklist. An `.mkv` outside the `movies/` and `tv/` directories
 is refused with `EPERM` and left in place. A media server may rescan after the
 removal.
 
+### Foreground read deadlines
+
+A media server may hold its library database lock while reading one file.
+Flodni gives each FUSE read 8 seconds for a likely scan or 20 seconds for
+confirmed or inferred playback. A cold handle needs proof before inference
+counts. The classification is fixed at the start of the request, so a slow
+first read can time out before a play webhook arrives.
+
+Queue waits, fetch retries and short-read repair share the deadline. Repair
+also has a 4 second limit. Expiry of the overall deadline returns
+`ETIMEDOUT`. Kernel cancellation keeps `EINTR`. A successful first block
+can leave a bounded read-ahead fill running independently.
+
+These limits cover waits that observe cancellation. They cannot interrupt
+a kernel disk operation or a Go mutex wait, bound a separate open, or stop
+a client from retrying. Watch `flodni_fuse_oldest_in_flight_read_seconds`
+for outstanding requests and `flodni_fuse_read_timeouts_total` for expiries.
+
 ### Page cache on a second open
 
 The kernel drops a file's cached pages at every open unless the filesystem
@@ -1691,9 +1709,9 @@ switch off it never refuses or slows a read.
   since the file was last confirmed (or since the start) gets no further
   fetches from the swarm for a file that is not confirmed as playing:
   - **What is refused.** A cache miss for bytes outside the two windows. The
-    read waits up to 15 s on its handle for a webhook (a late webhook lifts
+    read waits up to 7 s on its handle for a webhook (a late webhook lifts
     the hold and the read goes ahead); after that, and for every later read
-    on that handle, it fails at once with `EIO`. The 15 s is a constant, not
+    on that handle, it fails at once with `EIO`. The 7 s is a constant, not
     a key. A short read is never returned (the kernel would cache the zeros),
     and `EAGAIN` makes scanners loop.
   - **What is always served.** A request the read-ahead cache covers in
@@ -1779,7 +1797,7 @@ switch off it never refuses or slows a read.
     `over_margin` is logged sooner. The fill is attributed to the session of
     the file, not to one handle: two readers of one file share it. The
     read-ahead of a miss (the overshoot above) is not part of it.
-  - **Limits, check before turning it on.** A webhook later than 15 s, lost,
+  - **Limits, check before turning it on.** A webhook later than 7 s, lost,
     or matched to the wrong file breaks that play shortly after the margin
     (a resume on a recently played file with a lost webhook is refused too:
     inferred playback is not exempt). Look at `late_ms` on `confirmed_late`
@@ -1787,22 +1805,22 @@ switch off it never refuses or slows a read.
     first. A media server's full-file analysis (thumbnails, intro detection)
     of an unplayed file will fail past the margin. Reads on a handle after
     its session closed are not budgeted. Held reads occupy FUSE background
-    slots for up to 15 s: with `fuse_max_inflight_mb` set, each held read
+    slots for up to 7 s: with `fuse_max_inflight_mb` set, each held read
     keeps about 4 MB checked out (at the 16 MB floor, four held reads stop
-    the whole mount for up to 15 s). A hold also keeps the kernel's pages of
+    the whole mount for up to 7 s). A hold also keeps the kernel's pages of
     that file locked, so an open of a file with no other live handle waits for
-    it (see "Page cache on a second open"). A hold adds up
-    to 15 s to one read on top of the slot wait and fetch bounds, and can
-    outlast the 4 s refill budget.
+    it (see "Page cache on a second open"). The hold shares the
+    read deadline with slot waits and fetches. A short-read repair can
+    exhaust its 4 s budget before the hold ends.
   - **More limits.** The tally is per file across opens: a player that opens
     a file a scanner just pushed past the margin has no margin left, only the
-    15 s hold, and every new open of a refused file waits 15 s again. A stop
+    7 s hold, and every new open of a refused file waits 7 s again. A stop
     webhook un-confirms the file for every reader, so a second client, or a
     stop that arrives after the next play, is cut after margin plus hold.
     Windows are exempt by byte, not by page: the tail window starts on a 4 KiB
     boundary, so the page that straddles the file's size minus the tail size is
     inside it, but kernel read-ahead across the head edge can stall a head read
-    15 s once per open. A parked pump resumes when its session closes (no session, no
+    7 s once per open. A parked pump resumes when its session closes (no session, no
     refusal); for inferred playback it can then fetch up to the read-ahead
     budget once.
 - **End-to-end test.** The `budget-refusal` variant (margin 16 MiB, windows
@@ -1810,7 +1828,7 @@ switch off it never refuses or slows a read.
   fixture with no matched webhook (not armed: it passes), arms the gate with
   a play and a stop, and then: a `dd` of the file fails with `EIO` after at
   least the windows plus the margin and far below the file size, with one
-  `refused` line (`"enforced":true`, `held_ms` near 15000, no file name) and
+  `refused` line (`"enforced":true`, `held_ms` near 7000, no file name) and
   no failed read in `/api/sessions`, in
   `flodni_fuse_short_read_results_total{result="failed"}` or the readability
   record; the seeder is asked for nothing more; page-aligned reads inside
@@ -3298,6 +3316,8 @@ scraper on the same host or Docker network.
 | `flodni_readahead_evictions_total` | counter | `reason` | Chunks the cache dropped on a `Put` to stay under its budget: `idle` (path not read for 120 s), `behind` (already consumed by the player) or `ahead` (farthest ahead on the path holding the most bytes). Chunks the idle sweep removes are not counted. The split is breaking for an unlabelled query: wrap it in `sum()`. 0 from start. |
 | `flodni_readahead_evictions_near_player_total` | counter | none | Evictions of a chunk that starts within the player's fair share of the budget (the budget divided by the paths with a player, never under 32 MiB, the pump's lead floor), for a path whose player is known. The harmful kind, expected to stay near 0. 0 from start. |
 | `flodni_warmup_head_fill_duration_seconds` | histogram | none | Time from the first chunk to the last of a head fill, per file whose head completed. Buckets 2, 5, 10, 15, 30, 60 and 120 s. |
+| `flodni_fuse_oldest_in_flight_read_seconds` | gauge | none | Age of the oldest pending FUSE read, zero while idle. |
+| `flodni_fuse_read_timeouts_total` | counter | none | Foreground reads that returned ETIMEDOUT at their deadline. |
 | `flodni_fuse_short_reads_total` | counter | none | Reads served with fewer bytes than requested away from EOF. |
 | `flodni_fuse_short_read_results_total` | counter | `result` | Outcome of the refill: `repaired` or `failed`. |
 | `flodni_fuse_read_ahead_bytes` | gauge | none | Kernel read-ahead of the FUSE mount in bytes (`read_ahead_kb` times 1024), read from sysfs at each scrape. Flodni never writes it; the host may tune it (the start line `[FUSE] mounted, bdi <major:minor>, read_ahead_kb <n>` names the device). Absent where sysfs cannot be read. |

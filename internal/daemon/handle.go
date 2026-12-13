@@ -111,10 +111,54 @@ func shortAwayFromEOF(n, want int, off, size int64) bool {
 // readInnerCall is a test seam: Read's short-read repair is driven by a fake in tests.
 var readInnerCall = (*MkvHandle).readInner
 
+var (
+	errFuseReadTimeout   = errors.New("FUSE read deadline exceeded")
+	errFuseRefillTimeout = errors.New("FUSE refill deadline exceeded")
+)
+
+// Each request holds its own start time so completing one of several reads
+// of the same handle advances the oldest-read gauge correctly.
+var fuseReadsInFlight sync.Map // *time.Time -> struct{}
+
+func oldestFuseRead(now time.Time) time.Duration {
+	var oldest time.Duration
+	fuseReadsInFlight.Range(func(key, _ any) bool {
+		oldest = max(oldest, now.Sub(*key.(*time.Time)))
+		return true
+	})
+	return oldest
+}
+
+// Read deadlines distinguish known playback from likely scans. A slot or an
+// open pump alone is not playback evidence: a scan can also have one.
+func (h *MkvHandle) readBudget() time.Duration {
+	if val, ok := app.playbackRegistry.Load(h.path); ok {
+		if ps, ok := val.(*PlaybackState); ok && (ps.GetStatus() ||
+			(h.cold == nil || h.cold.proved.Load()) && ps.IsInferredPlayback()) {
+			return fusePlaybackReadBudget
+		}
+	}
+	return fuseScanReadBudget
+}
+
 // Read applies the mount's subtitle view only to the assembled FUSE output. Both normal
 // and repaired reads write into dest, which is independent of every underlying cache.
-func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (result fuse.ReadResult, errno syscall.Errno) {
+	started := time.Now()
+	fuseReadsInFlight.Store(&started, struct{}{})
+	defer fuseReadsInFlight.Delete(&started)
 	defer noteReadInFlight(h.path)()
+	readCtx, cancelRead := context.WithDeadlineCause(fuseCtx, started.Add(h.readBudget()), errFuseReadTimeout)
+	defer cancelRead()
+	defer func() {
+		if context.Cause(readCtx) == errFuseReadTimeout {
+			fuseReadTimeouts.Add(1)
+			result, errno = nil, syscall.ETIMEDOUT
+		} else if readCtx.Err() != nil {
+			result, errno = nil, syscall.EINTR
+		}
+	}()
+	fuseCtx = readCtx
 	if h.cold != nil {
 		if h.cold.ctx.Err() != nil {
 			return nil, syscall.EINTR
@@ -163,24 +207,25 @@ func (h *MkvHandle) readRaw(fuseCtx context.Context, dest []byte, off int64) (fu
 	// Short away from EOF: every readInner return site writes into dest, so the bytes
 	// already gathered stay valid and only the tail needs filling.
 	fuseShortReadCount.Add(1)
-	deadline := time.Now().Add(shortReadRefillBudget)
+	refillCtx, cancelRefill := context.WithTimeoutCause(fuseCtx, shortReadRefillBudget, errFuseRefillTimeout)
+	defer cancelRefill()
 	source := subtitleSourceKey(res)
 
 	for attempt := 0; attempt < shortReadRefillAttempts && shortAwayFromEOF(total, len(dest), off, h.size); attempt++ {
 		if fuseCtx.Err() != nil {
 			return nil, syscall.EINTR
 		}
-		if time.Now().After(deadline) {
-			break // a blocked FUSE read puts smbd in D-state; bail out rather than hang
+		if refillCtx.Err() != nil {
+			break
 		}
-		sub, subErrno := readInnerCall(h, fuseCtx, dest[total:], off+int64(total))
+		sub, subErrno := readInnerCall(h, refillCtx, dest[total:], off+int64(total))
 		if subErrno == errnoBudgetRefused || subErrno == errnoWakeRefused {
 			return nil, syscall.EIO // a refused sub-read is not an unfillable gap: no repair accounting
 		}
-		if subErrno == syscall.EINTR && fuseCtx.Err() != nil {
-			return nil, syscall.EINTR // the caller left (a hold lasts up to 15 s): not a failed read
+		if fuseCtx.Err() != nil {
+			return nil, syscall.EINTR // the caller left: not an unfillable gap
 		}
-		if subErrno != 0 || sub == nil {
+		if refillCtx.Err() != nil || subErrno != 0 || sub == nil {
 			break
 		}
 		m := sub.Size()
@@ -532,7 +577,10 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		// On SSD tail miss, use stateless FetchBlock to preserve the head pump.
 		// A cold scan's miss goes through the budget and stored wake below.
 		if !coldDemand {
-			nFetch, err := nativeBridge.FetchBlock(source.hash, source.fileID, off, dest)
+			nFetch, err := nativeBridge.FetchBlockContext(fuseCtx, source.hash, source.fileID, off, dest)
+			if fuseCtx.Err() != nil {
+				return nil, syscall.EINTR
+			}
 			if err == nil && nFetch > 0 {
 				if h.usesWarmup && warmup.DiskWarmup != nil {
 					warmup.DiskWarmup.WriteTail(source.hash, source.fileID, dest[:nFetch], off, source.size)
@@ -776,10 +824,13 @@ pumpSlotResolved:
 
 	// Rate limiting for non-streaming (metadata) requests only; streaming bypasses to preserve playback priority.
 	if !isStreaming {
-		rateLimitCtx, rateLimitCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		rateLimitCtx, rateLimitCancel := context.WithTimeout(fuseCtx, 10*time.Second)
 		defer rateLimitCancel()
 		if err := globalRateLimiter.Acquire(rateLimitCtx); err != nil {
 			logger.Info(fmt.Sprintf("Rate limit timeout: %v", err), "err", err)
+			if fuseCtx.Err() != nil {
+				return nil, syscall.EINTR
+			}
 			return nil, vfs.ToErrno(err)
 		}
 	}
@@ -920,8 +971,12 @@ pumpSlotResolved:
 			// The window keeps filling after this read returns. Re-cache on every step so the
 			// reads queued behind this one find their bytes as they land instead of waiting for
 			// the whole window; the buffer goes back to the pool only once the fill is done.
-			nFetch, err := nativeBridge.FetchAhead(fetchSource.hash, fetchSource.fileID, off, buf, dest[:target],
+			nFetch, err := nativeBridge.FetchAhead(fuseCtx, fetchSource.hash, fetchSource.fileID, off, buf, dest[:target],
 				func(total int, done bool, _ error) {
+					if done {
+						defer releaseFlight()
+						defer readBufferPool.Put(bufPtr)
+					}
 					if total > 0 && !probe {
 						raCache.Put(h.path, off, off+int64(total)-1, buf[:total])
 					}
@@ -931,9 +986,10 @@ pumpSlotResolved:
 					if total > 0 {
 						writeWarmupFromFetch(h, off, buf[:total])
 					}
-					releaseFlight()
-					readBufferPool.Put(bufPtr)
 				})
+			if fuseCtx.Err() != nil {
+				return nil, syscall.EINTR
+			}
 			if err == nil && nFetch > 0 {
 				n = nFetch
 				fetchHandedOff = true
