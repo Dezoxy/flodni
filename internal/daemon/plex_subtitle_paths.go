@@ -162,7 +162,7 @@ func (m *subtitlePartMatcher) stub(path string) string {
 	if err != nil || len(data) > maxStubSize {
 		return ""
 	}
-	meta, err := vfs.ParseMetadata(data, info, rel, vfs.VideoSizeLimits)
+	meta, err := vfs.ParseVideoMetadata(data, info, rel, "tv")
 	if err != nil {
 		return ""
 	}

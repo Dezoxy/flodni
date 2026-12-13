@@ -1466,7 +1466,11 @@ func (m *Manager) dropTorrentIfUnusedLocked(ctx context.Context, hash string, cl
 // (Dezoxy fork). Season packs already keep the largest file per episode.
 func (m *Manager) pickFileForEpisode(req AddRequest, files []FileStat) (*FileStat, error) {
 	if req.FileIndex > 0 {
-		return m.pickFile(req.FileIndex, files)
+		file, err := m.pickFile(req.FileIndex, files)
+		if err == nil && file.Length < vfs.MinFileSize && isSample(*file) {
+			return nil, errf(http.StatusUnprocessableEntity, "file %d is a sample", req.FileIndex)
+		}
+		return file, err
 	}
 	var best *FileStat
 	for i := range files {

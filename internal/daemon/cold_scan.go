@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -25,11 +26,7 @@ type coldStub struct {
 }
 
 func (s coldStub) stillCurrent() bool {
-	data, info, err := vfs.ReadStubBytes(s.path)
-	if err != nil {
-		return false
-	}
-	m, err := vfs.ParseMetadata(data, info, s.path, vfs.VideoSizeLimits)
+	m, err := vfs.ReadVideoMetadata(s.path, filepath.Join(gc().PhysicalSourcePath, "tv"))
 	return err == nil && m.URL == s.url && m.Size == s.size
 }
 

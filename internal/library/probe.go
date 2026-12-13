@@ -130,7 +130,7 @@ func probeTarget(body io.Reader) (hash, path string, ok bool) {
 
 // Read the small physical stub directly. Root confines even a concurrent
 // path swap, and a symlink is never a filed title.
-func probeStub(dir, rel, hash string) (Item, int) {
+func probeStub(dir, rel, hash string, allowShortEpisode bool) (Item, int) {
 	const maxStub = 64 << 10
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -159,7 +159,11 @@ func probeStub(dir, rel, hash string) (Item, int) {
 	if err != nil || len(data) > maxStub {
 		return Item{}, http.StatusConflict
 	}
-	meta, err := vfs.ParseMetadata(data, info, rel, vfs.VideoSizeLimits)
+	tvRoot := ""
+	if allowShortEpisode {
+		tvRoot = dir
+	}
+	meta, err := vfs.ParseVideoMetadata(data, info, filepath.Join(dir, rel), tvRoot)
 	if err != nil {
 		return Item{}, http.StatusConflict
 	}
@@ -221,7 +225,12 @@ func (m *Manager) probe(parent context.Context, hash, path string) (ProbeResult,
 			return ProbeResult{}, errf(http.StatusTooManyRequests, "probe busy")
 		}
 		defer done()
-		item, status := probeStub(root, rel, hash)
+		allowShortEpisode := dir == filepath.Clean(m.cfg.TVDir) && dir != filepath.Clean(m.cfg.MoviesDir)
+		if allowShortEpisode {
+			info, err := os.Lstat(dir)
+			allowShortEpisode = err == nil && info.IsDir()
+		}
+		item, status := probeStub(root, rel, hash, allowShortEpisode)
 		if status != http.StatusOK {
 			return ProbeResult{}, errf(status, "no matching stub")
 		}

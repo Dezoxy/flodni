@@ -904,7 +904,7 @@ func getOrReadMeta(path string) (*vfs.Metadata, error) {
 		if val, ok := metaCache.Get(path); ok {
 			m = val
 		} else {
-			fileMeta, err := vfs.ReadMetadataFromFileWithLimits(path, vfs.VideoSizeLimits)
+			fileMeta, err := vfs.ReadVideoMetadata(path, filepath.Join(gc().PhysicalSourcePath, "tv"))
 			if err != nil {
 				return nil, err
 			}

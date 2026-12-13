@@ -1334,3 +1334,22 @@ func TestDropTorrentIfUnusedKeepsTheTorrentWhenAStubCannotBeRead(t *testing.T) {
 		t.Fatal("a readable stub with no hash kept the torrent")
 	}
 }
+
+func TestShortEpisodeFilingPreservesExplicitSelectionExceptNamedSamples(t *testing.T) {
+	e := newCharEnv(t)
+	req := AddRequest{FileIndex: 1, Season: 8, Episode: 1}
+	for _, test := range []struct {
+		path string
+		size int64
+		want bool
+	}{
+		{"Release/Example.S08E01.mkv", 5 << 20, true},
+		{"Release/Sample/Example.S08E01.mkv", 5 << 20, false},
+		{"Release/Sample/Example.S08E01.mkv", 20 << 20, true},
+	} {
+		file, err := e.m.pickFileForEpisode(req, []FileStat{{ID: 1, Path: test.path, Length: test.size}})
+		if (err == nil && file != nil) != test.want {
+			t.Errorf("select %s (%d bytes): file=%+v err=%v, want success=%v", test.path, test.size, file, err, test.want)
+		}
+	}
+}
