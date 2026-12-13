@@ -15,7 +15,10 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
 // A fake engine behind the engineBridge interface drives the read path's fetch,
@@ -94,7 +97,7 @@ func (f *fakeEngine) FetchDemand(ctx context.Context, hash string, fileID int, s
 	return f.FetchBlockContext(ctx, hash, fileID, off, p)
 }
 
-func (f *fakeEngine) FetchAhead(hash string, fileID int, off int64, buf, dest []byte, onFill func(int, bool, error)) (int, error) {
+func (f *fakeEngine) FetchAhead(ctx context.Context, hash string, fileID int, off int64, buf, dest []byte, onFill func(int, bool, error)) (int, error) {
 	f.mu.Lock()
 	i := len(f.aheads)
 	f.aheads = append(f.aheads, aheadCall{hash, fileID, off, len(buf), len(dest)})
@@ -515,6 +518,35 @@ func TestSecondReadOfTheSameChunkJoinsTheLeadersFetch(t *testing.T) {
 	if d := fetchFlightDedupCount.Load() - dedup0; d != 1 {
 		t.Errorf("fetchFlightDedupCount delta = %d, want 1", d)
 	}
+}
+
+func TestFuseReadFollowerTimesOutWithoutTakingOverAnActiveFlight(t *testing.T) {
+	fe := useEngineReadPath(t)
+	synctest.Test(t, func(t *testing.T) {
+		const path = "/test/stuck-flight.mkv"
+		const off = 50 * mb
+		h := engineHandle(path, 100*mb)
+		chunkSize := raCache.ChunkSize(path)
+		key := fmt.Sprintf("%s:%d", path, (off/chunkSize)*chunkSize)
+		flight := &fetchFlight{done: make(chan struct{})}
+		app.inFlightFetches.Store(key, flight)
+		defer app.inFlightFetches.Delete(key)
+
+		before := fuseReadTimeouts.Load()
+		start := time.Now()
+		if result, errno := h.Read(context.Background(), make([]byte, 256*1024), off); result != nil || errno != syscall.ETIMEDOUT {
+			t.Fatalf("got (%v, %v), want (nil, ETIMEDOUT)", result, errno)
+		}
+		if elapsed := time.Since(start); elapsed != fuseScanReadBudget {
+			t.Fatalf("follower waited %v, want %v", elapsed, fuseScanReadBudget)
+		}
+		if got, _ := app.inFlightFetches.Load(key); got != flight {
+			t.Error("timed-out follower must leave the leader's flight alone")
+		}
+		if len(fe.aheadCalls()) != 0 || fuseReadTimeouts.Load()-before != 1 {
+			t.Error("follower must count its timeout without starting a second fetch")
+		}
+	})
 }
 
 func TestFollowerFetchesItselfWhenTheLeaderFailsWithoutCoveringIt(t *testing.T) {
@@ -1320,5 +1352,110 @@ func TestReadAttachesToTheRunningPumpInsteadOfUpgrading(t *testing.T) {
 	}
 	if fe.readerCount() != 0 {
 		t.Error("no second reader")
+	}
+}
+
+type deadlineReadEngine struct {
+	*fakeEngine
+	fetch func(context.Context, string) (int, error)
+}
+
+func (e deadlineReadEngine) FetchAhead(ctx context.Context, _ string, _ int, _ int64, _, _ []byte, onFill func(int, bool, error)) (int, error) {
+	n, err := e.fetch(ctx, "ahead")
+	onFill(0, true, err)
+	return n, err
+}
+
+func (e deadlineReadEngine) FetchBlockContext(ctx context.Context, _ string, _ int, _ int64, _ []byte) (int, error) {
+	return e.fetch(ctx, "tail")
+}
+
+func (e deadlineReadEngine) FetchDemand(ctx context.Context, _ string, _ int, _, _ int64, _ []byte) (int, error) {
+	return e.fetch(ctx, "cold")
+}
+
+func TestFuseReadDeadlineRecordsOnlyLiveZeroByteFetches(t *testing.T) {
+	for _, test := range []struct {
+		name, route string
+		n           int
+		err         error
+		want        int64
+		cancel      bool
+		playback    bool
+	}{
+		{name: "ahead", route: "ahead", err: native.ErrLiveReadTimeout, want: 1},
+		{name: "confirmed playback", route: "ahead", err: native.ErrLiveReadTimeout, want: 1, playback: true},
+		{name: "tail", route: "tail", err: native.ErrLiveReadTimeout, want: 1},
+		{name: "cold", route: "cold", err: native.ErrLiveReadTimeout, want: 1},
+		{name: "setup contention", route: "ahead", err: context.DeadlineExceeded},
+		{name: "partial progress", route: "ahead", n: 1, err: native.ErrLiveReadTimeout},
+		{name: "caller cancellation", route: "ahead", err: native.ErrLiveReadTimeout, cancel: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			engine := useEngineReadPath(t)
+			previousLive := torrentLive
+			torrentLive = func(string) bool { return true }
+			defer func() { torrentLive = previousLive }()
+			h := engineHandle("/test/live-deadline.mkv", 100*mb)
+			if test.playback {
+				app.playbackRegistry.Store(h.path, &PlaybackState{IsHealthy: true})
+			}
+			off := int64(50 * mb)
+			if test.route == "tail" {
+				h.hash, h.usesWarmup = useDiskWarmup(t), true
+				h.lastOff = 84 * mb
+				off = 84*mb + 4096
+			}
+			if test.route == "cold" {
+				previous := readInnerCall
+				defer func() { readInnerCall = previous }()
+				readInnerCall = func(h *MkvHandle, ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+					_, errno := h.readColdDemand(ctx, h.subtitleTarget(), dest, off, true)
+					return nil, errno
+				}
+			}
+			s := &TTFFSession{path: h.path, hash: h.hash}
+			sessions.Store(h.path, s)
+			defer sessions.Delete(h.path)
+			if test.route == "cold" {
+				// Engine reads normally hold a permanent slot, but the cold
+				// demand path takes a temporary slot for the requested range.
+				masterDataSemaphore = make(chan struct{}, 1)
+			}
+			var cancel context.CancelFunc
+			calls := 0
+			nativeBridge = deadlineReadEngine{engine, func(ctx context.Context, route string) (int, error) {
+				if route != test.route {
+					t.Errorf("fetch path = %q, want %q", route, test.route)
+				}
+				calls++
+				if test.cancel {
+					cancel()
+				}
+				<-ctx.Done()
+				return test.n, test.err
+			}}
+			synctest.Test(t, func(t *testing.T) {
+				var ctx context.Context
+				ctx, cancel = context.WithCancel(context.Background())
+				defer cancel()
+				wantErrno := syscall.ETIMEDOUT
+				if test.cancel {
+					wantErrno = syscall.EINTR
+				}
+				if result, errno := h.Read(ctx, make([]byte, 4096), off); result != nil || errno != wantErrno {
+					t.Fatalf("read (%v, %v), want (nil, %v)", result, errno, wantErrno)
+				}
+			})
+			if calls != 1 || s.failedReads.Load() != test.want {
+				t.Fatalf("fetches = %d, failed reads = %d, want (1, %d)", calls, s.failedReads.Load(), test.want)
+			}
+			if test.want != 0 {
+				reason := s.failReason.Load()
+				if reason == nil || *reason != failReasonTimeout {
+					t.Fatalf("failure reason = %v, want timeout", reason)
+				}
+			}
+		})
 	}
 }

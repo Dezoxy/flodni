@@ -300,6 +300,7 @@ func (h *MkvHandle) readColdDemand(ctx context.Context, source subtitleFileKey, 
 		}
 		n, err := nativeBridge.FetchDemand(ctx, source.hash, source.fileID, source.size, off, dest)
 		if ctx.Err() != nil {
+			h.noteLiveReadTimeout(ctx, n, err)
 			return 0, syscall.EINTR
 		}
 		if err == nil && n > 0 {

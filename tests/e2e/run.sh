@@ -33,7 +33,7 @@
 # idle-closes within the stop's 30 s grace. The ceiling is unit-tested only.
 # The budget-refusal variant (margin 16 MiB, refuse_unconfirmed_reads on, auth off) runs
 # the opt-in refusal against the real mount: not armed, a scan refused with EIO after
-# the 15 s hold, no failed read, the windows served, the hold lifted by a late play, a
+# the 7 s hold, no failed read, the windows served, the hold lifted by a late play, a
 # fresh margin after a stop, a killed and a concurrent reader, and the seeder's upload
 # bounded. It waits for the session close once, at the end.
 # The removal variant (index-cache config, auth off) files four movies, reads A in the
@@ -1902,8 +1902,8 @@ run_budget_refusal() {
     return 1
   fi
   held=$(json_num "$refused" held_ms) off=$(json_num "$refused" offset)
-  if [ -z "$held" ] || [ "$held" -lt 10000 ] || [ "$held" -gt 17000 ]; then
-    echo "FAIL ($v): held_ms ${held:-absent}, want near the 15 s hold: $refused" >&2
+  if [ -z "$held" ] || [ "$held" -lt 6000 ] || [ "$held" -ge 8000 ]; then
+    echo "FAIL ($v): held_ms ${held:-absent}, want near the 7 s hold, before the 8 s scan deadline: $refused" >&2
     dump_diagnostics
     return 1
   fi
@@ -1938,7 +1938,7 @@ run_budget_refusal() {
   # 3b. A request that straddles the cut: a new reader starts 512 KiB before the cut, so its
   # first 1 MiB request holds 512 KiB the read-ahead cache may still have and 512 KiB it
   # does not. The gate answers such a request with EIO as a whole; the kernel must then retry
-  # page by page and hand dd the cached half. Measured only (a new open, held 15 s): what the
+  # page by page and hand dd the cached half. Measured only (a new open, held 7 s): what the
   # read-ahead cache holds at that offset varies from run to run, so the cache hits say
   # whether the straddle happened. A request that does not straddle gets 0 bytes.
   local rc0 rc1
@@ -1965,7 +1965,7 @@ run_budget_refusal() {
   fi
   echo "ok ($v): 5 windows after the refusal: 1 MiB inside the head and 1 MiB inside the tail read" >&2
 
-  # 9. The mount while a reader is held (a new open, a new 15 s hold). Nothing may wait for
+  # 9. The mount while a reader is held (a new open, a new 7 s hold). Nothing may wait for
   # the hold: stat, the reads of a reader that opened the file before the hold, and fresh
   # opens reading a head and a tail window, buffered and O_DIRECT. A fresh open used to
   # wait for the hold: without FOPEN_KEEP_CACHE the kernel invalidated the file's pages on

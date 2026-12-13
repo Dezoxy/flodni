@@ -3,6 +3,7 @@ package native
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -235,12 +236,11 @@ func TestReadAtStillServesASuccessBody(t *testing.T) {
 }
 
 // FetchAhead reaches the stream through streamRangeFn, so the same response can be fed to its
-// head read. FetchBlock has no such seam (it calls torr.PeekTorrent itself); it ends in the same
-// io.ReadFull, so the type-level tests above cover its input.
+// head read.
 func TestFetchAheadSurfacesAnErrorResponse(t *testing.T) {
 	old := streamRangeFn
 	t.Cleanup(func() { streamRangeFn = old })
-	streamRangeFn = func(_ context.Context, _ string, _ int, _, _ int64, pw *io.PipeWriter) error {
+	streamRangeFn = func(_ context.Context, _ string, _ int, _, _, _ int64, pw *io.PipeWriter) error {
 		w := &PipeResponseWriter{writer: pw, header: make(http.Header)}
 		go func() {
 			defer pw.Close()
@@ -257,7 +257,7 @@ func TestFetchAheadSurfacesAnErrorResponse(t *testing.T) {
 	fills := make(chan fill, 4)
 	c := &NativeClient{}
 	buf, dest := make([]byte, 128), make([]byte, 64)
-	n, err := c.FetchAhead("h", 1, 0, buf, dest, func(n int, done bool, err error) {
+	n, err := c.FetchAhead(context.Background(), "h", 1, 0, buf, dest, func(n int, done bool, err error) {
 		fills <- fill{n, done, err}
 	})
 	if n != 0 || err == nil || !strings.Contains(err.Error(), "403") {
@@ -270,5 +270,151 @@ func TestFetchAheadSurfacesAnErrorResponse(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("onFill never reported done")
+	}
+}
+
+func TestFetchAheadCancelledDuringStreamSetupNeverWritesDestination(t *testing.T) {
+	previous := streamRangeFn
+	t.Cleanup(func() { streamRangeFn = previous })
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	streamRangeFn = func(_ context.Context, _ string, _ int, _, _, _ int64, pw *io.PipeWriter) error {
+		close(entered)
+		<-unblock
+		go func() {
+			defer pw.Close()
+			_, _ = pw.Write(bytes.Repeat([]byte{1}, 128))
+		}()
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dest := make([]byte, 64)
+	result := make(chan error, 1)
+	finished := make(chan struct{})
+	go func() {
+		_, err := (&NativeClient{}).FetchAhead(ctx, "h", 1, 0, make([]byte, 128), dest, func(_ int, done bool, _ error) {
+			if done {
+				close(finished)
+			}
+		})
+		result <- err
+	}()
+	<-entered
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("FetchAhead error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Error("FetchAhead blocked on cancelled setup")
+	}
+	defer close(unblock)
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("FetchAhead did not release its buffer before setup returned")
+	}
+	if !bytes.Equal(dest, make([]byte, len(dest))) {
+		t.Error("cancelled FetchAhead wrote into the caller's destination")
+	}
+}
+
+func TestFetchAheadReportsPreHeadPanicAndReleasesBuffer(t *testing.T) {
+	previous := streamRangeFn
+	t.Cleanup(func() { streamRangeFn = previous })
+	streamRangeFn = func(context.Context, string, int, int64, int64, int64, *io.PipeWriter) error {
+		panic("failed opening range")
+	}
+	finished := make(chan error, 1)
+	n, err := (&NativeClient{}).FetchAhead(context.Background(), "h", 1, 0, make([]byte, 128), make([]byte, 64), func(_ int, done bool, err error) {
+		if done {
+			finished <- err
+		}
+	})
+	if n != 0 || err == nil || !strings.Contains(err.Error(), "failed opening range") {
+		t.Fatalf("FetchAhead = (%d, %v), want the setup panic as an error", n, err)
+	}
+	select {
+	case err := <-finished:
+		if err == nil || !strings.Contains(err.Error(), "failed opening range") {
+			t.Fatalf("fill error = %v, want the setup panic as an error", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("FetchAhead did not release the buffer after the setup panic")
+	}
+}
+
+func TestFetchAheadFinishesTailAfterParentIsCancelled(t *testing.T) {
+	previous := streamRangeFn
+	t.Cleanup(func() { streamRangeFn = previous })
+	unblock := make(chan struct{})
+	streamRangeFn = func(_ context.Context, _ string, _ int, _, _, _ int64, pw *io.PipeWriter) error {
+		go func() {
+			defer pw.Close()
+			_, _ = pw.Write(bytes.Repeat([]byte{1}, 64))
+			<-unblock
+			_, _ = pw.Write(bytes.Repeat([]byte{2}, 64))
+		}()
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	buf, dest := make([]byte, 128), make([]byte, 64)
+	finished := make(chan int, 1)
+	n, err := (&NativeClient{}).FetchAhead(ctx, "h", 1, 0, buf, dest, func(n int, done bool, _ error) {
+		if done {
+			finished <- n
+		}
+	})
+	cancel()
+	close(unblock)
+	if n != 64 || err != nil || !bytes.Equal(dest, bytes.Repeat([]byte{1}, 64)) {
+		t.Errorf("FetchAhead = (%d, %v), want the successful head", n, err)
+	}
+	select {
+	case n := <-finished:
+		if n != 128 || !bytes.Equal(buf[64:], bytes.Repeat([]byte{2}, 64)) {
+			t.Errorf("fill completed with %d bytes, want the full detached tail", n)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("detached fill did not finish")
+	}
+}
+
+func TestFetchDemandCanLeaveBlockedStreamSetup(t *testing.T) {
+	previous := streamRangeFn
+	t.Cleanup(func() { streamRangeFn = previous })
+	entered := make(chan int64, 1)
+	unblock := make(chan struct{})
+	defer close(unblock)
+	streamRangeFn = func(_ context.Context, _ string, _ int, _, _, demandSize int64, _ *io.PipeWriter) error {
+		entered <- demandSize
+		<-unblock
+		return errors.New("setup ended")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	finished := make(chan error, 1)
+	dest := make([]byte, 64)
+	go func() {
+		_, err := (&NativeClient{}).FetchDemand(ctx, "h", 1, 128, 0, dest)
+		finished <- err
+	}()
+	if got := <-entered; got != 128 {
+		t.Errorf("demand file size = %d, want 128", got)
+	}
+	cancel()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("FetchDemand error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("FetchDemand blocked on cancelled setup")
+	}
+	if !bytes.Equal(dest, make([]byte, len(dest))) {
+		t.Error("cancelled FetchDemand wrote into the caller's destination")
 	}
 }

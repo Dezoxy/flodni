@@ -220,6 +220,12 @@ func collectProm(w *promtext.Writer) {
 	collectStubIndexProm(w)
 	collectAuthRefusalsProm(w)
 
+	w.Gauge("flodni_fuse_oldest_in_flight_read_seconds",
+		"Age of the oldest in-flight FUSE read, or zero when no reads are in flight.",
+		promtext.Sample{Value: oldestFuseRead(time.Now()).Seconds()})
+	w.Counter("flodni_fuse_read_timeouts_total",
+		"FUSE requests that hit the read deadline and returned ETIMEDOUT.",
+		promSample(fuseReadTimeouts.Load()))
 	w.Counter("flodni_fuse_short_reads_total",
 		"Reads served with fewer bytes than requested away from EOF.",
 		promSample(fuseShortReadCount.Load()))

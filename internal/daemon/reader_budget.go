@@ -68,7 +68,7 @@ var (
 	// unconfirmedReadHold is how long the first refused read of a handle waits for a
 	// webhook before it is refused; unconfirmedHoldPoll is how often the wait re-asks.
 	// Vars so tests can shorten them; not config keys.
-	unconfirmedReadHold = 15 * time.Second
+	unconfirmedReadHold = 7 * time.Second // leave time before the 8 s scan deadline
 	unconfirmedHoldPoll = 100 * time.Millisecond
 
 	// The opt-in switches of the follow-ups, read at every call. Vars so tests can flip
@@ -417,6 +417,11 @@ func (h *MkvHandle) budgetGate(ctx context.Context, off int64, n int) syscall.Er
 	for {
 		select {
 		case <-ctx.Done():
+			if context.Cause(ctx) == errFuseRefillTimeout {
+				// The requested gap never reached the swarm. Finish the FUSE
+				// request without marking the hold refused or the fetch failed.
+				return errnoBudgetRefused
+			}
 			return syscall.EINTR
 		case <-tick.C:
 		}
