@@ -16,10 +16,11 @@ const (
 )
 
 type subtitleMount struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	plans  subtitlePlanCache
-	disk   *subtitlePlanDisk
+	ctx       context.Context
+	cancel    context.CancelFunc
+	plans     subtitlePlanCache
+	disk      *subtitlePlanDisk
+	warmOnAdd bool
 }
 
 func newSubtitleMount(enabled bool, stop <-chan struct{}) *subtitleMount {
@@ -40,6 +41,20 @@ func newSubtitleMount(enabled bool, stop <-chan struct{}) *subtitleMount {
 		m.plans.stopParked()
 	}()
 	return m
+}
+
+// noteStoredPlan discards the idle parser for a confirmed persistent hit.
+// The next open can load the saved plan. A live driver and memory plans keep
+// their ownership.
+func (m *subtitleMount) noteStoredPlan(key subtitleFileKey) {
+	cache := &m.plans
+	cache.mu.Lock()
+	var parked *subtitlePreparation
+	if entry := cache.parked[key]; entry != nil && cache.active[key] == nil {
+		parked = cache.takeParked(entry)
+	}
+	cache.mu.Unlock()
+	parked.close()
 }
 
 type subtitleFileKey struct {

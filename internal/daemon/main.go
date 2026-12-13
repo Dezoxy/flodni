@@ -929,7 +929,7 @@ func Run() {
 	}
 }
 
-// newConfiguredSubtitleMount snapshots both subtitle switches for this FUSE mount.
+// newConfiguredSubtitleMount snapshots the subtitle switches for this FUSE mount.
 func newConfiguredSubtitleMount(cfg *config.Config, stop <-chan struct{}) *subtitleMount {
 	mount := newSubtitleMount(cfg.HideEmbeddedSubtitles, stop)
 	if mount == nil || !cfg.PersistSubtitlePlans {
@@ -943,6 +943,7 @@ func newConfiguredSubtitleMount(cfg *config.Config, stop <-chan struct{}) *subti
 	if mount.disk == nil {
 		logger.Warn("[Subtitles] Persistent plan cache disabled because warmup_dir is unavailable")
 	} else {
+		mount.warmOnAdd = cfg.PrepareSubtitlePlansOnAdd
 		logger.Info("[Subtitles] Persistent plan cache enabled")
 	}
 	return mount

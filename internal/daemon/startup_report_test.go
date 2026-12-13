@@ -465,7 +465,7 @@ func TestStartupReportOptInSwitches(t *testing.T) {
 	t.Cleanup(func() { globalConfig.Store(prev) })
 	for _, on := range []bool{false, true} {
 		globalConfig.Store(&config.Config{
-			ScrapeOnFailure: on, HideEmbeddedSubtitles: on, PersistSubtitlePlans: on,
+			ScrapeOnFailure: on, HideEmbeddedSubtitles: on, PersistSubtitlePlans: on, PrepareSubtitlePlansOnAdd: on,
 			PausePlexSubtitleMigration: on, WarmCatchupEvictNeverPlayed: on,
 		})
 		b, err := json.Marshal(buildStartupReport(startupFacts{}))
@@ -482,10 +482,10 @@ func TestStartupReportOptInSwitches(t *testing.T) {
 		if got.Schema != 1 {
 			t.Errorf("schema = %d, want 1", got.Schema)
 		}
-		if len(got.OptIn) != 11 {
-			t.Errorf("opt_in has %d entries, want 11: %s", len(got.OptIn), b)
+		if len(got.OptIn) != 12 {
+			t.Errorf("opt_in has %d entries, want 12: %s", len(got.OptIn), b)
 		}
-		for _, key := range []string{"scrape_on_failure", "hide_embedded_subtitles", "persist_subtitle_plans", "pause_plex_subtitle_migration", "warm_catchup_evict_never_played"} {
+		for _, key := range []string{"scrape_on_failure", "hide_embedded_subtitles", "persist_subtitle_plans", "prepare_subtitle_plans_on_add", "pause_plex_subtitle_migration", "warm_catchup_evict_never_played"} {
 			v, ok := got.OptIn[key]
 			if !ok || v != on {
 				t.Errorf("opt_in.%s = %v (present %v), want %v: %s", key, v, ok, on, b)

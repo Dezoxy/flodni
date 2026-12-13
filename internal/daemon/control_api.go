@@ -29,8 +29,9 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "POST" {
 		var posted struct {
 			config.Config
-			CatchupEvictNeverPlayed *bool `json:"warm_catchup_evict_never_played"`
-			PersistSubtitlePlans    *bool `json:"persist_subtitle_plans"`
+			CatchupEvictNeverPlayed   *bool `json:"warm_catchup_evict_never_played"`
+			PersistSubtitlePlans      *bool `json:"persist_subtitle_plans"`
+			PrepareSubtitlePlansOnAdd *bool `json:"prepare_subtitle_plans_on_add"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&posted); err != nil {
 			http.Error(w, err.Error(), 400)
@@ -77,6 +78,10 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		newCfg.PersistSubtitlePlans = onDisk.PersistSubtitlePlans
 		if posted.PersistSubtitlePlans != nil {
 			newCfg.PersistSubtitlePlans = *posted.PersistSubtitlePlans
+		}
+		newCfg.PrepareSubtitlePlansOnAdd = onDisk.PrepareSubtitlePlansOnAdd
+		if posted.PrepareSubtitlePlansOnAdd != nil {
+			newCfg.PrepareSubtitlePlansOnAdd = *posted.PrepareSubtitlePlansOnAdd
 		}
 		// Scoped mode holds the auth settings at the copy read at start (refuseScopedSave).
 		// The other modes keep the file's own values, as before.

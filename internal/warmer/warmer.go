@@ -107,6 +107,7 @@ const (
 type File struct {
 	Index int
 	Size  int64
+	Path  string // optional physical stub path for a warm-on-add follow-up
 }
 
 // Update is one observation for the per-file record. An empty Readability or Cache
@@ -157,6 +158,10 @@ type Deps struct {
 	EvictedSince func(k warmup.FileKey, since time.Time) bool
 	// Record applies an Update to the per-file record.
 	Record func(Update)
+	// AfterAddFill is optional work after a recorded successful warm-on-add
+	// fill. It must observe stop while it works. A panic in it does not change
+	// the fill outcome or stop the job's other files.
+	AfterAddFill func(k warmup.FileKey, size int64, path string, stop func() bool)
 	// Queued marks files as queued, before Add enqueues them (nil: no mark). The mark
 	// stays until an attempt records an outcome (Update.ClearQueued), so a file lost to
 	// a restart, a wake error or a full queue is still marked, and the catch-up scope
@@ -208,6 +213,7 @@ type Stats struct {
 type file struct {
 	idx       int
 	size      int64
+	path      string
 	trigger   string    // Trigger or TriggerCatchup; it stays with the file across requeues and retries
 	delivered time.Time // latest swarm delivery seen for this file, across attempts
 	retries   int
@@ -567,7 +573,11 @@ func (w *Warmer) enqueueFilesLocked(hash string, files []File, trigger string, g
 		if f.Size <= 0 || f.Index < 0 {
 			continue
 		}
-		if w.enqueueLocked(hash, &file{idx: f.Index, size: f.Size, trigger: trigger}, guard) {
+		path := ""
+		if trigger == Trigger {
+			path = f.Path
+		}
+		if w.enqueueLocked(hash, &file{idx: f.Index, size: f.Size, path: path, trigger: trigger}, guard, trigger == Trigger) {
 			taken++
 		} else {
 			dropped++
@@ -581,13 +591,17 @@ func (w *Warmer) enqueueFilesLocked(hash string, files []File, trigger string, g
 // enqueueLocked adds one file to the hash's pending job, creating it. It reports false
 // when the queue is full. A file already queued for the hash is kept as it is, except
 // that an add of a file queued by catch-up upgrades it to the add trigger.
-func (w *Warmer) enqueueLocked(hash string, f *file, guard context.Context) bool {
+// A new add can refresh the stub path. A delayed retry keeps any newer path.
+func (w *Warmer) enqueueLocked(hash string, f *file, guard context.Context, freshAdd bool) bool {
 	j := w.pending[hash]
 	if j != nil {
 		for _, q := range j.files {
 			if q.idx == f.idx {
 				if q.trigger == TriggerCatchup && f.trigger == Trigger {
 					q.trigger = Trigger
+				}
+				if f.path != "" && (freshAdd || q.path == "") {
+					q.path = f.path
 				}
 				return true
 			}
@@ -1023,6 +1037,9 @@ func (w *Warmer) requeue(j *job) {
 		if q := queued[f.idx]; q != nil {
 			if f.trigger == Trigger {
 				q.trigger = Trigger // an add file is never handed down to catch-up
+				if q.path == "" {
+					q.path = f.path
+				}
 			}
 			continue
 		}
@@ -1049,7 +1066,7 @@ func (w *Warmer) scheduleRetry(j *job, f *file) {
 			}
 			return
 		}
-		if !w.enqueueLocked(j.hash, f, j.guards[0]) {
+		if !w.enqueueLocked(j.hash, f, j.guards[0], false) {
 			w.count(f.trigger, OutcomeDroppedQueueFull, 1)
 			return
 		}
@@ -1090,6 +1107,29 @@ func (w *Warmer) attemptSafe(j *job, f *file) (act action) {
 		}
 	}()
 	return w.attempt(j, f)
+}
+
+// afterAddFill is independent of the recorded fill and holds no warmer lock.
+func (w *Warmer) afterAddFill(j *job, f *file, key warmup.FileKey) {
+	if w.d.AfterAddFill == nil || f.path == "" {
+		return
+	}
+	defer func() {
+		if recover() != nil {
+			w.d.Log("WARNING: warm add follow-up panicked")
+		}
+	}()
+	stop := func() bool {
+		select {
+		case <-w.d.Stop:
+			return true
+		default:
+			return w.stopFill(j)
+		}
+	}
+	if !stop() {
+		w.d.AfterAddFill(key, f.size, f.path, stop)
+	}
 }
 
 // stopFill is the Stop func of a fill.
@@ -1412,6 +1452,9 @@ func (w *Warmer) attempt(j *job, f *file) action {
 		return actCancelled
 	}
 	w.logAttempt(line, f.delivered, started)
+	if err == nil && !settled && f.trigger == Trigger {
+		w.afterAddFill(j, f, key)
+	}
 	w.mu.Lock()
 	removed := w.removedLocked(j)
 	w.mu.Unlock()
