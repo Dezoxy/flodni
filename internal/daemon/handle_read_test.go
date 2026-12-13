@@ -493,3 +493,62 @@ func TestFuseReadRefillStopsAtItsOwnDeadline(t *testing.T) {
 		}
 	})
 }
+
+func TestFuseScanRetryGuardIsPerOpenAndCannotBeLiftedByReadAttempts(t *testing.T) {
+	newTestApp(t)
+	useTestGlobals(t)
+	synctest.Test(t, func(t *testing.T) {
+		const path = "/test/scan-retry.mkv"
+		h := readHandle(path, 1000)
+		previous := readInnerCall
+		defer func() { readInnerCall = previous }()
+		calls := 0
+		readInnerCall = func(_ *MkvHandle, ctx context.Context, dest []byte, _ int64) (fuse.ReadResult, syscall.Errno) {
+			calls++
+			if calls == 1 {
+				<-ctx.Done()
+				return nil, syscall.EINTR
+			}
+			return fuse.ReadResultData(dest), 0
+		}
+
+		read := func(handle *MkvHandle) syscall.Errno {
+			_, errno := handle.Read(context.Background(), make([]byte, 100), 0)
+			return errno
+		}
+		originalTimeouts := fuseReadTimeouts.Load()
+		start := time.Now()
+		if errno := read(h); errno != syscall.ETIMEDOUT || time.Since(start) != fuseScanReadBudget {
+			t.Fatalf("first scan returned %v after %v, want ETIMEDOUT after %v", errno, time.Since(start), fuseScanReadBudget)
+		}
+		guardStart := time.Now()
+		ps := &PlaybackState{ReadCount: 3, LastSeekOff: 3 * mb, LastReadAt: time.Now()}
+		app.playbackRegistry.Store(path, ps)
+		if !ps.IsInferredPlayback() {
+			t.Fatal("test setup did not make attempt-based playback look inferred")
+		}
+		if errno := read(h); errno != syscall.ETIMEDOUT || calls != 1 || time.Since(guardStart) != 0 {
+			t.Fatalf("retry returned %v after %v with %d calls, want immediate ETIMEDOUT without entering the read path", errno, time.Since(guardStart), calls)
+		}
+		if errno := read(readHandle(path, 1000)); errno != 0 || calls != 2 {
+			t.Fatalf("new handle returned %v with %d calls, want success with two total calls", errno, calls)
+		}
+
+		ps.IsHealthy = true
+		if errno := read(h); errno != 0 || calls != 3 {
+			t.Fatalf("confirmed playback returned %v with %d calls, want success with three total calls", errno, calls)
+		}
+		app.playbackRegistry.Delete(path)
+		time.Sleep(fuseScanRetryGuard - time.Nanosecond)
+		if errno := read(h); errno != syscall.ETIMEDOUT || calls != 3 {
+			t.Fatalf("guard ended early: errno %v, %d calls", errno, calls)
+		}
+		time.Sleep(time.Nanosecond)
+		if errno := read(h); errno != 0 || calls != 4 {
+			t.Fatalf("read at guard expiry returned %v with %d calls, want success with four total calls", errno, calls)
+		}
+		if got := fuseReadTimeouts.Load() - originalTimeouts; got != 1 {
+			t.Fatalf("timeout counter increment = %d, want only the original timeout", got)
+		}
+	})
+}

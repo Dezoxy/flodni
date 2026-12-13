@@ -147,6 +147,7 @@ var fuseReadTimeouts atomic.Int64
 const (
 	fuseScanReadBudget     = 8 * time.Second
 	fusePlaybackReadBudget = 20 * time.Second
+	fuseScanRetryGuard     = 10 * time.Second
 )
 
 // A blocked FUSE read puts smbd in D-state, which is why fetch timeouts were cut to 8s in

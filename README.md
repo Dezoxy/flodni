@@ -104,6 +104,12 @@ also has a 4 second limit. Expiry of the overall deadline returns
 `ETIMEDOUT`. Kernel cancellation keeps `EINTR`. A successful first block
 can leave a bounded read-ahead fill running independently.
 
+After a scan expires, further scan reads on that handle fail immediately
+for 10 seconds. This keeps a kernel retry from spending another 8 seconds.
+A new open or a confirmed play can read immediately. During the guard,
+inference alone cannot override it because the failed requests themselves
+can look like playback. Fast rejections do not count as new expiries.
+
 These limits cover waits that observe cancellation. They cannot interrupt
 a kernel disk operation or a Go mutex wait, bound a separate open, or stop
 a client from retrying. Watch `flodni_fuse_oldest_in_flight_read_seconds`

@@ -93,6 +93,8 @@ type MkvHandle struct {
 	// The cache file this handle holds open, for quota eviction to skip (open_files.go).
 	openFile atomic.Pointer[openFileCount]
 
+	scanRetryUntil atomic.Pointer[time.Time] // suppresses likely scan retries on this open after a deadline
+
 	subtitleView *subtitleView // nil on mounts which expose the original bytes
 	cold         *coldScan     // only files belonging to an explicitly cold release
 }
@@ -131,10 +133,12 @@ func oldestFuseRead(now time.Time) time.Duration {
 
 // Read deadlines distinguish known playback from likely scans. A slot or an
 // open pump alone is not playback evidence: a scan can also have one.
-func (h *MkvHandle) readBudget() time.Duration {
+func (h *MkvHandle) readBudget(scanRetryGuarded bool) time.Duration {
 	if val, ok := app.playbackRegistry.Load(h.path); ok {
+		// Inference counts reads when they start. A timed-out scan can therefore
+		// make its own retry look inferred. Only a webhook overrides this guard.
 		if ps, ok := val.(*PlaybackState); ok && (ps.GetStatus() ||
-			(h.cold == nil || h.cold.proved.Load()) && ps.IsInferredPlayback()) {
+			!scanRetryGuarded && (h.cold == nil || h.cold.proved.Load()) && ps.IsInferredPlayback()) {
 			return fusePlaybackReadBudget
 		}
 	}
@@ -147,12 +151,25 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 	started := time.Now()
 	fuseReadsInFlight.Store(&started, struct{}{})
 	defer fuseReadsInFlight.Delete(&started)
+	until := h.scanRetryUntil.Load()
+	scanRetryGuarded := until != nil && started.Before(*until)
+	budget := h.readBudget(scanRetryGuarded)
+	if scanRetryGuarded && budget == fuseScanReadBudget && off < h.size {
+		if fuseCtx.Err() != nil || h.cold != nil && h.cold.ctx.Err() != nil {
+			return nil, syscall.EINTR
+		}
+		return nil, syscall.ETIMEDOUT
+	}
 	defer noteReadInFlight(h.path)()
-	readCtx, cancelRead := context.WithDeadlineCause(fuseCtx, started.Add(h.readBudget()), errFuseReadTimeout)
+	readCtx, cancelRead := context.WithDeadlineCause(fuseCtx, started.Add(budget), errFuseReadTimeout)
 	defer cancelRead()
 	defer func() {
 		if context.Cause(readCtx) == errFuseReadTimeout {
 			fuseReadTimeouts.Add(1)
+			if budget == fuseScanReadBudget {
+				until := time.Now().Add(fuseScanRetryGuard)
+				h.scanRetryUntil.Store(&until)
+			}
 			result, errno = nil, syscall.ETIMEDOUT
 		} else if readCtx.Err() != nil {
 			result, errno = nil, syscall.EINTR
