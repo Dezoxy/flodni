@@ -199,6 +199,7 @@ func collectProm(w *promtext.Writer) {
 		verdictSamples...)
 
 	swarmProbeMetrics.collect(w)
+	subtitleMetrics.collect(w)
 	collectEngineReadsProm(w)
 	collectProcessProm(w)
 	w.Gauge("flodni_sessions_open", "Sessions open now: the open list of /api/sessions.",

@@ -149,6 +149,15 @@ func (h *MkvHandle) readBudget(scanRetryGuarded bool) time.Duration {
 // and repaired reads write into dest, which is independent of every underlying cache.
 func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (result fuse.ReadResult, errno syscall.Errno) {
 	started := time.Now()
+	isSubtitleRead, metadataTimeout := false, false
+	if v := h.subtitleView; v != nil && len(dest) > 0 && off >= 0 && off < h.size && !v.firstReadStarted.Load() && v.firstReadStarted.CompareAndSwap(false, true) {
+		// Record after the deadline handler has set the final FUSE result.
+		defer func() {
+			served := result != nil && result.Size() > 0
+			outcome := classifyVirtualMKVRead(errno, served, isSubtitleRead, metadataTimeout)
+			subtitleMetrics.firstRead[outcome].Add(time.Since(started))
+		}()
+	}
 	fuseReadsInFlight.Store(&started, struct{}{})
 	defer fuseReadsInFlight.Delete(&started)
 	until := h.scanRetryUntil.Load()
@@ -194,7 +203,9 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 		return res, errno
 	}
 	if h.subtitleView != nil {
-		if errno := h.presentSubtitleView(fuseCtx, dest[:res.Size()], off); errno != 0 {
+		isSubtitleRead = true
+		errno, metadataTimeout = h.presentSubtitleView(fuseCtx, dest[:res.Size()], off)
+		if errno != 0 {
 			return nil, errno
 		}
 	}

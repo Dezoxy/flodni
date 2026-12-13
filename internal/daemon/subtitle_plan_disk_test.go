@@ -280,6 +280,23 @@ func TestSubtitlePlanDiskRejectsUnsafePaths(t *testing.T) {
 	}
 }
 
+func TestSubtitlePlanDiskRecordsWriteError(t *testing.T) {
+	dir := t.TempDir()
+	disk, _ := openSubtitleDiskForTest(t, dir)
+	stage := filepath.Join(dir, subtitlePlanDiskDir, subtitlePlanDiskStage)
+	if err := os.Mkdir(stage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	before := subtitleMetrics.writeFailures[subtitleWriteIO].Load()
+	disk.save(subtitleFileKey{hash: testHash, fileID: 1, size: 128}, nil)
+	if !disk.drain(t.Context()) {
+		t.Fatal("write did not drain")
+	}
+	if got := subtitleMetrics.writeFailures[subtitleWriteIO].Load() - before; got != 1 {
+		t.Fatalf("observed %d write errors, want one", got)
+	}
+}
+
 func TestSubtitlePlanDiskConcurrentAccessAndShutdown(t *testing.T) {
 	disk, closeDisk := openSubtitleDiskForTest(t, t.TempDir())
 	key := subtitleFileKey{hash: testHash, fileID: 1, size: 128}

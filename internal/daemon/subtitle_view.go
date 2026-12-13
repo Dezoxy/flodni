@@ -19,11 +19,12 @@ import (
 // subtitleView keeps an open handle's result even if that file's plan is evicted from
 // the mount cache. An unresolved handle prepares the view afresh on each read.
 type subtitleView struct {
-	mount     *subtitleMount
-	handleCtx context.Context
-	cancel    context.CancelFunc
-	local     subtitlePlanCache
-	settled   atomic.Pointer[subtitleOutcome]
+	mount            *subtitleMount
+	handleCtx        context.Context
+	cancel           context.CancelFunc
+	local            subtitlePlanCache
+	settled          atomic.Pointer[subtitleOutcome]
+	firstReadStarted atomic.Bool
 }
 
 var (
@@ -52,19 +53,19 @@ func (h *MkvHandle) subtitleTarget() subtitleFileKey {
 	return subtitleFileKey{h.hash, h.fileID, h.size}
 }
 
-func (h *MkvHandle) presentSubtitleView(ctx context.Context, data []byte, off int64) syscall.Errno {
+func (h *MkvHandle) presentSubtitleView(ctx context.Context, data []byte, off int64) (errno syscall.Errno, timedOut bool) {
 	v := h.subtitleView
 	projection, err := v.plan(ctx, h, data, off)
 	if v.contextErr(ctx) != nil {
-		return syscall.EINTR
+		return syscall.EINTR, false
 	}
 	if err != nil {
-		return syscall.EIO // the bytes' view is unknown: never expose the original on failure
+		return syscall.EIO, subtitleMetadataTimedOut(ctx, err) // the bytes' view is unknown: never expose the original on failure
 	}
 	if projection != nil {
 		projection.Apply(data, off)
 	}
-	return 0
+	return 0, false
 }
 
 func (v *subtitleView) contextErr(ctx context.Context) error {
@@ -126,9 +127,14 @@ func (v *subtitleView) build(ctx context.Context, h *MkvHandle, key subtitleFile
 	var projection *mkvfilter.Projection
 	var err error
 	var extended bool
+	var started time.Time
 	if key.hash == "" {
+		if base.Err() == nil {
+			started = time.Now()
+		}
 		projection, err = scanSubtitlePlan(probe, key.size, &extended)
 	} else {
+		resuming := preparation != nil
 		if preparation == nil && base.Err() == nil {
 			if cached, ok := disk.load(base, key); ok && base.Err() == nil {
 				return subtitleBuild{outcome: &subtitleOutcome{projection: cached}}
@@ -138,6 +144,12 @@ func (v *subtitleView) build(ctx context.Context, h *MkvHandle, key subtitleFile
 		if preparation == nil {
 			err = base.Err()
 		} else {
+			if base.Err() == nil {
+				started = time.Now()
+				if resuming {
+					subtitleMetrics.retries.Add(1)
+				}
+			}
 			projection, err = preparation.resume(base, probe)
 			extended = preparation.extended
 			if preparation.next == nil {
@@ -150,6 +162,9 @@ func (v *subtitleView) build(ctx context.Context, h *MkvHandle, key subtitleFile
 				disk.save(key, projection)
 			}
 		}
+	}
+	if !started.IsZero() {
+		subtitleMetrics.observePreparation(started, base, err)
 	}
 	if !extended && err != nil && base.Err() == nil && !errors.Is(err, errSubtitleBudgetRefused) {
 		logger.Warn("Could not prepare embedded subtitle view", "file", filepath.Base(h.path), "err", redact.Err(err))
@@ -244,8 +259,11 @@ func (r subtitleProbe) ReadAt(p []byte, off int64) (int, error) {
 		}
 	}
 	n, err := nativeBridge.FetchDemand(torr.WithVerifiedDemand(ctx), r.hash, r.fileID, r.h.size, off, p)
-	if s := enforcedSession(r.h.path); s != nil && n > 0 {
-		s.countUnconfirmed(srcFetchBlock, n, off)
+	if n > 0 {
+		subtitleMetrics.verifiedBytes.Add(int64(n))
+		if s := enforcedSession(r.h.path); s != nil {
+			s.countUnconfirmed(srcFetchBlock, n, off)
+		}
 	}
 	if err != nil {
 		if context.Cause(ctx) == errSubtitleRangeTimeout {
