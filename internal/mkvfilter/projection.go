@@ -291,10 +291,11 @@ func (p *planner) findElement(id uint32, off, size int64) (element, error) {
 }
 
 type segmentLayout struct {
-	end    int64
-	tracks []element
-	head   element
-	crc    element
+	end       int64
+	tracks    []element
+	head      element
+	crc       element
+	extraHead bool
 }
 
 func (l *segmentLayout) record(e element) error {
@@ -315,6 +316,7 @@ func (l *segmentLayout) record(e element) error {
 // so ordinary indexed files need no walk across the media.
 func (p *planner) segmentLayout(segment element) (segmentLayout, error) {
 	layout := segmentLayout{end: segment.end}
+	prefix := make(map[uint32]element)
 	boundary, err := p.walkSegmentBoundaries(segment, segment.payload, func(e element) (bool, error) {
 		if segment.unknown && (e.id == idEBML || e.id == idSegment) {
 			return true, nil
@@ -322,9 +324,20 @@ func (p *planner) segmentLayout(segment element) (segmentLayout, error) {
 		if !segment.unknown && e.id == idCluster {
 			return true, nil
 		}
-		if e.id == idSeekHead && (e.start == segment.payload ||
-			(layout.crc.start == segment.payload && e.start == layout.crc.end)) {
-			layout.head = e
+		if e.id == idSeekHead {
+			if e.start == segment.payload ||
+				(layout.crc.start == segment.payload && e.start == layout.crc.end) {
+				layout.head = e
+			} else {
+				layout.extraHead = true
+			}
+		}
+		if !segment.unknown && isChainedSeekTarget(e.id) {
+			if _, duplicate := prefix[e.id]; duplicate {
+				prefix[e.id] = element{}
+			} else {
+				prefix[e.id] = e
+			}
 		}
 		return false, layout.record(e)
 	})
@@ -336,7 +349,7 @@ func (p *planner) segmentLayout(segment element) (segmentLayout, error) {
 		segment.end = boundary.start
 	}
 
-	positions, complete, err := p.indexedTracks(layout, segment)
+	positions, complete, err := p.indexedTracks(layout, segment, boundary, prefix)
 	if err != nil {
 		return segmentLayout{}, err
 	}
@@ -371,16 +384,27 @@ func (p *planner) segmentLayout(segment element) (segmentLayout, error) {
 	return layout, nil
 }
 
-// indexedTracks uses the first SeekHead as the index for Tracks. Matroska
-// requires any second SeekHead to index Clusters only. A first SeekHead that
-// already omits a contiguous Tracks declaration cannot bound discovery.
-func (p *planner) indexedTracks(layout segmentLayout, segment element) (map[int64]bool, bool, error) {
+// indexedTracks uses the first SeekHead as the index for Tracks. A direct
+// index that omits an observed Tracks declaration cannot bound discovery.
+func (p *planner) indexedTracks(layout segmentLayout, segment, firstCluster element, prefix map[uint32]element) (map[int64]bool, bool, error) {
 	if layout.head.id == 0 {
 		return nil, false, nil
 	}
-	positions, err := p.seekTracks(layout.head, segment)
+	chainEligible := !segment.unknown && !firstCluster.unknown &&
+		firstCluster.id == idCluster && !layout.extraHead &&
+		len(layout.tracks) == 1 && prefix[idInfo].id == idInfo
+	positions, link, err := p.seekTracks(layout.head, segment, chainEligible)
 	if err != nil {
 		return nil, false, err
+	}
+	if link != 0 {
+		err := p.checkChainedIndex(link, segment, firstCluster, prefix)
+		if err == nil {
+			return nil, true, nil
+		}
+		if !errors.Is(err, ErrFormat) {
+			return nil, false, err
+		}
 	}
 	complete := len(positions) > 0
 	for _, track := range layout.tracks {
@@ -388,58 +412,6 @@ func (p *planner) indexedTracks(layout segmentLayout, segment element) (map[int6
 		delete(positions, track.start)
 	}
 	return positions, complete, nil
-}
-
-func (p *planner) seekTracks(head, segment element) (map[int64]bool, error) {
-	meta := metadata{planner: p, end: head.end, indexScan: true}
-	tracks := make(map[int64]bool)
-	err := meta.walk(head, func(seek element) error {
-		if seek.id != idSeek {
-			return nil
-		}
-		var id, position element
-		if err := meta.walk(seek, func(child element) error {
-			switch child.id {
-			case idSeekID:
-				if id.id != 0 {
-					return formatError("duplicate SeekID")
-				}
-				id = child
-			case idSeekPos:
-				if position.id != 0 {
-					return formatError("duplicate SeekPosition")
-				}
-				position = child
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-		if id.end-id.payload != 4 {
-			return nil
-		}
-		targetID, err := meta.uint(id)
-		if err != nil {
-			return err
-		}
-		if targetID != idTracks {
-			return nil
-		}
-		pos, err := meta.uint(position)
-		if err != nil {
-			return err
-		}
-		if pos >= uint64(segment.end-segment.payload) {
-			return formatError("indexed Tracks lie outside the Segment")
-		}
-		offset := segment.payload + int64(pos)
-		if !tracks[offset] && len(tracks) == maxMetadataElements {
-			return formatError("too many indexed Tracks elements")
-		}
-		tracks[offset] = true
-		return nil
-	})
-	return tracks, err
 }
 
 // walkSegmentBoundaries skips elements using their declared sizes. An

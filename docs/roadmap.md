@@ -1501,6 +1501,23 @@ rollback. The [operator guide](../README.md#hide-embedded-subtitles) covers
 metadata limits, Plex path and credential requirements, and progress
 reporting.
 
+1. **Indirect SeekHead compatibility.** [FINISHED] Recognize a single
+   leading pointer to a small terminal index in a known-size Segment when
+   it covers the observed prefix and indexes a contiguous metadata suffix.
+   Plan from the observed early Tracks. This relies on index completeness
+   for Tracks copies in the skipped range. Ambiguous layouts use the
+   structural walk, and transient source errors remain retryable.
+2. **Bounded reusable preparation.** [PLANNED] Prepare and reuse subtitle
+   plans under reader limits. Preserve useful preparation work across
+   individual reader timeouts, with bounded background effort,
+   cancellation and retry for temporary failures. Limit preparation
+   reads to the metadata needed for the plan and avoid unrestricted
+   background downloads.
+3. **Persistent projection cache.** [PLANNED] Optionally persist validated
+   plans in a versioned cache keyed by torrent hash, file index and size.
+   Invalidate incompatible entries and rebuild on a miss or invalid
+   entry using normal preparation.
+
 ## Done
 
 - 2026-11-11, trim step 1: telemetry, the update check, the MCP server and

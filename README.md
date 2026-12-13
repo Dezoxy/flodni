@@ -150,30 +150,47 @@ still be used. Flodni identifies the actual container by its header. Other
 containers pass through byte for byte even if the stub ends in `.mkv`.
 
 The first read identifies the container, fetching its header if needed.
-Flodni projects each copy of Matroska `Tracks`. A known-size `Segment` can
-use its leading `SeekHead` to locate every copy, as required by the Matroska
-index format. Otherwise Flodni walks EBML element headers to find the copies,
-verify late indexed positions and locate the end of an unknown-size
-`Segment`. It skips size-declared `Clusters` by length and uses child headers
-to find the boundary of an unknown-size `Cluster`.
+Flodni can use a known-size `Segment`'s leading `SeekHead` when it directly
+indexes every observed `Tracks` element. It walks EBML element headers to
+verify any late indexed `Tracks` at a real element boundary.
+
+Flodni also recognizes a narrow layout where the leading `SeekHead` has a
+single pointer to a terminal `SeekHead` of at most 4 KiB. It requires
+observed `Info` and exactly one `Tracks` before the first known-size
+`Cluster`. The terminal index must agree with the observed metadata and
+identify a contiguous run of supported, known-size metadata ending at the
+terminal index. Each target in that run must start within the final 1 MiB
+of the `Segment`. This lets Flodni use the observed `Tracks` without walking
+the intervening `Clusters`. The shortcut assumes that the index is complete,
+so unlisted late copies of `Tracks` in the skipped range can go undetected.
+
+If the indirect layout fails validation, Flodni resumes the normal
+structural walk. A failed tail fetch returns a source error so a later
+read can retry. The structural walk skips size-declared `Clusters` by
+length, uses child headers to find the boundary of an unknown-size
+`Cluster`, and locates the end of an unknown-size `Segment`.
 
 If the initial probe needs an extended scan, the first read waits while
 Flodni follows these boundaries. This can fetch much of the torrent before
 playback, especially for recordings with many small blocks or distant
 metadata. Nearby headers in an unknown-size `Cluster` are read in windows
 of up to 16 KiB. Flodni logs the start and result of an extended scan.
-Canceling the read or stopping the mount can interrupt it, and each fetch
-has a timeout. Track and EBML header metadata retain a 1 MiB read budget and
-an element count limit. Flodni supports up to 16 concatenated Matroska
-documents. Malformed or unsupported metadata and failed fetches return
-`EIO`. A later read can retry a temporary fetch failure.
+Canceling the read or stopping the mount can interrupt it. Each source
+fetch has a deadline that includes waiting for a reader slot. The whole
+FUSE read, including subtitle preparation, has an 8-second deadline for
+scan reads and a 20-second deadline for playback reads. Track and EBML
+header metadata retain a 1 MiB read budget and an element count limit.
+Flodni supports up to 16 concatenated Matroska documents. Planning failures
+return `EIO`, and the whole-request deadline takes precedence with
+`ETIMEDOUT`. Either failure serves no unfiltered bytes. A later read can
+retry a temporary fetch failure.
 
 Concurrent opens of the same resolved torrent file share the probe. The
-mount remembers up to 64 successful plans by torrent hash, file index and
-size, so Plex can reopen an analyzed recording without repeating the scan
-while its plan is retained. Shared plans use bytes from the resolved
-torrent file or its hash-keyed warmup cache. A replaced release gets its
-own plan.
+mount remembers up to 64 successful plans in memory, keyed by torrent hash,
+file index and size. Plex can reopen an analyzed recording without
+repeating the scan while its plan is retained. Shared plans use bytes from
+the resolved torrent file or its hash-keyed warmup cache. A replaced
+release gets its own plan.
 
 Extended scans also respect `refuse_unconfirmed_reads` when enabled and
 armed by a matched play webhook. Cached metadata and fetches inside the
