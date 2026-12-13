@@ -80,14 +80,7 @@ func (p *MemPiece) ReadAt(b []byte, off int64) (n int, err error) {
 	return n, nil
 }
 
-// writeCount is the number of WriteAt calls so far, for releaseIfUnwritten.
-func (p *MemPiece) writeCount() uint64 {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.writes
-}
-
-// releaseIfUnwritten is Release unless a chunk was written since writeCount returned since. That
+// releaseIfUnwritten is Release unless a chunk was written since the caller took its snapshot. That
 // chunk is dirty again in the torrent, so its bytes have to stay. Reports whether it released.
 func (p *MemPiece) releaseIfUnwritten(since uint64) bool {
 	p.mu.Lock()
