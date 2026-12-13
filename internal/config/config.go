@@ -330,6 +330,9 @@ type Config struct {
 	// HideEmbeddedSubtitles exposes Matroska files without selectable embedded subtitles
 	// through FUSE. Off by default. Effective for the lifetime of the mount.
 	HideEmbeddedSubtitles bool `json:"hide_embedded_subtitles"`
+	// PersistSubtitlePlans stores a bounded cache of subtitle plans under WarmupDir.
+	// Off by default. Requires HideEmbeddedSubtitles and is read at startup.
+	PersistSubtitlePlans bool `json:"persist_subtitle_plans"`
 	// PausePlexSubtitleMigration skips the automatic Analyze pass in either
 	// direction. Off by default. Read at startup.
 	PausePlexSubtitleMigration bool `json:"pause_plex_subtitle_migration"`
@@ -358,6 +361,7 @@ func (c *Config) OptInSwitches() map[string]bool {
 		"tracker_tls_insecure":            c.TrackerTLSInsecure,
 		"scrape_on_failure":               c.ScrapeOnFailure,
 		"hide_embedded_subtitles":         c.HideEmbeddedSubtitles,
+		"persist_subtitle_plans":          c.PersistSubtitlePlans,
 		"pause_plex_subtitle_migration":   c.PausePlexSubtitleMigration,
 		"warm_catchup_evict_never_played": c.WarmCatchupEvictNeverPlayed,
 	}
