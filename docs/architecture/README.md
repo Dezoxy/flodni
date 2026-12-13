@@ -37,6 +37,7 @@ to a media server.
 - [0009 Let the library keep a release cold until read](decisions/0009-cold-releases.md) (accepted)
 - [0010 Resume subtitle preparation and optionally keep completed plans](decisions/0010-reuse-subtitle-preparation.md) (accepted)
 - [0011 Retain subtitle plans independently of cached media](decisions/0011-retain-subtitle-plans.md) (accepted)
+- [0012 Verify local metadata before preparing subtitle plans](decisions/0012-verify-local-subtitle-metadata.md) (accepted)
 
 New ADR: copy [templates/adr.md](templates/adr.md) to
 `decisions/NNNN-short-title.md`. Keep this index up to date; there is

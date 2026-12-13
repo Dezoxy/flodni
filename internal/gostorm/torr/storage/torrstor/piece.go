@@ -153,7 +153,10 @@ func (p *Piece) MarkComplete() error {
 	if p.everComplete.Swap(true) {
 		p.refetchedAt.Store(now)
 	}
+	p.mPiece.mu.Lock()
+	p.mPiece.verifiedWrites = p.mPiece.writes
 	p.Complete.Store(true)
+	p.mPiece.mu.Unlock()
 	p.cache.dropPriority(p.Id)
 	return nil
 }

@@ -10,9 +10,10 @@ import (
 type MemPiece struct {
 	piece *Piece
 
-	buffer []byte
-	mu     sync.RWMutex
-	writes uint64 // WriteAt calls, under mu: tells releaseIfUnwritten whether a chunk landed
+	buffer         []byte
+	mu             sync.RWMutex
+	verifiedWrites uint64 // writes observed by MarkComplete, under mu
+	writes         uint64 // WriteAt calls, under mu: tells releaseIfUnwritten whether a chunk landed
 }
 
 func NewMemPiece(p *Piece) *MemPiece {

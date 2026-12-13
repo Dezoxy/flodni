@@ -76,6 +76,14 @@ func (v *TDB) CloseDB() {
 }
 
 func (v *TDB) Get(xpath, name string) []byte {
+	return v.getRecord(xpath, name, 0)
+}
+
+func (v *TDB) getBounded(xpath, name string, maxBytes int) []byte {
+	return v.getRecord(xpath, name, maxBytes)
+}
+
+func (v *TDB) getRecord(xpath, name string, maxBytes int) []byte {
 	spath := strings.Split(xpath, "/")
 	if len(spath) == 0 {
 		return nil
@@ -98,7 +106,7 @@ func (v *TDB) Get(xpath, name string) []byte {
 		}
 
 		data := buckt.Get([]byte(name))
-		if data != nil {
+		if data != nil && (maxBytes == 0 || len(data) <= maxBytes) {
 			// CRITICAL: Copy the data before returning
 			ret = make([]byte, len(data))
 			copy(ret, data)
