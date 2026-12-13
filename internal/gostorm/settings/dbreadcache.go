@@ -63,6 +63,30 @@ func (v *DBReadCache) Get(xPath, name string) []byte {
 	return data
 }
 
+// getBounded leaves the playback record cache's contents and order alone.
+func (v *DBReadCache) getBounded(xPath, name string, maxBytes int) []byte {
+	if v.closed.Load() {
+		return nil
+	}
+	key := v.makeDataCacheKey(xPath, name)
+	v.dataCacheMutex.Lock()
+	if v.dataCache != nil {
+		if entry := v.dataCache.items[key]; entry != nil {
+			raw := entry.Value.(*dataEntry).val
+			v.dataCacheMutex.Unlock()
+			if len(raw) > maxBytes {
+				return nil
+			}
+			return raw
+		}
+	}
+	v.dataCacheMutex.Unlock()
+	if db, ok := v.db.(boundedReader); ok {
+		return db.getBounded(xPath, name, maxBytes)
+	}
+	return nil
+}
+
 func (v *DBReadCache) Set(xPath, name string, value []byte) {
 	_ = v.trySet(xPath, name, value)
 }

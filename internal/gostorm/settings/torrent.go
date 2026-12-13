@@ -91,7 +91,27 @@ func GetTorrent(hash metainfo.Hash) *TorrentDB {
 	mu.Lock()
 	defer mu.Unlock()
 
-	buf := tdb.Get("Torrents", hash.HexString())
+	return decodeTorrentRecord(tdb.Get("Torrents", hash.HexString()))
+}
+
+// GetTorrentBounded reads one stored record and skips decoding a record over maxBytes.
+// It returns nil until the database is open.
+func GetTorrentBounded(hash metainfo.Hash, maxBytes int) *TorrentDB {
+	if maxBytes <= 0 {
+		return nil
+	}
+	mu.Lock()
+	db, ok := tdb.(boundedReader)
+	mu.Unlock()
+	if !ok {
+		return nil
+	}
+	// Bounded reads return a private snapshot or an immutable cached one.
+	// Read and decode outside the write/wake lock.
+	return decodeTorrentRecord(db.getBounded("Torrents", hash.HexString(), maxBytes))
+}
+
+func decodeTorrentRecord(buf []byte) *TorrentDB {
 	if len(buf) == 0 {
 		return nil
 	}

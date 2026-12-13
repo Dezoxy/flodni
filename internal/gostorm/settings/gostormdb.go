@@ -8,3 +8,8 @@ type GoStormDB interface {
 	Rem(xPath, name string)
 	Clear(xPath string)
 }
+
+// boundedReader can reject an oversize value before copying it out of storage.
+type boundedReader interface {
+	getBounded(xPath, name string, maxBytes int) []byte
+}
