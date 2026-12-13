@@ -363,7 +363,7 @@ func TestStartupReportAuthSectionInEveryMode(t *testing.T) {
 			map[string]any{"mode": "open", "tokens": float64(0), "scopes": []any{}, "jwt": false}},
 		{"legacy_token", load(apiauth.LoadOptions{APIToken: "legacy-secret-value"}),
 			map[string]any{"mode": "legacy_token", "tokens": float64(1), "jwt": false,
-				"scopes": []any{"admin", "engine", "library", "metrics", "read", "scrape", "upload", "webhook"}}},
+				"scopes": []any{"admin", "engine", "file_action", "library", "metrics", "read", "scrape", "upload", "webhook"}}},
 		{"scoped", load(apiauth.LoadOptions{TokensFile: file}),
 			map[string]any{"mode": "scoped", "tokens": float64(2), "jwt": false,
 				"scopes": []any{"admin", "read", "webhook"}}},

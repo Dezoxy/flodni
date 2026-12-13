@@ -106,7 +106,7 @@ func (c *control) do(method, target, bearer string, hdr ...string) (*httptest.Re
 // rule "the scope or admin", written out in the fixture, not from the table.
 func TestControlScopeMatrix(t *testing.T) {
 	fx := authtest.New(t)
-	creds := []string{"", "wrong", "badshape", "admin", "engine", "library", "metrics", "read", "scrape", "upload", "webhook", "readlib"}
+	creds := []string{"", "wrong", "badshape", "admin", "engine", "file_action", "library", "metrics", "read", "scrape", "upload", "webhook", "readlib"}
 	for _, row := range authtest.Golden(t) {
 		if row.Server != "control" {
 			continue
