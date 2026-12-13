@@ -556,3 +556,36 @@ func TestIdleIsFalseWhilePlaybackIsOpen(t *testing.T) {
 		t.Fatal("idle during a playback with an empty queue")
 	}
 }
+
+func TestManualRetryFillsOnlyTheRequestedFileWithoutEviction(t *testing.T) {
+	e := newEnv(t, func(d *Deps) { d.Workers = 1 })
+	e.set(func() {
+		e.policy = warmup.EvictNeverPlayed
+	})
+	e.catchupFill(roomAvailable, func(warmup.FillRequest) (warmup.FillResult, error) {
+		return warmup.FillResult{HeadBytes: 10, TailBytes: 5}, nil
+	})
+	if why := e.w.RetryFile("aa", f(2), false); why != "" {
+		t.Fatalf("preview: %s", why)
+	}
+	e.mu.Lock()
+	probed := len(e.reqs)
+	e.mu.Unlock()
+	if probed != 0 {
+		t.Fatal("preview issued a fill")
+	}
+	if why := e.w.RetryFile("aa", f(2), true); why != "" {
+		t.Fatalf("dispatch: %s", why)
+	}
+	e.until("the exact file's outcome", func() bool { return e.nRecs() == 1 })
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.reqs) != 2 || !e.reqs[0].RoomOnly || e.reqs[1].RoomOnly {
+		t.Fatalf("expected preflight and fill, got %+v", e.reqs)
+	}
+	for _, req := range e.reqs {
+		if req.Key != (warmup.FileKey{Hash: "aa", FileIdx: 2}) || req.Policy != warmup.EvictNone || req.Trigger != TriggerManual {
+			t.Fatalf("unexpected fill %+v", req)
+		}
+	}
+}

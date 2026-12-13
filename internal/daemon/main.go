@@ -720,6 +720,7 @@ func Run() {
 			probeStore = stateDB
 		}
 		libMgr := library.New(library.Config{
+			FileActions:    newFileActionHooks(newSwarmProbe(nativeClient, probeStore, true)),
 			MoviesDir:      filepath.Join(gc().PhysicalSourcePath, "movies"),
 			TVDir:          filepath.Join(gc().PhysicalSourcePath, "tv"),
 			GoStormURL:     gc().GoStormBaseURL,
@@ -730,7 +731,7 @@ func Run() {
 			StoredRecords:  storedRecordList,
 			Linked:         func() map[string]struct{} { return app.linked.current() },
 			FileState:      libraryFileFacts,
-			Probe:          newSwarmProbe(nativeClient, probeStore),
+			Probe:          newSwarmProbe(nativeClient, probeStore, false),
 			Confirm:        confirmPlayByHand,
 			TokenSet:       apiTokenSet,
 			InvalidatePath: invalidateSyncRemovedPath,
@@ -804,6 +805,10 @@ func Run() {
 		ctl.LibraryFile = libHandler.File
 		ctl.LibraryConfirm = libHandler.Confirm
 		ctl.LibraryPolicy = libHandler.Policy
+		ctl.FileActionPreview = libHandler.FileAction("")
+		ctl.FileRetryWarmup = libHandler.FileAction(library.FileRetryWarmup)
+		ctl.FileEvictCache = libHandler.FileAction(library.FileEvictCache)
+		ctl.FileRepair = libHandler.FileAction(library.FileRepair)
 	}
 
 	// Control server: metrics, dashboard API and the library API.

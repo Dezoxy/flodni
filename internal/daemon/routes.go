@@ -19,6 +19,7 @@ type controlHandlers struct {
 	WarmupEvict, Config, GostormSettings, Restart                        func(http.ResponseWriter, *http.Request)
 	LibraryAdd, LibraryRemove, LibraryList, LibraryInspect, LibraryAudit func(http.ResponseWriter, *http.Request)
 	LibraryFile, LibraryConfirm, LibraryProbe, LibraryPolicy             func(http.ResponseWriter, *http.Request)
+	FileActionPreview, FileRetryWarmup, FileEvictCache, FileRepair       func(http.ResponseWriter, *http.Request)
 	Login, Logout                                                        func(http.ResponseWriter, *http.Request)
 }
 
@@ -54,6 +55,10 @@ func registerControlRoutes(r *apiauth.Registrar, h controlHandlers) {
 	r.Handle("/api/library/file", h.LibraryFile)
 	r.Handle("/api/library/confirm", h.LibraryConfirm)
 	r.Handle("/api/library/policy", h.LibraryPolicy)
+	r.Handle("/api/library/file-action/preview", h.FileActionPreview)
+	r.Handle("/api/library/file-action/retry-warmup", h.FileRetryWarmup)
+	r.Handle("/api/library/file-action/evict-cache", h.FileEvictCache)
+	r.Handle("/api/library/file-action/repair", h.FileRepair)
 }
 
 // handleLive answers GET /api/live: the process serves. It checks nothing, so a

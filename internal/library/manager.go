@@ -67,6 +67,7 @@ type EpisodeRegistry interface {
 
 // Config wires the manager to the on-disk layout and the engine.
 type Config struct {
+	FileActions  FileActionHooks
 	MoviesDir    string
 	TVDir        string
 	GoStormURL   string
@@ -122,7 +123,8 @@ type Config struct {
 // Manager adds and removes library entries on behalf of external clients: it does what
 // the catalogue sync used to do for one title, without any of the discovery.
 type Manager struct {
-	cfg Config
+	fileActionMu sync.Mutex
+	cfg          Config
 
 	mu        sync.Mutex
 	hashLocks *keyLocks // one lock per info hash

@@ -1175,3 +1175,25 @@ func TestCheckAmbientEveryNonGetMethodNeedsTheFullRule(t *testing.T) {
 		}
 	}
 }
+
+func TestFileActionTokensDoNotGrantBroaderScopes(t *testing.T) {
+	fx := authtest.New(t)
+	c := newControl(t, fx)
+	const base = "/api/library/file-action/"
+	for _, action := range []string{"retry-warmup", "evict-cache", "repair"} {
+		if got, _ := c.do("POST", base+action, fx.Token["read"]); got.Code != 403 {
+			t.Errorf("read token dispatch %s: %d", action, got.Code)
+		}
+		if got, _ := c.do("POST", base+action, fx.Token["file_action"]); got.Code != 204 {
+			t.Errorf("file action token dispatch %s: %d", action, got.Code)
+		}
+	}
+	if got, _ := c.do("POST", base+"preview", fx.Token["read"]); got.Code != 204 {
+		t.Errorf("read token preview: %d", got.Code)
+	}
+	for _, path := range []string{base + "preview", "/api/library/remove", "/api/warmup/evict", "/api/library/probe"} {
+		if got, _ := c.do("POST", path, fx.Token["file_action"]); got.Code != 403 {
+			t.Errorf("file action token on %s: %d", path, got.Code)
+		}
+	}
+}

@@ -323,7 +323,7 @@ file can be mounted read-only and backed up without leaking a credential.
 
 #### The scopes
 
-A token holds one or more of eight scopes. `admin` implies all the others; no
+A token holds one or more of nine scopes. `admin` implies all the others; no
 other scope implies another (a `library` token cannot read sessions unless it
 also holds `read`).
 
@@ -331,8 +331,9 @@ also holds `read`).
 | --- | --- |
 | `webhook` | The two play webhooks (`POST`), the only routes that take `?token=`. |
 | `metrics` | `GET /metrics*` on the control port. |
-| `read` | Health detail, the startup report, sessions, the library list, file and audit. |
+| `read` | Health detail, the startup report, sessions, the library list, file, audit and file-action previews. |
 | `library` | Library add, remove, confirm, inspect and release warm policy. |
+| `file_action` | Dispatch one previewed library file action. |
 | `scrape` | `POST /api/torrents/scrape` and its status. |
 | `engine` | The control port's library probe and the engine's torrent list, active and get, settings get, cache and streaming routes. `/stream` plays or reports a hash the engine already holds and never adds by link. |
 | `upload` | `POST /torrent/upload`, which adds a torrent. |
@@ -397,8 +398,9 @@ change is one restart:
 To roll back, restore `api_token` and remove the file setting.
 
 A token is `fl_` plus 43 characters. A name matches `[a-z0-9][a-z0-9_-]{0,31}`
-(`internal` is reserved). Scopes are `admin`, `engine`, `library`, `metrics`,
-`read`, `scrape`, `upload` and `webhook`; `admin` implies all the others. To
+(`internal` is reserved). Scopes are `admin`, `engine`, `file_action`,
+`library`, `metrics`, `read`, `scrape`, `upload` and `webhook`. The `admin`
+scope implies all the others. To
 rotate, add the new entry, move the caller to the new token, remove the old
 entry and restart. The file's keys are exact and lower case (`tokens`, `name`,
 `scopes`, `sha256`); any other spelling stops the start.
@@ -2548,6 +2550,37 @@ is `warm`.
 
 ### Checking swarm readability
 
+#### Single-file action previews and dispatch
+
+`POST /api/library/file-action/preview` needs the `read` scope. It looks up one
+existing physical stub without opening the mount, waking the torrent or reading
+the swarm. Its JSON body contains `action` (see below), `hash` (40 lowercase
+hexadecimal digits), `file_index` (the current 1-based GoStorm ID) and `path`
+(the exact mount-relative MKV stub path, with its `movies/` or `tv/` prefix).
+The response echoes the identity and gives `size`, `eligible`, `reason` and a
+`preview_id` stable across unchanged inputs and observed state. For a repair
+it also gives the candidate `replacement_file_index` when one is eligible.
+
+Use `POST /api/library/file-action/<action>` with the same identity and
+`preview_id` to dispatch. Omit `action` from this body. Both routes require
+scoped authentication mode and dispatch requires the `file_action` scope.
+The receipt binds the request to the previewed identity, stub and observed
+state. It is reproducible and is not an approval credential. A changed or
+ineligible target returns 409. A competing operation may return 429.
+
+| Action | Eligibility and outcome |
+| --- | --- |
+| `retry-warmup` | A normal-policy file with the exact stored index and size can enter the existing warmer queue when warm on add is enabled. `status: "queued"` confirms admission only. The worker may warm just its head and tail windows, and may give up if the quota has no room without evicting other files. |
+| `evict-cache` | Removes the named file's existing head and tail windows, subject to open-handle, play and fill protection. Returns `status: "evicted"` and the allocated bytes removed. If one window is removed and the other unlink fails, returns `status: "partial"` with the bytes removed. |
+| `repair` | Repairs index drift within the same stored torrent when the current index is missing or has the wrong length and exactly one stored file matches the stub's size and its normalized basename matches the stub. Dispatch requires a verified scoped read of the candidate at the same live engine path and index and repeats the identity and state checks before atomically replacing the stub. An inconclusive read, including a cache-only result, leaves the stub in place. `status: "repaired"` confirms the new index was published. |
+
+These routes operate on the physical Flodni stub and its cache windows.
+Repair cannot recreate a missing stub or Arr link, change the torrent, choose
+between ambiguous candidates, or prove a complete file is readable. The live
+probe reads a bounded range to verify the candidate.
+
+#### Scoped swarm probe
+
 `POST /api/library/probe` on the control port tests whether the swarm
 can supply data for a filed torrent. It requires the `engine` scope or
 the legacy bearer token. Without authentication configured it refuses
@@ -3322,9 +3355,9 @@ scraper on the same host or Docker network.
 | `flodni_warmup_evicted_bytes_total` | counter | `window` | Their allocated size in bytes. |
 | `flodni_warm_catchup_evictions_total` | counter | none | Media files that lost cached data to catch-up eviction, counted once per victim even when both windows were removed. |
 | `flodni_warm_catchup_evicted_bytes_total` | counter | none | Allocated bytes freed by catch-up eviction. These also count in the per-window totals above. |
-| `flodni_warm_fills_total` | counter | `trigger`, `outcome` | Warm fills. `trigger="mount"`: per-file records the mount path wrote, `outcome` `warmed` (the engine holds a swarm delivery stamp) or `cached` (it does not); needs the state database and index mode. `trigger="add"`, `trigger="catchup"` and `trigger="next"`: warm on add, catch-up and next-episode attempts, `outcome` as in "Warm on add", every value present from 0. |
+| `flodni_warm_fills_total` | counter | `trigger`, `outcome` | Warm fills. `trigger="mount"`: per-file records the mount path wrote, `outcome` `warmed` (the engine holds a swarm delivery stamp) or `cached` (it does not); needs the state database and index mode. `trigger="add"`, `trigger="catchup"`, `trigger="next"` and `trigger="manual"`: warm on add, catch-up, next-episode and single-file retry attempts, `outcome` as in "Warm on add", every value present from 0. |
 | `flodni_warm_next_episode_total` | counter | `outcome` | Confirmed plays of a library episode seen with `warm_next_episode` on: `queued`, `no_next`, `same_torrent`, `no_room`, `already_warm`, `in_flight`, `error`; every value present from 0. See "Warm the next episode". |
-| `flodni_warm_fill_bytes_total` | counter | `trigger`, `window` | Bytes warm on add and catch-up wrote, `window` `head` or `tail`, also by fills that did not finish. |
+| `flodni_warm_fill_bytes_total` | counter | `trigger`, `window` | Bytes the warmer wrote, `window` `head` or `tail`, also by fills that did not finish. |
 | `flodni_warm_cache_failures_total` | counter | `reason` | Warm on add and catch-up attempts that lost a window or could not write it: `lost` or `write_failed`. |
 | `flodni_warm_policy_cold_files` | gauge | none | Distinct filed files with the cold release policy, including those cached by reads. |
 | `flodni_warm_policy_skipped_total` | counter | `trigger` | Automatic warming skipped for cold content, by `add`, `catchup`, `next` or `tail`. A file can be skipped on more than one pass. |
