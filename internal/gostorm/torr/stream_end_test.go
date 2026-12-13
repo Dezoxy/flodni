@@ -356,3 +356,25 @@ func TestStreamEndReasonIdleCause(t *testing.T) {
 		t.Errorf("reason = %s, want timeout", StreamEndNames[got])
 	}
 }
+
+func TestStreamReadProgressDistinguishesSetupEOFAndLiveDeadline(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx, progress := WithStreamReadProgress(ctx)
+	reader := &progressContent{ReadSeeker: bytes.NewReader(nil), progress: progress}
+	if progress.StartedWithoutBytes() {
+		t.Fatal("setup is not an engine read")
+	}
+	if _, err := reader.Read(make([]byte, 1)); err != io.EOF || progress.StartedWithoutBytes() {
+		t.Fatalf("completed empty range: err=%v progress=%v", err, progress.StartedWithoutBytes())
+	}
+	cancel()
+	reader.ReadSeeker = &trickleContent{ctx: ctx}
+	if _, err := reader.Read(make([]byte, 1)); err != context.Canceled || !progress.StartedWithoutBytes() {
+		t.Fatalf("cancelled engine read: err=%v progress=%v", err, progress.StartedWithoutBytes())
+	}
+	reader.ReadSeeker = bytes.NewReader([]byte{1})
+	if n, err := reader.Read(make([]byte, 1)); n != 1 || err != nil || progress.StartedWithoutBytes() {
+		t.Fatalf("engine delivered a byte: n=%d err=%v progress=%v", n, err, progress.StartedWithoutBytes())
+	}
+}

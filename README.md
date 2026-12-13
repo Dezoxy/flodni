@@ -110,6 +110,11 @@ A new open or a confirmed play can read immediately. During the guard,
 inference alone cannot override it because the failed requests themselves
 can look like playback. Fast rejections do not count as new expiries.
 
+When the foreground deadline interrupts a live engine read before any bytes
+arrive, the session records a failed read with reason `timeout`. It does
+not wait for a peer lookup. A deadline reached while waiting for setup or a
+slot, a policy hold and a caller cancellation provide no such evidence.
+
 These limits cover waits that observe cancellation. They cannot interrupt
 a kernel disk operation or a Go mutex wait, bound a separate open, or stop
 a client from retrying. Watch `flodni_fuse_oldest_in_flight_read_seconds`
@@ -1309,7 +1314,7 @@ line below is the one log format that is).
 | `consecutive_failures` | Consecutive failures from mount sessions, wakes or [swarm probes](#checking-swarm-readability). A failed mount session counts once, after 25 s with nothing served by the swarm. |
 | `first_failure_at` | Start of the current run of failures; `null` when the count is 0. |
 | `last_failure_at` | Last recorded failure; kept after a reset. |
-| `last_failure_reason` | `no_peers`, `timeout` (peers connected, the read gave up), `not_active` (the engine did not have the torrent running), `unknown` (the engine did not answer in time), `metainfo_timeout` (the metainfo did not arrive within a wake's 45 s wait, see below), `not_stored` (the engine refused to wake the torrent because it keeps no record of it; not a failed read, see below); `null` for older records. |
+| `last_failure_reason` | `no_peers`, `timeout` (the read gave up with peers connected or hit its foreground deadline while waiting for bytes), `not_active` (the engine did not have the torrent running), `unknown` (the engine did not answer in time), `metainfo_timeout` (the metainfo did not arrive within a wake's 45 s wait, see below), `not_stored` (the engine refused to wake the torrent because it keeps no record of it; not a failed read, see below); `null` for older records. |
 | `last_failure_source` | `mount` for a FUSE reader, `wake` for a wake whose metainfo never arrived, or `probe` for a failed library probe. |
 | `last_swarm_read_at` | The latest recorded swarm read from a mount session, a verified library probe or a warm fill with delivery evidence. `null` if none was recorded. |
 

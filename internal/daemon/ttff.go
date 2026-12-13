@@ -173,7 +173,7 @@ type TTFFSession struct {
 	bytesRACacheHit atomic.Int64
 	bytesWarmupHead atomic.Int64
 	bytesWarmupTail atomic.Int64
-	failedReads     atomic.Int64 // reads that gave up with EAGAIN/EIO, for /api/sessions
+	failedReads     atomic.Int64 // reads that gave up on the swarm, including live range deadlines
 	lastOff         atomic.Int64 // start offset of previous read; -1 = none
 	lastEnd         atomic.Int64 // end of that read (offset + bytes returned); meaningful once lastOff >= 0
 	seekCount       atomic.Int64
@@ -208,11 +208,9 @@ type TTFFSession struct {
 	// it was confirmed at register. The state at close would read false after a stop.
 	confirmed atomic.Bool
 
-	// readFailed records that a read gave up with EAGAIN or EIO, the two exits that
-	// mean the swarm did not deliver. EINTR (the caller left) and ETIMEDOUT (our own
-	// slot semaphore was full) are deliberately not recorded: neither says anything
-	// about the release, and the second fires precisely under the load that would
-	// make a healthy title look dead.
+	// readFailed records an exhausted swarm read or a request deadline that
+	// interrupted a live fetch before any bytes arrived. Caller interruptions
+	// and deadlines spent waiting for slots or setup are not swarm evidence.
 	readFailed atomic.Bool
 	// failReason is why the last failed read gave up, classified at that read:
 	// by verdict time the engine may have expired the torrent and everything would
@@ -644,17 +642,20 @@ func ttffRead(path string, src ttffSource, d time.Duration, n int, off int64, ro
 	}
 }
 
-// ttffReadFailed marks the session behind path as having had a read give up. Only
-// the two exits that mean the swarm did not deliver call it (EAGAIN, EIO).
+// ttffReadFailed classifies an exhausted read. A FUSE deadline that interrupts
+// a live zero-byte read records the timeout reason directly instead.
 func ttffReadFailed(path string) {
 	if s := sessionForRead(path); s != nil {
-		s.failedReads.Add(1)
-		// Classified before the flag is set: a session closing meanwhile then sees
-		// either no failure or a failure that already has its reason.
-		reason := classifyFailure(s.hash)
-		s.failReason.Store(&reason)
-		s.readFailed.Store(true)
+		s.recordReadFailure(classifyFailure(s.hash))
 	}
+}
+
+func (s *TTFFSession) recordReadFailure(reason string) {
+	s.failedReads.Add(1)
+	// Publish the reason first so a concurrent close cannot see a failure with
+	// no reason attached.
+	s.failReason.Store(&reason)
+	s.readFailed.Store(true)
 }
 
 // closedInfo is what a closed session leaves behind so a later read on a handle that

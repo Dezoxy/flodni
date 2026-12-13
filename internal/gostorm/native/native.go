@@ -752,6 +752,21 @@ var (
 	fetchFillStep      = 4 << 20
 )
 
+// ErrLiveReadTimeout marks a deadline after the engine started serving the
+// requested range and before it returned any bytes.
+var ErrLiveReadTimeout = errors.New("live torrent read delivered no bytes before deadline")
+
+func rangeContextError(parent, stream context.Context, progress *torr.StreamReadProgress) error {
+	err := parent.Err()
+	if err == nil {
+		err = stream.Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) && progress.StartedWithoutBytes() {
+		return errors.Join(err, ErrLiveReadTimeout)
+	}
+	return err
+}
+
 // FetchAhead fills buf with [offset, offset+len(buf)) but returns as soon as the first
 // len(dest) bytes are copied into dest. A blocking FUSE read needs one FUSE block, not the
 // whole read-ahead window: waiting for the window multiplied every cache miss by the ratio
@@ -779,6 +794,7 @@ func (c *NativeClient) FetchAhead(parent context.Context, hash string, fileID in
 
 	pr, pw := io.Pipe()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), fetchBlockTimeout)
+	ctx, progress := torr.WithStreamReadProgress(ctx)
 	// The FUSE request owns the head wait only. A successful head hands the
 	// same stream to the bounded background fill.
 	stopHeadCancel := context.AfterFunc(parent, cancel)
@@ -877,18 +893,12 @@ func (c *NativeClient) FetchAhead(parent context.Context, hash string, fileID in
 
 	select {
 	case <-parent.Done():
-		return 0, parent.Err()
+		return 0, rangeContextError(parent, ctx, progress)
 	case <-ctx.Done():
-		if err := parent.Err(); err != nil {
-			return 0, err
-		}
-		return 0, ctx.Err()
+		return 0, rangeContextError(parent, ctx, progress)
 	case r := <-ready:
 		stopHeadCancel()
-		if err := parent.Err(); err != nil {
-			return 0, err
-		}
-		if err := ctx.Err(); err != nil {
+		if err := rangeContextError(parent, ctx, progress); err != nil {
 			return 0, err
 		}
 		if r.err == nil && r.n > 0 {
@@ -922,6 +932,7 @@ func (c *NativeClient) fetchBlock(parent context.Context, hash string, fileID in
 		return 0, err
 	}
 	ctx, cancel := context.WithTimeout(parent, fetchBlockTimeout)
+	ctx, progress := torr.WithStreamReadProgress(ctx)
 	defer cancel()
 
 	pr, pw := io.Pipe()
@@ -938,7 +949,7 @@ func (c *NativeClient) fetchBlock(parent context.Context, hash string, fileID in
 
 	n, err := io.ReadFull(pr, p)
 	if ctx.Err() != nil {
-		return n, ctx.Err()
+		return n, rangeContextError(parent, ctx, progress)
 	}
 
 	if err == io.ErrUnexpectedEOF {

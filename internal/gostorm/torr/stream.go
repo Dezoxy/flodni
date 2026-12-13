@@ -200,6 +200,26 @@ func newStreamContext(parent context.Context, d time.Duration, idle bool) (conte
 	}
 }
 
+type streamReadProgressKey struct{}
+
+// StreamReadProgress distinguishes a read that reached the engine from a wait
+// in torrent, file, or HTTP range setup.
+type StreamReadProgress struct {
+	started   atomic.Bool
+	delivered atomic.Bool
+}
+
+// WithStreamReadProgress attaches optional evidence to an in-process read.
+func WithStreamReadProgress(ctx context.Context) (context.Context, *StreamReadProgress) {
+	progress := &StreamReadProgress{}
+	return context.WithValue(ctx, streamReadProgressKey{}, progress), progress
+}
+
+// StartedWithoutBytes reports a pending or interrupted engine read with no data.
+func (p *StreamReadProgress) StartedWithoutBytes() bool {
+	return p.started.Load() && !p.delivered.Load()
+}
+
 // serveStream serves the content of engine under the stream's deadline and counts how an
 // open-ended GET ended. An open-ended GET (the pump's stream) ends when the engine delivers
 // nothing for timeout; a bounded range or a HEAD ends that long after it started. engine builds
@@ -211,8 +231,9 @@ func serveStream(resp http.ResponseWriter, req *http.Request, filePath string, m
 	defer stop()
 	req = req.WithContext(ctx)
 	rec := &endRecorder{}
+	progress, _ := ctx.Value(streamReadProgressKey{}).(*StreamReadProgress)
 	wrappedResp := &contextResponseWriter{ResponseWriter: resp, ctx: ctx}
-	var content io.ReadSeeker = &recordingContent{ReadSeeker: &progressContent{ReadSeeker: engine(ctx), dl: idle}, rec: rec}
+	var content io.ReadSeeker = &recordingContent{ReadSeeker: &progressContent{ReadSeeker: engine(ctx), dl: idle, progress: progress}, rec: rec}
 	// A buffer refill can read past ServeContent's last copy of an exact range.
 	if !exact {
 		content = streamContent(content, req.Header.Get("Range"))
@@ -225,13 +246,23 @@ func serveStream(resp http.ResponseWriter, req *http.Request, filePath string, m
 // engine reader, below any buffer, so the deadline follows what the engine delivered.
 type progressContent struct {
 	io.ReadSeeker
-	dl *streamDeadline
+	dl       *streamDeadline
+	progress *StreamReadProgress
 }
 
 func (c *progressContent) Read(p []byte) (int, error) {
+	if c.progress != nil {
+		c.progress.started.Store(true)
+	}
 	n, err := c.ReadSeeker.Read(p)
 	if n > 0 {
+		if c.progress != nil {
+			c.progress.delivered.Store(true)
+		}
 		c.dl.progress()
+	} else if c.progress != nil && err != nil &&
+		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		c.progress.started.Store(false)
 	}
 	return n, err
 }

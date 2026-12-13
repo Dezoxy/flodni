@@ -202,6 +202,17 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 	return res, 0
 }
 
+// A deadline is swarm failure evidence only when the engine was reading the
+// range and delivered nothing. Looking up peers here could extend the timeout.
+func (h *MkvHandle) noteLiveReadTimeout(ctx context.Context, n int, err error) {
+	if n != 0 || context.Cause(ctx) != errFuseReadTimeout || !errors.Is(err, native.ErrLiveReadTimeout) {
+		return
+	}
+	if s := sessionForRead(h.path); s != nil {
+		s.recordReadFailure(failReasonTimeout)
+	}
+}
+
 // readRaw never hands the kernel a short read away from EOF. FUSE here runs on the kernel page
 // cache (no direct_io), and Linux zero-fills the tail of a short read and marks the page
 // uptodate — that region would then serve zeros for the life of the mount. Missing bytes are
@@ -596,6 +607,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		if !coldDemand {
 			nFetch, err := nativeBridge.FetchBlockContext(fuseCtx, source.hash, source.fileID, off, dest)
 			if fuseCtx.Err() != nil {
+				h.noteLiveReadTimeout(fuseCtx, nFetch, err)
 				return nil, syscall.EINTR
 			}
 			if err == nil && nFetch > 0 {
@@ -1005,6 +1017,7 @@ pumpSlotResolved:
 					}
 				})
 			if fuseCtx.Err() != nil {
+				h.noteLiveReadTimeout(fuseCtx, nFetch, err)
 				return nil, syscall.EINTR
 			}
 			if err == nil && nFetch > 0 {

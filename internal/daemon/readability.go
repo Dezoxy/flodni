@@ -16,7 +16,7 @@ import (
 // know.
 const (
 	failReasonNoPeers   = "no_peers"   // the engine had the torrent, with no connection
-	failReasonTimeout   = "timeout"    // peers were connected and the read still gave up
+	failReasonTimeout   = "timeout"    // read timed out, or gave up with peers connected
 	failReasonNotActive = "not_active" // the engine did not have the torrent running
 	failReasonUnknown   = "unknown"    // the classification itself timed out
 
