@@ -266,7 +266,7 @@ func (b *StartupCacheBuilder) processDirectory(dirPath string, recursive bool) {
 // processFile reads metadata for a single file and adds to cache
 func (b *StartupCacheBuilder) processFile(path string) {
 	// Read metadata from file
-	fileMeta, err := vfs.ReadMetadataFromFile(path)
+	fileMeta, err := vfs.ReadVideoMetadata(path, filepath.Join(b.sourcePath, "tv"))
 	if errors.Is(err, vfs.ErrInvalidSize) {
 		b.noteInvalidStub(path, err)
 		return

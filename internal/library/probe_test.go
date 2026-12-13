@@ -273,3 +273,34 @@ func TestProbeCancelledBeforeReplacingStub(t *testing.T) {
 		t.Fatalf("old hash after replacement status %d", got)
 	}
 }
+
+func TestProbeAcceptsShortFiledEpisodesOnlyUnderConfiguredTVRoot(t *testing.T) {
+	e := newCharEnv(t)
+	e.m.cfg.TokenSet = func() bool { return true }
+	e.m.cfg.TVDir = filepath.Join(t.TempDir(), "series")
+	const size = 5 << 20
+	name := EpisodeFilename("Example Show", 8, 1, charOtherHash[:8])
+	rel := filepath.Join("Example_Show (2001)", "Season.08", name)
+	for _, dir := range []string{e.m.cfg.TVDir, e.m.cfg.MoviesDir} {
+		if err := WriteStub(filepath.Join(dir, rel), e.m.streamURL(charOtherHash, 1), size, charOtherHash, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := 0
+	e.m.cfg.Probe = func(_ context.Context, item Item) ProbeResult {
+		calls++
+		if item.Hash != charOtherHash || item.Size != size || item.FileIndex != 1 {
+			t.Errorf("unexpected item %+v", item)
+		}
+		return ProbeResult{Outcome: "served", Reason: "verified"}
+	}
+	for name, status := range map[string]int{"series": http.StatusOK, filepath.Base(e.m.cfg.MoviesDir): http.StatusConflict} {
+		rec := postProbe(t.Context(), e.m, probeBody(charOtherHash, filepath.ToSlash(filepath.Join(name, rel))))
+		if rec.Code != status {
+			t.Errorf("probe of %s status = %d, want %d", name, rec.Code, status)
+		}
+	}
+	if calls != 1 {
+		t.Errorf("engine calls = %d, want 1", calls)
+	}
+}

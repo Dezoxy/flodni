@@ -2140,6 +2140,11 @@ release. These rules apply to new adds only: a stub already on disk is never
 renamed and its registry row is never re-keyed, and stubs are found by the
 `link=` hash in their content, not by name.
 
+- **Short episodes.** A regular TV stub in the configured TV root can declare
+  a size of at least 5 MiB when its filed show, season, episode, and release
+  suffix match its path and stream identity. Movies and other video stubs
+  still require 20 MiB. The same check applies when mounting, scanning at
+  startup, and probing a library file.
 - **Specials.** A pack file named `S00E01` is filed as season 0, under
   `Season.00` (the folder Plex reads as Specials), never as the requested
   season's episode 1. A single-episode add does not take a special's file for
@@ -2147,8 +2152,9 @@ renamed and its registry row is never re-keyed, and stubs are found by the
 - **Samples.** A video file is skipped when "sample" is a word in its name or
   in the folder directly above it (not the release's root folder) and it is
   under 50 MiB, even when no larger file names the same episode. Each skip is
-  logged (`ignored sample`). An explicit `file_index` still files the file it
-  names. A single-episode add whose torrent does not name the episode takes
+  logged (`ignored sample`). An explicit `file_index` can still select a file,
+  except a named sample under 20 MiB for a TV episode. A single-episode add
+  whose torrent does not name the episode takes
   the largest file that names no episode at all, never one named for another
   episode or a special.
 - **Movie year.** The year in a movie's stub name is the request's

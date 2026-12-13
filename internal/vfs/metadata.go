@@ -29,13 +29,13 @@ type FileMetadata struct {
 
 // Validation constants
 const (
-	MinFileSize = 20 * 1024 * 1024         // Dezoxy fork: 20 MiB; short SD episodes run under 100 MiB
+	MinFileSize = 20 * 1024 * 1024         // default video floor
 	MaxFileSize = 100 * 1024 * 1024 * 1024 // 100 GB maximum
 )
 
 // Error definitions
 var (
-	ErrInvalidSize   = errors.New("file size outside valid range (20MiB-100GB)")
+	ErrInvalidSize   = errors.New("file size outside valid range")
 	ErrInvalidFormat = errors.New("invalid .mkv file format")
 	ErrMissingURL    = errors.New("missing stream URL on line 1")
 	ErrMissingSize   = errors.New("missing file size on line 2")
@@ -134,7 +134,7 @@ func parseLineFormat(content string, info os.FileInfo, path string, limits SizeL
 		return nil, fmt.Errorf("parse size: %w", err)
 	}
 
-	// Validate size range (100MB - 100GB)
+	// Validate the declared size against the caller's limits.
 	if size < limits.Min || size > limits.Max {
 		return nil, fmt.Errorf("%w: got %d bytes", ErrInvalidSize, size)
 	}
