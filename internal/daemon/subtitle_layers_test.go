@@ -34,13 +34,16 @@ func TestSubtitlePlanDiskMountPrerequisites(t *testing.T) {
 		persist   bool
 		directory string
 		wantDisk  bool
+		prepare   bool
+		wantWarm  bool
 	}{
-		{name: "hiding disabled", persist: true, directory: "cache"},
-		{name: "default opt-out", hide: true, directory: "cache"},
+		{name: "hiding disabled", persist: true, prepare: true, directory: "cache"},
+		{name: "disk opt-out", hide: true, prepare: true, directory: "cache"},
 		{name: "directory unset", hide: true, persist: true},
-		{name: "directory unavailable", hide: true, persist: true, directory: "file"},
+		{name: "directory unavailable", hide: true, persist: true, prepare: true, directory: "file"},
 		{name: "root directory", hide: true, persist: true, directory: "/"},
 		{name: "explicit opt-in", hide: true, persist: true, directory: "cache", wantDisk: true},
+		{name: "warm opt-in", hide: true, persist: true, prepare: true, directory: "cache", wantDisk: true, wantWarm: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			base := t.TempDir()
@@ -54,7 +57,7 @@ func TestSubtitlePlanDiskMountPrerequisites(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			cfg := config.Config{HideEmbeddedSubtitles: tt.hide, PersistSubtitlePlans: tt.persist, WarmupDir: dir}
+			cfg := config.Config{HideEmbeddedSubtitles: tt.hide, PersistSubtitlePlans: tt.persist, PrepareSubtitlePlansOnAdd: tt.prepare, WarmupDir: dir}
 			mount := newConfiguredSubtitleMount(&cfg, nil)
 			t.Cleanup(func() { stopSubtitleMount(mount) })
 			if (mount != nil) != tt.hide {
@@ -62,6 +65,9 @@ func TestSubtitlePlanDiskMountPrerequisites(t *testing.T) {
 			}
 			if got := mount != nil && mount.disk != nil; got != tt.wantDisk {
 				t.Fatalf("disk cache present = %t, want %t", got, tt.wantDisk)
+			}
+			if got := mount != nil && mount.warmOnAdd; got != tt.wantWarm {
+				t.Fatalf("warm-on-add subtitle preparation active = %t, want %t", got, tt.wantWarm)
 			}
 			if tt.directory == "cache" && !tt.wantDisk {
 				entries, err := os.ReadDir(dir)
@@ -105,6 +111,50 @@ func TestSubtitlePlanDiskPanelRoundTrip(t *testing.T) {
 			}
 			if saved.PersistSubtitlePlans != tt.on || !saved.HideEmbeddedSubtitles || saved.WarmupDir != dir || saved.LogLevel != "debug" {
 				t.Fatal("enabled value or neighboring settings were lost on save")
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+			var values map[string]json.RawMessage
+			if err := json.Unmarshal(rec.Body.Bytes(), &values); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Code != http.StatusOK || string(values[key]) != fmt.Sprint(tt.on) {
+				t.Fatalf("panel GET status = %d, value = %s, want %t", rec.Code, values[key], tt.on)
+			}
+		})
+	}
+}
+
+func TestPrepareSubtitlePlansOnAddPanelRoundTrip(t *testing.T) {
+	const key = "prepare_subtitle_plans_on_add"
+	for _, want := range []string{
+		`type="checkbox" name="prepare_subtitle_plans_on_add"`,
+		`'prepare_subtitle_plans_on_add',`,
+		`Requires warm on add, subtitle hiding, persistent plans and a writable warmup_dir. Save and restart Flodni to apply.`,
+	} {
+		if !strings.Contains(string(settingsHTML), want) {
+			t.Errorf("the settings panel lacks %q", want)
+		}
+	}
+	handler, _, _ := controlAPIServer(t, "", "")
+	for _, tt := range []struct {
+		name, setting string
+		on            bool
+	}{
+		{name: "enable", setting: `{"prepare_subtitle_plans_on_add":true}`, on: true},
+		{name: "omitted", setting: `{}`, on: true},
+		{name: "disable", setting: `{"prepare_subtitle_plans_on_add":false}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if status, resp := doControl(handler, "/api/config", tt.setting, ""); status != http.StatusOK {
+				t.Fatalf("save returned %d (%s)", status, resp)
+			}
+			saved, err := config.LoadConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved.PrepareSubtitlePlansOnAdd != tt.on {
+				t.Fatalf("saved = %t, want %t", saved.PrepareSubtitlePlansOnAdd, tt.on)
 			}
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/config", nil))

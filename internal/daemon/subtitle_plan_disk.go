@@ -42,6 +42,7 @@ var (
 	errSubtitlePlanDiskFull        = errors.New("subtitle plan storage quota full")
 	errSubtitlePlanDiskUnsupported = errors.New("subtitle plan cannot be stored")
 	errSubtitlePlanDiskReadback    = errors.New("saved subtitle plan failed readback")
+	errSubtitlePlanDiskAdmission   = errors.New("subtitle plan storage admission refused")
 )
 
 type subtitlePlanDisk struct {
@@ -56,13 +57,14 @@ type subtitlePlanDisk struct {
 }
 
 type subtitlePlanDiskJob struct {
-	digest     [sha256.Size]byte
-	size       int64
-	projection *mkvfilter.Projection
-	barrier    chan struct{}
-	ctx        context.Context
-	read       bool
-	reply      chan subtitlePlanDiskResult
+	digest        [sha256.Size]byte
+	size          int64
+	projection    *mkvfilter.Projection
+	barrier       chan struct{}
+	ctx           context.Context
+	beforePublish func(context.Context) error
+	read          bool
+	reply         chan subtitlePlanDiskResult
 }
 
 type subtitlePlanDiskResult struct {
@@ -261,11 +263,18 @@ func (d *subtitlePlanDisk) lookupStored(ctx context.Context, key subtitleFileKey
 // caller provides the immutable result of a verified preparation, including a
 // nil projection when there are no edits.
 func (d *subtitlePlanDisk) persistVerified(ctx context.Context, key subtitleFileKey, projection *mkvfilter.Projection) error {
+	return d.persistVerifiedIf(ctx, key, projection, nil)
+}
+
+// persistVerifiedIf adds a final admission check immediately before a new
+// record is published. Only a short local check belongs here. It must not
+// take playback, library or worker locks, or call the disk cache again.
+func (d *subtitlePlanDisk) persistVerifiedIf(ctx context.Context, key subtitleFileKey, projection *mkvfilter.Projection, beforePublish func(context.Context) error) error {
 	digest, ok := subtitlePlanKeyDigest(key)
 	if !ok {
 		return errSubtitlePlanDiskUnsupported
 	}
-	job := subtitlePlanDiskJob{ctx: ctx, digest: digest, size: key.size, projection: projection}
+	job := subtitlePlanDiskJob{ctx: ctx, digest: digest, size: key.size, projection: projection, beforePublish: beforePublish}
 	return d.request(job, true).err
 }
 
@@ -432,7 +441,7 @@ func (d *subtitlePlanDisk) work(read func(context.Context, [sha256.Size]byte, in
 
 func noteSubtitlePlanWrite(err error) {
 	switch {
-	case err == nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+	case err == nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, errSubtitlePlanDiskAdmission):
 	case errors.Is(err, errSubtitlePlanDiskFull):
 		subtitleMetrics.writeFailures[subtitleWriteQuotaFull].Add(1)
 	case errors.Is(err, errSubtitlePlanDiskUnsupported):
@@ -465,7 +474,7 @@ func (d *subtitlePlanDisk) saveRecord(job subtitlePlanDiskJob) error {
 	}
 	defer func() { _ = shard.Close() }()
 	record := subtitlePlanRecord(job.digest, payload)
-	if err := d.write(job.ctx, shard, job.digest, record); err != nil {
+	if err := d.write(job.ctx, shard, job.digest, record, job.beforePublish); err != nil {
 		return err
 	}
 	if job.reply != nil {
@@ -482,7 +491,7 @@ func (d *subtitlePlanDisk) saveRecord(job subtitlePlanDiskJob) error {
 
 // write publishes through one exclusive staging file under the writer lock.
 // An interrupted write or a failed rename leaves any old record intact.
-func (d *subtitlePlanDisk) write(ctx context.Context, shard *os.Root, digest [sha256.Size]byte, record []byte) error {
+func (d *subtitlePlanDisk) write(ctx context.Context, shard *os.Root, digest [sha256.Size]byte, record []byte, beforePublish func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -545,12 +554,38 @@ func (d *subtitlePlanDisk) write(ctx context.Context, shard *os.Root, digest [sh
 		return err
 	}
 	defer func() { _ = destDir.Close() }()
+	if beforePublish != nil {
+		if err := checkSubtitlePlanAdmission(ctx, beforePublish); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := d.ctx.Err(); err != nil {
+		return err
+	}
 	if err := unix.Renameat(int(sourceDir.Fd()), subtitlePlanDiskStage, int(destDir.Fd()), subtitlePlanRecordName(digest)); err != nil {
 		return err
 	}
 	i.set(subtitlePlanDiskStage, 0)
 	i.set(subtitlePlanRecordPath(digest), charge)
 	d.publishInventory()
+	return nil
+}
+
+func checkSubtitlePlanAdmission(ctx context.Context, check func(context.Context) error) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	defer func() {
+		if recover() != nil {
+			err = errSubtitlePlanDiskAdmission
+		}
+	}()
+	if err := check(ctx); err != nil {
+		return errors.Join(errSubtitlePlanDiskAdmission, err)
+	}
 	return nil
 }
 

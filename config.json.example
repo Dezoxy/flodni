@@ -50,6 +50,7 @@
   "scrape_on_failure": false,
   "hide_embedded_subtitles": false,
   "persist_subtitle_plans": false,
+  "prepare_subtitle_plans_on_add": false,
   "pause_plex_subtitle_migration": false,
   "plex_path_map": {},
   "plex": {

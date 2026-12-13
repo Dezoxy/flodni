@@ -333,6 +333,9 @@ type Config struct {
 	// PersistSubtitlePlans stores a bounded cache of subtitle plans under WarmupDir.
 	// Off by default. Requires HideEmbeddedSubtitles and is read at startup.
 	PersistSubtitlePlans bool `json:"persist_subtitle_plans"`
+	// PrepareSubtitlePlansOnAdd opts into local verified planning during warm on add.
+	// It takes effect on restart and requires the persistent subtitle cache.
+	PrepareSubtitlePlansOnAdd bool `json:"prepare_subtitle_plans_on_add"`
 	// PausePlexSubtitleMigration skips the automatic Analyze pass in either
 	// direction. Off by default. Read at startup.
 	PausePlexSubtitleMigration bool `json:"pause_plex_subtitle_migration"`
@@ -362,6 +365,7 @@ func (c *Config) OptInSwitches() map[string]bool {
 		"scrape_on_failure":               c.ScrapeOnFailure,
 		"hide_embedded_subtitles":         c.HideEmbeddedSubtitles,
 		"persist_subtitle_plans":          c.PersistSubtitlePlans,
+		"prepare_subtitle_plans_on_add":   c.PrepareSubtitlePlansOnAdd,
 		"pause_plex_subtitle_migration":   c.PausePlexSubtitleMigration,
 		"warm_catchup_evict_never_played": c.WarmCatchupEvictNeverPlayed,
 	}

@@ -155,6 +155,7 @@ func (m *subtitleStats) collect(w *promtext.Writer) {
 }
 
 func collectSubtitlePlanStorage(w *promtext.Writer) {
+	collectSubtitleWarmAdd(w)
 	var stats subtitlePlanDiskStats
 	var quota int64
 	if app != nil {

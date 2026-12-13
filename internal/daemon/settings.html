@@ -606,6 +606,14 @@
                                 </label>
                                 <div class="hint">Store a size-limited cache of subtitle plans on disk. Requires Hide embedded subtitles and a writable warmup_dir. Save and restart Flodni to apply.</div>
                             </div>
+                            <div class="form-group" style="grid-column: 1 / -1;">
+                                <label for="prepare-subtitle-plans-on-add">Prepare subtitle plans during warm on add</label>
+                                <label class="switch">
+                                    <input type="checkbox" name="prepare_subtitle_plans_on_add" id="prepare-subtitle-plans-on-add">
+                                    <span class="slider"></span>
+                                </label>
+                                <div class="hint">Use verified local data during warm on add. Requires warm on add, subtitle hiding, persistent plans and a writable warmup_dir. Save and restart Flodni to apply.</div>
+                            </div>
                         </div>
                     </div>
 
@@ -1173,6 +1181,7 @@
         const ENGINE_ROOT_KEYS = [
             'physical_source_path', 'fuse_mount_path',
             'hide_embedded_subtitles', 'persist_subtitle_plans',
+            'prepare_subtitle_plans_on_add',
             'master_concurrency_limit', 'read_ahead_budget_mb',
             'streaming_threshold_kb',
             'fuse_block_size_bytes', 'attr_timeout_seconds', 'entry_timeout_seconds',

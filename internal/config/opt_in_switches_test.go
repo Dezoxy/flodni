@@ -57,7 +57,7 @@ func TestConfigExampleCarriesTheOptInSwitchesOff(t *testing.T) {
 	for _, key := range []string{
 		"unconfirmed_readahead_clamp", "attribute_fills_to_reader", "redial_dropped_peer",
 		"engine_refill_v2", "engine_cold_boost", "tracker_tls_insecure", "scrape_on_failure",
-		"hide_embedded_subtitles", "persist_subtitle_plans", "pause_plex_subtitle_migration", "warm_catchup_evict_never_played",
+		"hide_embedded_subtitles", "persist_subtitle_plans", "prepare_subtitle_plans_on_add", "pause_plex_subtitle_migration", "warm_catchup_evict_never_played",
 	} {
 		if !strings.Contains(string(raw), `"`+key+`": false`) {
 			t.Errorf(`config.json.example must carry "%s": false`, key)
@@ -69,7 +69,7 @@ func TestConfigExampleCarriesTheOptInSwitchesOff(t *testing.T) {
 }
 
 func TestSubtitleOptInConfig(t *testing.T) {
-	for _, key := range []string{"hide_embedded_subtitles", "persist_subtitle_plans"} {
+	for _, key := range []string{"hide_embedded_subtitles", "persist_subtitle_plans", "prepare_subtitle_plans_on_add"} {
 		t.Run(key, func(t *testing.T) {
 			cfg := loadCfg(t)
 			if on, known := cfg.OptInSwitches()[key]; on || !known {
@@ -105,12 +105,12 @@ func TestOptInSwitchesListsEverySwitchUnderItsJSONName(t *testing.T) {
 	all := &Config{
 		UnconfirmedReadaheadClamp: true, AttributeFillsToReader: true, RedialDroppedPeer: true,
 		EngineRefillV2: true, EngineColdBoost: true, TrackerTLSInsecure: true, ScrapeOnFailure: true,
-		HideEmbeddedSubtitles: true, PersistSubtitlePlans: true, PausePlexSubtitleMigration: true,
+		HideEmbeddedSubtitles: true, PersistSubtitlePlans: true, PrepareSubtitlePlansOnAdd: true, PausePlexSubtitleMigration: true,
 		WarmCatchupEvictNeverPlayed: true,
 	}
 	got := all.OptInSwitches()
-	if len(got) != 11 {
-		t.Fatalf("OptInSwitches has %d entries, want 11: %v", len(got), got)
+	if len(got) != 12 {
+		t.Fatalf("OptInSwitches has %d entries, want 12: %v", len(got), got)
 	}
 	b, err := json.Marshal(*all)
 	if err != nil {

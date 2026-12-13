@@ -229,6 +229,24 @@ or the actual allocated size when larger. It reserves space for the
 staged record. A full store refuses new plans and retains existing ones.
 An oversized plan or a busy write queue can also skip the disk write.
 
+For new imports, enable `prepare_subtitle_plans_on_add` and restart.
+This option defaults to `false`. It needs `hide_embedded_subtitles`,
+`persist_subtitle_plans`, `warm_on_add` and a working `warmup_dir`.
+After a successful [warm on add](#warm-on-add) fill, Flodni can save a
+plan before the first viewer opens the file. It checks completed pieces
+in memory first. For older SSD windows it reconstructs the complete v1
+pieces, including adjacent file bytes where needed, and checks them
+against the original torrent hashes.
+
+This step requests no additional pieces. Cold releases stay cold.
+One file at a time gets a four-second deadline including the wait for
+that slot. The worker yields when it detects playback or foreground
+preparation. A storage call already in progress may finish first.
+Missing coverage, cancellation or a failed plan write leaves the import
+and its media windows intact. Playback can use the normal verified reader.
+Turning the option off and restarting stops new automatic preparations
+and keeps existing plans.
+
 To disable reuse across restarts, turn `persist_subtitle_plans` off and
 restart. Existing cache files stay on disk and reusable scans still use
 verified metadata. To restore embedded subtitle tracks in the mount,
@@ -859,7 +877,7 @@ raises it.
 | `invalid_stubs` | Stubs that parse but declare a size out of range. |
 | `alarms` | Ids of the alarm conditions that fired, `[]` when none. |
 | `auth` | `mode` (`open`, `legacy_token` or `scoped`), `tokens` (count), `scopes` (the sorted union in use) and `jwt`; no name, hash or path. |
-| `opt_in` | The eleven opt-in switches (`unconfirmed_readahead_clamp`, `attribute_fills_to_reader`, `redial_dropped_peer`, `engine_refill_v2`, `engine_cold_boost`, `tracker_tls_insecure`, `scrape_on_failure`, `hide_embedded_subtitles`, `persist_subtitle_plans`, `pause_plex_subtitle_migration`, `warm_catchup_evict_never_played`), each `true` or `false`. |
+| `opt_in` | The opt-in switches (`unconfirmed_readahead_clamp`, `attribute_fills_to_reader`, `redial_dropped_peer`, `engine_refill_v2`, `engine_cold_boost`, `tracker_tls_insecure`, `scrape_on_failure`, `hide_embedded_subtitles`, `persist_subtitle_plans`, `prepare_subtitle_plans_on_add`, `pause_plex_subtitle_migration`, `warm_catchup_evict_never_played`), each `true` or `false`. |
 
 Alarm ids: `config_parse_failed`, `config_paths_differ`, `settings_migrated`,
 `settings_corrupt`, `torrents_migrated` (a legacy `torrserver.db` was carried
@@ -3359,6 +3377,7 @@ scraper on the same host or Docker network.
 | `flodni_subtitle_plan_cache_quota_bytes` | gauge | none | Plan record allocation limit, 256 MiB when enabled. |
 | `flodni_subtitle_plan_cache_inventory_ready` | gauge | none | 1 after the disk worker completes its inventory. 0 while pending or after an inventory failure. |
 | `flodni_subtitle_plan_cache_records` | gauge | `layout` | Managed files in the `legacy` and `sharded` layouts. These counts describe storage occupancy. A lookup checks record validity. |
+| `flodni_subtitle_warm_add_total` | counter | `outcome` | Local plan preparation after warm on add. `ready` counts saved plans and `cached` counts valid records already on disk. A `local_miss` can still succeed on demand. |
 | `flodni_sessions_closed_total` | counter | `outcome` | Closed sessions: `served`, `probe`, `unserved`, `dead_swarm`. |
 | `flodni_plays_total` | counter | `stalled` | Confirmed plays that ended, one per `[Play]` line (see Logging). `stalled` is `true` when the play had at least one stall. Both from 0. |
 | `flodni_play_start_seconds` | histogram | none | Open to the first raw byte of the first session of each confirmed play that ended, in seconds. Recorded before subtitle projection. |

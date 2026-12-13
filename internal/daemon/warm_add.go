@@ -60,7 +60,7 @@ func onLibraryAdded(hash string, files []library.AddedFile) {
 	}
 	fs := make([]warmer.File, 0, len(files))
 	for _, f := range files {
-		fs = append(fs, warmer.File{Index: f.FileIndex, Size: f.Size})
+		fs = append(fs, warmer.File{Index: f.FileIndex, Size: f.Size, Path: f.Path})
 	}
 	addWarmer.Add(hash, fs)
 }
@@ -77,7 +77,9 @@ func onHashRemoved(w *warmer.Warmer, x *fileStateIndex) func(string) {
 
 // addWarmerDeps wires the warmer to the package globals and the file index x.
 func addWarmerDeps(x *fileStateIndex, stop <-chan struct{}) warmer.Deps {
+	subtitles := newSubtitleWarmAdd(stop)
 	return warmer.Deps{
+		AfterAddFill:  subtitles.afterFill,
 		Enabled:       warmOnAddActive,
 		WarmContext:   backgroundWarmContext,
 		PolicySkipped: countWarmPolicySkip,
