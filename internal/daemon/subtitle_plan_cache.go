@@ -112,6 +112,7 @@ func (c *subtitlePlanCache) plan(ctx context.Context, handleDone <-chan struct{}
 			c.recency.MoveToFront(entry)
 			result := entry.Value.(subtitleCacheEntry).outcome
 			c.mu.Unlock()
+			subtitleMetrics.cache[subtitleMemory][subtitleCacheHit].Add(1)
 			return result
 		}
 		active := c.active[key]
@@ -127,6 +128,7 @@ func (c *subtitlePlanCache) plan(ctx context.Context, handleDone <-chan struct{}
 			c.active[key] = attempt
 			c.mu.Unlock()
 
+			subtitleMetrics.cache[subtitleMemory][subtitleCacheMiss].Add(1)
 			result := build(preparation)
 			attempt.outcome, attempt.ownerCanceled = result.outcome, result.ownerCanceled
 			c.mu.Lock()

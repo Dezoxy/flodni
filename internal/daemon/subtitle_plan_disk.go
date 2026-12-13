@@ -163,7 +163,7 @@ func subtitlePlanRecord(digest [sha256.Size]byte, payload []byte) []byte {
 	return append(record, checksum[:]...)
 }
 
-func (d *subtitlePlanDisk) load(ctx context.Context, key subtitleFileKey) (*mkvfilter.Projection, bool) {
+func (d *subtitlePlanDisk) load(ctx context.Context, key subtitleFileKey) (projection *mkvfilter.Projection, hit bool) {
 	if d == nil || ctx.Err() != nil || d.ctx.Err() != nil {
 		return nil, false
 	}
@@ -171,6 +171,13 @@ func (d *subtitlePlanDisk) load(ctx context.Context, key subtitleFileKey) (*mkvf
 	if !ok {
 		return nil, false
 	}
+	defer func() {
+		outcome := subtitleCacheMiss
+		if hit {
+			outcome = subtitleCacheHit
+		}
+		subtitleMetrics.cache[subtitleDisk][outcome].Add(1)
+	}()
 	// A stalled filesystem syscall cannot observe cancellation. Keep it
 	// off the FUSE path and treat a saturated queue or slow lookup as a miss.
 	ctx, cancel := context.WithTimeout(ctx, subtitlePlanDiskLookupLimit)
@@ -235,6 +242,7 @@ func (d *subtitlePlanDisk) save(key subtitleFileKey, p *mkvfilter.Projection) {
 	select {
 	case d.jobs <- subtitlePlanDiskJob{digest: digest, size: key.size, projection: p}:
 	default:
+		subtitleMetrics.writeFailures[subtitleWriteQueueFull].Add(1)
 	}
 }
 
@@ -259,6 +267,8 @@ func (d *subtitlePlanDisk) work(read func(context.Context, [sha256.Size]byte, in
 				payload, ok := mkvfilter.EncodeCachedProjection(job.projection, job.size)
 				if ok && len(payload)+subtitlePlanDiskHeaderSize+sha256.Size <= subtitlePlanDiskRecordLimit {
 					d.write(subtitlePlanSlotName(job.digest), subtitlePlanRecord(job.digest, payload))
+				} else {
+					subtitleMetrics.writeFailures[subtitleWriteUnsupported].Add(1)
 				}
 			}
 		}
@@ -273,20 +283,30 @@ func (d *subtitlePlanDisk) write(name string, record []byte) {
 	}
 	f, err := d.root.OpenFile(subtitlePlanDiskStage, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
+		subtitleMetrics.writeFailures[subtitleWriteIO].Add(1)
 		return
 	}
 	defer func() { _ = d.root.Remove(subtitlePlanDiskStage) }()
 	if _, err := f.Write(record); err != nil || d.ctx.Err() != nil {
 		_ = f.Close()
+		if err != nil {
+			subtitleMetrics.writeFailures[subtitleWriteIO].Add(1)
+		}
 		return
 	}
 	err = f.Sync()
-	if closeErr := f.Close(); err != nil || closeErr != nil || d.ctx.Err() != nil {
+	if closeErr := f.Close(); err != nil || closeErr != nil {
+		subtitleMetrics.writeFailures[subtitleWriteIO].Add(1)
+		return
+	}
+	if d.ctx.Err() != nil {
 		return
 	}
 	// Only the writer touches the stage; a reader sees the old record or
 	// the new one. Cache entries can be rebuilt after a crash.
-	_ = d.root.Rename(subtitlePlanDiskStage, name)
+	if err := d.root.Rename(subtitlePlanDiskStage, name); err != nil {
+		subtitleMetrics.writeFailures[subtitleWriteIO].Add(1)
+	}
 }
 
 // drain waits for writes already queued before the barrier. Canceling the

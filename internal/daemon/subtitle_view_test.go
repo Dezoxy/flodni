@@ -342,6 +342,8 @@ func testSubtitleVerifiedRetry(t *testing.T, persist bool) {
 	}
 	mount := open()
 	h := newHandle(mount)
+	retries := subtitleMetrics.retries.Load()
+	verifiedBytes := subtitleMetrics.verifiedBytes.Load()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	if res, errno := h.Read(ctx, make([]byte, len(stale)), 0); res != nil || errno != syscall.EIO || magicReads != 1 || headerReads != 1 {
@@ -365,8 +367,22 @@ func testSubtitleVerifiedRetry(t *testing.T, persist bool) {
 		mount = open()
 	}
 	before := reads
+	layer := subtitleMemory
+	if persist {
+		layer = subtitleDisk
+	}
+	hits := subtitleMetrics.cache[layer][subtitleCacheHit].Load()
 	if got := readBytes(t, newHandle(mount), 1, int64(trackType)); got[0] != 0x21 || reads != before {
 		t.Fatalf("reopened verified plan got %x and made %d metadata reads", got, reads-before)
+	}
+	if got := subtitleMetrics.retries.Load() - retries; got != 1 {
+		t.Errorf("recorded %d resumed attempts, want one", got)
+	}
+	if got := subtitleMetrics.verifiedBytes.Load() - verifiedBytes; got <= 4 {
+		t.Errorf("recorded only %d verified metadata bytes", got)
+	}
+	if got := subtitleMetrics.cache[layer][subtitleCacheHit].Load() - hits; got != 1 {
+		t.Errorf("reopen recorded %d cache hits at layer %d, want one", got, layer)
 	}
 }
 

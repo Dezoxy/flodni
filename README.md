@@ -1656,16 +1656,16 @@ and `[DeadSwarm]` lines are unchanged, and their wording is not a contract.
 | `size` | number | File size in bytes. |
 | `opened_at`, `closed_at` | string | UTC, RFC 3339, whole seconds. |
 | `duration_ms` | number | Open to close, including the idle wait before the close. |
-| `first_byte_ms` | number or null | Open to the first byte served; `null` if none was. |
-| `bytes_served` | number | Bytes handed to the kernel; the sum of the four fields below. |
+| `first_byte_ms` | number or null | Open to the first raw byte read before subtitle projection. `null` if no raw bytes were read. |
+| `bytes_served` | number | Raw bytes read before subtitle projection, summed across the four fields below. |
 | `bytes_fetch_block` | number | Bytes of reads that waited for the engine. |
 | `bytes_racache_hit` | number | Bytes of reads answered from the read-ahead cache in memory. |
 | `bytes_warmup_head`, `bytes_warmup_tail` | number | Bytes of reads answered from the head or tail window on disk. |
 | `swarm_served` | boolean | A read was answered through the engine while a peer was connected: the rule that sets `last_swarm_read_at`. |
-| `reads`, `failed_reads` | number | Reads served, and reads that gave up. |
+| `reads`, `failed_reads` | number | Completed and failed raw reads, recorded before subtitle projection. |
 | `failure_reason` | string or null | Why the last failed read gave up (the values of `last_failure_reason`); `null` if no read failed. Set whenever a read failed; only `dead_swarm` says the session counted as a failure. |
 | `reopens` | number | Times a read on an open handle woke a torrent the engine had closed as idle. The wake at open does not count. |
-| `stalls`, `max_stall_ms` | number | Served reads that took over one second, and the slowest one in milliseconds. Failed reads are not counted. |
+| `stalls`, `max_stall_ms` | number | Completed raw reads that took over one second, and the slowest one in milliseconds. |
 | `stalls_after_seek` | number | How many of `stalls` counted as cause `seek` (see `flodni_read_stalls_total`). The `[TTFF]` close line ends with the same number as `seek_stalls=N`. |
 | `confirmed` | boolean | A play webhook confirmed the file while the session was open, or it was confirmed when the session started. Sticky: a later stop webhook does not clear it. |
 | `id`, `resumed_from` | number | A number for the session, unique within one daemon run (it restarts at 1), and the `id` of the session this one continues; 0 for a session that began with an open. Follow `resumed_from` to stitch a paused playback back together. |
@@ -1711,8 +1711,9 @@ and `[DeadSwarm]` lines are unchanged, and their wording is not a contract.
   stall measure; reopens can exceed idle closes, because two reads in
   different cache chunks can both wake a closed torrent.
 - A session still open when Flodni stops gets no line.
-- `bytes_served` counts what Flodni handed to the kernel. The kernel's
-  page cache answers repeated reads without Flodni seeing them.
+- `bytes_served` counts raw bytes before subtitle projection. A later
+  projection failure can prevent those bytes reaching the kernel. The
+  kernel page cache can answer repeated reads without a new Flodni request.
 - The line carries the library path. Remove it before sharing a log.
 
 ## Reader budget (counting always; refusal opt-in, off by default)
@@ -3297,7 +3298,7 @@ and close exactly as before, and no read, pump or cache decision uses it.
 | Field | Meaning |
 | --- | --- |
 | `hash`, `file` | First 8 characters of the info hash, and the file name. |
-| `start_ms` | Open to the first byte of the play's first session; -1 if it never got one. |
+| `start_ms` | Open to the first raw byte of the play's first session, before subtitle projection. -1 if no raw bytes were read. |
 | `watch_s` | Confirmed watch seconds, counted as `flodni_confirmed_playback_seconds_total` counts them. |
 | `stalls` | Served reads over one second, with `stalls_evicted`, `stalls_pump_behind`, `stalls_no_pump`, `stalls_swarm` (by `origin`) and `stalls_primary`, `stalls_second` (by `role`); each set sums to `stalls`. |
 | `stalls_peers_none`, `stalls_peers_choking`, `stalls_peers_one`, `stalls_peers_several`, `stalls_peers_unknown`, `stalls_slots_full` | The same stalls by what the engine's peers looked like for the stalled piece (see "Stall peers" below): the five `verdict` values, which sum to `stalls`, and how many found the torrent's connection slots full. |
@@ -3308,7 +3309,7 @@ and close exactly as before, and no read, pump or cache decision uses it.
 
 Two series count the same plays: `flodni_plays_total{stalled}` (`true` when the
 play had at least one stall) and the histogram `flodni_play_start_seconds`
-(`start_ms` of each play that got a first byte).
+(`start_ms` of each play that got a first raw byte).
 
 ## Metrics
 
@@ -3337,15 +3338,21 @@ scraper on the same host or Docker network.
 |---|---|---|---|
 | `flodni_build_info` | gauge | `version` | Always 1. |
 | `process_start_time_seconds` | gauge | none | Start of the process. |
-| `flodni_session_first_byte_seconds` | histogram | none | Open to the first byte served, per real playback. |
+| `flodni_session_first_byte_seconds` | histogram | none | Open to the first raw byte read, per real playback. |
 | `flodni_session_first_deep_read_seconds` | histogram | `confirmed` | Open to the first read at 8 MiB or later or in the tail, per real playback. `confirmed` is read when that read happens, as above. |
 | `flodni_session_first_deep_read_blocked_seconds` | histogram | `confirmed` | The sum of the durations of a session's served reads from open up to and including its first deep read: how long the reads kept the player waiting, where the series above is wall time. Overlapping reads each add their own time. |
 | `flodni_seek_read_duration_seconds` | histogram | none | Duration of the read that followed a seek. |
-| `flodni_read_duration_seconds` | histogram | `source` | Duration of each served read. Its `_count` is the number of reads each path answered. |
-| `flodni_read_bytes_total` | counter | `source` | Bytes handed to the kernel. |
+| `flodni_read_duration_seconds` | histogram | `source` | Duration of each completed raw read. Its `_count` is the number of raw reads each path answered. |
+| `flodni_read_bytes_total` | counter | `source` | Bytes read before subtitle projection. |
+| `flodni_virtual_mkv_first_read_seconds` | histogram | `outcome` | First non-empty in-bounds request on each subtitle-view handle, through the final FUSE response. Outcomes: `served`, `canceled`, `raw_timeout`, `raw_error`, `subtitle_timeout`, `subtitle_error`. |
+| `flodni_subtitle_prepare_seconds` | histogram | `outcome` | One active parsing attempt, excluding disk plan lookup, waiting on another attempt and time parked between attempts. Outcomes: `ready`, `timeout`, `canceled`, `format_error`, `budget_refused`, `source_error`. |
+| `flodni_subtitle_plan_cache_lookups_total` | counter | `layer`, `outcome` | `hit` or `miss` for `memory` or `disk`. Excludes settled handles and disabled disk persistence. |
+| `flodni_subtitle_prepare_retries_total` | counter | none | Parsing attempts that resume parked work. |
+| `flodni_subtitle_verified_fetch_bytes_total` | counter | none | Bytes returned by the verified metadata reader, including bytes already present in the torrent engine. |
+| `flodni_subtitle_plan_cache_write_failures_total` | counter | `reason` | Disk plans not saved due to `queue_full`, `unsupported_plan` or `io_error`. |
 | `flodni_sessions_closed_total` | counter | `outcome` | Closed sessions: `served`, `probe`, `unserved`, `dead_swarm`. |
 | `flodni_plays_total` | counter | `stalled` | Confirmed plays that ended, one per `[Play]` line (see Logging). `stalled` is `true` when the play had at least one stall. Both from 0. |
-| `flodni_play_start_seconds` | histogram | none | Open to the first byte of the first session of each confirmed play that ended, in seconds: how long the viewer waited for it to start. |
+| `flodni_play_start_seconds` | histogram | none | Open to the first raw byte of the first session of each confirmed play that ended, in seconds. Recorded before subtitle projection. |
 | `flodni_dead_swarm_verdicts_total` | counter | `reason`, `source` | Dead-swarm verdicts by failure reason and source (`mount`, `wake` or `probe`). |
 | `flodni_swarm_probes_total` | counter | `outcome`, `reason` | Library probes by verdict and reason. No hash or path labels. |
 | `flodni_swarm_probe_duration_seconds` | histogram | `outcome` | Time spent checking swarm readability, including the wake. |
@@ -3463,6 +3470,14 @@ to be stable; buckets and help text are not.
   the `served` thresholds above, not scanner probes, and a session counts
   when it closes. `flodni_seek_read_duration_seconds` is recorded at the
   read itself in any open session, scanner probes included.
+- Use `flodni_virtual_mkv_first_read_seconds` to investigate startup through
+  the subtitle view. Raw read timers stop when the underlying cache or torrent
+  engine supplies bytes. The view may still be preparing a subtitle plan, so
+  an SSD hit can be followed by a subtitle timeout. The `raw_timeout` outcome
+  means the read returned `ETIMEDOUT` to FUSE before the subtitle phase.
+  Earlier raw-source timeouts converted to `EIO` count as `raw_error`.
+  The complete timer includes scanner opens and playback requests and measures
+  file responses to FUSE. Plex can still spend time processing and buffering.
 - `source` names the path that answered a read, not where the bytes came
   from: a `racache_hit` may hold bytes the swarm delivered a moment ago.
 - The dead-swarm series stay 0 when the state database is off; nothing is
@@ -3479,8 +3494,8 @@ to be stable; buckets and help text are not.
   `warmup_duration_buckets_...` field of `/metrics`; the JSON buckets are
   open on the right (`<2s`), a histogram's `le` is closed, so they differ only
   for a fill of exactly a bound.
-- `flodni_read_bytes_total` counts every served read, including reads after
-  a session closed and reads with no session, so it differs from the
+- `flodni_read_bytes_total` counts completed raw reads, including reads
+  after a session closed and reads without a session, so it differs from the
   `[Session]` lines.
 - `flodni_warmup_cache_bytes` is a running total, resynced from the disk on
   each eviction walk. Writes and removals through the cache keep it in step
