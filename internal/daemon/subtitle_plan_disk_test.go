@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"flodni/internal/mkvfilter"
+	"flodni/internal/warmup"
 )
 
 func openSubtitleDiskForTest(t *testing.T, dir string) (*subtitlePlanDisk, func()) {
@@ -39,7 +41,7 @@ func subtitleDiskEntryPath(t *testing.T, dir string, key subtitleFileKey) string
 	if !ok {
 		t.Fatal("invalid fixture key")
 	}
-	return filepath.Join(dir, subtitlePlanDiskDir, subtitlePlanSlotName(digest))
+	return filepath.Join(dir, subtitlePlanDiskDir, subtitlePlanRecordPath(digest))
 }
 
 func TestSubtitlePlanDiskRestartAndNoOp(t *testing.T) {
@@ -134,6 +136,9 @@ func TestSubtitlePlanDiskRejectsBadRecords(t *testing.T) {
 		{hash: key.hash, fileID: key.fileID, size: key.size + 1},
 	} {
 		other := subtitleDiskEntryPath(t, dir, changed)
+		if err := os.MkdirAll(filepath.Dir(other), 0700); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(other, record, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -143,41 +148,153 @@ func TestSubtitlePlanDiskRejectsBadRecords(t *testing.T) {
 	}
 }
 
-func TestSubtitlePlanDiskCollisionIsAMiss(t *testing.T) {
-	dir := t.TempDir()
-	disk, _ := openSubtitleDiskForTest(t, dir)
-	var older, newer subtitleFileKey
+func legacyCollision(t *testing.T) (subtitleFileKey, subtitleFileKey) {
+	t.Helper()
 	keys := make(map[string]subtitleFileKey)
 	for id := 1; id <= (1<<16)+1; id++ {
 		key := subtitleFileKey{hash: testHash, fileID: id, size: 512}
 		digest, _ := subtitlePlanKeyDigest(key)
 		slot := subtitlePlanSlotName(digest)
 		if previous, found := keys[slot]; found {
-			older, newer = previous, key
-			break
+			return previous, key
 		}
 		keys[slot] = key
 	}
-	if newer.fileID == 0 {
-		t.Fatal("did not find a collision in the bounded slot space")
+	t.Fatal("did not find a collision in the bounded slot space")
+	return subtitleFileKey{}, subtitleFileKey{}
+}
+
+func TestSubtitlePlanDiskCollisionsSurviveRestart(t *testing.T) {
+	dir := t.TempDir()
+	disk, closeDisk := openSubtitleDiskForTest(t, dir)
+	a, b := legacyCollision(t)
+	for _, key := range []subtitleFileKey{a, b} {
+		if err := disk.persistVerified(t.Context(), key, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
-	disk.save(older, nil)
-	disk.save(newer, nil)
-	if !disk.drain(t.Context()) {
-		t.Fatal("writes did not drain")
+	closeDisk()
+	restarted, _ := openSubtitleDiskForTest(t, dir)
+	for _, key := range []subtitleFileKey{a, b} {
+		if p, hit, err := restarted.lookupStored(t.Context(), key); err != nil || !hit || p != nil {
+			t.Fatalf("reopened plan = %v, hit %v, err %v", p, hit, err)
+		}
 	}
-	if p, hit := disk.load(t.Context(), older); hit || p != nil {
-		t.Fatalf("collision was a hit for an evicted key: %v", p)
+	if stats := restarted.storageStats(); !stats.ready || stats.sharded != 2 || stats.legacy != 0 {
+		t.Fatalf("reopened inventory = %+v", stats)
 	}
-	if p, hit := disk.load(t.Context(), newer); !hit || p != nil {
-		t.Fatalf("replacement was not a no-op hit: %v, %v", p, hit)
+}
+
+func createLegacySubtitlePlan(t *testing.T, dir string, key subtitleFileKey) string {
+	t.Helper()
+	root := filepath.Join(dir, subtitlePlanDiskDir)
+	if err := os.Mkdir(root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		t.Fatal(err)
 	}
-	entries, err := os.ReadDir(filepath.Join(dir, subtitlePlanDiskDir))
+	digest, ok := subtitlePlanKeyDigest(key)
+	if !ok {
+		t.Fatal("invalid fixture key")
+	}
+	entry := filepath.Join(root, subtitlePlanSlotName(digest))
+	if err := os.WriteFile(entry, subtitlePlanRecord(digest, nil), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return entry
+}
+
+func TestSubtitlePlanDiskLegacyFallbackAndQuota(t *testing.T) {
+	dir := t.TempDir()
+	legacy, other := legacyCollision(t)
+	path := createLegacySubtitlePlan(t, dir, legacy)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 2 {
-		t.Fatalf("cache directory has %d entries, want one lock and one record", len(entries))
+	unit, err := subtitlePlanBlockBytes(root)
+	_ = root.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	disk := openSubtitlePlanDisk(ctx, dir, 2*unit)
+	if disk == nil {
+		cancel()
+		t.Fatal("could not open cache")
+	}
+	t.Cleanup(func() {
+		cancel()
+		disk.wait(context.Background())
+	})
+	if p, hit, err := disk.lookupStored(t.Context(), legacy); err != nil || !hit || p != nil {
+		t.Fatalf("legacy plan = %v, hit %v, err %v", p, hit, err)
+	}
+	if p, hit, err := disk.lookupStored(t.Context(), other); err != nil || hit || p != nil {
+		t.Fatalf("legacy collision = %v, hit %v, err %v", p, hit, err)
+	}
+	if err := disk.persistVerified(t.Context(), legacy, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(subtitleDiskEntryPath(t, dir, legacy)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("compatible legacy plan consumed more space: %v", err)
+	}
+	if err := disk.persistVerified(t.Context(), other, nil); err != nil {
+		t.Fatal(err)
+	}
+	fullCount := subtitleMetrics.writeFailures[subtitleWriteQuotaFull].Load()
+	extra := subtitleFileKey{hash: testHash, fileID: 1 + max(legacy.fileID, other.fileID), size: 512}
+	if err := disk.persistVerified(t.Context(), extra, nil); !errors.Is(err, errSubtitlePlanDiskFull) {
+		t.Fatalf("save over quota returned %v", err)
+	}
+	if got := subtitleMetrics.writeFailures[subtitleWriteQuotaFull].Load(); got != fullCount+1 {
+		t.Fatalf("quota failures = %d, want %d", got, fullCount+1)
+	}
+	if err := disk.persistVerified(t.Context(), other, nil); err != nil {
+		t.Fatalf("an existing plan should remain usable at quota: %v", err)
+	}
+	if stats := disk.storageStats(); !stats.ready || stats.bytes != 2*unit || stats.legacy != 1 || stats.sharded != 1 {
+		t.Fatalf("full inventory = %+v, want one record from each layout", stats)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("compatible legacy plan was removed: %v", err)
+	}
+	cancel()
+	if !disk.wait(t.Context()) {
+		t.Fatal("writer did not stop")
+	}
+	restarted, _ := openSubtitleDiskForTest(t, dir)
+	for _, key := range []subtitleFileKey{legacy, other} {
+		if p, hit, err := restarted.lookupStored(t.Context(), key); err != nil || !hit || p != nil {
+			t.Fatalf("reopened plan = %v, hit %v, err %v", p, hit, err)
+		}
+	}
+}
+
+func TestSubtitlePlanDiskSurvivesMediaEviction(t *testing.T) {
+	hash := useDiskWarmup(t)
+	key := subtitleFileKey{hash: hash, fileID: 2, size: 1 << 20}
+	cache := warmup.DiskWarmup
+	prevOpen, prevPlayed := warmup.IsOpen, warmup.IsPlayed
+	warmup.IsOpen = func(warmup.FileKey) bool { return false }
+	warmup.IsPlayed = func(warmup.FileKey) bool { return false }
+	t.Cleanup(func() { warmup.IsOpen, warmup.IsPlayed = prevOpen, prevPlayed })
+	cache.WriteChunk(key.hash, key.fileID, make([]byte, key.size), 0)
+	waitUntil(t, "media head write", func() bool {
+		return cache.GetAvailableRange(key.hash, key.fileID) == key.size
+	})
+	disk, closeDisk := openSubtitleDiskForTest(t, warmDir)
+	if err := disk.persistVerified(t.Context(), key, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n, reason := cache.EvictFile(warmup.FileKey{Hash: key.hash, FileIdx: key.fileID}, nil); reason != "" || n == 0 {
+		t.Fatalf("media eviction = %d bytes, %q", n, reason)
+	}
+	if cache.GetAvailableRange(key.hash, key.fileID) > 0 {
+		t.Fatal("media eviction left the head")
+	}
+	closeDisk()
+	reopened, _ := openSubtitleDiskForTest(t, warmDir)
+	if p, hit, err := reopened.lookupStored(t.Context(), key); err != nil || !hit || p != nil {
+		t.Fatalf("media eviction changed the plan: %v, hit %v, err %v", p, hit, err)
 	}
 }
 
@@ -253,6 +370,9 @@ func TestSubtitlePlanDiskRejectsUnsafePaths(t *testing.T) {
 		t.Fatalf("abandoned stage still exists: %v", err)
 	}
 	entry := subtitleDiskEntryPath(t, dir, key)
+	if err := os.MkdirAll(filepath.Dir(entry), 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink(outsideFile, entry); err != nil {
 		t.Fatal(err)
 	}
@@ -277,6 +397,40 @@ func TestSubtitlePlanDiskRejectsUnsafePaths(t *testing.T) {
 	}
 	if data, err := os.ReadFile(outsideFile); err != nil || !bytes.Equal(data, outsideRecord) {
 		t.Fatalf("changed file outside cache: %q, %v", data, err)
+	}
+}
+
+func TestSubtitlePlanDiskUnsafeShardFailsInventoryButKeepsLegacy(t *testing.T) {
+	dir := t.TempDir()
+	legacy, other := legacyCollision(t)
+	createLegacySubtitlePlan(t, dir, legacy)
+	entry := subtitleDiskEntryPath(t, dir, other)
+	shard := filepath.Dir(entry)
+	if err := os.Mkdir(filepath.Dir(shard), 0700); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.Symlink(outside, shard); err != nil {
+		t.Fatal(err)
+	}
+	otherDigest, _ := subtitlePlanKeyDigest(other)
+	outsideRecord := filepath.Join(outside, filepath.Base(entry))
+	if err := os.WriteFile(outsideRecord, subtitlePlanRecord(otherDigest, nil), 0600); err != nil {
+		t.Fatal(err)
+	}
+	disk, _ := openSubtitleDiskForTest(t, dir)
+	if p, hit, err := disk.lookupStored(t.Context(), legacy); err != nil || !hit || p != nil {
+		t.Fatalf("legacy plan = %v, hit %v, err %v", p, hit, err)
+	}
+	if p, hit, err := disk.lookupStored(t.Context(), other); !errors.Is(err, errSubtitlePlanDiskUnsafePath) || hit || p != nil {
+		t.Fatalf("unsafe shard = %v, hit %v, err %v", p, hit, err)
+	}
+	if stats := disk.storageStats(); stats.ready {
+		t.Fatalf("inventory ignored the unsafe shard: %+v", stats)
+	}
+	distinct := subtitleFileKey{hash: testHash, fileID: 1 + max(legacy.fileID, other.fileID), size: 133}
+	if err := disk.persistVerified(t.Context(), distinct, nil); !errors.Is(err, errSubtitlePlanDiskUnavailable) {
+		t.Fatalf("write with incomplete inventory returned %v", err)
 	}
 }
 
@@ -359,11 +513,11 @@ func TestSubtitlePlanDiskTimeoutsWithAStalledWorker(t *testing.T) {
 		lookups := 0
 		go func() {
 			defer close(disk.done)
-			disk.work(func(_ context.Context, _ [sha256.Size]byte, _ int64) (*mkvfilter.Projection, bool) {
+			disk.work(func(_ context.Context, _ [sha256.Size]byte, _ int64) subtitlePlanDiskResult {
 				lookups++
 				started <- struct{}{}
 				<-release
-				return nil, true
+				return subtitlePlanDiskResult{hit: true}
 			})
 		}()
 		defer func() {
@@ -414,6 +568,11 @@ func TestSubtitlePlanDiskTimeoutsWithAStalledWorker(t *testing.T) {
 		start = time.Now()
 		if p, hit := disk.load(t.Context(), key); hit || p != nil || time.Since(start) != 0 {
 			t.Fatal("lookup waited for a saturated queue")
+		}
+		maintenanceCtx, cancelMaintenance := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancelMaintenance()
+		if p, hit, err := disk.lookupStored(maintenanceCtx, key); !errors.Is(err, context.DeadlineExceeded) || hit || p != nil {
+			t.Fatalf("maintenance lookup got %v, hit %v, err %v", p, hit, err)
 		}
 		cancelQueued()
 		for range cap(queued) {

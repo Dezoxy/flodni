@@ -56,6 +56,8 @@ type App struct {
 
 	// linked is the set of stub names a library symlink points at (linked_stubs.go).
 	linked linkedIndex
+
+	subtitlePlanMount atomic.Pointer[subtitleMount]
 }
 
 // authOn reports whether any credential is enforced: an api_token (controlToken) or a
