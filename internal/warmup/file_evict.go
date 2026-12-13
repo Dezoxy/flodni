@@ -1,9 +1,11 @@
 package warmup
 
 import (
+	"encoding/hex"
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -20,6 +22,10 @@ func (d *DiskWarmupCache) EvictFile(key FileKey, filling func(FileKey) bool) (in
 func (d *DiskWarmupCache) fileEviction(key FileKey, execute bool, filling func(FileKey) bool) (int64, string) {
 	if d == nil {
 		return 0, "cache_unavailable"
+	}
+	hash, err := hex.DecodeString(key.Hash)
+	if err != nil || len(hash) != 20 || hex.EncodeToString(hash) != key.Hash || key.FileIdx <= 0 {
+		return 0, "invalid_cache_key"
 	}
 	d.mu.Lock()
 	d.tailMu.Lock()
@@ -44,10 +50,15 @@ func (d *DiskWarmupCache) fileEvictionLocked(key FileKey, execute bool, filling 
 	if IsOpen(key) || IsPlayed(key) || (filling != nil && filling(key)) {
 		return e, 0, "file_protected"
 	}
+	root, err := os.OpenRoot(d.dir)
+	if err != nil {
+		return e, 0, "cache_unavailable"
+	}
+	defer func() { _ = root.Close() }()
 	paths := [2]string{head, tail}
 	var info [2]os.FileInfo
 	for i, path := range paths {
-		entry, err := os.Lstat(path)
+		entry, err := root.Lstat(filepath.Base(path))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -68,11 +79,15 @@ func (d *DiskWarmupCache) fileEvictionLocked(key FileKey, execute bool, filling 
 		}
 		if execute {
 			d.closeHandle(path)
-			if !removed(path) {
+			name := filepath.Base(path)
+			if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				logf.Warn("cache window eviction failed", "file", name, "err", err)
 				reason = "cache_window_remove_failed"
 				continue
 			}
-			removeFile(path + coverSuffix)
+			if err := root.Remove(name + coverSuffix); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				logf.Warn("cache coverage eviction failed", "file", name, "err", err)
+			}
 			d.sizeCache.Delete(path)
 			d.tailCoverage.Delete(path)
 			d.debit(path)
