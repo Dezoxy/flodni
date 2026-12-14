@@ -169,6 +169,27 @@ func TestPrepareSubtitlePlansOnAddPanelRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSubtitlePlanMaintenanceRequiresFileOptIn(t *testing.T) {
+	handler, path, _ := controlAPIServer(t, "", "")
+	const enabled = `{"subtitle_plan_maintenance":true}`
+	if code, _ := doControl(handler, "/api/config", enabled, ""); code != http.StatusForbidden {
+		t.Fatalf("enabling maintenance via the panel returned %d", code)
+	}
+	if err := os.WriteFile(path, []byte(enabled), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Both an older client and a panel echoing the pre-restart value must
+	// retain the choice the operator just made in the configuration file.
+	for _, post := range []string{`{"subtitle_plan_maintenance":false}`, `{}`, enabled} {
+		if code, _ := doControl(handler, "/api/config", post, ""); code != http.StatusOK {
+			t.Fatalf("preserving the startup setting returned %d", code)
+		}
+		if !loadCfg(t).SubtitlePlanMaintenance {
+			t.Fatalf("save of %s dropped the file opt-in", post)
+		}
+	}
+}
+
 // Use a real stub size. Only the headers are needed to plan the view, so a
 // size-declared Void represents the remaining bytes without allocating them.
 func subtitleLayerMedia(t *testing.T) (data []byte, size, trackOffset int64) {

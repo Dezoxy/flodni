@@ -75,7 +75,10 @@ func parseStoredFiles(data string) []*state.TorrentFileStat {
 
 func GetTorrentDB(hash metainfo.Hash) *Torrent {
 	// V271: O(1) direct lookup instead of loading all torrents
-	db := settings.GetTorrent(hash)
+	return torrentFromStoredRecord(settings.GetTorrent(hash))
+}
+
+func torrentFromStoredRecord(db *settings.TorrentDB) *Torrent {
 	if db == nil {
 		return nil
 	}

@@ -203,6 +203,9 @@ func checkHardwareSupport() {
 }
 
 func Run() {
+	if len(os.Args) > 1 && os.Args[1] == "subtitle-plans" {
+		os.Exit(subtitlePassMain(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, callSubtitlePass))
+	}
 	app = newApp()
 
 	// `flodni healthcheck` is the container health probe: before anything else
@@ -844,6 +847,8 @@ func Run() {
 	defer stopSubtitleMount(rootData.subtitleMount)
 	app.subtitlePlanMount.Store(rootData.subtitleMount)
 	defer app.subtitlePlanMount.Store(nil)
+	app.openSubtitlePass(gc(), rootData.subtitleMount, source, GetStateDir())
+	defer app.closeSubtitlePass()
 
 	go func() {
 		if err := controlSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -880,6 +885,7 @@ func Run() {
 			// Stop the managers explicitly: os.Exit bypasses defer statements.
 			stopBackground: func() {
 				backgroundStopOnce.Do(func() { close(backgroundStopChan) })
+				app.closeSubtitlePass()
 				if globalRateLimiter != nil {
 					globalRateLimiter.Stop()
 				}
@@ -912,6 +918,7 @@ func Run() {
 	server, err = fs.Mount(mount, rootData, fuseOptions(gc()))
 	if err != nil {
 		logger.Error("FUSE mount failed", "err", err)
+		app.closeSubtitlePass()
 		stopSubtitleMount(rootData.subtitleMount)
 		os.Exit(1)
 	}
@@ -926,6 +933,42 @@ func Run() {
 	server.Wait()
 	if deferToShutdown() {
 		select {} // the shutdown goroutine exits with the right code by its deadline
+	}
+}
+
+// Opening the checkpoint never starts work. A missing cache or an unreadable
+// checkpoint disables maintenance without keeping the filesystem from mounting.
+func (a *App) openSubtitlePass(cfg *config.Config, mount *subtitleMount, source, dir string) {
+	if !cfg.SubtitlePlanMaintenance {
+		return
+	}
+	if mount == nil || mount.disk == nil || source == "" || dir == "" {
+		logger.Warn("[Subtitles] Maintenance requires a source, state and persistent plans")
+		return
+	}
+	pass, err := newSubtitlePass(mount, source, dir)
+	if err != nil {
+		logger.Warn("[Subtitles] Maintenance checkpoint unavailable")
+		return
+	}
+	socket, err := startSubtitlePassSocket(dir, pass)
+	if err != nil {
+		if err := pass.Close(); err != nil {
+			logger.Warn("[Subtitles] Could not close maintenance checkpoint")
+		}
+		logger.Warn("[Subtitles] Local maintenance socket unavailable")
+		return
+	}
+	pass.socket = socket
+	a.subtitlePass.Store(pass)
+}
+
+func (a *App) closeSubtitlePass() {
+	if pass := a.subtitlePass.Load(); pass != nil {
+		err := pass.Close()
+		if a.subtitlePass.CompareAndSwap(pass, nil) && err != nil {
+			logger.Warn("[Subtitles] Could not close local maintenance")
+		}
 	}
 }
 

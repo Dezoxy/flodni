@@ -129,6 +129,7 @@ func TestHandlePrometheus(t *testing.T) {
 		"flodni_virtual_mkv_first_read_seconds", "flodni_subtitle_prepare_seconds", "flodni_subtitle_prepare_retries_total",
 		"flodni_subtitle_plan_cache_lookups_total", "flodni_subtitle_plan_cache_write_failures_total", "flodni_subtitle_verified_fetch_bytes_total",
 		"flodni_subtitle_plan_cache_bytes", "flodni_subtitle_plan_cache_quota_bytes", "flodni_subtitle_plan_cache_inventory_ready", "flodni_subtitle_plan_cache_records",
+		"flodni_subtitle_pass_state", "flodni_subtitle_pass_files", "flodni_subtitle_pass_ready", "flodni_subtitle_pass_network_bytes",
 		"flodni_unconfirmed_read_bytes_total", "flodni_unconfirmed_read_sessions_total",
 		"flodni_unconfirmed_read_refused_reads_total", "flodni_unconfirmed_read_holds_total",
 		"flodni_unconfirmed_read_confirmed_after_refusal_total",

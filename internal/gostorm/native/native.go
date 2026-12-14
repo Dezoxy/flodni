@@ -132,11 +132,23 @@ func (c *NativeClient) WakeStoredForProbe(ctx context.Context, hash string) erro
 	return c.wakeStored(ctx, hash, nil)
 }
 
+// WakeStoredForSubtitlePass activates only the stored torrent. A maintenance
+// wake is not playback or swarm reachability evidence.
+func (c *NativeClient) WakeStoredForSubtitlePass(ctx context.Context, hash string) error {
+	return c.wakeStoredUsing(ctx, hash, nil, func(hash string) (*torr.Torrent, error) {
+		return torr.LoadStoredForSubtitlePass(ctx, hash)
+	})
+}
+
 func (c *NativeClient) wakeStored(ctx context.Context, hash string, report func(Outcome)) error {
+	return c.wakeStoredUsing(ctx, hash, report, torr.LoadStored)
+}
+
+func (c *NativeClient) wakeStoredUsing(ctx context.Context, hash string, report func(Outcome), load func(string) (*torr.Torrent, error)) error {
 	if !reHexHash.MatchString(hash) {
 		return fmt.Errorf("%w: malformed hash", ErrNotStored)
 	}
-	return c.wake(ctx, storedMagnet(strings.ToLower(hash)), report)
+	return c.wakeUsing(ctx, storedMagnet(strings.ToLower(hash)), report, load)
 }
 
 // Wake triggers the start of a torrent (Ghost -> Active) entirely in-memory
@@ -151,6 +163,10 @@ func (c *NativeClient) Wake(ctx context.Context, magnetUrl string, fileIdx int) 
 }
 
 func (c *NativeClient) wake(ctx context.Context, magnetUrl string, report func(Outcome)) error {
+	return c.wakeUsing(ctx, magnetUrl, report, torr.LoadStored)
+}
+
+func (c *NativeClient) wakeUsing(ctx context.Context, magnetUrl string, report func(Outcome), load func(string) (*torr.Torrent, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -199,7 +215,7 @@ func (c *NativeClient) wake(ctx context.Context, magnetUrl string, report func(O
 	if t == nil {
 		// Start the torrent from its stored record, never from the link.
 		var err error
-		t, err = torr.LoadStored(hash)
+		t, err = load(hash)
 		if err != nil {
 			if errors.Is(err, ErrNotStored) || errors.Is(err, ErrEngineNotReady) {
 				return err

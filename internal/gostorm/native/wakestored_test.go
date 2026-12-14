@@ -49,6 +49,32 @@ func TestWakeStoredForProbeRefusesUnstoredOrMalformedHash(t *testing.T) {
 	}
 }
 
+func TestWakeStoredForSubtitlePassDoesNotReportReachability(t *testing.T) {
+	engineFixture(t)
+	c := NewNativeClient()
+	previous := ReachabilityOutcome
+	t.Cleanup(func() { ReachabilityOutcome = previous })
+	ReachabilityOutcome = func(o Outcome) { t.Fatalf("maintenance wake reported %+v", o) }
+	const hash = "0123456789abcdef0123456789abcdef01234567"
+	if err := c.WakeStoredForSubtitlePass(t.Context(), hash); !errors.Is(err, ErrNotStored) {
+		t.Fatalf("missing stored release: %v", err)
+	}
+	if _, ok := c.activeHashes.Load(hash); ok {
+		t.Fatal("a refused wake left the hash marked active")
+	}
+}
+
+func TestWakeStoredForSubtitlePassPreservesLifecycleBusy(t *testing.T) {
+	c := NewNativeClient()
+	const hash = "0123456789abcdef0123456789abcdef01234567"
+	err := c.wakeStoredUsing(t.Context(), hash, nil, func(string) (*torr.Torrent, error) {
+		return nil, torr.ErrTorrentLifecycleBusy
+	})
+	if !errors.Is(err, torr.ErrTorrentLifecycleBusy) || len(c.wakeSemaphore) != 0 {
+		t.Fatalf("refused wake returned %v with %d active permits", err, len(c.wakeSemaphore))
+	}
+}
+
 // engineFixture starts an engine-less BTServer on a temporary state database, so a
 // wake reaches the real torr.LoadStored and its record lookup.
 func engineFixture(t *testing.T) {

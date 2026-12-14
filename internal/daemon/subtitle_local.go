@@ -82,19 +82,9 @@ func (r *subtitleLocalReader) plan() (*mkvfilter.Projection, error) {
 }
 
 func (r *subtitleLocalReader) ReadAt(p []byte, off int64) (int, error) {
-	if err := r.ctx.Err(); err != nil {
+	if err := r.admitRead(p, off); err != nil || len(p) == 0 {
 		return 0, err
 	}
-	if off < 0 || off > r.key.size-int64(len(p)) {
-		return 0, io.ErrUnexpectedEOF
-	}
-	if len(p) == 0 {
-		return 0, nil
-	}
-	if int64(len(p)) > subtitleLocalReadLimit-r.readBytes {
-		return 0, errSubtitleLocalBudget
-	}
-	r.readBytes += int64(len(p))
 	if r.resident != nil && r.resident(r.key.hash, r.key.fileID, r.key.size, off, p) {
 		if err := r.ctx.Err(); err != nil {
 			clear(p)
@@ -102,6 +92,24 @@ func (r *subtitleLocalReader) ReadAt(p []byte, off int64) (int, error) {
 		}
 		return len(p), nil
 	}
+	return r.readStored(p, off)
+}
+
+func (r *subtitleLocalReader) admitRead(p []byte, off int64) error {
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	if off < 0 || off > r.key.size-int64(len(p)) {
+		return io.ErrUnexpectedEOF
+	}
+	if int64(len(p)) > subtitleLocalReadLimit-r.readBytes {
+		return errSubtitleLocalBudget
+	}
+	r.readBytes += int64(len(p))
+	return nil
+}
+
+func (r *subtitleLocalReader) readStored(p []byte, off int64) (int, error) {
 	if r.candidate == nil {
 		return 0, torr.ErrStoredPieceUnavailable
 	}

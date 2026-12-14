@@ -38,8 +38,10 @@ const (
 // It is local to one preparation and must have only one caller at a time.
 // The reader keeps at most one independently verified piece in memory.
 type StoredV1File struct {
+	hash       metainfo.Hash
 	files      []fileExtent // metainfo order, which determines the piece layout
 	target     fileExtent
+	targetPath string
 	totalBytes int64
 	pieceLen   int64
 	hashes     []byte
@@ -104,7 +106,7 @@ func newStoredV1File(ctx context.Context, hash metainfo.Hash, fileID int, size i
 		return nil, ErrStoredPieceUnavailable
 	}
 	layout := &StoredV1File{
-		files: make([]fileExtent, len(files)), pieceLen: info.PieceLength,
+		hash: hash, files: make([]fileExtent, len(files)), pieceLen: info.PieceLength,
 		hashes: info.Pieces, cachedIndex: -1,
 	}
 	paths := make([]string, len(files))
@@ -158,6 +160,7 @@ func newStoredV1File(ctx context.Context, hash metainfo.Hash, fileID int, size i
 		layout.files[index].id = recorded.Id
 		if recorded.Id == fileID {
 			layout.target = layout.files[index]
+			layout.targetPath = paths[index]
 		}
 	}
 	if layout.target.length != size {
