@@ -145,7 +145,10 @@ type Config struct {
 	GID                     uint32        `json:"-"`
 
 	// --- Disk Warmup ---
-	DiskWarmupQuotaGB int64 `json:"disk_warmup_quota_gb"` // Total SSD quota for warmup cache (default: 32)
+	DiskWarmupQuotaGB int64 `json:"disk_warmup_quota_gb"` // rolling media allowance in GiB
+	// CacheVolumeQuotaGiB limits growth on a dedicated cache filesystem.
+	// Zero disables the additional check. Only the config file can set it.
+	CacheVolumeQuotaGiB int64 `json:"cache_volume_quota_gib"`
 	// WarmupDir turns the warmup into an index cache (Dezoxy fork): set, the head and
 	// tail copies live there whether or not GoStorm stores pieces on disk (UseDisk),
 	// tail coverage survives restarts, and the head is capped at WarmupHeadSizeMB

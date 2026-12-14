@@ -56,7 +56,7 @@ func TestWakeStoredForSubtitlePassDoesNotReportReachability(t *testing.T) {
 	t.Cleanup(func() { ReachabilityOutcome = previous })
 	ReachabilityOutcome = func(o Outcome) { t.Fatalf("maintenance wake reported %+v", o) }
 	const hash = "0123456789abcdef0123456789abcdef01234567"
-	if err := c.WakeStoredForSubtitlePass(t.Context(), hash); !errors.Is(err, ErrNotStored) {
+	if created, err := c.WakeStoredForSubtitlePass(t.Context(), hash); created != nil || !errors.Is(err, ErrNotStored) {
 		t.Fatalf("missing stored release: %v", err)
 	}
 	if _, ok := c.activeHashes.Load(hash); ok {

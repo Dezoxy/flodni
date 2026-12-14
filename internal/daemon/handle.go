@@ -131,6 +131,12 @@ func oldestFuseRead(now time.Time) time.Duration {
 	return oldest
 }
 
+func subtitlePassReadInFlight() bool {
+	active := false
+	fuseReadsInFlight.Range(func(_, _ any) bool { active = true; return false })
+	return active
+}
+
 // Read deadlines distinguish known playback from likely scans. A slot or an
 // open pump alone is not playback evidence: a scan can also have one.
 func (h *MkvHandle) readBudget(scanRetryGuarded bool) time.Duration {
@@ -148,6 +154,11 @@ func (h *MkvHandle) readBudget(scanRetryGuarded bool) time.Duration {
 // Read applies the mount's subtitle view only to the assembled FUSE output. Both normal
 // and repaired reads write into dest, which is independent of every underlying cache.
 func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (result fuse.ReadResult, errno syscall.Errno) {
+	if len(dest) > 0 && off >= 0 && off < h.size {
+		if activity := beginSubtitlePassForeground(); activity != nil {
+			defer activity.leave()
+		}
+	}
 	started := time.Now()
 	isSubtitleRead, metadataTimeout := false, false
 	if v := h.subtitleView; v != nil && len(dest) > 0 && off >= 0 && off < h.size && !v.firstReadStarted.Load() && v.firstReadStarted.CompareAndSwap(false, true) {
@@ -516,6 +527,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		}
 		// The pump follows the primary: a probe's seek has nothing of it to interrupt.
 		if !probe && (ps == nil || !ps.interruptPending.Swap(true)) {
+			noteSubtitlePassSeek()
 			seekReader.Interrupt()
 			torrstor.ResetShield()
 			h.state.Store(stateStreaming)

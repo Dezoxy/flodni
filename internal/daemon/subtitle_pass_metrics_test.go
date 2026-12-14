@@ -14,6 +14,12 @@ func TestSubtitlePassReportsBoundedMetrics(t *testing.T) {
 	s := subtitlePassStatus{
 		ID: private, State: "paused", Reason: "playback", Phase: "bounded-fetch", Cursor: 4,
 		Limit: 700, Charged: 200, Observed: 210, Spent: 250, Unknown: 1,
+		auditLosses: 6,
+		Sweep:       1, Scheduling: subtitlePassSchedulingStatus{
+			Waiting: "playback", Waits: map[string]int64{"import": 5, private: 12345},
+			WaitMS:      map[string]int64{"live_limit": 2350, private: 12345},
+			Activations: 4, Existing: 3, Timeouts: 2, SourceDeferred: 1,
+		},
 		ByKind: map[string]subtitlePassKindStatus{
 			"movies": {Total: 7, Checked: 4, Ready: 3, Outcomes: map[string]int{"local": 2, private: 9}},
 			"tv":     {Total: 2, Outcomes: map[string]int{"cached": 1}},
@@ -33,6 +39,9 @@ func TestSubtitlePassReportsBoundedMetrics(t *testing.T) {
 		`results{kind="tv",outcome="cached"} 1`, `results{kind="movies",outcome="local"} 2`,
 		`network_bytes{account="reserved"} 200`, `network_bytes{account="observed"} 210`,
 		`network_bytes{account="spent"} 250`, "unknown_measurements 1",
+		"sweep 1", `waiting{reason="playback"} 1`, `waits_total{reason="import"} 5`,
+		`wait_seconds_total{reason="live_limit"} 2.35`, "activations_total 4", "existing_total 3",
+		"timeouts_total 2", "source_deferrals_total 1", "audit_losses_total 6",
 	} {
 		if !strings.Contains(out, "flodni_subtitle_pass_"+line+"\n") {
 			t.Errorf("missing sample: %s", line)

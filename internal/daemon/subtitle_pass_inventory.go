@@ -31,14 +31,21 @@ type subtitlePassCensus struct {
 
 // inventorySubtitlePass keeps exact physical paths in memory. An alias belongs
 // to the library of its lexicographically first filed path.
-func inventorySubtitlePass(ctx context.Context, source string, perKind int, priority [][32]byte) ([]subtitlePassItem, subtitlePassCensus, error) {
+func inventorySubtitlePass(ctx context.Context, source string, perKind int, priority [][32]byte, progress func() error) ([]subtitlePassItem, subtitlePassCensus, error) {
 	var census subtitlePassCensus
 	if perKind < 0 || perKind > subtitlePassItemLimit || len(priority) > subtitlePassItemLimit {
 		return nil, census, errSubtitlePassInventory
 	}
 	items := make(map[[32]byte]subtitlePassItem)
 	pathBytes := 0
-	err := library.WalkSubtitleStubs(ctx, source, func(stub library.SubtitleStub) error {
+	var walkErr error
+	if progress == nil {
+		progress = ctx.Err
+	}
+	err := library.WalkSubtitleStubs(ctx, source, func() error {
+		walkErr = progress()
+		return walkErr
+	}, func(stub library.SubtitleStub) error {
 		switch stub.Kind {
 		case "movies":
 			census.Movies++
@@ -74,19 +81,28 @@ func inventorySubtitlePass(ctx context.Context, source string, perKind int, prio
 		if ctx.Err() != nil {
 			return nil, census, ctx.Err()
 		}
+		if walkErr != nil {
+			return nil, census, walkErr
+		}
 		// Directory errors can contain private paths. Expose a bounded class.
 		return nil, census, errSubtitlePassInventory
 	}
 
 	selected := make([]subtitlePassItem, 0, len(items))
 	for _, item := range items {
+		if err := progress(); err != nil {
+			return nil, census, err
+		}
 		selected = append(selected, item)
 	}
 	if perKind > 0 {
-		selected = selectSubtitlePilot(selected, perKind, priority)
+		selected, err = selectSubtitlePilot(selected, perKind, priority, progress)
+		if err != nil {
+			return nil, census, err
+		}
 	}
 
-	sort.Slice(selected, func(i, j int) bool {
+	err = sortSubtitlePassItems(selected, progress, func(i, j int) bool {
 		a, b := selected[i], selected[j]
 		if a.key.hash != b.key.hash {
 			return a.key.hash < b.key.hash
@@ -96,17 +112,23 @@ func inventorySubtitlePass(ctx context.Context, source string, perKind int, prio
 		}
 		return bytes.Compare(a.digest[:], b.digest[:]) < 0
 	})
+	if err != nil {
+		return nil, census, err
+	}
 	return selected, census, nil
 }
 
-func selectSubtitlePilot(items []subtitlePassItem, perKind int, priority [][32]byte) []subtitlePassItem {
+func selectSubtitlePilot(items []subtitlePassItem, perKind int, priority [][32]byte, progress func() error) ([]subtitlePassItem, error) {
 	ranks := make(map[[32]byte]int, len(priority))
 	for i, digest := range priority {
+		if err := progress(); err != nil {
+			return nil, err
+		}
 		if _, ok := ranks[digest]; !ok {
 			ranks[digest] = i
 		}
 	}
-	sort.Slice(items, func(i, j int) bool {
+	err := sortSubtitlePassItems(items, progress, func(i, j int) bool {
 		a, aPriority := ranks[items[i].digest]
 		b, bPriority := ranks[items[j].digest]
 		if aPriority != bPriority {
@@ -117,9 +139,15 @@ func selectSubtitlePilot(items []subtitlePassItem, perKind int, priority [][32]b
 		}
 		return bytes.Compare(items[i].digest[:], items[j].digest[:]) < 0
 	})
+	if err != nil {
+		return nil, err
+	}
 	selected := items[:0]
 	count := make(map[string]int, 2)
 	for _, item := range items {
+		if err := progress(); err != nil {
+			return nil, err
+		}
 		if count[item.kind] >= perKind {
 			continue
 		}
@@ -127,5 +155,26 @@ func selectSubtitlePilot(items []subtitlePassItem, perKind int, priority [][32]b
 		selected = append(selected, item)
 	}
 	clear(items[len(selected):])
-	return selected
+	return selected, nil
+}
+
+// Keep the current sort across a scheduling yield. Once canceled, Go's sort
+// still finishes its bounded in-memory comparisons without calling progress.
+func sortSubtitlePassItems(items []subtitlePassItem, progress func() error, less func(int, int) bool) error {
+	if err := progress(); err != nil {
+		return err
+	}
+	var stopped error
+	comparisons := 0
+	sort.Slice(items, func(i, j int) bool {
+		comparisons++
+		if stopped == nil && comparisons%512 == 0 {
+			stopped = progress()
+		}
+		return less(i, j)
+	})
+	if stopped != nil {
+		return stopped
+	}
+	return progress()
 }

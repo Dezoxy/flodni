@@ -25,6 +25,19 @@ func headHasHoles(path string) (bool, error) {
 		return false, err
 	}
 	defer func() { _ = f.Close() }()
+	return fileHasHoles(f)
+}
+
+func rootHeadHasHoles(root *os.Root, name string) (bool, error) {
+	f, err := openCacheLeaf(root, name, os.O_RDONLY, 0)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+	return fileHasHoles(f)
+}
+
+func fileHasHoles(f *os.File) (bool, error) {
 	fi, err := f.Stat()
 	if err != nil {
 		return false, err

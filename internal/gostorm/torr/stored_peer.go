@@ -120,6 +120,9 @@ func (t *Torrent) matchesStoredPeerFile(live *torrent.Torrent, file *StoredV1Fil
 	return matched
 }
 
+// Generation is the close signal of the source's exact engine generation.
+func (s *StoredV1Peer) Generation() <-chan struct{} { return s.live.Closed() }
+
 func (s *StoredV1Peer) closed() bool {
 	select {
 	case <-s.live.Closed():

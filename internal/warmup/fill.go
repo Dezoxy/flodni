@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"time"
 
@@ -150,6 +151,9 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		return res, nil
 	}
 
+	if d.allocation != nil && !d.allocation.Snapshot().Available {
+		return res, ErrCacheDir
+	}
 	if err := unix.Access(d.dir, unix.W_OK); err != nil {
 		return res, fmt.Errorf("%w: %v", ErrCacheDir, err)
 	}
@@ -231,6 +235,18 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	if stopped() {
 		return res, ErrStopped
 	}
+	held := d.allocation != nil && req.Policy == EvictNeverPlayed
+	peak := fillAllocationPeak(headTarget, tailLen, held, rolling)
+	if !d.allocation.canFitMedia(peak) {
+		return res, ErrNoRoom
+	}
+	if held && !rolling && !req.RoomOnly {
+		finish, ok := d.allocation.reserve(peak, true)
+		if !ok {
+			return res, ErrNoRoom
+		}
+		defer finish(false)
+	}
 	if err := roomCheck(req.RoomOnly || catchup); err != nil {
 		return res, err
 	}
@@ -239,11 +255,14 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	}
 
 	write := d.writeWindow
+	if held {
+		write = d.writeWindowReserved
+	}
 	var writeErr error
 	if catchup {
 		write = func(path string, ch *cachedHandle, data []byte, off int64, spans []tailSpan) (*cachedHandle, int, error) {
 			var n int
-			ch, n, writeErr = d.stageFillWrite(path, ch, data, off, spans)
+			ch, n, writeErr = d.stageFillWrite(path, ch, data, off, spans, held)
 			return ch, n, writeErr
 		}
 	}
@@ -318,13 +337,26 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	// Keep the old files until both windows can be served without the swarm.
 	if rolling {
 		tailBefore, _ = d.tailCoverage.Load(tpath)
-		scratch, err := os.CreateTemp(d.indexDir, fillStagePrefix+"*")
+		if headTarget > math.MaxInt64-tailLen {
+			return res, ErrNoRoom
+		}
+		finish, ok := d.allocation.reserve(peak, true)
+		if !ok {
+			return res, ErrNoRoom
+		}
+		scratch, scratchPath, err := d.createStage()
 		if err != nil {
+			finish(true)
 			return res, err
 		}
-		defer func() { _ = scratch.Close() }()
+		defer func() {
+			_ = scratch.Close()
+			// The lease includes final windows and the most recent sidecar.
+			// Keep it pending until the filesystem's delayed writes settle.
+			finish(false)
+		}()
 		// Keep only the descriptor so cancellation and a crash both free the space.
-		if err := os.Remove(scratch.Name()); err != nil {
+		if err := d.removeCacheFile(scratchPath); err != nil {
 			return res, err
 		}
 		get, err = stageRollingWindows(scratch, buf, get, headHave, headTarget, tailStart, d.tailGaps(tpath, tailLen))
@@ -366,7 +398,7 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 			d.tailMu.Unlock()
 			continue // re-read the remaining range after a concurrent write
 		}
-		d.writeHeadWith(hpath, size, buf[:n], write)
+		d.writeHeadWith(hpath, size, buf[:n], write, held)
 		d.tailMu.Unlock()
 		if writeErr != nil {
 			return res, writeErr
@@ -419,7 +451,7 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 			return res, ErrEvicted
 		}
 		if !ok || !val.(*tailRange).covers(rel, rel+n) {
-			d.writeTailWith(hash, id, buf[:n], tailStart+rel, req.FileSize, write)
+			d.writeTailWith(hash, id, buf[:n], tailStart+rel, req.FileSize, write, held)
 		}
 		d.tailMu.Unlock()
 		if writeErr != nil {
@@ -481,7 +513,17 @@ func stageRollingWindows(f *os.File, buf []byte, fetch func(int64, int64) error,
 // A windowWriter runs under tailMu and returns the handle that owns the written bytes.
 type windowWriter func(path string, ch *cachedHandle, data []byte, off int64, spans []tailSpan) (*cachedHandle, int, error)
 
-func (d *DiskWarmupCache) writeWindow(path string, ch *cachedHandle, data []byte, off int64, _ []tailSpan) (*cachedHandle, int, error) {
+func (d *DiskWarmupCache) writeWindow(path string, ch *cachedHandle, data []byte, off int64, spans []tailSpan) (*cachedHandle, int, error) {
+	finish, ok := d.allocation.reserve(int64(len(data))+tailPage-1, true)
+	if !ok {
+		return ch, 0, ErrNoRoom
+	}
+	ch, n, err := d.writeWindowReserved(path, ch, data, off, spans)
+	finish(n == 0 && err == nil)
+	return ch, n, err
+}
+
+func (d *DiskWarmupCache) writeWindowReserved(path string, ch *cachedHandle, data []byte, off int64, _ []tailSpan) (*cachedHandle, int, error) {
 	n, err := ch.f.WriteAt(data, off)
 	if n > 0 {
 		d.markAllocationPending(path)
@@ -501,7 +543,7 @@ func (d *DiskWarmupCache) markAllocationPending(path string) {
 // commit. A quota walk can record the pre-writeback block count, so paths remain pending
 // even when that walk replaces the ledger.
 func (d *DiskWarmupCache) refreshAllocation(path string) error {
-	f, err := os.Open(path)
+	f, err := d.openCacheFile(path, os.O_RDONLY, 0)
 	if os.IsNotExist(err) {
 		d.debit(path)
 		return nil
@@ -539,7 +581,7 @@ func (d *DiskWarmupCache) settleAllocations(limit int) error {
 // stageFillWrite keeps the live inode and its coverage intact until a synced sibling
 // file proves that its allocation fits. Filesystem metadata and delayed allocation can
 // make the actual block count differ from the admission estimate.
-func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []byte, off int64, spans []tailSpan) (*cachedHandle, int, error) {
+func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []byte, off int64, spans []tailSpan, held bool) (*cachedHandle, int, error) {
 	if err := d.settleAllocations(len(d.pendingAlloc)); err != nil {
 		return ch, 0, err
 	}
@@ -553,7 +595,7 @@ func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []b
 	committed := false
 	if fi.Size() == 0 {
 		defer func() {
-			if !committed && removed(path) {
+			if !committed && d.removed(path) {
 				d.closeHandle(path)
 				extra := d.fillAllocExtra[path]
 				d.debit(path)
@@ -566,16 +608,26 @@ func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []b
 		}()
 	}
 
-	stage, err := os.CreateTemp(d.indexDir, fillStagePrefix+"*")
+	// A replacement coexists with the old window and any rolling scratch.
+	// Charge the complete possible sibling, including alignment overhead.
+	peak := max(fi.Size(), FileSize, TailWarmupSize+tailPage-1)
+	finish, ok := d.allocation.reserveMedia(peak, held)
+	if !ok {
+		return ch, 0, ErrNoRoom
+	}
+	stage, name, err := d.createStage()
 	if err != nil {
+		finish(true)
 		return ch, 0, err
 	}
-	name := stage.Name()
 	defer func() {
 		if stage != nil {
-			_ = stage.Close()
-			_ = os.Remove(name)
+			closeErr := stage.Close()
+			removeErr := d.removeCacheFile(name)
+			finish(closeErr == nil && removeErr == nil)
+			return
 		}
+		finish(true) // the published stage was synced before rename
 	}()
 
 	// Write ranges in offset order so the allocator can merge adjacent writes.
@@ -624,7 +676,7 @@ func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []b
 		}
 		return ch, 0, ErrNoRoom
 	}
-	if err := os.Rename(name, path); err != nil {
+	if err := d.renameCacheFile(name, path); err != nil {
 		return ch, 0, err
 	}
 

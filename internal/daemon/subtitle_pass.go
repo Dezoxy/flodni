@@ -51,58 +51,66 @@ type subtitlePassKindStatus struct {
 }
 
 type subtitlePassStatus struct {
-	ID        string                            `json:"id,omitempty"`
-	Phase     string                            `json:"phase,omitempty"`
-	State     string                            `json:"state"`
-	Reason    string                            `json:"reason,omitempty"`
-	Census    subtitlePassCensus                `json:"census"`
-	PerKind   int                               `json:"per_kind"`
-	Total     int                               `json:"total"`
-	Cursor    int                               `json:"cursor"`
-	Checked   int                               `json:"checked"`
-	Ready     int                               `json:"ready"`
-	Tries     int                               `json:"tries"`
-	ByKind    map[string]subtitlePassKindStatus `json:"by_kind"`
-	Limit     int64                             `json:"limit"`
-	Charged   int64                             `json:"charged"`
-	Observed  int64                             `json:"observed"`
-	Spent     int64                             `json:"spent"`
-	Unknown   int64                             `json:"unknown"`
-	InFlight  bool                              `json:"in_flight"`
-	LocalDone bool                              `json:"local_done"`
+	ID          string                            `json:"id,omitempty"`
+	Phase       string                            `json:"phase,omitempty"`
+	State       string                            `json:"state"`
+	Reason      string                            `json:"reason,omitempty"`
+	Census      subtitlePassCensus                `json:"census"`
+	PerKind     int                               `json:"per_kind"`
+	Total       int                               `json:"total"`
+	Cursor      int                               `json:"cursor"`
+	Sweep       int                               `json:"sweep"`
+	Checked     int                               `json:"checked"`
+	Ready       int                               `json:"ready"`
+	Tries       int                               `json:"tries"`
+	ByKind      map[string]subtitlePassKindStatus `json:"by_kind"`
+	Limit       int64                             `json:"limit"`
+	Charged     int64                             `json:"charged"`
+	Observed    int64                             `json:"observed"`
+	Spent       int64                             `json:"spent"`
+	Unknown     int64                             `json:"unknown"`
+	InFlight    bool                              `json:"in_flight"`
+	LocalDone   bool                              `json:"local_done"`
+	Scheduling  subtitlePassSchedulingStatus      `json:"scheduling"`
+	auditLosses int64
 }
 
 type subtitlePassDeps struct {
-	inventory func(context.Context, string, int, [][32]byte) ([]subtitlePassItem, subtitlePassCensus, error)
-	matches   func(string, string, string, int, int64) bool
-	lookup    func(context.Context, subtitleFileKey) (*mkvfilter.Projection, bool, error)
-	local     func(context.Context, subtitleFileKey, *warmup.DiskWarmupCache) (*mkvfilter.Projection, error)
-	peers     func(context.Context, subtitleFileKey, *warmup.DiskWarmupCache, func(int64) error) (*mkvfilter.Projection, int64, bool, error)
-	persist   func(context.Context, subtitleFileKey, *mkvfilter.Projection, func(context.Context) error) error
-	policy    func(string) context.Context
-	current   func() bool
-	busy      func() bool
+	inventory    func(context.Context, string, int, [][32]byte, func() error) ([]subtitlePassItem, subtitlePassCensus, error)
+	matches      func(string, string, string, int, int64) bool
+	lookup       func(context.Context, subtitleFileKey) (*mkvfilter.Projection, bool, error)
+	local        func(context.Context, subtitleFileKey, *warmup.DiskWarmupCache) (*mkvfilter.Projection, error)
+	peers        func(context.Context, subtitleFileKey, *warmup.DiskWarmupCache, subtitlePeerPassControls) (*mkvfilter.Projection, subtitlePeerAttempt, error)
+	persist      func(context.Context, subtitleFileKey, *mkvfilter.Projection, func(context.Context) error) error
+	policy       func(string) context.Context
+	current      func() bool
+	busy         func() bool
+	warmBusy     func() bool
+	storageReady func() bool
+	live         func(string) bool
 }
 
 // subtitlePass has a single worker. The lock protects command transitions and
 // a small public summary. Inventory, storage and reader work run outside it.
 type subtitlePass struct {
-	mu        sync.Mutex
-	mount     *subtitleMount
-	source    string
-	store     *subtitlePassStore
-	socket    *subtitlePassSocket // installed before the pass is published
-	deps      subtitlePassDeps
-	head      subtitlePassHead
-	rows      []subtitlePassRow
-	items     map[[32]byte]subtitlePassItem
-	checked   []bool
-	counts    map[string]subtitlePassKindStatus
-	active    *subtitlePassJob
-	failure   string // failed to publish a new snapshot or checkpoint
-	closed    bool
-	closeOnce sync.Once
-	closeErr  error
+	mu          sync.Mutex
+	mount       *subtitleMount
+	source      string
+	store       *subtitlePassStore
+	socket      *subtitlePassSocket // installed before the pass is published
+	deps        subtitlePassDeps
+	schedule    *subtitlePassSchedule
+	head        subtitlePassHead
+	rows        []subtitlePassRow
+	items       map[[32]byte]subtitlePassItem
+	checked     []bool
+	auditLosses int64
+	counts      map[string]subtitlePassKindStatus
+	active      *subtitlePassJob
+	failure     string // failed to publish a new snapshot or checkpoint
+	closed      bool
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 type subtitlePassJob struct {
@@ -125,7 +133,7 @@ func newSubtitlePass(mount *subtitleMount, source, dir string) (*subtitlePass, e
 	if mount == nil || mount.disk == nil || source == "" || dir == "" {
 		return nil, errSubtitlePassUnavailable
 	}
-	return openSubtitlePass(mount, source, dir, subtitlePassDeps{
+	p, err := openSubtitlePass(mount, source, dir, subtitlePassDeps{
 		inventory: inventorySubtitlePass,
 		matches:   library.MatchesSubtitleStub,
 		lookup:    mount.disk.lookupStored,
@@ -137,9 +145,18 @@ func newSubtitlePass(mount *subtitleMount, source, dir string) (*subtitlePass, e
 			return app != nil && app.subtitlePlanMount.Load() == mount
 		},
 		busy: func() bool {
-			return playbackOpen() || hasForegroundSubtitleAttempt(mount) || addWarmer != nil && !addWarmer.Idle()
+			return playbackOpen() || hasForegroundSubtitleAttempt(mount) || subtitlePassReadInFlight()
 		},
+		warmBusy:     func() bool { return !addWarmer.Idle() || addWarmer.NextBusy() },
+		storageReady: subtitlePassStorageReady,
+		live:         torrentLive,
 	})
+	if err != nil {
+		return nil, err
+	}
+	p.schedule = newSubtitlePassSchedule()
+	activeSubtitlePassSchedule.Store(p.schedule)
+	return p, nil
 }
 
 func openSubtitlePass(mount *subtitleMount, source, dir string, deps subtitlePassDeps) (*subtitlePass, error) {
@@ -193,6 +210,9 @@ func (p *subtitlePass) Close() error {
 		if job != nil {
 			<-job.done
 		}
+		if p.schedule != nil {
+			activeSubtitlePassSchedule.CompareAndSwap(p.schedule, nil)
+		}
 		p.closeErr = errors.Join(socketErr, p.store.Close())
 	})
 	return p.closeErr
@@ -219,10 +239,12 @@ func (p *subtitlePass) statusLocked(owner bool) subtitlePassStatus {
 	}
 	result := subtitlePassStatus{
 		Phase: head.Phase, State: head.State, Reason: head.Reason, Census: head.Census,
-		PerKind: head.PerKind, Cursor: head.Cursor, Limit: head.Limit, Charged: head.Charged,
+		PerKind: head.PerKind, Cursor: head.Cursor, Sweep: head.Sweep, Limit: head.Limit, Charged: head.Charged,
 		Observed: head.Observed, Spent: head.Spent, Unknown: head.Unknown,
 		InFlight: head.InFlight, LocalDone: head.LocalDone,
-		ByKind: make(map[string]subtitlePassKindStatus, len(counts)),
+		Scheduling:  p.schedule.status(),
+		auditLosses: p.auditLosses,
+		ByKind:      make(map[string]subtitlePassKindStatus, len(counts)),
 	}
 	if owner {
 		result.ID = head.ID
@@ -341,7 +363,7 @@ func (p *subtitlePass) command(req subtitlePassRequest) (subtitlePassStatus, err
 			}
 			next.Limit = req.Budget
 		}
-		next.Cursor, next.Phase = 0, req.Action
+		next.Cursor, next.Sweep, next.Phase = 0, 0, req.Action
 	default:
 		return p.statusLocked(true), errSubtitlePassInvalid
 	}
@@ -397,6 +419,9 @@ func (p *subtitlePass) checkpoint(head subtitlePassHead, index int, row subtitle
 		p.active.started = true
 	}
 	if index >= 0 {
+		if checked && head.Phase == subtitlePassVerify && p.rows[index].Ready && !row.Ready {
+			p.auditLosses = subtitlePassAdd(p.auditLosses, 1)
+		}
 		p.addCounts(p.rows[index], p.checked[index], -1)
 		p.rows[index], p.checked[index] = row, checked
 		p.addCounts(row, checked, 1)

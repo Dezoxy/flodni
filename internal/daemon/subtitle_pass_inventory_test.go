@@ -35,7 +35,7 @@ func TestSubtitlePassInventoryCountsAndSelectsDistinctKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	priority, _ := subtitlePlanKeyDigest(subtitleFileKey{hash: hashB, fileID: 1, size: size})
-	items, census, err := inventorySubtitlePass(t.Context(), source, 1, [][32]byte{priority})
+	items, census, err := inventorySubtitlePass(t.Context(), source, 1, [][32]byte{priority}, nil)
 	want := subtitlePassCensus{Movies: 3, TV: 3, Duplicates: 1, Invalid: 2}
 	if err != nil || len(items) != 2 || census != want {
 		t.Fatalf("pilot results=%d census=%+v err=%v, want 2 and %+v", len(items), census, err, want)
@@ -43,7 +43,7 @@ func TestSubtitlePassInventoryCountsAndSelectsDistinctKeys(t *testing.T) {
 	if items[0].path != tv || items[1].path != first || items[1].digest != priority {
 		t.Fatal("pilot did not keep its priority key, deterministic alias, or engine order")
 	}
-	items, census, err = inventorySubtitlePass(t.Context(), source, 0, nil)
+	items, census, err = inventorySubtitlePass(t.Context(), source, 0, nil, nil)
 	if err != nil || len(items) != 3 || census != want {
 		t.Fatalf("complete inventory results=%d census=%+v err=%v", len(items), census, err)
 	}
@@ -64,7 +64,7 @@ func TestSubtitlePassInventoryRejectsSymlinkRoot(t *testing.T) {
 	if err := os.Symlink(t.TempDir(), filepath.Join(source, "movies")); err != nil {
 		t.Fatal(err)
 	}
-	rows, _, err := inventorySubtitlePass(t.Context(), source, 0, nil)
+	rows, _, err := inventorySubtitlePass(t.Context(), source, 0, nil, nil)
 	if err == nil || rows != nil || strings.Contains(err.Error(), source) {
 		t.Fatalf("symlinked movie library was not rejected cleanly: %v", err)
 	}

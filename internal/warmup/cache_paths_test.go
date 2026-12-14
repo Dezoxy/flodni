@@ -1,0 +1,124 @@
+package warmup
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestRootedCacheStartupPaths(t *testing.T) {
+	base := t.TempDir()
+	cwd := filepath.Join(base, "cwd")
+	if err := os.Mkdir(cwd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(cwd)
+	for _, input := range []string{"nested/cache/", "./relative/cache", "../cache", filepath.Join(base, "absolute", "cache")} {
+		dir, err := cleanCacheDir(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, existed, err := prepareCacheDir(dir)
+		if err != nil || existed {
+			t.Fatalf("new directory %q: root=%v existed=%v err=%v", input, root, existed, err)
+		}
+		_ = root.Close()
+		root, existed, err = prepareCacheDir(dir)
+		if err != nil || !existed {
+			t.Fatalf("existing directory %q: root=%v existed=%v err=%v", input, root, existed, err)
+		}
+		_ = root.Close()
+	}
+	for _, path := range []string{"", "/", "another/../outside"} {
+		if _, err := cleanCacheDir(path); !errors.Is(err, os.ErrInvalid) {
+			t.Errorf("unsafe startup path %q: %v", path, err)
+		}
+	}
+	if err := os.Symlink("/", "fs-root"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := prepareCacheDir("fs-root"); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("filesystem root alias was not rejected: %v", err)
+	}
+	dir, err := cleanCacheDir(".")
+	if err != nil || dir != cwd {
+		t.Fatalf("working directory rejected: %q, %v", dir, err)
+	}
+	if err := os.Symlink("../absolute/cache", "ambiguous"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cleanCacheDir("ambiguous/../cache"); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("ambiguous directory alias accepted: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(cwd, "relative"), "cache-alias"); err != nil {
+		t.Fatal(err)
+	}
+	root, existed, err := prepareCacheDir("cache-alias")
+	if err != nil || !existed {
+		t.Fatalf("valid cache directory alias: %v, %v", existed, err)
+	}
+	_ = root.Close()
+}
+
+func TestRootedCacheRejectsOutOfTreeAndSymlinkWrites(t *testing.T) {
+	for _, guarded := range []bool{false, true} {
+		dir := t.TempDir()
+		d := &DiskWarmupCache{dir: dir}
+		if guarded {
+			d.allocation = testAllocationGuard(t, dir, 1<<20)
+		}
+		outside := filepath.Join(t.TempDir(), "target")
+		inside := filepath.Join(dir, "target")
+		for _, path := range []string{inside, outside} {
+			if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		link := filepath.Join(dir, "link")
+		if err := os.Symlink("target", link); err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{outside, dir + "/nested/target", dir + "/../target", dir + "/.", dir + "/.."} {
+			if _, err := d.openCacheFile(bad, os.O_WRONLY|os.O_TRUNC, 0600); !errors.Is(err, os.ErrInvalid) {
+				t.Fatalf("rooted open on %q: %v", bad, err)
+			}
+			if err := d.removeCacheFile(bad); !errors.Is(err, os.ErrInvalid) {
+				t.Fatalf("rooted remove on %q: %v", bad, err)
+			}
+			if err := d.renameCacheFile(inside, bad); !errors.Is(err, os.ErrInvalid) {
+				t.Fatalf("rooted rename to %q: %v", bad, err)
+			}
+		}
+		if f, err := d.openCacheFile(link, os.O_WRONLY|os.O_TRUNC, 0600); err == nil {
+			_ = f.Close()
+			t.Fatal("opened an in-cache symbolic link for truncation")
+		}
+		if err := d.removeCacheFile(link); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{inside, outside} {
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != "keep" {
+				t.Fatalf("unexpected mutation at %q: %q, %v", path, data, err)
+			}
+		}
+	}
+}
+
+func TestRootedCacheReadAtRejectsSymlinkWindow(t *testing.T) {
+	d := indexCache(t, t.TempDir())
+	target := filepath.Join(t.TempDir(), "target")
+	denseFile(t, target, 2<<20)
+	if err := os.Symlink(target, d.filePath("f", 1)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096)
+	if n, err := d.ReadAt("f", 1, buf, 0); n != 0 || err != nil {
+		t.Fatalf("a symlink should be a cache miss: n=%d err=%v", n, err)
+	}
+	denseFile(t, d.filePath("local", 1), 2<<20)
+	if n, err := d.ReadAt("local", 1, buf, 0); n != len(buf) || err != nil || buf[0] != 7 {
+		t.Fatalf("a regular warmup file should be readable: n=%d err=%v", n, err)
+	}
+}

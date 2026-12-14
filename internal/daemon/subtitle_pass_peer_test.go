@@ -36,13 +36,14 @@ func (testSubtitlePeerLayout) ReadAtVerified(ctx context.Context, dst []byte, of
 }
 
 type testSubtitlePeerSource struct {
-	data     string
-	resident map[int64]bool
-	trace    *[]string
-	rx       int64
-	meter    bool
-	closed   bool
-	trigger  func(ctx context.Context, index int64) (bool, error)
+	data       string
+	resident   map[int64]bool
+	trace      *[]string
+	rx         int64
+	meter      bool
+	closed     bool
+	generation <-chan struct{}
+	trigger    func(ctx context.Context, index int64) (bool, error)
 }
 
 func (s *testSubtitlePeerSource) ReadResident(dst []byte, off int64) bool {
@@ -67,7 +68,8 @@ func (s *testSubtitlePeerSource) TriggerPiece(ctx context.Context, index int64) 
 	s.rx += testPeerPieceBytes
 	return true, nil
 }
-func (s *testSubtitlePeerSource) Current() bool { return !s.closed }
+func (s *testSubtitlePeerSource) Generation() <-chan struct{} { return s.generation }
+func (s *testSubtitlePeerSource) Current() bool               { return !s.closed }
 func (s *testSubtitlePeerSource) PayloadBytes() (int64, bool) {
 	return s.rx, s.meter && s.Current()
 }
@@ -87,12 +89,18 @@ func testPeerPlanReader(t *testing.T, trace *[]string) (*subtitlePeerReader, *te
 			*trace = append(*trace, "open")
 			return source, nil
 		},
-		reserve: func(size int64) error {
-			if size != testPeerPieceBytes {
-				t.Fatalf("reserved %d, want exact piece size %d", size, testPeerPieceBytes)
-			}
-			*trace = append(*trace, "reserve")
-			return nil
+		controls: subtitlePeerPassControls{
+			reserve: func(size int64, _ bool, _ int64, _ bool) error {
+				if size != testPeerPieceBytes {
+					t.Fatalf("reserved %d, want exact piece size %d", size, testPeerPieceBytes)
+				}
+				*trace = append(*trace, "reserve")
+				return nil
+			},
+			wake: func(ctx context.Context, wake func(context.Context) (<-chan struct{}, error)) error {
+				_, err := wake(ctx)
+				return err
+			},
 		},
 	}
 	return r, source
@@ -109,10 +117,11 @@ func TestSubtitlePeerPassReservesBeforeWakeAndOnlyRequestsAMissingPiece(t *testi
 		}
 		return source, nil
 	}
-	r.wake = func() error {
+	r.wake = func(context.Context) (<-chan struct{}, error) {
 		trace = append(trace, "wake")
 		live = true
-		return nil
+		source.generation = make(chan struct{})
+		return source.generation, nil
 	}
 	r.local.candidate = func(_ context.Context, _ int, _, off int64, dst []byte) (int, error) {
 		if off >= testPeerPieceBytes {
@@ -153,7 +162,7 @@ func TestSubtitlePeerPassDoesNotDemandOnRefusedBudgetColdOrWakeFailure(t *testin
 			policy, cold := context.WithCancel(t.Context())
 			defer cold()
 			r.policy = policy
-			r.reserve = func(int64) error {
+			r.controls.reserve = func(int64, bool, int64, bool) error {
 				trace = append(trace, "reserve")
 				switch name {
 				case "budget":
@@ -163,9 +172,9 @@ func TestSubtitlePeerPassDoesNotDemandOnRefusedBudgetColdOrWakeFailure(t *testin
 				}
 				return nil
 			}
-			r.wake = func() error {
+			r.wake = func(context.Context) (<-chan struct{}, error) {
 				trace = append(trace, "wake")
-				return wantErr
+				return nil, wantErr
 			}
 			if name == "cold" {
 				wantErr = subtitleWarmPolicy
@@ -195,13 +204,13 @@ func TestSubtitlePeerPassPreservesLifecycleBusyAcrossParserFallback(t *testing.T
 		trace = append(trace, "open")
 		return nil, torr.ErrStoredPeerNotLive
 	}
-	r.wake = func() error {
+	r.wake = func(context.Context) (<-chan struct{}, error) {
 		trace = append(trace, "wake")
-		return torr.ErrTorrentLifecycleBusy
+		return nil, torr.ErrTorrentLifecycleBusy
 	}
-	if p, observed, unknown, err := r.plan(); p != nil || observed != 0 || unknown ||
+	if p, attempt, err := r.plan(); p != nil || attempt != (subtitlePeerAttempt{}) ||
 		!errors.Is(err, torr.ErrTorrentLifecycleBusy) {
-		t.Fatalf("plan after a refused wake: projection=%v observed=%d unknown=%v err=%v", p, observed, unknown, err)
+		t.Fatalf("plan after a refused wake: projection=%v attempt=%+v err=%v", p, attempt, err)
 	}
 	if n, err := r.ReadAt(make([]byte, 1), 8); n != 0 || !errors.Is(err, torr.ErrTorrentLifecycleBusy) {
 		t.Fatalf("subsequent read retried after refusal: n=%d err=%v", n, err)
@@ -245,9 +254,9 @@ func TestSubtitlePeerPassAccountsForClosedSourceWithoutAnotherGrant(t *testing.T
 			source.rx += received
 			return true, torr.ErrStoredPieceUnavailable
 		}
-		if plan, observed, unknown, err := r.plan(); plan != nil || observed != received || unknown ||
+		if plan, attempt, err := r.plan(); plan != nil || attempt != (subtitlePeerAttempt{Observed: received, Issued: true, UsedLive: true}) ||
 			!errors.Is(err, torr.ErrStoredPieceUnavailable) {
-			t.Fatalf("closed source: plan=%v observed=%d unknown=%v err=%v", plan, observed, unknown, err)
+			t.Fatalf("closed source: plan=%v attempt=%+v err=%v", plan, attempt, err)
 		}
 		if _, err := r.ReadAt(make([]byte, 1), 8); !errors.Is(err, torr.ErrStoredPieceUnavailable) {
 			t.Fatalf("different piece after closure: %v", err)
@@ -267,9 +276,9 @@ func TestSubtitlePeerPassCanFinishLocallyWithoutAnyAdmission(t *testing.T) {
 			return copy(dst, data[off:]) == len(dst)
 		},
 	}}
-	projection, observed, unknown, err := reader.plan()
-	if projection == nil || observed != 0 || unknown || err != nil {
-		t.Fatalf("local plan = %v, observed=%d unknown=%v err=%v", projection, observed, unknown, err)
+	projection, attempt, err := reader.plan()
+	if projection == nil || attempt != (subtitlePeerAttempt{}) || err != nil {
+		t.Fatalf("local plan = %v, attempt=%+v err=%v", projection, attempt, err)
 	}
 }
 
@@ -285,5 +294,87 @@ func TestSubtitlePeerPassRefusesBeyondPieceBudget(t *testing.T) {
 	}
 	if observed, unknown := r.observation(); observed != subtitleLocalPieceLimit*testPeerPieceBytes || unknown {
 		t.Fatalf("observed=%d unknown=%v", observed, unknown)
+	}
+}
+
+func TestSubtitlePeerPassReportsObservedBeforeNextGrant(t *testing.T) {
+	var trace []string
+	r, _ := testPeerPlanReader(t, &trace)
+	var snapshots []int64
+	r.controls.reserve = func(_ int64, willWake bool, observed int64, unknown bool) error {
+		if willWake || unknown {
+			t.Fatalf("unexpected grant flags: cold=%v unknown=%v", willWake, unknown)
+		}
+		snapshots = append(snapshots, observed)
+		trace = append(trace, "reserve")
+		return nil
+	}
+	r.controls.check = func(context.Context) error {
+		trace = append(trace, "check")
+		return nil
+	}
+	if n, err := r.ReadAt(make([]byte, 2), testPeerPieceBytes-1); n != 2 || err != nil {
+		t.Fatalf("read across pieces: n=%d err=%v", n, err)
+	}
+	if want := []int64{0, testPeerPieceBytes}; !reflect.DeepEqual(snapshots, want) {
+		t.Fatalf("pre-grant snapshots = %v, want %v", snapshots, want)
+	}
+	if want := []string{"open", "reserve", "check", "demand", "reserve", "check", "demand"}; !reflect.DeepEqual(trace, want) {
+		t.Fatalf("operations=%v, want %v", trace, want)
+	}
+}
+
+func TestSubtitlePeerPassRefusesReplacementAfterWake(t *testing.T) {
+	var trace []string
+	r, source := testPeerPlanReader(t, &trace)
+	opened := false
+	r.open = func() (subtitlePeerSource, error) {
+		if !opened {
+			return nil, torr.ErrStoredPeerNotLive
+		}
+		return source, nil
+	}
+	source.generation = make(chan struct{})
+	r.wake = func(context.Context) (<-chan struct{}, error) {
+		opened = true
+		return make(chan struct{}), nil
+	}
+	r.controls.reserve = func(_ int64, willWake bool, observed int64, unknown bool) error {
+		if !willWake || observed != 0 || unknown {
+			t.Fatalf("cold grant flags=%v %d %v", willWake, observed, unknown)
+		}
+		trace = append(trace, "reserve")
+		return nil
+	}
+	plan, attempt, err := r.plan()
+	if plan != nil || attempt != (subtitlePeerAttempt{}) || !errors.Is(err, torr.ErrStoredPieceUnavailable) {
+		t.Fatalf("replacement after wake: plan=%v attempt=%+v err=%v", plan, attempt, err)
+	}
+	if want := []string{"reserve"}; !reflect.DeepEqual(trace, want) {
+		t.Fatalf("operations=%v, want %v", trace, want)
+	}
+}
+
+func TestSubtitlePeerPassChecksColdLifecycleBeforeDebit(t *testing.T) {
+	var trace []string
+	r, _ := testPeerPlanReader(t, &trace)
+	r.open = func() (subtitlePeerSource, error) {
+		trace = append(trace, "open")
+		return nil, torr.ErrStoredPeerNotLive
+	}
+	r.canWake = func() bool {
+		trace = append(trace, "preflight")
+		return false
+	}
+	r.wake = func(context.Context) (<-chan struct{}, error) {
+		t.Error("busy preflight started a wake")
+		return nil, nil
+	}
+	if p, attempt, err := r.plan(); p != nil || attempt != (subtitlePeerAttempt{}) ||
+		!errors.Is(err, torr.ErrTorrentLifecycleBusy) {
+		t.Fatalf("plan after a refused preflight: projection=%v attempt=%+v err=%v", p, attempt, err)
+	}
+	if want := []string{"open", "preflight"}; !reflect.DeepEqual(trace, want) {
+		t.Fatalf("operations=%v, want %v", trace, want)
 	}
 }

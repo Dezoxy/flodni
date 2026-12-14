@@ -29,10 +29,11 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "POST" {
 		var posted struct {
 			config.Config
-			CatchupEvictNeverPlayed   *bool `json:"warm_catchup_evict_never_played"`
-			PersistSubtitlePlans      *bool `json:"persist_subtitle_plans"`
-			PrepareSubtitlePlansOnAdd *bool `json:"prepare_subtitle_plans_on_add"`
-			SubtitlePlanMaintenance   *bool `json:"subtitle_plan_maintenance"`
+			CatchupEvictNeverPlayed   *bool  `json:"warm_catchup_evict_never_played"`
+			PersistSubtitlePlans      *bool  `json:"persist_subtitle_plans"`
+			PrepareSubtitlePlansOnAdd *bool  `json:"prepare_subtitle_plans_on_add"`
+			SubtitlePlanMaintenance   *bool  `json:"subtitle_plan_maintenance"`
+			CacheVolumeQuotaGiB       *int64 `json:"cache_volume_quota_gib"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&posted); err != nil {
 			http.Error(w, err.Error(), 400)
@@ -91,6 +92,11 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		newCfg.SubtitlePlanMaintenance = onDisk.SubtitlePlanMaintenance
+		if v := posted.CacheVolumeQuotaGiB; v != nil && *v != onDisk.CacheVolumeQuotaGiB && *v != gc().CacheVolumeQuotaGiB {
+			http.Error(w, "edit cache_volume_quota_gib in config.json and restart", http.StatusForbidden)
+			return
+		}
+		newCfg.CacheVolumeQuotaGiB = onDisk.CacheVolumeQuotaGiB
 		// Scoped mode holds the auth settings at the copy read at start (refuseScopedSave).
 		// The other modes keep the file's own values, as before.
 		scoped := app.auth.Mode() == apiauth.ModeScoped

@@ -326,6 +326,13 @@ func Run() {
 		os.Exit(1)
 	}
 	app.jwt = jwtVerifier
+	app.cacheVolume = warmup.OpenAllocationGuard(gc().WarmupDir, gc().CacheVolumeQuotaGiB)
+	if app.cacheVolume != nil {
+		defer func() { _ = app.cacheVolume.Close() }()
+		if !app.cacheVolume.Snapshot().Available {
+			logger.Warn("[DiskWarmup] Cannot verify the dedicated cache volume. Cache writes disabled")
+		}
+	}
 	if u := gc().UnknownKeys(); len(u) > 0 {
 		// Names only: an old config with a removed key must still start.
 		logger.Warn(fmt.Sprintf("[Config] config.json holds keys no setting reads: %s", strings.Join(u, ", ")), "keys", u)
@@ -386,12 +393,13 @@ func Run() {
 	installPieceDropHook()
 	warmup.SetEvictionOrder(gc().WarmupEvictionOrder) // "written" unless the owner opted in
 	warmup.InitDiskWarmup(warmup.Options{
-		QuotaGB:     gc().DiskWarmupQuotaGB,
-		Dir:         gc().WarmupDir,
-		HeadMB:      gc().WarmupHeadSizeMB,
-		TailMB:      gc().WarmupTailSizeMB,
-		TailContext: backgroundWarmContext,
-		TailSkipped: func() { countWarmPolicySkip(triggerTail, 1) },
+		AllocationGuard: app.cacheVolume,
+		QuotaGB:         gc().DiskWarmupQuotaGB,
+		Dir:             gc().WarmupDir,
+		HeadMB:          gc().WarmupHeadSizeMB,
+		TailMB:          gc().WarmupTailSizeMB,
+		TailContext:     backgroundWarmContext,
+		TailSkipped:     func() { countWarmPolicySkip(triggerTail, 1) },
 	})
 	// Index mode (Dezoxy fork): nothing reaches the SSD before its pieces pass their
 	// checksum, and scans fetch only the pieces they touch.
@@ -723,6 +731,7 @@ func Run() {
 			probeStore = stateDB
 		}
 		libMgr := library.New(library.Config{
+			BeginAdd:       beginSubtitlePassImport,
 			FileActions:    newFileActionHooks(newSwarmProbe(nativeClient, probeStore, true)),
 			MoviesDir:      filepath.Join(gc().PhysicalSourcePath, "movies"),
 			TVDir:          filepath.Join(gc().PhysicalSourcePath, "tv"),
@@ -982,7 +991,13 @@ func newConfiguredSubtitleMount(cfg *config.Config, stop <-chan struct{}) *subti
 		logger.Warn("[Subtitles] Persistent plan cache disabled because warmup_dir is unset")
 		return mount
 	}
-	mount.disk = newSubtitlePlanDisk(mount.ctx, cfg.WarmupDir)
+	var guard *warmup.AllocationGuard
+	if app != nil {
+		guard = app.cacheVolume
+	}
+	if cfg.CacheVolumeQuotaGiB == 0 || guard != nil {
+		mount.disk = openSubtitlePlanDisk(mount.ctx, cfg.WarmupDir, subtitlePlanDiskQuota, guard)
+	}
 	if mount.disk == nil {
 		logger.Warn("[Subtitles] Persistent plan cache disabled because warmup_dir is unavailable")
 	} else {

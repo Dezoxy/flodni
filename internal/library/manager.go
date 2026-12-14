@@ -113,6 +113,8 @@ type Config struct {
 	TVSection    int
 	// RefreshDelay is how long refreshes are coalesced for; 0 means the default.
 	RefreshDelay time.Duration
+	// BeginAdd brackets a validated, non-dry-run import and returns its cleanup.
+	BeginAdd func() func()
 	// OnAdded, when set, is called once after an add that wrote stubs, not for a
 	// title that was already present and not for a failure. Each file carries the
 	// engine's file id. It runs under the hash locks, so it must only enqueue:
@@ -439,6 +441,16 @@ func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error)
 	if err := ctx.Err(); err != nil {
 		return nil, errf(http.StatusRequestTimeout, "request cancelled: %v", err)
 	}
+	kind, hash, err := m.validate(&req)
+	if err != nil {
+		return nil, err
+	}
+	if !req.DryRun && m.cfg.BeginAdd != nil {
+		if end := m.cfg.BeginAdd(); end != nil {
+			defer end()
+		}
+	}
+
 	// Registered first so it runs after the unlocks below: dropping a torrent takes its
 	// own hash lock, and nesting that inside the one this add holds is how two adds
 	// replacing each other's episodes would deadlock. Every drop is reference-checked -
@@ -450,11 +462,6 @@ func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error)
 			m.cleanupUnusedTorrent(ctx, canonicalHashKey(h), replaced)
 		}
 	}()
-
-	kind, hash, err := m.validate(&req)
-	if err != nil {
-		return nil, err
-	}
 
 	// Two clients asking for the same release at once would otherwise both pay the
 	// metadata wait and write two stubs; the second one waits here and finds the
