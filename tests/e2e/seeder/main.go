@@ -8,7 +8,8 @@
 // With -mode replacement it files three single-file episode releases instead:
 // see replacement.go. With -mode removal it files four movies: see removal.go. With
 // -mode warm-lifecycle it files one private movie at once and three more titles on
-// request: see warmlifecycle.go.
+// request: see warmlifecycle.go. With -mode subtitle-plans it seeds a generated
+// MKV with a video and subtitle, and can restart without filing it again.
 package main
 
 import (
@@ -59,7 +60,7 @@ func main() {
 	flodni := flag.String("flodni", "flodni", "hostname of the Flodni container")
 	peerPort := flag.Int("peer-port", 51413, "TCP peer port")
 	trackerPort := flag.Int("tracker-port", 6969, "HTTP announce port")
-	mode := flag.String("mode", "stream", "stream (one movie), replacement (three episode releases) or removal (four movies) or warm-lifecycle (titles filed on request)")
+	mode := flag.String("mode", "stream", "stream (one movie), replacement (three episode releases) or removal (four movies) or warm-lifecycle (titles filed on request) or subtitle-plans (one MKV)")
 	flag.BoolVar(&engineDefaultAlloc, "engine-default-alloc", false,
 		"keep the engine's 1 MiB per-peer request allowance (a slow real peer) instead of 64 MiB")
 	flag.Parse()
@@ -76,6 +77,8 @@ func main() {
 		err = runRemoval(*out, *flodni, *peerPort, *trackerPort)
 	case "warm-lifecycle":
 		err = runWarmLifecycle(*out, *flodni, *peerPort, *trackerPort)
+	case "subtitle-plans":
+		err = runSubtitlePlans(*out, *flodni, *peerPort, *trackerPort)
 	default:
 		err = fmt.Errorf("unknown mode %q", *mode)
 	}

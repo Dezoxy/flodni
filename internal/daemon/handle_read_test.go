@@ -20,7 +20,7 @@ import (
 
 // useFreshReadPath gives the test its own read-ahead cache and no native bridge: a branch
 // that wrongly reaches the engine panics on the nil client instead of passing silently.
-func useFreshReadPath(t *testing.T) {
+func useFreshReadPath(t testing.TB) {
 	t.Helper()
 	useTestGlobals(t)
 	prevCache, prevBridge, prevSem := raCache, nativeBridge, masterDataSemaphore

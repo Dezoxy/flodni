@@ -729,7 +729,7 @@ func TestMain(m *testing.M) {
 // useDiskWarmup installs an SSD warmup cache and returns a hash no other test uses. The
 // cache is started once per process, with the default window sizes: its writer goroutine
 // reads the window globals, so restarting it per test would race with the previous one.
-func useDiskWarmup(t *testing.T) string {
+func useDiskWarmup(t testing.TB) string {
 	t.Helper()
 	warmOnce.Do(func() {
 		dir, err := os.MkdirTemp("", "flodni-warmup-test-")

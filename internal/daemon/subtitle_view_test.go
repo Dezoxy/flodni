@@ -24,7 +24,7 @@ import (
 )
 
 // A Matroska header, an unknown-sized Segment, and separate video and subtitle tracks.
-func subtitleViewFixture(t *testing.T) (data []byte, trackType int) {
+func subtitleViewFixture(t testing.TB) (data []byte, trackType int) {
 	t.Helper()
 	data, err := hex.DecodeString("1a45dfa38b4282886d6174726f736b6118538067ff1654ae6bab" +
 		"ae91d7810173c581018381018685565f565038" +
