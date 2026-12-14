@@ -225,12 +225,12 @@ func TestLoadStoredForSubtitlePassDoesNotWaitForLifecycle(t *testing.T) {
 	const hash = "0123456789abcdef0123456789abcdef01234567"
 	lifeMu.Lock()
 	defer lifeMu.Unlock()
-	if _, err := LoadStoredForSubtitlePass(canceled, hash); !errors.Is(err, context.Canceled) {
+	if _, _, err := LoadStoredForSubtitlePass(canceled, hash); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled load: %v", err)
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := LoadStoredForSubtitlePass(ctx, hash)
+		_, _, err := LoadStoredForSubtitlePass(ctx, hash)
 		done <- err
 	}()
 	select {
@@ -246,14 +246,71 @@ func TestLoadStoredForSubtitlePassDoesNotWaitForLifecycle(t *testing.T) {
 func TestLoadStoredForSubtitlePassRejectsChangedMetainfo(t *testing.T) {
 	warmupFixture(t)
 	a := useFakeAdder(t, false)
+	prev := newSubtitlePassTorrent
+	newSubtitlePassTorrent = func(spec *torrent.TorrentSpec, bt *BTServer) (*Torrent, <-chan struct{}, error) {
+		t, err := newTorrent(spec, bt)
+		return t, nil, err
+	}
+	t.Cleanup(func() { newSubtitlePassTorrent = prev })
 	raw := []byte("d4:name7:fixturee")
 	hash := metainfo.HashBytes(raw)
 	putRecord(hash, []byte("unrelated metainfo"), "changed record")
-	if _, err := LoadStoredForSubtitlePass(t.Context(), hash.HexString()); !errors.Is(err, ErrNotStored) || a.calls.Load() != 0 {
+	if _, _, err := LoadStoredForSubtitlePass(t.Context(), hash.HexString()); !errors.Is(err, ErrNotStored) || a.calls.Load() != 0 {
 		t.Fatalf("changed record was used: err=%v adds=%d", err, a.calls.Load())
 	}
 	putRecord(hash, raw, "same record")
-	if _, err := LoadStoredForSubtitlePass(t.Context(), hash.HexString()); err != nil || a.calls.Load() != 1 {
+	if _, _, err := LoadStoredForSubtitlePass(t.Context(), hash.HexString()); err != nil || a.calls.Load() != 1 {
 		t.Fatalf("valid stored record was not used: err=%v adds=%d", err, a.calls.Load())
+	}
+}
+
+func TestLoadStoredForSubtitlePassReturnsCreatedGenerationOnCancel(t *testing.T) {
+	warmupFixture(t)
+	raw := []byte("d4:name7:fixturee")
+	hash := metainfo.HashBytes(raw)
+	putRecord(hash, raw, "fixture")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	closed := make(chan struct{})
+	prev := newSubtitlePassTorrent
+	newSubtitlePassTorrent = func(spec *torrent.TorrentSpec, bt *BTServer) (*Torrent, <-chan struct{}, error) {
+		t := register(bt, spec)
+		cancel()
+		return t, closed, nil
+	}
+	t.Cleanup(func() { newSubtitlePassTorrent = prev })
+	if _, created, err := LoadStoredForSubtitlePass(ctx, hash.HexString()); created != closed || !errors.Is(err, context.Canceled) {
+		t.Fatalf("post-add cancellation: generation=%v err=%v", created, err)
+	}
+	if _, created, err := LoadStoredForSubtitlePass(t.Context(), hash.HexString()); created != nil || err != nil {
+		t.Fatalf("reuse counted as another creation: generation=%v err=%v", created, err)
+	}
+}
+
+func TestStoredV1PeerGenerationTracksActualEngineCreation(t *testing.T) {
+	oldSettings := settings.BTsets
+	settings.BTsets = &settings.BTSets{}
+	t.Cleanup(func() { settings.BTsets = oldSettings })
+	client := newStoredPeerTestClient(t, engineStorage.NewFile(t.TempDir()), false)
+	bt := &BTServer{client: client, torrents: make(map[metainfo.Hash]*Torrent)}
+	const pieceSize = 16 << 10
+	private := true
+	hash, raw := storedPieceFixtureInfo(t, metainfo.Info{
+		Name: "generation", Length: pieceSize, PieceLength: pieceSize, Private: &private,
+	}, make([]byte, pieceSize))
+	spec := &torrent.TorrentSpec{InfoHash: hash, InfoBytes: raw}
+	first, created, err := newTorrentWithGeneration(spec, bt)
+	if err != nil || created == nil || created != first.UnderlyingTorrent().Closed() {
+		t.Fatalf("new generation=%v err=%v", created, err)
+	}
+	second, reused, err := newTorrentWithGeneration(spec, bt)
+	if err != nil || reused != nil || second != first {
+		t.Fatalf("reused torrent=%v generation=%v err=%v", second == first, reused, err)
+	}
+	first.UnderlyingTorrent().Drop()
+	select {
+	case <-created:
+	default:
+		t.Fatal("returned generation did not close when its engine torrent dropped")
 	}
 }

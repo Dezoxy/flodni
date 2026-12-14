@@ -37,6 +37,38 @@ func TestOnAddedFiresOnceAfterASuccessfulAdd(t *testing.T) {
 	}
 }
 
+func TestBeginAddBracketsOnlyValidatedRealImports(t *testing.T) {
+	e := newCharEnv(t, movieTorrent...)
+	starts, ends := 0, 0
+	e.m.cfg.BeginAdd = func() func() {
+		starts++
+		return func() { ends++ }
+	}
+	e.m.cfg.OnAdded = func(string, []AddedFile) {
+		if starts != 1 || ends != 0 {
+			t.Errorf("import hook ended before the actual add: starts=%d ends=%d", starts, ends)
+		}
+	}
+	movie := AddRequest{Title: "Inception", Hash: charPackHash, Year: 2010}
+	preview := movie
+	preview.DryRun = true
+	if _, err := e.add(preview); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.add(AddRequest{Title: movie.Title, Hash: "invalid"}); err == nil {
+		t.Fatal("invalid import accepted")
+	}
+	if starts != 0 || ends != 0 {
+		t.Fatalf("preview or invalid import ran hook: starts=%d ends=%d", starts, ends)
+	}
+	if _, err := e.add(movie); err != nil {
+		t.Fatal(err)
+	}
+	if starts != 1 || ends != 1 {
+		t.Fatalf("completed import did not balance hook: starts=%d ends=%d", starts, ends)
+	}
+}
+
 func TestOnAddedIsNotCalledForAnAlreadyPresentTitle(t *testing.T) {
 	e := newCharEnv(t, movieTorrent...)
 	if _, err := e.add(AddRequest{Title: "Inception", Hash: charPackHash, Year: 2010}); err != nil {

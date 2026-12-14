@@ -133,11 +133,19 @@ func (c *NativeClient) WakeStoredForProbe(ctx context.Context, hash string) erro
 }
 
 // WakeStoredForSubtitlePass activates only the stored torrent. A maintenance
-// wake is not playback or swarm reachability evidence.
-func (c *NativeClient) WakeStoredForSubtitlePass(ctx context.Context, hash string) error {
-	return c.wakeStoredUsing(ctx, hash, nil, func(hash string) (*torr.Torrent, error) {
-		return torr.LoadStoredForSubtitlePass(ctx, hash)
+// wake is not playback or swarm reachability evidence. Its created signal
+// identifies the new engine generation even when the wake returns an error.
+func (c *NativeClient) WakeStoredForSubtitlePass(ctx context.Context, hash string) (<-chan struct{}, error) {
+	var created <-chan struct{}
+	err := c.wakeStoredUsing(ctx, hash, nil, func(hash string) (*torr.Torrent, error) {
+		t, generation, err := torr.LoadStoredForSubtitlePass(ctx, hash)
+		created = generation
+		return t, err
 	})
+	if err == nil {
+		err = ctx.Err()
+	}
+	return created, err
 }
 
 func (c *NativeClient) wakeStored(ctx context.Context, hash string, report func(Outcome)) error {

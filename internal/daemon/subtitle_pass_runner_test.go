@@ -38,7 +38,7 @@ func subtitlePassFixture(t *testing.T, movies, tv int) *subtitlePassTestFixture 
 		f.items = append(f.items, subtitlePassItem{kind: kind, digest: digest, key: key, path: fmt.Sprintf("/source/%s/%d.mkv", kind, i)})
 	}
 	f.deps = subtitlePassDeps{
-		inventory: func(context.Context, string, int, [][32]byte) ([]subtitlePassItem, subtitlePassCensus, error) {
+		inventory: func(context.Context, string, int, [][32]byte, func() error) ([]subtitlePassItem, subtitlePassCensus, error) {
 			return f.items, subtitlePassCensus{Movies: movies, TV: tv}, nil
 		},
 		matches: func(string, string, string, int, int64) bool { return true },
@@ -50,8 +50,8 @@ func subtitlePassFixture(t *testing.T, movies, tv int) *subtitlePassTestFixture 
 		local: func(context.Context, subtitleFileKey, *warmup.DiskWarmupCache) (*mkvfilter.Projection, error) {
 			return nil, torr.ErrStoredPieceUnavailable
 		},
-		peers: func(context.Context, subtitleFileKey, *warmup.DiskWarmupCache, func(int64) error) (*mkvfilter.Projection, int64, bool, error) {
-			return nil, 0, false, torr.ErrStoredPieceUnavailable
+		peers: func(context.Context, subtitleFileKey, *warmup.DiskWarmupCache, subtitlePeerPassControls) (*mkvfilter.Projection, subtitlePeerAttempt, error) {
+			return nil, subtitlePeerAttempt{}, torr.ErrStoredPieceUnavailable
 		},
 		persist: func(ctx context.Context, key subtitleFileKey, _ *mkvfilter.Projection, check func(context.Context) error) error {
 			if err := check(ctx); err != nil {
@@ -113,23 +113,23 @@ func TestSubtitlePassRunsDryLocalPeersAndAudit(t *testing.T) {
 		}
 		return nil, torr.ErrStoredPieceUnavailable
 	}
-	f.deps.peers = func(_ context.Context, key subtitleFileKey, _ *warmup.DiskWarmupCache, reserve func(int64) error) (*mkvfilter.Projection, int64, bool, error) {
+	f.deps.peers = func(_ context.Context, key subtitleFileKey, _ *warmup.DiskWarmupCache, controls subtitlePeerPassControls) (*mkvfilter.Projection, subtitlePeerAttempt, error) {
 		switch key {
 		case f.items[2].key:
-			if err := reserve(7); err != nil {
-				return nil, 0, false, err
+			if err := controls.reserve(7, false, 0, false); err != nil {
+				return nil, subtitlePeerAttempt{}, err
 			}
-			if err := reserve(3); err != nil {
-				return nil, 0, false, err
+			if err := controls.reserve(3, false, 0, false); err != nil {
+				return nil, subtitlePeerAttempt{}, err
 			}
-			return nil, 13, false, nil
+			return nil, subtitlePeerAttempt{Observed: 13, Issued: true}, nil
 		case f.items[3].key:
-			return nil, 0, false, nil // local metadata has since become available
+			return nil, subtitlePeerAttempt{}, nil // local metadata has since become available
 		case f.items[4].key:
-			return nil, 0, false, reserve(8) // budget has 7 bytes left
+			return nil, subtitlePeerAttempt{}, controls.reserve(8, false, 0, false) // budget has 7 bytes left
 		default:
 			t.Error("peer phase reconsidered a verified disk hit")
-			return nil, 0, false, errors.New("unexpected peer request")
+			return nil, subtitlePeerAttempt{}, errors.New("unexpected peer request")
 		}
 	}
 	p := f.open(t)
@@ -164,15 +164,19 @@ func TestSubtitlePassRunsDryLocalPeersAndAudit(t *testing.T) {
 	delete(f.saved, f.items[1].key)
 	passCommand(t, p, subtitlePassRequest{Action: subtitlePassVerify, ID: id})
 	audit := awaitPass(t, p, subtitlePassComplete)
-	if audit.Cursor != 5 || audit.Ready != 3 || audit.Checked != 5 || audit.Spent != 13 ||
+	if audit.Cursor != 5 || audit.Ready != 3 || audit.Checked != 5 || audit.Spent != 13 || audit.auditLosses != 1 ||
 		audit.ByKind["movies"].Outcomes["local"] != 1 || audit.ByKind["tv"].Outcomes["peers"] != 1 {
 		t.Fatalf("readiness audit altered preparation history or accounting: %+v", audit)
+	}
+	passCommand(t, p, subtitlePassRequest{Action: subtitlePassVerify, ID: id})
+	if next := awaitPass(t, p, subtitlePassComplete); next.auditLosses != 1 {
+		t.Fatalf("repeated audit counted the same loss again: %+v", next)
 	}
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
 	reopened := f.open(t)
-	if got := reopened.status(); got.ID != "" || got.State != subtitlePassComplete || got.Ready != 0 ||
+	if got := reopened.status(); got.ID != "" || got.State != subtitlePassComplete || got.Ready != 0 || got.auditLosses != 0 ||
 		got.Checked != 0 || got.Tries != 1 || got.Spent != 13 || got.ByKind["tv"].Outcomes["peers"] != 1 {
 		t.Fatalf("reopened status reported stale readiness or lost durable history: %+v", got)
 	}
@@ -198,11 +202,11 @@ func TestSubtitlePassRecoversInterruptedGrantWithoutRefund(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	f.deps.peers = func(_ context.Context, _ subtitleFileKey, _ *warmup.DiskWarmupCache, reserve func(int64) error) (*mkvfilter.Projection, int64, bool, error) {
-		if err := reserve(5); err != nil {
-			return nil, 0, false, err
+	f.deps.peers = func(_ context.Context, _ subtitleFileKey, _ *warmup.DiskWarmupCache, controls subtitlePeerPassControls) (*mkvfilter.Projection, subtitlePeerAttempt, error) {
+		if err := controls.reserve(5, false, 0, false); err != nil {
+			return nil, subtitlePeerAttempt{}, err
 		}
-		return nil, 8, false, torr.ErrStoredPieceUnavailable
+		return nil, subtitlePeerAttempt{Observed: 8, Issued: true}, torr.ErrStoredPieceUnavailable
 	}
 	p := f.open(t)
 	s := awaitPass(t, p, subtitlePassPaused)
@@ -223,13 +227,13 @@ func TestSubtitlePassRecoversInterruptedGrantWithoutRefund(t *testing.T) {
 func TestSubtitlePassPauseAndStopKeepsPeerDebits(t *testing.T) {
 	f := subtitlePassFixture(t, 1, 0)
 	granted := make(chan struct{})
-	f.deps.peers = func(ctx context.Context, _ subtitleFileKey, _ *warmup.DiskWarmupCache, reserve func(int64) error) (*mkvfilter.Projection, int64, bool, error) {
-		if err := reserve(10); err != nil {
-			return nil, 0, false, err
+	f.deps.peers = func(ctx context.Context, _ subtitleFileKey, _ *warmup.DiskWarmupCache, controls subtitlePeerPassControls) (*mkvfilter.Projection, subtitlePeerAttempt, error) {
+		if err := controls.reserve(10, false, 0, false); err != nil {
+			return nil, subtitlePeerAttempt{}, err
 		}
 		close(granted)
 		<-ctx.Done()
-		return nil, 3, true, ctx.Err()
+		return nil, subtitlePeerAttempt{Observed: 3, Unknown: true, Issued: true}, ctx.Err()
 	}
 	p := f.open(t)
 	id := passCommand(t, p, subtitlePassRequest{Action: subtitlePassDry}).ID
@@ -258,18 +262,18 @@ func TestSubtitlePassPauseAndStopKeepsPeerDebits(t *testing.T) {
 func TestSubtitlePassPausesOnLifecycleContentionAndResumesSameItem(t *testing.T) {
 	f := subtitlePassFixture(t, 1, 0)
 	attempts := 0
-	f.deps.peers = func(_ context.Context, key subtitleFileKey, _ *warmup.DiskWarmupCache, reserve func(int64) error) (*mkvfilter.Projection, int64, bool, error) {
+	f.deps.peers = func(_ context.Context, key subtitleFileKey, _ *warmup.DiskWarmupCache, controls subtitlePeerPassControls) (*mkvfilter.Projection, subtitlePeerAttempt, error) {
 		if key != f.items[0].key {
 			t.Error("attempt skipped the blocked item")
 		}
-		if err := reserve(4); err != nil {
-			return nil, 0, false, err
+		if err := controls.reserve(4, false, 0, false); err != nil {
+			return nil, subtitlePeerAttempt{}, err
 		}
 		attempts++
 		if attempts == 1 {
-			return nil, 0, false, fmt.Errorf("wake: %w", torr.ErrTorrentLifecycleBusy)
+			return nil, subtitlePeerAttempt{}, fmt.Errorf("wake: %w", torr.ErrTorrentLifecycleBusy)
 		}
-		return nil, 4, false, nil
+		return nil, subtitlePeerAttempt{Observed: 4, Issued: true}, nil
 	}
 	p := f.open(t)
 	id := passCommand(t, p, subtitlePassRequest{Action: subtitlePassDry}).ID
@@ -295,9 +299,9 @@ func TestSubtitlePassCanceledInventoryKeepsPreviousSnapshot(t *testing.T) {
 	original := f.deps.inventory
 	var block bool
 	scanning := make(chan struct{})
-	f.deps.inventory = func(ctx context.Context, source string, limit int, prio [][32]byte) ([]subtitlePassItem, subtitlePassCensus, error) {
+	f.deps.inventory = func(ctx context.Context, source string, limit int, prio [][32]byte, progress func() error) ([]subtitlePassItem, subtitlePassCensus, error) {
 		if !block {
-			return original(ctx, source, limit, prio)
+			return original(ctx, source, limit, prio, progress)
 		}
 		close(scanning)
 		<-ctx.Done()
@@ -469,8 +473,8 @@ func TestSubtitlePassPeerPolicyStopsPreparation(t *testing.T) {
 	for _, policyErr := range []error{subtitlePassPolicyBlocked, subtitleWarmPolicy} {
 		t.Run(policyErr.Error(), func(t *testing.T) {
 			f := subtitlePassFixture(t, 1, 0)
-			f.deps.peers = func(context.Context, subtitleFileKey, *warmup.DiskWarmupCache, func(int64) error) (*mkvfilter.Projection, int64, bool, error) {
-				return nil, 0, false, policyErr
+			f.deps.peers = func(context.Context, subtitleFileKey, *warmup.DiskWarmupCache, subtitlePeerPassControls) (*mkvfilter.Projection, subtitlePeerAttempt, error) {
+				return nil, subtitlePeerAttempt{}, policyErr
 			}
 			p := f.open(t)
 			id := passCommand(t, p, subtitlePassRequest{Action: subtitlePassDry}).ID

@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"flodni/internal/warmup"
@@ -263,10 +264,11 @@ const nextQueueMax = 8
 // Warmer is the queue and its workers. A nil *Warmer ignores Add and Cancel and reports
 // zeroed stats.
 type Warmer struct {
-	d      Deps
-	nextCh chan nextJob
-	ctx    context.Context
-	cancel context.CancelFunc
+	d        Deps
+	nextCh   chan nextJob
+	nextWork atomic.Int32
+	ctx      context.Context
+	cancel   context.CancelFunc
 
 	mu      sync.Mutex
 	cond    *sync.Cond
@@ -516,10 +518,12 @@ func (w *Warmer) AddNext(hash string, f File, done func(), guards ...context.Con
 		done: done,
 	}
 	w.mu.Unlock()
+	w.nextWork.Add(1)
 	select {
 	case w.nextCh <- nj:
 		return true
 	default:
+		w.nextWork.Add(-1)
 		w.count(TriggerNext, OutcomeDroppedQueueFull, 1)
 		return false
 	}
@@ -538,6 +542,7 @@ func (w *Warmer) nextWorker() {
 }
 
 func (w *Warmer) runNext(nj nextJob) {
+	defer w.nextWork.Add(-1)
 	if nj.done != nil {
 		defer nj.done()
 	}
@@ -558,6 +563,9 @@ func (w *Warmer) runNext(nj nextJob) {
 		w.abandon(nj.j)
 	}
 }
+
+// NextBusy includes both queued and running next-episode warming.
+func (w *Warmer) NextBusy() bool { return w != nil && w.nextWork.Load() > 0 }
 
 // enqueueFilesLocked queues the valid files for the hash under the trigger, counts the
 // ones the full queue dropped, and returns how many it took.

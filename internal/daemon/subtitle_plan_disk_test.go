@@ -216,7 +216,7 @@ func TestSubtitlePlanDiskLegacyFallbackAndQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	disk := openSubtitlePlanDisk(ctx, dir, 2*unit)
+	disk := openSubtitlePlanDisk(ctx, dir, 2*unit, nil)
 	if disk == nil {
 		cancel()
 		t.Fatal("could not open cache")
@@ -237,8 +237,16 @@ func TestSubtitlePlanDiskLegacyFallbackAndQuota(t *testing.T) {
 	if _, err := os.Stat(subtitleDiskEntryPath(t, dir, legacy)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("compatible legacy plan consumed more space: %v", err)
 	}
+	a := newTestApp(t)
+	a.subtitlePlanMount.Store(&subtitleMount{disk: disk})
+	if !subtitlePassStorageReady() {
+		t.Fatal("declined a grant with room for one more record")
+	}
 	if err := disk.persistVerified(t.Context(), other, nil); err != nil {
 		t.Fatal(err)
+	}
+	if subtitlePassStorageReady() {
+		t.Fatal("maintenance could request more pieces while the record quota was full")
 	}
 	fullCount := subtitleMetrics.writeFailures[subtitleWriteQuotaFull].Load()
 	extra := subtitleFileKey{hash: testHash, fileID: 1 + max(legacy.fileID, other.fileID), size: 512}
@@ -266,6 +274,22 @@ func TestSubtitlePlanDiskLegacyFallbackAndQuota(t *testing.T) {
 		if p, hit, err := restarted.lookupStored(t.Context(), key); err != nil || !hit || p != nil {
 			t.Fatalf("reopened plan = %v, hit %v, err %v", p, hit, err)
 		}
+	}
+}
+
+func TestSubtitlePlanUnverifiedMountCannotGrow(t *testing.T) {
+	// A directory on the parent's filesystem cannot serve as a dedicated volume.
+	dir := filepath.Join(t.TempDir(), "cache", "index")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	guard := warmup.OpenAllocationGuard(dir, 200)
+	defer func() { _ = guard.Close() }()
+	if disk := openSubtitlePlanDisk(t.Context(), dir, subtitlePlanDiskQuota, guard); disk != nil {
+		t.Fatal("created a store on an unverified volume")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("unverified directory changed: %d entries, %v", len(entries), err)
 	}
 }
 

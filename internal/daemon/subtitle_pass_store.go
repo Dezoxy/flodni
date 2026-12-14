@@ -45,6 +45,7 @@ type subtitlePassHead struct {
 	Reason       string             `json:"reason,omitempty"`
 	Census       subtitlePassCensus `json:"census"`
 	Cursor       int                `json:"cursor"`
+	Sweep        int                `json:"sweep,omitempty"`
 	PerKind      int                `json:"per_kind"`
 	Limit        int64              `json:"limit"`
 	Charged      int64              `json:"charged"`
@@ -305,6 +306,7 @@ func encodeSubtitlePassHead(head subtitlePassHead, n int) ([]byte, bool) {
 func validSubtitlePassHead(head subtitlePassHead, n int) bool {
 	c := head.Census
 	if n < 0 || n > subtitlePassItemLimit || head.Cursor < 0 || head.Cursor > n ||
+		head.Sweep < 0 || head.Sweep > 1 || head.Sweep != 0 && head.Phase != subtitlePassPeers ||
 		head.PerKind < 0 || head.PerKind > subtitlePassItemLimit || c.Movies < 0 || c.Movies > subtitlePassItemLimit ||
 		c.TV < 0 || c.TV > subtitlePassItemLimit-c.Movies || c.Invalid < 0 || c.Invalid > c.Movies+c.TV ||
 		c.Duplicates < 0 || c.Duplicates > c.Movies+c.TV-c.Invalid ||

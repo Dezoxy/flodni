@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 
 	"flodni/internal/apiauth"
+	"flodni/internal/warmup"
 )
 
 // App holds the process-wide read-path state that the FUSE handle, the pump, the
@@ -59,6 +60,7 @@ type App struct {
 
 	subtitlePlanMount atomic.Pointer[subtitleMount]
 	subtitlePass      atomic.Pointer[subtitlePass]
+	cacheVolume       *warmup.AllocationGuard
 }
 
 // authOn reports whether any credential is enforced: an api_token (controlToken) or a

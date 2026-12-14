@@ -18,6 +18,8 @@ func (r subtitlePassPause) Error() string { return string(r) }
 const (
 	subtitlePassBusy               subtitlePassPause = "playback"
 	subtitlePassEngineBusy         subtitlePassPause = "engine_busy"
+	subtitlePassImportBusy         subtitlePassPause = "import"
+	subtitlePassWarmerBusy         subtitlePassPause = "warmer"
 	subtitlePassMountChanged       subtitlePassPause = "mount_changed"
 	subtitlePassStorageUnavailable subtitlePassPause = "storage_unavailable"
 	subtitlePassStorageFull        subtitlePassPause = "storage_full"
@@ -71,21 +73,32 @@ func (p *subtitlePass) run(job *subtitlePassJob) {
 }
 
 func (p *subtitlePass) startSnapshot(job *subtitlePassJob, head *subtitlePassHead) error {
-	ctx, cancel := context.WithTimeout(job.ctx, subtitlePassScanLimit)
-	defer cancel()
-	items, census, err := p.deps.inventory(ctx, p.source, job.request.PerKind, job.request.Priority)
+	gate := newSubtitlePassCensusGate(p, job.ctx)
+	if err := gate.check(true); err != nil {
+		return err
+	}
+	items, census, err := p.deps.inventory(job.ctx, p.source, job.request.PerKind, job.request.Priority, gate.progress)
 	if err != nil {
 		return err
 	}
 	rows := make([]subtitlePassRow, 0, len(items))
+	index := make(map[[32]byte]subtitlePassItem, len(items))
 	for _, item := range items {
+		if err := gate.progress(); err != nil {
+			return err
+		}
 		rows = append(rows, subtitlePassRow{Digest: item.digest, Kind: item.kind, Outcome: "pending"})
+		index[item.digest] = item
 	}
 	head.Census = census
+	if err := gate.check(true); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(job.ctx, gate.remaining)
+	defer cancel()
 	if err := p.store.replace(ctx, *head, rows); err != nil {
 		return err
 	}
-	index := indexSubtitlePassItems(items)
 	p.mu.Lock()
 	p.head, p.rows, p.items = *head, rows, index
 	p.resetCounts()
@@ -95,51 +108,148 @@ func (p *subtitlePass) startSnapshot(job *subtitlePassJob, head *subtitlePassHea
 }
 
 func (p *subtitlePass) restoreItems(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, subtitlePassScanLimit)
-	defer cancel()
-	items, _, err := p.deps.inventory(ctx, p.source, 0, nil)
+	gate := newSubtitlePassCensusGate(p, ctx)
+	if err := gate.check(true); err != nil {
+		return err
+	}
+	items, _, err := p.deps.inventory(ctx, p.source, 0, nil, gate.progress)
 	if err != nil {
 		return err
 	}
-	p.items = indexSubtitlePassItems(items)
+	index := make(map[[32]byte]subtitlePassItem, len(items))
+	for _, item := range items {
+		if err := gate.progress(); err != nil {
+			return err
+		}
+		index[item.digest] = item
+	}
+	if err := gate.check(true); err != nil {
+		return err
+	}
+	p.items = index
 	return nil
 }
 
-func indexSubtitlePassItems(items []subtitlePassItem) map[[32]byte]subtitlePassItem {
-	index := make(map[[32]byte]subtitlePassItem, len(items))
-	for _, item := range items {
-		index[item.digest] = item
-	}
-	return index
-}
-
 func (p *subtitlePass) runItems(job *subtitlePassJob, head *subtitlePassHead) error {
-	for head.Cursor < len(p.rows) {
+	misses := make(map[string]int)
+	if p.schedule != nil && head.Phase == subtitlePassPeers {
+		for cursor := range head.Cursor {
+			index := subtitlePassVisitIndex(len(p.rows), cursor, head.Sweep)
+			p.recordPeerMiss(misses, head.Sweep, p.rows[index])
+		}
+	}
+	forceWake := false
+	engineBackoffs := 0
+	for {
 		if err := job.ctx.Err(); err != nil {
 			return err
 		}
-		if err := p.admit(); err != nil {
+		if head.Cursor == len(p.rows) {
+			if p.schedule == nil || !p.beginPeerRetry(head) {
+				return nil
+			}
+			clear(misses)
+			if err := p.checkpoint(*head, -1, subtitlePassRow{}, false); err != nil {
+				return err
+			}
+			if err := p.schedule.wait(job.ctx, 0, false, subtitlePassWaitRetry, p.admit); err != nil {
+				return err
+			}
+		}
+		if p.schedule != nil {
+			if err := p.schedule.wait(job.ctx, 0, false, subtitlePassWaitNone, p.admit); err != nil {
+				return err
+			}
+		} else if err := p.admit(); err != nil {
 			return err
 		}
-		index := head.Cursor
+		index := subtitlePassVisitIndex(len(p.rows), head.Cursor, head.Sweep)
 		row := p.rows[index]
-		checked, err := p.runItem(job.ctx, head, index, &row)
+		if head.Sweep == 1 && !subtitlePassRetryRow(row) {
+			head.Cursor++
+			continue
+		}
+		item := p.items[row.Digest]
+		checked, err := p.runItem(job.ctx, head, index, &row, forceWake, misses[item.key.hash] >= 2, engineBackoffs >= 2)
 		if errors.Is(err, errSubtitlePassCheckpoint) {
 			return err
 		}
 		if err == nil {
+			forceWake = false
+			engineBackoffs = 0
 			head.Cursor++
+			if p.schedule != nil && head.Phase == subtitlePassPeers {
+				p.recordPeerMiss(misses, head.Sweep, row)
+			}
 		}
 		if err == nil || checked || head.Phase == subtitlePassPeers {
 			if saveErr := p.checkpoint(*head, index, row, checked); saveErr != nil {
 				return saveErr
 			}
 		}
-		if err != nil {
+		if err == nil {
+			continue
+		}
+		if p.schedule == nil {
+			return err
+		}
+		switch {
+		case errors.Is(err, errSubtitlePassWaitWake):
+			forceWake = true // the live hint changed before any wake reservation
+		case errors.Is(err, errSubtitlePassWaitRate):
+		case errors.Is(err, subtitlePassEngineBusy):
+			engineBackoffs++
+			if err := p.schedule.wait(job.ctx, 0, false, subtitlePassWaitEngine, p.admit); err != nil {
+				return err
+			}
+		case subtitlePassWaitFor(err) != subtitlePassWaitNone:
+		default:
 			return err
 		}
 	}
-	return nil
+}
+
+// Retry from the opposite end so a source-wide timeout at one offset does not
+// make the second sweep repeat the same sample.
+func subtitlePassVisitIndex(rows, cursor, sweep int) int {
+	if sweep == 1 {
+		return rows - 1 - cursor
+	}
+	return cursor
+}
+
+func subtitlePassRetryRow(row subtitlePassRow) bool {
+	if row.Ready || row.Tries >= 2 {
+		return false
+	}
+	switch row.Outcome {
+	case "peer_zero", "peer_retry", "source_deferred", "engine_deferred":
+		return true
+	}
+	return false
+}
+
+func (p *subtitlePass) beginPeerRetry(head *subtitlePassHead) bool {
+	if head.Phase != subtitlePassPeers || head.Sweep != 0 || head.BudgetClosed || head.Spent >= head.Limit {
+		return false
+	}
+	for _, row := range p.rows {
+		if subtitlePassRetryRow(row) {
+			head.Sweep, head.Cursor = 1, 0
+			return true
+		}
+	}
+	return false
+}
+
+func (p *subtitlePass) recordPeerMiss(misses map[string]int, sweep int, row subtitlePassRow) {
+	if item, ok := p.items[row.Digest]; ok {
+		if row.Outcome == "peers" || row.Outcome == "peer_retry" || row.Outcome == "peer_partial" {
+			delete(misses, item.key.hash)
+		} else if sweep == 0 && row.Outcome == "peer_zero" || sweep == 1 && row.Outcome == "peer_unavailable" && row.Tries > 0 {
+			misses[item.key.hash] = min(2, misses[item.key.hash]+1)
+		}
+	}
 }
 
 func (p *subtitlePass) finish(job *subtitlePassJob, head subtitlePassHead, err error) {
@@ -184,32 +294,41 @@ func (p *subtitlePass) admit() error {
 	if p.mount.ctx.Err() != nil || !p.deps.current() {
 		return subtitlePassMountChanged
 	}
+	if s := p.schedule; s != nil {
+		now := time.Now()
+		if s.foreground.busy(now) {
+			return subtitlePassBusy
+		}
+		if s.importing.busy(now) {
+			return subtitlePassImportBusy
+		}
+	}
 	if p.deps.busy() {
 		return subtitlePassBusy
+	}
+	if p.deps.warmBusy != nil && p.deps.warmBusy() {
+		return subtitlePassWarmerBusy
 	}
 	return nil
 }
 
-func (p *subtitlePass) runItem(parent context.Context, head *subtitlePassHead, index int, row *subtitlePassRow) (bool, error) {
+func (p *subtitlePass) runItem(parent context.Context, head *subtitlePassHead, index int, row *subtitlePassRow, forceWake, sourceDeferred, deferEngineBusy bool) (bool, error) {
 	item, ok := p.items[row.Digest]
 	if !ok || !p.matches(item) {
 		p.itemOutcome(head, row, false, "replaced")
 		return true, nil
 	}
-	limit := 4 * time.Second
-	if head.Phase == subtitlePassPeers {
-		limit = 20 * time.Second
-	}
-	ctx, finish := context.WithTimeout(parent, limit)
-	defer finish()
-	_, hit, err := p.deps.lookup(ctx, item.key)
+	lookup, finishLookup := context.WithTimeout(parent, 4*time.Second)
+	_, hit, err := p.deps.lookup(lookup, item.key)
+	lookupErr := lookup.Err()
+	finishLookup()
 	if err := parent.Err(); err != nil {
 		return false, err
 	}
 	if !p.deps.current() {
 		return false, subtitlePassMountChanged
 	}
-	if err != nil || ctx.Err() != nil {
+	if err != nil || lookupErr != nil {
 		return false, subtitlePassStorageUnavailable
 	}
 	if hit {
@@ -250,13 +369,39 @@ func (p *subtitlePass) runItem(parent context.Context, head *subtitlePassHead, i
 	if err := p.admit(); err != nil {
 		return true, err
 	}
+	if head.Phase != subtitlePassDry && p.deps.storageReady != nil && !p.deps.storageReady() {
+		return true, subtitlePassStorageUnavailable
+	}
 
+	peer := head.Phase == subtitlePassPeers && !sourceDeferred
+	limit := 4 * time.Second
+	if peer {
+		limit = 20 * time.Second
+		if s := p.schedule; s != nil {
+			bytes := int(min(head.Limit-head.Spent, subtitleLocalPieceBytes))
+			wake := forceWake || p.deps.live != nil && !p.deps.live(item.key.hash)
+			if err := s.wait(parent, bytes, wake, subtitlePassWaitNone, p.admit); err != nil {
+				return true, err
+			}
+			if warmPolicyUnavailable.Load() || warmContextBlocked(policy) {
+				p.itemOutcome(head, row, false, "policy")
+				return true, nil
+			}
+			if !p.matches(item) {
+				p.itemOutcome(head, row, false, "replaced")
+				return true, nil
+			}
+		}
+	}
+	ctx, finish := context.WithTimeout(parent, limit)
+	defer finish()
 	ctx, stop := p.watchItem(ctx, policy)
 	defer stop()
 	var projection *mkvfilter.Projection
+	var attempt subtitlePeerAttempt
 	priorGrants := head.Charged
-	if head.Phase == subtitlePassPeers {
-		projection, err = p.preparePeer(ctx, head, index, row, item, policy)
+	if peer {
+		projection, attempt, err = p.preparePeer(ctx, head, index, row, item, policy)
 	} else {
 		projection, err = p.deps.local(ctx, item.key, warmup.DiskWarmup)
 	}
@@ -267,7 +412,14 @@ func (p *subtitlePass) runItem(parent context.Context, head *subtitlePassHead, i
 		return true, err
 	}
 	if errors.Is(err, torr.ErrTorrentLifecycleBusy) {
+		if deferEngineBusy || row.Tries >= 2 {
+			p.itemOutcome(head, row, false, "engine_deferred")
+			return true, nil
+		}
 		return true, subtitlePassEngineBusy
+	}
+	if errors.Is(err, errSubtitlePassWaitWake) || errors.Is(err, errSubtitlePassWaitRate) {
+		return true, err
 	}
 	if cause := context.Cause(ctx); cause != nil {
 		var pause subtitlePassPause
@@ -291,11 +443,12 @@ func (p *subtitlePass) runItem(parent context.Context, head *subtitlePassHead, i
 			p.itemOutcome(head, row, false, "policy")
 		case errors.Is(err, subtitlePassStubChanged):
 			p.itemOutcome(head, row, false, "replaced")
-		case errors.Is(err, subtitlePassBusy), errors.Is(err, subtitlePassMountChanged):
+		case subtitlePassWaitFor(err) != subtitlePassWaitNone,
+			errors.Is(err, subtitlePassMountChanged), errors.Is(err, subtitlePassStorageUnavailable):
 			return true, err
 		case errors.Is(err, torr.ErrStoredPieceUnavailable), errors.Is(err, errSubtitleLocalBudget),
 			errors.Is(err, context.DeadlineExceeded):
-			p.itemOutcome(head, row, false, "needs_data")
+			p.recordNeedsData(head, row, attempt, sourceDeferred, err)
 		default:
 			p.itemOutcome(head, row, false, "error")
 		}
@@ -347,8 +500,8 @@ func (p *subtitlePass) runItem(parent context.Context, head *subtitlePassHead, i
 			p.itemOutcome(head, row, false, "error")
 		case errors.Is(err, subtitlePassMountChanged), errors.Is(context.Cause(ctx), subtitlePassMountChanged):
 			return true, subtitlePassMountChanged
-		case errors.Is(context.Cause(ctx), subtitlePassBusy):
-			return true, subtitlePassBusy
+		case subtitlePassWaitFor(context.Cause(ctx)) != subtitlePassWaitNone:
+			return true, context.Cause(ctx)
 		default:
 			return true, subtitlePassStorageUnavailable
 		}
@@ -365,6 +518,35 @@ func (p *subtitlePass) runItem(parent context.Context, head *subtitlePassHead, i
 	}
 	p.mount.noteStoredPlan(item.key)
 	return true, nil
+}
+
+func (p *subtitlePass) recordNeedsData(head *subtitlePassHead, row *subtitlePassRow, attempt subtitlePeerAttempt, sourceDeferred bool, err error) {
+	outcome := "needs_data"
+	if s := p.schedule; s != nil && head.Phase == subtitlePassPeers {
+		if sourceDeferred {
+			s.deferred.Add(1)
+			outcome = "source_deferred"
+			if head.Sweep == 1 && row.Tries > 0 && row.Outcome == "peer_zero" {
+				outcome = "peer_unavailable"
+			}
+		} else if attempt.Issued && !errors.Is(err, errSubtitleLocalBudget) {
+			if errors.Is(err, context.DeadlineExceeded) {
+				s.timeouts.Add(1)
+			}
+			if attempt.Observed == 0 && !attempt.Unknown {
+				outcome = "peer_zero"
+				if head.Sweep == 1 {
+					outcome = "peer_unavailable"
+				}
+			} else {
+				outcome = "peer_retry"
+				if head.Sweep == 1 {
+					outcome = "peer_partial"
+				}
+			}
+		}
+	}
+	p.itemOutcome(head, row, false, outcome)
 }
 
 func (p *subtitlePass) itemOutcome(head *subtitlePassHead, row *subtitlePassRow, ready bool, outcome string) {
@@ -389,6 +571,10 @@ func (p *subtitlePass) watchItem(parent context.Context, policy context.Context)
 	if policy != nil {
 		policyDone = policy.Done()
 	}
+	var foreground <-chan struct{}
+	if p.schedule != nil {
+		foreground = p.schedule.changed
+	}
 	go func() {
 		defer close(done)
 		ticker := time.NewTicker(subtitleWarmPoll)
@@ -400,6 +586,11 @@ func (p *subtitlePass) watchItem(parent context.Context, policy context.Context)
 			case <-policyDone:
 				cancel(subtitlePassPolicyBlocked)
 				return
+			case <-foreground:
+				if err := p.admit(); err != nil {
+					cancel(err)
+					return
+				}
 			case <-ticker.C:
 				if warmPolicyUnavailable.Load() {
 					cancel(subtitlePassPolicyBlocked)
@@ -418,10 +609,11 @@ func (p *subtitlePass) watchItem(parent context.Context, policy context.Context)
 	}
 }
 
-func (p *subtitlePass) preparePeer(ctx context.Context, head *subtitlePassHead, index int, row *subtitlePassRow, item subtitlePassItem, policy context.Context) (*mkvfilter.Projection, error) {
-	var reserved int64
-	reserve := func(bytes int64) error {
-		if err := ctx.Err(); err != nil {
+func (p *subtitlePass) preparePeer(ctx context.Context, head *subtitlePassHead, index int, row *subtitlePassRow, item subtitlePassItem, policy context.Context) (*mkvfilter.Projection, subtitlePeerAttempt, error) {
+	var reserved, measured int64
+	meterLost := false
+	check := func(ctx context.Context) error {
+		if err := context.Cause(ctx); err != nil {
 			return err
 		}
 		if err := p.admit(); err != nil {
@@ -433,12 +625,33 @@ func (p *subtitlePass) preparePeer(ctx context.Context, head *subtitlePassHead, 
 		if !p.matches(item) {
 			return subtitlePassStubChanged
 		}
+		return nil
+	}
+	reserve := func(bytes int64, willWake bool, observed int64, unknown bool) error {
+		if err := check(ctx); err != nil {
+			return err
+		}
+		if p.deps.storageReady != nil && !p.deps.storageReady() {
+			return subtitlePassStorageUnavailable
+		}
 		if bytes <= 0 {
 			return errSubtitlePassInvalid
 		}
-		if head.BudgetClosed || bytes > head.Limit-head.Spent {
+		if unknown || observed < measured {
+			meterLost = true
+			return subtitlePassMeterUnknown
+		}
+		measured = observed
+		remaining := head.Limit - head.Spent
+		overage := max(0, measured-reserved)
+		if head.BudgetClosed || overage > remaining || bytes > remaining-overage {
 			head.BudgetClosed = true
 			return errSubtitlePassBudget
+		}
+		if s := p.schedule; s != nil {
+			if err := s.permitPiece(bytes, willWake); err != nil {
+				return err
+			}
 		}
 
 		// A stopped or interrupted attempt keeps its full grant. Persist the
@@ -457,19 +670,33 @@ func (p *subtitlePass) preparePeer(ctx context.Context, head *subtitlePassHead, 
 		*head, *row = nextHead, nextRow
 		return nil
 	}
-	projection, observed, unknown, err := p.deps.peers(ctx, item.key, warmup.DiskWarmup, reserve)
-	if errors.Is(err, errSubtitlePassCheckpoint) {
-		return nil, err
+	projection, attempt, err := p.deps.peers(ctx, item.key, warmup.DiskWarmup, subtitlePeerPassControls{
+		reserve: reserve,
+		check:   check,
+		wake: func(ctx context.Context, activate func(context.Context) (<-chan struct{}, error)) error {
+			if err := check(ctx); err != nil {
+				return err
+			}
+			if s := p.schedule; s != nil {
+				return s.activate(ctx, activate)
+			}
+			_, err := activate(ctx)
+			return err
+		},
+	})
+	if s := p.schedule; s != nil && attempt.UsedLive {
+		s.existing.Add(1)
 	}
-	if reserved == 0 && observed == 0 {
-		return projection, err
+	if errors.Is(err, errSubtitlePassCheckpoint) {
+		return nil, attempt, err
+	}
+	observed, unknown := max(attempt.Observed, measured), attempt.Unknown || meterLost || attempt.Observed < measured
+	if reserved == 0 && observed == 0 && !unknown {
+		return projection, attempt, err
 	}
 	head.InFlight = false
 	if reserved == 0 && observed != 0 {
 		unknown = true
-	}
-	if observed < 0 {
-		observed, unknown = 0, true
 	}
 	head.Observed = subtitlePassAdd(head.Observed, observed)
 	head.Spent = subtitlePassAdd(head.Spent, max(0, observed-reserved))
@@ -478,9 +705,9 @@ func (p *subtitlePass) preparePeer(ctx context.Context, head *subtitlePassHead, 
 	}
 	if unknown {
 		head.Unknown = subtitlePassAdd(head.Unknown, 1)
-		return nil, subtitlePassMeterUnknown
+		return nil, attempt, subtitlePassMeterUnknown
 	}
-	return projection, err
+	return projection, attempt, err
 }
 
 func subtitlePassAdd(a, b int64) int64 {

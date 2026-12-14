@@ -22,7 +22,21 @@ type SubtitleStub struct {
 // WalkSubtitleStubs examines each physical MKV candidate once without using the
 // mount or following symlinks. A missing media subdirectory is empty. Other
 // directory and read errors stop the census rather than presenting it as complete.
-func WalkSubtitleStubs(ctx context.Context, source string, visit func(SubtitleStub) error) error {
+// Check can yield between physical entries while the directory remains open.
+func WalkSubtitleStubs(ctx context.Context, source string, check func() error, visit func(SubtitleStub) error) error {
+	progress := check
+	check = func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if progress != nil {
+			return progress()
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return err
+	}
 	if source == "" {
 		return os.ErrInvalid
 	}
@@ -36,6 +50,9 @@ func WalkSubtitleStubs(ctx context.Context, source string, visit func(SubtitleSt
 	}
 	defer func() { _ = root.Close() }()
 	for _, kind := range []string{"movies", "tv"} {
+		if err := check(); err != nil {
+			return err
+		}
 		dir, err := openSubtitleDirectory(root, kind)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -43,7 +60,7 @@ func WalkSubtitleStubs(ctx context.Context, source string, visit func(SubtitleSt
 		if err != nil {
 			return err
 		}
-		err = walkSubtitleDirectory(ctx, dir, source, []string{kind}, visit)
+		err = walkSubtitleDirectory(dir, source, []string{kind}, check, visit)
 		_ = dir.Close()
 		if err != nil {
 			return err
@@ -60,17 +77,17 @@ func openSubtitleDirectory(parent *os.File, name string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), name), nil
 }
 
-func walkSubtitleDirectory(ctx context.Context, dir *os.File, source string, parts []string, visit func(SubtitleStub) error) error {
+func walkSubtitleDirectory(dir *os.File, source string, parts []string, check func() error, visit func(SubtitleStub) error) error {
 	if len(parts) > 128 {
 		return os.ErrInvalid
 	}
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := check(); err != nil {
 			return err
 		}
 		entries, err := dir.ReadDir(128)
 		for _, entry := range entries {
-			if err := ctx.Err(); err != nil {
+			if err := check(); err != nil {
 				return err
 			}
 			child := append(parts, entry.Name())
@@ -86,7 +103,7 @@ func walkSubtitleDirectory(ctx context.Context, dir *os.File, source string, par
 				if err != nil {
 					return err
 				}
-				err = walkSubtitleDirectory(ctx, next, source, child, visit)
+				err = walkSubtitleDirectory(next, source, child, check, visit)
 				_ = next.Close()
 				if err != nil {
 					return err

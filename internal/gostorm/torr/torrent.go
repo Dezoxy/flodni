@@ -158,9 +158,14 @@ func retrackWhenPublic(tor *torrent.Torrent, mode int, defTrackers, fileTrackers
 }
 
 func NewTorrent(spec *torrent.TorrentSpec, bt *BTServer) (*Torrent, error) {
+	t, _, err := newTorrentWithGeneration(spec, bt)
+	return t, err
+}
+
+func newTorrentWithGeneration(spec *torrent.TorrentSpec, bt *BTServer) (*Torrent, <-chan struct{}, error) {
 	// https://github.com/anacrolix/torrent/issues/747
 	if bt == nil {
-		return nil, errors.New("BT client not connected")
+		return nil, nil, errors.New("BT client not connected")
 	}
 	dropPublicTrackers(spec, publicTrackers)
 	retrackSpec(spec, settings.BTsets.RetrackersMode, utils.GetDefTrackers, utils.GetTrackerFromFile)
@@ -168,7 +173,7 @@ func NewTorrent(spec *torrent.TorrentSpec, bt *BTServer) (*Torrent, error) {
 	// Disconnect nils bt.client under bt.mu during a settings reconnect: read it under the lock.
 	client, _ := bt.clientAndStorage()
 	if client == nil {
-		return nil, errors.New("BT client not connected")
+		return nil, nil, errors.New("BT client not connected")
 	}
 
 	// AddTorrentSpec merges a spec's trackers into a torrent the engine already holds.
@@ -193,9 +198,13 @@ func NewTorrent(spec *torrent.TorrentSpec, bt *BTServer) (*Torrent, error) {
 			addSpec = &noTrackers
 		}
 	}
-	goTorrent, _, err := client.AddTorrentSpec(addSpec)
+	goTorrent, added, err := client.AddTorrentSpec(addSpec)
+	var created <-chan struct{}
+	if added {
+		created = goTorrent.Closed()
+	}
 	if err != nil {
-		return nil, err
+		return nil, created, err
 	}
 
 	// Runs after the unlock below (defers run last in, first out): the hook reads daemon
@@ -209,7 +218,7 @@ func NewTorrent(spec *torrent.TorrentSpec, bt *BTServer) (*Torrent, error) {
 	bt.mu.Lock()
 	defer bt.mu.Unlock()
 	if tor, ok := bt.torrents[spec.InfoHash]; ok {
-		return tor, nil
+		return tor, created, nil
 	}
 
 	timeout := time.Second * time.Duration(settings.BTsets.TorrentDisconnectTimeout)
@@ -232,7 +241,7 @@ func NewTorrent(spec *torrent.TorrentSpec, bt *BTServer) (*Torrent, error) {
 	if len(spec.InfoBytes) == 0 {
 		go retrackWhenPublic(goTorrent, settings.BTsets.RetrackersMode, utils.GetDefTrackers, utils.GetTrackerFromFile)
 	}
-	return torr, nil
+	return torr, created, nil
 }
 
 // ConfirmedPlayback, when set, says whether a webhook-confirmed playback of the torrent is

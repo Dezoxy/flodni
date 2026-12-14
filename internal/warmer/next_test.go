@@ -2,6 +2,7 @@ package warmer
 
 import (
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -89,9 +90,38 @@ func TestAddNextIsRefusedWithTheSwitchOff(t *testing.T) {
 		t.Fatal("done ran for a refused file")
 	}
 	var nilW *Warmer
-	if nilW.AddNext("aa", f(2), nil) {
+	if nilW.AddNext("aa", f(2), nil) || nilW.NextBusy() || !nilW.Idle() {
 		t.Fatal("a nil warmer took a file")
 	}
+}
+
+func TestNextBusyIncludesQueuedAndRunningWhileNormalWarmerIsIdle(t *testing.T) {
+	e := newEnv(t, nil)
+	block, entered := make(chan struct{}), make(chan struct{}, 2)
+	release := sync.OnceFunc(func() { close(block) })
+	t.Cleanup(release)
+	e.set(func() {
+		e.fill = func(_ int, req warmup.FillRequest) (warmup.FillResult, error) {
+			if !req.RoomOnly {
+				entered <- struct{}{}
+				<-block
+			}
+			return warmup.FillResult{}, nil
+		}
+	})
+	if !e.w.AddNext("aa", f(2), nil) || !e.w.AddNext("bb", f(3), nil) {
+		t.Fatal("next worker did not accept both tasks")
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("next worker did not start")
+	}
+	if got := e.w.nextWork.Load(); got != 2 || !e.w.NextBusy() || !e.w.Idle() {
+		t.Fatalf("next activity did not report both requests independently: count=%d", got)
+	}
+	release()
+	e.until("the end of next work", func() bool { return !e.w.NextBusy() })
 }
 
 func TestAddNextIsNotRetriedAfterACacheFailure(t *testing.T) {

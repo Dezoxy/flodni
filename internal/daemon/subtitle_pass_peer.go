@@ -21,23 +21,37 @@ type subtitlePeerSource interface {
 	PayloadBytes() (int64, bool)
 	FinalPayloadBytes() (int64, bool)
 	Current() bool
+	Generation() <-chan struct{}
+}
+
+type subtitlePeerPassControls struct {
+	reserve func(pieceBytes int64, willWake bool, observed int64, unknown bool) error
+	wake    func(context.Context, func(context.Context) (<-chan struct{}, error)) error
+	check   func(context.Context) error
+}
+
+type subtitlePeerAttempt struct {
+	Observed int64
+	Unknown  bool
+	Issued   bool
+	UsedLive bool
 }
 
 // prepareSubtitleWithPeers builds one plan for explicitly admitted maintenance.
-// observe is the incoming payload delta of the shared torrent generation, from
+// Observed is the incoming payload delta of the shared torrent generation, from
 // just before demand (after a wake, if one was needed) through reader cleanup.
 // Unknown means a piece demand could have started without a usable meter.
-func prepareSubtitleWithPeers(ctx context.Context, key subtitleFileKey, disk *warmup.DiskWarmupCache, reserve func(pieceBytes int64) error) (*mkvfilter.Projection, int64, bool, error) {
+func prepareSubtitleWithPeers(ctx context.Context, key subtitleFileKey, disk *warmup.DiskWarmupCache, controls subtitlePeerPassControls) (*mkvfilter.Projection, subtitlePeerAttempt, error) {
 	if _, ok := subtitlePlanKeyDigest(key); !ok || key.size < 4 {
-		return nil, 0, false, errSubtitleLocalIdentity
+		return nil, subtitlePeerAttempt{}, errSubtitleLocalIdentity
 	}
-	if _, ok := ctx.Deadline(); !ok || reserve == nil {
-		return nil, 0, false, errSubtitleLocalBudget
+	if _, ok := ctx.Deadline(); !ok || controls.reserve == nil {
+		return nil, subtitlePeerAttempt{}, errSubtitleLocalBudget
 	}
 	key.hash = library.CanonicalHash(key.hash)
 	policy := backgroundWarmContext(key.hash)
 	if warmContextBlocked(policy) {
-		return nil, 0, false, subtitleWarmPolicy
+		return nil, subtitlePeerAttempt{}, subtitleWarmPolicy
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -47,9 +61,9 @@ func prepareSubtitleWithPeers(ctx context.Context, key subtitleFileKey, disk *wa
 	}
 	var file *torr.StoredV1File
 	r := subtitlePeerReader{
-		local:   subtitleLocalReader{ctx: ctx, key: key, resident: torr.ReadVerifiedResident},
-		policy:  policy,
-		reserve: reserve,
+		local:    subtitleLocalReader{ctx: ctx, key: key, resident: torr.ReadVerifiedResident},
+		policy:   policy,
+		controls: controls,
 		load: func() (subtitlePeerLayout, error) {
 			var err error
 			file, err = torr.LoadStoredV1File(ctx, key.hash, key.fileID, key.size)
@@ -67,9 +81,12 @@ func prepareSubtitleWithPeers(ctx context.Context, key subtitleFileKey, disk *wa
 		},
 	}
 	if client, ok := nativeBridge.(interface {
-		WakeStoredForSubtitlePass(context.Context, string) error
+		WakeStoredForSubtitlePass(context.Context, string) (<-chan struct{}, error)
 	}); ok {
-		r.wake = func() error { return client.WakeStoredForSubtitlePass(ctx, key.hash) }
+		r.canWake = torr.SubtitlePassCanWake
+		r.wake = func(ctx context.Context) (<-chan struct{}, error) {
+			return client.WakeStoredForSubtitlePass(ctx, key.hash)
+		}
 	}
 	if disk != nil {
 		r.local.candidate = func(ctx context.Context, id int, size, offset int64, data []byte) (int, error) {
@@ -85,12 +102,13 @@ type subtitlePeerPiece struct {
 }
 
 type subtitlePeerReader struct {
-	local   subtitleLocalReader
-	policy  context.Context
-	load    func() (subtitlePeerLayout, error)
-	open    func() (subtitlePeerSource, error)
-	wake    func() error
-	reserve func(int64) error
+	local    subtitleLocalReader
+	policy   context.Context
+	load     func() (subtitlePeerLayout, error)
+	open     func() (subtitlePeerSource, error)
+	canWake  func() bool
+	wake     func(context.Context) (<-chan struct{}, error)
+	controls subtitlePeerPassControls
 
 	layout subtitlePeerLayout
 	source subtitlePeerSource
@@ -99,24 +117,28 @@ type subtitlePeerReader struct {
 	bytes  int64
 
 	started      bool
+	created      <-chan struct{}
 	before       int64
 	measured     bool
 	admissionErr error
 }
 
-func (r *subtitlePeerReader) plan() (*mkvfilter.Projection, int64, bool, error) {
+func (r *subtitlePeerReader) plan() (*mkvfilter.Projection, subtitlePeerAttempt, error) {
 	if err := r.check(); err != nil {
-		return nil, 0, false, err
+		return nil, subtitlePeerAttempt{}, err
 	}
 	p, err := mkvfilter.Plan(r, r.local.key.size)
 	observed, unknown := r.observation()
+	attempt := subtitlePeerAttempt{
+		Observed: observed, Unknown: unknown, Issued: r.started, UsedLive: r.started && r.created == nil,
+	}
 	if stop := r.check(); stop != nil {
 		err = stop
 	}
 	if err != nil {
-		return nil, observed, unknown, err
+		return nil, attempt, err
 	}
-	return p, observed, unknown, nil
+	return p, attempt, nil
 }
 
 func (r *subtitlePeerReader) check() error {
@@ -249,7 +271,7 @@ func (r *subtitlePeerReader) fetchPiece(p []byte, off, size int64, piece *subtit
 	}
 	if r.source == nil {
 		source, err := r.open()
-		if err != nil && (!errors.Is(err, torr.ErrStoredPeerNotLive) || r.wake == nil) {
+		if err != nil && (!errors.Is(err, torr.ErrStoredPeerNotLive) || r.wake == nil || r.controls.wake == nil) {
 			return err
 		}
 		r.source = source
@@ -265,9 +287,14 @@ func (r *subtitlePeerReader) fetchPiece(p []byte, off, size int64, piece *subtit
 	if err := r.check(); err != nil {
 		return err
 	}
+	if r.source == nil && r.canWake != nil && !r.canWake() {
+		r.admissionErr = torr.ErrTorrentLifecycleBusy
+		return r.admissionErr
+	}
 	// The serial worker persists this debit before wake or demand. There
 	// is no refund if bytes become available or cancellation wins afterward.
-	if err := r.reserve(size); err != nil {
+	observed, unknown := r.observation()
+	if err := r.controls.reserve(size, r.source == nil, observed, unknown); err != nil {
 		r.admissionErr = err
 		return err
 	}
@@ -276,15 +303,26 @@ func (r *subtitlePeerReader) fetchPiece(p []byte, off, size int64, piece *subtit
 		return err
 	}
 	if r.source == nil {
-		if err := r.wake(); err != nil {
-			if errors.Is(err, torr.ErrTorrentLifecycleBusy) {
-				r.admissionErr = err // a parser fallback must not start another wake
+		wake := func(ctx context.Context) (<-chan struct{}, error) {
+			if err := r.checkPeerAction(ctx); err != nil {
+				return nil, err
 			}
+			created, err := r.wake(ctx)
+			r.created = created
+			return created, err
+		}
+		if err := r.controls.wake(r.local.ctx, wake); err != nil {
+			r.admissionErr = err // a parser fallback must not start another wake
 			return err
 		}
 		source, err := r.open()
 		if err != nil {
+			r.admissionErr = err
 			return err
+		}
+		if r.created != nil && source.Generation() != r.created {
+			r.admissionErr = torr.ErrStoredPieceUnavailable
+			return r.admissionErr
 		}
 		r.source = source
 	}
@@ -297,7 +335,7 @@ func (r *subtitlePeerReader) fetchPiece(p []byte, off, size int64, piece *subtit
 	if r.source.ReadResident(p, off) {
 		return nil
 	}
-	if err := r.check(); err != nil {
+	if err := r.checkPeerAction(r.local.ctx); err != nil {
 		return err
 	}
 	issued, err := r.source.TriggerPiece(r.local.ctx, piece.index)
@@ -310,6 +348,23 @@ func (r *subtitlePeerReader) fetchPiece(p []byte, off, size int64, piece *subtit
 	}
 	if !r.source.ReadResident(p, off) {
 		return torr.ErrStoredPieceUnavailable
+	}
+	return nil
+}
+
+func (r *subtitlePeerReader) checkPeerAction(ctx context.Context) error {
+	if err := r.check(); err != nil {
+		return err
+	}
+	if err := context.Cause(ctx); err != nil {
+		r.admissionErr = err
+		return err
+	}
+	if r.controls.check != nil {
+		if err := r.controls.check(ctx); err != nil {
+			r.admissionErr = err
+			return err
+		}
 	}
 	return nil
 }

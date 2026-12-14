@@ -260,6 +260,16 @@ func collectFuseReadAheadProm(w *promtext.Writer) {
 }
 
 func collectWarmupProm(w *promtext.Writer) {
+	var volume warmup.AllocationSnapshot
+	if app != nil {
+		volume = app.cacheVolume.Snapshot()
+	}
+	w.Gauge("flodni_cache_volume_guard_enabled", "Whether the dedicated volume guard is configured.", promSample(int64(boolToInt(volume.Enabled))))
+	w.Gauge("flodni_cache_volume_available", "Whether Flodni can verify the guarded cache mount and measure its usage.", promSample(int64(boolToInt(volume.Available))))
+	w.Gauge("flodni_cache_volume_limit_bytes", "Aggregate cache allowance in bytes.", promSample(volume.LimitBytes))
+	w.Gauge("flodni_cache_volume_used_bytes", "Allocated bytes on the guarded volume, including files outside the index.", promSample(volume.UsedBytes))
+	w.Gauge("flodni_cache_volume_reserved_bytes", "Additional bytes held back for safety and work in progress.", promSample(volume.ReservedBytes))
+	w.Counter("flodni_cache_volume_refusals_total", "Cache growth requests declined by volume admission.", promtext.Sample{Value: float64(volume.Refusals)})
 	st := warmup.CounterStats()
 	if d := warmup.DiskWarmup; d != nil {
 		w.Gauge("flodni_warmup_cache_bytes",

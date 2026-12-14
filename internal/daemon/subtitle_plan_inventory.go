@@ -28,6 +28,7 @@ type subtitlePlanInventory struct {
 
 type subtitlePlanDiskStats struct {
 	ready   bool
+	unit    int64
 	bytes   int64
 	legacy  int64
 	sharded int64
@@ -176,6 +177,7 @@ func (d *subtitlePlanDisk) scanInventory() error {
 func (d *subtitlePlanDisk) publishInventory() {
 	// Copy the worker's mutable state before exposing it to readers.
 	snapshot := d.inventory.stats
+	snapshot.unit = d.inventory.unit
 	d.stats.Store(&snapshot)
 }
 
@@ -186,4 +188,19 @@ func (d *subtitlePlanDisk) storageStats() subtitlePlanDiskStats {
 		}
 	}
 	return subtitlePlanDiskStats{}
+}
+
+// Check both limits before asking peers for data. The writer reserves
+// space again at publication because an intervening import can use it.
+func subtitlePassStorageReady() bool {
+	if app == nil {
+		return false
+	}
+	mount := app.subtitlePlanMount.Load()
+	if mount == nil || mount.disk == nil {
+		return false
+	}
+	disk := mount.disk
+	stats := disk.storageStats()
+	return stats.ready && stats.unit > 0 && stats.unit <= disk.quota-stats.bytes && disk.guard.CanPrepare()
 }

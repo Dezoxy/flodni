@@ -40,6 +40,7 @@ to a media server.
 - [0011 Retain subtitle plans independently of cached media](decisions/0011-retain-subtitle-plans.md) (accepted)
 - [0012 Verify local metadata before preparing subtitle plans](decisions/0012-verify-local-subtitle-metadata.md) (accepted)
 - [0013 Checkpoint one explicit library preparation run](decisions/0013-checkpoint-subtitle-preparation.md) (accepted)
+- [0014 Bound cache growth on a dedicated volume](decisions/0014-bound-cache-growth.md) (accepted)
 
 New ADR: copy [templates/adr.md](templates/adr.md) to
 `decisions/NNNN-short-title.md`. Keep this index up to date; there is

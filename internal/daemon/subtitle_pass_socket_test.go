@@ -53,11 +53,11 @@ func TestSubtitlePassSocketRoundTripAndExpectedSnapshotID(t *testing.T) {
 		wanted[i][31] = byte(i + 1)
 	}
 	original := f.deps.inventory
-	f.deps.inventory = func(ctx context.Context, source string, limit int, prio [][32]byte) ([]subtitlePassItem, subtitlePassCensus, error) {
+	f.deps.inventory = func(ctx context.Context, source string, limit int, prio [][32]byte, progress func() error) ([]subtitlePassItem, subtitlePassCensus, error) {
 		if limit != 0 && (limit != 100 || !slices.Equal(prio, wanted)) {
 			t.Errorf("pilot inputs changed on the wire: limit=%d priority count=%d", limit, len(prio))
 		}
-		return original(ctx, source, limit, prio)
+		return original(ctx, source, limit, prio, progress)
 	}
 	p := f.open(t)
 	s := testSubtitlePassSocket(t, f.dir, p)
@@ -243,7 +243,7 @@ func TestSubtitlePassConcurrentShutdownDrainsOneOwner(t *testing.T) {
 	started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
-	f.deps.inventory = func(ctx context.Context, _ string, _ int, _ [][32]byte) ([]subtitlePassItem, subtitlePassCensus, error) {
+	f.deps.inventory = func(ctx context.Context, _ string, _ int, _ [][32]byte, _ func() error) ([]subtitlePassItem, subtitlePassCensus, error) {
 		close(started)
 		<-ctx.Done()
 		close(canceled)

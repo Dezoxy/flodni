@@ -27,6 +27,7 @@ var lifeMu sync.Mutex
 
 // newTorrent is how the lifecycle adds a torrent to the engine; tests replace it.
 var newTorrent = NewTorrent
+var newSubtitlePassTorrent = newTorrentWithGeneration
 
 // ErrNotStored means the engine keeps no record of the hash that holds metainfo, so
 // a wake refused it. A bare magnet for such a hash would be added with the public
@@ -85,46 +86,58 @@ func LoadStored(hashHex string) (*Torrent, error) {
 	}
 	lifeMu.Lock()
 	defer lifeMu.Unlock()
-	return loadStoredLocked(context.Background(), hash, false)
+	t, _, err := loadStoredLocked(context.Background(), hash, false)
+	return t, err
+}
+
+// SubtitlePassCanWake checks for existing lifecycle contention without waiting.
+// The actual wake must still acquire the lock again after the durable debit.
+func SubtitlePassCanWake() bool {
+	if !lifeMu.TryLock() {
+		return false
+	}
+	lifeMu.Unlock()
+	return true
 }
 
 // LoadStoredForSubtitlePass uses the same stored-only load, but an explicit
-// maintenance attempt does not queue behind another lifecycle operation.
-func LoadStoredForSubtitlePass(ctx context.Context, hashHex string) (*Torrent, error) {
+// maintenance attempt does not queue behind another lifecycle operation. The
+// generation signal is preserved if cancellation follows engine creation.
+func LoadStoredForSubtitlePass(ctx context.Context, hashHex string) (*Torrent, <-chan struct{}, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	hash, ok := parseHash(hashHex)
 	if !ok {
-		return nil, fmt.Errorf("%w: malformed hash", ErrNotStored)
+		return nil, nil, fmt.Errorf("%w: malformed hash", ErrNotStored)
 	}
 	if !lifeMu.TryLock() {
-		return nil, ErrTorrentLifecycleBusy
+		return nil, nil, ErrTorrentLifecycleBusy
 	}
 	defer lifeMu.Unlock()
-	t, err := loadStoredLocked(ctx, hash, true)
+	t, created, err := loadStoredLocked(ctx, hash, true)
 	if err != nil {
-		return nil, err
+		return nil, created, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, created, err
 	}
-	return t, nil
+	return t, created, nil
 }
 
-func loadStoredLocked(ctx context.Context, hash metainfo.Hash, maintenance bool) (*Torrent, error) {
+func loadStoredLocked(ctx context.Context, hash metainfo.Hash, maintenance bool) (*Torrent, <-chan struct{}, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	btsMu.RLock()
 	localBts := bts
 	btsMu.RUnlock()
 	if localBts == nil {
 		// No engine yet: nothing may be added, but this says nothing about the hash.
-		return nil, ErrEngineNotReady
+		return nil, nil, ErrEngineNotReady
 	}
 	if held := localBts.GetTorrent(hash); held != nil {
-		return held, nil
+		return held, nil, nil
 	}
 	var rec *Torrent
 	if maintenance {
@@ -133,24 +146,31 @@ func loadStoredLocked(ctx context.Context, hash metainfo.Hash, maintenance bool)
 		rec = GetTorrentDB(hash)
 	}
 	if rec == nil || rec.TorrentSpec == nil {
-		return nil, ErrNotStored
+		return nil, nil, ErrNotStored
 	}
 	// A record without metainfo would be added as a bare magnet: its private flag
 	// unknown, so the DHT and PEX stay on until the metainfo arrives.
 	if len(rec.TorrentSpec.InfoBytes) == 0 {
-		return nil, fmt.Errorf("%w: its record holds no metainfo", ErrNotStored)
+		return nil, nil, fmt.Errorf("%w: its record holds no metainfo", ErrNotStored)
 	}
 	if maintenance && (rec.TorrentSpec.InfoHash != hash || len(rec.TorrentSpec.InfoBytes) > storedMaxInfoBytes ||
 		metainfo.HashBytes(rec.TorrentSpec.InfoBytes) != hash) {
-		return nil, fmt.Errorf("%w: stored metainfo no longer matches", ErrNotStored)
+		return nil, nil, fmt.Errorf("%w: stored metainfo no longer matches", ErrNotStored)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	t, err := newTorrent(rec.TorrentSpec, localBts)
+	var t *Torrent
+	var created <-chan struct{}
+	var err error
+	if maintenance {
+		t, created, err = newSubtitlePassTorrent(rec.TorrentSpec, localBts)
+	} else {
+		t, err = newTorrent(rec.TorrentSpec, localBts)
+	}
 	if err != nil {
 		log.TLogln("error load stored torrent:", err)
-		return nil, err
+		return nil, created, err
 	}
 	t.Title = rec.Title
 	t.Poster = rec.Poster
@@ -158,7 +178,7 @@ func loadStoredLocked(ctx context.Context, hash metainfo.Hash, maintenance bool)
 	t.Size = rec.Size
 	t.Timestamp = rec.Timestamp
 	t.Category = rec.Category
-	return t, nil
+	return t, created, nil
 }
 
 // addUnderLock is AddTorrent's first half: it fills the spec from the record and

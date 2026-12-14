@@ -16,6 +16,7 @@ import (
 
 	"flodni/internal/library"
 	"flodni/internal/mkvfilter"
+	"flodni/internal/warmup"
 
 	"golang.org/x/sys/unix"
 )
@@ -51,6 +52,7 @@ type subtitlePlanDisk struct {
 	jobs  chan subtitlePlanDiskJob
 	done  chan struct{}
 	quota int64
+	guard *warmup.AllocationGuard
 	stats atomic.Pointer[subtitlePlanDiskStats]
 
 	inventory *subtitlePlanInventory // disk worker only
@@ -74,10 +76,10 @@ type subtitlePlanDiskResult struct {
 }
 
 func newSubtitlePlanDisk(ctx context.Context, warmupDir string) *subtitlePlanDisk {
-	return openSubtitlePlanDisk(ctx, warmupDir, subtitlePlanDiskQuota)
+	return openSubtitlePlanDisk(ctx, warmupDir, subtitlePlanDiskQuota, nil)
 }
 
-func openSubtitlePlanDisk(ctx context.Context, warmupDir string, quota int64) *subtitlePlanDisk {
+func openSubtitlePlanDisk(ctx context.Context, warmupDir string, quota int64, guard *warmup.AllocationGuard) *subtitlePlanDisk {
 	if ctx == nil || ctx.Err() != nil || warmupDir == "" || filepath.Clean(warmupDir) == string(os.PathSeparator) {
 		return nil
 	}
@@ -88,14 +90,22 @@ func openSubtitlePlanDisk(ctx context.Context, warmupDir string, quota int64) *s
 	defer func() { _ = warmup.Close() }()
 	info, err := warmup.Stat(".")
 	fsRoot, rootErr := os.Stat(string(os.PathSeparator))
-	if err != nil || rootErr != nil || os.SameFile(info, fsRoot) {
+	if err != nil || rootErr != nil || os.SameFile(info, fsRoot) || !guard.MatchesIndex(info) {
 		return nil
 	}
-	root, err := openSubtitlePlanDir(warmup, subtitlePlanDiskDir, true)
+	// Reserve the store directory and writer lock together. On a verified
+	// volume at capacity we can still open existing plans without growing it.
+	finish, create := guard.ReservePlan(8 << 10)
+	if create {
+		defer finish(true)
+	} else if !guard.Snapshot().Available {
+		return nil
+	}
+	root, err := openSubtitlePlanDir(warmup, subtitlePlanDiskDir, create)
 	if err != nil {
 		return nil
 	}
-	lock := lockSubtitlePlanWriter(root)
+	lock := lockSubtitlePlanWriter(root, create)
 	if lock == nil {
 		_ = root.Close()
 		return nil
@@ -108,7 +118,8 @@ func openSubtitlePlanDisk(ctx context.Context, warmupDir string, quota int64) *s
 		return nil
 	}
 	disk := &subtitlePlanDisk{
-		ctx: ctx, root: root, jobs: make(chan subtitlePlanDiskJob, subtitlePlanDiskQueueLimit), done: make(chan struct{}), quota: quota,
+		guard: guard,
+		ctx:   ctx, root: root, jobs: make(chan subtitlePlanDiskJob, subtitlePlanDiskQueueLimit), done: make(chan struct{}), quota: quota,
 	}
 	go func() {
 		defer close(disk.done)
@@ -160,12 +171,16 @@ func privateSubtitlePlanFile(info os.FileInfo) bool {
 	return info.Mode().IsRegular() && privateSubtitlePlanPath(info) && info.Sys().(*syscall.Stat_t).Nlink == 1
 }
 
-func lockSubtitlePlanWriter(root *os.Root) *os.File {
+func lockSubtitlePlanWriter(root *os.Root, create bool) *os.File {
 	info, err := root.Lstat(subtitlePlanDiskLock)
 	if (err == nil && !privateSubtitlePlanFile(info)) || (err != nil && !errors.Is(err, os.ErrNotExist)) {
 		return nil
 	}
-	lock, err := root.OpenFile(subtitlePlanDiskLock, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	flags := os.O_RDWR | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	if create {
+		flags |= os.O_CREATE
+	}
+	lock, err := root.OpenFile(subtitlePlanDiskLock, flags, 0600)
 	if err != nil {
 		return nil
 	}
@@ -468,6 +483,14 @@ func (d *subtitlePlanDisk) saveRecord(job subtitlePlanDiskJob) error {
 	if d.inventory.unit > d.quota-d.inventory.stats.bytes {
 		return errSubtitlePlanDiskFull
 	}
+	// A publish can allocate two new directories and a staging record.
+	// The old record, if any, is still present in the filesystem sample.
+	finish, ok := d.guard.ReservePlan(16 << 10)
+	if !ok {
+		return errSubtitlePlanDiskFull
+	}
+	settled := false
+	defer func() { finish(settled) }()
 	shard, err := d.openShard(job.digest, true)
 	if err != nil {
 		return err
@@ -477,6 +500,7 @@ func (d *subtitlePlanDisk) saveRecord(job subtitlePlanDiskJob) error {
 	if err := d.write(job.ctx, shard, job.digest, record, job.beforePublish); err != nil {
 		return err
 	}
+	settled = true // write syncs the record before the atomic rename
 	if job.reply != nil {
 		result := readSubtitlePlan(job.ctx, shard, subtitlePlanRecordName(job.digest), job.digest, job.size)
 		if result.err != nil {

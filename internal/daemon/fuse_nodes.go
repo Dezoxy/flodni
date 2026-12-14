@@ -604,6 +604,9 @@ func (n *VirtualMkvNode) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.
 }
 
 func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	if activity := beginSubtitlePassForeground(); activity != nil {
+		defer activity.leave()
+	}
 	if gc().LogLevel == "DEBUG" {
 		logger.Info(fmt.Sprintf("=== OPEN VIRTUAL === path=%s", n.vMeta.Path), "path", n.vMeta.Path)
 	}

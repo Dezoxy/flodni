@@ -386,8 +386,8 @@ Pause becomes available once the initial census publishes its snapshot.
 Stop can cancel the census earlier and preserve the previous snapshot
 if the replacement has yet to commit. Once the final checkpoint begins,
 pause and stop can report a conflict. Check status for the final outcome.
-If another operation holds the engine lock, `engine_busy` keeps the
-cursor on the same file. A grant already recorded remains spent.
+Engine contention gets a bounded retry. A grant already recorded
+remains spent.
 
 Flodni keeps one private `subtitle-pass.db` checkpoint in its state
 directory, limited to 64 MiB. It holds identity digests, outcomes and
@@ -416,6 +416,32 @@ can predate requests, so check the remaining allowance separately.
 Run `verify` for fresh readiness counts after a restart. A saved outcome
 describes earlier work and can remain visible after a plan disappears.
 See [ADR 0013](docs/architecture/decisions/0013-checkpoint-subtitle-preparation.md).
+
+#### Playback priority during preparation
+
+One worker yields to foreground reads, playback, imports and warming.
+A scheduling wait ends when pressure subsides. A manual pause or restart
+needs an explicit resume. Use the job's wait reason to distinguish a
+viewer, the warmer or an internal limit from a stalled file.
+
+The worker paces whole-piece grants at 4 MiB/s with a burst of 32 MiB.
+It spaces new torrent activations at least three seconds apart and
+tracks up to five live torrents that it activated. Reusing an already
+active torrent does not occupy another slot. A shared connection can
+deliver more payload than the grant size.
+
+A file can receive at most two charged attempts in one snapshot. The
+first sweep visits files in source order. The retry sweep starts from
+the opposite end. After two probes on a source produce no payload, the
+worker still checks local data on the remaining files. It reports
+`source_deferred` when they need peers. A later successful probe can
+restore progress. Lifecycle contention can result in `engine_deferred`.
+Neither outcome establishes that a release is dead.
+
+`peer_unavailable` means the file could not be verified and no payload
+arrived on the last probe. `peer_partial` means the worker saw traffic
+but could not finish the plan. These results concern preparation. The
+ordinary playback fallback remains available.
 
 ### Scoped tokens (`auth_tokens_file`)
 
@@ -2152,6 +2178,28 @@ pacing rows); `flodni_pump_paced_stalls_total` should stay near 0.
 
 ## Warmup cache eviction
 
+For a dedicated ext4 cache, set `cache_volume_quota_gib` in the
+configuration file and restart. Zero leaves volume admission disabled.
+Keep the existing `warmup_dir` immediately inside the separate mount,
+for example `/cache/index` on `/cache`. Create that directory before
+starting Flodni. A missing directory, invalid mount or unavailable
+filesystem measurement prevents guarded growth. Check the volume
+metrics before running maintenance.
+
+The volume allowance counts ext4 usage across the filesystem, including
+files outside the index. It also holds 512 MiB of headroom and 64 MiB
+for the checkpoint allowance, even when the checkpoint is on another
+disk. Media writes leave a further 256 MiB for plan records. Set
+`disk_warmup_quota_gb` in GiB below the volume allowance to leave room
+for these reserves, filesystem metadata and staged replacements.
+
+A writer reserves its estimated peak before making room by eviction.
+Flodni keeps unsettled allocations charged until a filesystem sync
+reconciles them. This can temporarily refuse writes. Existing plans
+remain separate from rolling media. Other processes can still consume
+space on the filesystem. Use a dedicated volume.
+See [ADR 0014](docs/architecture/decisions/0014-bound-cache-growth.md).
+
 With the warmup cache on, a new head file that would pass the quota evicts
 whole media files, head and tail together. Files never played go first, then
 played files; each class goes oldest written first. An eviction does not stop at
@@ -3480,7 +3528,16 @@ scraper on the same host or Docker network.
 | `flodni_subtitle_pass_state` | gauge | `state` | State of the explicit job, including disabled, unavailable, idle and paused. |
 | `flodni_subtitle_pass_phase` | gauge | `phase` | Current or last requested phase. |
 | `flodni_subtitle_pass_reason` | gauge | `reason` | Reason for a pause or interruption. |
-| `flodni_subtitle_pass_cursor` | gauge | none | Number of snapshot entries processed in this phase. |
+| `flodni_subtitle_pass_cursor` | gauge | none | Number of snapshot entries visited in the current sweep. |
+| `flodni_subtitle_pass_sweep` | gauge | none | 0 for the first pass, 1 for the reverse retry. |
+| `flodni_subtitle_pass_waiting` | gauge | `reason` | Current scheduling wait. |
+| `flodni_subtitle_pass_waits_total` | counter | `reason` | Scheduling waits started since mounting. |
+| `flodni_subtitle_pass_wait_seconds_total` | counter | `reason` | Time in completed waits. |
+| `flodni_subtitle_pass_activations_total` | counter | none | Torrent generations activated by the worker. |
+| `flodni_subtitle_pass_existing_total` | counter | none | Attempts issuing demand on an existing torrent. |
+| `flodni_subtitle_pass_timeouts_total` | counter | none | Attempts that reached their time limit. |
+| `flodni_subtitle_pass_source_deferrals_total` | counter | none | Deferrals after empty responses on one source, including retry deferrals. |
+| `flodni_subtitle_pass_audit_losses_total` | counter | none | Previously ready identities that failed a later explicit audit, including replacements. |
 | `flodni_subtitle_pass_files` | gauge | `kind` | Distinct identities in the selected movie or TV snapshot. A pilot covers only its sample. |
 | `flodni_subtitle_pass_checked` | gauge | `kind` | Identities checked during this process for the current snapshot. |
 | `flodni_subtitle_pass_ready` | gauge | `kind` | Identities with a validated plan at their latest check in this process. |
@@ -3495,6 +3552,12 @@ scraper on the same host or Docker network.
 | `flodni_swarm_probe_duration_seconds` | histogram | `outcome` | Time spent checking swarm readability, including the wake. |
 | `flodni_warmup_cache_bytes` | gauge | none | Approximate size of the warmup cache; only with the cache enabled. |
 | `flodni_warmup_cache_quota_bytes` | gauge | none | Its size limit; only with the cache enabled. |
+| `flodni_cache_volume_guard_enabled` | gauge | none | Whether the volume guard is configured. |
+| `flodni_cache_volume_available` | gauge | none | 1 when the guard can verify the mount and measure usage. |
+| `flodni_cache_volume_limit_bytes` | gauge | none | Combined cache allowance. |
+| `flodni_cache_volume_used_bytes` | gauge | none | Allocated space reported by the filesystem. |
+| `flodni_cache_volume_reserved_bytes` | gauge | none | General headroom plus active and unsettled reservations. Media also leaves space for plans. |
+| `flodni_cache_volume_refusals_total` | counter | none | Allocation requests declined by the guard. |
 | `flodni_warmup_evictions_total` | counter | `window` | Files removed by quota eviction, `head` or `tail`. |
 | `flodni_warmup_evicted_bytes_total` | counter | `window` | Their allocated size in bytes. |
 | `flodni_warm_catchup_evictions_total` | counter | none | Media files that lost cached data to catch-up eviction, counted once per victim even when both windows were removed. |

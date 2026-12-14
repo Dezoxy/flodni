@@ -256,6 +256,9 @@ func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evic
 // enforceQuotaBothLocked requires d.mu followed by tailMu. Keep both through
 // the walk and eviction so the total and the fill's missing ranges stay current.
 func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (evicted []Eviction, room bool) {
+	if d.allocation != nil && !d.allocation.Snapshot().Available {
+		return nil, false
+	}
 	quota := quotaBytes()
 	if opts.request {
 		quota = opts.limit
@@ -436,11 +439,11 @@ func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (
 				continue
 			}
 			d.closeHandle(p)
-			if !removed(p) {
+			if !d.removed(p) {
 				allGone = false
 				continue
 			}
-			removeFile(p + coverSuffix)
+			d.removeFile(p + coverSuffix)
 			d.sizeCache.Delete(p)
 			d.tailCoverage.Delete(p)
 			delete(d.ledger, p)

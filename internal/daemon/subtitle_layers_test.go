@@ -190,6 +190,28 @@ func TestSubtitlePlanMaintenanceRequiresFileOptIn(t *testing.T) {
 	}
 }
 
+func TestCacheVolumeQuotaRequiresFileOptIn(t *testing.T) {
+	handler, path, _ := controlAPIServer(t, "", "")
+	const enabled = `{"cache_volume_quota_gib":200,"disk_warmup_quota_gb":198}`
+	if code, _ := doControl(handler, "/api/config", enabled, ""); code != http.StatusForbidden {
+		t.Fatalf("panel enabled a volume limit with HTTP %d", code)
+	}
+	if err := os.WriteFile(path, []byte(enabled), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, post := range []string{`{"cache_volume_quota_gib":0}`, `{}`, enabled} {
+		if code, _ := doControl(handler, "/api/config", post, ""); code != http.StatusOK {
+			t.Fatalf("preserving the startup setting returned %d", code)
+		}
+		if got := loadCfg(t).CacheVolumeQuotaGiB; got != 200 {
+			t.Fatalf("saved volume limit = %d, want 200", got)
+		}
+	}
+	if code, _ := doControl(handler, "/api/config", `{"cache_volume_quota_gib":201}`, ""); code != http.StatusForbidden {
+		t.Fatalf("panel raised a volume limit with HTTP %d", code)
+	}
+}
+
 // Use a real stub size. Only the headers are needed to plan the view, so a
 // size-declared Void represents the remaining bytes without allocating them.
 func subtitleLayerMedia(t *testing.T) (data []byte, size, trackOffset int64) {
