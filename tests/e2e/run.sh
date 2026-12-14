@@ -15,7 +15,7 @@
 # fail); E2E_PROM_DUMP=<file> saves the /metrics/prometheus body of each
 # non-replacement variant (the last one wins; a scrape sample for the docs);
 # E2E_ONLY=<variant> runs just that variant (default, slow-seeder,
-# index-cache, warm-on-add, warm-lifecycle, catch-up, late-confirm, keep-alive,
+# index-cache, warm-on-add, warm-lifecycle, subtitle-plans, catch-up, late-confirm, keep-alive,
 # budget-refusal, replacement, removal, scoped). slow-seeder is default with a seeder that
 # keeps the engine's 1 MiB per-peer request allowance. The index-cache variant runs
 # with a random FLODNI_API_TOKEN: the seeder must see 401 without the bearer
@@ -72,12 +72,14 @@ work=$(mktemp -d)
 network=""
 flodni=""
 seeder=""
+state_volume=""
 
 cleanup() {
   local rc=$?
   [ -n "$seeder" ] && docker rm -f "$seeder" >/dev/null 2>&1 || true
   [ -n "$flodni" ] && docker rm -f "$flodni" >/dev/null 2>&1 || true
   [ -n "$network" ] && docker network rm "$network" >/dev/null 2>&1 || true
+  [ -n "$state_volume" ] && docker volume rm "$state_volume" >/dev/null 2>&1 || true
   # State dirs were written by root inside the containers.
   docker run --rm -v "$work:/w" --entrypoint sh "$SEEDER_IMAGE" -c 'rm -rf /w/* /w/.[!.]*' >/dev/null 2>&1 || true
   rm -rf "$work" 2>/dev/null || true
@@ -539,6 +541,16 @@ JSON
       ;;
     removal) write_config index-cache "$file" ;;
     warm-lifecycle) write_config warm-on-add "$file" ;;
+    subtitle-plans)
+      cat >"$file" <<JSON
+{"telemetry": false, "telemetry_url": "", "scheduler": {"enabled": false},
+ "physical_source_path": "$SOURCE_PATH", "fuse_mount_path": "$MOUNT_PATH",
+ "pump_on_open": false, "warmup_dir": "/cache/index",
+ "warmup_head_size_mb": 16, "warmup_tail_size_mb": 4, "disk_warmup_quota_gb": 1,
+ "warm_on_add": true, "hide_embedded_subtitles": true, "persist_subtitle_plans": true,
+ "prepare_subtitle_plans_on_add": true, "subtitle_plan_maintenance": true}
+JSON
+      ;;
     slow-seeder) write_config default "$file" ;;
     *) echo "unknown variant $variant" >&2; return 1 ;;
   esac
@@ -569,11 +581,20 @@ start_stack() {
   network="e2e-$variant-$$"
   flodni="e2e-flodni-$variant"
   seeder="e2e-seeder-$variant"
+  local state_mount="$dir/state:/state"
+  if [ "$variant" = subtitle-plans ]; then
+    flodni="$flodni-$$"
+    seeder="$seeder-$$"
+    # The local command uses a Unix socket and directory flock. Use Docker's
+    # native filesystem so host file sharing does not change those semantics.
+    state_volume=$(docker volume create "$flodni-state")
+    state_mount="$state_volume:/state"
+  fi
   docker network create --internal "$network" >/dev/null
 
   docker run -d --name "$flodni" --network "$network" --network-alias flodni \
     --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:unconfined \
-    -v "$dir/config.json:/config.json:ro" -v "$dir/state:/state" \
+    -v "$dir/config.json:/config.json:ro" -v "$state_mount" \
     -v "$dir/cache:/cache" ${envargs[@]+"${envargs[@]}"} "$FLODNI_IMAGE" >/dev/null
   local -a seederenv=()
   if [ -n "${E2E_GOSTORM_CACHE_MB:-}" ]; then
@@ -586,7 +607,10 @@ start_stack() {
 stop_stack() {
   docker rm -f "$seeder" "$flodni" >/dev/null
   docker network rm "$network" >/dev/null
-  seeder="" flodni="" network=""
+  if [ -n "$state_volume" ]; then
+    docker volume rm "$state_volume" >/dev/null
+  fi
+  seeder="" flodni="" network="" state_volume=""
 }
 
 # wait_for_file path seconds label: wait for a seeder output, failing fast if a
@@ -2529,6 +2553,257 @@ run_scoped() {
   flodni="" network=""
 }
 
+# Invoke the owner-only local command against this container's state directory.
+subtitle_plans_command() {
+  local action=$1
+  shift
+  docker exec "$flodni" timeout -k 2 10 flodni subtitle-plans "$action" --state-dir /state/STATE "$@"
+}
+
+subtitle_plans_wait() {
+  local phase=$1 state=$2 id=${3:-} deadline=$((SECONDS + 90)) status="" result
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if status=$(subtitle_plans_command status 2>&1) &&
+       result=$(jq -er --arg phase "$phase" --arg id "$id" '
+         select((.phase // "") == $phase and (.id // "") == $id) | .state
+       ' <<<"$status"); then
+      if [ "$result" = "$state" ]; then
+        printf '%s\n' "$status"
+        return 0
+      fi
+      case "$result" in
+        failed|paused|stopped) break ;;
+      esac
+    fi
+    sleep 1
+  done
+  printf 'FAIL (subtitle-plans): waiting for %s %s: %s\n' "${phase:-initial}" "$state" "$status" >&2
+  return 1
+}
+
+subtitle_plans_expect() {
+  local label=$1 status=$2
+  shift 2
+  if ! jq -e "$@" <<<"$status" >/dev/null; then
+    printf 'FAIL (subtitle-plans): %s: %s\n' "$label" "$status" >&2
+    dump_diagnostics
+    return 1
+  fi
+}
+
+# The playback proof has already opened the persisted plan and checked all raw
+# bytes. Now remove that sole synthetic record and any windows the read rewrote
+# to drive a fresh maintenance pass with a genuine local miss.
+check_subtitle_maintenance() {
+  local hash=$1 out=$2 status id budget=$((8 * 1048576)) ledger
+  docker stop -t 10 "$seeder" >/dev/null
+  docker stop -t 15 "$flodni" >/dev/null
+  docker run --rm --network none -v "$dir:/case" --entrypoint sh "$SEEDER_IMAGE" -eu -c '
+    hash=$1
+    mkdir /case/maintenance-parked
+    index=/case/cache/index
+    set -- "$index"/subtitle-plans/v2/*/*
+    test "$#" -eq 1
+    test -f "$1"
+    mv "$1" /case/maintenance-parked/plan
+    for name in "$hash-1.warmup" "$hash-1.warmup-tail" "$hash-1.warmup-tail.cover"; do
+      if [ -f "$index/$name" ]; then mv "$index/$name" /case/maintenance-parked/; fi
+      test ! -e "$index/$name"
+    done
+  ' _ "$hash"
+  docker start "$flodni" >/dev/null
+  lc_wait subtitle-plans "maintenance plan inventory" 45 flodni_subtitle_plan_cache_inventory_ready 1
+  lc_wait subtitle-plans "parked plan absent" 5 'flodni_subtitle_plan_cache_records{layout="sharded"}' 0
+  status=$(subtitle_plans_wait "" idle)
+  status=$(subtitle_plans_command dry-run)
+  id=$(jq -er '.id | select(test("^[0-9a-f]{32}$"))' <<<"$status")
+  status=$(subtitle_plans_wait dry-run completed "$id")
+  subtitle_plans_expect "dry run did not record exactly one cold local miss" "$status" '
+    .total == 1 and .cursor == 1 and .checked == 1 and .ready == 0 and
+    .by_kind.movies.outcomes.needs_data == 1 and .limit == 0 and .charged == 0 and
+    .observed == 0 and .spent == 0 and .unknown == 0 and
+    .scheduling.activations == 0 and .scheduling.existing == 0
+  '
+
+  subtitle_plans_command verified-local --id "$id" >/dev/null
+  status=$(subtitle_plans_wait verified-local completed "$id")
+  subtitle_plans_expect "local-only pass did not finish without peer work" "$status" '
+    .total == 1 and .checked == 1 and .ready == 0 and .local_done and
+    .by_kind.movies.outcomes.needs_data == 1 and .limit == 0 and .charged == 0 and
+    .observed == 0 and .spent == 0 and .unknown == 0 and
+    .scheduling.activations == 0 and .scheduling.existing == 0
+  '
+  if is_running "$seeder"; then
+    echo "FAIL (subtitle-plans): seeder was running during the offline maintenance phases" >&2
+    dump_diagnostics
+    return 1
+  fi
+  echo "ok (subtitle-plans): local CLI dry run and local-only pass recorded a cold miss without peer work" >&2
+
+  rm "$out/seed_ready"
+  docker start "$seeder" >/dev/null
+  wait_for_file "$out/seed_ready" 45 subtitle-plans
+  if [ "$(cat "$out/seed_ready")" != "$hash" ]; then
+    echo "FAIL (subtitle-plans): fixture torrent hash changed before bounded fetch" >&2
+    return 1
+  fi
+  subtitle_plans_command bounded-fetch --id "$id" --budget-bytes "$budget" >/dev/null
+  status=$(subtitle_plans_wait bounded-fetch completed "$id")
+  subtitle_plans_expect "bounded fetch did not publish the checked plan with measured peer traffic" "$status" --argjson budget "$budget" '
+    .total == 1 and .checked == 1 and .ready == 1 and .by_kind.movies.outcomes.peers == 1
+    and .limit == $budget and .charged > 0 and .observed > 0 and .spent >= .charged
+    and .spent <= $budget and .unknown == 0 and .scheduling.activations > 0
+  '
+  ledger=$(jq -c '[.charged,.observed,.spent,.unknown,.scheduling.activations,.scheduling.existing]' <<<"$status")
+  echo "ok (subtitle-plans): bounded CLI pass prepared one missing plan: $(jq -c '{
+    limit, charged, observed, spent, unknown, activations: .scheduling.activations
+  }' <<<"$status")" >&2
+
+  docker stop -t 10 "$seeder" >/dev/null
+  subtitle_plans_command verify --id "$id" >/dev/null
+  status=$(subtitle_plans_wait verify completed "$id")
+  subtitle_plans_expect "verify changed peer accounting or missed the ready plan" "$status" --argjson ledger "$ledger" '
+    .checked == 1 and .ready == 1 and
+    [.charged,.observed,.spent,.unknown,.scheduling.activations,.scheduling.existing] == $ledger
+  '
+  ledger=$(jq -c '[.charged,.observed,.spent,.unknown]' <<<"$status")
+
+  docker restart -t 15 "$flodni" >/dev/null
+  status=$(subtitle_plans_wait verify completed "$id")
+  subtitle_plans_expect "restart treated historical readiness as current evidence" "$status" '
+    .total == 1 and .checked == 0 and .ready == 0
+  '
+  lc_wait subtitle-plans "reopened warmed plan" 45 'flodni_subtitle_plan_cache_records{layout="sharded"}' 1
+  subtitle_plans_command verify --id "$id" >/dev/null
+  status=$(subtitle_plans_wait verify completed "$id")
+  subtitle_plans_expect "re-audit did not restore readiness locally" "$status" --argjson ledger "$ledger" '
+    .checked == 1 and .ready == 1 and [.charged,.observed,.spent,.unknown] == $ledger
+    and .scheduling.activations == 0 and .scheduling.existing == 0
+  '
+  if is_running "$seeder"; then
+    echo "FAIL (subtitle-plans): seeder was running during restart audit" >&2
+    dump_diagnostics
+    return 1
+  fi
+  echo "ok (subtitle-plans): verify and restart re-audit confirmed current coverage from disk" >&2
+}
+
+# Test warm-on-add, plan reuse after restart, and playback when only the plan
+# survived. All measured reads are the first opens of their fresh FUSE mount.
+run_subtitle_plans() {
+  local dir v=subtitle-plans body got hash path started_rx peer_bytes
+  local disk_hit='flodni_subtitle_plan_cache_lookups_total{layer="disk",outcome="hit"}'
+  local metadata_bytes=flodni_subtitle_verified_fetch_bytes_total
+  local plans='flodni_subtitle_plan_cache_records{layout="sharded"}'
+  if ! command -v jq >/dev/null; then
+    echo "FAIL ($v): jq is needed to validate local command status" >&2
+    return 1
+  fi
+  start_stack "$v" -mode "$v"
+  local out="$dir/out"
+  wait_for_file "$out/seed_ready" 120 "$v"
+  hash=$(cat "$out/seed_ready")
+  if ! [[ "$hash" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "FAIL ($v): invalid fixture torrent hash" >&2
+    dump_diagnostics
+    return 1
+  fi
+  path="$MOUNT_PATH/$(cat "$out/fuse_path")"
+
+  lc_wait "$v" "warm fill" 90 'flodni_warm_fills_total{trigger="add",outcome="warmed"}' 1
+  lc_wait "$v" "prepare before first open" 40 'flodni_subtitle_warm_add_total{outcome="ready"}' 1
+  lc_wait "$v" "persisted plan" 30 "$plans" 1
+  subtitle_plans_wait "" idle >/dev/null
+  body=$(prom_body)
+  if ! awk '
+    /^flodni_read_bytes_total[{]/ {byte_series++; bytes += $2}
+    /^flodni_virtual_mkv_first_read_seconds_count[{]/ {attempt_series++; attempts += $2}
+    END {exit !(byte_series && bytes == 0 && attempt_series >= 6 && attempts == 0)}
+  ' <<<"$body"; then
+    echo "FAIL ($v): expected zero FUSE attempts and served bytes before the plan was ready" >&2
+    dump_diagnostics
+    return 1
+  fi
+  echo "ok ($v): warm-on-add persisted the plan before any viewer read" >&2
+
+  docker stop -t 10 "$seeder" >/dev/null
+  if is_running "$seeder"; then
+    echo "FAIL ($v): seeder still running before offline read" >&2
+    return 1
+  fi
+  docker restart -t 15 "$flodni" >/dev/null
+  lc_wait "$v" "offline cache inventory" 45 flodni_subtitle_plan_cache_inventory_ready 1
+  lc_wait "$v" "offline persisted plan" 5 "$plans" 1
+  body=$(prom_body)
+  [ "$(prom_value "$body" "$disk_hit")" = 0 ]
+  [ "$(prom_value "$body" "$metadata_bytes")" = 0 ]
+  if ! got=$(docker exec "$flodni" timeout -k 5 30 bash -o pipefail -c 'head -c 131072 "$1" | sha256sum' _ "$path"); then
+    echo "FAIL ($v): offline prefix read failed or timed out" >&2
+    dump_diagnostics
+    return 1
+  fi
+  body=$(prom_body)
+  if [ "${got%% *}" != "$(cat "$out/projected-prefix.sha256")" ] ||
+     [ "$(prom_value "$body" "$disk_hit")" != 1 ] ||
+     [ "$(prom_value "$body" "$metadata_bytes")" != 0 ] ||
+     [ "$(read_source "$body" warmup_head)" -lt 131072 ] ||
+     [ "$(read_source "$body" fetch_block)" -ne 0 ] ||
+     [ "$(read_source "$body" racache_hit)" -ne 0 ]; then
+    echo "FAIL ($v): offline prefix did not come from the warm head and persisted plan" >&2
+    dump_diagnostics
+    return 1
+  fi
+  echo "ok ($v): projected 128 KiB from SSD with the seeder stopped and no metadata fetch" >&2
+
+  docker stop -t 15 "$flodni" >/dev/null
+  # The fixture has exactly one file, with ID 1. Park only its cache files
+  # while Flodni is stopped. The auth and manual file-action paths are separate.
+  docker run --rm --network none -v "$dir:/case" --entrypoint sh "$SEEDER_IMAGE" -eu -c '
+    mkdir /case/parked
+    head="/case/cache/index/$1-1.warmup"
+    tail="/case/cache/index/$1-1.warmup-tail"
+    test -s "$head" && test -s "$tail"
+    mv "$head" "$tail" /case/parked/
+    if [ -f "$tail.cover" ]; then mv "$tail.cover" /case/parked/; fi
+    test ! -e "$head" && test ! -e "$tail"
+  ' _ "$hash"
+  rm "$out/seed_ready"
+  docker start "$seeder" >/dev/null
+  docker start "$flodni" >/dev/null
+  wait_for_file "$out/seed_ready" 45 "$v"
+  if [ "$(cat "$out/seed_ready")" != "$hash" ]; then
+    echo "FAIL ($v): fixture torrent hash changed after restarting the seeder" >&2
+    dump_diagnostics
+    return 1
+  fi
+  lc_wait "$v" "evicted cache inventory" 45 flodni_subtitle_plan_cache_inventory_ready 1
+  lc_wait "$v" "evicted persisted plan" 5 "$plans" 1
+  body=$(prom_body)
+  [ "$(prom_value "$body" "$disk_hit")" = 0 ]
+  [ "$(prom_value "$body" "$metadata_bytes")" = 0 ]
+  started_rx=$(net_rx)
+  if ! got=$(docker exec "$flodni" timeout -k 5 70 sha256sum "$path"); then
+    echo "FAIL ($v): read after parking the media windows failed or timed out" >&2
+    dump_diagnostics
+    return 1
+  fi
+  body=$(prom_body)
+  peer_bytes=$(( $(net_rx) - started_rx ))
+  if [ "${got%% *}" != "$(cat "$out/projected.sha256")" ] ||
+     [ "${got%% *}" = "$(cat "$out/raw.sha256")" ] ||
+     [ "$(prom_value "$body" "$disk_hit")" != 1 ] ||
+     [ "$(prom_value "$body" "$metadata_bytes")" != 0 ] ||
+     [ "$peer_bytes" -lt $((24 * 1048576)) ]; then
+    echo "FAIL ($v): evicted read did not use the saved plan and peer media ($peer_bytes ingress bytes)" >&2
+    dump_diagnostics
+    return 1
+  fi
+  echo "ok ($v): full projected checksum, disk hit, no fresh metadata fetch, $peer_bytes peer ingress bytes" >&2
+  check_subtitle_maintenance "$hash" "$out"
+  echo "PASS ($v): mounted projection, local CLI maintenance, and verified restart coverage" >&2
+  stop_stack
+}
+
 want_variant() { [ -z "${E2E_ONLY:-}" ] || [ "$E2E_ONLY" = "$1" ]; }
 
 if want_variant default; then run_variant default; fi
@@ -2536,6 +2811,7 @@ if want_variant slow-seeder; then run_variant slow-seeder; fi
 if want_variant index-cache; then run_variant index-cache; fi
 if want_variant warm-on-add; then run_warm_on_add; fi
 if want_variant warm-lifecycle; then run_warm_lifecycle; fi
+if want_variant subtitle-plans; then run_subtitle_plans; fi
 if want_variant catch-up; then run_catchup; fi
 if want_variant late-confirm; then run_late_confirm; fi
 if want_variant keep-alive; then run_keepalive; fi

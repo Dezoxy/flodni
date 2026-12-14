@@ -16,7 +16,7 @@ const (
 
 // useTestGlobals installs a config and a silent logger for tests that reach the package
 // globals, and restores both on cleanup. Tests that call it must not run in parallel.
-func useTestGlobals(t *testing.T) {
+func useTestGlobals(t testing.TB) {
 	t.Helper()
 	prevCfg, prevLog := globalConfig.Load(), logger
 	globalConfig.Store(&config.Config{

@@ -323,6 +323,7 @@ jobs:
           - index-cache
           - warm-on-add
           - warm-lifecycle
+          - subtitle-plans
           - catch-up
           - late-confirm
           - keep-alive
