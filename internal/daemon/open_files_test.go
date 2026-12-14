@@ -129,3 +129,16 @@ func TestOpenFilesHookIsTheDaemons(t *testing.T) {
 		t.Fatal("warmup.IsOpen does not see the open handle")
 	}
 }
+
+func TestReleasedHandleCannotBeCountedOpenAgain(t *testing.T) {
+	newTestApp(t)
+	useTestGlobals(t)
+	const path = "/test/released-before-count.mkv"
+	t.Cleanup(func() { stopTimer(&app.priorityTimers, path) })
+	h := engineHandle(path, 10*mb)
+	h.Release(context.Background())
+	h.countOpen()
+	if got := globalOpenTracker.CountByPath(path); got != 0 {
+		t.Errorf("released handle was counted open: got %d, want 0", got)
+	}
+}

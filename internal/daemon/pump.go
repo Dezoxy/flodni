@@ -72,16 +72,23 @@ func (h *MkvHandle) attachRef(ps *NativePumpState) (int32, bool) {
 
 // countOpen and uncountOpen pair the open tracker's count with this handle: one Inc while
 // the handle holds a pump reference, whatever the number of pumps it went through, and one
-// Dec when it gives the reference up (Release, the sweep, a pump that is gone).
+// Dec when it gives the reference up (Release, the sweep, a pump that is gone). A late
+// count after a release or sweep cannot restore an already dropped reference.
 func (h *MkvHandle) countOpen() {
-	if h.openCounted.CompareAndSwap(false, true) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.openCounted && !h.released.Load() && !h.refDropped.Load() {
 		globalOpenTracker.Inc(h.hash, h.path)
+		h.openCounted = true
 	}
 }
 
 func (h *MkvHandle) uncountOpen() {
-	if h.openCounted.CompareAndSwap(true, false) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.openCounted {
 		globalOpenTracker.Dec(h.hash, h.path)
+		h.openCounted = false
 	}
 }
 

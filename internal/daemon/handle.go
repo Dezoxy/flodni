@@ -87,7 +87,7 @@ type MkvHandle struct {
 	coldBoostTried  atomic.Bool  // engine_cold_boost was asked for at this handle's first player read
 	tailHold        atomic.Int64 // >0: the last offset before a jump into the tail zone; the pump keeps following it (noteTailHold)
 	wasPrimary      atomic.Bool  // recorded a resume position as the primary: an older handle may retake the primary from a later incumbent only then (defersTo)
-	openCounted     atomic.Bool  // this handle's count in globalOpenTracker is outstanding (countOpen, uncountOpen)
+	openCounted     bool         // guarded by mu together with this handle's tracker update
 	tailRun         atomic.Int32 // sequential streaming reads in the tail zone since that jump
 
 	// The cache file this handle holds open, for quota eviction to skip (open_files.go).
