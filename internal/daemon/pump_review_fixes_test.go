@@ -230,29 +230,108 @@ func TestTheWatchdogUsesThePumpsChunkAfterAGenuineEnd(t *testing.T) {
 	}
 }
 
-// A Release racing the creation of a pump leaves no count and no pump behind.
-func TestAReleaseRacingPumpCreationLeavesNoCountAndNoPump(t *testing.T) {
-	const path = "/test/release-race.mkv"
+func TestReleaseDuringPumpReaderCreationLeavesNoCountOrPump(t *testing.T) {
+	const path = "/test/release-before-pump.mkv"
 	sim := newPumpSim(t, path, eofSize, eofAt, 0)
-	for round := 0; round < 12; round++ {
-		a := sim.open("A")
-		sim.settle()
-		a.readRange(eofAt, 4*probeStep, probeStep)
-		sim.endPump()
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			a.read(300*mb+int64(round)*8*mb, probeStep) // a seek: a cache miss that starts a pump
+	a := sim.open("A")
+	a.readRange(eofAt, 4*probeStep, probeStep)
+	sim.endPump()
+
+	entered, proceed, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	sim.fe.newRead = func() *fakeReader {
+		close(entered)
+		<-proceed
+		return &fakeReader{}
+	}
+	go func() {
+		defer close(done)
+		a.read(300*mb, probeStep)
+	}()
+	func() {
+		defer func() {
+			close(proceed)
+			<-done
 		}()
-		go func() {
-			defer wg.Done()
-			a.release()
-		}()
-		wg.Wait()
-		waitUntil(t, "no pump to survive the released handle", func() bool { return !pumpRegistered(path) })
-		if got := globalOpenTracker.CountByPath(path); got != 0 {
-			t.Fatalf("round %d: open count = %d, want 0", round, got)
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("seek did not start creating a replacement pump")
 		}
+		a.release()
+	}()
+
+	waitUntil(t, "the canceled replacement pump to end", sim.pumpGone)
+	if got := globalOpenTracker.CountByPath(path); got != 0 {
+		t.Errorf("released handle left open count %d", got)
+	}
+}
+
+func TestReleaseAfterPumpPublicationKeepsHealthyPumpWithoutRefs(t *testing.T) {
+	const path = "/test/release-after-pump.mkv"
+	sim := newPumpSim(t, path, eofSize, eofAt, 0)
+	a := sim.open("A")
+	a.readRange(eofAt, 4*probeStep, probeStep)
+	sim.endPump()
+
+	a.read(300*mb, probeStep)
+	pump := sim.pumpState()
+	a.release()
+
+	if got := sim.pumpState(); got != pump {
+		t.Fatal("release changed the registered healthy pump")
+	}
+	if got := atomic.LoadInt32(&pump.refCount); got != 0 {
+		t.Errorf("healthy pump reference count = %d, want 0", got)
+	}
+	if _, ok := app.pumpTimers.Load(path); ok {
+		t.Error("release put a healthy pump on a grace timer")
+	}
+	if got := globalOpenTracker.CountByPath(path); got != 0 {
+		t.Errorf("released handle left open count %d", got)
+	}
+}
+
+func TestSweptHandleCannotCountItsDroppedPumpReference(t *testing.T) {
+	const path = "/test/count-after-orphan-sweep.mkv"
+	sim := newPumpSim(t, path, eofSize, eofAt, 0)
+	a := sim.open("A")
+	pump := sim.pumpState()
+	if got := globalOpenTracker.CountByPath(path); got != 1 {
+		t.Fatalf("setup: open count = %d, want 1", got)
+	}
+
+	a.h.sweepOrphan()
+	if a.h.released.Load() || !a.h.refDropped.Load() || sim.pumpState() != pump ||
+		atomic.LoadInt32(&pump.refCount) != 0 {
+		t.Fatal("sweep did not drop just the reference to the retained healthy pump")
+	}
+	if got := globalOpenTracker.CountByPath(path); got != 0 {
+		t.Fatalf("swept handle left open count %d", got)
+	}
+
+	// Model an attach that reached countOpen only after the sweep dropped its reference.
+	a.h.countOpen()
+	a.release()
+	if got := globalOpenTracker.CountByPath(path); got != 0 {
+		t.Errorf("late count left a tracked handle after kernel release: got %d, want 0", got)
+	}
+}
+
+func TestSweptHandleCountsNewPumpReferenceAfterReattach(t *testing.T) {
+	const path = "/test/count-after-orphan-reattach.mkv"
+	sim := newPumpSim(t, path, eofSize, eofAt, 0)
+	a := sim.open("A")
+	a.readRange(eofAt, 4*probeStep, probeStep)
+	a.h.sweepOrphan()
+	sim.endPump()
+
+	a.read(300*mb, probeStep)
+	pump := sim.pumpState()
+	if got := globalOpenTracker.CountByPath(path); got != 1 || atomic.LoadInt32(&pump.refCount) != 1 {
+		t.Errorf("reattach open count = %d, pump refs = %d; want one of each", got, atomic.LoadInt32(&pump.refCount))
+	}
+	a.release()
+	if got := globalOpenTracker.CountByPath(path); got != 0 || atomic.LoadInt32(&pump.refCount) != 0 {
+		t.Errorf("release open count = %d, pump refs = %d; want both zero", got, atomic.LoadInt32(&pump.refCount))
 	}
 }
