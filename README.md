@@ -431,6 +431,11 @@ Concurrent reads of the same torrent can increase it. Late replies and
 protocol overhead can add traffic beyond this measurement. A piece
 budget cannot enforce a limit on all network traffic.
 
+While a charged strict piece read is in progress, Flodni defers automatic
+idle expiry for that torrent. The protection ends when the read returns,
+is canceled or reaches its existing item deadline. The bounded-fetch item
+has up to 20 seconds. An explicit close can still interrupt the read.
+
 When a torrent closes while waiting for an unavailable piece, Flodni
 can finish the measurement from that same torrent's final counter and
 move on to the next file. It never uses a replacement's counter. If
@@ -1313,12 +1318,11 @@ play is confirmed.
   before. The share is in `flodni_pump_lead_limit_bytes`.
   A held torrent keeps uploading what its cache
   holds, under the configured limits, for the play plus the ceiling.
-- **The off switch.** `playback_keepalive_minutes` (default 15, read live) is
-  the one switch: 0 turns the keep-alive off and every torrent idle-closes, a
-  confirmed one included (priority no longer holds a torrent open). A negative
-  value or one over 1440 is logged and replaced by 15. A ceiling above 15
-  minutes is cut short when no handle is open, because the playback state is
-  dropped 15 minutes after the last activity.
+- **The off switch.** Set `playback_keepalive_minutes` (default 15, read live)
+  to 0 to let the engine idle-close eligible torrents during confirmed
+  playback. A negative value or one over 1440 is logged and replaced by 15.
+  A ceiling above 15 minutes is cut short when no handle is open, because
+  the playback state is dropped 15 minutes after the last activity.
   `playback_keepalive_max_torrents` (default 4, read live) is the cap, never a
   switch: its minimum is 1, and 0 or a negative value is logged and replaced
   by 4.
@@ -1328,10 +1332,12 @@ play is confirmed.
   `flodni_torrent_idle_closes_total{confirmed}` and
   `flodni_torrent_reopens_total{confirmed}` to see whether confirmed plays
   still close. The `[Webhook]` startup line states the effective settings.
-- **Limits.** The 15 s idle timeout still applies to a torrent with no
-  confirmed playback. The read-ahead pump's own 2 hour idle limit for a
-  confirmed session is unchanged, and an open stream still restarts its engine
-  reader every idle timeout; neither is part of the keep-alive. The state is
+- **Limits.** The engine applies its 15 s default idle timeout once a torrent
+  is eligible for idle expiry. A charged read during
+  [subtitle preparation](#prepare-an-existing-library-once) can defer expiry
+  for the duration of that read. The read-ahead pump has its own 2 hour idle
+  limit for a confirmed session, and an open stream still restarts its engine
+  reader every idle timeout. The keep-alive state is
   rebuilt at most once a second, so a read shows in the hold within a second;
   a stop or a confirming webhook takes effect at once. Tested by unit tests
   and by the end-to-end `keep-alive` variant (a confirmed torrent is held

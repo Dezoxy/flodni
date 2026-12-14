@@ -272,6 +272,9 @@ func (r *subtitlePeerReader) fetchPiece(p []byte, off, size int64, piece *subtit
 	if r.source == nil {
 		source, err := r.open()
 		if err != nil && (!errors.Is(err, torr.ErrStoredPeerNotLive) || r.wake == nil || r.controls.wake == nil) {
+			if errors.Is(err, torr.ErrTorrentLifecycleBusy) {
+				r.admissionErr = err
+			}
 			return err
 		}
 		r.source = source
@@ -341,6 +344,9 @@ func (r *subtitlePeerReader) fetchPiece(p []byte, off, size int64, piece *subtit
 	issued, err := r.source.TriggerPiece(r.local.ctx, piece.index)
 	r.started = r.started || issued
 	if err != nil {
+		if errors.Is(err, torr.ErrTorrentLifecycleBusy) {
+			r.admissionErr = err
+		}
 		return err
 	}
 	if err := r.check(); err != nil {
