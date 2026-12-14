@@ -76,12 +76,25 @@ func (c *Cache) dropStrandedPartials(now time.Time) {
 			atomic.LoadInt64(&p.Accessed), cutoff) {
 			continue
 		}
-		// A chunk landing after this read and before the release leaves the counter changed, and
-		// releaseIfUnwritten then keeps the bytes the torrent now believes it has.
-		since := p.mPiece.writeCount()
-		if forget(id) {
-			p.mPiece.releaseIfUnwritten(since)
-		}
+		dropStrandedCandidate(p, cutoff, forget)
+	}
+}
+
+// dropStrandedCandidate rechecks a candidate outside the snapshot reader windows.
+func dropStrandedCandidate(p *Piece, cutoff int64, forget func(int) bool) {
+	mem := p.mPiece
+	mem.mu.RLock()
+	// The initial check can see Size before WriteAt publishes Accessed.
+	// Take a consistent snapshot after any in-flight write completes.
+	since := mem.writes
+	stillStranded := strandedPartial(atomic.LoadInt64(&p.Size), p.Complete.Load(), false,
+		atomic.LoadInt64(&p.Accessed), cutoff)
+	mem.mu.RUnlock()
+
+	// The engine takes its client lock. Keep the piece lock out of that call.
+	// A later write changes the generation and protects the new bytes.
+	if stillStranded && forget(p.Id) {
+		mem.releaseIfUnwritten(since)
 	}
 }
 

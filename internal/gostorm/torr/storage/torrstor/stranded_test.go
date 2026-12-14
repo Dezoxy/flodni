@@ -167,6 +167,32 @@ func TestDropStrandedPartialsLeavesWhatItShould(t *testing.T) {
 	}
 }
 
+func TestDropStrandedCandidateRechecksFreshAccess(t *testing.T) {
+	_, c := newMetricsTestCache(t)
+	quiet(c)
+	fl := newForgetLog()
+	const id = 12
+	piece := c.pieces[id]
+	fetch(t, c, id, 4, old)
+	cutoff := time.Now().Add(-strandedPartialAge).Unix()
+	if !strandedPartial(sizeOf(c, id), piece.Complete.Load(), false, atomic.LoadInt64(&piece.Accessed), cutoff) {
+		t.Fatal("expected a stale candidate before the write")
+	}
+
+	fresh := []byte("fresh bytes")
+	if n, err := piece.WriteAt(fresh, 0); n != len(fresh) || err != nil {
+		t.Fatalf("refresh piece: wrote %d bytes, err %v", n, err)
+	}
+	dropStrandedCandidate(piece, cutoff, fl.forget)
+	if fl.askedAbout(id) != 0 {
+		t.Fatal("the engine was asked to forget a freshly written piece")
+	}
+	got := make([]byte, len(fresh))
+	if n, err := piece.ReadAt(got, 0); n != len(fresh) || err != nil || string(got) != string(fresh) {
+		t.Fatalf("fresh data = %q, n=%d, err=%v", got, n, err)
+	}
+}
+
 // A chunk that lands while the torrent is forgetting is dirty again in the torrent, so the cache
 // keeps the piece's bytes, the new chunk included.
 func TestDropStrandedPartialsKeepsAChunkLandingMidForget(t *testing.T) {
