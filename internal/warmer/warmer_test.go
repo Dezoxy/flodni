@@ -1001,3 +1001,19 @@ func TestAWakeErrorRecordsNothingAndLeavesTheMark(t *testing.T) {
 		t.Fatalf("queued = %+v", e.queuedKeys())
 	}
 }
+
+func TestFillingIgnoresQueuedWorkPausedForPlayback(t *testing.T) {
+	w := &Warmer{d: Deps{PlaybackOpen: func() bool { return true }}, queued: 1, paused: true}
+	if w.Idle() || w.Filling() {
+		t.Fatal("paused queue is unavailable to catch-up and has no competing fill")
+	}
+	w.attempts.Add(1)
+	if !w.Filling() {
+		t.Fatal("an attempt still exiting its playback pause must hold the gate")
+	}
+	w.attempts.Add(-1)
+	w.nextWork.Add(1)
+	if !w.Filling() {
+		t.Fatal("next-episode work must continue to have priority")
+	}
+}

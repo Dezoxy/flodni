@@ -56,7 +56,7 @@ func TestSubtitlePassSchedulePacesAndCapsNewGenerations(t *testing.T) {
 			if elapsed := time.Since(start); elapsed != time.Duration(i)*subtitlePassWakeSpacing {
 				t.Fatalf("new activation %d admitted at %v", i, elapsed)
 			}
-			if err := s.activate(t.Context(), func(context.Context) (<-chan struct{}, error) {
+			if err := s.activate(t.Context(), "", func(context.Context) (<-chan struct{}, error) {
 				// Engine creation can win a race with caller cancellation.
 				return closed[i], context.Canceled
 			}); !errors.Is(err, context.Canceled) {
@@ -323,6 +323,197 @@ func TestSubtitlePassScheduledPausedWaitDoesNotStartItself(t *testing.T) {
 		time.Sleep(3 * subtitlePassWaitPoll)
 		if state := p.status().State; state != subtitlePassPaused {
 			t.Fatalf("canceled wait resumed without command: %s", state)
+		}
+	})
+}
+
+func TestSubtitlePassSteadyPlaybackPacesUnrelatedSourceAndDefersSeasonPack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := subtitlePassFixture(t, 0, 3)
+		playingHash := f.items[0].key.hash
+		f.items[1].key.hash = playingHash
+		f.items[1].digest, _ = subtitlePlanKeyDigest(f.items[1].key)
+		var viewing atomic.Bool
+		f.deps.busy, f.deps.warmBusy, f.deps.steady = viewing.Load, viewing.Load, viewing.Load
+		f.deps.sourceInUse = func(hash string) bool { return hash == playingHash }
+		var peerCalls atomic.Int32
+		var started time.Time
+		f.deps.peers = func(_ context.Context, key subtitleFileKey, _ *warmup.DiskWarmupCache, controls subtitlePeerPassControls) (*mkvfilter.Projection, subtitlePeerAttempt, error) {
+			if peerCalls.Add(1) != 1 || key.hash == playingHash {
+				t.Error("unexpected demand or demand for an episode in the playing torrent")
+			}
+			if elapsed := time.Since(started); elapsed < 16*time.Second {
+				t.Errorf("started with a partial burst: waited only %v", elapsed)
+			}
+			const piece = 16 << 20
+			if err := controls.reserve(piece, false, 0, false); err != nil {
+				return nil, subtitlePeerAttempt{}, err
+			}
+			if err := controls.reserve(piece, false, piece, false); err != nil {
+				t.Errorf("second maximum-size piece in one preparation was refused: %v", err)
+				return nil, subtitlePeerAttempt{Observed: piece, Issued: true}, err
+			}
+			return nil, subtitlePeerAttempt{Observed: 2 * piece, Issued: true, UsedLive: true}, nil
+		}
+		p := f.open(t)
+		p.schedule = newSubtitlePassSchedule()
+		id := passCommand(t, p, subtitlePassRequest{Action: subtitlePassDry}).ID
+		awaitPass(t, p, subtitlePassComplete)
+		passCommand(t, p, subtitlePassRequest{Action: subtitlePassLocal, ID: id})
+		awaitPass(t, p, subtitlePassComplete)
+		viewing.Store(true)
+		// Previous work consumed half the burst. The next preparation
+		// must wait outside its read deadline for both possible grants.
+		p.schedule.steady.Store(true)
+		if err := p.schedule.permitPiece(16<<20, false); err != nil {
+			t.Fatal(err)
+		}
+		started = time.Now()
+		passCommand(t, p, subtitlePassRequest{Action: subtitlePassPeers, ID: id, Budget: 64 << 20})
+		time.Sleep(18 * time.Second) // virtual clock: refill plus second-sweep cooldown
+		s := awaitPass(t, p, subtitlePassComplete)
+		if s.Ready != 1 || s.Sweep != 1 || s.Charged != 32<<20 || s.Observed != 32<<20 || s.Spent != 32<<20 ||
+			s.Tries != 1 || peerCalls.Load() != 1 || s.ByKind["tv"].Outcomes["source_deferred"] != 2 {
+			t.Fatalf("stable-view preparation: %+v", s)
+		}
+		passCommand(t, p, subtitlePassRequest{Action: subtitlePassVerify, ID: id})
+		waitUntil(t, "verified phase to retain stricter playback guard", func() bool {
+			s := p.status()
+			return s.State == subtitlePassRunning && s.Scheduling.Waiting == "playback"
+		})
+		viewing.Store(false)
+		awaitPass(t, p, subtitlePassComplete)
+	})
+}
+
+func TestSubtitlePassViewingRateAndInheritedWakeSlots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newSubtitlePassSchedule()
+		s.steady.Store(true)
+		s.viewerOwns = func(hash string) bool { return hash == "viewer" }
+		if err := s.permitPiece(subtitleLocalPieceBytes, false); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if err := s.wait(t.Context(), 8<<20, false, 0, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 8*time.Second {
+			t.Fatalf("steady 8 MiB refill = %v, want 8s", elapsed)
+		}
+		viewer, unrelated := make(chan struct{}), make(chan struct{})
+		activate := func(closed <-chan struct{}) func(context.Context) (<-chan struct{}, error) {
+			return func(context.Context) (<-chan struct{}, error) { return closed, nil }
+		}
+		if err := s.activate(t.Context(), "viewer", activate(viewer)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(subtitlePassWakeSpacing)
+		if err := s.activate(t.Context(), "unrelated", activate(unrelated)); err != nil {
+			t.Fatalf("viewer-owned generation blocked unrelated wake: %v", err)
+		}
+		time.Sleep(subtitlePassWakeSpacing)
+		if err := s.activate(t.Context(), "extra", activate(make(chan struct{}))); !errors.Is(err, errSubtitlePassWaitWake) {
+			t.Fatalf("additional maintenance wake was admitted during playback: %v", err)
+		}
+		close(unrelated)
+		if err := s.activate(t.Context(), "extra", activate(make(chan struct{}))); err != nil {
+			t.Fatalf("closed unrelated wake did not free slot: %v", err)
+		}
+		if s.status().Activations != 3 {
+			t.Fatal("viewer takeover lost original activation count")
+		}
+	})
+}
+
+func TestSubtitlePassSteadyForegroundPreemptionKeepsCheckpoint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := subtitlePassFixture(t, 1, 0)
+		var viewing atomic.Bool
+		f.deps.busy, f.deps.steady = viewing.Load, viewing.Load
+		entered, interrupted := make(chan struct{}), make(chan struct{})
+		f.deps.peers = func(ctx context.Context, _ subtitleFileKey, _ *warmup.DiskWarmupCache, controls subtitlePeerPassControls) (*mkvfilter.Projection, subtitlePeerAttempt, error) {
+			if err := controls.reserve(4<<20, false, 0, false); err != nil {
+				return nil, subtitlePeerAttempt{}, err
+			}
+			close(entered)
+			<-ctx.Done()
+			close(interrupted)
+			return nil, subtitlePeerAttempt{Issued: true}, ctx.Err()
+		}
+		p := f.open(t)
+		p.schedule = newSubtitlePassSchedule()
+		before := activeSubtitlePassSchedule.Swap(p.schedule)
+		t.Cleanup(func() { activeSubtitlePassSchedule.CompareAndSwap(p.schedule, before) })
+		id := passCommand(t, p, subtitlePassRequest{Action: subtitlePassDry}).ID
+		awaitPass(t, p, subtitlePassComplete)
+		passCommand(t, p, subtitlePassRequest{Action: subtitlePassLocal, ID: id})
+		awaitPass(t, p, subtitlePassComplete)
+		viewing.Store(true)
+		passCommand(t, p, subtitlePassRequest{Action: subtitlePassPeers, ID: id, Budget: 8 << 20})
+		<-entered
+		started := time.Now()
+		activity := beginSubtitlePassForeground() // New open while bounded fetch is active.
+		<-interrupted
+		if delay := time.Since(started); delay >= subtitleWarmPoll {
+			t.Fatalf("new open did not preempt before polling: %v", delay)
+		}
+		waitUntil(t, "durable foreground preemption", func() bool {
+			s := p.status()
+			return s.State == subtitlePassRunning && s.Cursor == 0 &&
+				s.Spent == 4<<20 && s.Scheduling.Waiting == "playback"
+		})
+		passCommand(t, p, subtitlePassRequest{Action: "pause", ID: id})
+		awaitPass(t, p, subtitlePassPaused)
+		activity.leave()
+		if err := p.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		f.deps.peers = func(_ context.Context, _ subtitleFileKey, _ *warmup.DiskWarmupCache, controls subtitlePeerPassControls) (*mkvfilter.Projection, subtitlePeerAttempt, error) {
+			err := controls.reserve(4<<20, false, 0, false)
+			return nil, subtitlePeerAttempt{Issued: err == nil}, err
+		}
+		reopened := f.open(t)
+		reopened.schedule = newSubtitlePassSchedule()
+		if saved := reopened.status(); reopened.head.ID != id || saved.State != subtitlePassPaused || saved.Spent != 4<<20 ||
+			saved.Tries != 1 || saved.Unknown != 0 || saved.Cursor != 0 {
+			t.Fatalf("reopened checkpoint: %+v", saved)
+		}
+		passCommand(t, reopened, subtitlePassRequest{Action: "resume", ID: id})
+		s := awaitPass(t, reopened, subtitlePassComplete)
+		if s.Spent != 8<<20 || s.Ready != 1 || s.Tries != 2 || s.Unknown != 0 {
+			t.Fatalf("resumed checkpoint: %+v", s)
+		}
+	})
+}
+
+func TestSubtitlePassViewerTakesSourceDuringPlanPersistence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := subtitlePassFixture(t, 1, 0)
+		var viewing, sourceInUse atomic.Bool
+		f.deps.steady = viewing.Load
+		f.deps.sourceInUse = func(string) bool { return sourceInUse.Load() }
+		f.deps.peers = func(_ context.Context, _ subtitleFileKey, _ *warmup.DiskWarmupCache, controls subtitlePeerPassControls) (*mkvfilter.Projection, subtitlePeerAttempt, error) {
+			err := controls.reserve(4<<20, false, 0, false)
+			return nil, subtitlePeerAttempt{Issued: err == nil}, err
+		}
+		f.deps.persist = func(ctx context.Context, _ subtitleFileKey, _ *mkvfilter.Projection, _ func(context.Context) error) error {
+			sourceInUse.Store(true)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		p := f.open(t)
+		p.schedule = newSubtitlePassSchedule()
+		id := passCommand(t, p, subtitlePassRequest{Action: subtitlePassDry}).ID
+		awaitPass(t, p, subtitlePassComplete)
+		passCommand(t, p, subtitlePassRequest{Action: subtitlePassLocal, ID: id})
+		awaitPass(t, p, subtitlePassComplete)
+		viewing.Store(true)
+		passCommand(t, p, subtitlePassRequest{Action: subtitlePassPeers, ID: id, Budget: 8 << 20})
+		s := awaitPass(t, p, subtitlePassComplete)
+		if s.Ready != 0 || s.Sweep != 1 || s.Spent != 4<<20 || s.ByKind["movies"].Outcomes["source_deferred"] != 1 {
+			t.Fatalf("source takeover did not defer without pausing unrelated work: %+v", s)
 		}
 	})
 }

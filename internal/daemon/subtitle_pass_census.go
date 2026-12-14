@@ -37,7 +37,11 @@ func (g *subtitlePassCensusGate) check(force bool) error {
 	}
 	// Physical open/read/seek and import events are atomic. Poll the warmer
 	// and session registries less often than files are visited.
-	if !force && now.Before(g.nextPoll) && !s.foreground.busy(now) && !s.importing.busy(now) {
+	foreground := &s.foreground
+	if s.peerPhase.Load() {
+		foreground = &s.urgent
+	}
+	if !force && now.Before(g.nextPoll) && !foreground.busy(now) && !s.importing.busy(now) {
 		return nil
 	}
 	err := s.wait(g.ctx, 0, false, subtitlePassWaitNone, g.pass.admit)

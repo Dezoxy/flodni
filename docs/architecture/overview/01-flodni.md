@@ -65,6 +65,10 @@ HTTP route or credential.
 The daemon snapshots filed movie and TV identities, checks the local
 cache and saves its progress in the state directory. A separately
 requested phase can fetch missing pieces under a recorded budget.
+During steady confirmed playback with enough data buffered ahead, that
+phase can request pieces from unrelated torrents at a reduced rate. It
+yields when playback needs the resources for a start, seek or refill.
+See [ADR 0015](../decisions/0015-prepare-subtitles-during-steady-playback.md).
 Restarting leaves unfinished work paused. The checkpoint and the reusable
 plans have [different lifetimes](../decisions/0013-checkpoint-subtitle-preparation.md).
 

@@ -446,24 +446,32 @@ See [ADR 0013](docs/architecture/decisions/0013-checkpoint-subtitle-preparation.
 
 #### Playback priority during preparation
 
-One worker yields to foreground reads, playback, imports and warming.
+One worker yields to foreground reads, imports and warming. An explicitly
+started `bounded-fetch` can continue on unrelated torrents during steady,
+confirmed playback with enough contiguous data buffered ahead. Playback
+opens, seeks, metadata preparation, low buffers and uncertain playback
+state make the worker yield. Other phases still wait for playback to end.
 A scheduling wait ends when pressure subsides. A manual pause or restart
-needs an explicit resume. Use the job's wait reason to distinguish a
-viewer, the warmer or an internal limit from a stalled file.
+needs an explicit resume. Check the job's wait reason in `status`.
 
-The worker paces whole-piece grants at 4 MiB/s with a burst of 32 MiB.
-It spaces new torrent activations at least three seconds apart and
-tracks up to five live torrents that it activated. Reusing an already
-active torrent does not occupy another slot. A shared connection can
-deliver more payload than the grant size.
+Whole-piece grants refill at 4 MiB/s in normal conditions and 1 MiB/s
+during steady playback, with a burst allowance of 32 MiB in both modes.
+The worker spaces new torrent activations at least three seconds apart.
+During steady playback it can start a new torrent only if every still-live
+torrent it previously started is serving confirmed playback. All live
+torrents it started count toward the global limit of five. It can reuse
+an unrelated active torrent without occupying another slot.
+A shared connection can deliver more payload than the grant size.
 
 A file can receive at most two charged attempts in one snapshot. The
 first sweep visits files in source order. The retry sweep starts from
 the opposite end. After two probes on a source produce no payload, the
 worker still checks local data on the remaining files. It reports
-`source_deferred` when they need peers. A later successful probe can
-restore progress. Lifecycle contention can result in `engine_deferred`.
-Neither outcome establishes that a release is dead.
+`source_deferred` when they need peers. The worker also uses that outcome
+when a file needs peers from a torrent in active playback. Deferred files
+can be revisited in the retry sweep. Lifecycle contention can result in
+`engine_deferred`. Both outcomes leave the release's swarm verdict intact.
+See [ADR 0015](docs/architecture/decisions/0015-prepare-subtitles-during-steady-playback.md).
 
 `peer_unavailable` means the file could not be verified and no payload
 arrived on the last probe. `peer_partial` means the worker saw traffic

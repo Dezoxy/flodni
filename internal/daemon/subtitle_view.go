@@ -145,6 +145,7 @@ func (v *subtitleView) build(ctx context.Context, h *MkvHandle, key subtitleFile
 			err = base.Err()
 		} else {
 			if base.Err() == nil {
+				noteSubtitlePassPressure() // first or resumed foreground metadata preparation
 				started = time.Now()
 				if resuming {
 					subtitleMetrics.retries.Add(1)

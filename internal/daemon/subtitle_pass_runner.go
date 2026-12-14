@@ -11,6 +11,8 @@ import (
 	"flodni/internal/warmup"
 )
 
+var errSubtitlePassSourceInUse = errors.New("subtitle maintenance source is in foreground use")
+
 type subtitlePassPause string
 
 func (r subtitlePassPause) Error() string { return string(r) }
@@ -42,6 +44,11 @@ func (p *subtitlePass) run(job *subtitlePassJob) {
 		p.mu.Unlock()
 	}()
 	head := job.head
+	if s := p.schedule; s != nil && head.Phase == subtitlePassPeers && job.request.Action != "stop" {
+		s.peerPhase.Store(true)
+		defer s.peerPhase.Store(false)
+		defer s.steady.Store(false)
+	}
 	if job.request.Action == "stop" {
 		p.finish(job, head, nil)
 		return
@@ -128,6 +135,11 @@ func (p *subtitlePass) restoreItems(ctx context.Context) error {
 	}
 	p.items = index
 	return nil
+}
+
+func (p *subtitlePass) viewingSourceInUse(hash string) bool {
+	return p.schedule != nil && p.schedule.steady.Load() &&
+		p.deps.sourceInUse != nil && p.deps.sourceInUse(hash)
 }
 
 func (p *subtitlePass) runItems(job *subtitlePassJob, head *subtitlePassHead) error {
@@ -296,11 +308,26 @@ func (p *subtitlePass) admit() error {
 	}
 	if s := p.schedule; s != nil {
 		now := time.Now()
-		if s.foreground.busy(now) {
+		peerPhase := s.peerPhase.Load()
+		if peerPhase && s.urgent.busy(now) || !peerPhase && s.foreground.busy(now) {
 			return subtitlePassBusy
 		}
 		if s.importing.busy(now) {
 			return subtitlePassImportBusy
+		}
+		steady := peerPhase && p.deps.steady != nil && p.deps.steady()
+		s.steady.Store(steady)
+		if steady {
+			if s.urgent.busy(now) || p.deps.steadyBusy != nil && p.deps.steadyBusy() {
+				return subtitlePassBusy
+			}
+			if p.deps.steadyWarmBusy != nil && p.deps.steadyWarmBusy() {
+				return subtitlePassWarmerBusy
+			}
+			return nil
+		}
+		if s.foreground.busy(now) {
+			return subtitlePassBusy
 		}
 	}
 	if p.deps.busy() {
@@ -373,14 +400,27 @@ func (p *subtitlePass) runItem(parent context.Context, head *subtitlePassHead, i
 		return true, subtitlePassStorageUnavailable
 	}
 
-	peer := head.Phase == subtitlePassPeers && !sourceDeferred
+	viewingSourceInUse := head.Phase == subtitlePassPeers && p.viewingSourceInUse(item.key.hash)
+	peer := head.Phase == subtitlePassPeers && !sourceDeferred && !viewingSourceInUse
+	admit := p.admit
+	peerAdmit := func() error {
+		if err := p.admit(); err != nil {
+			return err
+		}
+		if p.viewingSourceInUse(item.key.hash) {
+			return errSubtitlePassSourceInUse
+		}
+		return nil
+	}
 	limit := 4 * time.Second
 	if peer {
-		limit = 20 * time.Second
 		if s := p.schedule; s != nil {
 			bytes := int(min(head.Limit-head.Spent, subtitleLocalPieceBytes))
 			wake := forceWake || p.deps.live != nil && !p.deps.live(item.key.hash)
-			if err := s.wait(parent, bytes, wake, subtitlePassWaitNone, p.admit); err != nil {
+			err := s.wait(parent, bytes, wake, subtitlePassWaitNone, peerAdmit)
+			if errors.Is(err, errSubtitlePassSourceInUse) {
+				peer, viewingSourceInUse = false, true
+			} else if err != nil {
 				return true, err
 			}
 			if warmPolicyUnavailable.Load() || warmContextBlocked(policy) {
@@ -392,16 +432,20 @@ func (p *subtitlePass) runItem(parent context.Context, head *subtitlePassHead, i
 				return true, nil
 			}
 		}
+		if peer {
+			limit = 20 * time.Second
+			admit = peerAdmit
+		}
 	}
 	ctx, finish := context.WithTimeout(parent, limit)
 	defer finish()
-	ctx, stop := p.watchItem(ctx, policy)
+	ctx, stop := p.watchItem(ctx, policy, admit)
 	defer stop()
 	var projection *mkvfilter.Projection
 	var attempt subtitlePeerAttempt
 	priorGrants := head.Charged
 	if peer {
-		projection, attempt, err = p.preparePeer(ctx, head, index, row, item, policy)
+		projection, attempt, err = p.preparePeer(ctx, head, index, row, item, policy, admit)
 	} else {
 		projection, err = p.deps.local(ctx, item.key, warmup.DiskWarmup)
 	}
@@ -446,6 +490,11 @@ func (p *subtitlePass) runItem(parent context.Context, head *subtitlePassHead, i
 		case subtitlePassWaitFor(err) != subtitlePassWaitNone,
 			errors.Is(err, subtitlePassMountChanged), errors.Is(err, subtitlePassStorageUnavailable):
 			return true, err
+		case errors.Is(err, errSubtitlePassSourceInUse),
+			viewingSourceInUse && (errors.Is(err, torr.ErrStoredPieceUnavailable) ||
+				errors.Is(err, errSubtitleLocalBudget) || errors.Is(err, context.DeadlineExceeded)):
+			p.schedule.deferred.Add(1)
+			p.itemOutcome(head, row, false, "source_deferred")
 		case errors.Is(err, torr.ErrStoredPieceUnavailable), errors.Is(err, errSubtitleLocalBudget),
 			errors.Is(err, context.DeadlineExceeded):
 			p.recordNeedsData(head, row, attempt, sourceDeferred, err)
@@ -494,6 +543,9 @@ func (p *subtitlePass) runItem(parent context.Context, head *subtitlePassHead, i
 			p.itemOutcome(head, row, false, "policy")
 		case errors.Is(err, subtitlePassStubChanged):
 			p.itemOutcome(head, row, false, "replaced")
+		case errors.Is(err, errSubtitlePassSourceInUse), errors.Is(context.Cause(ctx), errSubtitlePassSourceInUse):
+			p.schedule.deferred.Add(1)
+			p.itemOutcome(head, row, false, "source_deferred")
 		case errors.Is(err, errSubtitlePlanDiskFull):
 			return true, subtitlePassStorageFull
 		case errors.Is(err, errSubtitlePlanDiskUnsupported):
@@ -564,7 +616,7 @@ func (p *subtitlePass) matches(item subtitlePassItem) bool {
 	return p.deps.matches(p.source, item.path, item.key.hash, item.key.fileID, item.key.size)
 }
 
-func (p *subtitlePass) watchItem(parent context.Context, policy context.Context) (context.Context, func()) {
+func (p *subtitlePass) watchItem(parent context.Context, policy context.Context, admit func() error) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(parent)
 	done := make(chan struct{})
 	var policyDone <-chan struct{}
@@ -587,7 +639,7 @@ func (p *subtitlePass) watchItem(parent context.Context, policy context.Context)
 				cancel(subtitlePassPolicyBlocked)
 				return
 			case <-foreground:
-				if err := p.admit(); err != nil {
+				if err := admit(); err != nil {
 					cancel(err)
 					return
 				}
@@ -596,7 +648,7 @@ func (p *subtitlePass) watchItem(parent context.Context, policy context.Context)
 					cancel(subtitlePassPolicyBlocked)
 					return
 				}
-				if err := p.admit(); err != nil {
+				if err := admit(); err != nil {
 					cancel(err)
 					return
 				}
@@ -609,14 +661,14 @@ func (p *subtitlePass) watchItem(parent context.Context, policy context.Context)
 	}
 }
 
-func (p *subtitlePass) preparePeer(ctx context.Context, head *subtitlePassHead, index int, row *subtitlePassRow, item subtitlePassItem, policy context.Context) (*mkvfilter.Projection, subtitlePeerAttempt, error) {
+func (p *subtitlePass) preparePeer(ctx context.Context, head *subtitlePassHead, index int, row *subtitlePassRow, item subtitlePassItem, policy context.Context, admit func() error) (*mkvfilter.Projection, subtitlePeerAttempt, error) {
 	var reserved, measured int64
 	meterLost := false
 	check := func(ctx context.Context) error {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
-		if err := p.admit(); err != nil {
+		if err := admit(); err != nil {
 			return err
 		}
 		if warmPolicyUnavailable.Load() || warmContextBlocked(policy) {
@@ -678,7 +730,7 @@ func (p *subtitlePass) preparePeer(ctx context.Context, head *subtitlePassHead, 
 				return err
 			}
 			if s := p.schedule; s != nil {
-				return s.activate(ctx, activate)
+				return s.activate(ctx, item.key.hash, activate)
 			}
 			_, err := activate(ctx)
 			return err
