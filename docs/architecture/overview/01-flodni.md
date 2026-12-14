@@ -48,12 +48,27 @@ index. The virtual filesystem checks each cached plan against the resolved
 torrent file identity before use.
 [ADR 0010](../decisions/0010-reuse-subtitle-preparation.md)
 
-The control API is the only way in besides the mount. Its library probe asks
+The control API's library probe asks
 the engine for a bounded range of an existing file without starting a
 mount session or preparing subtitles. The probe records evidence of
 swarm readability. The caller decides when to retry or replace a release.
 
 ![Component view: the parts of the daemon](embed:Daemon)
+
+### Preparing an existing library
+
+An eligible new import can prepare its subtitle plan during warm on add.
+For existing files an operator can request a separate, one-time pass.
+The `subtitle-plans` command uses a private Unix socket in the state
+directory. Only the daemon's user can connect. The command adds no
+HTTP route or credential.
+The daemon snapshots filed movie and TV identities, checks the local
+cache and saves its progress in the state directory. A separately
+requested phase can fetch missing pieces under a recorded budget.
+Restarting leaves unfinished work paused. The checkpoint and the reusable
+plans have [different lifetimes](../decisions/0013-checkpoint-subtitle-preparation.md).
+
+![Preparing and checking saved plans](embed:LibraryPreparation)
 
 ### Who may call it
 

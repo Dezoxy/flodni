@@ -58,6 +58,7 @@ type App struct {
 	linked linkedIndex
 
 	subtitlePlanMount atomic.Pointer[subtitleMount]
+	subtitlePass      atomic.Pointer[subtitlePass]
 }
 
 // authOn reports whether any credential is enforced: an api_token (controlToken) or a

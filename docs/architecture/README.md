@@ -22,6 +22,7 @@ to a media server.
 | SystemContext | What does Flodni depend on, and who depends on it? |
 | Containers | What runs, and which stores does it own? |
 | Daemon | What are the parts of the single process? |
+| LibraryPreparation | How does an explicit run verify files and save progress? |
 | Authentication | Who may call the control API and the engine, and where is that checked? |
 
 ## Key decisions
@@ -38,6 +39,7 @@ to a media server.
 - [0010 Resume subtitle preparation and optionally keep completed plans](decisions/0010-reuse-subtitle-preparation.md) (accepted)
 - [0011 Retain subtitle plans independently of cached media](decisions/0011-retain-subtitle-plans.md) (accepted)
 - [0012 Verify local metadata before preparing subtitle plans](decisions/0012-verify-local-subtitle-metadata.md) (accepted)
+- [0013 Checkpoint one explicit library preparation run](decisions/0013-checkpoint-subtitle-preparation.md) (accepted)
 
 New ADR: copy [templates/adr.md](templates/adr.md) to
 `decisions/NNNN-short-title.md`. Keep this index up to date; there is

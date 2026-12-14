@@ -42,55 +42,78 @@ func MatchesSubtitleStub(source, path, hash string, fileID int, size int64) bool
 	if len(parts) < 2 || (parts[0] != "movies" && parts[0] != "tv") {
 		return false
 	}
+	identity, err := inspectSubtitleStub(source, path, parts)
+	return err == nil && identity.Hash == hash && identity.FileID == fileID && identity.Size == size
+}
+
+func inspectSubtitleStub(source, path string, parts []string) (SubtitleStub, error) {
+	out := SubtitleStub{Kind: parts[0], Path: path}
 	f, err := openSubtitleStub(source, parts)
 	if err != nil {
-		return false
+		return out, err
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxSubtitleStubBytes {
-		return false
+	if err != nil {
+		return out, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxSubtitleStubBytes {
+		return out, os.ErrInvalid
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxSubtitleStubBytes+1))
-	if err != nil || int64(len(data)) != info.Size() || len(data) > maxSubtitleStubBytes {
-		return false
+	if err != nil {
+		return out, err
+	}
+	if int64(len(data)) != info.Size() || len(data) > maxSubtitleStubBytes {
+		return out, os.ErrInvalid
 	}
 	tvRoot := ""
 	if parts[0] == "tv" {
 		tvRoot = filepath.Join(source, "tv")
 	}
 	meta, err := vfs.ParseVideoMetadata(data, info, path, tvRoot)
-	if err != nil || meta.Size != size || !matchesSubtitleStream(meta.URL, hash, fileID) {
-		return false
+	if err != nil || meta.Size <= 0 {
+		return out, os.ErrInvalid
 	}
-	// A replacement may have happened while reading or parsing the outgoing
-	// stub. Reopen by name, still without following aliases, before reporting it.
+	hash, fileID, ok := subtitleStreamIdentity(meta.URL)
+	if !ok {
+		return out, os.ErrInvalid
+	}
+	// A replacement may have happened while parsing. Reopen by name,
+	// without following aliases, before reporting the original identity.
 	current, err := openSubtitleStub(source, parts)
 	if err != nil {
-		return false
+		return out, err
 	}
 	defer func() { _ = current.Close() }()
 	now, err := current.Stat()
-	return err == nil && os.SameFile(info, now) && now.Size() == info.Size() &&
-		now.ModTime().Equal(info.ModTime())
+	if err != nil {
+		return out, err
+	}
+	if !os.SameFile(info, now) || now.Size() != info.Size() || !now.ModTime().Equal(info.ModTime()) {
+		return out, os.ErrInvalid
+	}
+	out.Hash, out.FileID, out.Size = hash, fileID, meta.Size
+	return out, nil
 }
 
-func matchesSubtitleStream(rawURL, hash string, fileID int) bool {
+func subtitleStreamIdentity(rawURL string) (string, int, bool) {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" || filepath.Base(u.Path) != "stream" {
-		return false
+		return "", 0, false
 	}
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil || len(q["link"]) != 1 || len(q["index"]) != 1 {
-		return false
+		return "", 0, false
 	}
-	idx, err := strconv.Atoi(q.Get("index"))
-	if err != nil || strings.ToLower(q.Get("link")) != hash || idx != fileID {
-		return false
+	hash := strings.ToLower(q.Get("link"))
+	fileID, err := strconv.Atoi(q.Get("index"))
+	if err != nil || fileID <= 0 || !reHex40.MatchString(hash) {
+		return "", 0, false
 	}
 	// Match the identity the FUSE resolver would use for this same stub.
 	mountHash, mountIndex := vfs.ExtractHashAndIndex(rawURL)
-	return mountHash == hash && mountIndex == fileID
+	return hash, fileID, mountHash == hash && mountIndex == fileID
 }
 
 // Each open names a single component relative to an open directory. Checking

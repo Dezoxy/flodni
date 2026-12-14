@@ -32,6 +32,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			CatchupEvictNeverPlayed   *bool `json:"warm_catchup_evict_never_played"`
 			PersistSubtitlePlans      *bool `json:"persist_subtitle_plans"`
 			PrepareSubtitlePlansOnAdd *bool `json:"prepare_subtitle_plans_on_add"`
+			SubtitlePlanMaintenance   *bool `json:"subtitle_plan_maintenance"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&posted); err != nil {
 			http.Error(w, err.Error(), 400)
@@ -83,6 +84,13 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		if posted.PrepareSubtitlePlansOnAdd != nil {
 			newCfg.PrepareSubtitlePlansOnAdd = *posted.PrepareSubtitlePlansOnAdd
 		}
+		// Only the owner editing the file can opt in to maintenance. Keep
+		// an edit pending restart even when the panel echoes its old value.
+		if v := posted.SubtitlePlanMaintenance; v != nil && *v != onDisk.SubtitlePlanMaintenance && *v != gc().SubtitlePlanMaintenance {
+			http.Error(w, "subtitle_plan_maintenance is startup-only; edit config.json", http.StatusForbidden)
+			return
+		}
+		newCfg.SubtitlePlanMaintenance = onDisk.SubtitlePlanMaintenance
 		// Scoped mode holds the auth settings at the copy read at start (refuseScopedSave).
 		// The other modes keep the file's own values, as before.
 		scoped := app.auth.Mode() == apiauth.ModeScoped

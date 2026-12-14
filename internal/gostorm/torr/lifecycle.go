@@ -1,14 +1,17 @@
 package torr
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/metainfo"
 
 	"flodni/internal/gostorm/log"
+	"flodni/internal/gostorm/settings"
 )
 
 // lifeMu serialises the three things that decide whether a torrent exists: loading
@@ -36,6 +39,10 @@ var ErrNotStored = errors.New("the engine does not store this torrent")
 // no caller may record it as "not stored", latch it, or ask an operator to re-add
 // anything because of it.
 var ErrEngineNotReady = errors.New("the engine is not ready yet")
+
+// ErrTorrentLifecycleBusy means a maintenance wake yielded without entering
+// the lifecycle lock or making a claim about the torrent's reachability.
+var ErrTorrentLifecycleBusy = errors.New("torrent lifecycle busy")
 
 var (
 	engineReady     = make(chan struct{})
@@ -78,7 +85,37 @@ func LoadStored(hashHex string) (*Torrent, error) {
 	}
 	lifeMu.Lock()
 	defer lifeMu.Unlock()
+	return loadStoredLocked(context.Background(), hash, false)
+}
 
+// LoadStoredForSubtitlePass uses the same stored-only load, but an explicit
+// maintenance attempt does not queue behind another lifecycle operation.
+func LoadStoredForSubtitlePass(ctx context.Context, hashHex string) (*Torrent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	hash, ok := parseHash(hashHex)
+	if !ok {
+		return nil, fmt.Errorf("%w: malformed hash", ErrNotStored)
+	}
+	if !lifeMu.TryLock() {
+		return nil, ErrTorrentLifecycleBusy
+	}
+	defer lifeMu.Unlock()
+	t, err := loadStoredLocked(ctx, hash, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+func loadStoredLocked(ctx context.Context, hash metainfo.Hash, maintenance bool) (*Torrent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	btsMu.RLock()
 	localBts := bts
 	btsMu.RUnlock()
@@ -89,7 +126,12 @@ func LoadStored(hashHex string) (*Torrent, error) {
 	if held := localBts.GetTorrent(hash); held != nil {
 		return held, nil
 	}
-	rec := GetTorrentDB(hash)
+	var rec *Torrent
+	if maintenance {
+		rec = torrentFromStoredRecord(settings.GetTorrentBounded(hash, storedMaxRecordBytes))
+	} else {
+		rec = GetTorrentDB(hash)
+	}
 	if rec == nil || rec.TorrentSpec == nil {
 		return nil, ErrNotStored
 	}
@@ -97,6 +139,13 @@ func LoadStored(hashHex string) (*Torrent, error) {
 	// unknown, so the DHT and PEX stay on until the metainfo arrives.
 	if len(rec.TorrentSpec.InfoBytes) == 0 {
 		return nil, fmt.Errorf("%w: its record holds no metainfo", ErrNotStored)
+	}
+	if maintenance && (rec.TorrentSpec.InfoHash != hash || len(rec.TorrentSpec.InfoBytes) > storedMaxInfoBytes ||
+		metainfo.HashBytes(rec.TorrentSpec.InfoBytes) != hash) {
+		return nil, fmt.Errorf("%w: stored metainfo no longer matches", ErrNotStored)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	t, err := newTorrent(rec.TorrentSpec, localBts)
 	if err != nil {

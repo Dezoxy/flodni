@@ -14,9 +14,23 @@ container flodni "Containers" "What runs, and which stores does it own?" {
 
 component flodni.daemon "Daemon" "What are the parts of the single process, and how does a read reach the swarm?" {
     include *
+    exclude flodni.daemon.preparation
     exclude flodni.daemon.authGate
     exclude flodni.tokenFile
     exclude idProxy
+    autoLayout tb 300 150
+}
+
+component flodni.daemon "LibraryPreparation" "How does an explicit run verify files and save progress?" {
+    include operator
+    include flodni.daemon.preparation
+    include flodni.daemon.library
+    include flodni.daemon.warmup
+    include flodni.daemon.engine
+    include flodni.stubs
+    include flodni.state
+    exclude "flodni.daemon.library -> flodni.stubs"
+    exclude "flodni.daemon.library -> flodni.daemon.engine"
     autoLayout tb 300 150
 }
 

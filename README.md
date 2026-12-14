@@ -318,6 +318,105 @@ in Plex's catalogue may already have been analyzed while the filter was on.
 Flodni reports successful responses for these items as accepted fallback
 requests. Check Plex's subtitle menu for an individual result.
 
+### Prepare an existing library once
+
+Set `subtitle_plan_maintenance` in the configuration file and restart
+Flodni to enable explicit preparation. It defaults to `false`. This
+requires subtitle hiding, persistent plans and a writable index cache.
+The panel preserves the file setting. Neither startup nor a schedule
+launches work. This operation never asks Plex to analyze an item.
+
+Run `flodni subtitle-plans` as the daemon's user on the same host. In a
+container use `docker exec` inside the running instance. The command
+talks to the daemon through a private Unix socket in its state directory.
+Use an owner-controlled state directory without group or public write
+permission on a filesystem that supports Unix sockets and their modes.
+With Docker Desktop, use a native Linux volume for state. A shared
+host directory can refuse the socket's permission change and leave
+maintenance unavailable. There is no HTTP action. Use `--state-dir DIR`
+on any command to specify that directory, for example
+`--state-dir /state/STATE`.
+
+Commands return a JSON status object. A start returns before the work
+finishes. Poll `status` and check for `state` equal to `completed` between
+phases. Use the returned `id` for subsequent actions. This example starts
+with an empty checkpoint. To replace a completed or stopped snapshot,
+include its current `--id` on the next `dry-run`.
+
+```bash
+flodni subtitle-plans status
+flodni subtitle-plans dry-run --per-kind 100
+# Set ID to the id returned by dry-run. Wait for completion.
+flodni subtitle-plans verified-local --id "$ID"
+# Optional after local completion. Set BYTES to the approved payload budget.
+flodni subtitle-plans bounded-fetch --id "$ID" --budget-bytes "$BYTES"
+# After completion, confirm which plans are currently usable.
+flodni subtitle-plans verify --id "$ID"
+```
+
+Omit `--per-kind` for the whole library. A sample can take
+`--priority-stdin` with up to 200 unique file digests, one per line.
+Each digest is the hexadecimal SHA-256 of the raw 20-byte info hash
+followed by the file ID and size as two unsigned 64-bit big-endian
+integers. Priority controls selection within the sample. The worker
+groups the selected files by torrent.
+
+Use `flodni subtitle-plans pause --id "$ID"` for a planned interruption.
+Check for `paused`, then use `resume --id "$ID"` or `stop --id "$ID"`.
+A snapshot gets one peer budget. A resume keeps the charges already
+recorded. Save the final status before replacing a snapshot.
+
+Each snapshot covers physical MKV stubs under `movies` and `tv`. A movie
+or episode may have multiple paths but only one plan for a given torrent,
+file index and size. Flodni caps the census at 100,000 candidates and
+64 MiB of retained path data. New files wait for a new snapshot or their
+normal import. Cold releases can have existing records checked while
+remaining exempt from new preparation.
+
+| Action | Work |
+|---|---|
+| `dry-run` | Create the snapshot, check saved plans and estimate local verification. Writes progress only. |
+| `verified-local` | Use verified RAM or check complete SSD pieces. Save completed plans and confirm them by reading them back. |
+| `bounded-fetch` | After local work completes, request missing pieces under a positive payload budget in bytes. |
+| `verify` | Recheck current stubs and saved records for the snapshot without fetching pieces or preparing plans. |
+| `status` | Inspect progress, readiness, outcomes and payload accounting. |
+| `pause`, `resume`, `stop` | Interrupt a phase, continue from its checkpoint, or end the phase and keep saved plans. |
+
+Pause becomes available once the initial census publishes its snapshot.
+Stop can cancel the census earlier and preserve the previous snapshot
+if the replacement has yet to commit. Once the final checkpoint begins,
+pause and stop can report a conflict. Check status for the final outcome.
+If another operation holds the engine lock, `engine_busy` keeps the
+cursor on the same file. A grant already recorded remains spent.
+
+Flodni keeps one private `subtitle-pass.db` checkpoint in its state
+directory, limited to 64 MiB. It holds identity digests, outcomes and
+progress, without media or paths. It may be included in state backups.
+The plan cache has its own lifecycle. A stopped job, a new snapshot or
+an evicted media window leaves existing plans intact. A replacement
+release must pass verification under its new identity.
+
+A piece can span adjacent files. The worker charges the full piece size
+before a request. Failed attempts retain their charge. If the measured
+payload for a file attempt costs more, the excess counts too. The
+observed value measures incoming torrent payload during that attempt.
+Concurrent reads of the same torrent can increase it. Late replies and
+protocol overhead can add traffic beyond this measurement. A piece
+budget cannot enforce a limit on all network traffic.
+
+When a torrent closes while waiting for an unavailable piece, Flodni
+can finish the measurement from that same torrent's final counter and
+move on to the next file. It never uses a replacement's counter. If
+the measurement is uncertain, for example after a webseed closes with
+requests outstanding, the job pauses with `metering_unknown`.
+
+After an interruption, inspect the checkpoint before resuming. A
+missing measurement leaves the reservation spent. A restored backup
+can predate requests, so check the remaining allowance separately.
+Run `verify` for fresh readiness counts after a restart. A saved outcome
+describes earlier work and can remain visible after a plan disappears.
+See [ADR 0013](docs/architecture/decisions/0013-checkpoint-subtitle-preparation.md).
+
 ### Scoped tokens (`auth_tokens_file`)
 
 One shared `api_token` opens every route. A tokens file gives each caller its
@@ -877,7 +976,7 @@ raises it.
 | `invalid_stubs` | Stubs that parse but declare a size out of range. |
 | `alarms` | Ids of the alarm conditions that fired, `[]` when none. |
 | `auth` | `mode` (`open`, `legacy_token` or `scoped`), `tokens` (count), `scopes` (the sorted union in use) and `jwt`; no name, hash or path. |
-| `opt_in` | The opt-in switches (`unconfirmed_readahead_clamp`, `attribute_fills_to_reader`, `redial_dropped_peer`, `engine_refill_v2`, `engine_cold_boost`, `tracker_tls_insecure`, `scrape_on_failure`, `hide_embedded_subtitles`, `persist_subtitle_plans`, `prepare_subtitle_plans_on_add`, `pause_plex_subtitle_migration`, `warm_catchup_evict_never_played`), each `true` or `false`. |
+| `opt_in` | The opt-in switches (`unconfirmed_readahead_clamp`, `attribute_fills_to_reader`, `redial_dropped_peer`, `engine_refill_v2`, `engine_cold_boost`, `tracker_tls_insecure`, `scrape_on_failure`, `hide_embedded_subtitles`, `persist_subtitle_plans`, `prepare_subtitle_plans_on_add`, `subtitle_plan_maintenance`, `pause_plex_subtitle_migration`, `warm_catchup_evict_never_played`), each `true` or `false`. |
 
 Alarm ids: `config_parse_failed`, `config_paths_differ`, `settings_migrated`,
 `settings_corrupt`, `torrents_migrated` (a legacy `torrserver.db` was carried
@@ -3378,6 +3477,16 @@ scraper on the same host or Docker network.
 | `flodni_subtitle_plan_cache_inventory_ready` | gauge | none | 1 after the disk worker completes its inventory. 0 while pending or after an inventory failure. |
 | `flodni_subtitle_plan_cache_records` | gauge | `layout` | Managed files in the `legacy` and `sharded` layouts. These counts describe storage occupancy. A lookup checks record validity. |
 | `flodni_subtitle_warm_add_total` | counter | `outcome` | Local plan preparation after warm on add. `ready` counts saved plans and `cached` counts valid records already on disk. A `local_miss` can still succeed on demand. |
+| `flodni_subtitle_pass_state` | gauge | `state` | State of the explicit job, including disabled, unavailable, idle and paused. |
+| `flodni_subtitle_pass_phase` | gauge | `phase` | Current or last requested phase. |
+| `flodni_subtitle_pass_reason` | gauge | `reason` | Reason for a pause or interruption. |
+| `flodni_subtitle_pass_cursor` | gauge | none | Number of snapshot entries processed in this phase. |
+| `flodni_subtitle_pass_files` | gauge | `kind` | Distinct identities in the selected movie or TV snapshot. A pilot covers only its sample. |
+| `flodni_subtitle_pass_checked` | gauge | `kind` | Identities checked during this process for the current snapshot. |
+| `flodni_subtitle_pass_ready` | gauge | `kind` | Identities with a validated plan at their latest check in this process. |
+| `flodni_subtitle_pass_results` | gauge | `kind`, `outcome` | Recorded preparation outcomes. Survive a restart until the snapshot is replaced. |
+| `flodni_subtitle_pass_network_bytes` | gauge | `account` | Per-snapshot payload `limit`, whole pieces `reserved`, shared payload `observed` and conservative amount `spent`. |
+| `flodni_subtitle_pass_unknown_measurements` | gauge | none | Granted attempts with an incomplete payload measurement. |
 | `flodni_sessions_closed_total` | counter | `outcome` | Closed sessions: `served`, `probe`, `unserved`, `dead_swarm`. |
 | `flodni_plays_total` | counter | `stalled` | Confirmed plays that ended, one per `[Play]` line (see Logging). `stalled` is `true` when the play had at least one stall. Both from 0. |
 | `flodni_play_start_seconds` | histogram | none | Open to the first raw byte of the first session of each confirmed play that ended, in seconds. Recorded before subtitle projection. |

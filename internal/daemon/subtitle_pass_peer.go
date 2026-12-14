@@ -1,0 +1,315 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+
+	"flodni/internal/gostorm/torr"
+	"flodni/internal/library"
+	"flodni/internal/mkvfilter"
+	"flodni/internal/warmup"
+)
+
+type subtitlePeerLayout interface {
+	subtitleStoredFile
+	PieceSection(index int64) (off, size int64, ok bool)
+}
+
+type subtitlePeerSource interface {
+	ReadResident(dst []byte, off int64) bool
+	TriggerPiece(ctx context.Context, index int64) (issued bool, err error)
+	PayloadBytes() (int64, bool)
+	FinalPayloadBytes() (int64, bool)
+	Current() bool
+}
+
+// prepareSubtitleWithPeers builds one plan for explicitly admitted maintenance.
+// observe is the incoming payload delta of the shared torrent generation, from
+// just before demand (after a wake, if one was needed) through reader cleanup.
+// Unknown means a piece demand could have started without a usable meter.
+func prepareSubtitleWithPeers(ctx context.Context, key subtitleFileKey, disk *warmup.DiskWarmupCache, reserve func(pieceBytes int64) error) (*mkvfilter.Projection, int64, bool, error) {
+	if _, ok := subtitlePlanKeyDigest(key); !ok || key.size < 4 {
+		return nil, 0, false, errSubtitleLocalIdentity
+	}
+	if _, ok := ctx.Deadline(); !ok || reserve == nil {
+		return nil, 0, false, errSubtitleLocalBudget
+	}
+	key.hash = library.CanonicalHash(key.hash)
+	policy := backgroundWarmContext(key.hash)
+	if warmContextBlocked(policy) {
+		return nil, 0, false, subtitleWarmPolicy
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	if policy != nil {
+		stop := context.AfterFunc(policy, func() { cancel(subtitleWarmPolicy) })
+		defer stop()
+	}
+	var file *torr.StoredV1File
+	r := subtitlePeerReader{
+		local:   subtitleLocalReader{ctx: ctx, key: key, resident: torr.ReadVerifiedResident},
+		policy:  policy,
+		reserve: reserve,
+		load: func() (subtitlePeerLayout, error) {
+			var err error
+			file, err = torr.LoadStoredV1File(ctx, key.hash, key.fileID, key.size)
+			if err != nil {
+				return nil, err
+			}
+			return file, nil
+		},
+		open: func() (subtitlePeerSource, error) {
+			source, err := torr.OpenStoredV1Peer(ctx, file)
+			if err != nil {
+				return nil, err
+			}
+			return source, nil
+		},
+	}
+	if client, ok := nativeBridge.(interface {
+		WakeStoredForSubtitlePass(context.Context, string) error
+	}); ok {
+		r.wake = func() error { return client.WakeStoredForSubtitlePass(ctx, key.hash) }
+	}
+	if disk != nil {
+		r.local.candidate = func(ctx context.Context, id int, size, offset int64, data []byte) (int, error) {
+			return disk.ReadStoredCandidate(ctx, key.hash, id, size, offset, data)
+		}
+	}
+	return r.plan()
+}
+
+type subtitlePeerPiece struct {
+	index     int64
+	requested bool
+}
+
+type subtitlePeerReader struct {
+	local   subtitleLocalReader
+	policy  context.Context
+	load    func() (subtitlePeerLayout, error)
+	open    func() (subtitlePeerSource, error)
+	wake    func() error
+	reserve func(int64) error
+
+	layout subtitlePeerLayout
+	source subtitlePeerSource
+	pieces [subtitleLocalPieceLimit]subtitlePeerPiece
+	used   int
+	bytes  int64
+
+	started      bool
+	before       int64
+	measured     bool
+	admissionErr error
+}
+
+func (r *subtitlePeerReader) plan() (*mkvfilter.Projection, int64, bool, error) {
+	if err := r.check(); err != nil {
+		return nil, 0, false, err
+	}
+	p, err := mkvfilter.Plan(r, r.local.key.size)
+	observed, unknown := r.observation()
+	if stop := r.check(); stop != nil {
+		err = stop
+	}
+	if err != nil {
+		return nil, observed, unknown, err
+	}
+	return p, observed, unknown, nil
+}
+
+func (r *subtitlePeerReader) check() error {
+	if r.admissionErr != nil {
+		return r.admissionErr
+	}
+	if err := context.Cause(r.local.ctx); err != nil {
+		return err
+	}
+	if warmContextBlocked(r.policy) {
+		return subtitleWarmPolicy
+	}
+	return nil
+}
+
+func (r *subtitlePeerReader) observation() (int64, bool) {
+	if !r.started {
+		return 0, false
+	}
+	if !r.measured || r.source == nil {
+		return 0, true
+	}
+	after, ok := r.source.FinalPayloadBytes()
+	if !ok || after < r.before {
+		return 0, true
+	}
+	return after - r.before, false
+}
+
+func (r *subtitlePeerReader) ReadAt(p []byte, off int64) (int, error) {
+	if err := r.check(); err != nil {
+		return 0, err
+	}
+	if err := r.local.admitRead(p, off); err != nil || len(p) == 0 {
+		return 0, err
+	}
+	if r.readResident(p, off) {
+		if err := r.check(); err != nil {
+			clear(p)
+			return 0, err
+		}
+		return len(p), nil
+	}
+	if r.layout == nil {
+		layout, err := r.load()
+		if err != nil {
+			return 0, err
+		}
+		r.layout, r.local.stored = layout, layout
+	}
+	first, last, _, ok := r.layout.PieceRange(off, int64(len(p)))
+	if !ok {
+		return 0, torr.ErrStoredPieceUnavailable
+	}
+	pos := off
+	for index := first; index <= last; index++ {
+		begin, size, ok := r.layout.PieceSection(index)
+		end := min(begin+size, off+int64(len(p)))
+		if !ok || begin > pos || end <= pos {
+			clear(p)
+			return 0, torr.ErrStoredPieceUnavailable
+		}
+		if err := r.readPiece(p[pos-off:end-off], pos, index); err != nil {
+			clear(p)
+			return 0, err
+		}
+		pos = end
+	}
+	if pos-off != int64(len(p)) {
+		clear(p)
+		return 0, torr.ErrStoredPieceUnavailable
+	}
+	if err := r.check(); err != nil {
+		clear(p)
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (r *subtitlePeerReader) readResident(p []byte, off int64) bool {
+	if r.source != nil {
+		return r.source.ReadResident(p, off)
+	}
+	key := r.local.key
+	return r.local.resident != nil && r.local.resident(key.hash, key.fileID, key.size, off, p)
+}
+
+func (r *subtitlePeerReader) readPiece(p []byte, off, index int64) error {
+	if err := r.check(); err != nil {
+		return err
+	}
+	if r.readResident(p, off) {
+		return nil
+	}
+	size := r.layout.PieceBytes(index)
+	piece, err := r.admitPiece(index, size)
+	if err != nil {
+		return err
+	}
+	// A slice spanning both an SSD hit and a miss only triggers the
+	// latter piece. The local verifier has its own SSD work limit.
+	if _, err := r.local.readStored(p, off); !errors.Is(err, torr.ErrStoredPieceUnavailable) {
+		return err
+	}
+	if piece.requested {
+		return torr.ErrStoredPieceUnavailable
+	}
+	return r.fetchPiece(p, off, size, piece)
+}
+
+func (r *subtitlePeerReader) admitPiece(index, size int64) (*subtitlePeerPiece, error) {
+	for i := range r.pieces[:r.used] {
+		if r.pieces[i].index == index {
+			return &r.pieces[i], nil
+		}
+	}
+	if size <= 0 || r.used >= len(r.pieces) || size > subtitleLocalPieceBytes-r.bytes {
+		return nil, errSubtitleLocalBudget
+	}
+	p := &r.pieces[r.used]
+	p.index = index
+	r.used++
+	r.bytes += size
+	return p, nil
+}
+
+func (r *subtitlePeerReader) fetchPiece(p []byte, off, size int64, piece *subtitlePeerPiece) error {
+	if err := r.check(); err != nil {
+		return err
+	}
+	if r.source == nil {
+		source, err := r.open()
+		if err != nil && (!errors.Is(err, torr.ErrStoredPeerNotLive) || r.wake == nil) {
+			return err
+		}
+		r.source = source
+	}
+	if r.source != nil {
+		if !r.source.Current() {
+			return torr.ErrStoredPieceUnavailable
+		}
+		if r.source.ReadResident(p, off) {
+			return nil
+		}
+	}
+	if err := r.check(); err != nil {
+		return err
+	}
+	// The serial worker persists this debit before wake or demand. There
+	// is no refund if bytes become available or cancellation wins afterward.
+	if err := r.reserve(size); err != nil {
+		r.admissionErr = err
+		return err
+	}
+	piece.requested = true
+	if err := r.check(); err != nil {
+		return err
+	}
+	if r.source == nil {
+		if err := r.wake(); err != nil {
+			if errors.Is(err, torr.ErrTorrentLifecycleBusy) {
+				r.admissionErr = err // a parser fallback must not start another wake
+			}
+			return err
+		}
+		source, err := r.open()
+		if err != nil {
+			return err
+		}
+		r.source = source
+	}
+	if !r.measured {
+		r.before, r.measured = r.source.PayloadBytes()
+		if !r.measured {
+			return torr.ErrStoredPieceUnavailable
+		}
+	}
+	if r.source.ReadResident(p, off) {
+		return nil
+	}
+	if err := r.check(); err != nil {
+		return err
+	}
+	issued, err := r.source.TriggerPiece(r.local.ctx, piece.index)
+	r.started = r.started || issued
+	if err != nil {
+		return err
+	}
+	if err := r.check(); err != nil {
+		return err
+	}
+	if !r.source.ReadResident(p, off) {
+		return torr.ErrStoredPieceUnavailable
+	}
+	return nil
+}
