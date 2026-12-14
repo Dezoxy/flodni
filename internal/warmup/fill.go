@@ -344,7 +344,7 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		if !ok {
 			return res, ErrNoRoom
 		}
-		scratch, err := d.allocation.createStage(d.indexDir)
+		scratch, scratchPath, err := d.createStage()
 		if err != nil {
 			finish(true)
 			return res, err
@@ -356,7 +356,7 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 			finish(false)
 		}()
 		// Keep only the descriptor so cancellation and a crash both free the space.
-		if err := d.allocation.remove(scratch.Name()); err != nil {
+		if err := d.removeCacheFile(scratchPath); err != nil {
 			return res, err
 		}
 		get, err = stageRollingWindows(scratch, buf, get, headHave, headTarget, tailStart, d.tailGaps(tpath, tailLen))
@@ -543,7 +543,7 @@ func (d *DiskWarmupCache) markAllocationPending(path string) {
 // commit. A quota walk can record the pre-writeback block count, so paths remain pending
 // even when that walk replaces the ledger.
 func (d *DiskWarmupCache) refreshAllocation(path string) error {
-	f, err := d.allocation.open(path, os.O_RDONLY, 0)
+	f, err := d.openCacheFile(path, os.O_RDONLY, 0)
 	if os.IsNotExist(err) {
 		d.debit(path)
 		return nil
@@ -615,16 +615,15 @@ func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []b
 	if !ok {
 		return ch, 0, ErrNoRoom
 	}
-	stage, err := d.allocation.createStage(d.indexDir)
+	stage, name, err := d.createStage()
 	if err != nil {
 		finish(true)
 		return ch, 0, err
 	}
-	name := stage.Name()
 	defer func() {
 		if stage != nil {
 			closeErr := stage.Close()
-			removeErr := d.allocation.remove(name)
+			removeErr := d.removeCacheFile(name)
 			finish(closeErr == nil && removeErr == nil)
 			return
 		}
@@ -677,7 +676,7 @@ func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []b
 		}
 		return ch, 0, ErrNoRoom
 	}
-	if err := d.allocation.rename(name, path); err != nil {
+	if err := d.renameCacheFile(name, path); err != nil {
 		return ch, 0, err
 	}
 

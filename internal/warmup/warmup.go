@@ -404,22 +404,12 @@ func (d *DiskWarmupCache) removeFile(path string) {
 // removed unlinks path and reports whether it is gone: a file already missing is gone,
 // a failed unlink (read-only directory, a stuck entry) is not, and is logged.
 func (d *DiskWarmupCache) removed(path string) bool {
-	err := d.allocation.remove(path)
+	err := d.removeCacheFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		logf.Info(fmt.Sprintf("[DiskWarmup] remove %s failed: %v", filepath.Base(path), err), "file", filepath.Base(path), "err", err)
 		return false
 	}
 	return true
-}
-
-// writeMarker creates the empty density marker.
-func writeMarker(path string) {
-	f, err := os.Create(path)
-	if err != nil {
-		logf.Warn(fmt.Sprintf("[DiskWarmup] WARNING: cannot write %s: %v", filepath.Base(path), err), "file", filepath.Base(path), "err", err)
-		return
-	}
-	_ = f.Close() // an empty marker file
 }
 
 // onParentFilesystem reports whether dir sits on the same device as its parent, the
@@ -464,37 +454,43 @@ func InitDiskWarmup(opts Options) {
 		}
 		dir = settings.BTsets.TorrentsSavePath
 	}
-	if dir == "" || dir == "/" {
+	dir, err := cleanCacheDir(dir)
+	if err != nil {
 		if opts.Dir != "" {
-			logf.Warn(fmt.Sprintf("[DiskWarmup] WARNING: warmup_dir %q is not usable: no cache", dir), "dir", dir)
+			logf.Warn("[DiskWarmup] WARNING: warmup_dir is not usable: no cache", "dir", opts.Dir)
 		}
 		return
 	}
-	// The one place the directory is created: at start. A directory that vanishes later
-	// stays gone (no cache) instead of being re-created on the parent filesystem.
-	_, statErr := os.Stat(dir)
-	existed := statErr == nil
-	if opts.AllocationGuard != nil {
-		info, err := os.Lstat(dir)
-		if err != nil || !opts.AllocationGuard.MatchesIndex(info) || !opts.AllocationGuard.Snapshot().Available {
-			return // never scan or create an index on an unverified filesystem
+	// Guarded startup only accepts the already pinned directory. Only an
+	// unguarded cache can create its configured or engine-selected directory.
+	var root *os.Root
+	if guard := opts.AllocationGuard; guard != nil {
+		if guard.root == nil || guard.root.Name() != dir || !guard.Snapshot().Available {
+			return
 		}
-	}
-	if opts.AllocationGuard == nil {
-		if err := os.MkdirAll(dir, 0755); err != nil {
+		root = guard.root
+	} else {
+		var existed bool
+		root, existed, err = prepareCacheDir(dir)
+		if err != nil {
 			logf.Warn(fmt.Sprintf("[DiskWarmup] WARNING: warmup_dir %q cannot be created: %v: no cache", dir, err), "dir", dir, "err", err)
 			return
 		}
+		defer func() { _ = root.Close() }()
+		if existed && onParentFilesystem(dir) {
+			logf.Warn(fmt.Sprintf("[DiskWarmup] WARNING: warmup_dir is not a separate mount (%s shares its parent's filesystem): fine for a plain directory, but an unmounted cache disk looks the same", dir), "dir", dir)
+		}
 	}
-	if opts.AllocationGuard == nil && existed && onParentFilesystem(dir) {
-		logf.Warn(fmt.Sprintf("[DiskWarmup] WARNING: warmup_dir is not a separate mount (%s shares its parent's filesystem): fine for a plain directory, but an unmounted cache disk looks the same", dir), "dir", dir)
+	var indexDir string
+	if opts.Dir != "" {
+		indexDir = dir
 	}
 
 	var info StartInfo
 	DiskWarmup = &DiskWarmupCache{
 		allocation:  opts.AllocationGuard,
 		dir:         dir,
-		indexDir:    opts.Dir,
+		indexDir:    indexDir,
 		writeCh:     make(chan warmupWrite, 32),
 		tailContext: opts.TailContext,
 		tailSkipped: opts.TailSkipped,
@@ -509,15 +505,15 @@ func InitDiskWarmup(opts Options) {
 	// nothing to check.
 	migrated := filepath.Join(dir, denseMarker)
 	checkHeads := false
-	if _, err := os.Stat(migrated); os.IsNotExist(err) {
-		entries, rerr := os.ReadDir(dir)
+	if _, err := root.Lstat(denseMarker); os.IsNotExist(err) {
+		entries, rerr := readCacheDir(root)
 		checkHeads = rerr == nil && len(entries) > 0
 		if rerr == nil && len(entries) == 0 {
 			DiskWarmup.writeDenseMarker(migrated)
 		}
 	}
 
-	total, dropped, residues, err := DiskWarmup.scanAtStart(checkHeads)
+	total, dropped, residues, err := DiskWarmup.scanAtStartRoot(root, checkHeads)
 	if err != nil {
 		logf.Warn(fmt.Sprintf("[DiskWarmup] WARNING: start-up walk of %s failed: %v: the cache total starts at 0", dir, err), "dir", dir, "err", err)
 	} else {
@@ -550,50 +546,66 @@ func InitDiskWarmup(opts Options) {
 // a residue: the reaper only walks open handles, so the backlog left by a previous
 // process would otherwise live until quota pressure and keep passing for warm coverage.
 func (d *DiskWarmupCache) scanExisting(checkHeads bool) (total int64, dropped, residues int, err error) {
+	root, release, err := d.cacheRoot()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer release()
+	return d.scanExistingRoot(root, checkHeads)
+}
+
+func (d *DiskWarmupCache) scanExistingRoot(root *os.Root, checkHeads bool) (total int64, dropped, residues int, err error) {
 	dir := d.dir
 	allowCleanup := d.allocation == nil || d.allocation.Snapshot().Available
-	entries, err := os.ReadDir(dir)
+	entries, err := readCacheDir(root)
 	if err != nil {
 		return 0, 0, 0, err
 	}
 	for _, e := range entries {
 		name := e.Name()
 		full := filepath.Join(dir, name)
+		if _, err := cacheLeaf(dir, full); err != nil || !e.Type().IsRegular() {
+			continue
+		}
 		if d.indexDir != "" && d.indexDir == dir && strings.HasPrefix(name, fillStagePrefix) && e.Type().IsRegular() {
 			if allowCleanup {
-				d.removeFile(filepath.Join(d.indexDir, name)) // a crash interrupted a catch-up commit
+				_ = root.Remove(name) // a crash interrupted a catch-up commit
 			}
 			continue
 		}
 		if strings.HasSuffix(name, coverSuffix) {
-			if _, serr := os.Stat(strings.TrimSuffix(full, coverSuffix)); serr != nil && allowCleanup {
-				d.removeFile(full) // coverage without its tail file
+			tail := strings.TrimSuffix(name, coverSuffix)
+			if _, err := cacheLeaf(dir, filepath.Join(dir, tail)); err != nil {
+				continue
+			}
+			if _, serr := root.Lstat(tail); os.IsNotExist(serr) && allowCleanup {
+				_ = root.Remove(name) // coverage without its tail file
 			}
 			continue
 		}
 		if strings.HasSuffix(name, tailSuffix) {
-			if persistTails && d.loadCoverage(full) {
-				if info, ierr := e.Info(); ierr == nil {
+			if persistTails && d.loadCoverage(root, name, full) {
+				if info, ierr := root.Lstat(name); ierr == nil {
 					total += d.scanned(full, info)
 				}
 				continue
 			}
-			if allowCleanup && d.allocation.remove(full) == nil {
-				d.removeFile(full + coverSuffix)
+			if allowCleanup && root.Remove(name) == nil {
+				_ = root.Remove(name + coverSuffix)
 				dropped++
 			}
 			continue
 		}
 		if checkHeads && strings.HasSuffix(name, warmupSuffix) {
 			d.headsChecked++
-			holes, herr := headHasHoles(full)
+			holes, herr := rootHeadHasHoles(root, name)
 			if herr != nil {
 				logf.Info(fmt.Sprintf("[DiskWarmup] head check of %s failed, kept: %v", name, herr), "name", name, "herr", herr)
 			} else if holes {
 				if !allowCleanup {
 					continue
 				}
-				if rerr := d.allocation.remove(full); rerr != nil {
+				if rerr := root.Remove(name); rerr != nil {
 					logf.Info(fmt.Sprintf("[DiskWarmup] head %s has holes but could not be removed, kept: %v", name, rerr), "name", name, "rerr", rerr)
 				} else {
 					logf.Info(fmt.Sprintf("[DiskWarmup] dropped %s: it has holes", name), "name", name)
@@ -604,12 +616,12 @@ func (d *DiskWarmupCache) scanExisting(checkHeads bool) (total int64, dropped, r
 			}
 		}
 		if strings.HasSuffix(name, warmupSuffix) {
-			info, ierr := e.Info()
+			info, ierr := root.Lstat(name)
 			if ierr != nil {
 				continue
 			}
 			if info.Size() < headReadyFloor {
-				if allowCleanup && d.allocation.remove(filepath.Join(dir, name)) == nil {
+				if allowCleanup && root.Remove(name) == nil {
 					residues++
 				}
 				continue
@@ -625,14 +637,23 @@ func (d *DiskWarmupCache) scanExisting(checkHeads bool) (total int64, dropped, r
 // already published and RemoveHash is reachable from the engine API during the walk, so
 // the ledger and the absolute total must not change underneath it. Nothing scanExisting
 // calls takes tailMu.
-func (d *DiskWarmupCache) scanAtStart(checkHeads bool) (total int64, dropped, residues int, err error) {
+func (d *DiskWarmupCache) scanAtStartRoot(root *os.Root, checkHeads bool) (total int64, dropped, residues int, err error) {
 	d.tailMu.Lock()
 	defer d.tailMu.Unlock()
-	total, dropped, residues, err = d.scanExisting(checkHeads)
+	total, dropped, residues, err = d.scanExistingRoot(root, checkHeads)
 	if err == nil {
 		atomic.StoreInt64(&d.totalSize, total)
 	}
 	return total, dropped, residues, err
+}
+
+func (d *DiskWarmupCache) scanAtStart(checkHeads bool) (int64, int, int, error) {
+	root, release, err := d.cacheRoot()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer release()
+	return d.scanAtStartRoot(root, checkHeads)
 }
 
 // scanned counts a file found by the start-up walk and records it in the ledger. tailMu
@@ -708,7 +729,7 @@ func (d *DiskWarmupCache) dropResidue(path string) {
 		return
 	}
 	d.sizeCache.Delete(path)
-	if d.allocation.remove(path) == nil {
+	if d.removeCacheFile(path) == nil {
 		logf.Info(fmt.Sprintf("[DiskWarmup] DROPPED %s (%.1fKB): incomplete head warmup below the ready floor", filepath.Base(path), float64(fi.Size())/(1<<10)), "file", filepath.Base(path))
 		// Written bytes were counted against the quota, so the drop gives them back
 		// instead of leaving the drift to the next full walk in enforceQuotaLocked.
@@ -717,8 +738,8 @@ func (d *DiskWarmupCache) dropResidue(path string) {
 	d.missing.Store(path, time.Now())
 }
 
-// openFile opens a cache file; a test swaps it to stand in for a read-only directory.
-var openFile = os.OpenFile
+// openHandleFile lets a test simulate a read-only cache directory.
+var openHandleFile = (*DiskWarmupCache).openCacheFile
 
 // readOnlyLogged keeps the read-only notice to one per process.
 var readOnlyLogged atomic.Bool
@@ -730,14 +751,10 @@ func (d *DiskWarmupCache) getHandle(path string) (*cachedHandle, error) {
 		return ch, nil
 	}
 	readOnly := false
-	open := openFile
-	if d.allocation != nil && d.allocation.root != nil {
-		open = d.allocation.open
-	}
-	f, err := open(path, os.O_RDWR, 0644)
+	f, err := openHandleFile(d, path, os.O_RDWR, 0644)
 	if err != nil && (errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM)) {
 		// A read-only cache directory still holds valid heads: serve them, write nothing.
-		if f, err = open(path, os.O_RDONLY, 0); err == nil {
+		if f, err = openHandleFile(d, path, os.O_RDONLY, 0); err == nil {
 			readOnly = true
 			if readOnlyLogged.CompareAndSwap(false, true) {
 				logf.Warn("[DiskWarmup] WARNING: the cache directory is read-only: serving reads, no new bytes will be cached")
@@ -1671,16 +1688,7 @@ func (d *DiskWarmupCache) saveCoverage(f *os.File, path string, tailStart, tailL
 		return true
 	}
 	tmp := path + coverSuffix + ".tmp"
-	if d.allocation == nil {
-		if os.WriteFile(tmp, raw, 0644) != nil {
-			return true
-		}
-		if os.Rename(tmp, path+coverSuffix) != nil {
-			_ = os.Remove(tmp) // the rename failure leaves the old coverage in place
-		}
-		return true
-	}
-	if len(raw) > allocationCoverageMax {
+	if d.allocation != nil && len(raw) > allocationCoverageMax {
 		return true
 	}
 	finish, ok := d.allocation.reserveMedia(int64(len(raw)), held)
@@ -1689,22 +1697,27 @@ func (d *DiskWarmupCache) saveCoverage(f *os.File, path string, tailStart, tailL
 	}
 	settled := false
 	defer func() { finish(settled) }()
-	cover, err := d.allocation.open(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	cover, err := d.openCacheFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
 		return true
 	}
 	_, err = cover.Write(raw)
 	closeErr := cover.Close()
-	if err != nil || closeErr != nil || d.allocation.rename(tmp, path+coverSuffix) != nil {
-		settled = d.allocation.remove(tmp) == nil
+	if err != nil || closeErr != nil || d.renameCacheFile(tmp, path+coverSuffix) != nil {
+		settled = d.removeCacheFile(tmp) == nil
 	}
 	return true
 }
 
 // loadCoverage restores a tail file's coverage from its .cover file. It refuses one
 // written for another window size, or one claiming bytes the file does not hold.
-func (d *DiskWarmupCache) loadCoverage(path string) bool {
-	raw, err := os.ReadFile(path + coverSuffix)
+func (d *DiskWarmupCache) loadCoverage(root *os.Root, name, path string) bool {
+	cover, err := openCacheLeaf(root, name+coverSuffix, os.O_RDONLY, 0)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = cover.Close() }()
+	raw, err := io.ReadAll(cover)
 	if err != nil {
 		return false
 	}
@@ -1719,7 +1732,7 @@ func (d *DiskWarmupCache) loadCoverage(path string) bool {
 	if cf.TailStart != TailStart(size) && !(cf.TailLen == TailWarmupSize && cf.TailStart == legacyTailStart(size)) {
 		return false
 	}
-	fi, err := os.Stat(path)
+	fi, err := root.Lstat(name)
 	if err != nil {
 		return false
 	}
@@ -1902,7 +1915,7 @@ func (d *DiskWarmupCache) cutHeadLocked(path string, off int64) int64 {
 		d.missing.Store(path, time.Now())
 		return had
 	}
-	if err := d.allocation.truncate(path, off); err != nil {
+	if err := d.truncateCacheFile(path, off); err != nil {
 		logf.Info(fmt.Sprintf("[DiskWarmup] cut of %s at %d failed: %v", filepath.Base(path), off, err), "file", filepath.Base(path), "off", off, "err", err)
 		return 0
 	}

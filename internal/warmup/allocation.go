@@ -2,8 +2,6 @@ package warmup
 
 import (
 	"bufio"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"io"
 	"math"
@@ -69,7 +67,16 @@ func OpenAllocationGuard(indexDir string, quotaGiB int64) *AllocationGuard {
 		return g
 	}
 	g.limit = quotaGiB << 30
-	if !filepath.IsAbs(indexDir) || filepath.Clean(indexDir) != indexDir {
+	if !filepath.IsAbs(indexDir) {
+		return g
+	}
+	for component := range strings.SplitSeq(indexDir, string(filepath.Separator)) {
+		if component == ".." {
+			return g
+		}
+	}
+	indexDir, err := cleanCacheDir(indexDir)
+	if err != nil {
 		return g
 	}
 	mount := filepath.Dir(indexDir)
@@ -367,58 +374,21 @@ func (g *AllocationGuard) Close() error {
 	return errors.Join(g.root.Close(), g.dir.Close())
 }
 
-func (g *AllocationGuard) open(path string, flags int, perm os.FileMode) (*os.File, error) {
-	if g == nil {
-		return os.OpenFile(path, flags, perm)
-	}
-	if g.root == nil {
-		return nil, errAllocationMount
-	}
-	return g.root.OpenFile(filepath.Base(path), flags|unix.O_NOFOLLOW|unix.O_NONBLOCK, perm)
-}
-
-func (g *AllocationGuard) createStage(dir string) (*os.File, error) {
-	if g == nil {
-		return os.CreateTemp(dir, fillStagePrefix+"*")
-	}
-	var id [16]byte
-	if _, err := rand.Read(id[:]); err != nil {
-		return nil, err
-	}
-	name := filepath.Join(dir, fillStagePrefix+hex.EncodeToString(id[:]))
-	return g.open(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
-}
-
-func (g *AllocationGuard) remove(path string) error {
-	if g == nil {
-		return os.Remove(path)
-	}
-	if g.root == nil {
-		return errAllocationMount
-	}
-	return g.root.Remove(filepath.Base(path))
-}
-
-func (g *AllocationGuard) rename(oldPath, newPath string) error {
-	if g == nil {
-		return os.Rename(oldPath, newPath)
-	}
-	if g.root == nil {
-		return errAllocationMount
-	}
-	return g.root.Rename(filepath.Base(oldPath), filepath.Base(newPath))
-}
-
 func (d *DiskWarmupCache) writeDenseMarker(path string) {
 	if d.allocation == nil {
-		writeMarker(path)
+		f, err := d.openCacheFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0666)
+		if err != nil {
+			logf.Warn("[DiskWarmup] WARNING: cannot write density marker", "err", err)
+			return
+		}
+		_ = f.Close()
 		return
 	}
 	finish, ok := d.allocation.reserve(0, true)
 	if !ok {
 		return
 	}
-	f, err := d.allocation.open(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	f, err := d.openCacheFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if err == nil {
 		_ = f.Close()
 	}
@@ -427,22 +397,19 @@ func (d *DiskWarmupCache) writeDenseMarker(path string) {
 
 func (d *DiskWarmupCache) openWindow(path string, held bool) (*os.File, error) {
 	if d.allocation == nil {
-		return os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+		return d.openCacheFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
 	}
 	finish, ok := d.allocation.reserveMedia(0, held)
 	if !ok {
 		return nil, ErrNoRoom
 	}
-	f, err := d.allocation.open(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0644)
+	f, err := d.openCacheFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0644)
 	finish(err != nil)
 	return f, err
 }
 
-func (g *AllocationGuard) truncate(path string, length int64) error {
-	if g == nil {
-		return os.Truncate(path, length)
-	}
-	f, err := g.open(path, os.O_WRONLY, 0)
+func (d *DiskWarmupCache) truncateCacheFile(path string, length int64) error {
+	f, err := d.openCacheFile(path, os.O_WRONLY, 0)
 	if err != nil {
 		return err
 	}

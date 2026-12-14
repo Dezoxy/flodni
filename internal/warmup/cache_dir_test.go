@@ -324,13 +324,13 @@ func TestReadOnlyDirectoryStillServesReads(t *testing.T) {
 	denseFile(t, p, 2<<20)
 	d.sizeCache.Store(p, sizeEntry{size: 2 << 20, updatedAt: time.Now()})
 
-	old := openFile
-	t.Cleanup(func() { openFile = old })
-	openFile = func(name string, flag int, perm os.FileMode) (*os.File, error) {
+	old := openHandleFile
+	t.Cleanup(func() { openHandleFile = old })
+	openHandleFile = func(d *DiskWarmupCache, name string, flag int, perm os.FileMode) (*os.File, error) {
 		if flag&os.O_RDWR != 0 {
 			return nil, &os.PathError{Op: "open", Path: name, Err: syscall.EROFS}
 		}
-		return os.OpenFile(name, flag, perm)
+		return d.openCacheFile(name, flag, perm)
 	}
 	buf := captureLog(t)
 	readOnlyLogged.Store(false) // the notice is once per process

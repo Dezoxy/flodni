@@ -2178,6 +2178,11 @@ pacing rows); `flodni_pump_paced_stalls_total` should stay near 0.
 
 ## Warmup cache eviction
 
+Use an absolute or relative directory for `warmup_dir`. Relative paths are
+resolved from Flodni's working directory. Unguarded startup can create a
+missing cache directory. The daemon rejects the filesystem root and paths
+where resolving a symbolic link before `..` would change the selected cache.
+
 For a dedicated ext4 cache, set `cache_volume_quota_gib` in the
 configuration file and restart. Zero leaves volume admission disabled.
 Keep the existing `warmup_dir` immediately inside the separate mount,
