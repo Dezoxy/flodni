@@ -65,6 +65,9 @@ HTTP route or credential.
 The daemon snapshots filed movie and TV identities, checks the local
 cache and saves its progress in the state directory. A separately
 requested phase can fetch missing pieces under a recorded budget.
+A charged strict piece read defers automatic idle expiry while it is
+in progress, up to the item's existing deadline. Explicit closure can
+interrupt the read.
 During steady confirmed playback with enough data buffered ahead, that
 phase can request pieces from unrelated torrents at a reduced rate. It
 yields when playback needs the resources for a start, seek or refill.

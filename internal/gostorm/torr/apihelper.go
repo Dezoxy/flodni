@@ -429,6 +429,25 @@ func updateRecord(hash metainfo.Hash, title, poster, category, data string, post
 	return rec
 }
 
+// Keep the final idle removal on the committed wrapper even if a concurrent
+// explicit remove and wake ran while the expiry snapshot was being saved.
+func closeExpiredWrapper(t *Torrent, hash metainfo.Hash) bool {
+	lifeMu.Lock()
+	defer lifeMu.Unlock()
+	if t.bt.GetTorrent(hash) != t {
+		return false
+	}
+	if t.Close() {
+		return true
+	}
+	// A foreground reader can refuse Close in read-only mode. Let the next
+	// expiry tick reconsider the wrapper.
+	t.muTorrent.Lock()
+	t.idleClosing = false
+	t.muTorrent.Unlock()
+	return false
+}
+
 // engineRemove closes the engine's copy of a torrent; a seam for the panic test.
 var engineRemove = func(b *BTServer, hash metainfo.Hash) bool { return b.RemoveTorrent(hash) }
 
@@ -548,14 +567,17 @@ func ListActiveTorrent() []*Torrent {
 }
 
 func DropTorrent(hashHex string) {
-	btsMu.RLock()
-	defer btsMu.RUnlock()
-
 	hash, ok := parseHash(hashHex)
 	if !ok {
 		log.TLogln("API DropTorrent: malformed hash:", hashHex)
 		return
 	}
+	// The same lifecycle order as Remove: a concurrent wake must not
+	// replace this wrapper while its explicit drop is still closing it.
+	lifeMu.Lock()
+	defer lifeMu.Unlock()
+	btsMu.RLock()
+	defer btsMu.RUnlock()
 	bts.RemoveTorrent(hash)
 }
 

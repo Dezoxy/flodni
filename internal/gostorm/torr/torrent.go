@@ -54,6 +54,11 @@ type Torrent struct {
 	DurationSeconds float64
 	BitRate         string
 
+	// Protected by muTorrent. An active maintenance piece does not move
+	// expiredTime; a committed idle close excludes new piece demands.
+	subtitleDemand <-chan struct{}
+	idleClosing    bool
+
 	expiredTime time.Time
 	IsPriority  atomic.Bool // V185: aggressive mode for the active stream (tuner); no longer holds the idle timeout, see HoldExpiry
 
@@ -360,7 +365,13 @@ var OnIdleClose func(hash string)
 // UpdateStats is called periodically by the central BTServer ticker
 func (t *Torrent) UpdateStats() {
 	t.muTorrent.Lock()
+	if t.idleClosing {
+		t.muTorrent.Unlock()
+		return
+	}
 	if t.expired() {
+		t.idleClosing = true
+		hash := t.Hash()
 		t.muTorrent.Unlock()
 		if t.TorrentSpec != nil {
 			log.TLogln("Torrent close by timeout", t.TorrentSpec.InfoHash.HexString())
@@ -369,8 +380,7 @@ func (t *Torrent) UpdateStats() {
 			// skipping discovery delay. Force=true: bypass debounce, this is the final save.
 			ForceSaveTorrentToDB(t)
 		}
-		hash := t.Hash()
-		if t.bt.RemoveTorrent(hash) && OnIdleClose != nil {
+		if closeExpiredWrapper(t, hash) && OnIdleClose != nil {
 			OnIdleClose(hash.HexString())
 		}
 		return
@@ -445,6 +455,13 @@ func (t *Torrent) IsStreaming() bool {
 }
 
 func (t *Torrent) expired() bool {
+	if t.subtitleDemand != nil {
+		select {
+		case <-t.subtitleDemand:
+		default:
+			return false
+		}
+	}
 	readers := 0
 	if t.cache != nil {
 		readers = t.cache.Readers()

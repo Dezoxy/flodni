@@ -68,8 +68,8 @@ func OpenStoredV1Peer(ctx context.Context, file *StoredV1File) (*StoredV1Peer, e
 		live.Info().PieceLength != file.pieceLen || live.NumPieces() != len(file.hashes)/sha1.Size {
 		return nil, ErrStoredPieceUnavailable
 	}
-	if !wrapper.matchesStoredPeerFile(live, file) {
-		return nil, ErrStoredPieceUnavailable
+	if err := wrapper.checkStoredPeerFile(live, file); err != nil {
+		return nil, err
 	}
 	_, storage := server.clientAndStorage()
 	if storage == nil {
@@ -89,35 +89,41 @@ func OpenStoredV1Peer(ctx context.Context, file *StoredV1File) (*StoredV1Peer, e
 	return source, nil
 }
 
-// matchesStoredPeerFile checks the authenticated extent and any existing
+// checkStoredPeerFile checks the authenticated extent and any existing
 // live ID table. Status may sort live.Files in place to build its table,
 // so maintenance never calls it.
-func (t *Torrent) matchesStoredPeerFile(live *torrent.Torrent, file *StoredV1File) bool {
+func (t *Torrent) checkStoredPeerFile(live *torrent.Torrent, file *StoredV1File) error {
 	t.muTorrent.Lock()
 	defer t.muTorrent.Unlock()
+	if t.Torrent == live && t.idleClosing {
+		return ErrTorrentLifecycleBusy
+	}
 	if t.Torrent != live || t.Stat == state.TorrentClosed || t.Stat == state.TorrentInDB {
-		return false
+		return ErrStoredPieceUnavailable
 	}
 	if t.cachedFileStats != nil {
 		id := file.target.id
 		if id <= 0 || id > len(t.cachedFileStats) {
-			return false
+			return ErrStoredPieceUnavailable
 		}
 		stat := t.cachedFileStats[id-1]
 		if stat == nil || stat.Id != id || stat.Path != file.targetPath || stat.Length != file.target.length {
-			return false
+			return ErrStoredPieceUnavailable
 		}
 	}
 	matched := false
 	for _, current := range live.Files() {
 		if current.Path() == file.targetPath {
 			if matched || current.Offset() != file.target.offset || current.Length() != file.target.length {
-				return false
+				return ErrStoredPieceUnavailable
 			}
 			matched = true
 		}
 	}
-	return matched
+	if !matched {
+		return ErrStoredPieceUnavailable
+	}
+	return nil
 }
 
 // Generation is the close signal of the source's exact engine generation.
@@ -180,8 +186,8 @@ func (s *StoredV1Peer) ReadResident(dst []byte, off int64) bool {
 
 // TriggerPiece asks the engine's strict torrent-wide reader for one byte of
 // the selected piece. The caller must authorize the whole piece cost first.
-// No playback reader, cache window, expiry lease or manual priority is set.
-// This does not consume a playback slot or retain a torrent past idle close.
+// No playback reader, cache window or manual priority is set. Only this
+// active demand can defer idle expiry, without extending the idle deadline.
 // issued reports whether the raw read could have raised demand.
 func (s *StoredV1Peer) TriggerPiece(ctx context.Context, index int64) (issued bool, err error) {
 	if err := ctx.Err(); err != nil {
@@ -198,6 +204,19 @@ func (s *StoredV1Peer) TriggerPiece(ctx context.Context, index int64) (issued bo
 	finalByte := size == 1 && start+1 == s.file.totalBytes
 	want := metainfo.Hash(s.file.hashes[index*sha1.Size:][:sha1.Size])
 	if size < 2 && !finalByte || s.live.Info().Piece(int(index)).Hash() != want {
+		return false, ErrStoredPieceUnavailable
+	}
+	if err := s.beginDemand(ctx.Done()); err != nil {
+		if cause := ctx.Err(); cause != nil {
+			return false, cause
+		}
+		return false, err
+	}
+	defer s.endDemand()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !s.Current() {
 		return false, ErrStoredPieceUnavailable
 	}
 	// The engine wants at least one byte at a reading reader's current
@@ -234,4 +253,33 @@ func (s *StoredV1Peer) TriggerPiece(ctx context.Context, index int64) (issued bo
 		return true, ErrStoredPieceUnavailable
 	}
 	return true, nil
+}
+
+// Register under the same lock as the ticker's expiry commitment. Explicit
+// Close does not consult the registration, and cancellation releases expiry
+// even while the raw reader is unwinding.
+func (s *StoredV1Peer) beginDemand(done <-chan struct{}) error {
+	t := s.wrapper
+	t.muTorrent.Lock()
+	defer t.muTorrent.Unlock()
+	if t.Torrent == s.live && t.idleClosing {
+		return ErrTorrentLifecycleBusy
+	}
+	if t.Stat == state.TorrentClosed || t.Torrent != s.live || t.subtitleDemand != nil || done == nil {
+		return ErrStoredPieceUnavailable
+	}
+	select {
+	case <-done:
+		return ErrStoredPieceUnavailable
+	default:
+	}
+	t.subtitleDemand = done
+	return nil
+}
+
+func (s *StoredV1Peer) endDemand() {
+	t := s.wrapper
+	t.muTorrent.Lock()
+	t.subtitleDemand = nil
+	t.muTorrent.Unlock()
 }

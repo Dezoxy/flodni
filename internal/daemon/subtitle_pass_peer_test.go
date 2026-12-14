@@ -378,3 +378,38 @@ func TestSubtitlePeerPassChecksColdLifecycleBeforeDebit(t *testing.T) {
 		t.Fatalf("operations=%v, want %v", trace, want)
 	}
 }
+
+func TestSubtitlePeerPassPreservesIdleCommitBeforeOrAfterGrant(t *testing.T) {
+	for _, afterGrant := range []bool{false, true} {
+		name := "before grant"
+		if afterGrant {
+			name = "after grant"
+		}
+		t.Run(name, func(t *testing.T) {
+			var trace []string
+			reader, source := testPeerPlanReader(t, &trace)
+			want := []string{"open"}
+			if afterGrant {
+				source.trigger = func(context.Context, int64) (bool, error) {
+					return false, torr.ErrTorrentLifecycleBusy
+				}
+				want = append(want, "reserve", "demand")
+			} else {
+				reader.open = func() (subtitlePeerSource, error) {
+					trace = append(trace, "open")
+					return nil, torr.ErrTorrentLifecycleBusy
+				}
+			}
+			plan, attempt, err := reader.plan()
+			if plan != nil || attempt != (subtitlePeerAttempt{}) || !errors.Is(err, torr.ErrTorrentLifecycleBusy) {
+				t.Fatalf("idle commitment was lost: plan=%v attempt=%+v err=%v", plan, attempt, err)
+			}
+			if _, err := reader.ReadAt(make([]byte, 1), 8); !errors.Is(err, torr.ErrTorrentLifecycleBusy) {
+				t.Fatalf("fallback read ignored idle commitment: %v", err)
+			}
+			if !reflect.DeepEqual(trace, want) {
+				t.Fatalf("operations=%v, want %v", trace, want)
+			}
+		})
+	}
+}
