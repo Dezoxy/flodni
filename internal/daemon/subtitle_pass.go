@@ -76,18 +76,22 @@ type subtitlePassStatus struct {
 }
 
 type subtitlePassDeps struct {
-	inventory    func(context.Context, string, int, [][32]byte, func() error) ([]subtitlePassItem, subtitlePassCensus, error)
-	matches      func(string, string, string, int, int64) bool
-	lookup       func(context.Context, subtitleFileKey) (*mkvfilter.Projection, bool, error)
-	local        func(context.Context, subtitleFileKey, *warmup.DiskWarmupCache) (*mkvfilter.Projection, error)
-	peers        func(context.Context, subtitleFileKey, *warmup.DiskWarmupCache, subtitlePeerPassControls) (*mkvfilter.Projection, subtitlePeerAttempt, error)
-	persist      func(context.Context, subtitleFileKey, *mkvfilter.Projection, func(context.Context) error) error
-	policy       func(string) context.Context
-	current      func() bool
-	busy         func() bool
-	warmBusy     func() bool
-	storageReady func() bool
-	live         func(string) bool
+	inventory      func(context.Context, string, int, [][32]byte, func() error) ([]subtitlePassItem, subtitlePassCensus, error)
+	matches        func(string, string, string, int, int64) bool
+	lookup         func(context.Context, subtitleFileKey) (*mkvfilter.Projection, bool, error)
+	local          func(context.Context, subtitleFileKey, *warmup.DiskWarmupCache) (*mkvfilter.Projection, error)
+	peers          func(context.Context, subtitleFileKey, *warmup.DiskWarmupCache, subtitlePeerPassControls) (*mkvfilter.Projection, subtitlePeerAttempt, error)
+	persist        func(context.Context, subtitleFileKey, *mkvfilter.Projection, func(context.Context) error) error
+	policy         func(string) context.Context
+	current        func() bool
+	busy           func() bool
+	warmBusy       func() bool
+	steady         func() bool
+	steadyBusy     func() bool
+	steadyWarmBusy func() bool
+	sourceInUse    func(string) bool
+	storageReady   func() bool
+	live           func(string) bool
 }
 
 // subtitlePass has a single worker. The lock protects command transitions and
@@ -147,14 +151,19 @@ func newSubtitlePass(mount *subtitleMount, source, dir string) (*subtitlePass, e
 		busy: func() bool {
 			return playbackOpen() || hasForegroundSubtitleAttempt(mount) || subtitlePassReadInFlight()
 		},
-		warmBusy:     func() bool { return !addWarmer.Idle() || addWarmer.NextBusy() },
-		storageReady: subtitlePassStorageReady,
-		live:         torrentLive,
+		warmBusy:       func() bool { return !addWarmer.Idle() || addWarmer.NextBusy() },
+		steady:         subtitlePassSteadyPlayback,
+		steadyBusy:     func() bool { return hasForegroundSubtitleAttempt(mount) },
+		steadyWarmBusy: func() bool { return addWarmer.Filling() },
+		sourceInUse:    subtitlePassSourceInUse,
+		storageReady:   subtitlePassStorageReady,
+		live:           torrentLive,
 	})
 	if err != nil {
 		return nil, err
 	}
 	p.schedule = newSubtitlePassSchedule()
+	p.schedule.viewerOwns = subtitlePassViewerOwnsSource
 	activeSubtitlePassSchedule.Store(p.schedule)
 	return p, nil
 }

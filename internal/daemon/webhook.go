@@ -227,6 +227,7 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 					go warmNext.onConfirmedPlay(chosen.key) // off the webhook's path: it lists the library
 				}
 			}
+			noteSubtitlePassPressure() // confirmed play or resume
 			exactState.mu.Lock()
 			exactState.IsStopped = false
 			if payload.Event == "media.play" {

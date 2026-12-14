@@ -155,8 +155,20 @@ func (h *MkvHandle) readBudget(scanRetryGuarded bool) time.Duration {
 // and repaired reads write into dest, which is independent of every underlying cache.
 func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (result fuse.ReadResult, errno syscall.Errno) {
 	if len(dest) > 0 && off >= 0 && off < h.size {
-		if activity := beginSubtitlePassForeground(); activity != nil {
-			defer activity.leave()
+		if s := activeSubtitlePassSchedule.Load(); s != nil {
+			if s.peerPhase.Load() && h.subtitlePassBuffered(off, len(dest)) {
+				// Cache hits remain visible to strict admission if the
+				// playback becomes unstable. They do not wake the peer worker.
+				s.foreground.count.Add(1)
+				defer func() {
+					s.foreground.note()
+					s.foreground.count.Add(-1)
+				}()
+			} else {
+				s.foreground.enter()
+				s.urgent.enter()
+				defer s.leave()
+			}
 		}
 	}
 	started := time.Now()
@@ -527,7 +539,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		}
 		// The pump follows the primary: a probe's seek has nothing of it to interrupt.
 		if !probe && (ps == nil || !ps.interruptPending.Swap(true)) {
-			noteSubtitlePassSeek()
+			noteSubtitlePassPressure()
 			seekReader.Interrupt()
 			torrstor.ResetShield()
 			h.state.Store(stateStreaming)
@@ -621,6 +633,9 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		// On SSD tail miss, use stateless FetchBlock to preserve the head pump.
 		// A cold scan's miss goes through the budget and stored wake below.
 		if !coldDemand {
+			if activity := beginSubtitlePassForeground(); activity != nil {
+				defer activity.leave()
+			}
 			nFetch, err := nativeBridge.FetchBlockContext(fuseCtx, source.hash, source.fileID, off, dest)
 			if fuseCtx.Err() != nil {
 				h.noteLiveReadTimeout(fuseCtx, nFetch, err)
@@ -714,6 +729,9 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		return fuse.ReadResultData(dest[:n]), 0
 	}
 
+	if activity := beginSubtitlePassForeground(); activity != nil {
+		defer activity.leave()
+	}
 	// Reader budget: a miss past the margin of an unconfirmed file starts no fetch, pump, slot
 	// wait or wake. The gate holds the read for a late webhook first; Read maps the refusal to
 	// EIO. Cache hits, the SSD windows and reads wholly inside them never get here refused.

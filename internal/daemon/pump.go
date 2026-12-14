@@ -562,6 +562,7 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 					// the retry path re-issues it with fresh peer selection; ResetShield
 					// clears adaptive state. interruptPending prevents cascade with seeks.
 					if ps := sharedState; !ps.interruptPending.Swap(true) {
+						noteSubtitlePassPressure()
 						// pumpReader, not h.nativeReader: Release nils the field while the pump
 						// keeps its captured copy alive, so the field can be nil right here.
 						pumpReader.Interrupt()

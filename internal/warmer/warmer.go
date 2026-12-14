@@ -267,6 +267,7 @@ type Warmer struct {
 	d        Deps
 	nextCh   chan nextJob
 	nextWork atomic.Int32
+	attempts atomic.Int32
 	ctx      context.Context
 	cancel   context.CancelFunc
 
@@ -741,6 +742,12 @@ func (w *Warmer) Idle() bool {
 	return idle && !w.d.PlaybackOpen()
 }
 
+// Filling reports actual warmup work, even as a playback pause is taking
+// effect. Queued work waiting for playback to end does not hold this gate.
+func (w *Warmer) Filling() bool {
+	return w != nil && (w.attempts.Load() > 0 || w.NextBusy())
+}
+
 // NoRoom reports that catch-up could not make room since ResetNoRoom.
 func (w *Warmer) NoRoom() bool {
 	if w == nil {
@@ -1108,6 +1115,8 @@ func (w *Warmer) record(j *job, f *file, u Update, outcome string, retry, stampS
 // attemptSafe is attempt with a recover: the fill calls into the engine on a bare
 // goroutine, and a panic there must not take the daemon down.
 func (w *Warmer) attemptSafe(j *job, f *file) (act action) {
+	w.attempts.Add(1)
+	defer w.attempts.Add(-1)
 	defer func() {
 		if r := recover(); r != nil {
 			w.d.Log(fmt.Sprintf("WARNING: warm (%s): recovered on %s/%d: %v", f.trigger, j.hash, f.idx, r))
