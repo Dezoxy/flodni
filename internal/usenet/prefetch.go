@@ -7,6 +7,11 @@ func (l *Library) PrefetchNext(file *File, lastOffset int64) {
 	if !ok || file == nil || lastOffset < 0 || lastOffset >= file.Size {
 		return
 	}
+	if file.crypt != nil {
+		// Playback consumes the full ciphertext block even when the caller
+		// asks for only part of its plaintext.
+		lastOffset |= archiveBlockMask
+	}
 	if id := nextPayloadArticle(file.spans, lastOffset); validMessageID(id) {
 		source.Prefetch(id)
 	}

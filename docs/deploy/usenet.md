@@ -2,6 +2,7 @@
 
 **Implemented, opt-in.** A library caller can submit a raw NZB and read
 direct posts or supported split RAR videos from the existing FUSE mount.
+Stored encrypted RAR videos require a separate archive recovery key.
 The provider receives availability requests and article reads over TLS.
 Search, category mapping, release ranking and library symlinks belong
 to the caller. No extra daemon, WebDAV mount or indexer client runs
@@ -49,6 +50,34 @@ proxy for the bearer token and NZB. Serve media only to trusted clients.
 Qualification and activation of a signed deployment artifact belong to
 the host's deployment process. Use this API to verify local readiness
 after activation and keep host and provider identities in private records.
+
+## Enable encrypted archives
+
+1. Generate a random 32-byte archive recovery key and back it up separately
+   from the catalog and provider credentials. Use the same key when restoring
+   that catalog. This key is independent of the password in an NZB.
+2. Store the key as 64 hexadecimal digits, optionally followed by one line
+   feed. An all-zero key is rejected. Use a regular file with mode `0400`
+   and make it readable by the daemon's user. Keep it outside the physical
+   source and daemon state directories, with no symlinks in its path. The
+   state directory includes the backed-up Usenet catalog. In a container,
+   expose it as a read-only file and use its absolute path inside the
+   container for `FLODNI_USENET_ARCHIVE_KEY_FILE`.
+3. Restart the daemon and check [Usenet status](#usenet-status). Confirm
+   `ready` and `archive_key_ready` are true before testing an encrypted
+   fixture. The key is read only at startup. Keep its value out of the
+   environment, the provider JSON, the panel and diagnostic output.
+
+Leaving the archive key path unset allows direct posts and clear archives.
+It also leaves saved encrypted releases locked. An invalid or missing
+key file outside the source leaves the clear catalog and torrent service
+available when other startup checks pass. A configured path in the source
+directory stops startup, including paths that resolve there through an
+alias. This guard applies even when Usenet is disabled or the key file is
+missing. A key file in daemon state makes encrypted support unavailable
+and leaves clear releases readable. Use the original key from outside both
+directories to recover sealed entries. Flodni does not rotate keys or
+rewrite old manifests automatically.
 
 ## File a release
 
@@ -112,11 +141,13 @@ paths, provider identities or release IDs.
 |---|---|
 | `enabled` | An operator supplied a provider config path. |
 | `ready` | The local catalog and provider configuration loaded. |
+| `archive_key_ready` | An archive recovery key loaded and catalog startup found no locked entries. |
 | `degraded` | A configuration, catalog or quota issue needs attention. Healthy releases can still be served when both `ready` and `degraded` are true. |
 | `reason` | Present on degradation. Uses the fixed values below. |
 | `connections` | The parsed total connection limit, or zero when no configuration could be loaded. |
 | `catalog.releases` | Valid releases available in the mount. |
 | `catalog.invalid` | Manifest entries skipped during validation. |
+| `catalog.locked` | Sealed manifests that could not be opened with the available archive key. Omitted when zero. |
 | `catalog.unloaded` | Manifest candidates left unopened and unverified at the absolute startup limit. |
 | `catalog.remnants` | Temporary manifest names left by an interrupted publish. |
 | `catalog.used_bytes` | Known bytes in regular manifests and publish remnants, including invalid and unopened entries. |
@@ -126,6 +157,11 @@ paths, provider identities or release IDs.
 `provider_config_invalid` and `catalog_unavailable` keep Usenet offline.
 `invalid_manifests`, `catalog_load_limit` and `catalog_crash_remnants`
 leave healthy loaded releases available.
+`archive_key_unavailable` means the configured archive key file could not
+be used. `archive_catalog_locked` means at least one saved encrypted release
+could not be unlocked. Healthy releases still load. Locked entries keep
+`archive_key_ready` false and prevent new encrypted admissions, including
+when the configured file passed its format and permission checks.
 `catalog_usage_unverified` prevents growth because usage could
 not be fully accounted for. `catalog_quota_reached` prevents new writes
 at or above the configured limit. Use the startup log and aggregate
@@ -136,31 +172,44 @@ article availability with the recheck API.
 
 - Direct MKV or MP4 with safe names, recognizable EBML or MP4 headers
   and contiguous numbered parts. Direct manifests keep their IDs.
-- One video split across 2–128 stored, unencrypted RAR4 or RAR5 volumes.
+- One video split across 2–128 stored RAR4 or RAR5 volumes.
   Use one contiguous `.part01.rar` family or `.rar`, `.r00` through
   `.r99`. Names must be flat. The first article holds the main and file
   headers, plus the signature at the start of the video. The last must
   contain the end block. Header CRCs, ordering, split flags, member name
   and total unpacked size must agree. Reads skip archive framing.
-- Compressed, encrypted, solid, multi-member, nested and mixed video
-  and archive posts are outside this subset. So are service and recovery
-  blocks and PAR2 reconstruction.
-- One password tag can accompany a single direct MKV or MP4 or one video
-  in a supported stored RAR4 or RAR5 family. Flodni ignores the tag value
-  and any flat PAR2 sidecars, plus up to one flat SFV and one flat NFO.
-  Extra videos, unknown or unsafe sidecars, and repeated password tags
-  cause rejection. Archive encryption and compression still cause
-  rejection. The endpoint articles must pass CRC and boundary checks.
-  Matroska needs its initial video track metadata before the first Cluster,
-  without content encodings, in the first article. MP4 needs conventional
-  video metadata, a recognized clear sample entry and nonempty video tables
-  available from the first and last articles. For archives these are the
-  first article of the first volume and the last article of the final
-  volume, clipped to the inner video's bytes. Missing or protected metadata
-  fails admission without extra fetches. All selected articles still pass
-  STAT before publication. Full playback depends on the later media bytes.
+- Encrypted members need the archive recovery key and the exact password
+  supplied as text in one `<meta type="password">` element under the NZB
+  `head`. The password can contain up to 127 Unicode characters and 508
+  UTF-8 bytes. RAR4 supports salted AES-128 and RAR5 supports AES-256 with
+  password check data. The archive headers may also be encrypted. The
+  parser requires consistent member encryption across volumes. RAR5 uses
+  at most a KDF exponent of 20, and all key derivations in one admission
+  share a budget of 4,194,304 rounds. For RAR4 this allows at most 16
+  distinct salts, including header salts. A layout with two new header
+  salts per volume and one shared member salt fits at most seven volumes.
+  Flodni does not guess passwords or extract archives.
+- One password tag can accompany a single direct video or one supported
+  stored RAR family. For clear video the tag value is dispensable. Tagged
+  posts may include flat PAR2 sidecars, plus up to one flat SFV and one
+  flat NFO. Flodni skips those sidecars. Unknown or unsafe sidecars,
+  repeated password tags and extra video files cause rejection.
+- For a tagged video, Matroska needs its initial video track metadata before
+  the first Cluster, without content encodings, in the first article.
+  MP4 needs conventional metadata, a recognized clear video sample entry
+  and nonempty video tables available from the first and last articles.
+  For archives, use the first article of the first volume and the last
+  article of the final volume, clipped to the member. For encrypted
+  members, the endpoint must also hold any ciphertext needed to decrypt
+  those metadata bytes. Missing or protected metadata fails admission
+  without extra fetches. RAR4 has no password check field for the member,
+  so the video proof is also needed to reject wrong passwords.
+- Compressed, solid, multi-member, nested and mixed video and archive posts
+  are outside this subset. So are service and recovery blocks and PAR2
+  reconstruction. A valid layout and a complete STAT check establish
+  eligibility. They do not authenticate every byte of decrypted media.
 - All decoded yEnc parts within each posted file must be uniform except
-  the tail. Each read checks position, length, file size and CRC. A STAT
+  the tail. Each read checks position, length, file size and yEnc CRC. A STAT
   reply cannot guarantee later availability or whole-file integrity.
   The pinned decoder can reject valid zero CRCs and single-byte tails.
 
@@ -185,6 +234,10 @@ to 32 MiB of payload. Active requests, allocation overhead, manifests and
 kernel caching add to process or system memory use. No video or extracted
 archive is staged on disk.
 
+Encrypted playback reads the complete AES blocks that cover the requested
+range and at most one preceding block. A block can span articles or
+volumes. Admission probes do not fetch more articles for decryption.
+
 ## State, checks and rollback
 
 Keep `STATE/usenet/` under the daemon's root and outside the physical
@@ -197,6 +250,12 @@ memory use. Back up the catalog with the library links and restore them
 together. Back up provider credentials separately. A restored manifest
 still depends on the provider having its articles.
 
+Encrypted manifests seal the derived member AES key and initialization
+vector under the separate archive recovery key using AES-GCM. The archive
+password from the NZB is used only during admission. The catalog still
+contains plaintext file names, sizes, article IDs and volume offsets.
+Keep its backups private even when the recovery key is stored separately.
+
 Startup counts recognized temporary manifest files toward the quota and
 leaves them in place for recovery. A crash after the final hard link was
 published can leave two names for the same file. Usage then counts both
@@ -207,18 +266,31 @@ automatic cleanup or library removal API. History removal in automation
 must keep any still-linked release. Monitor manifest usage and review
 orphan retention before a large rollout. Before admitting archives, back
 up the catalog and its links. A version limited to direct posts cannot
-load the new range manifests. Roll back with a matching snapshot or
-retain the new reader for existing links.
+read range manifests. A version without encrypted archive support cannot
+read sealed manifests. For rollback, retain the archive-capable reader
+for those links or restore a matching earlier snapshot and link set.
+Preserve the current catalog and its recovery key for a later return.
 
 For a trial use a known, authorized fixture. Compare first, middle,
 cross-part and final bytes against the original. Restart and repeat.
 Simulate an unavailable provider and verify an existing torrent still
 plays. Check separate authentication, damaged XML and a missing part.
 Record time to first byte, random seek latency and failures separately
-from torrent health. Never include full NZBs or provider replies in logs.
+from torrent health. Repeat with encrypted media and check that the correct
+key brings encrypted releases back after a restart. In the isolated test
+instance, verify that an absent or wrong key leaves clear releases readable.
+Never include full NZBs, provider replies or archive keys in logs.
+
+To recover locked entries, restore the original key to the protected file
+and restart with the same catalog. Check that `archive_key_ready` becomes
+true and `catalog.locked` clears. Verify a known release through recheck
+and playback. If the original key is unavailable, the sealed entries
+cannot be recovered from the catalog alone. Preserve the files and links
+before considering a separate catalog and re-admission. Replacing the key
+with a new one does not migrate existing entries.
 
 To roll back, stop new grabs, preserve manifests and links, and return
-clients to verified alternatives. Unset the variable and restart. The
+clients to verified alternatives. Unset `FLODNI_USENET_CONFIG` and restart. The
 subtree disappears and links into it will be unavailable. Re-enable with
 the same state to restore them. A corrupt manifest is skipped and kept
 on disk. Re-adding its release cannot overwrite that file. Preserve the
@@ -248,7 +320,9 @@ connection limit and a temporary catalog. Keep the input private, outside
 the build context. The rest is raw NZB.
 The probe spends provider bandwidth on endpoint probes and checks all
 selected IDs with STAT. It samples up to 4 KiB at the beginning, middle
-and end of the largest. It uses a temporary catalog and no mount.
+and end of the largest file. It generates an ephemeral archive key for its
+temporary catalog, so it needs no recovery key file or extra input. It
+cleans up the catalog before returning and uses no mount.
 
 An `OK` line and exit zero indicate success. Exit 2 means invalid input,
 3 means an unsupported layout or missing article and 4 means an I/O,

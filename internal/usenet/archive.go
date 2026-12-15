@@ -30,24 +30,28 @@ func (s span) memberBoundary(a Article, logicalStart int64) verifiedBoundary {
 	return verifiedBoundary{offset: logicalStart + (start - s.Offset), data: a.Data[start-a.Begin : end-a.Begin]}
 }
 
-func (l *Library) probeArchive(parent context.Context, volumes []record) (record, error) {
+func (l *Library) probeArchive(parent context.Context, volumes []record, admission nzbAdmission) (record, *archiveKey, error) {
 	if len(volumes) < 2 || len(volumes) > maxVolumes {
-		return record{}, ErrUnsupported
+		return record{}, nil, ErrUnsupported
 	}
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	media := record{Spans: make([]span, len(volumes))}
+	decoder := newRARDecoder(admission.password)
+	defer decoder.discardPassword()
+	var memberKey *archiveKey
 	var version int
+	var packed int64
 	var ends verifiedBoundaries
 	var verifyMP4 bool
 	var remaining atomic.Int64
 	probe := func(i int) error {
 		v := &volumes[i]
-		first, last, err := l.probe(ctx, v)
+		first, last, err := l.probe(ctx, v, false)
 		if err != nil {
 			return err
 		}
-		m, err := parseRARVolume(first, last, i, len(volumes))
+		m, err := decoder.parse(ctx, first, last, i, len(volumes))
 		if err != nil {
 			return err
 		}
@@ -60,11 +64,15 @@ func (l *Library) probeArchive(parent context.Context, volumes []record) (record
 			if err != nil || name == "" || (m.version != 4 && m.version != 5) || s.Offset >= int64(len(first.Data)) {
 				return ErrUnsupported
 			}
-			head := s.memberBoundary(first, 0)
-			if !videoMagic(name, head.data) {
+			packed = packedMemberSize(m.size, m.crypt)
+			if packed == 0 || s.Length > packed {
 				return ErrUnsupported
 			}
-			if v.verifyPlain {
+			head, err := decryptMemberBoundary(m.crypt, s.memberBoundary(first, 0), m.size)
+			if err != nil || !videoMagic(name, head.data) {
+				return ErrUnsupported
+			}
+			if admission.verifyPlain {
 				if isMatroska(name) {
 					if err := verifyPlainVideo(name, m.size, verifiedBoundaries{head}); err != nil {
 						return err
@@ -74,19 +82,23 @@ func (l *Library) probeArchive(parent context.Context, volumes []record) (record
 					verifyMP4 = true
 				}
 			}
-			media.Name, media.Size = name, m.size
+			media.Name, media.Size, memberKey = name, m.size, m.crypt
 			version = m.version
-			remaining.Store(m.size)
+			remaining.Store(packed)
 		}
-		if m.name != media.Name || m.version != version || m.size != media.Size || m.size <= 0 {
+		if m.name != media.Name || m.version != version || m.size != media.Size || !memberKey.equal(m.crypt) {
 			return ErrUnsupported
 		}
 		if remaining.Add(-s.Length) < 0 {
 			return ErrUnsupported
 		}
 		if verifyMP4 && i == len(volumes)-1 {
-			// The final member ends at media.Size once all spans add up.
-			ends[1] = s.memberBoundary(last, media.Size-s.Length)
+			// The final span's position follows from the packed length,
+			// including any padding after the logical end of the video.
+			ends[1], err = decryptMemberBoundary(memberKey, s.memberBoundary(last, packed-s.Length), media.Size)
+			if err != nil {
+				return err
+			}
 		}
 		media.Spans[i] = s
 		return nil
@@ -95,7 +107,7 @@ func (l *Library) probeArchive(parent context.Context, volumes []record) (record
 	// Establish the member identity and signature before spending any other
 	// connections. The remaining probes write disjoint slots in volume order.
 	if err := probe(0); err != nil {
-		return record{}, err
+		return record{}, nil, err
 	}
 	var next atomic.Int32
 	var workers sync.WaitGroup
@@ -117,15 +129,15 @@ func (l *Library) probeArchive(parent context.Context, volumes []record) (record
 	}
 	workers.Wait()
 	if err := context.Cause(ctx); err != nil {
-		return record{}, err
+		return record{}, nil, err
 	}
 	if remaining.Load() != 0 {
-		return record{}, ErrUnsupported
+		return record{}, nil, ErrUnsupported
 	}
 	if verifyMP4 {
 		if err := verifyPlainVideo(media.Name, media.Size, ends); err != nil {
-			return record{}, err
+			return record{}, nil, err
 		}
 	}
-	return media, nil
+	return media, memberKey, nil
 }

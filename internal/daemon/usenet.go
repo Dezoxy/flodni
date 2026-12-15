@@ -22,24 +22,64 @@ import (
 // paths and the physical paths before creating any state. For a new catalog
 // the nearest existing ancestor tells us where MkdirAll would create it.
 func outsideUsenetSource(source, target string) bool {
-	outside := func(root, path string) bool {
+	inside, known := usenetSourcePath(source, target)
+	return known && !inside
+}
+
+func usenetSourcePath(source, target string) (inside, known bool) {
+	contains := func(root, path string) (bool, bool) {
 		base, baseErr := filepath.Abs(root)
 		name, nameErr := filepath.Abs(path)
 		rel, err := filepath.Rel(base, name)
-		return baseErr == nil && nameErr == nil && err == nil && !filepath.IsLocal(rel)
-	}
-	if !outside(source, target) {
-		return false
-	}
-	for {
-		if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
-			break
+		if baseErr != nil || nameErr != nil || err != nil {
+			return false, false
 		}
-		target = filepath.Dir(target)
+		return filepath.IsLocal(rel), true
 	}
+	if inside, known := contains(source, target); inside || !known {
+		return inside, known
+	}
+	target = existingUsenetAnchor(target)
 	root, rootErr := filepath.EvalSymlinks(source)
 	path, pathErr := filepath.EvalSymlinks(target)
-	return rootErr == nil && pathErr == nil && outside(root, path)
+	if rootErr != nil {
+		return false, false
+	}
+	if pathErr == nil {
+		return contains(root, path)
+	}
+	// An existing symlink to a missing file still gives enough information
+	// to reject a key under the source. Keep all other unresolved paths
+	// unknown so the existing provider and catalog checks fail closed.
+	for i := 0; i < 40 && errors.Is(pathErr, os.ErrNotExist); i++ {
+		link, err := os.Readlink(target)
+		if err != nil {
+			break
+		}
+		if !filepath.IsAbs(link) {
+			link = filepath.Join(filepath.Dir(target), link)
+		}
+		if inside, _ := contains(source, link); inside {
+			return true, true
+		}
+		target = existingUsenetAnchor(link)
+		path, pathErr = filepath.EvalSymlinks(target)
+		if pathErr == nil {
+			if inside, _ := contains(root, path); inside {
+				return true, true
+			}
+		}
+	}
+	return false, false
+}
+
+func existingUsenetAnchor(path string) string {
+	for {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return path
+		}
+		path = filepath.Dir(path)
+	}
 }
 
 type usenetProviderConfig struct {
@@ -103,6 +143,12 @@ func loadUsenetProviderConfig(path string) (usenetProviderConfig, error) {
 func startUsenet(path, source, state string, auth *apiauth.Tokens) (*usenetRuntime, func(), error) {
 	result := &usenetRuntime{enabled: path != ""}
 	noop := func() {}
+	keyPath := os.Getenv(usenetArchiveKeyEnv)
+	if keyPath != "" {
+		if inside, _ := usenetSourcePath(source, keyPath); inside {
+			return nil, nil, errors.New("Usenet archive key file must be outside the source directory")
+		}
+	}
 	if path == "" {
 		return result, noop, nil
 	}
@@ -135,13 +181,31 @@ func startUsenet(path, source, state string, auth *apiauth.Tokens) (*usenetRunti
 			logger.Warn("[Usenet] failed to close provider")
 		}
 	})
-	lib, err := usenet.OpenWithQuota(dir, provider, cfg.CatalogQuotaBytes)
+	var key []byte
+	var keyErr error
+	if keyPath != "" {
+		if inside, _ := usenetSourcePath(state, keyPath); inside {
+			keyErr = errors.New("Usenet archive key file must be outside the daemon state directory")
+		} else {
+			key, keyErr = loadUsenetArchiveKey(source, keyPath)
+		}
+		defer clear(key)
+	}
+	lib, err := usenet.OpenWithArchiveKey(dir, provider, cfg.CatalogQuotaBytes, key)
+	if errors.Is(err, usenet.ErrInvalidArchiveKey) {
+		keyErr = err
+		lib, err = usenet.OpenWithQuota(dir, provider, cfg.CatalogQuotaBytes)
+	}
 	if err != nil {
 		stop()
 		result.reason = "catalog_unavailable"
 		return result, noop, nil
 	}
 	result.library = lib
+	if keyErr != nil {
+		result.reason = "archive_key_unavailable"
+		result.detail = keyErr.Error() // The key loader returns only fixed diagnostics.
+	}
 	return result, stop, nil
 }
 
@@ -168,6 +232,7 @@ func newNZBHandler(runtime *usenetRuntime) http.HandlerFunc {
 		}
 		defer importing.Unlock()
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, usenet.MaxNZBBytes))
+		defer clear(data)
 		if err != nil {
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {

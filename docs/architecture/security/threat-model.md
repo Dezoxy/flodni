@@ -35,11 +35,30 @@ an archive or follows a member link. Availability and header checks cannot
 detect all corrupt payloads or prevent a trusted caller filling the
 bounded catalog.
 
+[Stored encrypted archives](../decisions/0019-seal-usenet-archive-keys.md)
+add two distinct secrets. Treat the password inside an NZB as sensitive
+input. The recovery key is separate from the NZB and provider files and
+loaded only at startup. It seals the derived member key and initialization
+vector under AES-GCM. Names, article IDs, byte sizes and offsets stay in
+plaintext in the catalog. A key and catalog exposed together let a holder
+decrypt supported saved releases if the ciphertext is available. The
+recovery key file and catalog backups need separate protection.
+
+Authentication, bounded password derivation, header checks and media
+endpoint checks protect admission. TLS and yEnc CRCs protect article
+transport and detect damage. The archive's CBC stream gives no per-byte
+authentication of decrypted media. Treat the host, process memory and
+authorized readers as trusted. A missing or wrong recovery key locks
+affected saved entries and blocks new encrypted admission while readable
+entries remain available.
+
 ### Assets
 
 | Asset | Why it matters |
 |---|---|
 | `config.json` | Holds the API token, tracker credentials and the media server token. Written by `POST /api/config`. |
+| Usenet archive recovery key | Opens saved member keys. The daemon reads it from a protected file outside the source and backed-up state directories. |
+| Usenet catalog | Contains private article IDs, names and offsets in plaintext. Encrypted releases also carry sealed decryption material. |
 | Stub library on the host | Adding or removing titles through the library routes changes what the media server sees. |
 | The process and its host | `POST /api/restart` and the engine's shutdown route stop playback. |
 | Playback state | A play webhook raises a torrent's priority and holds it open. |

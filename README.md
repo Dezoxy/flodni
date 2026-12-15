@@ -8,7 +8,8 @@ One Go binary runs the torrent engine, FUSE filesystem and control API.
 The optional [embedded Usenet reader](docs/deploy/usenet.md) presents direct
 video posts and supported split RAR videos under `usenet/` on the same
 mount. It requires authentication and checks article availability before
-publishing links. Playback uses a small RAM cache and its own provider
+publishing links. Stored encrypted RAR videos require an opt-in archive
+recovery key. Playback uses a small RAM cache and its own provider
 connections. Local Usenet configuration or catalog failures leave torrent
 service available when the authentication and path checks pass.
 Release selection stays with external automation.

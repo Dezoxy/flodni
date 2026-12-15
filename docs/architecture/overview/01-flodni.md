@@ -23,7 +23,8 @@ add is not Flodni's job.
 
 Flodni runs as one Go process. It uses the stub library, engine state,
 configuration and, when enabled, private Usenet manifests and a separate
-provider secret file.
+provider secret file. Encrypted archive support uses an additional archive
+recovery key file.
 
 ![Container view: the daemon and the stores it owns](embed:Containers)
 
@@ -33,6 +34,11 @@ The optional [Usenet reader](../decisions/0017-embed-usenet.md) accepts
 authenticated NZB uploads. It probes file and volume endpoints, checks
 every selected article with NNTP STAT and saves a manifest. For stored
 RAR volumes the manifest maps logical video offsets to payload ranges.
+The optional [archive recovery key](../decisions/0019-seal-usenet-archive-keys.md)
+protects the member decryption material needed to resume encrypted reads
+after restart. During a read, Flodni decrypts only the necessary ciphertext
+blocks. The NZB password is used during admission and excluded from saved
+state. Locked manifests stay on disk while readable releases load.
 Reads below `usenet/` fetch and verify yEnc articles over TLS using a
 separate playback pool. Admission, availability rechecks and prefetch
 use a maintenance pool. Rechecks use the saved IDs without fetching

@@ -11,11 +11,27 @@ import (
 	"testing"
 )
 
-func TestDirectManifestFormatUnchanged(t *testing.T) {
-	r := record{Name: "main.mkv", Size: 9, Stride: 5, IDs: []string{"a@example.invalid", "b@example.invalid"}}
-	b, err := json.Marshal([]record{r})
-	if err != nil || string(b) != `[{"name":"main.mkv","size":9,"stride":5,"ids":["a@example.invalid","b@example.invalid"]}]` {
-		t.Fatalf("changed direct manifest identity: %s (%v)", b, err)
+func TestClearManifestFormatAndIdentityUnchanged(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		record   record
+		metadata string
+		id       string
+	}{
+		{"direct", record{Name: "main.mkv", Size: 9, Stride: 5, IDs: []string{"a@example.invalid", "b@example.invalid"}},
+			`[{"name":"main.mkv","size":9,"stride":5,"ids":["a@example.invalid","b@example.invalid"]}]`,
+			"4ba3f54f42641718ea8a4e45db43700ee34b08b45b00981baac092188694bd19"},
+		{"stored archive", storedRecord(),
+			`[{"name":"main.mkv","size":9,"spans":[{"size":10,"stride":4,"ids":["a@example.invalid","b@example.invalid","c@example.invalid"],"offset":1,"length":6},{"size":5,"stride":5,"ids":["d@example.invalid"],"offset":1,"length":3}]}]`,
+			"149179393b0c823ad0cb17a6948cd9b5ccd8e52f711e11ad4832066486a90fc7"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lib := &Library{}
+			id, data, err := lib.encodeManifest([]record{tc.record}, nil)
+			if err != nil || string(data) != tc.metadata || id != tc.id {
+				t.Fatal("previous canonical manifest encoding or release identity changed")
+			}
+		})
 	}
 }
 
