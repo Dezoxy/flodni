@@ -170,3 +170,45 @@ func FuzzCachedProjection(f *testing.F) {
 		}
 	})
 }
+
+func TestMP4CachedProjectionPreservesTypeBytesAndRejectsMixedFormats(t *testing.T) {
+	const size = 100
+	original := &Projection{patches: []patch{
+		{offset: 12, size: 4, data: []byte("free")},
+		{offset: 32, size: 4, data: []byte("free")},
+	}}
+	encoded, ok := EncodeCachedProjection(original, size)
+	if !ok {
+		t.Fatal("MP4 type edits must be cacheable")
+	}
+	cached, ok := DecodeCachedProjection(encoded, size)
+	if !ok || cached == nil {
+		t.Fatal("MP4 type edits did not decode")
+	}
+	projected := bytes.Repeat([]byte{'x'}, size)
+	cached.Apply(projected, 0)
+	if string(projected[11:17]) != "xfreex" || string(projected[31:37]) != "xfreex" {
+		t.Fatal("cached MP4 types were not replaced in place")
+	}
+	mkv := &Projection{patches: []patch{{offset: 42, size: 1, data: []byte{idVoid}}}}
+	mkvBytes, ok := EncodeCachedProjection(mkv, size)
+	if !ok {
+		t.Fatal("could not encode fixture MKV edit")
+	}
+	badWidth := bytes.Clone(encoded)
+	badWidth[11] = 3
+	for name, payload := range map[string][]byte{
+		"wrong MP4 width": badWidth,
+		"mixed families":  append(bytes.Clone(encoded), mkvBytes...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if projection, ok := DecodeCachedProjection(payload, size); ok || projection != nil {
+				t.Fatal("accepted invalid cached MP4 record")
+			}
+		})
+	}
+	original.patches = append(original.patches, mkv.patches...)
+	if data, ok := EncodeCachedProjection(original, size); ok || data != nil {
+		t.Fatal("encoded incompatible edit families in the same record")
+	}
+}

@@ -59,6 +59,9 @@ func (h *MkvHandle) presentSubtitleView(ctx context.Context, data []byte, off in
 	if v.contextErr(ctx) != nil {
 		return syscall.EINTR, false
 	}
+	if errors.Is(err, mkvfilter.ErrUnsupportedMP4) {
+		return 0, false // a recognized unsupported container keeps its original view
+	}
 	if err != nil {
 		return syscall.EIO, subtitleMetadataTimedOut(ctx, err) // the bytes' view is unknown: never expose the original on failure
 	}
@@ -101,7 +104,8 @@ func (v *subtitleView) plan(ctx context.Context, h *MkvHandle, data []byte, off 
 	result := plans.plan(ctx, handleDone, key, func(preparation *subtitlePreparation) subtitleBuild {
 		return v.build(ctx, h, key, nil, 0, preparation)
 	})
-	if result.err == nil || errors.Is(result.err, mkvfilter.ErrFormat) {
+	if result.err == nil || errors.Is(result.err, mkvfilter.ErrFormat) ||
+		errors.Is(result.err, mkvfilter.ErrUnsupportedMP4) {
 		if !v.settled.CompareAndSwap(nil, result) {
 			result = v.settled.Load()
 		}
@@ -167,7 +171,8 @@ func (v *subtitleView) build(ctx context.Context, h *MkvHandle, key subtitleFile
 	if !started.IsZero() {
 		subtitleMetrics.observePreparation(started, base, err)
 	}
-	if !extended && err != nil && base.Err() == nil && !errors.Is(err, errSubtitleBudgetRefused) {
+	if !extended && err != nil && base.Err() == nil &&
+		!errors.Is(err, errSubtitleBudgetRefused) && !errors.Is(err, mkvfilter.ErrUnsupportedMP4) {
 		logger.Warn("Could not prepare embedded subtitle view", "file", filepath.Base(h.path), "err", redact.Err(err))
 	}
 	ownerErr := ctx.Err()

@@ -168,17 +168,27 @@ subtitles** in the control panel. Save and restart Flodni. The default is
 `false`. The restart gives every reader and the kernel page cache the same
 view for the lifetime of the mount.
 
-In this view, Flodni presents embedded Matroska subtitle tracks as opaque
-metadata. This covers text and bitmap tracks regardless of audio language or
-release. File lengths, offsets, audio and video bytes, and media blocks stay
-intact. Subtitle payloads remain in their original blocks. The torrent and
-Flodni's raw media caches retain the original bytes. External subtitle
-files can still be used. Flodni identifies the actual container by its
-header. Other containers pass through byte for byte even if the stub ends
-in `.mkv`.
+Flodni presents Matroska text and bitmap subtitle tracks as opaque
+metadata. In conventional self-contained, nonfragmented MP4, it hides
+supported MOV_TEXT tracks with the `sbtl` handler and `tx3g` sample
+description. It changes the four-byte `trak` box type to `free` for
+each eligible track in the returned view. File lengths, offsets, audio
+and video bytes, and media blocks stay intact. The original torrent and
+raw caches retain the original bytes. External subtitle files can still
+be used.
 
-On a plan cache miss, the first read identifies the container from its
-header. Every reusable scan uses verified metadata, including when
+Flodni detects the container from its header, including MP4 files filed
+under a `.mkv` stub. Chapter tracks stay visible. A MOV_TEXT track can
+be hidden when its only track references are chapter links that surviving
+audio or video tracks also carry. Other layouts with ambiguous references
+or unsupported selectable subtitle or caption tracks pass through
+unchanged, including files that mix supported and unsupported track types.
+Fragmented or encrypted MP4 and MP4 with external data references also
+pass through unchanged. Flodni saves no reusable plan for a recognized
+unsupported MP4.
+
+On a plan cache miss, the first read prepares the view. Every reusable
+scan uses verified metadata, including when
 persistence is disabled. The torrent engine waits for piece checksums
 and compares the bytes it copied with the current completed pieces in
 RAM before giving them to the parser. If the bytes cannot be confirmed,
@@ -191,10 +201,17 @@ longer. If required pieces are no longer in RAM after the torrent goes
 idle, preparation can need peers even with a warm head and tail on SSD.
 Ordinary raw media reads keep their usual data path and caches.
 
-Flodni can use a known-size `Segment`'s leading `SeekHead` when it
-directly indexes every observed `Tracks` element. It
-walks EBML element headers to verify any late indexed `Tracks` at a real
-element boundary.
+The MP4 parser follows box boundaries and skips media payloads. Sample
+table checks cover structure, including table lengths and entry counts.
+Media verification is limited to the source reads used by the normal
+preparation path. The parser allows 64 KiB of metadata, 2,048 reads,
+1,024 box headers, and 128 tracks. A layout that exceeds those limits
+passes through unchanged.
+
+For Matroska, Flodni can use the leading `SeekHead` of a known-size
+`Segment` when it directly indexes every observed `Tracks` element.
+It walks EBML element headers to verify that any late indexed `Tracks`
+starts at an element boundary.
 
 Flodni also recognizes a narrow layout where the leading `SeekHead` has a
 single pointer to a terminal `SeekHead` of at most 4 KiB. It requires
@@ -221,8 +238,9 @@ for a reader slot. The whole FUSE read, including subtitle preparation, has
 an 8-second deadline for scan reads and a 20-second deadline for playback
 reads. Track and EBML header metadata retain a 1 MiB read budget and an
 element count limit. Flodni supports up to 16 concatenated Matroska documents.
-An unresolved subtitle view serves no bytes. Planning failures return
-`EIO`, and the whole-request deadline takes precedence with `ETIMEDOUT`.
+A metadata read failure leaves the view unresolved and serves no bytes.
+It returns `EIO`, and the whole-request deadline takes precedence with
+`ETIMEDOUT`. A later read can retry.
 
 Concurrent reads of the same resolved torrent file share the preparation. A
 later read can retry a temporary failure and resume an interrupted metadata
@@ -248,10 +266,13 @@ paths, titles, trackers, credentials or raw media bytes.
 A disk cache hit skips metadata preparation. An offline read can still
 succeed when its raw media bytes are available in the warmup cache. Flodni
 waits up to 100 ms for a disk lookup. A busy or slow cache, or a missing,
-incompatible or invalid entry, falls back to preparation. A compatible
-legacy record remains in place and may answer a lookup when there is no
-usable new record. The disk worker inventories both layouts once when it
-starts and charges at least one filesystem allocation unit per record,
+incompatible or invalid entry, falls back to preparation. Version-two
+records include MP4 edit support. Compatible version-one records with
+Matroska edits remain reusable in either layout. Version-one no-op
+records are rechecked lazily on the next access using verified metadata,
+which may need peers. A downgraded binary treats newer records as cache
+misses. The disk worker inventories both layouts once when it starts
+and charges at least one filesystem allocation unit per record,
 or the actual allocated size when larger. It reserves space for the
 staged record. A full store refuses new plans and retains existing ones.
 An oversized plan or a busy write queue can also skip the disk write.
@@ -297,11 +318,15 @@ restart. The existing `FLODNI_PLEX_URL` and `FLODNI_PLEX_TOKEN` overrides
 also work. The mounted files must be readable by Plex.
 
 Flodni checks every part of every version against its own stubs and targets
-only items it can verify. Plex media identified as another container are
-skipped even when the path ends in `.mkv`. If Plex uses a different mount
-path, add its prefix to `plex_path_map`. For a separate library of symlinks,
-map its Plex prefix to the directory visible to Flodni and ensure each link
-resolves to its mount. Map or section changes take effect at restart.
+only items it can verify. The automatic pass skips items that Plex
+identifies as MP4 even when the path ends in `.mkv`. For an affected MP4
+item, wait until the updated Flodni version is running with subtitle
+hiding enabled and Plex points to the current file. Run Plex's per-item
+**Analyze** once and let it finish before checking the track list.
+If Plex uses a different mount path, add its prefix to `plex_path_map`. For a separate
+library of symlinks, map its Plex prefix to the directory visible to
+Flodni and ensure each link resolves to its mount. Map or section changes
+take effect at restart.
 
 New analysis requests wait while Flodni has a webhook-confirmed play or
 Plex reports active work. The enabling pass requests analysis only for
@@ -3011,7 +3036,7 @@ the in-memory cache has gone can therefore cost another swarm read.
 A reader can still request arbitrary offsets, and the
 kernel and piece verification can require more bytes than a probe asked
 for. A long analysis can look like playback. The configured subtitle
-filter may need additional Matroska metadata on first read. With subtitle
+filter may need additional container metadata on first read. With subtitle
 plan persistence active, even a warm file can need peers to verify that
 metadata for a reusable plan. Later reads can resume an interrupted
 preparation that is still in memory. Playback can populate the SSD cache

@@ -1,5 +1,5 @@
-// Package mkvfilter projects a same-length Matroska view with no selectable
-// subtitle tracks. The source and its media blocks remain intact.
+// Package mkvfilter projects same-length media views with selected embedded
+// subtitles hidden. The source and its media blocks remain intact.
 package mkvfilter
 
 import (
@@ -105,7 +105,7 @@ type planner struct {
 	patches             []patch
 }
 
-// Plan reads Matroska metadata and builds an overlay. Plan returns nil when
+// Plan reads container metadata and builds an overlay. Plan returns nil when
 // no overlay is needed.
 func Plan(r io.ReaderAt, size int64) (*Projection, error) {
 	return PlanWithOptions(r, size, PlanOptions{})
@@ -132,7 +132,7 @@ func PlanWithOptions(r io.ReaderAt, size int64, opts PlanOptions) (*Projection, 
 		return nil, err
 	}
 	if unsigned(magic[:]) != idEBML {
-		return nil, nil
+		return planMP4(r, size, magic)
 	}
 	p := planner{
 		reader:              r,

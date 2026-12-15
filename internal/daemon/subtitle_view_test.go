@@ -105,8 +105,9 @@ func TestEmbeddedSubtitleViewUsesRealContainerMagic(t *testing.T) {
 	if got := readBytes(t, h, len(data)-5, 5); !bytes.Equal(got, data[5:]) {
 		t.Fatalf("non-Matroska bytes changed: %x", got)
 	}
-	if calls := fe.blockCalls(); len(calls) != 1 || calls[0].off != 0 || calls[0].n != 4 {
-		t.Fatalf("container detection requests: %+v", calls)
+	if calls := fe.blockCalls(); len(calls) != 2 || calls[0].off != 0 || calls[0].n != 4 ||
+		calls[1].off != 4 || calls[1].n != 4 {
+		t.Fatalf("container detection should stop after the invalid MP4 header: %+v", calls)
 	}
 }
 

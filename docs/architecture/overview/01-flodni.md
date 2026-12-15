@@ -38,11 +38,14 @@ play. [Cold releases](../decisions/0009-cold-releases.md) skip automatic
 fills. They can still cache data during playback. A scan can read existing
 windows and request missing ranges from the engine.
 
-With embedded subtitle hiding enabled, the virtual filesystem builds an
-overlay from Matroska metadata that keeps media bytes and offsets intact.
-An active read drives preparation under its normal limits. Reusable scans
-use verified torrent metadata even when persistence is disabled. Another
-read can resume the work after an interruption. Completed plans can
+With embedded subtitle hiding enabled, the virtual filesystem builds a
+length-preserving overlay for Matroska and supported MOV_TEXT in
+conventional self-contained, nonfragmented MP4. MP4 changes only the
+four-byte `trak` type of eligible tracks to `free`. Unsupported MP4
+layouts pass through unchanged. An active read drives preparation under
+its normal limits. Reusable scans use verified torrent metadata even
+when persistence is disabled. Another read can resume work after an
+interruption. Completed plans can
 optionally survive restarts in a bounded cache alongside the on-disk
 index. The virtual filesystem checks each cached plan against the resolved
 torrent file identity before use.

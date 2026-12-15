@@ -12,7 +12,7 @@ flodni = softwareSystem "Flodni" "Presents torrents as ordinary media files and 
         warmup = component "Index Cache" "Keeps each file's head and index bytes on disk so a scan or a seek answers before the swarm does. internal/warmup." "Go" "Layer Runtime"
         authGate = component "API Auth Gate" "Wraps both HTTP servers and checks every request against one route-to-scope table: a route with no registered scope is refused. A named token holds scopes (webhook, metrics, read, library, file_action, scrape, engine, upload, admin, which implies all); a verified proxy assertion or a panel login cookie is admin on the control port only, and a cookie write is CSRF-checked. With no token configured it is open, for a trusted network, and applies only the open-port refusals; a single legacy api_token counts as one token with every scope. Counts refusals in flodni_auth_refusals_total. internal/apiauth, ADR 0004." "Go net/http" "Layer Runtime"
         warmer = component "Warm on Add and Catch-up" "Fills head and tail windows for eligible releases. Skips cold releases. Catch-up can evict never-played files. Off by default. internal/warmer." "Go" "Layer Runtime"
-        preparation = component "Library Preparation" "Checks filed Matroska identities and prepares verified subtitle plans. One explicit run at a time. internal/daemon." "Go" "Layer Runtime"
+        preparation = component "Library Preparation" "Checks filed video identities and prepares verified subtitle plans. One explicit run at a time. internal/daemon." "Go" "Layer Runtime"
     }
 
     stubs = container "Stub Library" "Small files on the host, one per title, that name a torrent and a file inside it." "Files on disk" "Layer Data,Storage"

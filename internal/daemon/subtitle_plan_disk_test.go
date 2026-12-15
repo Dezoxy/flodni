@@ -635,3 +635,59 @@ func TestSubtitlePlanDiskTimeoutsWithAStalledWorker(t *testing.T) {
 		}
 	})
 }
+
+func TestSubtitlePlanDiskVersionOneOnlyReusesLegacyMatroskaEdits(t *testing.T) {
+	data, _ := subtitleViewFixture(t)
+	size := int64(len(data))
+	projection, err := mkvfilter.Plan(bytes.NewReader(data), size)
+	if err != nil || projection == nil {
+		t.Fatal("could not plan Matroska fixture")
+	}
+	mkv, ok := mkvfilter.EncodeCachedProjection(projection, size)
+	if !ok {
+		t.Fatal("could not encode Matroska fixture")
+	}
+
+	mp4 := []byte{0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0, 4, 4}
+	for _, sharded := range []bool{false, true} {
+		name := "flat"
+		if sharded {
+			name = "sharded"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			disk, _ := openSubtitleDiskForTest(t, dir)
+			key := subtitleFileKey{hash: testHash, fileID: 1, size: size}
+			digest, _ := subtitlePlanKeyDigest(key)
+			path := filepath.Join(dir, subtitlePlanDiskDir, subtitlePlanSlotName(digest))
+			if sharded {
+				path = subtitleDiskEntryPath(t, dir, key)
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for label, tc := range map[string]struct {
+				payload []byte
+				hit     bool
+			}{
+				"empty old record":  {nil, false},
+				"Matroska old edit": {mkv, true},
+				"MP4 kind under v1": {mp4, false},
+			} {
+				t.Run(label, func(t *testing.T) {
+					record := subtitlePlanRecord(digest, tc.payload)
+					record[len(subtitlePlanDiskMagic)-1] = 1
+					checksum := sha256.Sum256(record[:len(record)-sha256.Size])
+					copy(record[len(record)-sha256.Size:], checksum[:])
+					if err := os.WriteFile(path, record, 0600); err != nil {
+						t.Fatal(err)
+					}
+					cached, hit := disk.load(t.Context(), key)
+					if hit != tc.hit || (cached != nil) != tc.hit {
+						t.Fatalf("v1 hit=%v want %v", hit, tc.hit)
+					}
+				})
+			}
+		})
+	}
+}
