@@ -186,14 +186,16 @@ func (l *Library) List() []*Release {
 }
 
 func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
-	records, admission, err := parseNZBWithPassword(nzb, l.ArchiveKeyReady())
+	var admission nzbAdmission
+	defer admission.reset()
+	records, err := admission.parse(nzb, l.ArchiveKeyReady())
 	if err != nil {
 		return nil, err
 	}
 	var key *archiveKey
 	if archiveVolume.MatchString(records[0].Name) {
 		media, memberKey, err := l.probeArchive(ctx, records, admission)
-		clear(admission.password)
+		admission.reset()
 		if err != nil {
 			return nil, err
 		}

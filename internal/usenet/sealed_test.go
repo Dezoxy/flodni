@@ -261,7 +261,8 @@ func TestExactNZBPasswordIntake(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := bytes.Replace(raw, []byte("<nzb>"), []byte("<nzb><head>"+tc.meta+"</head>"), 1)
-			results, admission, err := parseNZBWithPassword(body, true)
+			var admission nzbAdmission
+			results, err := admission.parse(body, true)
 			if tc.invalid {
 				if err == nil {
 					t.Fatal("malformed password tag was accepted")
@@ -272,15 +273,17 @@ func TestExactNZBPasswordIntake(t *testing.T) {
 				results[0].Name != "asset.part01.rar" || string(admission.password) != tc.want {
 				t.Fatal("incorrect selection or handling of tagged password text")
 			}
-			clear(admission.password)
-			_, disabled, err := parseNZBWithPassword(body, false)
+			admission.reset()
+			var disabled nzbAdmission
+			_, err = disabled.parse(body, false)
 			if err != nil || len(disabled.password) != 0 || !disabled.verifyPlain {
 				t.Fatal("disabled parser retained password or dropped clear video proof")
 			}
 		})
 	}
 	body := bytes.Replace(namedVolumesNZB("asset.mkv"), []byte("<nzb>"), []byte(`<nzb><head><meta type="password">a</meta></head>`), 1)
-	results, admission, err := parseNZBWithPassword(body, true)
+	var admission nzbAdmission
+	results, err := admission.parse(body, true)
 	if err != nil || len(results) != 1 || !admission.verifyPlain || len(admission.password) != 0 {
 		t.Fatal("a direct-media tag was retained as executable password material")
 	}
@@ -295,11 +298,45 @@ func TestNZBPasswordIntakeNamespace(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := bytes.Replace(raw, []byte("<nzb>"), []byte(tc.root+`<head><meta type="password">synthetic</meta></head>`), 1)
-			records, admission, err := parseNZBWithPassword(body, true)
+			var admission nzbAdmission
+			records, err := admission.parse(body, true)
 			if err != nil || len(records) != 2 || !admission.verifyPlain || string(admission.password) != tc.want {
 				t.Fatal("NZB namespace did not preserve clear proof and limit password intake")
 			}
-			clear(admission.password)
+			admission.reset()
+		})
+	}
+}
+
+func TestNZBAdmissionReuseClearsPassword(t *testing.T) {
+	taggedArchive := []byte(passwordTagged(string(namedVolumesNZB("asset.part02.rar", "asset.part01.rar"))))
+	disorderedArchive := []byte(passwordTagged(string(namedVolumesNZB("asset.part01.rar", "asset.part03.rar"))))
+	clearVideo := namedVolumesNZB("asset.mkv")
+	for _, tc := range []struct {
+		name      string
+		input     []byte
+		allow     bool
+		wantProof bool
+		wantErr   error
+	}{
+		{"malformed XML", bytes.TrimSuffix(taggedArchive, []byte("</nzb>")), true, false, ErrInvalidNZB},
+		{"invalid volume order", disorderedArchive, true, false, ErrUnsupported},
+		{"untagged direct video", clearVideo, true, false, nil},
+		{"tagged direct video", []byte(passwordTagged(string(clearVideo))), true, true, nil},
+		{"archive key disabled", taggedArchive, false, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var admission nzbAdmission
+			if _, err := admission.parse(taggedArchive, true); err != nil ||
+				len(admission.password) == 0 || !admission.verifyPlain {
+				t.Fatal("failed to populate synthetic admission context")
+			}
+			previous := admission.password
+			_, err := admission.parse(tc.input, tc.allow)
+			if !errors.Is(err, tc.wantErr) || len(admission.password) != 0 ||
+				admission.verifyPlain != tc.wantProof || len(bytes.Trim(previous, "\x00")) != 0 {
+				t.Fatal("reused admission held its previous password or proof state")
+			}
 		})
 	}
 }
