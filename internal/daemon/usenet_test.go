@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"flodni/internal/apiauth"
 	"flodni/internal/usenet"
@@ -101,6 +102,14 @@ func TestUsenetStartup(t *testing.T) {
 
 type nzbFetch func(context.Context, string) (usenet.Article, error)
 
+func (nzbFetch) CheckAvailable(ctx context.Context, _ []string) error {
+	return ctx.Err()
+}
+
+func (*mountArticles) CheckAvailable(ctx context.Context, _ []string) error {
+	return ctx.Err()
+}
+
 func (f nzbFetch) Fetch(ctx context.Context, id string) (usenet.Article, error) {
 	return f(ctx, id)
 }
@@ -159,4 +168,95 @@ func TestUsenetUpload(t *testing.T) {
 	if lib.Get(result.ID) == nil || len(result.Files) != 1 || result.Files[0].Path != "usenet/"+result.ID+"/test.mkv" || result.Files[0].Size != 8 {
 		t.Fatalf("bad response: %s", rec.Body.String())
 	}
+}
+
+type nzbCheckSource struct {
+	mountArticles
+	check func(context.Context) error
+}
+
+func (s *nzbCheckSource) CheckAvailable(ctx context.Context, _ []string) error {
+	if s.check != nil {
+		return s.check(ctx)
+	}
+	return nil
+}
+
+func TestUsenetCheck(t *testing.T) {
+	source := &nzbCheckSource{}
+	lib, err := usenet.Open(t.TempDir(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := lib.Add(t.Context(), []byte(mountNZB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"id":"` + release.ID + `"}`
+	check := newNZBCheckHandler(lib)
+	call := func(handler http.HandlerFunc, method, data string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler(rec, httptest.NewRequest(method, "/api/library/nzb/check", strings.NewReader(data)))
+		if rec.Code != want || strings.Contains(rec.Body.String(), "example.invalid") || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("want %d without provider details, got %d %q", want, rec.Code, rec.Body.String())
+		}
+		return rec
+	}
+	source.check = func(context.Context) error {
+		t.Fatal("invalid request reached the provider")
+		return nil
+	}
+	call(newNZBCheckHandler(nil), "POST", body, 404)
+	call(check, "GET", body, 405)
+	call(check, "POST", `{"id":"`+strings.Repeat("a", 64)+`"}`, 404)
+	for _, data := range []string{
+		"", "{", "null", `[]`, `{}`, `{"id":12}`, `{"id":"../path"}`,
+		strings.Replace(body, "id", "ID", 1), `{"id":"` + strings.Repeat("A", 64) + `"}`,
+		strings.Replace(body, release.ID, strings.Repeat("x", 64), 1),
+		body + " {}", body + strings.Repeat(" ", 1025-len(body)),
+		body[:len(body)-1] + "," + body[1:], `{"url":"https://example.invalid",` + body[1:],
+	} {
+		call(check, "POST", data, 400)
+	}
+	var failure error
+	source.check = func(ctx context.Context) error {
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) > 120*time.Second {
+			t.Fatal("unbounded recheck")
+		}
+		if rec := call(check, "POST", body, 429); rec.Header().Get("Retry-After") == "" {
+			t.Fatal("missing retry interval")
+		}
+		return failure
+	}
+	for _, tc := range []struct {
+		err    error
+		code   int
+		status string
+	}{
+		{nil, 200, "available"},
+		{usenet.ErrUnsupported, 200, "missing"},
+		{errors.New("provider detail a@example.invalid"), 502, ""},
+		{context.DeadlineExceeded, 504, ""},
+	} {
+		failure = tc.err
+		rec := call(check, "POST", body, tc.code)
+		if tc.status != "" && strings.TrimSpace(rec.Body.String()) != `{"status":"`+tc.status+`"}` {
+			t.Fatalf("unexpected result %q", rec.Body.String())
+		}
+	}
+	if source.calls != 2 || lib.Get(release.ID) != release {
+		t.Fatal("recheck fetched article bodies or changed the catalog")
+	}
+	source.check = func(context.Context) error {
+		source.check = nil // let the upload's own availability check succeed
+		rec := httptest.NewRecorder()
+		newNZBHandler(lib)(rec, httptest.NewRequest("POST", "/api/library/nzb", strings.NewReader(mountNZB)))
+		if rec.Code != http.StatusCreated {
+			t.Errorf("recheck blocked upload: %d", rec.Code)
+		}
+		return nil
+	}
+	call(check, "POST", body+strings.Repeat(" ", 1024-len(body)), 200)
 }

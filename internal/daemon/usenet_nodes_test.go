@@ -70,8 +70,13 @@ func TestUsenetRootOptIn(t *testing.T) {
 }
 
 type mountArticles struct {
-	fail  bool
-	calls int
+	fail       bool
+	calls      int
+	prefetched []string
+}
+
+func (a *mountArticles) Prefetch(id string) {
+	a.prefetched = append(a.prefetched, id)
 }
 
 func (a *mountArticles) Fetch(ctx context.Context, id string) (usenet.Article, error) {
@@ -205,6 +210,56 @@ func TestUsenetReadOnlyMount(t *testing.T) {
 	if _, errno := reader.Read(ctx, handle, make([]byte, 4), 0); errno != syscall.EIO {
 		t.Fatalf("failed read: %v", errno)
 	}
+}
+
+func TestUsenetPrefetchRequiresContiguousReadsPerOpen(t *testing.T) {
+	ctx := t.Context()
+	source := &mountArticles{}
+	lib, err := usenet.Open(t.TempDir(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := lib.Add(ctx, []byte(mountNZB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := &usenetVideo{lib: lib, file: release.Files[0]}
+	open := func() fs.FileHandle {
+		t.Helper()
+		h, _, errno := node.Open(ctx, syscall.O_RDONLY)
+		if errno != 0 {
+			t.Fatal(errno)
+		}
+		return h
+	}
+	read := func(h fs.FileHandle, off int64, want bool) {
+		t.Helper()
+		source.prefetched = nil
+		result, errno := node.Read(ctx, h, make([]byte, 1), off)
+		if errno != 0 {
+			t.Fatal(errno)
+		}
+		result.Done()
+		ids := source.prefetched
+		if want && (len(ids) != 1 || ids[0] != "b@example.invalid") || !want && len(ids) != 0 {
+			t.Fatalf("read at %d: prefetch %v, want next article %t", off, ids, want)
+		}
+	}
+	a, b := open(), open()
+	read(a, 0, false)
+	read(b, 1, false) // distinct open, not a continuation
+	read(a, 1, true)
+	read(a, 3, false) // forward seek
+	read(a, 2, false) // backward seek
+	read(a, 3, true)  // ends exactly at the article boundary
+	read(nil, 0, false)
+	read(nil, 1, false)
+	source.fail = true
+	if _, errno := node.Read(ctx, b, make([]byte, 1), 2); errno != syscall.EIO {
+		t.Fatalf("failed read: %v", errno)
+	}
+	source.fail = false
+	read(b, 3, false) // failed reads do not advance the handle
 }
 
 // TestUsenetKernelMount drives the HTTP import and the Linux FUSE bridge

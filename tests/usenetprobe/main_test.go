@@ -29,6 +29,10 @@ type fixture struct {
 	calls  []string
 }
 
+func (*fixture) CheckAvailable(ctx context.Context, _ []string) error {
+	return ctx.Err()
+}
+
 func (f *fixture) Fetch(_ context.Context, id string) (usenet.Article, error) {
 	f.calls = append(f.calls, id)
 	data := make([]byte, 4096)

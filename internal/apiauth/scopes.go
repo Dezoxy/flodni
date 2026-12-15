@@ -66,6 +66,7 @@ var routeTable = []Route{
 	{Control, "GET", "/api/library/audit", ActionNone, ScopeRead},
 	{Control, "POST", "/api/library/add", ActionNone, ScopeLibrary},
 	{Control, "POST", "/api/library/nzb", ActionNone, ScopeLibrary},
+	{Control, "POST", "/api/library/nzb/check", ActionNone, ScopeLibrary},
 	{Control, "POST", "/api/library/remove", ActionNone, ScopeLibrary},
 	{Control, "POST", "/api/library/confirm", ActionNone, ScopeLibrary},
 	{Control, "POST", "/api/library/policy", ActionNone, ScopeLibrary},

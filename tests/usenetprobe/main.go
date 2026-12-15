@@ -11,7 +11,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"time"
 
 	"flodni/internal/usenet"
 )
@@ -23,7 +22,7 @@ const (
 )
 
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), usenet.AdmissionTimeout)
 	code := run(ctx, os.Stdin)
 	cancel()
 	if code == 0 {

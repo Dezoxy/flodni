@@ -10,9 +10,9 @@ import (
 )
 
 // All parts except the final one must have the same decoded length.
-func (r record) validSize() bool {
-	n := int64(len(r.IDs))
-	return n > 0 && r.Stride > 0 && r.Stride <= MaxArticleBytes && r.Size > (n-1)*r.Stride && r.Size <= n*r.Stride
+func validGeometry(size, stride int64, parts int) bool {
+	n := int64(parts)
+	return n > 0 && n <= maxSegments && stride > 0 && stride <= MaxArticleBytes && size > (n-1)*stride && size <= n*stride
 }
 
 func validPart(a Article, index, total int, size, stride int64) bool {
@@ -20,63 +20,81 @@ func validPart(a Article, index, total int, size, stride int64) bool {
 	return a.Part == index+1 && (a.Total == 0 || a.Total == total) && a.Size == size && a.Begin == begin && int64(len(a.Data)) == min(stride, size-begin)
 }
 
-func (l *Library) probe(ctx context.Context, r *record) error {
+func videoMagic(name string, data []byte) bool {
+	if strings.HasSuffix(strings.ToLower(name), ".mkv") {
+		return bytes.HasPrefix(data, []byte{0x1a, 0x45, 0xdf, 0xa3})
+	}
+	return len(data) >= 8 && string(data[4:8]) == "ftyp"
+}
+
+func (l *Library) probe(ctx context.Context, r *record) (Article, Article, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return Article{}, Article{}, err
 	}
 	first, err := l.source.Fetch(ctx, r.IDs[0])
 	if err != nil {
-		return fmt.Errorf("probe first article: %w", err)
+		return Article{}, Article{}, fmt.Errorf("probe first article: %w", err)
 	}
 	r.Size, r.Stride = first.Size, int64(len(first.Data))
 	n := len(r.IDs)
-	if !r.validSize() || !validPart(first, 0, n, r.Size, r.Stride) {
-		return ErrUnsupported
+	if !validGeometry(r.Size, r.Stride, n) || !validPart(first, 0, n, r.Size, r.Stride) {
+		return Article{}, Article{}, ErrUnsupported
 	}
-	if strings.HasSuffix(strings.ToLower(r.Name), ".mkv") {
-		if !bytes.HasPrefix(first.Data, []byte{0x1a, 0x45, 0xdf, 0xa3}) {
-			return ErrUnsupported
-		}
-	} else if len(first.Data) < 8 || string(first.Data[4:8]) != "ftyp" {
-		return ErrUnsupported
+	// Stored volumes begin with an archive header. Check those separately
+	// at the first member's payload offset.
+	if !archiveVolume.MatchString(r.Name) && !videoMagic(r.Name, first.Data) {
+		return Article{}, Article{}, ErrUnsupported
 	}
-	if n > 1 {
-		last, err := l.source.Fetch(ctx, r.IDs[n-1])
-		if err != nil {
-			return fmt.Errorf("probe last article: %w", err)
-		}
-		if !validPart(last, n-1, n, r.Size, r.Stride) {
-			return ErrUnsupported
-		}
+	if n == 1 {
+		return first, first, nil
 	}
-	return nil
+	last, err := l.source.Fetch(ctx, r.IDs[n-1])
+	if err != nil {
+		return Article{}, Article{}, fmt.Errorf("probe last article: %w", err)
+	}
+	if !validPart(last, n-1, n, r.Size, r.Stride) {
+		return Article{}, Article{}, ErrUnsupported
+	}
+	return first, last, nil
 }
 
-// ReadAt checks every part before copying. The endpoint probes cannot prove
-// that middle articles are present or that their offsets match the stride.
+// ReadAt skips whole volumes locally. Check every fetched article before
+// copying and stop at the span's end even when the article includes a footer.
 func (l *Library) ReadAt(ctx context.Context, file *File, p []byte, off int64) (int, error) {
-	if off < 0 || file == nil || file.stride <= 0 {
+	if off < 0 || file == nil || len(file.spans) == 0 {
 		return 0, os.ErrInvalid
 	}
 	n := 0
-	for n < len(p) {
-		if off >= file.Size {
-			return n, io.EOF
+	for _, s := range file.spans {
+		if off >= s.Length {
+			off -= s.Length
+			continue
 		}
-		if err := ctx.Err(); err != nil {
-			return n, err
+		pos, end := s.Offset+off, s.Offset+s.Length
+		for pos < end && n < len(p) {
+			if err := ctx.Err(); err != nil {
+				return n, err
+			}
+			index := int(pos / s.Stride)
+			a, err := l.source.Fetch(ctx, s.IDs[index])
+			if err != nil {
+				return n, fmt.Errorf("read article: %w", err)
+			}
+			if !validPart(a, index, len(s.IDs), s.Size, s.Stride) {
+				return n, ErrUnsupported
+			}
+			data := a.Data[pos-a.Begin : min(int64(len(a.Data)), end-a.Begin)]
+			copied := copy(p[n:], data)
+			pos += int64(copied)
+			n += copied
 		}
-		index := int(off / file.stride)
-		a, err := l.source.Fetch(ctx, file.ids[index])
-		if err != nil {
-			return n, fmt.Errorf("read article: %w", err)
+		if n == len(p) {
+			return n, nil
 		}
-		if !validPart(a, index, len(file.ids), file.Size, file.stride) {
-			return n, ErrUnsupported
-		}
-		copied := copy(p[n:], a.Data[off-a.Begin:])
-		off += int64(copied)
-		n += copied
+		off = 0
+	}
+	if n < len(p) {
+		return n, io.EOF
 	}
 	return n, nil
 }

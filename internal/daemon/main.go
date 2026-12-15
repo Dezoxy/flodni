@@ -820,6 +820,7 @@ func Run() {
 		libHandler := library.NewHandler(libMgr)
 		ctl.LibraryAdd = libHandler.Add
 		ctl.LibraryNZB = newNZBHandler(usenetLibrary)
+		ctl.LibraryNZBCheck = newNZBCheckHandler(usenetLibrary)
 		ctl.LibraryRemove = libHandler.Remove
 		ctl.LibraryList = libHandler.List
 		ctl.LibraryInspect = libHandler.Inspect

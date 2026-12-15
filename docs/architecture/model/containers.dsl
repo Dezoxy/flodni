@@ -6,7 +6,7 @@ flodni = softwareSystem "Flodni" "Presents torrents and optional Usenet posts as
 
     daemon = container "Flodni Daemon" "Single Go binary: mounts the virtual library, runs the torrent engine and serves the control API." "Go 1.27, cgo FUSE" "Layer Runtime" {
         vfs = component "Virtual Filesystem" "Serves stub file reads and applies the optional subtitle view. internal/daemon, internal/vfs, internal/mkvfilter." "Go, libfuse3" "Layer Runtime"
-        usenet = component "Usenet Reader" "Validates direct video posts, stores manifests and verifies yEnc articles. internal/usenet." "Go" "Layer Runtime"
+        usenet = component "Usenet Reader" "Maps direct videos and stored RAR ranges, checks availability and verifies yEnc articles. internal/usenet." "Go" "Layer Runtime"
         engine = component "Torrent Engine" "GoStorm on a vendored anacrolix/torrent: sessions, piece priority, read-ahead and the piece cache. Its HTTP server on port 8090 is gated by the API auth gate, with the bearer header only. internal/gostorm." "Go" "Layer Runtime"
         library = component "Library Manager" "Files, replaces and removes stubs. Owns each release's warm policy. internal/library." "Go" "Layer Runtime"
         control = component "Control API and Panel" "HTTP API and control panel for configuration, library operations and metrics. Every route but the panel page and the health and liveness probes sits behind the API auth gate. internal/daemon, internal/library." "Go net/http" "Layer Runtime,Web UI"
@@ -25,7 +25,7 @@ flodni = softwareSystem "Flodni" "Presents torrents and optional Usenet posts as
 
     daemon.vfs -> daemon.usenet "Reads decoded ranges from" "In-process"
     daemon.control -> daemon.usenet "Submits authenticated NZBs to" "In-process"
-    daemon.usenet -> news "Fetches article bodies from" "NNTP over TLS"
+    daemon.usenet -> news "Checks availability and fetches article bodies from" "NNTP over TLS"
     daemon.usenet -> state "Stores immutable manifests in" "File I/O"
     daemon.usenet -> config "Reads a separate provider file at startup" "File I/O"
     daemon.vfs -> daemon.warmup "Reads head and index bytes from" "In-process"

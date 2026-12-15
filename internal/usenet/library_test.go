@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -31,6 +32,18 @@ type stubSource struct {
 	mu       sync.Mutex
 	calls    []string
 	articles map[string]Article
+	checks   [][]string
+	check    func(context.Context, []string) error
+}
+
+func (s *stubSource) CheckAvailable(ctx context.Context, ids []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.checks = append(s.checks, slices.Clone(ids))
+	if s.check != nil {
+		return s.check(ctx, ids)
+	}
+	return ctx.Err()
 }
 
 func (s *stubSource) Fetch(_ context.Context, id string) (Article, error) {
@@ -50,6 +63,135 @@ func articleFixture() *stubSource {
 		"b@example.invalid": {Size: 10, Begin: 4, Part: 2, Total: 3, Data: []byte("abcd")},
 		"c@example.invalid": {Size: 10, Begin: 8, Part: 3, Total: 3, Data: []byte("ef")},
 	}}
+}
+
+func TestLibraryAvailability(t *testing.T) {
+	for _, kind := range []string{"direct", "stored archive"} {
+		t.Run(kind, func(t *testing.T) {
+			s, nzb, middle := articleFixture(), []byte(videoNZB), "b@example.invalid"
+			if kind == "stored archive" {
+				_, volumes := fixtureVolumes()
+				s, nzb = fixtureVolumeNZB(volumes)
+				middle = "2-3@test"
+			}
+			dir := t.TempDir()
+			l, err := Open(dir, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			missing := func(_ context.Context, ids []string) error {
+				if slices.Contains(ids, middle) {
+					return ErrUnsupported
+				}
+				return nil
+			}
+			s.check = missing
+			if r, err := l.Add(t.Context(), nzb); r != nil || !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("missing interior article: release %v, error %v", r, err)
+			}
+			if files, err := os.ReadDir(dir); err != nil || len(files) != 0 || len(l.List()) != 0 || l.used != 0 {
+				t.Fatalf("partial publication: %v, %v", files, err)
+			}
+			s.check, s.checks = nil, nil
+			r, err := l.Add(t.Context(), nzb)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Include both probed endpoints and all interior IDs, excluding
+			// the unselected sample in videoNZB.
+			if len(s.checks) != 1 || len(s.checks[0]) != len(s.articles) {
+				t.Fatalf("availability checks: %v", s.checks)
+			}
+			for id := range s.articles {
+				if !slices.Contains(s.checks[0], id) {
+					t.Fatalf("availability missed %s", id)
+				}
+			}
+			s.check = missing
+			if again, err := l.Add(t.Context(), nzb); again != nil || !errors.Is(err, ErrUnsupported) || l.Get(r.ID) != r {
+				t.Fatalf("failed reimport changed the previous release: %v, %v", again, err)
+			}
+			s.checks = nil
+			l, err = Open(dir, s)
+			if err != nil || l.Get(r.ID) == nil {
+				t.Fatalf("restart after failed reimport: %v", err)
+			}
+			if _, err := l.ReadAt(t.Context(), l.Get(r.ID).Files[0], make([]byte, 1), 0); err != nil || len(s.checks) != 0 {
+				t.Fatalf("restart or read checked availability: %v, %v", s.checks, err)
+			}
+		})
+	}
+}
+
+func TestLibraryAvailabilityFailure(t *testing.T) {
+	s := articleFixture()
+	dir := t.TempDir()
+	l, err := Open(dir, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.check = func(context.Context, []string) error { return io.ErrUnexpectedEOF }
+	if _, err := l.Add(t.Context(), []byte(videoNZB)); !errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrUnsupported) {
+		t.Fatalf("transient failure: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.check = func(context.Context, []string) error {
+		cancel()
+		return nil
+	}
+	if _, err := l.Add(ctx, []byte(videoNZB)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation during availability check: %v", err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 || len(l.List()) != 0 || l.used != 0 {
+		t.Fatalf("partial publication: %v, %v", files, err)
+	}
+}
+
+func TestLibraryRecheck(t *testing.T) {
+	for _, kind := range []string{"direct", "stored archive"} {
+		t.Run(kind, func(t *testing.T) {
+			s, nzb := articleFixture(), []byte(videoNZB)
+			if kind == "stored archive" {
+				_, volumes := fixtureVolumes()
+				s, nzb = fixtureVolumeNZB(volumes)
+			}
+			dir := t.TempDir()
+			l, err := Open(dir, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := l.Recheck(t.Context(), "unknown"); err != os.ErrNotExist || len(s.checks) != 0 {
+				t.Fatalf("unknown release: %v, checks %v", err, s.checks)
+			}
+			r, err := l.Add(t.Context(), nzb)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, r.ID+".json")
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, used := s.checks[0], l.used
+			s.calls = nil
+			for _, outcome := range []error{nil, ErrUnsupported, io.ErrUnexpectedEOF} {
+				s.checks = nil
+				s.check = func(context.Context, []string) error { return outcome }
+				if got := l.Recheck(t.Context(), r.ID); got != outcome {
+					t.Fatalf("recheck: got %v, want %v", got, outcome)
+				}
+				if len(s.checks) != 1 || !slices.Equal(s.checks[0], want) || len(s.calls) != 0 {
+					t.Fatalf("recheck: checks %v, body fetches %v", s.checks, s.calls)
+				}
+				after, err := os.Stat(path)
+				if err != nil || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) ||
+					l.Get(r.ID) != r || l.used != used || len(l.List()) != 1 {
+					t.Fatalf("recheck changed the catalog: %v", err)
+				}
+			}
+		})
+	}
 }
 
 func TestLibrarySeekAndRestart(t *testing.T) {
@@ -160,6 +302,9 @@ func TestLibraryRejectBeforePublish(t *testing.T) {
 			t.Error(err)
 		}
 	}
+	if len(s.checks) != 0 {
+		t.Fatalf("unsupported files reached the availability check: %v", s.checks)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err = l.Add(ctx, []byte(videoNZB)); !errors.Is(err, context.Canceled) {
@@ -248,6 +393,9 @@ func TestLibraryCanonicalPack(t *testing.T) {
 	}
 	if len(first.Files) != 2 || first.Files[0].Name != "intro.mp4" {
 		t.Fatalf("files %v", first.Files)
+	}
+	if len(s.checks) != 1 || strings.Join(s.checks[0], ",") != "d@example.invalid,a@example.invalid,b@example.invalid,c@example.invalid" {
+		t.Fatalf("incomplete pack check: %v", s.checks)
 	}
 	start, split, end := strings.Index(input, "<file "), strings.LastIndex(input, "<file "), strings.Index(input, "</nzb>")
 	reordered := input[:start] + input[split:end] + input[start:split] + input[end:]

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"syscall"
 	"time"
@@ -136,7 +137,7 @@ func newNZBHandler(lib *usenet.Library) http.HandlerFunc {
 			}
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), usenet.AdmissionTimeout)
 		defer cancel()
 		release, err := lib.Add(ctx, data)
 		if err != nil {
@@ -163,5 +164,76 @@ func newNZBHandler(lib *usenet.Library) http.HandlerFunc {
 			files = append(files, mediaFile{Path: usenetRootName + "/" + release.ID + "/" + file.Name, Size: file.Size})
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{"id": release.ID, "files": files})
+	}
+}
+
+var nzbReleaseID = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// Decode exactly one id. Decoding to a struct would also accept duplicate
+// keys and case-insensitive matches, leaving the choice of release ambiguous.
+func nzbCheckID(body io.Reader) string {
+	dec := json.NewDecoder(body)
+	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
+		return ""
+	}
+	if key, err := dec.Token(); err != nil || key != "id" {
+		return ""
+	}
+	var id string
+	if dec.Decode(&id) != nil || !nzbReleaseID.MatchString(id) {
+		return ""
+	}
+	if token, err := dec.Token(); err != nil || token != json.Delim('}') {
+		return ""
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return ""
+	}
+	return id
+}
+
+// A recheck uses the stored selection and only reports availability. Its
+// concurrency limit is independent of uploads and ordinary playback.
+func newNZBCheckHandler(lib *usenet.Library) http.HandlerFunc {
+	var checking sync.Mutex
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if lib == nil {
+			http.Error(w, "Usenet disabled", http.StatusNotFound)
+			return
+		}
+		id := nzbCheckID(http.MaxBytesReader(w, r.Body, 1024))
+		if id == "" {
+			http.Error(w, "invalid NZB check request", http.StatusBadRequest)
+			return
+		}
+		if lib.Get(id) == nil {
+			http.Error(w, "unknown release", http.StatusNotFound)
+			return
+		}
+		if !checking.TryLock() {
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "NZB check busy", http.StatusTooManyRequests)
+			return
+		}
+		defer checking.Unlock()
+		ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+		defer cancel()
+		err := lib.Recheck(ctx, id)
+		switch {
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded):
+			http.Error(w, "NZB check timed out", http.StatusGatewayTimeout)
+		case errors.Is(err, usenet.ErrUnsupported):
+			writeJSON(w, http.StatusOK, map[string]string{"status": "missing"})
+		case err != nil:
+			http.Error(w, "NZB check failed", http.StatusBadGateway)
+		default:
+			writeJSON(w, http.StatusOK, map[string]string{"status": "available"})
+		}
 	}
 }

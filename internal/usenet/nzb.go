@@ -17,20 +17,22 @@ const (
 	MaxNZBBytes = 16 << 20
 	maxFiles    = 2048
 	maxVideos   = 64
+	maxVolumes  = 128
 	maxSegments = 200_000
 )
 
 var (
 	ErrInvalidNZB  = errors.New("invalid or oversized NZB")
 	ErrUnsupported = errors.New("unsupported Usenet release")
-	archiveVolume  = regexp.MustCompile(`(?i)\.(rar|7z|zip|[r-z][0-9]{2,}|[0-9]{3,})$`)
+	archiveVolume  = regexp.MustCompile(`(?i)\.(rar|7z|zip|tar|gz|tgz|bz2|xz|zst|cab|arj|iso|[r-z][0-9]+|[0-9]{3,})$`)
+	rarName        = regexp.MustCompile(`(?i)^(.+?)\.(?:(?:part([0-9]+)\.)?rar|r([0-9]{2}))$`)
 	sample         = regexp.MustCompile(`(?i)(^|[ ._-])sample([ ._-]|$)`)
 	yencSuffix     = regexp.MustCompile(`(?i)\s+yenc\b.*$`)
 )
 
 // Posted subjects normally quote the filename between a release label and
 // yEnc part information. Reject ambiguous video names instead of guessing.
-func videoName(subject string) (string, error) {
+func postedName(subject string) (string, error) {
 	if strings.Contains(subject, "{{") {
 		return "", ErrUnsupported
 	}
@@ -44,12 +46,19 @@ func videoName(subject string) (string, error) {
 	} else if len(parts) != 1 {
 		return "", ErrInvalidNZB
 	}
-	// A directly posted video alongside archive volumes may just be a trailer.
-	// Reject the whole release before selecting or probing any of its files.
 	if archiveVolume.MatchString(strings.TrimSpace(name)) {
-		return "", ErrUnsupported
+		if !safeFlatName(name) {
+			return "", ErrInvalidNZB
+		}
+		return name, nil
 	}
 	return checkVideoName(name)
+}
+
+func safeFlatName(name string) bool {
+	return name != "" && len(name) <= 255 && !strings.HasPrefix(name, ".") &&
+		!strings.ContainsAny(name, `/\:"`) && strings.IndexFunc(name, unicode.IsControl) < 0 &&
+		strings.TrimSpace(name) == name
 }
 
 func checkVideoName(name string) (string, error) {
@@ -58,14 +67,52 @@ func checkVideoName(name string) (string, error) {
 	default:
 		return "", nil
 	}
-	if len(name) > 255 || strings.HasPrefix(name, ".") || strings.ContainsAny(name, `/\:"`) ||
-		strings.IndexFunc(name, unicode.IsControl) >= 0 || strings.TrimSpace(name) != name {
+	if !safeFlatName(name) {
 		return "", ErrInvalidNZB
 	}
 	if sample.MatchString(name) {
 		return "", nil
 	}
 	return name, nil
+}
+
+// orderedRAR accepts one family. Modern sets start at part1.rar and old
+// sets start at .rar, followed by .r00 through .r99. Place each whole record
+// by number so gaps, repeats and aliases like part1 and part01 fail closed.
+func orderedRAR(records []record) ([]record, error) {
+	if len(records) < 2 || len(records) > maxVolumes {
+		return nil, ErrUnsupported
+	}
+	out := make([]record, len(records))
+	var base string
+	var modern bool
+	for i, r := range records {
+		match := rarName.FindStringSubmatch(r.Name)
+		if match == nil || !safeFlatName(r.Name) {
+			return nil, ErrUnsupported
+		}
+		if i == 0 {
+			base, modern = match[1], match[2] != ""
+		} else if !strings.EqualFold(base, match[1]) || modern != (match[2] != "") {
+			return nil, ErrUnsupported
+		}
+		n := 1
+		if modern {
+			part, err := strconv.Atoi(match[2])
+			if err != nil {
+				return nil, ErrUnsupported
+			}
+			n = part
+		} else if match[3] != "" {
+			suffix, _ := strconv.Atoi(match[3]) // exactly two digits
+			n = suffix + 2
+		}
+		if n < 1 || n > len(out) || out[n-1].Name != "" {
+			return nil, ErrUnsupported
+		}
+		out[n-1] = r
+	}
+	return out, nil
 }
 
 // parseNZB bounds the number of records while consuming the XML. Wire byte
@@ -76,6 +123,7 @@ func parseNZB(data []byte) ([]record, error) {
 	}
 	d := xml.NewDecoder(bytes.NewReader(data))
 	var records []record
+	var archive bool
 	var stack []string
 	var name string
 	var ids map[int]string
@@ -118,7 +166,7 @@ func parseNZB(data []byte) ([]record, error) {
 				if files > maxFiles || subject == "" {
 					return nil, ErrInvalidNZB
 				}
-				name, err = videoName(subject)
+				name, err = postedName(subject)
 				if err != nil {
 					return nil, err
 				}
@@ -168,7 +216,13 @@ func parseNZB(data []byte) ([]record, error) {
 					ordered[i] = ids[i+1]
 				}
 				if name != "" {
-					if len(records) >= maxVideos {
+					// An apparent video next to an archive may be a trailer.
+					if len(records) == 0 {
+						archive = archiveVolume.MatchString(name)
+					} else if archive != archiveVolume.MatchString(name) {
+						return nil, ErrUnsupported
+					}
+					if archive && len(records) >= maxVolumes || !archive && len(records) >= maxVideos {
 						return nil, ErrInvalidNZB
 					}
 					for _, r := range records {
@@ -190,6 +244,9 @@ func parseNZB(data []byte) ([]record, error) {
 	}
 	if len(records) == 0 {
 		return nil, ErrUnsupported
+	}
+	if archive {
+		return orderedRAR(records)
 	}
 	sort.Slice(records, func(i, j int) bool { return records[i].Name < records[j].Name })
 	return records, nil

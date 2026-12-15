@@ -30,9 +30,12 @@ provider secret file.
 ### Inside the daemon
 
 The optional [Usenet reader](../decisions/0017-embed-usenet.md) accepts
-authenticated NZB uploads, probes the selected files and saves manifests.
-Reads below `usenet/` fetch and verify yEnc articles over TLS. Only the
-decoded articles in a small memory cache survive between reads.
+authenticated NZB uploads. It probes file and volume endpoints, checks
+every selected article with NNTP STAT and saves a manifest. For stored
+RAR volumes the manifest maps logical video offsets to payload ranges.
+Reads below `usenet/` fetch and verify yEnc articles over TLS. Sequential
+reads can prefetch one article into the same bounded RAM cache.
+A scoped availability recheck uses the saved IDs without fetching bodies.
 
 For torrents, a read enters through the virtual filesystem. Head and index
 bytes come from the on-disk index cache. The torrent engine gets the rest

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -115,14 +116,20 @@ func (v *usenetVideo) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.Attr
 	return 0
 }
 
+// FUSE can complete several reads on the same handle concurrently. Only
+// adjacent completions on that open are evidence of sequential playback.
+type usenetHandle struct {
+	lastEnd atomic.Int64 // exclusive, zero until the first successful read
+}
+
 func (v *usenetVideo) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
 	if flags&(syscall.O_ACCMODE|syscall.O_TRUNC|syscall.O_APPEND) != 0 {
 		return nil, 0, syscall.EROFS
 	}
-	return nil, 0, 0
+	return &usenetHandle{}, 0, 0
 }
 
-func (v *usenetVideo) Read(ctx context.Context, _ fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+func (v *usenetVideo) Read(ctx context.Context, handle fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	if off < 0 {
 		return nil, syscall.EINVAL
 	}
@@ -144,6 +151,12 @@ func (v *usenetVideo) Read(ctx context.Context, _ fs.FileHandle, dest []byte, of
 		return nil, syscall.ETIMEDOUT
 	case n != len(dest) || (err != nil && err != io.EOF):
 		return nil, syscall.EIO
+	}
+	if h, ok := handle.(*usenetHandle); ok && h != nil {
+		end := off + int64(n)
+		if previous := h.lastEnd.Swap(end); previous != 0 && previous == off && end < v.file.Size {
+			v.lib.PrefetchNext(v.file, end-1)
+		}
 	}
 	return fuse.ReadResultData(dest[:n]), 0
 }

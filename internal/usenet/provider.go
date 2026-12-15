@@ -31,11 +31,17 @@ type Article struct {
 // Provider owns a lazy NNTP pool and a small FIFO of decoded articles.
 // Adjacent FUSE reads often need different slices of the same article.
 type Provider struct {
-	client *nntppool.Client
-	slots  chan struct{}
-	mu     sync.Mutex
-	cache  [8]cachedArticle
-	next   int
+	client     *nntppool.Client
+	lifetime   context.Context
+	stop       context.CancelFunc
+	background sync.WaitGroup
+
+	mu          sync.Mutex
+	active      map[string]bool
+	changed     chan struct{}
+	prefetching bool
+	cache       [8]cachedArticle
+	next        int
 }
 
 type cachedArticle struct {
@@ -59,22 +65,35 @@ func newProvider(ctx context.Context, address, username, password string, roots 
 			return nil, errors.New("invalid NNTP credentials")
 		}
 	}
-	client, err := nntppool.NewClient(ctx, []nntppool.Provider{{
-		Name:        "usenet",
-		Host:        address,
-		Auth:        nntppool.Auth{Username: username, Password: password},
-		TLSConfig:   &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, RootCAs: roots},
-		Connections: providerConnections,
-		IdleTimeout: time.Minute,
-		SkipPing:    true,
+	lifetime, stop := context.WithCancel(ctx)
+	client, err := nntppool.NewClient(lifetime, []nntppool.Provider{{
+		Name:         "usenet",
+		Host:         address,
+		Auth:         nntppool.Auth{Username: username, Password: password},
+		TLSConfig:    &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, RootCAs: roots},
+		Connections:  providerConnections,
+		StatInflight: 16, // Pipeline availability checks without increasing BODY concurrency.
+		IdleTimeout:  time.Minute,
+		SkipPing:     true,
 	}})
 	if err != nil {
+		stop()
 		return nil, errors.New("creating NNTP pool failed")
 	}
-	return &Provider{client: client, slots: make(chan struct{}, providerConnections)}, nil
+	return &Provider{
+		client: client, lifetime: lifetime, stop: stop,
+		active: make(map[string]bool), changed: make(chan struct{}),
+	}, nil
 }
 
-func (p *Provider) Close() error { return p.client.Close() }
+func (p *Provider) Close() error {
+	// Serialize cancellation against starting a new speculative request.
+	p.mu.Lock()
+	p.stop()
+	p.mu.Unlock()
+	p.background.Wait()
+	return p.client.Close()
+}
 
 // BODY commands interpolate the bare ID inside angle brackets. The RFC 5536
 // size limit includes those two brackets.
@@ -91,32 +110,85 @@ func validMessageID(id string) bool {
 	return true
 }
 
+// cached returns the immutable article or a zero value on a miss. Caller holds mu.
+func (p *Provider) cached(id string) Article {
+	for _, entry := range p.cache {
+		if entry.id == id {
+			return entry.article
+		}
+	}
+	return Article{}
+}
+
+// Prefetch only uses spare capacity. A miss or failed transfer leaves the
+// next foreground read free to fetch the article under its own deadline.
+func (p *Provider) Prefetch(id string) {
+	if !validMessageID(id) || !p.mu.TryLock() {
+		return
+	}
+	defer p.mu.Unlock()
+	if p.lifetime.Err() != nil || p.prefetching || len(p.active) >= providerConnections || p.active[id] || p.cached(id).Data != nil {
+		return
+	}
+	p.active[id], p.prefetching = true, true
+	p.background.Go(func() {
+		ctx, cancel := context.WithTimeout(p.lifetime, 3*time.Second)
+		defer cancel()
+		_, _ = p.request(ctx, id, nntppool.LaneBackground)
+	})
+}
+
 func (p *Provider) Fetch(ctx context.Context, id string) (Article, error) {
 	if !validMessageID(id) {
 		return Article{}, errors.New("invalid NNTP message ID")
 	}
-	if err := ctx.Err(); err != nil {
-		return Article{}, err
-	}
-	p.mu.Lock()
-	for _, entry := range p.cache {
-		if entry.id == id {
-			p.mu.Unlock()
-			return entry.article, nil
-		}
-	}
-	p.mu.Unlock()
-
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	select {
-	case p.slots <- struct{}{}:
-		defer func() { <-p.slots }()
-	case <-ctx.Done():
-		return Article{}, ctx.Err()
+	for {
+		if err := ctx.Err(); err != nil {
+			return Article{}, err
+		}
+		p.mu.Lock()
+		if err := p.lifetime.Err(); err != nil {
+			p.mu.Unlock()
+			return Article{}, err
+		}
+		if a := p.cached(id); a.Data != nil {
+			p.mu.Unlock()
+			return a, nil
+		}
+		if len(p.active) < providerConnections && !p.active[id] {
+			p.active[id] = true
+			p.mu.Unlock()
+			return p.request(ctx, id, nntppool.LaneNormal)
+		}
+		// An article or a connection may become available. Recheck both
+		// under the lock, including after a failed or cancelled prefetch.
+		changed := p.changed
+		p.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return Article{}, ctx.Err()
+		case <-p.lifetime.Done():
+			return Article{}, p.lifetime.Err()
+		}
 	}
+}
+
+func (p *Provider) request(ctx context.Context, id string, lane nntppool.Lane) (Article, error) {
+	defer func() {
+		p.mu.Lock()
+		delete(p.active, id)
+		if lane == nntppool.LaneBackground {
+			p.prefetching = false
+		}
+		close(p.changed)
+		p.changed = make(chan struct{})
+		p.mu.Unlock()
+	}()
 	var data articleBuffer
-	body, err := p.client.Fetch(ctx, nntppool.Req{MessageID: id, Writer: &data})
+	body, err := p.client.Fetch(ctx, nntppool.Req{MessageID: id, Writer: &data, Lane: lane})
 	if ctx.Err() != nil {
 		return Article{}, ctx.Err()
 	}

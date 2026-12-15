@@ -6,17 +6,18 @@ planned yet.
 
 ## Embedded Usenet
 
-1. **Direct video posts.** [IMPLEMENTED] Optional authenticated NZB admission,
-   immutable manifests and read-only FUSE ranges over TLS. See the
-   [operator guide](deploy/usenet.md). Live provider compatibility and
-   playback performance still need a trial.
+1. **Direct and stored video.** [IMPLEMENTED] Optional authenticated NZB
+   admission, immutable manifests and read-only FUSE ranges over TLS.
+   Supports direct posts and one video across stored RAR4 or RAR5 volumes.
+   Checks every selected article before admission and on explicit recheck.
+   See the [operator guide](deploy/usenet.md).
 2. **Admission and playback trial.** [PLANNED] Measure unsupported layouts,
-   missing articles, admission time, start latency and random seeks.
-   Test simultaneous playback and restore before changing defaults.
+   missing articles, STAT time, start latency and random seeks. Test
+   concurrent playback and restore before changing defaults.
 3. **Lifecycle and coverage.** [DESIGNED] Add reference-aware retirement
-   and capacity reporting. Use trial results to prioritize obfuscated direct
-   files and stored, unencrypted multi-volume archives. Require seekable
-   ranges, bounded memory and corruption tests before accepting each format.
+   and capacity reporting. Use trial results to prioritize obfuscated
+   names and additional archive layouts. Require seekable ranges,
+   bounded memory and corruption tests before accepting each format.
 
 ## Trim to the streaming core
 

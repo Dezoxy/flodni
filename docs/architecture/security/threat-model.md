@@ -22,8 +22,12 @@ API authentication. A library caller can spend bandwidth and catalog space
 by uploading NZBs. Only the configured provider receives article requests,
 over verified TLS. Treat the provider secret and the manifests containing
 message IDs as private. Neither belongs in the served tree or panel.
-Upload bounds and serialized admission limit concurrent work. They cannot
-prevent a trusted caller from filling the catalog with repeated new adds.
+Upload bounds and serialized admission limit concurrent work. A separate
+library-scoped recheck accepts only existing manifest IDs. Both operations
+can spend provider capacity on STAT requests. The reader accepts only
+bounded stored archive ranges and safe flat member names. It never unpacks
+an archive or follows a member link. Availability and header checks cannot
+detect all corrupt payloads or prevent a trusted caller filling the catalog.
 
 ### Assets
 

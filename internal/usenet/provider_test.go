@@ -19,6 +19,11 @@ import (
 // Serve synthetic articles over a real TLS connection with a test-only trust root.
 func articleServer(t *testing.T) (string, *x509.CertPool, *atomic.Int32) {
 	t.Helper()
+	return articleServerWithGate(t, nil, nil)
+}
+
+func articleServerWithGate(t *testing.T, started chan<- string, release <-chan struct{}) (string, *x509.CertPool, *atomic.Int32) {
+	t.Helper()
 	cert := httptest.NewTLSServer(nil)
 	defer cert.Close()
 	roots := x509.NewCertPool()
@@ -49,7 +54,27 @@ func articleServer(t *testing.T) (string, *x509.CertPool, *atomic.Int32) {
 				}
 				_, _ = fmt.Fprint(conn, "281 ok\r\n")
 				for in.Scan() {
-					requests.Add(1)
+					if id, ok := strings.CutPrefix(in.Text(), "STAT "); ok {
+						if id == "<missing@test>" {
+							_, _ = fmt.Fprint(conn, "430 missing\r\n")
+						} else {
+							_, _ = fmt.Fprintf(conn, "223 0 %s\r\n", id)
+						}
+						continue
+					}
+					n := requests.Add(1)
+					if started != nil {
+						select {
+						case started <- in.Text():
+						case <-t.Context().Done():
+							return
+						}
+						select {
+						case <-release:
+						case <-t.Context().Done():
+							return
+						}
+					}
 					header := "=ybegin part=2 total=2 line=128 size=8 name=fixture.mkv\r\n=ypart begin=5 end=8"
 					checksum := fmt.Sprintf("pcrc32=%08x", crc32.ChecksumIEEE([]byte("abcd")))
 					payload := "\x8b\x8c\x8d\x8e" // yEnc adds 42 to each byte of "abcd".
@@ -58,6 +83,10 @@ func articleServer(t *testing.T) (string, *x509.CertPool, *atomic.Int32) {
 						header = "=ybegin part=1 total=2 line=128 size=8 name=fixture.mkv\r\n=ypart begin=1 end=4"
 						payload = "Do=I\xcd" // EBML signature, escaping the encoded tab.
 						checksum = fmt.Sprintf("pcrc32=%08x", crc32.ChecksumIEEE([]byte("\x1a\x45\xdf\xa3")))
+					case "BODY <retry@test>":
+						if n == 1 {
+							checksum = "pcrc32=deadbeef"
+						}
 					case "BODY <ok@test>":
 					case "BODY <single@test>":
 						header = "=ybegin line=128 size=4 name=fixture.mkv"
@@ -211,5 +240,123 @@ func TestProviderNZBRoundTrip(t *testing.T) {
 	play(id) // Reopen with a fresh NNTP pool and cold cache.
 	if requests.Load() != 4 {
 		t.Fatalf("expected two probes and two cold reads, got %d requests", requests.Load())
+	}
+}
+
+func TestProviderPrefetch(t *testing.T) {
+	for _, id := range []string{"ok@test", "retry@test"} {
+		t.Run(id, func(t *testing.T) {
+			started := make(chan string, 16)
+			release := make(chan struct{})
+			addr, roots, requests := articleServerWithGate(t, started, release)
+			p, err := newProvider(t.Context(), addr, "reader", "fixture", roots)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			p.Prefetch("bad id")
+			p.Prefetch(id)
+			select {
+			case cmd := <-started:
+				if cmd != "BODY <"+id+">" {
+					t.Fatal(cmd)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("no prefetch")
+			}
+			for range 20 {
+				p.Prefetch(id)
+				p.Prefetch("single@test")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			if _, err := p.Fetch(ctx, id); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("waiting reader: %v", err)
+			}
+			if n := requests.Load(); n != 1 {
+				t.Fatalf("expected one in flight, got %d", n)
+			}
+			close(release)
+			want := int32(1)
+			if id == "retry@test" {
+				want++
+			}
+			for range 2 {
+				a, err := p.Fetch(t.Context(), id)
+				if err != nil || string(a.Data) != "abcd" {
+					t.Fatalf("foreground: %x %v", a.Data, err)
+				}
+				p.Prefetch(id)
+			}
+			if requests.Load() != want {
+				t.Fatalf("requests=%d, want %d", requests.Load(), want)
+			}
+		})
+	}
+}
+
+func TestProviderPrefetchClose(t *testing.T) {
+	started := make(chan string, 8)
+	release := make(chan struct{})
+	defer close(release)
+	addr, roots, requests := articleServerWithGate(t, started, release)
+	p, err := newProvider(t.Context(), addr, "reader", "fixture", roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Prefetch("ok@test")
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no prefetch")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- p.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown stalled on speculative transfer")
+	}
+	p.Prefetch("single@test")
+	if _, err := p.Fetch(t.Context(), "single@test"); !errors.Is(err, context.Canceled) || requests.Load() != 1 {
+		t.Fatalf("fetch after close: %v", err)
+	}
+}
+
+func TestProviderPrefetchDropsWhenBusy(t *testing.T) {
+	started := make(chan string, 8)
+	release := make(chan struct{})
+	addr, roots, requests := articleServerWithGate(t, started, release)
+	p, err := newProvider(t.Context(), addr, "reader", "fixture", roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var readers sync.WaitGroup
+	for _, id := range []string{"head@test", "ok@test", "single@test", "retry@test"} {
+		readers.Go(func() {
+			if _, err := p.Fetch(t.Context(), id); err != nil && id != "retry@test" {
+				t.Error(err)
+			}
+		})
+	}
+	for range providerConnections {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			close(release)
+			readers.Wait()
+			t.Fatal("foreground slots did not fill")
+		}
+	}
+	p.Prefetch("missing@test")
+	close(release)
+	readers.Wait()
+	p.background.Wait()
+	if requests.Load() != providerConnections {
+		t.Fatalf("queued prefetch while busy, got %d requests", requests.Load())
 	}
 }

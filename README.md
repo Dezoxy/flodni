@@ -6,7 +6,9 @@ from the swarm when they are read. Nothing is downloaded to disk in full.
 
 One Go binary runs the torrent engine, FUSE filesystem and control API.
 The optional [embedded Usenet reader](docs/deploy/usenet.md) presents direct
-video posts under `usenet/` on the same mount. It requires authentication.
+video posts and supported split RAR videos under `usenet/` on the same
+mount. It requires authentication and checks article availability before
+publishing links. Playback uses a small RAM cache.
 Release selection stays with external automation.
 
 ## Status
@@ -580,7 +582,7 @@ also holds `read`).
 | `webhook` | The two play webhooks (`POST`), the only routes that take `?token=`. |
 | `metrics` | `GET /metrics*` on the control port. |
 | `read` | Health detail, the startup report, sessions, the library list, file, audit and file-action previews. |
-| `library` | Library add, remove, confirm, inspect, release warm policy and optional raw NZB admission. |
+| `library` | Library add, remove, confirm, inspect, release warm policy and optional NZB admission and availability checks. |
 | `file_action` | Dispatch one previewed library file action. |
 | `scrape` | `POST /api/torrents/scrape` and its status. |
 | `engine` | The control port's library probe and the engine's torrent list, active and get, settings get, cache and streaming routes. `/stream` plays or reports a hash the engine already holds and never adds by link. |

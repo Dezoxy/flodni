@@ -1,10 +1,11 @@
 # Embedded Usenet
 
 **Implemented, opt-in.** A library caller can submit a raw NZB and read
-directly posted videos from the existing FUSE mount. The provider is
-contacted for article bodies only. Search, category mapping, release
-ranking and library symlinks belong to the caller. No extra daemon,
-WebDAV mount or indexer client runs inside Flodni.
+direct posts or supported split RAR videos from the existing FUSE mount.
+The provider receives availability requests and article reads over TLS.
+Search, category mapping, release ranking and library symlinks belong
+to the caller. No extra daemon, WebDAV mount or indexer client runs
+inside Flodni.
 
 ## Enable on an isolated instance
 
@@ -48,30 +49,68 @@ articles again and reuses the same manifest if its contents match.
 
 | Response | Caller action |
 |---|---|
-| 400, 413, 422 | Reject malformed, oversized or unsupported input, including a confirmed missing endpoint article. Try another eligible release. |
+| 400, 413, 422 | Reject malformed, oversized or unsupported input, including any confirmed missing selected article. Try another eligible release. |
 | 401, 403, 404 | Check credentials, scopes, version and feature flag. |
 | 429 | One admission is in flight. Respect Retry-After. |
 | 502, 504 | Check provider and storage health. Failures can be temporary. Avoid mass blocklisting. |
 | 507 | Check catalog and state disk capacity. Stop adding releases until resolved. |
 
+## Availability before and after import
+
+After layout probes, Flodni sends NNTP `STAT` for every required article,
+including any already cached. It requires a positive 223 reply naming
+the same article. Unselected samples and sidecars are excluded. The
+pool pipelines up to 16 checks on each of four connections. A sweep
+stops on failure. Only a complete successful sweep allows publication.
+No full availability sweep runs on a playback read.
+
+To check a saved release again, use the same library scope and
+`POST /api/library/nzb/check` with a JSON body containing only `id`,
+the 64 lowercase hex characters from admission. This operation checks
+every selected article without fetching bodies, opening FUSE, changing
+the manifest or replacing a file. Only one recheck runs at a time.
+
+| Result | Meaning |
+|---|---|
+| 200 and `{"status":"available"}` | All selected IDs were present during the check. |
+| 200 and `{"status":"missing"}` | The provider confirmed at least one missing article. |
+| 400, 401, 403, 404 | Check request, authorization, feature flag and saved ID. |
+| 429, 502, 504 | Inconclusive. Retry later. Never infer missing data from an outage. |
+
 ## What will play
 
-- Direct MKV or MP4 with safe, unambiguous filenames in the subject,
-  recognizable EBML or MP4 file headers and contiguous numbered parts.
-  Sample files are skipped. Password metadata, archive-only posts,
-  obfuscated names without a video extension and PAR2 repair are outside
-  this version. Any recognized archive volume rejects the whole upload,
-  even if a separate clip looks playable.
-- Uniform decoded yEnc part sizes except the tail. Each read checks part
-  position, length, file size and CRC. A missing or inconsistent middle
-  article returns an I/O error. The pinned decoder can reject valid zero
-  CRCs and single-byte multipart tails. A successful add checks endpoints
-  only. It does not repair or certify the rest of the release.
-- At most 16 MiB per NZB, 2,048 file entries, 64 selected videos and
-  200,000 segments. Admission has 90 seconds after upload. The provider
-  uses four lazy connections, a 15-second article budget, up to 4 MiB
-  decoded per part and an eight-article memory cache. Test simultaneous
-  seeks before increasing traffic. The cache is separate from index mode.
+- Direct MKV or MP4 with safe names, recognizable EBML or MP4 headers
+  and contiguous numbered parts. Direct manifests keep their IDs.
+- One video split across 2–128 stored, unencrypted RAR4 or RAR5 volumes.
+  Use one contiguous `.part01.rar` family or `.rar`, `.r00` through
+  `.r99`. Names must be flat. The first article holds the main and file
+  headers, plus the signature at the start of the video. The last must
+  contain the end block. Header CRCs, ordering, split flags, member name
+  and total unpacked size must agree. Reads skip archive framing.
+- Compressed, encrypted, solid, multi-member, nested and mixed video
+  and archive posts are outside this subset. So are service and recovery
+  blocks, password metadata and PAR2 reconstruction.
+- All decoded yEnc parts within each posted file must be uniform except
+  the tail. Each read checks position, length, file size and CRC. A STAT
+  reply cannot guarantee later availability or whole-file integrity.
+  The pinned decoder can reject valid zero CRCs and single-byte tails.
+
+## Cost and buffering
+
+A 100-volume release may need 200 BODY requests to verify the layout,
+plus one bodyless STAT per selected article. The first volume establishes
+the file identity. Up to three more volumes are checked concurrently.
+A small volume can fit entirely in its endpoint articles. Unsupported
+or incomplete checks do not publish partial video files.
+
+Limits are 16 MiB per NZB, 2,048 file entries, 64 selected videos and
+200,000 segments. Admission has five minutes after upload and a recheck
+has two minutes. Playback uses a 15-second article budget. Two contiguous
+successful FUSE reads can trigger a single best-effort next article with
+a three-second deadline. It shares the four connection slots and eight
+cached articles. Each decoded article is at most 4 MiB. The 32 MiB
+payload ceiling excludes active requests, allocator overhead, manifests
+and kernel caching. No video or extracted archive is staged on disk.
 
 ## State, checks and rollback
 
@@ -87,6 +126,9 @@ The read-only tree has no torrent stubs, warmup, subtitle rewriting,
 automatic cleanup or library removal API. History removal in automation
 must keep any still-linked release. Monitor manifest usage. Stop admissions
 before reaching the limit. Review orphan retention before a large rollout.
+Before admitting archives, back up the catalog and its links. A version
+limited to direct posts cannot load the new range manifests. Roll back
+with a matching snapshot or retain the new reader for existing links.
 
 For a trial use a known, authorized fixture. Compare first, middle,
 cross-part and final bytes against the original. Restart and repeat.
@@ -120,14 +162,14 @@ docker build -f docker/usenet-probe.Dockerfile -t flodni-usenet-probe:local .
 
 The first input line must contain the compact provider JSON described
 above. Keep it private, outside the build context. The rest is raw NZB.
-The probe contacts the provider and uses bandwidth. It checks endpoints
-of each admitted video and samples up to 4 KiB at the beginning, middle
+The probe spends provider bandwidth on endpoint probes and checks all
+selected IDs with STAT. It samples up to 4 KiB at the beginning, middle
 and end of the largest. It uses a temporary catalog and no mount.
 
 An `OK` line and exit zero indicate success. Exit 2 means invalid input,
 3 means an unsupported layout or missing article and 4 means an I/O,
 verification or provider failure. A successful sample does not guarantee
-the remaining articles are available.
+the remaining article payloads are intact.
 
 ## Offline regression checks
 
