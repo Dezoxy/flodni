@@ -8,6 +8,7 @@ import (
 	"flodni/internal/library"
 	"flodni/internal/redact"
 	"flodni/internal/registry"
+	"flodni/internal/usenet"
 	"flodni/internal/vfs"
 	"flodni/internal/warmup"
 	"fmt"
@@ -126,8 +127,14 @@ func fillAttrFromMetadata(m *vfs.Metadata, out *fuse.Attr) {
 // VirtualMkvRoot - nodo radice per file virtuali .mkv
 type VirtualMkvRoot struct {
 	fs.Inode
-	sourcePath    string
-	subtitleMount *subtitleMount // fixed for this mount's kernel page cache
+	sourcePath     string
+	subtitleMount  *subtitleMount // fixed for this mount's kernel page cache
+	usenet         *usenet.Library
+	usenetReserved bool
+}
+
+func (r *VirtualMkvRoot) reservesUsenet() bool {
+	return r.usenetReserved || r.usenet != nil
 }
 
 // Compile-time interface checks - verificano che implementiamo correttamente le interfacce
@@ -155,6 +162,13 @@ func (r *VirtualMkvRoot) Getattr(ctx context.Context, f fs.FileHandle, out *fuse
 }
 
 func (r *VirtualMkvRoot) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	if r.reservesUsenet() && name == usenetRootName {
+		if r.usenet == nil {
+			return nil, syscall.ENOENT
+		}
+		dir := &usenetDir{lib: r.usenet}
+		return dir.attach(ctx, &r.Inode, out)
+	}
 	fullPath := filepath.Join(r.sourcePath, name)
 
 	if isStubPath(fullPath) {
@@ -247,7 +261,12 @@ func (r *VirtualMkvRoot) Readdir(ctx context.Context) (fs.DirStream, syscall.Err
 	}
 
 	result := make([]fuse.DirEntry, 0, len(entries))
-	for i, e := range entries {
+	for _, e := range entries {
+		// Startup refuses collisions. Keep the reservation if a physical entry
+		// with that name appears later, without changing an open file's source.
+		if r.reservesUsenet() && e.Name() == usenetRootName {
+			continue
+		}
 		mode := uint32(syscall.S_IFREG)
 		var ino uint64
 		fullPath := filepath.Join(r.sourcePath, e.Name())
@@ -262,7 +281,12 @@ func (r *VirtualMkvRoot) Readdir(ctx context.Context) (fs.DirStream, syscall.Err
 			Name: e.Name(),
 			Mode: mode,
 			Ino:  ino,
-			Off:  uint64(i + 1),
+			Off:  uint64(len(result) + 1),
+		})
+	}
+	if r.usenet != nil {
+		result = append(result, fuse.DirEntry{
+			Name: usenetRootName, Mode: syscall.S_IFDIR, Ino: usenetDirIno(""), Off: uint64(len(result) + 1),
 		})
 	}
 

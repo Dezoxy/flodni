@@ -15,6 +15,9 @@ control GET /api/library/list - read
 control GET /api/library/file - read
 control GET /api/library/audit - read
 control POST /api/library/add - library
+control POST /api/library/nzb - library
+control POST /api/library/nzb/check - library
+control GET /api/library/nzb/status - library
 control POST /api/library/remove - library
 control POST /api/library/confirm - library
 control POST /api/library/policy - library

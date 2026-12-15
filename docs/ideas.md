@@ -7,7 +7,140 @@ the roadmap's "Ideas round (after v0.1.0)" section on 2026-11-14.
 
 ## Later product work
 
-None.
+### Usenet future improvements
+
+The [reader](deploy/usenet.md) already verifies the layout, checks every
+selected article with STAT and serves direct video or a single video in
+stored RAR volumes on demand. Playback has separate NNTP connections,
+and the scoped status route reports catalog usage and startup degradation.
+The [roadmap](roadmap.md#embedded-usenet) calls for a trial before
+automation. The proposals below describe what to measure and build next.
+
+#### Prove the whole path first
+
+1. Run isolated Docker tests with real Sonarr and Radarr instances, a
+   download bridge, Flodni and a FUSE mount. Feed synthetic Newznab and
+   Torznab responses and a local TLS news server. Keep real accounts out
+   of CI. Exercise both movie and episode imports, completed-job cleanup,
+   duplicate submissions, interrupted jobs and cold restarts.
+2. Compare bytes at the beginning, middle, end and across volume boundaries
+   for direct, RAR4 and RAR5 fixtures. Test missing and corrupt middle
+   articles separately. A missing article must prevent publication. A
+   present but corrupt payload may pass STAT and must fail verification
+   when read. Never serve a partial release as a complete import.
+3. Use the [standalone probe](deploy/usenet.md#sample-an-nzb-without-deploying)
+   with authorized posts on the intended network. Verify indexer searches
+   and provider login separately. Count eligible results, admitted posts
+   and successful plays for the same titles on each source. Track search
+   quota, bytes per play, time to import, first byte, stalls and seek time.
+4. Test Plex scans, resume, Direct Play and transcoding, including external
+   subtitles, embedded tracks, language selection and multiple audio
+   tracks. Repeat with concurrent streams and an active torrent. Rehearse
+   rollback with the existing library intact before enabling automation.
+
+#### Keep one release decision per request
+
+For a Seerr request, let Sonarr choose the episode or Radarr the movie.
+Prowlarr can sync indexers to both. The app selects a release and sends
+it to the appropriate torrent or NZB client. The bridge should expose
+the library link only after Flodni admits the release. Plex sees one
+file. Keep a combined ranking view as a dry-run diagnostic using the
+app's eligible results. A second automatic ranker could duplicate grabs
+and disagree with upgrades, blocklists and quality cutoffs.
+
+An example target order is a Hungarian release on a private tracker,
+then English from a Usenet indexer, then English on public torrents.
+The news provider supplies articles after selection. It has no search
+priority. Try the following in disposable profiles before rollout.
+
+- Keep the quality floor. Group qualities only where the operator accepts
+  either. Test custom formats for Hungarian audio (+10,000), English
+  (+1,000) and a preferred group (+100). A penalty of −10,000 for an
+  excluded language could also reject a wanted dual-audio release. Check
+  additive scores, minimum score and upgrade cutoff on each profile.
+- Try a delay profile preferring Usenet for comparable candidates and
+  indexer priorities 1, 10 and 40 respectively, lower first. Quality can
+  outrank custom format score, and protocol can outrank indexer priority.
+  These examples cannot enforce strict tiers. Keep public indexers
+  interactive-only when an automatic public grab would be unacceptable.
+- Compare automatic search, interactive search and RSS in both apps.
+  Include equal and unequal quality, a misleading language token, a
+  season pack, a rejected release and a later same-quality Hungarian
+  upgrade. Verify actual audio and one grab per request. Keep fallback
+  and retries with the app that owns the request.
+
+#### Detect losses and recover safely
+
+- Start with a report-only rotation of the existing
+  [availability check](deploy/usenet.md#availability-before-and-after-import).
+  Check linked manifests oldest first. Try one per hour with at least six
+  hours between checks of a release. Show the oldest check age so growth
+  cannot silently leave the library unchecked. Give playback priority.
+- Treat explicit missing replies separately from authentication failures,
+  quota limits, timeouts and provider outages. Back off on inconclusive
+  checks. Pause retries across the provider during a widespread failure.
+  Verify how each app handles failed jobs before allowing automatic
+  blocklisting. Exercise an outage followed by recovery without regrabs.
+- Trial replacement only after repeated misses on separate sweeps. Start
+  with two confirmations and a bounded retry budget. Have the owning app
+  find another eligible release. Admit it, sample reads and verify the
+  intended audio before switching the link. Retain the previous target
+  for rollback and active readers. Apply the same rule to upgrades.
+  Never splice different releases into one open stream.
+
+#### Reduce startup cost and buffering
+
+- Measure layout BODY requests separately from pipelined STAT time.
+  A hundred volumes can require two hundred endpoint reads before
+  publication. Measure pool contention and cancellation before tuning
+  concurrency or batching. Preserve the complete availability check.
+  Keep the queue pending while it runs. Playback should start from the
+  requested range without a fresh sweep or a whole-file download.
+- Compare the current one-article prefetch with a bounded adaptive window
+  based on bitrate, latency and available connections. Cancel speculative
+  reads on seeks and close. Retain the reserved playback capacity and
+  shared article transfers. Measure peak process memory, kernel cache,
+  wasted bytes and p95 seek latency under concurrent load.
+- Keep RAM as the baseline. If repeated starts justify SSD use, share the
+  existing disk budget and accounting with torrents. Give verified ranges
+  separate keys (manifest, file, offset) and eviction. Test a 200 GiB cap
+  with 190 GiB for torrents, 8 GiB for Usenet and 2 GiB reserved. Start
+  with heads and tails, skip bulk warming and fall back to RAM when the
+  disk is missing or full. Compare torrent evictions against the baseline.
+
+#### Expand coverage from measured rejection reasons
+
+- Recognize obfuscated names from bounded header and metadata reads.
+  Evaluate PAR2 file identification separately from repair. Reject
+  ambiguous mappings and verify signatures before naming a video.
+- Prioritize common additional RAR layouts, variable part sizes and
+  multi-file season packs by observed frequency. Map episodes and sidecars
+  independently. Require deterministic paths, random seeks, checksum
+  checks and bounded work on malformed or incomplete sets.
+- Evaluate small, bounded PAR2 repairs only if measured losses justify
+  their bandwidth and CPU cost. Keep compressed, solid and encrypted sets
+  excluded unless a design can seek safely without full extraction or
+  retaining passwords. Test decoder edge cases and native library builds
+  on each supported architecture.
+
+#### Make capacity and provider health visible
+
+- Show source, last check, reason for failure, active reads and a manual
+  recheck in the control panel. Export aggregate metrics for Grafana by
+  source and outcome. Include connection utilization, throughput, RAM,
+  cache hits, admission time, start and seek latency, stale checks,
+  failed reads and replacement outcomes. Keep credentials, queries,
+  titles, article IDs and per-release labels out of telemetry.
+- Use the reported catalog usage and quota to guide a retirement design.
+  Preview unreferenced manifests, allow a grace period and recheck
+  library links, queued jobs and open handles before retirement. Test
+  backup and restore of links and manifests together. Recheck availability
+  after restore.
+- Compare a second indexer for search gaps and a second provider for
+  confirmed article gaps. Measure unique recoveries, retention, connection
+  limits, quotas, subscription cost and EU data handling. Try a secondary
+  provider only for the same article with independent integrity checks.
+  Keep credentials and retry budgets separate.
 
 ## Must fix
 

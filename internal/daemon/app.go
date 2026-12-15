@@ -61,6 +61,7 @@ type App struct {
 	subtitlePlanMount atomic.Pointer[subtitleMount]
 	subtitlePass      atomic.Pointer[subtitlePass]
 	cacheVolume       *warmup.AllocationGuard
+	usenet            *usenetRuntime
 }
 
 // authOn reports whether any credential is enforced: an api_token (controlToken) or a

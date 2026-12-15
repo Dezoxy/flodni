@@ -6,6 +6,7 @@ viewer = person "Viewer" "Watches films and series through the media server."
 
 mediaServer = softwareSystem "Media Server" "Plex. Scans the library and plays files for viewers." "External"
 automation = softwareSystem "Library Automation" "Scripts and services that decide which releases to add or remove." "External"
+news = softwareSystem "Usenet Provider" "Optional. Serves articles named by an uploaded NZB." "External"
 swarm = softwareSystem "BitTorrent Swarm" "Peers and trackers that hold the pieces of each torrent." "External"
 
 viewer -> mediaServer "Watches titles on" "HTTPS"
