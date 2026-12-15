@@ -74,7 +74,8 @@ func (l *Library) probeArchive(parent context.Context, volumes []record) (record
 	}
 	var next atomic.Int32
 	var workers sync.WaitGroup
-	// Reserve one of the four provider connections for playback.
+	// Bound simultaneous volume probes. The provider gates admission
+	// requests separately so playback retains a slot at any pool size.
 	for range min(3, len(volumes)-1) {
 		workers.Go(func() {
 			for ctx.Err() == nil {

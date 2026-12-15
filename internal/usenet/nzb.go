@@ -46,13 +46,7 @@ func postedName(subject string) (string, error) {
 	} else if len(parts) != 1 {
 		return "", ErrInvalidNZB
 	}
-	if archiveVolume.MatchString(strings.TrimSpace(name)) {
-		if !safeFlatName(name) {
-			return "", ErrInvalidNZB
-		}
-		return name, nil
-	}
-	return checkVideoName(name)
+	return name, nil
 }
 
 func safeFlatName(name string) bool {
@@ -123,7 +117,7 @@ func parseNZB(data []byte) ([]record, error) {
 	}
 	d := xml.NewDecoder(bytes.NewReader(data))
 	var records []record
-	var archive bool
+	var archive, passwordTag, otherFile bool
 	var stack []string
 	var name string
 	var ids map[int]string
@@ -158,7 +152,11 @@ func parseNZB(data []byte) ([]record, error) {
 			case "nzb", "nzb/head", "nzb/file/groups", "nzb/file/groups/group", "nzb/file/segments":
 			case "nzb/head/meta":
 				if strings.EqualFold(strings.TrimSpace(attrs["type"]), "password") {
-					return nil, ErrUnsupported
+					if passwordTag {
+						return nil, ErrUnsupported
+					}
+					// Keep only the need for extra proof, never the tag's value.
+					passwordTag = true
 				}
 			case "nzb/file":
 				files++
@@ -166,9 +164,23 @@ func parseNZB(data []byte) ([]record, error) {
 				if files > maxFiles || subject == "" {
 					return nil, ErrInvalidNZB
 				}
-				name, err = postedName(subject)
+				posted, err := postedName(subject)
 				if err != nil {
 					return nil, err
+				}
+				name = posted
+				if archiveVolume.MatchString(strings.TrimSpace(posted)) {
+					if !safeFlatName(posted) {
+						return nil, ErrInvalidNZB
+					}
+				} else {
+					name, err = checkVideoName(posted)
+					if err != nil {
+						return nil, err
+					}
+					if name == "" && (!safeFlatName(posted) || !strings.EqualFold(path.Ext(posted), ".par2")) {
+						otherFile = true
+					}
 				}
 				ids = make(map[int]string)
 			case "nzb/file/segments/segment":
@@ -244,6 +256,12 @@ func parseNZB(data []byte) ([]record, error) {
 	}
 	if len(records) == 0 {
 		return nil, ErrUnsupported
+	}
+	if passwordTag {
+		if archive || len(records) != 1 || otherFile {
+			return nil, ErrUnsupported
+		}
+		records[0].verifyPlain = true
 	}
 	if archive {
 		return orderedRAR(records)

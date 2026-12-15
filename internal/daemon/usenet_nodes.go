@@ -90,7 +90,7 @@ func (d *usenetDir) Readdir(context.Context) (fs.DirStream, syscall.Errno) {
 // go-fuse defaults to successful removals. Reserve the synthetic directory
 // while preserving the bridge's existing behavior for other root entries.
 func (r *VirtualMkvRoot) Rmdir(_ context.Context, name string) syscall.Errno {
-	if r.usenet != nil && name == usenetRootName {
+	if r.reservesUsenet() && name == usenetRootName {
 		return syscall.EROFS
 	}
 	return 0

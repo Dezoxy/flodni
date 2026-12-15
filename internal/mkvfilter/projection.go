@@ -133,7 +133,7 @@ func PlanWithOptions(r io.ReaderAt, size int64, opts PlanOptions) (*Projection, 
 		return nil, err
 	}
 	if unsigned(magic[:]) != idEBML {
-		return planMP4(r, size, magic)
+		return planMP4(r, size, magic, false)
 	}
 	p := planner{
 		reader:              r,

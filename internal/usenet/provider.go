@@ -1,6 +1,7 @@
 package usenet
 
 import (
+	"container/list"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -15,8 +16,11 @@ import (
 )
 
 const (
-	MaxArticleBytes     = 4 << 20
-	providerConnections = 4
+	MaxArticleBytes            = 4 << 20
+	DefaultProviderConnections = 4
+	minProviderConnections     = 2
+	maxProviderConnections     = 8
+	statPipelineDepth          = 16
 )
 
 // Article describes one verified yEnc span. Data is shared and read-only.
@@ -28,17 +32,21 @@ type Article struct {
 	Part, Total int
 }
 
-// Provider owns a lazy NNTP pool and a small FIFO of decoded articles.
+// Provider owns separate lazy NNTP pools and a small FIFO of decoded articles.
 // Adjacent FUSE reads often need different slices of the same article.
 type Provider struct {
-	client     *nntppool.Client
-	lifetime   context.Context
-	stop       context.CancelFunc
-	background sync.WaitGroup
+	playback    *nntppool.Client
+	maintenance *nntppool.Client
+	lifetime    context.Context
+	stop        context.CancelFunc
+	background  sync.WaitGroup
 
+	connections int
 	mu          sync.Mutex
 	active      map[string]bool
 	changed     chan struct{}
+	waiting     list.List
+	nonPlayback int
 	prefetching bool
 	cache       [8]cachedArticle
 	next        int
@@ -51,10 +59,19 @@ type cachedArticle struct {
 
 // NewProvider prepares a TLS-only provider without contacting it.
 func NewProvider(ctx context.Context, address, username, password string) (*Provider, error) {
-	return newProvider(ctx, address, username, password, nil)
+	return NewProviderWithConnections(ctx, address, username, password, DefaultProviderConnections)
 }
 
-func newProvider(ctx context.Context, address, username, password string, roots *x509.CertPool) (*Provider, error) {
+// NewProviderWithConnections requires 2–8 provider connections. Playback
+// has a separate share of the total so maintenance cannot occupy its sockets.
+func NewProviderWithConnections(ctx context.Context, address, username, password string, connections int) (*Provider, error) {
+	return newProvider(ctx, address, username, password, connections, nil)
+}
+
+func newProvider(ctx context.Context, address, username, password string, connections int, roots *x509.CertPool) (*Provider, error) {
+	if connections < minProviderConnections || connections > maxProviderConnections {
+		return nil, errors.New("NNTP connections must be between 2 and 8")
+	}
 	host, port, err := net.SplitHostPort(address)
 	n, portErr := strconv.ParseUint(port, 10, 16)
 	if err != nil || portErr != nil || n == 0 || host == "" || strings.ContainsAny(host, " \t\r\n\x00/@?#") {
@@ -66,24 +83,34 @@ func newProvider(ctx context.Context, address, username, password string, roots 
 		}
 	}
 	lifetime, stop := context.WithCancel(ctx)
-	client, err := nntppool.NewClient(lifetime, []nntppool.Provider{{
-		Name:         "usenet",
-		Host:         address,
-		Auth:         nntppool.Auth{Username: username, Password: password},
-		TLSConfig:    &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, RootCAs: roots},
-		Connections:  providerConnections,
-		StatInflight: 16, // Pipeline availability checks without increasing BODY concurrency.
-		IdleTimeout:  time.Minute,
-		SkipPing:     true,
-	}})
+	base := nntppool.Provider{
+		Name:        "usenet",
+		Host:        address,
+		Auth:        nntppool.Auth{Username: username, Password: password},
+		TLSConfig:   &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, RootCAs: roots},
+		IdleTimeout: time.Minute,
+		SkipPing:    true,
+	}
+	p := &Provider{
+		lifetime: lifetime, stop: stop, connections: connections,
+		active: make(map[string]bool), changed: make(chan struct{}),
+	}
+	base.Connections = p.playbackSlots()
+	playback, err := nntppool.NewClient(lifetime, []nntppool.Provider{base})
 	if err != nil {
 		stop()
-		return nil, errors.New("creating NNTP pool failed")
+		return nil, errors.New("creating NNTP playback pool failed")
 	}
-	return &Provider{
-		client: client, lifetime: lifetime, stop: stop,
-		active: make(map[string]bool), changed: make(chan struct{}),
-	}, nil
+	base.Connections = p.maintenanceSlots()
+	base.StatInflight = statPipelineDepth
+	maintenance, err := nntppool.NewClient(lifetime, []nntppool.Provider{base})
+	if err != nil {
+		stop()
+		_ = playback.Close() // The initialization error is the one to report.
+		return nil, errors.New("creating NNTP maintenance pool failed")
+	}
+	p.playback, p.maintenance = playback, maintenance
+	return p, nil
 }
 
 func (p *Provider) Close() error {
@@ -92,8 +119,12 @@ func (p *Provider) Close() error {
 	p.stop()
 	p.mu.Unlock()
 	p.background.Wait()
-	return p.client.Close()
+	return errors.Join(p.playback.Close(), p.maintenance.Close())
 }
+
+func (p *Provider) playbackSlots() int { return (p.connections + 1) / 2 }
+
+func (p *Provider) maintenanceSlots() int { return p.connections / 2 }
 
 // BODY commands interpolate the bare ID inside angle brackets. The RFC 5536
 // size limit includes those two brackets.
@@ -127,10 +158,12 @@ func (p *Provider) Prefetch(id string) {
 		return
 	}
 	defer p.mu.Unlock()
-	if p.lifetime.Err() != nil || p.prefetching || len(p.active) >= providerConnections || p.active[id] || p.cached(id).Data != nil {
+	if p.lifetime.Err() != nil || p.prefetching || p.waiting.Len() != 0 ||
+		p.nonPlayback >= p.maintenanceSlots() || p.active[id] || p.cached(id).Data != nil {
 		return
 	}
 	p.active[id], p.prefetching = true, true
+	p.nonPlayback++
 	p.background.Go(func() {
 		ctx, cancel := context.WithTimeout(p.lifetime, 3*time.Second)
 		defer cancel()
@@ -138,63 +171,46 @@ func (p *Provider) Prefetch(id string) {
 	})
 }
 
+// Fetch reads an article for admission.
 func (p *Provider) Fetch(ctx context.Context, id string) (Article, error) {
+	return p.fetch(ctx, id, nntppool.LaneNormal)
+}
+
+// FetchPlayback gives a demand read priority at the slot gate and the wire queue.
+func (p *Provider) FetchPlayback(ctx context.Context, id string) (Article, error) {
+	return p.fetch(ctx, id, nntppool.LanePriority)
+}
+
+func (p *Provider) fetch(ctx context.Context, id string, lane nntppool.Lane) (Article, error) {
 	if !validMessageID(id) {
 		return Article{}, errors.New("invalid NNTP message ID")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	for {
-		if err := ctx.Err(); err != nil {
-			return Article{}, err
-		}
-		p.mu.Lock()
-		if err := p.lifetime.Err(); err != nil {
-			p.mu.Unlock()
-			return Article{}, err
-		}
-		if a := p.cached(id); a.Data != nil {
-			p.mu.Unlock()
-			return a, nil
-		}
-		if len(p.active) < providerConnections && !p.active[id] {
-			p.active[id] = true
-			p.mu.Unlock()
-			return p.request(ctx, id, nntppool.LaneNormal)
-		}
-		// An article or a connection may become available. Recheck both
-		// under the lock, including after a failed or cancelled prefetch.
-		changed := p.changed
-		p.mu.Unlock()
-		select {
-		case <-changed:
-		case <-ctx.Done():
-			return Article{}, ctx.Err()
-		case <-p.lifetime.Done():
-			return Article{}, p.lifetime.Err()
-		}
+	article, err := p.acquire(ctx, id, lane)
+	if err != nil || article.Data != nil {
+		return article, err
 	}
+	return p.request(ctx, id, lane)
 }
 
 func (p *Provider) request(ctx context.Context, id string, lane nntppool.Lane) (Article, error) {
-	defer func() {
-		p.mu.Lock()
-		delete(p.active, id)
-		if lane == nntppool.LaneBackground {
-			p.prefetching = false
-		}
-		close(p.changed)
-		p.changed = make(chan struct{})
-		p.mu.Unlock()
-	}()
+	defer p.release(id, lane)
+	if err := ctx.Err(); err != nil {
+		return Article{}, err
+	}
+	client := p.maintenance
+	if lane == nntppool.LanePriority {
+		client = p.playback
+	}
 	var data articleBuffer
-	body, err := p.client.Fetch(ctx, nntppool.Req{MessageID: id, Writer: &data, Lane: lane})
+	body, err := client.Fetch(ctx, nntppool.Req{MessageID: id, Writer: &data, Lane: lane})
 	if ctx.Err() != nil {
 		return Article{}, ctx.Err()
 	}
 	// Only a definitive miss makes the NZB unusable. Timeouts and
 	// unconfirmed misses must not cause a release to be blocklisted.
-	if errors.Is(err, nntppool.ErrArticleNotFound) {
+	if confirmedMissingArticle(err) {
 		return Article{}, ErrUnsupported
 	}
 	if err != nil {
@@ -221,6 +237,10 @@ func (p *Provider) request(ctx context.Context, id string, lane nntppool.Lane) (
 	p.next = (p.next + 1) % len(p.cache)
 	p.mu.Unlock()
 	return article, nil
+}
+
+func confirmedMissingArticle(err error) bool {
+	return errors.Is(err, nntppool.ErrArticleNotFound) && !errors.Is(err, nntppool.ErrArticleUnconfirmed)
 }
 
 // Stream into a limited writer instead of letting the pool allocate from

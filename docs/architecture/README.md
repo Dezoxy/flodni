@@ -44,6 +44,7 @@ ordinary files and streams their bytes on demand to a media server.
 - [0015 Prepare subtitles during steady playback](decisions/0015-prepare-subtitles-during-steady-playback.md) (accepted)
 - [0016 Prepare subtitles in parallel when idle](decisions/0016-prepare-subtitles-in-parallel.md) (accepted)
 - [0017 Embed an optional Usenet reader](decisions/0017-embed-usenet.md) (accepted)
+- [0018 Isolate Usenet startup failures](decisions/0018-isolate-usenet-startup-failures.md) (accepted)
 
 New ADR: copy [templates/adr.md](templates/adr.md) to
 `decisions/NNNN-short-title.md`. Keep this index up to date; there is

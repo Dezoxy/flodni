@@ -11,9 +11,10 @@ the roadmap's "Ideas round (after v0.1.0)" section on 2026-11-14.
 
 The [reader](deploy/usenet.md) already verifies the layout, checks every
 selected article with STAT and serves direct video or a single video in
-stored RAR volumes on demand. The [roadmap](roadmap.md#embedded-usenet)
-starts with a trial. The proposals below are ways to run that trial and
-decide what to build next. None changes the default configuration.
+stored RAR volumes on demand. Playback has separate NNTP connections,
+and the scoped status route reports catalog usage and startup degradation.
+The [roadmap](roadmap.md#embedded-usenet) calls for a trial before
+automation. The proposals below describe what to measure and build next.
 
 #### Prove the whole path first
 
@@ -97,8 +98,8 @@ priority. Try the following in disposable profiles before rollout.
   requested range without a fresh sweep or a whole-file download.
 - Compare the current one-article prefetch with a bounded adaptive window
   based on bitrate, latency and available connections. Cancel speculative
-  reads on seeks and close. Reserve capacity for foreground reads and
-  coalesce duplicate requests. Measure peak process memory, kernel cache,
+  reads on seeks and close. Retain the reserved playback capacity and
+  shared article transfers. Measure peak process memory, kernel cache,
   wasted bytes and p95 seek latency under concurrent load.
 - Keep RAM as the baseline. If repeated starts justify SSD use, share the
   existing disk budget and accounting with torrents. Give verified ranges
@@ -130,10 +131,11 @@ priority. Try the following in disposable profiles before rollout.
   cache hits, admission time, start and seek latency, stale checks,
   failed reads and replacement outcomes. Keep credentials, queries,
   titles, article IDs and per-release labels out of telemetry.
-- Report catalog usage against the 128 MiB limit. Preview unreferenced
-  manifests, allow a grace period and recheck library links, queued jobs
-  and open handles before retirement. Test backup and restore of links
-  and manifests together. Recheck availability after restore.
+- Use the reported catalog usage and quota to guide a retirement design.
+  Preview unreferenced manifests, allow a grace period and recheck
+  library links, queued jobs and open handles before retirement. Test
+  backup and restore of links and manifests together. Recheck availability
+  after restore.
 - Compare a second indexer for search gaps and a second provider for
   confirmed article gaps. Measure unique recoveries, retention, connection
   limits, quotas, subscription cost and EU data handling. Try a secondary

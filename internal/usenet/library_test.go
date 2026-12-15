@@ -249,8 +249,8 @@ func TestLibrarySeekAndRestart(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(dir, entries[0].Name()), []byte("[]"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = Open(dir, s); err == nil {
-		t.Fatal("corrupt manifest accepted")
+	if reopened, err := Open(dir, s); err != nil || len(reopened.List()) != 0 || reopened.Status().Invalid != 1 {
+		t.Fatalf("corrupt manifest should be skipped on restart: %v, %v", reopened, err)
 	}
 }
 
@@ -310,7 +310,7 @@ func TestLibraryRejectBeforePublish(t *testing.T) {
 	if _, err = l.Add(ctx, []byte(videoNZB)); !errors.Is(err, context.Canceled) {
 		t.Error(err)
 	}
-	l.used = maxCatalogBytes
+	l.used = l.limit
 	s.articles["a@example.invalid"] = articleFixture().articles["a@example.invalid"]
 	if _, err = l.Add(t.Context(), []byte(videoNZB)); !errors.Is(err, ErrCatalogFull) {
 		t.Error(err)

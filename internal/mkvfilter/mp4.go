@@ -27,10 +27,12 @@ type mp4Box struct {
 func (b mp4Box) size() int64 { return b.end - b.payload }
 
 type mp4Parser struct {
-	source    io.ReaderAt
-	boxesLeft int
-	readsLeft int
-	bytesLeft int
+	source            io.ReaderAt
+	boxesLeft         int
+	readsLeft         int
+	bytesLeft         int
+	hasVideo          bool
+	requireClearVideo bool
 }
 
 func unsupportedMP4(reason string) error {
@@ -178,12 +180,13 @@ func (p *mp4Parser) fields(parent mp4Box, required []string, optional ...string)
 	return fields, nil
 }
 
-func planMP4(r io.ReaderAt, size int64, first [4]byte) (*Projection, error) {
+func planMP4(r io.ReaderAt, size int64, first [4]byte, requireConventional bool) (*Projection, error) {
 	if size < 8 {
 		return nil, nil
 	}
 	p := mp4Parser{
 		source: r, boxesLeft: maxMP4Boxes, readsLeft: maxMP4Reads - 1, bytesLeft: maxMP4HeaderBytes - len(first),
+		requireClearVideo: requireConventional,
 	}
 	var header [8]byte
 	copy(header[:4], first[:])
@@ -205,6 +208,9 @@ func planMP4(r io.ReaderAt, size int64, first [4]byte) (*Projection, error) {
 		return nil, err
 	}
 	if !conventionalMP4Brand(string(brands[:4])) {
+		if requireConventional {
+			return nil, unsupportedMP4("nonconventional major brand")
+		}
 		for off := int64(8); off < fileType.size(); off += 4 {
 			if conventionalMP4Brand(string(brands[off : off+4])) {
 				return nil, unsupportedMP4("nonconventional major brand")
@@ -239,7 +245,11 @@ func planMP4(r io.ReaderAt, size int64, first [4]byte) (*Projection, error) {
 	if movie.kind == "" || !media {
 		return nil, unsupportedMP4("missing movie index or media")
 	}
-	return p.movie(movie)
+	projection, err := p.movie(movie)
+	if err == nil && requireConventional && !p.hasVideo {
+		return nil, unsupportedMP4("missing video track")
+	}
+	return projection, err
 }
 
 func conventionalMP4Brand(brand string) bool {

@@ -304,7 +304,7 @@ func TestUsenetKernelMount(t *testing.T) {
 	})
 
 	rec := httptest.NewRecorder()
-	newNZBHandler(lib)(rec, httptest.NewRequest(http.MethodPost, "/api/library/nzb", strings.NewReader(mountNZB)))
+	newNZBHandler(&usenetRuntime{enabled: true, library: lib})(rec, httptest.NewRequest(http.MethodPost, "/api/library/nzb", strings.NewReader(mountNZB)))
 	var reply struct {
 		Files []struct{ Path string }
 	}

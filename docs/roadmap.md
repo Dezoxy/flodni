@@ -14,11 +14,18 @@ for the trial matrix, source selection, recovery and performance ideas.
    Supports direct posts and one video across stored RAR4 or RAR5 volumes.
    Checks every selected article before admission and on explicit recheck.
    See the [operator guide](deploy/usenet.md).
-2. **Admission and playback trial.** [PLANNED] Measure unsupported layouts,
+2. **Startup isolation and playback capacity.** [IMPLEMENTED] Usenet
+   provider and catalog failures keep torrents available when the hard
+   guards pass. Healthy manifests survive a lowered admission quota, and
+   invalid entries are preserved for review. Separate NNTP pools protect
+   playback from admission and STAT contention. Scoped status and metrics
+   report local readiness and capacity. See
+   [ADR 18](architecture/decisions/0018-isolate-usenet-startup-failures.md).
+3. **Admission and playback trial.** [PLANNED] Measure unsupported layouts,
    missing articles, STAT time, start latency and random seeks. Test
    concurrent playback and restore before changing defaults.
-3. **Lifecycle and coverage.** [DESIGNED] Add reference-aware retirement
-   and capacity reporting. Use trial results to prioritize obfuscated
+4. **Lifecycle and coverage.** [DESIGNED] Add reference-aware retirement
+   and per-release diagnostics. Use trial results to prioritize obfuscated
    names and additional archive layouts. Require seekable ranges,
    bounded memory and corruption tests before accepting each format.
 

@@ -127,9 +127,14 @@ func fillAttrFromMetadata(m *vfs.Metadata, out *fuse.Attr) {
 // VirtualMkvRoot - nodo radice per file virtuali .mkv
 type VirtualMkvRoot struct {
 	fs.Inode
-	sourcePath    string
-	subtitleMount *subtitleMount // fixed for this mount's kernel page cache
-	usenet        *usenet.Library
+	sourcePath     string
+	subtitleMount  *subtitleMount // fixed for this mount's kernel page cache
+	usenet         *usenet.Library
+	usenetReserved bool
+}
+
+func (r *VirtualMkvRoot) reservesUsenet() bool {
+	return r.usenetReserved || r.usenet != nil
 }
 
 // Compile-time interface checks - verificano che implementiamo correttamente le interfacce
@@ -157,7 +162,10 @@ func (r *VirtualMkvRoot) Getattr(ctx context.Context, f fs.FileHandle, out *fuse
 }
 
 func (r *VirtualMkvRoot) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	if r.usenet != nil && name == usenetRootName {
+	if r.reservesUsenet() && name == usenetRootName {
+		if r.usenet == nil {
+			return nil, syscall.ENOENT
+		}
 		dir := &usenetDir{lib: r.usenet}
 		return dir.attach(ctx, &r.Inode, out)
 	}
@@ -256,7 +264,7 @@ func (r *VirtualMkvRoot) Readdir(ctx context.Context) (fs.DirStream, syscall.Err
 	for _, e := range entries {
 		// Startup refuses collisions. Keep the reservation if a physical entry
 		// with that name appears later, without changing an open file's source.
-		if r.usenet != nil && e.Name() == usenetRootName {
+		if r.reservesUsenet() && e.Name() == usenetRootName {
 			continue
 		}
 		mode := uint32(syscall.S_IFREG)

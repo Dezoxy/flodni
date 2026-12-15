@@ -326,15 +326,23 @@ func Run() {
 		os.Exit(1)
 	}
 	app.jwt = jwtVerifier
-	usenetLibrary, stopUsenet, usenetErr := startUsenet(os.Getenv("FLODNI_USENET_CONFIG"), source, GetStateDir(), auth)
+	usenetRuntime, stopUsenet, usenetErr := startUsenet(os.Getenv("FLODNI_USENET_CONFIG"), source, GetStateDir(), auth)
 	if usenetErr != nil {
 		logger.Error("[Usenet] refusing to start: " + usenetErr.Error())
 		fmt.Fprintln(os.Stderr, "refusing to start: "+usenetErr.Error())
 		os.Exit(1)
 	}
 	defer stopUsenet()
-	if usenetLibrary != nil {
-		logger.Info("[Usenet] embedded provider enabled")
+	app.usenet = usenetRuntime
+	if status := usenetRuntime.status(); status.Degraded {
+		logger.Warn("[Usenet] degraded", "reason", status.Reason, "detail", usenetRuntime.detail,
+			"ready", status.Ready, "releases", status.Catalog.Releases,
+			"invalid", status.Catalog.Invalid, "unloaded", status.Catalog.Unloaded,
+			"remnants", status.Catalog.Remnants, "used_bytes", status.Catalog.UsedBytes,
+			"limit_bytes", status.Catalog.LimitBytes)
+	} else if status.Ready {
+		logger.Info("[Usenet] embedded provider enabled", "connections", status.Connections,
+			"releases", status.Catalog.Releases, "limit_bytes", status.Catalog.LimitBytes)
 	}
 	app.cacheVolume = warmup.OpenAllocationGuard(gc().WarmupDir, gc().CacheVolumeQuotaGiB)
 	if app.cacheVolume != nil {
@@ -819,8 +827,9 @@ func Run() {
 		startWarmNext(libMgr)
 		libHandler := library.NewHandler(libMgr)
 		ctl.LibraryAdd = libHandler.Add
-		ctl.LibraryNZB = newNZBHandler(usenetLibrary)
-		ctl.LibraryNZBCheck = newNZBCheckHandler(usenetLibrary)
+		ctl.LibraryNZB = newNZBHandler(usenetRuntime)
+		ctl.LibraryNZBCheck = newNZBCheckHandler(usenetRuntime)
+		ctl.LibraryNZBStatus = usenetRuntime.handleStatus
 		ctl.LibraryRemove = libHandler.Remove
 		ctl.LibraryList = libHandler.List
 		ctl.LibraryInspect = libHandler.Inspect
@@ -865,9 +874,10 @@ func Run() {
 		IdleTimeout:       120 * time.Second,
 	}
 	rootData := &VirtualMkvRoot{
-		sourcePath:    source,
-		subtitleMount: newConfiguredSubtitleMount(gc(), backgroundStopChan),
-		usenet:        usenetLibrary,
+		sourcePath:     source,
+		subtitleMount:  newConfiguredSubtitleMount(gc(), backgroundStopChan),
+		usenet:         usenetRuntime.library,
+		usenetReserved: usenetRuntime.enabled,
 	}
 	defer stopSubtitleMount(rootData.subtitleMount)
 	app.subtitlePlanMount.Store(rootData.subtitleMount)

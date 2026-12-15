@@ -42,41 +42,69 @@ func outsideUsenetSource(source, target string) bool {
 	return rootErr == nil && pathErr == nil && outside(root, path)
 }
 
+type usenetProviderConfig struct {
+	Address, Username, Password string
+	Connections                 int
+	CatalogQuotaBytes           int64
+}
+
 // Provider credentials stay outside the panel's readable, writable config.
 // As with the API tokens, read them only at startup and never log file data.
-func loadUsenetProvider(path string) (*usenet.Provider, error) {
+func loadUsenetProviderConfig(path string) (usenetProviderConfig, error) {
 	const limit = 16 << 10
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, errors.New("cannot open FLODNI_USENET_CONFIG")
+		return usenetProviderConfig{}, errors.New("cannot open FLODNI_USENET_CONFIG")
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-		return nil, errors.New("FLODNI_USENET_CONFIG must be a regular file accessible only by its owner")
+		return usenetProviderConfig{}, errors.New("FLODNI_USENET_CONFIG must be a regular file accessible only by its owner")
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil || len(data) > limit {
-		return nil, errors.New("cannot read FLODNI_USENET_CONFIG within 16 KiB")
+		return usenetProviderConfig{}, errors.New("cannot read FLODNI_USENET_CONFIG within 16 KiB")
 	}
 	var cfg struct {
-		Address  string `json:"address"`
-		Username string `json:"username"`
-		Password string `json:"password"`
+		Address           string          `json:"address"`
+		Username          string          `json:"username"`
+		Password          string          `json:"password"`
+		Connections       json.RawMessage `json:"connections"`
+		CatalogQuotaBytes json.RawMessage `json:"catalog_quota_bytes"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&cfg) != nil || dec.Decode(new(any)) != io.EOF {
-		return nil, errors.New("invalid FLODNI_USENET_CONFIG JSON, expected address, username and password")
+		return usenetProviderConfig{}, errors.New("invalid FLODNI_USENET_CONFIG JSON")
 	}
-	return usenet.NewProvider(context.Background(), cfg.Address, cfg.Username, cfg.Password)
+	result := usenetProviderConfig{
+		Address: cfg.Address, Username: cfg.Username, Password: cfg.Password,
+		Connections: usenet.DefaultProviderConnections, CatalogQuotaBytes: usenet.DefaultCatalogQuotaBytes,
+	}
+	if cfg.Connections != nil {
+		var count int
+		if err := json.Unmarshal(cfg.Connections, &count); err != nil || count < 2 || count > 8 {
+			return usenetProviderConfig{}, errors.New("NNTP connections must be between 2 and 8")
+		}
+		result.Connections = count
+	}
+	if cfg.CatalogQuotaBytes != nil {
+		var quota int64
+		if err := json.Unmarshal(cfg.CatalogQuotaBytes, &quota); err != nil || quota <= 0 || quota > usenet.MaxCatalogQuotaBytes {
+			return usenetProviderConfig{}, errors.New("Usenet catalog quota outside allowed range")
+		}
+		result.CatalogQuotaBytes = quota
+	}
+	return result, nil
 }
 
 // auth is the same immutable store used by the control gate. A panel
 // configuration update cannot change the gate or enable an open NZB upload.
-func startUsenet(path, source, state string, auth *apiauth.Tokens) (*usenet.Library, func(), error) {
+func startUsenet(path, source, state string, auth *apiauth.Tokens) (*usenetRuntime, func(), error) {
+	result := &usenetRuntime{enabled: path != ""}
+	noop := func() {}
 	if path == "" {
-		return nil, func() {}, nil
+		return result, noop, nil
 	}
 	if auth.Mode() != apiauth.ModeScoped && auth.Mode() != apiauth.ModeLegacyToken {
 		return nil, nil, errors.New("Usenet requires control API authentication")
@@ -85,29 +113,41 @@ func startUsenet(path, source, state string, auth *apiauth.Tokens) (*usenet.Libr
 		return nil, nil, errors.New("cannot reserve usenet under the mount, check the source directory for a conflicting entry")
 	}
 	dir := filepath.Join(state, "usenet")
-	if !outsideUsenetSource(source, path) || !outsideUsenetSource(source, dir) {
+	if !filepath.IsAbs(path) || !outsideUsenetSource(source, path) || !outsideUsenetSource(source, dir) {
 		return nil, nil, errors.New("FLODNI_USENET_CONFIG and the Usenet catalog must be outside the source directory")
 	}
-	provider, err := loadUsenetProvider(path)
+	result.catalogQuota = usenet.DefaultCatalogQuotaBytes
+	cfg, err := loadUsenetProviderConfig(path)
 	if err != nil {
-		return nil, nil, err
+		result.reason = "provider_config_invalid"
+		result.detail = err.Error() // The loader returns only fixed diagnostics without file data.
+		return result, noop, nil
+	}
+	result.catalogQuota, result.connections = cfg.CatalogQuotaBytes, cfg.Connections
+	provider, err := usenet.NewProviderWithConnections(context.Background(), cfg.Address, cfg.Username, cfg.Password, cfg.Connections)
+	if err != nil {
+		result.reason = "provider_config_invalid"
+		result.detail = "cannot initialize the configured NNTP provider"
+		return result, noop, nil
 	}
 	stop := sync.OnceFunc(func() {
 		if err := provider.Close(); err != nil {
 			logger.Warn("[Usenet] failed to close provider")
 		}
 	})
-	lib, err := usenet.Open(dir, provider)
+	lib, err := usenet.OpenWithQuota(dir, provider, cfg.CatalogQuotaBytes)
 	if err != nil {
 		stop()
-		return nil, nil, errors.New("cannot open Usenet manifests in the state directory")
+		result.reason = "catalog_unavailable"
+		return result, noop, nil
 	}
-	return lib, stop, nil
+	result.library = lib
+	return result, stop, nil
 }
 
 // Only the selected NZB is accepted. No search terms, provider settings,
 // remote URLs or filesystem paths are taken from the caller.
-func newNZBHandler(lib *usenet.Library) http.HandlerFunc {
+func newNZBHandler(runtime *usenetRuntime) http.HandlerFunc {
 	var importing sync.Mutex
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -116,8 +156,8 @@ func newNZBHandler(lib *usenet.Library) http.HandlerFunc {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if lib == nil {
-			http.Error(w, "Usenet disabled", http.StatusNotFound)
+		if runtime == nil || runtime.library == nil {
+			runtime.writeUnavailable(w)
 			return
 		}
 		// Cap memory across uploads and keep probes from crowding out playback.
@@ -139,13 +179,15 @@ func newNZBHandler(lib *usenet.Library) http.HandlerFunc {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), usenet.AdmissionTimeout)
 		defer cancel()
-		release, err := lib.Add(ctx, data)
+		release, err := runtime.library.Add(ctx, data)
 		if err != nil {
 			switch {
 			case errors.Is(err, usenet.ErrInvalidNZB):
 				http.Error(w, "invalid NZB", http.StatusBadRequest)
 			case errors.Is(err, usenet.ErrUnsupported):
 				http.Error(w, "unsupported NZB", http.StatusUnprocessableEntity)
+			case errors.Is(err, usenet.ErrManifestConflict):
+				http.Error(w, "NZB manifest already exists on disk", http.StatusConflict)
 			case errors.Is(err, usenet.ErrCatalogFull), errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
 				http.Error(w, "NZB storage full", http.StatusInsufficientStorage)
 			case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded):
@@ -194,7 +236,7 @@ func nzbCheckID(body io.Reader) string {
 
 // A recheck uses the stored selection and only reports availability. Its
 // concurrency limit is independent of uploads and ordinary playback.
-func newNZBCheckHandler(lib *usenet.Library) http.HandlerFunc {
+func newNZBCheckHandler(runtime *usenetRuntime) http.HandlerFunc {
 	var checking sync.Mutex
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -203,8 +245,8 @@ func newNZBCheckHandler(lib *usenet.Library) http.HandlerFunc {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if lib == nil {
-			http.Error(w, "Usenet disabled", http.StatusNotFound)
+		if runtime == nil || runtime.library == nil {
+			runtime.writeUnavailable(w)
 			return
 		}
 		id := nzbCheckID(http.MaxBytesReader(w, r.Body, 1024))
@@ -212,7 +254,7 @@ func newNZBCheckHandler(lib *usenet.Library) http.HandlerFunc {
 			http.Error(w, "invalid NZB check request", http.StatusBadRequest)
 			return
 		}
-		if lib.Get(id) == nil {
+		if runtime.library.Get(id) == nil {
 			http.Error(w, "unknown release", http.StatusNotFound)
 			return
 		}
@@ -224,7 +266,7 @@ func newNZBCheckHandler(lib *usenet.Library) http.HandlerFunc {
 		defer checking.Unlock()
 		ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 		defer cancel()
-		err := lib.Recheck(ctx, id)
+		err := runtime.library.Recheck(ctx, id)
 		switch {
 		case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded):
 			http.Error(w, "NZB check timed out", http.StatusGatewayTimeout)

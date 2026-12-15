@@ -8,18 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
-
-	"flodni/internal/atomicfile"
 )
 
-const maxCatalogBytes = 128 << 20
-
 var ErrCatalogFull = errors.New("Usenet catalog full")
+var ErrManifestConflict = errors.New("Usenet manifest already exists on disk")
 
 type Fetcher interface {
 	Fetch(context.Context, string) (Article, error)
@@ -48,6 +43,8 @@ type record struct {
 	Stride int64    `json:"stride,omitempty"`
 	IDs    []string `json:"ids,omitempty"`
 	Spans  []span   `json:"spans,omitempty"`
+
+	verifyPlain bool // Admission only. It is never serialized.
 }
 
 // A direct post is a single span containing the entire file. Persist spans
@@ -60,53 +57,22 @@ func (r record) mediaSpans() []span {
 }
 
 type Library struct {
-	dir      string
-	source   Fetcher
-	mu       sync.RWMutex
-	releases map[string]*Release
-	used     int64
+	dir        string
+	dirInfo    os.FileInfo
+	source     Fetcher
+	mu         sync.RWMutex
+	releases   map[string]*Release
+	used       int64
+	limit      int64
+	invalid    int64
+	unloaded   int64
+	remnants   int64
+	usageKnown bool
 }
 
 func manifestID(data []byte) string {
 	digest := sha256.Sum256(data)
 	return hex.EncodeToString(digest[:])
-}
-
-func Open(dir string, source Fetcher) (*Library, error) {
-	if source == nil {
-		return nil, errors.New("missing Usenet source")
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, fmt.Errorf("create manifest directory: %w", err)
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, fmt.Errorf("list manifests: %w", err)
-	}
-	l := &Library{dir: dir, source: source, releases: make(map[string]*Release)}
-	for _, entry := range entries {
-		id, ok := strings.CutSuffix(entry.Name(), ".json")
-		if !ok {
-			continue
-		}
-		st, err := entry.Info()
-		if err != nil {
-			return nil, fmt.Errorf("stat manifest: %w", err)
-		}
-		if !st.Mode().IsRegular() || st.Size() > MaxNZBBytes || st.Size() > maxCatalogBytes-l.used {
-			return nil, errors.New("invalid or oversized manifest")
-		}
-		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			return nil, fmt.Errorf("read manifest: %w", err)
-		}
-		var records []record
-		if manifestID(data) != id || json.Unmarshal(data, &records) != nil || !validRecords(records) {
-			return nil, errors.New("invalid Usenet manifest")
-		}
-		l.publish(id, mediaFiles(records), len(data))
-	}
-	return l, nil
 }
 
 func validRecords(records []record) bool {
@@ -153,10 +119,9 @@ func mediaFiles(records []record) []*File {
 	return files
 }
 
-func (l *Library) publish(id string, files []*File, n int) *Release {
+func (l *Library) publish(id string, files []*File) *Release {
 	rel := &Release{ID: id, Files: files}
 	l.releases[id] = rel
-	l.used += int64(n)
 	return rel
 }
 
@@ -246,11 +211,12 @@ func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
 	if prev := l.releases[id]; prev != nil {
 		return prev, nil
 	}
-	if int64(len(data)) > maxCatalogBytes-l.used {
+	if !l.usageKnown || int64(len(data)) > l.limit-l.used {
 		return nil, ErrCatalogFull
 	}
-	if err := atomicfile.WriteFile(filepath.Join(l.dir, id+".json"), data, 0600); err != nil {
+	if err := l.writeManifest(id+".json", data); err != nil {
 		return nil, fmt.Errorf("save manifest: %w", err)
 	}
-	return l.publish(id, files, len(data)), nil
+	l.used += int64(len(data))
+	return l.publish(id, files), nil
 }

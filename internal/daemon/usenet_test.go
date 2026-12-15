@@ -30,9 +30,9 @@ func TestUsenetStartup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lib, stop, err := startUsenet("", source, state, nil)
-	if err != nil || lib != nil {
-		t.Fatalf("disabled: lib=%v err=%v", lib, err)
+	runtime, stop, err := startUsenet("", source, state, nil)
+	if err != nil || runtime.status() != (usenetStatus{}) {
+		t.Fatalf("disabled: runtime=%v err=%v", runtime, err)
 	}
 	stop()
 	if entries, err := os.ReadDir(state); err != nil || len(entries) != 0 {
@@ -49,10 +49,27 @@ func TestUsenetStartup(t *testing.T) {
 			t.Fatal("startup error leaked config")
 		}
 	}
-	refuse(auth) // missing file
-	for _, content := range []string{"{", valid + valid, `{"fixture":true}`, "{}", strings.Repeat(" ", 16<<10) + valid} {
+	degrade := func() {
+		t.Helper()
+		result, closeFn, err := startUsenet(path, source, state, auth)
+		if err != nil {
+			t.Fatalf("disabled the whole daemon: %v", err)
+		}
+		defer closeFn()
+		if status := result.status(); !status.Enabled || status.Ready || !status.Degraded || status.Reason != "provider_config_invalid" {
+			t.Fatalf("startup status: %+v", status)
+		}
+	}
+	degrade() // missing file
+	for _, content := range []string{
+		"{", valid + valid, `{"fixture":true}`, "{}", strings.Repeat(" ", 16<<10) + valid,
+		strings.Replace(valid, "}", `,"connections":1}`, 1),
+		strings.Replace(valid, "}", `,"connections":null}`, 1),
+		strings.Replace(valid, "}", `,"catalog_quota_bytes":0}`, 1),
+		strings.Replace(valid, "}", `,"catalog_quota_bytes":536870913}`, 1),
+	} {
 		set(content)
-		refuse(auth)
+		degrade()
 	}
 	set(valid)
 	if _, _, err := startUsenet(path, filepath.Dir(path), state, auth); err == nil {
@@ -62,7 +79,7 @@ func TestUsenetStartup(t *testing.T) {
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	refuse(auth)
+	degrade()
 	if err := os.Chmod(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -86,9 +103,9 @@ func TestUsenetStartup(t *testing.T) {
 		t.Fatalf("startup wrote into the source directory: %v, %v", entries, err)
 	}
 	state = filepath.Join(state, "STATE") // normal first run
-	lib, stop, err = startUsenet(path, source, state, auth)
-	if err != nil || lib == nil {
-		t.Fatalf("enabled: lib=%v err=%v", lib, err)
+	runtime, stop, err = startUsenet(path, source, state, auth)
+	if err != nil || !runtime.status().Ready || runtime.status().Connections != usenet.DefaultProviderConnections {
+		t.Fatalf("enabled: runtime=%v err=%v", runtime, err)
 	}
 	stop()
 	if _, err := os.Stat(filepath.Join(state, "usenet")); err != nil {
@@ -98,6 +115,61 @@ func TestUsenetStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	refuse(auth)
+}
+
+func TestUsenetCatalogFailureAndStatus(t *testing.T) {
+	source, state := t.TempDir(), t.TempDir()
+	path := filepath.Join(t.TempDir(), "provider.json")
+	const config = `{"address":"127.0.0.1:1","username":"fixture","password":"fixture","connections":2,"catalog_quota_bytes":450}`
+	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	catalog := filepath.Join(state, "usenet")
+	if err := os.WriteFile(catalog, []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := apiauth.Load(apiauth.LoadOptions{APIToken: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func() *usenetRuntime {
+		t.Helper()
+		u, stop, err := startUsenet(path, source, state, auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(stop)
+		return u
+	}
+	u := start()
+	rec := httptest.NewRecorder()
+	u.handleStatus(rec, httptest.NewRequest(http.MethodGet, "/api/library/nzb/status", nil))
+	var status usenetStatus
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" ||
+		json.Unmarshal(rec.Body.Bytes(), &status) != nil || strings.Contains(rec.Body.String(), "fixture") ||
+		strings.Contains(rec.Body.String(), "127.0.0.1") {
+		t.Fatalf("unsafe or unavailable status: %d %q", rec.Code, rec.Body.String())
+	}
+	if !status.Enabled || status.Ready || !status.Degraded || status.Reason != "catalog_unavailable" ||
+		status.Connections != 2 || status.Catalog.LimitBytes != 450 {
+		t.Fatalf("catalog status: %+v", status)
+	}
+	for _, handler := range []http.HandlerFunc{newNZBHandler(u), newNZBCheckHandler(u)} {
+		rec = httptest.NewRecorder()
+		handler(rec, httptest.NewRequest(http.MethodPost, "/", nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("unavailable catalog route returned %d", rec.Code)
+		}
+	}
+	if err := os.Remove(catalog); err != nil {
+		t.Fatal(err)
+	}
+	status = start().status()
+	// Startup is independent of the actual provider's reachability.
+	if !status.Ready || status.Degraded || status.Connections != 2 || status.Catalog.LimitBytes != 450 ||
+		!status.Catalog.UsageKnown {
+		t.Fatalf("restored catalog status: %+v", status)
+	}
 }
 
 type nzbFetch func(context.Context, string) (usenet.Article, error)
@@ -142,7 +214,7 @@ func TestUsenetUpload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler = newNZBHandler(lib)
+	handler = newNZBHandler(&usenetRuntime{enabled: true, library: lib})
 	call(handler, "GET", nzb, 405)
 	call(handler, "POST", "https://example.org", 400)
 	call(handler, "POST", strings.Repeat("x", usenet.MaxNZBBytes+1), 413)
@@ -193,7 +265,7 @@ func TestUsenetCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := `{"id":"` + release.ID + `"}`
-	check := newNZBCheckHandler(lib)
+	check := newNZBCheckHandler(&usenetRuntime{enabled: true, library: lib})
 	call := func(handler http.HandlerFunc, method, data string, want int) *httptest.ResponseRecorder {
 		t.Helper()
 		rec := httptest.NewRecorder()
@@ -252,7 +324,7 @@ func TestUsenetCheck(t *testing.T) {
 	source.check = func(context.Context) error {
 		source.check = nil // let the upload's own availability check succeed
 		rec := httptest.NewRecorder()
-		newNZBHandler(lib)(rec, httptest.NewRequest("POST", "/api/library/nzb", strings.NewReader(mountNZB)))
+		newNZBHandler(&usenetRuntime{enabled: true, library: lib})(rec, httptest.NewRequest("POST", "/api/library/nzb", strings.NewReader(mountNZB)))
 		if rec.Code != http.StatusCreated {
 			t.Errorf("recheck blocked upload: %d", rec.Code)
 		}

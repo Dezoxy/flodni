@@ -33,9 +33,12 @@ The optional [Usenet reader](../decisions/0017-embed-usenet.md) accepts
 authenticated NZB uploads. It probes file and volume endpoints, checks
 every selected article with NNTP STAT and saves a manifest. For stored
 RAR volumes the manifest maps logical video offsets to payload ranges.
-Reads below `usenet/` fetch and verify yEnc articles over TLS. Sequential
-reads can prefetch one article into the same bounded RAM cache.
-A scoped availability recheck uses the saved IDs without fetching bodies.
+Reads below `usenet/` fetch and verify yEnc articles over TLS using a
+separate playback pool. Admission, availability rechecks and prefetch
+use a maintenance pool. Rechecks use the saved IDs without fetching
+bodies. [Usenet startup isolation](../decisions/0018-isolate-usenet-startup-failures.md)
+keeps torrents available when the provider configuration or catalog is
+unusable. A scoped route reports local readiness and catalog usage.
 
 For torrents, a read enters through the virtual filesystem. Head and index
 bytes come from the on-disk index cache. The torrent engine gets the rest

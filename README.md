@@ -8,7 +8,9 @@ One Go binary runs the torrent engine, FUSE filesystem and control API.
 The optional [embedded Usenet reader](docs/deploy/usenet.md) presents direct
 video posts and supported split RAR videos under `usenet/` on the same
 mount. It requires authentication and checks article availability before
-publishing links. Playback uses a small RAM cache.
+publishing links. Playback uses a small RAM cache and its own provider
+connections. Local Usenet configuration or catalog failures leave torrent
+service available when the authentication and path checks pass.
 Release selection stays with external automation.
 
 ## Status
@@ -28,6 +30,7 @@ and no support.
 | Document | What it holds |
 |---|---|
 | [docs/roadmap.md](docs/roadmap.md) | What is planned, in order, and what is done. |
+| [docs/deploy/usenet.md](docs/deploy/usenet.md) | Usenet configuration, scoped routes, status and recovery. |
 | [docs/ideas.md](docs/ideas.md) | What could be improved, not yet planned. |
 | [docs/architecture/README.md](docs/architecture/README.md) | The C4 model, its views and the decisions. |
 | [README.upstream.md](README.upstream.md) | Tiramisu's user guide as inherited: install, configuration, API. |
@@ -582,7 +585,7 @@ also holds `read`).
 | `webhook` | The two play webhooks (`POST`), the only routes that take `?token=`. |
 | `metrics` | `GET /metrics*` on the control port. |
 | `read` | Health detail, the startup report, sessions, the library list, file, audit and file-action previews. |
-| `library` | Library add, remove, confirm, inspect, release warm policy and optional NZB admission and availability checks. |
+| `library` | Library add, remove, confirm, inspect, release warm policy and Usenet admission, availability checks and status. |
 | `file_action` | Dispatch one previewed library file action. |
 | `scrape` | `POST /api/torrents/scrape` and its status. |
 | `engine` | The control port's library probe and the engine's torrent list, active and get, settings get, cache and streaming routes. `/stream` plays or reports a hash the engine already holds and never adds by link. |

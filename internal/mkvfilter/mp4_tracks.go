@@ -52,6 +52,7 @@ func (p *mp4Parser) media(box mp4Box) (mp4TrackKind, error) {
 	}
 	if track == mp4Ordinary && (kind == "vide" || kind == "soun") {
 		track = mp4AV
+		p.hasVideo = p.hasVideo || kind == "vide"
 	}
 	return track, nil
 }
@@ -115,6 +116,7 @@ func (p *mp4Parser) sampleTable(table mp4Box, handler string, references uint32)
 	if offsets.kind == "" {
 		offsets, offsetWidth = fields["co64"], 8
 	}
+	strictVideo := p.requireClearVideo && handler == "vide"
 	for _, spec := range []struct {
 		box   mp4Box
 		width uint64
@@ -126,11 +128,14 @@ func (p *mp4Parser) sampleTable(table mp4Box, handler string, references uint32)
 		if uint64(spec.box.size()-8) != uint64(count)*spec.width {
 			return mp4Ordinary, unsupportedMP4("sample table count mismatch")
 		}
+		if strictVideo && count == 0 {
+			return mp4Ordinary, unsupportedMP4("empty video sample or chunk table")
+		}
 	}
 	if sizes.kind == "" {
 		sizes = fields["stz2"]
 	}
-	if err := p.sampleSizes(sizes); err != nil {
+	if err := p.sampleSizes(sizes, strictVideo); err != nil {
 		return mp4Ordinary, err
 	}
 	for _, name := range []string{"sgpd", "sbgp"} {
@@ -147,7 +152,7 @@ func (p *mp4Parser) sampleTable(table mp4Box, handler string, references uint32)
 	return p.sampleDescriptions(fields["stsd"], handler, references)
 }
 
-func (p *mp4Parser) sampleSizes(box mp4Box) error {
+func (p *mp4Parser) sampleSizes(box mp4Box, requireSamples bool) error {
 	var header [12]byte
 	if err := p.prefix(box, header[:]); err != nil {
 		return err
@@ -157,6 +162,9 @@ func (p *mp4Parser) sampleSizes(box mp4Box) error {
 	}
 	var bytes uint64
 	count := uint64(binary.BigEndian.Uint32(header[8:]))
+	if requireSamples && count == 0 {
+		return unsupportedMP4("missing video samples")
+	}
 	if box.kind == "stz2" {
 		bits := uint64(header[7])
 		if bits != 4 && bits != 8 && bits != 16 {
@@ -192,6 +200,9 @@ func (p *mp4Parser) sampleDescriptions(box mp4Box, handler string, references ui
 			ref == 0 || ref > references {
 			return unsupportedMP4("invalid sample data reference")
 		}
+		if p.requireClearVideo && handler == "vide" && !clearVideoSampleEntry(entry) {
+			return unsupportedMP4("unrecognized clear video sample description")
+		}
 		seen++
 		switch {
 		case entry.kind == "tx3g":
@@ -213,6 +224,17 @@ func (p *mp4Parser) sampleDescriptions(box mp4Box, handler string, references ui
 		err = unsupportedMP4("sample description count mismatch")
 	}
 	return kind, err
+}
+
+func clearVideoSampleEntry(entry mp4Box) bool {
+	if entry.size() < 78 { // The fixed VisualSampleEntry fields.
+		return false
+	}
+	switch entry.kind {
+	case "avc1", "avc3", "hvc1", "hev1", "av01", "vp08", "vp09", "mp4v":
+		return true
+	}
+	return false
 }
 
 func subtitleMP4Handler(kind string) bool {

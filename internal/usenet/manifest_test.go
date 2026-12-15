@@ -63,12 +63,12 @@ func TestStoredManifestValidationOnRestart(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := storedRecord()
 			change(&r)
-			if _, err := openSaved(t, s, r); err == nil {
+			if l, err := openSaved(t, s, r); err != nil || len(l.List()) != 0 || l.Status().Invalid != 1 {
 				t.Fatal("invalid manifest accepted")
 			}
 		})
 	}
-	if _, err := openSaved(t, s, storedRecord(), record{Name: "other.mp4", Stride: 4, Size: 4, IDs: []string{"e@example.invalid"}}); err == nil {
+	if l, err := openSaved(t, s, storedRecord(), record{Name: "other.mp4", Stride: 4, Size: 4, IDs: []string{"e@example.invalid"}}); err != nil || len(l.List()) != 0 || l.Status().Invalid != 1 {
 		t.Fatal("mixed release accepted")
 	}
 	if len(s.calls) != 0 {

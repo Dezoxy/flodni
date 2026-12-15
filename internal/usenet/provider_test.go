@@ -24,6 +24,11 @@ func articleServer(t *testing.T) (string, *x509.CertPool, *atomic.Int32) {
 
 func articleServerWithGate(t *testing.T, started chan<- string, release <-chan struct{}) (string, *x509.CertPool, *atomic.Int32) {
 	t.Helper()
+	return articleServerWithGates(t, started, release, nil, nil)
+}
+
+func articleServerWithGates(t *testing.T, started chan<- string, release <-chan struct{}, statStarted chan<- struct{}, statRelease <-chan struct{}) (string, *x509.CertPool, *atomic.Int32) {
+	t.Helper()
 	cert := httptest.NewTLSServer(nil)
 	defer cert.Close()
 	roots := x509.NewCertPool()
@@ -53,8 +58,22 @@ func articleServerWithGate(t *testing.T, started chan<- string, release <-chan s
 					return
 				}
 				_, _ = fmt.Fprint(conn, "281 ok\r\n")
+				firstStat := true
 				for in.Scan() {
 					if id, ok := strings.CutPrefix(in.Text(), "STAT "); ok {
+						if firstStat && statStarted != nil {
+							firstStat = false
+							select {
+							case statStarted <- struct{}{}:
+							case <-t.Context().Done():
+								return
+							}
+							select {
+							case <-statRelease:
+							case <-t.Context().Done():
+								return
+							}
+						}
 						if id == "<missing@test>" {
 							_, _ = fmt.Fprint(conn, "430 missing\r\n")
 						} else {
@@ -114,7 +133,7 @@ func articleServerWithGate(t *testing.T, started chan<- string, release <-chan s
 
 func TestProviderFetch(t *testing.T) {
 	addr, roots, requests := articleServer(t)
-	p, err := newProvider(t.Context(), addr, "reader", "fixture", roots)
+	p, err := newProvider(t.Context(), addr, "reader", "fixture", DefaultProviderConnections, roots)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,6 +203,142 @@ func TestProviderValidation(t *testing.T) {
 	}
 }
 
+func TestProviderConnectionLimits(t *testing.T) {
+	for _, connections := range []int{0, 1, 2, DefaultProviderConnections, 8, 9} {
+		p, err := NewProviderWithConnections(t.Context(), "example.test:563", "reader", "fixture", connections)
+		if connections < 2 || connections > 8 {
+			if err == nil {
+				t.Errorf("accepted %d connections", connections)
+				_ = p.Close()
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("rejected %d connections: %v", connections, err)
+		}
+		if p.connections != connections {
+			t.Errorf("connections = %d, want %d", p.connections, connections)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestProviderPlaybackRetainsSlotDuringSlowAdmission(t *testing.T) {
+	started := make(chan string, 8)
+	replies := make(chan struct{})
+	release := sync.OnceFunc(func() { close(replies) })
+	addr, roots, requests := articleServerWithGate(t, started, replies)
+	p, err := newProvider(t.Context(), addr, "reader", "fixture", 2, roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	wantBody := func(want string) {
+		t.Helper()
+		select {
+		case got := <-started:
+			if got != "BODY <"+want+">" {
+				t.Fatalf("got %q, want BODY for %s", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatal("body did not start:", ctx.Err())
+		}
+	}
+	imported := make(chan error, 1)
+	go func() {
+		_, err := p.Fetch(ctx, "head@test")
+		imported <- err
+	}()
+	wantBody("head@test")
+
+	admit, stopAdmission := context.WithCancel(ctx)
+	defer stopAdmission()
+	queued := make(chan error, 1)
+	go func() {
+		_, err := p.Fetch(admit, "ok@test")
+		queued <- err
+	}()
+	library := &Library{source: p}
+	file := &File{Size: 4, spans: []span{{Size: 4, Stride: 4, Length: 4, IDs: []string{"single@test"}}}}
+	read := func() <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			var data [4]byte
+			n, err := library.ReadAt(ctx, file, data[:], 0)
+			if err == nil && (n != len(data) || string(data[:]) != "abcd") {
+				err = fmt.Errorf("read %d bytes: %q", n, data)
+			}
+			done <- err
+		}()
+		return done
+	}
+	first, second := read(), read()
+	wantBody("single@test")
+	stopAdmission()
+	if err := <-queued; !errors.Is(err, context.Canceled) {
+		t.Fatalf("queued admission: %v", err)
+	}
+	release()
+	for _, done := range []<-chan error{first, second, imported} {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("sent %d BODY requests, want one admission and one shared playback article", requests.Load())
+	}
+}
+
+func TestProviderPlaybackDuringSlowSTATOnAllMaintenanceConnections(t *testing.T) {
+	for _, connections := range []int{2, DefaultProviderConnections} {
+		t.Run(fmt.Sprint(connections), func(t *testing.T) {
+			started := make(chan struct{}, connections)
+			replies := make(chan struct{})
+			release := sync.OnceFunc(func() { close(replies) })
+			addr, roots, requests := articleServerWithGates(t, nil, nil, started, replies)
+			p, err := newProvider(t.Context(), addr, "reader", "fixture", connections, roots)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = p.Close() })
+			defer release()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ids := make([]string, p.maintenanceSlots()*statPipelineDepth)
+			for i := range ids {
+				ids[i] = fmt.Sprintf("status-%d@test", i)
+			}
+			checked := make(chan error, 1)
+			go func() { checked <- p.CheckAvailable(ctx, ids) }()
+			for range p.maintenanceSlots() {
+				select {
+				case <-started:
+				case <-ctx.Done():
+					t.Fatal("STAT did not occupy each maintenance connection:", ctx.Err())
+				}
+			}
+			select {
+			case err := <-checked:
+				t.Fatal("STAT finished before replies were released:", err)
+			default:
+			}
+			article, err := p.FetchPlayback(ctx, "single@test")
+			if err != nil || string(article.Data) != "abcd" || requests.Load() != 1 {
+				t.Fatalf("playback stalled behind STATs: %q, %v", article.Data, err)
+			}
+			release()
+			if err := <-checked; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestProviderBoundedWriter(t *testing.T) {
 	var b articleBuffer
 	if n, err := b.Write(make([]byte, MaxArticleBytes)); err != nil || n != MaxArticleBytes {
@@ -210,7 +365,7 @@ func TestProviderNZBRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	play := func(id string) string {
 		t.Helper()
-		p, err := newProvider(t.Context(), addr, "reader", "fixture", roots)
+		p, err := newProvider(t.Context(), addr, "reader", "fixture", DefaultProviderConnections, roots)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -249,7 +404,7 @@ func TestProviderPrefetch(t *testing.T) {
 			started := make(chan string, 16)
 			release := make(chan struct{})
 			addr, roots, requests := articleServerWithGate(t, started, release)
-			p, err := newProvider(t.Context(), addr, "reader", "fixture", roots)
+			p, err := newProvider(t.Context(), addr, "reader", "fixture", DefaultProviderConnections, roots)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -300,7 +455,7 @@ func TestProviderPrefetchClose(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	addr, roots, requests := articleServerWithGate(t, started, release)
-	p, err := newProvider(t.Context(), addr, "reader", "fixture", roots)
+	p, err := newProvider(t.Context(), addr, "reader", "fixture", DefaultProviderConnections, roots)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,20 +485,24 @@ func TestProviderPrefetchDropsWhenBusy(t *testing.T) {
 	started := make(chan string, 8)
 	release := make(chan struct{})
 	addr, roots, requests := articleServerWithGate(t, started, release)
-	p, err := newProvider(t.Context(), addr, "reader", "fixture", roots)
+	p, err := newProvider(t.Context(), addr, "reader", "fixture", DefaultProviderConnections, roots)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer p.Close()
 	var readers sync.WaitGroup
-	for _, id := range []string{"head@test", "ok@test", "single@test", "retry@test"} {
+	for i, id := range []string{"head@test", "ok@test", "single@test", "retry@test"} {
 		readers.Go(func() {
-			if _, err := p.Fetch(t.Context(), id); err != nil && id != "retry@test" {
+			fetch := p.Fetch
+			if i < p.playbackSlots() {
+				fetch = p.FetchPlayback
+			}
+			if _, err := fetch(t.Context(), id); err != nil && id != "retry@test" {
 				t.Error(err)
 			}
 		})
 	}
-	for range providerConnections {
+	for range DefaultProviderConnections {
 		select {
 		case <-started:
 		case <-time.After(5 * time.Second):
@@ -356,7 +515,7 @@ func TestProviderPrefetchDropsWhenBusy(t *testing.T) {
 	close(release)
 	readers.Wait()
 	p.background.Wait()
-	if requests.Load() != providerConnections {
+	if requests.Load() != DefaultProviderConnections {
 		t.Fatalf("queued prefetch while busy, got %d requests", requests.Load())
 	}
 }

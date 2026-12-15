@@ -72,7 +72,7 @@ func statProvider(t *testing.T, pipeline bool, reply func(string) string) *Provi
 					}
 					mu.Lock()
 					count++
-					if pipeline && count == providerConnections+1 {
+					if pipeline && count == DefaultProviderConnections+1 {
 						close(gate)
 					}
 					response := reply(in.Text()[6 : len(in.Text())-1])
@@ -85,7 +85,7 @@ func statProvider(t *testing.T, pipeline bool, reply func(string) string) *Provi
 		}
 	})
 	t.Cleanup(func() { _ = ln.Close(); wg.Wait() })
-	p, err := newProvider(t.Context(), ln.Addr().String(), "reader", "fixture", roots)
+	p, err := newProvider(t.Context(), ln.Addr().String(), "reader", "fixture", DefaultProviderConnections, roots)
 	if err != nil {
 		t.Fatal(err)
 	}

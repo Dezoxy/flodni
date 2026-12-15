@@ -32,7 +32,7 @@ func (p *Provider) CheckAvailable(ctx context.Context, ids []string) error {
 	defer cancel(nil)
 	var next atomic.Int64
 	var workers sync.WaitGroup
-	for range min(len(ids), 64) {
+	for range min(len(ids), p.maintenanceSlots()*statPipelineDepth) {
 		workers.Go(func() {
 			for sweep.Err() == nil {
 				i := next.Add(1) - 1
@@ -63,7 +63,7 @@ func (p *Provider) statArticle(ctx context.Context, id string) error {
 	if err := p.lifetime.Err(); err != nil {
 		return err
 	}
-	reply := <-p.client.Send(ctx, nntppool.SendReq{
+	reply := <-p.maintenance.Send(ctx, nntppool.SendReq{
 		Payload: []byte("STAT <" + id + ">\r\n"),
 		Lane:    nntppool.LaneBackground,
 	})
@@ -71,7 +71,7 @@ func (p *Provider) statArticle(ctx context.Context, id string) error {
 		return err
 	}
 	if reply.Err != nil {
-		if errors.Is(reply.Err, nntppool.ErrArticleNotFound) && !errors.Is(reply.Err, nntppool.ErrArticleUnconfirmed) {
+		if confirmedMissingArticle(reply.Err) {
 			return ErrUnsupported
 		}
 		return errStatUnconfirmed

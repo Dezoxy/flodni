@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"flodni/internal/mkvfilter"
 )
 
 // All parts except the final one must have the same decoded length.
@@ -45,17 +47,45 @@ func (l *Library) probe(ctx context.Context, r *record) (Article, Article, error
 	if !archiveVolume.MatchString(r.Name) && !videoMagic(r.Name, first.Data) {
 		return Article{}, Article{}, ErrUnsupported
 	}
-	if n == 1 {
-		return first, first, nil
-	}
-	last, err := l.source.Fetch(ctx, r.IDs[n-1])
-	if err != nil {
-		return Article{}, Article{}, fmt.Errorf("probe last article: %w", err)
+	last := first
+	if n > 1 {
+		last, err = l.source.Fetch(ctx, r.IDs[n-1])
+		if err != nil {
+			return Article{}, Article{}, fmt.Errorf("probe last article: %w", err)
+		}
 	}
 	if !validPart(last, n-1, n, r.Size, r.Stride) {
 		return Article{}, Article{}, ErrUnsupported
 	}
+	if r.verifyPlain {
+		if strings.HasSuffix(strings.ToLower(r.Name), ".mkv") {
+			err = mkvfilter.VerifyPlainMatroskaPrefix(first.Data, r.Size)
+		} else {
+			err = mkvfilter.VerifyPlainMP4(verifiedBoundaries{first, last}, r.Size)
+		}
+		if err != nil {
+			return Article{}, Article{}, ErrUnsupported
+		}
+	}
 	return first, last, nil
+}
+
+// verifiedBoundaries never fetches an article or supplies bytes in the gap.
+type verifiedBoundaries [2]Article
+
+func (ends verifiedBoundaries) ReadAt(buf []byte, off int64) (int, error) {
+	n := 0
+	for _, a := range ends {
+		if off >= a.Begin && off-a.Begin < int64(len(a.Data)) {
+			copied := copy(buf[n:], a.Data[off-a.Begin:])
+			n += copied
+			off += int64(copied)
+		}
+	}
+	if n != len(buf) {
+		return n, io.EOF
+	}
+	return n, nil
 }
 
 // ReadAt skips whole volumes locally. Check every fetched article before
@@ -63,6 +93,12 @@ func (l *Library) probe(ctx context.Context, r *record) (Article, Article, error
 func (l *Library) ReadAt(ctx context.Context, file *File, p []byte, off int64) (int, error) {
 	if off < 0 || file == nil || len(file.spans) == 0 {
 		return 0, os.ErrInvalid
+	}
+	fetch := l.source.Fetch
+	if source, ok := l.source.(interface {
+		FetchPlayback(context.Context, string) (Article, error)
+	}); ok {
+		fetch = source.FetchPlayback
 	}
 	n := 0
 	for _, s := range file.spans {
@@ -76,7 +112,7 @@ func (l *Library) ReadAt(ctx context.Context, file *File, p []byte, off int64) (
 				return n, err
 			}
 			index := int(pos / s.Stride)
-			a, err := l.source.Fetch(ctx, s.IDs[index])
+			a, err := fetch(ctx, s.IDs[index])
 			if err != nil {
 				return n, fmt.Errorf("read article: %w", err)
 			}
