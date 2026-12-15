@@ -122,7 +122,7 @@ func parseNZB(data []byte) ([]record, error) {
 	var name string
 	var ids map[int]string
 	seen := make(map[string]bool)
-	files, segments := 0, 0
+	var files, segments, sfvSidecars, nfoSidecars int
 	root := false
 	for {
 		token, err := d.Token()
@@ -178,8 +178,18 @@ func parseNZB(data []byte) ([]record, error) {
 					if err != nil {
 						return nil, err
 					}
-					if name == "" && (!safeFlatName(posted) || !strings.EqualFold(path.Ext(posted), ".par2")) {
-						otherFile = true
+					if name == "" {
+						switch extension := strings.ToLower(path.Ext(posted)); {
+						case !safeFlatName(posted):
+							otherFile = true
+						case extension == ".par2":
+						case extension == ".sfv":
+							sfvSidecars++
+						case extension == ".nfo":
+							nfoSidecars++
+						default:
+							otherFile = true
+						}
 					}
 				}
 				ids = make(map[int]string)
@@ -257,15 +267,18 @@ func parseNZB(data []byte) ([]record, error) {
 	if len(records) == 0 {
 		return nil, ErrUnsupported
 	}
-	if passwordTag {
-		if archive || len(records) != 1 || otherFile {
-			return nil, ErrUnsupported
-		}
-		records[0].verifyPlain = true
+	if passwordTag && (otherFile || sfvSidecars > 1 || nfoSidecars > 1 || !archive && len(records) != 1) {
+		return nil, ErrUnsupported
 	}
 	if archive {
-		return orderedRAR(records)
+		ordered, err := orderedRAR(records)
+		if err != nil {
+			return nil, err
+		}
+		records = ordered
+	} else {
+		sort.Slice(records, func(i, j int) bool { return records[i].Name < records[j].Name })
 	}
-	sort.Slice(records, func(i, j int) bool { return records[i].Name < records[j].Name })
+	records[0].verifyPlain = passwordTag
 	return records, nil
 }

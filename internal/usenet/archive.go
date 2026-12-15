@@ -21,6 +21,15 @@ func (s span) validSize() bool {
 	return validGeometry(s.Size, s.Stride, len(s.IDs)) && s.Offset >= 0 && s.Length > 0 && s.Length <= s.Size-s.Offset
 }
 
+func (s span) memberBoundary(a Article, logicalStart int64) verifiedBoundary {
+	start := max(s.Offset, a.Begin)
+	end := min(s.Offset+s.Length, a.Begin+int64(len(a.Data)))
+	if start >= end {
+		return verifiedBoundary{}
+	}
+	return verifiedBoundary{offset: logicalStart + (start - s.Offset), data: a.Data[start-a.Begin : end-a.Begin]}
+}
+
 func (l *Library) probeArchive(parent context.Context, volumes []record) (record, error) {
 	if len(volumes) < 2 || len(volumes) > maxVolumes {
 		return record{}, ErrUnsupported
@@ -29,6 +38,8 @@ func (l *Library) probeArchive(parent context.Context, volumes []record) (record
 	defer cancel(nil)
 	media := record{Spans: make([]span, len(volumes))}
 	var version int
+	var ends verifiedBoundaries
+	var verifyMP4 bool
 	var remaining atomic.Int64
 	probe := func(i int) error {
 		v := &volumes[i]
@@ -49,9 +60,19 @@ func (l *Library) probeArchive(parent context.Context, volumes []record) (record
 			if err != nil || name == "" || (m.version != 4 && m.version != 5) || s.Offset >= int64(len(first.Data)) {
 				return ErrUnsupported
 			}
-			end := min(int64(len(first.Data)), s.Offset+s.Length)
-			if !videoMagic(name, first.Data[s.Offset:end]) {
+			head := s.memberBoundary(first, 0)
+			if !videoMagic(name, head.data) {
 				return ErrUnsupported
+			}
+			if v.verifyPlain {
+				if isMatroska(name) {
+					if err := verifyPlainVideo(name, m.size, verifiedBoundaries{head}); err != nil {
+						return err
+					}
+				} else {
+					ends[0] = head
+					verifyMP4 = true
+				}
 			}
 			media.Name, media.Size = name, m.size
 			version = m.version
@@ -62,6 +83,10 @@ func (l *Library) probeArchive(parent context.Context, volumes []record) (record
 		}
 		if remaining.Add(-s.Length) < 0 {
 			return ErrUnsupported
+		}
+		if verifyMP4 && i == len(volumes)-1 {
+			// The final member ends at media.Size once all spans add up.
+			ends[1] = s.memberBoundary(last, media.Size-s.Length)
 		}
 		media.Spans[i] = s
 		return nil
@@ -96,6 +121,11 @@ func (l *Library) probeArchive(parent context.Context, volumes []record) (record
 	}
 	if remaining.Load() != 0 {
 		return record{}, ErrUnsupported
+	}
+	if verifyMP4 {
+		if err := verifyPlainVideo(media.Name, media.Size, ends); err != nil {
+			return record{}, err
+		}
 	}
 	return media, nil
 }

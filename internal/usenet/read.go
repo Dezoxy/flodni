@@ -22,8 +22,10 @@ func validPart(a Article, index, total int, size, stride int64) bool {
 	return a.Part == index+1 && (a.Total == 0 || a.Total == total) && a.Size == size && a.Begin == begin && int64(len(a.Data)) == min(stride, size-begin)
 }
 
+func isMatroska(name string) bool { return strings.HasSuffix(strings.ToLower(name), ".mkv") }
+
 func videoMagic(name string, data []byte) bool {
-	if strings.HasSuffix(strings.ToLower(name), ".mkv") {
+	if isMatroska(name) {
 		return bytes.HasPrefix(data, []byte{0x1a, 0x45, 0xdf, 0xa3})
 	}
 	return len(data) >= 8 && string(data[4:8]) == "ftyp"
@@ -44,7 +46,8 @@ func (l *Library) probe(ctx context.Context, r *record) (Article, Article, error
 	}
 	// Stored volumes begin with an archive header. Check those separately
 	// at the first member's payload offset.
-	if !archiveVolume.MatchString(r.Name) && !videoMagic(r.Name, first.Data) {
+	archive := archiveVolume.MatchString(r.Name)
+	if !archive && !videoMagic(r.Name, first.Data) {
 		return Article{}, Article{}, ErrUnsupported
 	}
 	last := first
@@ -57,27 +60,41 @@ func (l *Library) probe(ctx context.Context, r *record) (Article, Article, error
 	if !validPart(last, n-1, n, r.Size, r.Stride) {
 		return Article{}, Article{}, ErrUnsupported
 	}
-	if r.verifyPlain {
-		if strings.HasSuffix(strings.ToLower(r.Name), ".mkv") {
-			err = mkvfilter.VerifyPlainMatroskaPrefix(first.Data, r.Size)
-		} else {
-			err = mkvfilter.VerifyPlainMP4(verifiedBoundaries{first, last}, r.Size)
-		}
-		if err != nil {
-			return Article{}, Article{}, ErrUnsupported
+	if r.verifyPlain && !archive {
+		ends := verifiedBoundaries{{offset: first.Begin, data: first.Data}, {offset: last.Begin, data: last.Data}}
+		if err := verifyPlainVideo(r.Name, r.Size, ends); err != nil {
+			return Article{}, Article{}, err
 		}
 	}
 	return first, last, nil
 }
 
+func verifyPlainVideo(name string, size int64, ends verifiedBoundaries) error {
+	var err error
+	if isMatroska(name) {
+		err = mkvfilter.VerifyPlainMatroskaPrefix(ends[0].data, size)
+	} else {
+		err = mkvfilter.VerifyPlainMP4(ends, size)
+	}
+	if err != nil {
+		return ErrUnsupported
+	}
+	return nil
+}
+
+type verifiedBoundary struct {
+	offset int64
+	data   []byte
+}
+
 // verifiedBoundaries never fetches an article or supplies bytes in the gap.
-type verifiedBoundaries [2]Article
+type verifiedBoundaries [2]verifiedBoundary
 
 func (ends verifiedBoundaries) ReadAt(buf []byte, off int64) (int, error) {
 	n := 0
-	for _, a := range ends {
-		if off >= a.Begin && off-a.Begin < int64(len(a.Data)) {
-			copied := copy(buf[n:], a.Data[off-a.Begin:])
+	for _, boundary := range ends {
+		if off >= boundary.offset && off-boundary.offset < int64(len(boundary.data)) {
+			copied := copy(buf[n:], boundary.data[off-boundary.offset:])
 			n += copied
 			off += int64(copied)
 		}

@@ -69,7 +69,11 @@ func directMP4Metadata(codec string, populated bool) []byte {
 }
 
 func taggedExtraFile(nzb, name string) string {
-	return strings.Replace(nzb, "</nzb>", `<file subject="`+name+`"><segments><segment number="1">sidecar@test</segment></segments></file></nzb>`, 1)
+	return addTaggedSidecar(nzb, name, "sidecar@test")
+}
+
+func addTaggedSidecar(nzb, name, id string) string {
+	return strings.Replace(nzb, "</nzb>", `<file subject="`+name+`"><segments><segment number="1">`+id+`</segment></segments></file></nzb>`, 1)
 }
 
 func TestPasswordTaggedDirectVideoUsesSameManifest(t *testing.T) {
@@ -82,12 +86,17 @@ func TestPasswordTaggedDirectVideoUsesSameManifest(t *testing.T) {
 				t.Fatal(err)
 			}
 			tagged := passwordTagged(taggedExtraFile(nzb, "video.vol00+01.par2"))
+			tagged = addTaggedSidecar(tagged, "video.SFV", "sfv@test")
+			tagged = addTaggedSidecar(tagged, "video.NfO", "nfo@test")
 			release, err := lib.Add(t.Context(), []byte(tagged))
 			if err != nil || len(release.Files) != 1 {
 				t.Fatalf("direct admission: %v", err)
 			}
 			if got := strings.Join(source.calls, ","); got != "head@test,tail@test" {
 				t.Fatalf("expected both video boundaries only, got %q", got)
+			}
+			if len(source.checks) != 1 || strings.Join(source.checks[0], ",") != "head@test,tail@test" {
+				t.Fatalf("expected only video STAT, got %v", source.checks)
 			}
 			again, err := lib.Add(t.Context(), []byte(strings.Replace(tagged, ignoredPassword, "another-synthetic-value", 1)))
 			if err != nil || again.ID != release.ID {
@@ -98,7 +107,8 @@ func TestPasswordTaggedDirectVideoUsesSameManifest(t *testing.T) {
 				t.Fatalf("tag affected identity: %v", err)
 			}
 			manifest, err := os.ReadFile(filepath.Join(dir, release.ID+".json"))
-			if err != nil || bytes.Contains(manifest, []byte(ignoredPassword)) || bytes.Contains(manifest, []byte("sidecar@test")) {
+			if err != nil || bytes.Contains(manifest, []byte(ignoredPassword)) || bytes.Contains(manifest, []byte("sidecar@test")) ||
+				bytes.Contains(manifest, []byte("sfv@test")) || bytes.Contains(manifest, []byte("nfo@test")) {
 				t.Fatal("admission retained irrelevant metadata", err)
 			}
 			reload, err := Open(dir, source)
@@ -109,22 +119,24 @@ func TestPasswordTaggedDirectVideoUsesSameManifest(t *testing.T) {
 	}
 }
 
-func TestPasswordTaggedAmbiguityAndArchiveRejectedBeforeFetch(t *testing.T) {
+func TestPasswordTaggedDirectAmbiguityRejectedBeforeFetch(t *testing.T) {
 	source, nzb := directTaggedFixture(".mkv")
 	lib, err := Open(t.TempDir(), source)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, extra := range []string{"second.mp4", "sample.mkv", "video.zip", "unknown.bin", "../video.par2"} {
+	for _, extra := range []string{"second.mp4", "sample.mkv", "video.zip", "unknown.bin", "../video.par2", "../video.sfv", "../video.nfo"} {
 		t.Run(extra, func(t *testing.T) {
 			if r, err := lib.Add(t.Context(), []byte(passwordTagged(taggedExtraFile(nzb, extra)))); r != nil || !errors.Is(err, ErrUnsupported) {
 				t.Fatalf("ambiguous tagged upload accepted: %v", err)
 			}
 		})
 	}
-	archive := []byte(passwordTagged(string(namedVolumesNZB("archive.part1.rar", "archive.part2.rar"))))
-	if r, err := lib.Add(t.Context(), archive); r != nil || !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("tagged archive accepted: %v", err)
+	for _, ext := range []string{".sfv", ".nfo"} {
+		repeated := addTaggedSidecar(taggedExtraFile(nzb, "video"+ext), "another"+strings.ToUpper(ext), "duplicate@test")
+		if r, err := lib.Add(t.Context(), []byte(passwordTagged(repeated))); r != nil || !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("repeated tagged sidecar accepted: %v", err)
+		}
 	}
 	if len(source.calls) != 0 || len(source.checks) != 0 || len(lib.List()) != 0 {
 		t.Fatal("ambiguous upload reached the provider")
