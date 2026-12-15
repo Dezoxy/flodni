@@ -229,6 +229,11 @@ read can retry. The structural walk skips size-declared `Clusters` by
 length, uses child headers to find the boundary of an unknown-size
 `Cluster`, and locates the end of an unknown-size `Segment`.
 
+After a `Segment` with an explicit size, Flodni accepts up to 1 KiB of
+trailing zero bytes as padding. It checks every byte from the declared
+end of that `Segment` to the end of the file and leaves the padding intact.
+A zero-filled gap before another document still fails preparation.
+
 An extended scan follows element boundaries. This can fetch much of a torrent
 when metadata is distant or the file contains many small blocks. Each engine
 request is limited to the required metadata range, and nearby headers in an

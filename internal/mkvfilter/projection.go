@@ -42,6 +42,7 @@ const (
 	maxMetadataElements = 8192
 	maxTopLevelElements = 64
 	maxDocuments        = 16
+	maxTrailingPadding  = 1024
 	boundaryRegionSize  = 256 << 10
 	maxBoundaryRegions  = 16
 )
@@ -142,8 +143,9 @@ func PlanWithOptions(r io.ReaderAt, size int64, opts PlanOptions) (*Projection, 
 		boundaryHeadersLeft: maxMetadataElements,
 		onExtendedScan:      opts.OnExtendedScan,
 	}
+	afterDefiniteSegment := false
 	for doc, off := 0, int64(0); off < size; doc++ {
-		header, err := p.findElement(idEBML, off, size)
+		header, err := p.findElement(idEBML, off, size, afterDefiniteSegment)
 		if err != nil {
 			return nil, err
 		}
@@ -164,7 +166,7 @@ func PlanWithOptions(r io.ReaderAt, size int64, opts PlanOptions) (*Projection, 
 			return nil, formatError("subsequent EBML document is not Matroska")
 		}
 
-		segment, err := p.findElement(idSegment, header.end, size)
+		segment, err := p.findElement(idSegment, header.end, size, false)
 		if err != nil {
 			return nil, err
 		}
@@ -175,6 +177,7 @@ func PlanWithOptions(r io.ReaderAt, size int64, opts PlanOptions) (*Projection, 
 		if err != nil {
 			return nil, err
 		}
+		afterDefiniteSegment = !segment.unknown && off == segment.end
 	}
 	if len(p.patches) == 0 {
 		return nil, nil
@@ -270,22 +273,53 @@ func (p *planner) documentType(header element) (string, error) {
 	return kind, nil
 }
 
-func (p *planner) findElement(id uint32, off, size int64) (element, error) {
+func (p *planner) findElement(id uint32, off, size int64, afterDefiniteSegment bool) (element, error) {
 	for n := 0; off < size; n++ {
 		if n == maxTopLevelElements {
 			return element{}, formatError("too many top-level Void elements")
 		}
-		e, err := elementAt(p.reader, off, size)
+		e, err := p.topLevelElementAt(off, size, n == 0 && afterDefiniteSegment)
 		if err != nil {
 			return element{}, err
 		}
-		if e.id == id {
+		if e.id == id || e.id == 0 {
 			return e, nil
 		}
 		if e.id != idVoid || e.unknown {
 			return element{}, formatError("expected element %#x at offset %d", id, off)
 		}
 		off = e.end
+	}
+	return element{}, nil
+}
+
+// topLevelElementAt reuses the ordinary EBML header probe to recognize
+// bounded raw padding immediately after a definite Segment.
+func (p *planner) topLevelElementAt(off, size int64, afterDefiniteSegment bool) (element, error) {
+	remaining := size - off
+	if !afterDefiniteSegment || remaining > maxTrailingPadding {
+		return elementAt(p.reader, off, size)
+	}
+	var tail [maxTrailingPadding]byte
+	headerSize := min(maxElementHeader, remaining)
+	if err := readAt(p.reader, tail[:headerSize], off); err != nil {
+		return element{}, err
+	}
+	if tail[0] != 0 {
+		if headerSize < 2 {
+			return element{}, formatError("truncated element at offset %d", off)
+		}
+		return parseElement(tail[:headerSize], off, size)
+	}
+	if headerSize < remaining {
+		if err := readAt(p.reader, tail[headerSize:remaining], off+headerSize); err != nil {
+			return element{}, err
+		}
+	}
+	for i, b := range tail[:remaining] {
+		if b != 0 {
+			return element{}, formatError("nonzero byte in trailing padding at offset %d", off+int64(i))
+		}
 	}
 	return element{}, nil
 }

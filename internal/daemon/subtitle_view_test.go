@@ -280,17 +280,35 @@ func TestEmbeddedSubtitleViewRejectsStalePathBytesForASharedPlan(t *testing.T) {
 }
 
 func TestEmbeddedSubtitleViewUsesOnlyVerifiedMetadataAcrossRetries(t *testing.T) {
-	t.Run("memory only", func(t *testing.T) { testSubtitleVerifiedRetry(t, false) })
-	t.Run("persistent", func(t *testing.T) { testSubtitleVerifiedRetry(t, true) })
+	t.Run("memory only", func(t *testing.T) { testSubtitleVerifiedRetry(t, false, 0) })
+	t.Run("persistent", func(t *testing.T) { testSubtitleVerifiedRetry(t, true, 0) })
+	t.Run("persistent zero padding", func(t *testing.T) { testSubtitleVerifiedRetry(t, true, 691) })
 }
 
-func testSubtitleVerifiedRetry(t *testing.T, persist bool) {
+func testSubtitleVerifiedRetry(t *testing.T, persist bool, padding int) {
 	t.Helper()
 	fe := useEngineReadPath(t)
 	hash := useDiskWarmup(t)
 	data, trackType := subtitleViewFixture(t)
+	segmentEnd := len(data)
+	if padding > 0 {
+		// Replace the unknown Segment size with a one-byte VINT that excludes the trailer.
+		unknownSegment := []byte{0x18, 0x53, 0x80, 0x67, 0xff}
+		start := bytes.Index(data, unknownSegment)
+		if start < 0 {
+			t.Fatal("fixture Segment does not have a one-byte unknown size")
+		}
+		payload := start + len(unknownSegment)
+		size := segmentEnd - payload
+		if size >= 0x7f {
+			t.Fatalf("fixture Segment size %d does not fit in a one-byte VINT", size)
+		}
+		data[payload-1] = 0x80 | byte(size)
+		data = append(data, make([]byte, padding)...)
+	}
 	stale := bytes.Clone(data)
-	clear(stale[:4]) // A plan built from these bytes would persist a false no-op.
+	// The raw data can yield a false no-op, or supply an unverified zero trailer.
+	clear(stale[:4])
 	const path = "/test/subtitle-verified.mkv"
 	newHandle := func(mount *subtitleMount) *MkvHandle {
 		h := engineHandle(path, int64(len(data)))
@@ -310,21 +328,25 @@ func testSubtitleVerifiedRetry(t *testing.T, persist bool) {
 		return fuse.ReadResultData(dest[:copy(dest, stale[off:])]), 0
 	}
 	t.Cleanup(func() { readInnerCall = prev })
-	var magicReads, headerReads, reads int
+	var magicReads, interruptedReads, reads int
 	fe.blockContextFn = func(ctx context.Context, gotHash string, gotFileID int, off int64, p []byte) (int, error) {
 		reads++
 		if !torr.RequiresVerifiedDemand(ctx) || gotHash != hash || gotFileID != fileID {
 			t.Error("metadata request did not use verified demand for the resolved source")
 			return 0, errors.New("unverified metadata request")
 		}
-		if off == 0 {
-			if len(p) == 4 {
-				magicReads++
-			} else {
-				headerReads++
-				if headerReads == 1 {
-					return 0, errors.New("temporarily unavailable verified metadata")
-				}
+		if off == 0 && len(p) == 4 {
+			magicReads++
+		}
+		interrupt := off == 0 && len(p) > 4
+		if padding > 0 {
+			// Withhold the final byte via the verified source while raw caches have it.
+			interrupt = off+int64(len(p)) == int64(len(data))
+		}
+		if interrupt {
+			interruptedReads++
+			if interruptedReads == 1 {
+				return 0, errors.New("temporarily unavailable verified metadata")
 			}
 		}
 		return copy(p, data[off:]), nil
@@ -347,8 +369,8 @@ func testSubtitleVerifiedRetry(t *testing.T, persist bool) {
 	verifiedBytes := subtitleMetrics.verifiedBytes.Load()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if res, errno := h.Read(ctx, make([]byte, len(stale)), 0); res != nil || errno != syscall.EIO || magicReads != 1 || headerReads != 1 {
-		t.Fatalf("interrupted verified plan = %v, %v, %d magic reads and %d header reads", res, errno, magicReads, headerReads)
+	if res, errno := h.Read(ctx, make([]byte, len(stale)), 0); res != nil || errno != syscall.EIO || magicReads != 1 || interruptedReads != 1 {
+		t.Fatalf("interrupted verified plan = %v, %v, %d magic reads and %d reads of the withheld range", res, errno, magicReads, interruptedReads)
 	}
 	if !mount.disk.drain(ctx) {
 		t.Fatal("failed preparation did not leave the persistent cache idle")
@@ -357,8 +379,15 @@ func testSubtitleVerifiedRetry(t *testing.T, persist bool) {
 		t.Fatal("incomplete verified preparation persisted a plan")
 	}
 	// A new handle resumes the verified preparation while the stale inputs remain available.
-	if got := readBytes(t, newHandle(mount), 1, int64(trackType)); got[0] != 0x21 || magicReads != 1 || headerReads != 2 {
-		t.Fatalf("resumed verified plan got %x, %d magic reads and %d header reads", got, magicReads, headerReads)
+	resumed := newHandle(mount)
+	if got := readBytes(t, resumed, 1, int64(trackType)); got[0] != 0x21 || magicReads != 1 || interruptedReads != 2 {
+		t.Fatalf("resumed verified plan got %x, %d magic reads and %d reads of the withheld range", got, magicReads, interruptedReads)
+	}
+	if padding > 0 {
+		// Seek to the trailer and request one extra byte to check the original EOF.
+		if got := readBytes(t, resumed, padding+1, int64(segmentEnd)); !bytes.Equal(got, data[segmentEnd:]) {
+			t.Fatalf("trailing read changed the %d-byte zero padding or EOF: got %d bytes", padding, len(got))
+		}
 	}
 	if persist {
 		if !mount.disk.drain(ctx) {
