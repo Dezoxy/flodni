@@ -385,8 +385,8 @@ Omit `--per-kind` for the whole library. A sample can take
 `--priority-stdin` with up to 200 unique file digests, one per line.
 Each digest is the hexadecimal SHA-256 of the raw 20-byte info hash
 followed by the file ID and size as two unsigned 64-bit big-endian
-integers. Priority controls selection within the sample. The worker
-groups the selected files by torrent.
+integers. Priority controls selection within the sample. Flodni groups
+the selected files by torrent.
 
 Use `flodni subtitle-plans pause --id "$ID"` for a planned interruption.
 Check for `paused`, then use `resume --id "$ID"` or `stop --id "$ID"`.
@@ -423,7 +423,7 @@ The plan cache has its own lifecycle. A stopped job, a new snapshot or
 an evicted media window leaves existing plans intact. A replacement
 release must pass verification under its new identity.
 
-A piece can span adjacent files. The worker charges the full piece size
+A piece can span adjacent files. Flodni charges the full piece size
 before a request. Failed attempts retain their charge. If the measured
 payload for a file attempt costs more, the excess counts too. The
 observed value measures incoming torrent payload during that attempt.
@@ -451,11 +451,16 @@ See [ADR 0013](docs/architecture/decisions/0013-checkpoint-subtitle-preparation.
 
 #### Playback priority during preparation
 
-One worker yields to foreground reads, imports and warming. An explicitly
-started `bounded-fetch` can continue on unrelated torrents during steady,
-confirmed playback with enough contiguous data buffered ahead. Playback
-opens, seeks, metadata preparation, low buffers and uncertain playback
-state make the worker yield. Other phases still wait for playback to end.
+With playback idle and enough budget, `bounded-fetch` uses up to two
+workers. It selects the first eligible file from a different torrent
+among the next 64 positions, including the cursor, for the second
+worker. Each torrent gets at most one worker. Foreground reads, imports
+and warming keep priority.
+
+During steady, confirmed playback with enough contiguous data buffered
+ahead, one worker can continue on unrelated torrents. Playback opens,
+seeks, metadata preparation, low buffers and uncertain playback state
+make preparation yield. Other phases still wait for playback to end.
 A scheduling wait ends when pressure subsides. A manual pause or restart
 needs an explicit resume. Check the job's wait reason in `status`.
 
@@ -469,19 +474,42 @@ an unrelated active torrent without occupying another slot.
 A shared connection can deliver more payload than the grant size.
 
 A file can receive at most two charged attempts in one snapshot. The
-first sweep visits files in source order. The retry sweep starts from
-the opposite end. After two probes on a source produce no payload, the
-worker still checks local data on the remaining files. It reports
-`source_deferred` when they need peers. The worker also uses that outcome
-when a file needs peers from a torrent in active playback. Deferred files
-can be revisited in the retry sweep. Lifecycle contention can result in
-`engine_deferred`. Both outcomes leave the release's swarm verdict intact.
+first sweep follows source order and the retry sweep starts from the
+opposite end. The workers share the piece budget, refill allowance and
+activation limits. Files can finish out of order. The cursor advances
+when the earlier files settle, and a resume skips later files already
+settled in that sweep.
+
+After two probes on a source produce no payload, Flodni still checks
+local data on the remaining files. It reports `source_deferred` when
+they need peers, or when their torrent is in active playback. Deferred
+files can be revisited in the retry sweep. Lifecycle contention can
+result in `engine_deferred`. Both outcomes leave the release's swarm
+verdict intact.
 See [ADR 0015](docs/architecture/decisions/0015-prepare-subtitles-during-steady-playback.md).
 
 `peer_unavailable` means the file could not be verified and no payload
 arrived on the last probe. `peer_partial` means the worker saw traffic
 but could not finish the plan. These results concern preparation. The
 ordinary playback fallback remains available.
+
+#### Recover a job before downgrading
+
+An interrupted grant remains spent. Each attempt with a missing
+measurement is counted separately on restart. The checkpoint carries a
+temporary marker while a grant is unsettled or later files are settled
+ahead of the cursor. Flodni v2026.12.17 keeps serving the mount with
+this marker present and leaves subtitle-plan maintenance unavailable.
+
+To downgrade, resume on the newer release with the latest state and
+wait for `bounded-fetch` to report `completed`. Catching up removes the
+marker and leaves the latest outcomes and accounting readable by the
+older release. An explicit `stop` permanently ends the pass, clears the
+marker and retains the latest outcomes and accounting. If a downgrade
+already left maintenance unavailable, return to the newer release with
+the same state directory to finish the pass. Keep the latest checkpoint.
+Restoring an older copy can restore budget already spent.
+See [ADR 0016](docs/architecture/decisions/0016-prepare-subtitles-in-parallel.md).
 
 ### Scoped tokens (`auth_tokens_file`)
 
@@ -3574,11 +3602,11 @@ scraper on the same host or Docker network.
 | `flodni_subtitle_pass_state` | gauge | `state` | State of the explicit job, including disabled, unavailable, idle and paused. |
 | `flodni_subtitle_pass_phase` | gauge | `phase` | Current or last requested phase. |
 | `flodni_subtitle_pass_reason` | gauge | `reason` | Reason for a pause or interruption. |
-| `flodni_subtitle_pass_cursor` | gauge | none | Number of snapshot entries visited in the current sweep. |
+| `flodni_subtitle_pass_cursor` | gauge | none | Contiguous progress through snapshot entries in the current sweep. |
 | `flodni_subtitle_pass_sweep` | gauge | none | 0 for the first pass, 1 for the reverse retry. |
-| `flodni_subtitle_pass_waiting` | gauge | `reason` | Current scheduling wait. |
-| `flodni_subtitle_pass_waits_total` | counter | `reason` | Scheduling waits started since mounting. |
-| `flodni_subtitle_pass_wait_seconds_total` | counter | `reason` | Time in completed waits. |
+| `flodni_subtitle_pass_waiting` | gauge | `reason` | Highest-priority active scheduling wait, with playback first. |
+| `flodni_subtitle_pass_waits_total` | counter | `reason` | Scheduling waits started since mounting. Each worker contributes separately. |
+| `flodni_subtitle_pass_wait_seconds_total` | counter | `reason` | Sum of completed wait durations in worker-seconds. Overlapping waits each contribute their full duration. |
 | `flodni_subtitle_pass_activations_total` | counter | none | Torrent generations activated by the worker. |
 | `flodni_subtitle_pass_existing_total` | counter | none | Attempts issuing demand on an existing torrent. |
 | `flodni_subtitle_pass_timeouts_total` | counter | none | Attempts that reached their time limit. |

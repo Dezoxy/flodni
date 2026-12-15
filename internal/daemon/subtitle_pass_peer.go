@@ -25,9 +25,10 @@ type subtitlePeerSource interface {
 }
 
 type subtitlePeerPassControls struct {
-	reserve func(pieceBytes int64, willWake bool, observed int64, unknown bool) error
-	wake    func(context.Context, func(context.Context) (<-chan struct{}, error)) error
-	check   func(context.Context) error
+	reserve        func(pieceBytes int64, willWake bool, observed int64, unknown bool) error
+	reserveMetered func(pieceBytes int64, willWake bool, sample func() (int64, bool)) error
+	wake           func(context.Context, func(context.Context) (<-chan struct{}, error)) error
+	check          func(context.Context) error
 }
 
 type subtitlePeerAttempt struct {
@@ -294,10 +295,16 @@ func (r *subtitlePeerReader) fetchPiece(p []byte, off, size int64, piece *subtit
 		r.admissionErr = torr.ErrTorrentLifecycleBusy
 		return r.admissionErr
 	}
-	// The serial worker persists this debit before wake or demand. There
-	// is no refund if bytes become available or cancellation wins afterward.
-	observed, unknown := r.observation()
-	if err := r.controls.reserve(size, r.source == nil, observed, unknown); err != nil {
+	// A debit must be durable before wake or demand. A worker waiting for
+	// shared tokens samples the same source again before it commits a grant.
+	var err error
+	if r.controls.reserveMetered != nil {
+		err = r.controls.reserveMetered(size, r.source == nil, r.observation)
+	} else {
+		observed, unknown := r.observation()
+		err = r.controls.reserve(size, r.source == nil, observed, unknown)
+	}
+	if err != nil {
 		r.admissionErr = err
 		return err
 	}
