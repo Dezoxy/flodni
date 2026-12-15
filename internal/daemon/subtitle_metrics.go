@@ -106,7 +106,7 @@ func classifySubtitlePreparation(ctx context.Context, err error) subtitlePrepare
 		return subtitlePrepareTimeout
 	case errors.Is(err, context.Canceled):
 		return subtitlePrepareCanceled
-	case errors.Is(err, mkvfilter.ErrFormat):
+	case errors.Is(err, mkvfilter.ErrFormat), errors.Is(err, mkvfilter.ErrUnsupportedMP4):
 		return subtitlePrepareFormatError
 	case errors.Is(err, errSubtitleBudgetRefused):
 		return subtitlePrepareBudgetRefused

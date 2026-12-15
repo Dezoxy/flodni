@@ -1518,6 +1518,13 @@ reporting.
    enabled, store completed plans in a private, size-limited cache under
    `warmup_dir`. Keys identify the torrent hash, file index and size.
    A miss, incompatible version or invalid entry uses normal preparation.
+4. **MP4 timed text.** [FINISHED] Hide eligible `sbtl`/`tx3g` MOV_TEXT
+   tracks in conventional self-contained, nonfragmented MP4 by overlaying
+   the four-byte `trak` type with `free`. Preserve file length and offsets.
+   Unsupported layouts pass through unchanged. Version-two cache records
+   carry MP4 edits. Recheck old no-op records on access and retain valid
+   version-one Matroska edits. Run Plex's per-item **Analyze** for affected
+   MP4 items after deployment and restart.
 
 [ADR 0010](architecture/decisions/0010-reuse-subtitle-preparation.md) records
 the lifetime of resumable work and the persistent cache boundary.

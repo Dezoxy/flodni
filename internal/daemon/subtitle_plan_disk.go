@@ -32,8 +32,9 @@ const (
 
 	// Bump the version byte whenever the planner or cached edit semantics
 	// change incompatibly, including changes to when a no-op is valid.
-	subtitlePlanDiskMagic      = "FLODNI\x01"
-	subtitlePlanDiskHeaderSize = len(subtitlePlanDiskMagic) + sha256.Size
+	subtitlePlanDiskMagic       = "FLODNI\x02"
+	subtitlePlanDiskLegacyMagic = "FLODNI\x01"
+	subtitlePlanDiskHeaderSize  = len(subtitlePlanDiskMagic) + sha256.Size
 )
 
 var (
@@ -395,8 +396,11 @@ func readSubtitlePlan(ctx context.Context, root *os.Root, name string, digest [s
 		return subtitlePlanDiskResult{err: err}
 	}
 	if len(record) < subtitlePlanDiskHeaderSize+sha256.Size || len(record) > subtitlePlanDiskRecordLimit ||
-		!bytes.HasPrefix(record, []byte(subtitlePlanDiskMagic)) ||
 		!bytes.Equal(record[len(subtitlePlanDiskMagic):subtitlePlanDiskHeaderSize], digest[:]) {
+		return subtitlePlanDiskResult{}
+	}
+	legacy := bytes.HasPrefix(record, []byte(subtitlePlanDiskLegacyMagic))
+	if !legacy && !bytes.HasPrefix(record, []byte(subtitlePlanDiskMagic)) {
 		return subtitlePlanDiskResult{}
 	}
 	bodyEnd := len(record) - sha256.Size
@@ -404,7 +408,12 @@ func readSubtitlePlan(ctx context.Context, root *os.Root, name string, digest [s
 	if !bytes.Equal(checksum[:], record[bodyEnd:]) {
 		return subtitlePlanDiskResult{}
 	}
-	projection, hit := mkvfilter.DecodeCachedProjection(record[subtitlePlanDiskHeaderSize:bodyEnd], size)
+	payload := record[subtitlePlanDiskHeaderSize:bodyEnd]
+	if legacy {
+		projection, hit := mkvfilter.DecodeLegacyCachedProjection(payload, size)
+		return subtitlePlanDiskResult{projection: projection, hit: hit}
+	}
+	projection, hit := mkvfilter.DecodeCachedProjection(payload, size)
 	return subtitlePlanDiskResult{projection: projection, hit: hit}
 }
 

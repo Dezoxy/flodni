@@ -330,8 +330,8 @@ type Config struct {
 	// MediaServerType is kept only so an old config.json still parses. Plex is the only
 	// media server; any value but "" or "plex" (Jellyfin was removed) logs a warning.
 	MediaServerType string `json:"media_server_type"`
-	// HideEmbeddedSubtitles exposes Matroska files without selectable embedded subtitles
-	// through FUSE. Off by default. Effective for the lifetime of the mount.
+	// HideEmbeddedSubtitles hides embedded Matroska subtitles and supported MP4
+	// MOV_TEXT tracks in the FUSE view. Off by default. Applies until unmount.
 	HideEmbeddedSubtitles bool `json:"hide_embedded_subtitles"`
 	// PersistSubtitlePlans stores a bounded cache of subtitle plans under WarmupDir.
 	// Off by default. Requires HideEmbeddedSubtitles and is read at startup.
