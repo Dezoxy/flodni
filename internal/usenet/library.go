@@ -2,9 +2,9 @@ package usenet
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -34,6 +34,7 @@ type File struct {
 	Name  string `json:"name"`
 	Size  int64  `json:"size"`
 	spans []span
+	crypt *archiveKey
 }
 
 // record is the on-disk representation. IDs are in yEnc part order.
@@ -44,7 +45,9 @@ type record struct {
 	IDs    []string `json:"ids,omitempty"`
 	Spans  []span   `json:"spans,omitempty"`
 
-	verifyPlain bool // Admission only. It is never serialized.
+	crypt       *archiveKey
+	password    []byte // Admission only. It is never serialized.
+	verifyPlain bool   // Admission only. It is never serialized.
 }
 
 // A direct post is a single span containing the entire file. Persist spans
@@ -57,17 +60,19 @@ func (r record) mediaSpans() []span {
 }
 
 type Library struct {
-	dir        string
-	dirInfo    os.FileInfo
-	source     Fetcher
-	mu         sync.RWMutex
-	releases   map[string]*Release
-	used       int64
-	limit      int64
-	invalid    int64
-	unloaded   int64
-	remnants   int64
-	usageKnown bool
+	dir         string
+	archiveSeal cipher.AEAD
+	locked      int64
+	dirInfo     os.FileInfo
+	source      Fetcher
+	mu          sync.RWMutex
+	releases    map[string]*Release
+	used        int64
+	limit       int64
+	invalid     int64
+	unloaded    int64
+	remnants    int64
+	usageKnown  bool
 }
 
 func manifestID(data []byte) string {
@@ -76,6 +81,10 @@ func manifestID(data []byte) string {
 }
 
 func validRecords(records []record) bool {
+	return validManifestLayout(records, false)
+}
+
+func validManifestLayout(records []record, sealed bool) bool {
 	if len(records) == 0 || len(records) > maxVideos {
 		return false
 	}
@@ -90,7 +99,17 @@ func validRecords(records []record) bool {
 			r.Stride != 0 || r.IDs != nil) {
 			return false
 		}
+		encrypted := sealed || r.crypt != nil
+		if encrypted && r.Spans == nil {
+			return false
+		}
 		remaining := r.Size
+		if encrypted {
+			remaining = encryptedMemberSize(r.Size)
+		}
+		if remaining <= 0 {
+			return false
+		}
 		for _, s := range r.mediaSpans() {
 			segments += len(s.IDs)
 			if segments > maxSegments || !s.validSize() || (r.Spans != nil && s.Offset == 0) || s.Length > remaining {
@@ -114,7 +133,7 @@ func validRecords(records []record) bool {
 func mediaFiles(records []record) []*File {
 	files := make([]*File, len(records))
 	for i, r := range records {
-		files[i] = &File{Name: r.Name, Size: r.Size, spans: r.mediaSpans()}
+		files[i] = &File{Name: r.Name, Size: r.Size, spans: r.mediaSpans(), crypt: r.crypt}
 	}
 	return files
 }
@@ -169,12 +188,14 @@ func (l *Library) List() []*Release {
 }
 
 func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
-	records, err := parseNZB(nzb)
+	records, err := parseNZBWithPassword(nzb, l.ArchiveKeyReady())
 	if err != nil {
 		return nil, err
 	}
 	if archiveVolume.MatchString(records[0].Name) {
 		media, err := l.probeArchive(ctx, records)
+		clear(records[0].password)
+		records[0].password = nil
 		if err != nil {
 			return nil, err
 		}
@@ -195,14 +216,10 @@ func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
 	if err := l.checkAvailable(ctx, files); err != nil {
 		return nil, fmt.Errorf("check article availability: %w", err)
 	}
-	data, err := json.Marshal(records)
+	id, data, err := l.encodeManifest(records)
 	if err != nil {
-		return nil, fmt.Errorf("encode manifest: %w", err)
+		return nil, err
 	}
-	if len(data) > MaxNZBBytes {
-		return nil, ErrInvalidNZB
-	}
-	id := manifestID(data)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err := ctx.Err(); err != nil {

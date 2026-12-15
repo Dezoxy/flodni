@@ -37,7 +37,10 @@ func (l *Library) probeArchive(parent context.Context, volumes []record) (record
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	media := record{Spans: make([]span, len(volumes))}
+	decoder := newRARDecoder(volumes[0].password)
+	defer decoder.discardPassword()
 	var version int
+	var packed int64
 	var ends verifiedBoundaries
 	var verifyMP4 bool
 	var remaining atomic.Int64
@@ -47,7 +50,7 @@ func (l *Library) probeArchive(parent context.Context, volumes []record) (record
 		if err != nil {
 			return err
 		}
-		m, err := parseRARVolume(first, last, i, len(volumes))
+		m, err := decoder.parse(ctx, first, last, i, len(volumes))
 		if err != nil {
 			return err
 		}
@@ -60,8 +63,12 @@ func (l *Library) probeArchive(parent context.Context, volumes []record) (record
 			if err != nil || name == "" || (m.version != 4 && m.version != 5) || s.Offset >= int64(len(first.Data)) {
 				return ErrUnsupported
 			}
-			head := s.memberBoundary(first, 0)
-			if !videoMagic(name, head.data) {
+			packed = packedMemberSize(m.size, m.crypt)
+			if packed == 0 || s.Length > packed {
+				return ErrUnsupported
+			}
+			head, err := decryptMemberBoundary(m.crypt, s.memberBoundary(first, 0), m.size)
+			if err != nil || !videoMagic(name, head.data) {
 				return ErrUnsupported
 			}
 			if v.verifyPlain {
@@ -74,19 +81,23 @@ func (l *Library) probeArchive(parent context.Context, volumes []record) (record
 					verifyMP4 = true
 				}
 			}
-			media.Name, media.Size = name, m.size
+			media.Name, media.Size, media.crypt = name, m.size, m.crypt
 			version = m.version
-			remaining.Store(m.size)
+			remaining.Store(packed)
 		}
-		if m.name != media.Name || m.version != version || m.size != media.Size || m.size <= 0 {
+		if m.name != media.Name || m.version != version || m.size != media.Size || !media.crypt.equal(m.crypt) {
 			return ErrUnsupported
 		}
 		if remaining.Add(-s.Length) < 0 {
 			return ErrUnsupported
 		}
 		if verifyMP4 && i == len(volumes)-1 {
-			// The final member ends at media.Size once all spans add up.
-			ends[1] = s.memberBoundary(last, media.Size-s.Length)
+			// The final span's position follows from the packed length,
+			// including any padding after the logical end of the video.
+			ends[1], err = decryptMemberBoundary(media.crypt, s.memberBoundary(last, packed-s.Length), media.Size)
+			if err != nil {
+				return err
+			}
 		}
 		media.Spans[i] = s
 		return nil

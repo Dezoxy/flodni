@@ -1,7 +1,10 @@
 package usenet
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,9 +20,13 @@ const (
 	MaxCatalogQuotaBytes     = 512 << 20
 )
 
+// ErrInvalidArchiveKey identifies a supplied key that cannot be used to seal a catalog.
+var ErrInvalidArchiveKey = errors.New("invalid Usenet archive key")
+
 type CatalogStatus struct {
 	Releases   int64 `json:"releases"`
 	Invalid    int64 `json:"invalid"`
+	Locked     int64 `json:"locked,omitempty"`
 	Unloaded   int64 `json:"unloaded"`
 	Remnants   int64 `json:"remnants"`
 	UsedBytes  int64 `json:"used_bytes"`
@@ -31,7 +38,7 @@ func (l *Library) Status() CatalogStatus {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	return CatalogStatus{
-		Releases: int64(len(l.releases)), Invalid: l.invalid, Unloaded: l.unloaded, Remnants: l.remnants,
+		Releases: int64(len(l.releases)), Invalid: l.invalid, Locked: l.locked, Unloaded: l.unloaded, Remnants: l.remnants,
 		UsedBytes: l.used, LimitBytes: l.limit, UsageKnown: l.usageKnown,
 	}
 }
@@ -44,7 +51,36 @@ func OpenWithQuota(dir string, source Fetcher, maxBytes int64) (*Library, error)
 	return openCatalog(dir, source, maxBytes, MaxCatalogQuotaBytes)
 }
 
+// OpenWithArchiveKey loads a catalog with an optional 32-byte archive key.
+// A nil key keeps clear releases available and leaves sealed releases locked.
+func OpenWithArchiveKey(dir string, source Fetcher, maxBytes int64, key []byte) (*Library, error) {
+	var seal cipher.AEAD
+	if key != nil {
+		var zero [32]byte
+		if len(key) != len(zero) || subtle.ConstantTimeCompare(key, zero[:]) == 1 {
+			return nil, ErrInvalidArchiveKey
+		}
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, ErrInvalidArchiveKey
+		}
+		seal, err = cipher.NewGCMWithRandomNonce(block)
+		if err != nil {
+			return nil, errors.New("could not initialize Usenet archive key")
+		}
+	}
+	return openCatalogWithSeal(dir, source, maxBytes, MaxCatalogQuotaBytes, seal)
+}
+
+// ArchiveKeyReady is false when a key is absent or startup found a locked
+// envelope. Existing readable releases remain published in either case.
+func (l *Library) ArchiveKeyReady() bool { return l.archiveSeal != nil && l.locked == 0 }
+
 func openCatalog(dir string, source Fetcher, maxBytes, loadLimit int64) (*Library, error) {
+	return openCatalogWithSeal(dir, source, maxBytes, loadLimit, nil)
+}
+
+func openCatalogWithSeal(dir string, source Fetcher, maxBytes, loadLimit int64, seal cipher.AEAD) (*Library, error) {
 	if source == nil {
 		return nil, errors.New("missing Usenet source")
 	}
@@ -73,7 +109,7 @@ func openCatalog(dir string, source Fetcher, maxBytes, loadLimit int64) (*Librar
 	}
 	l := &Library{
 		dir: dir, dirInfo: info, source: source, releases: make(map[string]*Release),
-		limit: maxBytes, usageKnown: true,
+		limit: maxBytes, usageKnown: true, archiveSeal: seal,
 	}
 	var loaded int64
 	for {
@@ -121,12 +157,16 @@ func (l *Library) loadEntry(root *os.Root, name string, remaining int64) int64 {
 		l.unloaded++ // Neither opened nor verified.
 		return 0
 	}
-	files := readManifest(root, name, id, st)
-	if files == nil {
+	files, err := readManifest(root, name, id, st, l.archiveSeal)
+	switch {
+	case errors.Is(err, errLockedManifest):
+		l.locked++
+	case err != nil:
 		l.invalid++
 		return 0
+	default:
+		l.publish(id, files)
 	}
-	l.publish(id, files)
 	return st.Size()
 }
 
@@ -143,25 +183,32 @@ func isManifestRemnant(name string) bool {
 	return true
 }
 
-func readManifest(root *os.Root, name, id string, entry os.FileInfo) []*File {
+func readManifest(root *os.Root, name, id string, entry os.FileInfo, seal cipher.AEAD) ([]*File, error) {
 	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil
+		return nil, ErrInvalidNZB
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil || !os.SameFile(info, entry) || info.Size() != entry.Size() || info.Mode() != entry.Mode() {
-		return nil
+		return nil, ErrInvalidNZB
 	}
 	data, err := io.ReadAll(io.LimitReader(f, MaxNZBBytes+1))
-	if err != nil || int64(len(data)) != info.Size() || manifestID(data) != id {
-		return nil
+	if err != nil || int64(len(data)) != info.Size() {
+		return nil, ErrInvalidNZB
+	}
+	if len(data) > 0 && data[0] == '{' {
+		records, err := sealedRecords(data, id, seal)
+		if err != nil {
+			return nil, err
+		}
+		return mediaFiles(records), nil
 	}
 	var records []record
-	if json.Unmarshal(data, &records) != nil || !validRecords(records) {
-		return nil
+	if manifestID(data) != id || json.Unmarshal(data, &records) != nil || !validRecords(records) {
+		return nil, ErrInvalidNZB
 	}
-	return mediaFiles(records)
+	return mediaFiles(records), nil
 }
 
 // Publish complete files with an exclusive hard link. A corrupt manifest,

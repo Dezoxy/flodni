@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -38,39 +39,47 @@ func run(ctx context.Context, in io.Reader) int {
 	var cfg struct{ Address, Username, Password string }
 	var nzb []byte
 	// Bound even a stalled stdin pipe. Never create state until EOF.
-	ready := make(chan int, 1)
+	ready := make(chan int)
 	go func() {
+		finish := func(code int) {
+			select {
+			case ready <- code:
+			case <-ctx.Done():
+				clear(nzb)
+			}
+		}
 		r := bufio.NewReaderSize(in, limit+1)
 		line, err := r.ReadSlice('\n')
 		if err != nil {
 			if errors.Is(err, bufio.ErrBufferFull) || errors.Is(err, io.EOF) {
-				ready <- invalid
+				finish(invalid)
 			} else {
-				ready <- failed
+				finish(failed)
 			}
 			return
 		}
 		dec := json.NewDecoder(bytes.NewReader(line))
 		dec.DisallowUnknownFields()
 		if dec.Decode(&cfg) != nil || dec.Decode(new(any)) != io.EOF {
-			ready <- invalid
+			finish(invalid)
 			return
 		}
 		nzb, err = io.ReadAll(io.LimitReader(r, usenet.MaxNZBBytes+1))
 		if err != nil {
-			ready <- failed
+			finish(failed)
 			return
 		}
 		if len(nzb) > usenet.MaxNZBBytes {
-			ready <- invalid
+			finish(invalid)
 			return
 		}
-		ready <- 0
+		finish(0)
 	}()
 	select {
 	case <-ctx.Done():
 		return failed
 	case code := <-ready:
+		defer clear(nzb)
 		if code != 0 {
 			return code
 		}
@@ -96,7 +105,13 @@ func probe(ctx context.Context, source usenet.Fetcher, nzb []byte) (code int) {
 			code = failed
 		}
 	}()
-	library, err := usenet.Open(dir, source)
+	// This probe owns a temporary catalog, so it needs no recovery secret.
+	var key [32]byte
+	defer clear(key[:])
+	if _, err := rand.Read(key[:]); err != nil {
+		return failed
+	}
+	library, err := usenet.OpenWithArchiveKey(dir, source, usenet.DefaultCatalogQuotaBytes, key[:])
 	if err != nil {
 		return failed
 	}

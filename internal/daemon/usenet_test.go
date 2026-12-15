@@ -17,6 +17,7 @@ import (
 )
 
 func TestUsenetStartup(t *testing.T) {
+	t.Setenv(usenetArchiveKeyEnv, "")
 	source, state := t.TempDir(), t.TempDir()
 	path := filepath.Join(t.TempDir(), "provider.json")
 	const valid = `{"address":"localhost:563","username":"fixture","password":"fixture"}`
@@ -118,6 +119,7 @@ func TestUsenetStartup(t *testing.T) {
 }
 
 func TestUsenetCatalogFailureAndStatus(t *testing.T) {
+	t.Setenv(usenetArchiveKeyEnv, "")
 	source, state := t.TempDir(), t.TempDir()
 	path := filepath.Join(t.TempDir(), "provider.json")
 	const config = `{"address":"127.0.0.1:1","username":"fixture","password":"fixture","connections":2,"catalog_quota_bytes":450}`

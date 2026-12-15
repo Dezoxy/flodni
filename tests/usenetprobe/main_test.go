@@ -2,8 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/pbkdf2"
+	"crypto/sha256"
+	"encoding/binary"
+	"hash/crc32"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -88,5 +95,90 @@ func TestCancelledInput(t *testing.T) {
 	cancel()
 	if got := run(ctx, r); got != 4 {
 		t.Fatalf("cancelled read returned %d", got)
+	}
+}
+
+type encryptedProbeArticles map[string]usenet.Article
+
+func (a encryptedProbeArticles) Fetch(ctx context.Context, id string) (usenet.Article, error) {
+	if err := ctx.Err(); err != nil {
+		return usenet.Article{}, err
+	}
+	if article, ok := a[id]; ok {
+		return article, nil
+	}
+	return usenet.Article{}, io.ErrUnexpectedEOF
+}
+
+func (encryptedProbeArticles) CheckAvailable(ctx context.Context, _ []string) error { return ctx.Err() }
+
+func makeEncryptedProbeFixture(t *testing.T, password string) encryptedProbeArticles {
+	t.Helper()
+	const rounds = 1024
+	salt, iv := []byte("probe-test-salt!"), []byte("probe-test-iv!!!")
+	k, err := pbkdf2.Key(sha256.New, password, salt, rounds, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullCheck, err := pbkdf2.Key(sha256.New, password, salt, rounds+32, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var check [8]byte
+	for i, b := range fullCheck {
+		check[i%len(check)] ^= b
+	}
+	sum := sha256.Sum256(check[:])
+	encryption := slices.Concat([]byte{1, 0, 1, 10}, salt, iv, check[:], sum[:4])
+
+	video := make([]byte, 128)
+	copy(video, "\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska"+
+		"\x18\x53\x80\x67\xff\x16\x54\xae\x6b\x8e\xae\x8c\x83\x81\x01\x86\x87V_CODEC"+
+		"\x1f\x43\xb6\x75\x84")
+	const logicalSize = 119
+	block, err := aes.NewCipher(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(video, video)
+	header := func(data []byte) []byte {
+		raw := binary.AppendUvarint(nil, uint64(len(data)))
+		raw = append(raw, data...)
+		return slices.Concat(binary.LittleEndian.AppendUint32(nil, crc32.ChecksumIEEE(raw)), raw)
+	}
+	const name = "fixture.mkv"
+	source := encryptedProbeArticles{}
+	for i, id := range []string{"vol1@test", "vol2@test"} {
+		main, file, end := []byte{1, 0, 1}, []byte{2, 0x13}, []byte{5, 0, 1}
+		data := video[:65]
+		if i == 1 {
+			main, file, end = []byte{1, 0, 3, 1}, []byte{2, 0x0b}, []byte{5, 0, 0}
+			data = video[65:]
+		}
+		file = append(file, byte(len(encryption)+1), byte(len(data)), 0, logicalSize, 0, 0, 0, byte(len(name)))
+		file = append(file, name...)
+		file = append(file, byte(len(encryption)))
+		file = append(file, encryption...)
+		volume := slices.Concat([]byte("Rar!\x1a\x07\x01\x00"), header(main), header(file), data, header(end))
+		source[id] = usenet.Article{Part: 1, Size: int64(len(volume)), Data: volume}
+	}
+	return source
+}
+
+func TestProbeEncryptedStoredArchive(t *testing.T) {
+	const nzb = `<nzb><head><meta type="password">probe-synthetic</meta></head>
+<file subject="video.part1.rar"><segments><segment number="1">vol1@test</segment></segments></file>
+<file subject="video.part2.rar"><segments><segment number="1">vol2@test</segment></segments></file></nzb>`
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	source := makeEncryptedProbeFixture(t, "probe-synthetic")
+	if got := probe(t.Context(), source, []byte(nzb)); got != 0 {
+		t.Fatalf("encrypted probe returned %d", got)
+	}
+	if got := probe(t.Context(), source, []byte(strings.Replace(nzb, "probe-synthetic", "probe-wrong", 1))); got != unavailable {
+		t.Fatalf("wrong password returned %d", got)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatal("encrypted probe retained temporary catalog state")
 	}
 }

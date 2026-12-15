@@ -11,7 +11,9 @@ the roadmap's "Ideas round (after v0.1.0)" section on 2026-11-14.
 
 The [reader](deploy/usenet.md) already verifies the layout, checks every
 selected article with STAT and serves direct video or a single video in
-stored RAR volumes on demand. Playback has separate NNTP connections,
+stored RAR volumes on demand. The reader can open supported encrypted
+members when the NZB includes a password and an archive key is configured.
+Playback has separate NNTP connections,
 and the scoped status route reports catalog usage and startup degradation.
 The [roadmap](roadmap.md#embedded-usenet) calls for a trial before
 automation. The proposals below describe what to measure and build next.
@@ -24,7 +26,8 @@ automation. The proposals below describe what to measure and build next.
    of CI. Exercise both movie and episode imports, completed-job cleanup,
    duplicate submissions, interrupted jobs and cold restarts.
 2. Compare bytes at the beginning, middle, end and across volume boundaries
-   for direct, RAR4 and RAR5 fixtures. Test missing and corrupt middle
+   for direct and clear or encrypted RAR4 and RAR5 fixtures in the mounted
+   workflow. Test missing and corrupt middle
    articles separately. A missing article must prevent publication. A
    present but corrupt payload may pass STAT and must fail verification
    when read. Never serve a partial release as a complete import.
@@ -118,10 +121,10 @@ priority. Try the following in disposable profiles before rollout.
   independently. Require deterministic paths, random seeks, checksum
   checks and bounded work on malformed or incomplete sets.
 - Evaluate small, bounded PAR2 repairs only if measured losses justify
-  their bandwidth and CPU cost. Keep compressed, solid and encrypted sets
-  excluded unless a design can seek safely without full extraction or
-  retaining passwords. Test decoder edge cases and native library builds
-  on each supported architecture.
+  their bandwidth and CPU cost. Keep compressed, solid and additional
+  encryption layouts outside the supported subset until a design can seek
+  safely without full extraction or retaining passwords. Test decoder edge
+  cases and native library builds on each supported architecture.
 
 #### Make capacity and provider health visible
 

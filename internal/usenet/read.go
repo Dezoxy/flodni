@@ -111,43 +111,59 @@ func (l *Library) ReadAt(ctx context.Context, file *File, p []byte, off int64) (
 	if off < 0 || file == nil || len(file.spans) == 0 {
 		return 0, os.ErrInvalid
 	}
+	if file.crypt != nil {
+		return l.readEncryptedAt(ctx, file, p, off)
+	}
+	n := 0
+	err := l.readPayload(ctx, file.spans, off, int64(len(p)), func(data []byte) error {
+		n += copy(p[n:], data)
+		return nil
+	})
+	return n, err
+}
+
+// readPayload walks the packed member in stream order, supplying each selected
+// article slice once. The slices remain owned by the fetcher and read-only.
+func (l *Library) readPayload(ctx context.Context, spans []span, off, count int64, consume func([]byte) error) error {
+	if count == 0 {
+		return nil
+	}
 	fetch := l.source.Fetch
 	if source, ok := l.source.(interface {
 		FetchPlayback(context.Context, string) (Article, error)
 	}); ok {
 		fetch = source.FetchPlayback
 	}
-	n := 0
-	for _, s := range file.spans {
+	for _, s := range spans {
 		if off >= s.Length {
 			off -= s.Length
 			continue
 		}
 		pos, end := s.Offset+off, s.Offset+s.Length
-		for pos < end && n < len(p) {
+		for pos < end {
 			if err := ctx.Err(); err != nil {
-				return n, err
+				return err
 			}
 			index := int(pos / s.Stride)
 			a, err := fetch(ctx, s.IDs[index])
 			if err != nil {
-				return n, fmt.Errorf("read article: %w", err)
+				return fmt.Errorf("read article: %w", err)
 			}
 			if !validPart(a, index, len(s.IDs), s.Size, s.Stride) {
-				return n, ErrUnsupported
+				return ErrUnsupported
 			}
-			data := a.Data[pos-a.Begin : min(int64(len(a.Data)), end-a.Begin)]
-			copied := copy(p[n:], data)
-			pos += int64(copied)
-			n += copied
-		}
-		if n == len(p) {
-			return n, nil
+			start := pos - a.Begin
+			next := min(end-pos, int64(len(a.Data))-start, count)
+			if err := consume(a.Data[start : start+next]); err != nil {
+				return err
+			}
+			count -= next
+			if count == 0 {
+				return nil
+			}
+			pos += next
 		}
 		off = 0
 	}
-	if n < len(p) {
-		return n, io.EOF
-	}
-	return n, nil
+	return io.EOF
 }

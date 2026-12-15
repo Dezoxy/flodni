@@ -21,10 +21,16 @@ for the trial matrix, source selection, recovery and performance ideas.
    playback from admission and STAT contention. Scoped status and metrics
    report local readiness and capacity. See
    [ADR 18](architecture/decisions/0018-isolate-usenet-startup-failures.md).
-3. **Admission and playback trial.** [PLANNED] Measure unsupported layouts,
+3. **Tagged and encrypted stored archives.** [IMPLEMENTED] Admit a single
+   video from supported RAR4 or RAR5 volumes using verified endpoint
+   metadata. Encrypted members need the password in the submitted NZB and
+   an opt-in archive recovery key. Only the derived member key and IV are
+   sealed in the manifest. See
+   [ADR 19](architecture/decisions/0019-seal-usenet-archive-keys.md).
+4. **Admission and playback trial.** [PLANNED] Measure unsupported layouts,
    missing articles, STAT time, start latency and random seeks. Test
    concurrent playback and restore before changing defaults.
-4. **Lifecycle and coverage.** [DESIGNED] Add reference-aware retirement
+5. **Lifecycle and coverage.** [DESIGNED] Add reference-aware retirement
    and per-release diagnostics. Use trial results to prioritize obfuscated
    names and additional archive layouts. Require seekable ranges,
    bounded memory and corruption tests before accepting each format.

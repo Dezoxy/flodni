@@ -18,12 +18,13 @@ type usenetRuntime struct {
 }
 
 type usenetStatus struct {
-	Enabled     bool                 `json:"enabled"`
-	Ready       bool                 `json:"ready"`
-	Degraded    bool                 `json:"degraded"`
-	Reason      string               `json:"reason,omitempty"`
-	Connections int                  `json:"connections"`
-	Catalog     usenet.CatalogStatus `json:"catalog"`
+	Enabled         bool                 `json:"enabled"`
+	Ready           bool                 `json:"ready"`
+	ArchiveKeyReady bool                 `json:"archive_key_ready"`
+	Degraded        bool                 `json:"degraded"`
+	Reason          string               `json:"reason,omitempty"`
+	Connections     int                  `json:"connections"`
+	Catalog         usenet.CatalogStatus `json:"catalog"`
 }
 
 func (u *usenetRuntime) status() usenetStatus {
@@ -36,11 +37,16 @@ func (u *usenetRuntime) status() usenetStatus {
 	}
 	if u.library != nil {
 		status.Catalog = u.library.Status()
+		status.ArchiveKeyReady = u.library.ArchiveKeyReady()
 		switch {
+		case status.Reason != "":
+			// Preserve a startup reason if the clear catalog is available.
 		case !status.Catalog.UsageKnown:
 			status.Reason = "catalog_usage_unverified"
 		case status.Catalog.Unloaded > 0:
 			status.Reason = "catalog_load_limit"
+		case status.Catalog.Locked > 0:
+			status.Reason = "archive_catalog_locked"
 		case status.Catalog.Invalid > 0:
 			status.Reason = "invalid_manifests"
 		case status.Catalog.Remnants > 0:
