@@ -6,6 +6,9 @@ planned yet.
 
 ## Embedded Usenet
 
+See [Usenet future improvements](ideas.md#usenet-future-improvements)
+for the trial matrix, source selection, recovery and performance ideas.
+
 1. **Direct and stored video.** [IMPLEMENTED] Optional authenticated NZB
    admission, immutable manifests and read-only FUSE ranges over TLS.
    Supports direct posts and one video across stored RAR4 or RAR5 volumes.

@@ -36,8 +36,8 @@ Use the pinned pool in a dedicated package. Parse a small subset of NZB
 with Go's XML decoder to bound the number of records and reject ambiguous
 input before calling the provider. Store immutable manifests keyed by
 SHA-256 of their normalized contents. Publish the entire release after
-the first and last articles of each selected file validate. Verify each
-part again when used. A missing part fails that read. Changing to another
+the endpoint articles validate and STAT confirms every selected article.
+Verify each part when read. A missing part fails that read. Changing to another
 release under an open file could splice different cuts of a movie.
 
 ## Consequences

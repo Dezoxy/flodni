@@ -6,8 +6,8 @@ Flodni
 
 ## Purpose
 
-Presents torrents and optional direct Usenet posts as ordinary files and
-streams their bytes on demand to a media server.
+Presents torrents and optional direct or stored RAR Usenet videos as
+ordinary files and streams their bytes on demand to a media server.
 
 ## Architecture model
 

@@ -7,6 +7,9 @@ Search, category mapping, release ranking and library symlinks belong
 to the caller. No extra daemon, WebDAV mount or indexer client runs
 inside Flodni.
 
+See [Usenet future improvements](../ideas.md#usenet-future-improvements)
+for proposed integration tests, recovery rules and cache experiments.
+
 ## Enable on an isolated instance
 
 1. Enable control authentication. Give automation a named token with
