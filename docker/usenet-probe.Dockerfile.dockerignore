@@ -1,0 +1,9 @@
+**
+!go.mod
+!go.sum
+!internal/anacrolix-torrent/go.mod
+!internal/anacrolix-torrent/go.sum
+!internal/atomicfile/*.go
+!internal/usenet/*.go
+!tests/usenetprobe/*.go
+**/*_test.go

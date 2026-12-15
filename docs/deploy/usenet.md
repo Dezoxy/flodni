@@ -101,6 +101,34 @@ subtree disappears and links into it will be unavailable. Re-enable with
 the same state to restore them. If a manifest fails validation, restore
 from a known-good snapshot before enabling the mount again.
 
+## Sample an NZB without deploying
+
+Build the standalone probe with Docker BuildKit from the checkout root.
+It uses the same article reader and NZB admission code as the daemon.
+Use a trusted local Docker context and an authorized fixture.
+
+```bash
+docker build -f docker/usenet-probe.Dockerfile -t flodni-usenet-probe:local .
+(
+  cat /private/provider-one-line.json
+  printf '\n'
+  cat /private/fixture.nzb
+) | docker run --rm -i --pull=never --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777 \
+  --cap-drop=ALL --security-opt=no-new-privileges flodni-usenet-probe:local
+```
+
+The first input line must contain the compact provider JSON described
+above. Keep it private, outside the build context. The rest is raw NZB.
+The probe contacts the provider and uses bandwidth. It checks endpoints
+of each admitted video and samples up to 4 KiB at the beginning, middle
+and end of the largest. It uses a temporary catalog and no mount.
+
+An `OK` line and exit zero indicate success. Exit 2 means invalid input,
+3 means an unsupported layout or missing article and 4 means an I/O,
+verification or provider failure. A successful sample does not guarantee
+the remaining articles are available.
+
 ## Offline regression checks
 
 Run `go test -race ./internal/usenet` for a synthetic TLS server, yEnc
