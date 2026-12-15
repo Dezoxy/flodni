@@ -18,6 +18,15 @@ import (
 // Build RAR4 bytes independently of the parser. Each volume carries a single
 // stored file block. Split parts carry the packed CRC, the last the file CRC.
 func fixtureVolumes() ([]byte, [][]byte) {
+	video := make([]byte, 3043)
+	for i := range video {
+		video[i] = byte(i % 251)
+	}
+	copy(video, "\x1a\x45\xdf\xa3")
+	return video, rar4FixtureVolumes("fixture.mkv", video, 1024, 2048)
+}
+
+func rar4FixtureVolumes(name string, video []byte, split ...int) [][]byte {
 	le := binary.LittleEndian
 	block := func(kind byte, flags uint16, fields []byte) []byte {
 		h := []byte{0, 0, kind}
@@ -27,15 +36,11 @@ func fixtureVolumes() ([]byte, [][]byte) {
 		le.PutUint16(h, uint16(crc32.ChecksumIEEE(h[2:])))
 		return h
 	}
-	const name = "fixture.mkv"
-	video := make([]byte, 3043)
-	for i := range video {
-		video[i] = byte(i % 251)
-	}
-	copy(video, "\x1a\x45\xdf\xa3")
 	var volumes [][]byte
-	for i := range 3 {
-		part := video[i*1024 : min((i+1)*1024, len(video))]
+	start := 0
+	for i, end := range append(split, len(video)) {
+		part := video[start:end]
+		start = end
 		mainFlags, fileFlags, endFlags := uint16(0x11), uint16(0x8000), uint16(8)
 		if i == 0 {
 			mainFlags |= 0x100 // first volume
@@ -43,7 +48,7 @@ func fixtureVolumes() ([]byte, [][]byte) {
 			fileFlags |= 1 // split before
 		}
 		crc := crc32.ChecksumIEEE(video)
-		if i < 2 {
+		if i < len(split) {
 			fileFlags |= 2 // split after
 			endFlags |= 1
 			crc = crc32.ChecksumIEEE(part)
@@ -62,10 +67,14 @@ func fixtureVolumes() ([]byte, [][]byte) {
 		v = append(v, block(0x7b, endFlags, le.AppendUint16(nil, uint16(i)))...)
 		volumes = append(volumes, v)
 	}
-	return video, volumes
+	return volumes
 }
 
 func fixtureVolumeNZB(volumes [][]byte) (*stubSource, []byte) {
+	return fixtureVolumeNZBWithStride(volumes, 256)
+}
+
+func fixtureVolumeNZBWithStride(volumes [][]byte, stride int) (*stubSource, []byte) {
 	s := &stubSource{articles: make(map[string]Article)}
 	var xml strings.Builder
 	xml.WriteString("<nzb>")
@@ -74,12 +83,13 @@ func fixtureVolumeNZB(volumes [][]byte) (*stubSource, []byte) {
 		if v == nil {
 			continue
 		}
-		fmt.Fprintf(&xml, `<file subject='"fixture.part%02d.rar" yEnc (1/5)'><segments>`, i)
-		for j := range 5 {
+		total := (len(v) + stride - 1) / stride
+		fmt.Fprintf(&xml, `<file subject='"fixture.part%02d.rar" yEnc (1/%d)'><segments>`, i, total)
+		for j := range total {
 			id := fmt.Sprintf("%d-%d@test", i, j+1)
 			s.articles[id] = Article{
-				Data: v[j*256 : min((j+1)*256, len(v))], Size: int64(len(v)),
-				Begin: int64(j * 256), Part: j + 1, Total: 5,
+				Data: v[j*stride : min((j+1)*stride, len(v))], Size: int64(len(v)),
+				Begin: int64(j * stride), Part: j + 1, Total: total,
 			}
 			fmt.Fprintf(&xml, `<segment number="%d" bytes="310">%s</segment>`, j+1, id)
 		}

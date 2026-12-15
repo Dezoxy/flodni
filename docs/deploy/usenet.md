@@ -145,17 +145,20 @@ article availability with the recheck API.
 - Compressed, encrypted, solid, multi-member, nested and mixed video
   and archive posts are outside this subset. So are service and recovery
   blocks and PAR2 reconstruction.
-- A password tag can be discarded for one unambiguous direct MKV or MP4
-  with only optional flat PAR2 sidecars. Tagged archives, extra video files
-  and unknown sidecars are refused. The tag value is never used or saved.
-  The first and last yEnc articles must pass CRC and boundary checks.
-  Matroska must expose its initial video track metadata before the first
-  Cluster without content encodings. MP4 must expose conventional video
-  metadata, a recognized clear sample entry and nonempty video tables in
-  the two verified articles. Missing or protected metadata fails the
-  check without fetching more articles. This verifies initial or index
-  metadata and the verified boundaries. Full playback still depends on
-  later articles and media bytes.
+- One password tag can accompany a single direct MKV or MP4 or one video
+  in a supported stored RAR4 or RAR5 family. Flodni ignores the tag value
+  and any flat PAR2 sidecars, plus up to one flat SFV and one flat NFO.
+  Extra videos, unknown or unsafe sidecars, and repeated password tags
+  cause rejection. Archive encryption and compression still cause
+  rejection. The endpoint articles must pass CRC and boundary checks.
+  Matroska needs its initial video track metadata before the first Cluster,
+  without content encodings, in the first article. MP4 needs conventional
+  video metadata, a recognized clear sample entry and nonempty video tables
+  available from the first and last articles. For archives these are the
+  first article of the first volume and the last article of the final
+  volume, clipped to the inner video's bytes. Missing or protected metadata
+  fails admission without extra fetches. All selected articles still pass
+  STAT before publication. Full playback depends on the later media bytes.
 - All decoded yEnc parts within each posted file must be uniform except
   the tail. Each read checks position, length, file size and CRC. A STAT
   reply cannot guarantee later availability or whole-file integrity.
