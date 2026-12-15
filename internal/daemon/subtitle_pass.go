@@ -94,8 +94,8 @@ type subtitlePassDeps struct {
 	live           func(string) bool
 }
 
-// subtitlePass has a single worker. The lock protects command transitions and
-// a small public summary. Inventory, storage and reader work run outside it.
+// subtitlePass runs one job at a time. The lock protects command transitions
+// and a small public summary. Inventory, storage and reader work run outside it.
 type subtitlePass struct {
 	mu          sync.Mutex
 	mount       *subtitleMount
@@ -186,8 +186,7 @@ func openSubtitlePass(mount *subtitleMount, source, dir string, deps subtitlePas
 	if head.InFlight || head.State == subtitlePassRunning {
 		head.State, head.Reason = subtitlePassPaused, "restart_recovery"
 		if head.InFlight {
-			head.InFlight = false
-			head.Unknown = subtitlePassAdd(head.Unknown, 1)
+			head.settleInterrupted()
 			head.Reason = "metering_unknown"
 		}
 		if err := store.save(head.ID, head, -1, subtitlePassRow{}); err != nil {
@@ -373,6 +372,7 @@ func (p *subtitlePass) command(req subtitlePassRequest) (subtitlePassStatus, err
 			next.Limit = req.Budget
 		}
 		next.Cursor, next.Sweep, next.Phase = 0, 0, req.Action
+		next.Ahead = 0
 	default:
 		return p.statusLocked(true), errSubtitlePassInvalid
 	}

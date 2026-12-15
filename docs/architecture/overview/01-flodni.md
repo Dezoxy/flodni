@@ -72,6 +72,11 @@ During steady confirmed playback with enough data buffered ahead, that
 phase can request pieces from unrelated torrents at a reduced rate. It
 yields when playback needs the resources for a start, seek or refill.
 See [ADR 0015](../decisions/0015-prepare-subtitles-during-steady-playback.md).
+When idle, two workers can prepare files from different torrents under
+the same budget and scheduling limits. The checkpoint tracks any later
+files completed ahead of the ordered cursor. A temporary marker keeps
+older readers from opening such a checkpoint for maintenance.
+See [ADR 0016](../decisions/0016-prepare-subtitles-in-parallel.md).
 Restarting leaves unfinished work paused. The checkpoint and the reusable
 plans have [different lifetimes](../decisions/0013-checkpoint-subtitle-preparation.md).
 

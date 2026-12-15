@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"flodni/internal/gostorm/torr"
+	"flodni/internal/library"
 	"flodni/internal/mkvfilter"
 	"flodni/internal/warmup"
 )
@@ -143,6 +144,10 @@ func (p *subtitlePass) viewingSourceInUse(hash string) bool {
 }
 
 func (p *subtitlePass) runItems(job *subtitlePassJob, head *subtitlePassHead) error {
+	if p.schedule != nil && head.Phase == subtitlePassPeers &&
+		(head.Limit >= subtitlePassWorkerLimit*subtitlePassLaneRoom || head.Ahead != 0) {
+		return p.runParallelItems(job, head)
+	}
 	misses := make(map[string]int)
 	if p.schedule != nil && head.Phase == subtitlePassPeers {
 		for cursor := range head.Cursor {
@@ -178,18 +183,18 @@ func (p *subtitlePass) runItems(job *subtitlePassJob, head *subtitlePassHead) er
 		index := subtitlePassVisitIndex(len(p.rows), head.Cursor, head.Sweep)
 		row := p.rows[index]
 		if head.Sweep == 1 && !subtitlePassRetryRow(row) {
-			head.Cursor++
+			head.advanceParallelCursor()
 			continue
 		}
 		item := p.items[row.Digest]
-		checked, err := p.runItem(job.ctx, head, index, &row, forceWake, misses[item.key.hash] >= 2, engineBackoffs >= 2)
+		checked, err := p.runItem(job.ctx, head, index, &row, forceWake, misses[library.CanonicalHash(item.key.hash)] >= 2, engineBackoffs >= 2)
 		if errors.Is(err, errSubtitlePassCheckpoint) {
 			return err
 		}
 		if err == nil {
 			forceWake = false
 			engineBackoffs = 0
-			head.Cursor++
+			head.advanceParallelCursor()
 			if p.schedule != nil && head.Phase == subtitlePassPeers {
 				p.recordPeerMiss(misses, head.Sweep, row)
 			}
@@ -257,9 +262,10 @@ func (p *subtitlePass) beginPeerRetry(head *subtitlePassHead) bool {
 func (p *subtitlePass) recordPeerMiss(misses map[string]int, sweep int, row subtitlePassRow) {
 	if item, ok := p.items[row.Digest]; ok {
 		if row.Outcome == "peers" || row.Outcome == "peer_retry" || row.Outcome == "peer_partial" {
-			delete(misses, item.key.hash)
+			delete(misses, library.CanonicalHash(item.key.hash))
 		} else if sweep == 0 && row.Outcome == "peer_zero" || sweep == 1 && row.Outcome == "peer_unavailable" && row.Tries > 0 {
-			misses[item.key.hash] = min(2, misses[item.key.hash]+1)
+			hash := library.CanonicalHash(item.key.hash)
+			misses[hash] = min(2, misses[hash]+1)
 		}
 	}
 }
@@ -295,9 +301,9 @@ func (p *subtitlePass) finish(job *subtitlePassJob, head subtitlePassHead, err e
 	}
 	// A stopped pass can also follow a failed peer checkpoint. Its last
 	// durable reservation remains spent and the unobserved attempt is counted.
-	if head.InFlight {
-		head.InFlight = false
-		head.Unknown = subtitlePassAdd(head.Unknown, 1)
+	head.settleInterrupted()
+	if head.State == subtitlePassStopped {
+		head.Ahead = 0
 	}
 	_ = p.checkpoint(head, -1, subtitlePassRow{}, false)
 }
@@ -407,6 +413,10 @@ func (p *subtitlePass) runItem(parent context.Context, head *subtitlePassHead, i
 		if err := p.admit(); err != nil {
 			return err
 		}
+		if lane, ok := parent.Value(subtitlePassLaneKey{}).(*subtitlePassLane); ok &&
+			!lane.steady && p.schedule.steady.Load() {
+			return errSubtitlePassViewing
+		}
 		if p.viewingSourceInUse(item.key.hash) {
 			return errSubtitlePassSourceInUse
 		}
@@ -416,8 +426,19 @@ func (p *subtitlePass) runItem(parent context.Context, head *subtitlePassHead, i
 	if peer {
 		if s := p.schedule; s != nil {
 			bytes := int(min(head.Limit-head.Spent, subtitleLocalPieceBytes))
+			lane, _ := parent.Value(subtitlePassLaneKey{}).(*subtitlePassLane)
+			if lane != nil && !lane.steady {
+				bytes = min(bytes, subtitlePassParallelFirstPiece)
+			}
 			wake := forceWake || p.deps.live != nil && !p.deps.live(item.key.hash)
-			err := s.wait(parent, bytes, wake, subtitlePassWaitNone, peerAdmit)
+			var err error
+			if lane != nil && wake {
+				// Wake contention belongs to preflight. This parent context
+				// ends promptly on pressure and has no item read deadline.
+				err = lane.waitForRate(parent, bytes, true, peerAdmit)
+			} else {
+				err = s.wait(parent, bytes, wake, subtitlePassWaitNone, peerAdmit)
+			}
 			if errors.Is(err, errSubtitlePassSourceInUse) {
 				peer, viewingSourceInUse = false, true
 			} else if err != nil {
@@ -462,11 +483,15 @@ func (p *subtitlePass) runItem(parent context.Context, head *subtitlePassHead, i
 		}
 		return true, subtitlePassEngineBusy
 	}
-	if errors.Is(err, errSubtitlePassWaitWake) || errors.Is(err, errSubtitlePassWaitRate) {
+	if errors.Is(err, errSubtitlePassWaitWake) || errors.Is(err, errSubtitlePassWaitRate) ||
+		errors.Is(err, errSubtitlePassWaitPeers) || errors.Is(err, errSubtitlePassViewing) {
 		return true, err
 	}
 	if cause := context.Cause(ctx); cause != nil {
 		var pause subtitlePassPause
+		if errors.Is(cause, errSubtitlePassViewing) {
+			return true, cause
+		}
 		if errors.As(cause, &pause) {
 			if pause == subtitlePassPolicyBlocked {
 				p.itemOutcome(head, row, false, "policy")
@@ -552,7 +577,8 @@ func (p *subtitlePass) runItem(parent context.Context, head *subtitlePassHead, i
 			p.itemOutcome(head, row, false, "error")
 		case errors.Is(err, subtitlePassMountChanged), errors.Is(context.Cause(ctx), subtitlePassMountChanged):
 			return true, subtitlePassMountChanged
-		case subtitlePassWaitFor(context.Cause(ctx)) != subtitlePassWaitNone:
+		case subtitlePassWaitFor(context.Cause(ctx)) != subtitlePassWaitNone,
+			errors.Is(context.Cause(ctx), errSubtitlePassViewing):
 			return true, context.Cause(ctx)
 		default:
 			return true, subtitlePassStorageUnavailable
@@ -664,6 +690,7 @@ func (p *subtitlePass) watchItem(parent context.Context, policy context.Context,
 func (p *subtitlePass) preparePeer(ctx context.Context, head *subtitlePassHead, index int, row *subtitlePassRow, item subtitlePassItem, policy context.Context, admit func() error) (*mkvfilter.Projection, subtitlePeerAttempt, error) {
 	var reserved, measured int64
 	meterLost := false
+	lane, _ := ctx.Value(subtitlePassLaneKey{}).(*subtitlePassLane)
 	check := func(ctx context.Context) error {
 		if err := context.Cause(ctx); err != nil {
 			return err
@@ -679,15 +706,36 @@ func (p *subtitlePass) preparePeer(ctx context.Context, head *subtitlePassHead, 
 		}
 		return nil
 	}
-	reserve := func(bytes int64, willWake bool, observed int64, unknown bool) error {
-		if err := check(ctx); err != nil {
-			return err
-		}
-		if p.deps.storageReady != nil && !p.deps.storageReady() {
-			return subtitlePassStorageUnavailable
-		}
+	reserveMetered := func(bytes int64, willWake bool, sample func() (int64, bool)) error {
 		if bytes <= 0 {
 			return errSubtitlePassInvalid
+		}
+		if lane != nil {
+			defer lane.leaveRateQueue()
+		}
+		var observed int64
+		var unknown bool
+		for {
+			if err := check(ctx); err != nil {
+				return err
+			}
+			if p.deps.storageReady != nil && !p.deps.storageReady() {
+				return subtitlePassStorageUnavailable
+			}
+			observed, unknown = sample()
+			if lane == nil {
+				break
+			}
+			if err := lane.measured(observed, unknown); err != nil {
+				return err
+			}
+			err := lane.reserve(ctx, head, row, bytes, willWake)
+			if !errors.Is(err, errSubtitlePassWaitRate) {
+				return err
+			}
+			if err := lane.waitForRate(ctx, int(bytes), willWake, func() error { return check(ctx) }); err != nil {
+				return err
+			}
 		}
 		if unknown || observed < measured {
 			meterLost = true
@@ -723,9 +771,15 @@ func (p *subtitlePass) preparePeer(ctx context.Context, head *subtitlePassHead, 
 		return nil
 	}
 	projection, attempt, err := p.deps.peers(ctx, item.key, warmup.DiskWarmup, subtitlePeerPassControls{
-		reserve: reserve,
-		check:   check,
+		reserve: func(bytes int64, willWake bool, observed int64, unknown bool) error {
+			return reserveMetered(bytes, willWake, func() (int64, bool) { return observed, unknown })
+		},
+		reserveMetered: reserveMetered,
+		check:          check,
 		wake: func(ctx context.Context, activate func(context.Context) (<-chan struct{}, error)) error {
+			if lane != nil {
+				defer lane.releaseWake()
+			}
 			if err := check(ctx); err != nil {
 				return err
 			}
@@ -741,6 +795,12 @@ func (p *subtitlePass) preparePeer(ctx context.Context, head *subtitlePassHead, 
 	}
 	if errors.Is(err, errSubtitlePassCheckpoint) {
 		return nil, attempt, err
+	}
+	if lane != nil {
+		if err := lane.measured(attempt.Observed, attempt.Unknown || lane.reserved == 0 && attempt.Observed != 0); err != nil {
+			return nil, attempt, err
+		}
+		return projection, attempt, err
 	}
 	observed, unknown := max(attempt.Observed, measured), attempt.Unknown || meterLost || attempt.Observed < measured
 	if reserved == 0 && observed == 0 && !unknown {

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"time"
@@ -22,11 +23,15 @@ const (
 	subtitlePassHeadLimit  = 2048
 	subtitlePassRowPrefix  = 35 // digest, kind, tries, ready
 	subtitlePassTokenLimit = 32
+
+	subtitlePassWindow      = 64
+	subtitlePassWorkerLimit = 2
 )
 
 var (
 	errSubtitlePassStore = errors.New("subtitle pass checkpoint unavailable")
 	passBucket           = []byte("subtitle-pass-v1")
+	passParallelBucket   = []byte("subtitle-pass-v1-parallel")
 	passHeadKey          = []byte("head")
 	passRowsKey          = []byte("rows")
 )
@@ -55,6 +60,23 @@ type subtitlePassHead struct {
 	InFlight     bool               `json:"in_flight"`
 	LocalDone    bool               `json:"local_done"`
 	BudgetClosed bool               `json:"budget_closed"`
+
+	// Bit offsets are relative to Cursor in logical sweep order.
+	Pending uint64 `json:"pending,omitempty"`
+	Ahead   uint64 `json:"ahead,omitempty"`
+}
+
+func (head subtitlePassHead) hasParallelState() bool {
+	return head.Pending|head.Ahead != 0
+}
+
+func (head *subtitlePassHead) settleInterrupted() {
+	unsettled := bits.OnesCount64(head.Pending)
+	if !head.hasParallelState() && head.InFlight {
+		unsettled = 1
+	}
+	head.Unknown = subtitlePassAdd(head.Unknown, int64(unsettled))
+	head.Pending, head.InFlight = 0, false
 }
 
 type subtitlePassStore struct {
@@ -178,9 +200,6 @@ func (s *subtitlePassStore) replace(ctx context.Context, head subtitlePassHead, 
 		if err != nil {
 			return err
 		}
-		if err := b.Put(passHeadKey, data); err != nil {
-			return err
-		}
 		r, err := b.CreateBucket(passRowsKey)
 		if err != nil {
 			return err
@@ -199,6 +218,9 @@ func (s *subtitlePassStore) replace(ctx context.Context, head subtitlePassHead, 
 			if err := r.Put(subtitlePassRowKey(i), raw); err != nil {
 				return err
 			}
+		}
+		if err := writeSubtitlePassCheckpoint(tx, head, len(rows), data); err != nil {
+			return err
 		}
 		return ctx.Err()
 	})
@@ -233,7 +255,7 @@ func (s *subtitlePassStore) save(expectedID string, head subtitlePassHead, index
 				return err
 			}
 		}
-		return tx.Bucket(passBucket).Put(passHeadKey, data)
+		return writeSubtitlePassCheckpoint(tx, head, n, data)
 	})
 	return subtitlePassStoreError(context.Background(), err)
 }
@@ -260,20 +282,75 @@ func readSubtitlePassCheckpoint(tx *bolt.Tx) (subtitlePassHead, int, *bolt.Bucke
 	if !bytes.Equal(key, passBucket) || val != nil {
 		return head, 0, nil
 	}
-	if extra, _ := root.Next(); extra != nil {
-		return head, 0, nil
+	extra, val := root.Next()
+	marked := extra != nil
+	if marked {
+		more, _ := root.Next()
+		if more != nil || !bytes.Equal(extra, passParallelBucket) || val != nil || !validSubtitlePassMarker(tx) {
+			return head, 0, nil
+		}
 	}
 	b := tx.Bucket(passBucket)
-	head, n, ok := decodeSubtitlePassHead(b.Get(passHeadKey))
-	if !ok {
+	if b == nil {
 		return head, 0, nil
 	}
-	return head, n, b.Bucket(passRowsKey)
+	head, n, ok := decodeSubtitlePassHead(b.Get(passHeadKey))
+	if !ok || head.hasParallelState() != marked {
+		return head, 0, nil
+	}
+	rows := b.Bucket(passRowsKey)
+	if rows == nil || !validSubtitlePassPendingRows(head, n, rows) {
+		return head, 0, nil
+	}
+	return head, n, rows
 }
 
-// The bucket name defines the schema. Each header stores a big-endian row
-// count, JSON counters and a SHA-256 checksum over both. Bolt's meta pages
-// have checksums of their own, but the committed leaf values do not.
+func validSubtitlePassMarker(tx *bolt.Tx) bool {
+	marker := tx.Bucket(passParallelBucket)
+	if marker == nil || marker.Sequence() != 0 {
+		return false
+	}
+	key, _ := marker.Cursor().First()
+	return key == nil
+}
+
+func writeSubtitlePassCheckpoint(tx *bolt.Tx, head subtitlePassHead, n int, data []byte) error {
+	b := tx.Bucket(passBucket)
+	if !validSubtitlePassPendingRows(head, n, b.Bucket(passRowsKey)) {
+		return errSubtitlePassStore
+	}
+	// The v1 reader rejects any extra root. Create or remove the marker in
+	// the same transaction as the fields that require it.
+	marked := tx.Bucket(passParallelBucket) != nil
+	switch {
+	case head.hasParallelState() && !marked:
+		if _, err := tx.CreateBucket(passParallelBucket); err != nil {
+			return err
+		}
+	case !head.hasParallelState() && marked:
+		if err := tx.DeleteBucket(passParallelBucket); err != nil {
+			return err
+		}
+	}
+	return b.Put(passHeadKey, data)
+}
+
+func validSubtitlePassPendingRows(head subtitlePassHead, n int, rows *bolt.Bucket) bool {
+	for pending := head.Pending; pending != 0; {
+		offset := bits.TrailingZeros64(pending)
+		index := subtitlePassVisitIndex(n, head.Cursor+offset, head.Sweep)
+		row, ok := decodeSubtitlePassRow(rows.Get(subtitlePassRowKey(index)))
+		if !ok || row.Tries == 0 {
+			return false
+		}
+		pending &^= 1 << offset
+	}
+	return true
+}
+
+// Each header stores a big-endian row count, JSON counters and a SHA-256
+// checksum over both. Bolt's meta pages have checksums of their own, but
+// the committed leaf values do not.
 func decodeSubtitlePassHead(raw []byte) (head subtitlePassHead, n int, ok bool) {
 	const overhead = 4 + sha256.Size
 	if len(raw) <= overhead || len(raw) > subtitlePassHeadLimit {
@@ -325,11 +402,23 @@ func validSubtitlePassHead(head subtitlePassHead, n int) bool {
 	default:
 		return false
 	}
+	if head.hasParallelState() && !validSubtitlePassParallelState(head, n) {
+		return false
+	}
 	if len(head.ID) != 32 || (head.Reason != "" && !validSubtitlePassToken(head.Reason)) {
 		return false
 	}
 	id, err := hex.DecodeString(head.ID)
 	return err == nil && hex.EncodeToString(id) == head.ID
+}
+
+func validSubtitlePassParallelState(head subtitlePassHead, n int) bool {
+	pending := bits.OnesCount64(head.Pending)
+	return head.Phase == subtitlePassPeers && head.State != subtitlePassComplete &&
+		bits.Len64(head.Pending|head.Ahead) <= min(subtitlePassWindow, n-head.Cursor) &&
+		head.Ahead&1 == 0 && head.Pending&head.Ahead == 0 &&
+		pending <= subtitlePassWorkerLimit && head.Charged >= int64(pending) &&
+		head.InFlight == (pending != 0) && (pending == 0 || head.State == subtitlePassRunning)
 }
 
 func validSubtitlePassToken(s string) bool {
