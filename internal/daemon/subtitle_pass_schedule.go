@@ -16,7 +16,7 @@ const (
 	subtitlePassQuiet       = 2 * time.Second
 	subtitlePassWaitPoll    = 100 * time.Millisecond
 	subtitlePassRetryDelay  = time.Second
-	subtitlePassPieceRate   = 4 << 20
+	subtitlePassPieceRate   = 12_500_000 // 100 Mbit/s
 	subtitlePassViewingRate = 1 << 20
 )
 
