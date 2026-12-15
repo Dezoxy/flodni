@@ -114,12 +114,20 @@ func orderedRAR(records []record) ([]record, error) {
 // parseNZB bounds the number of records while consuming the XML. Wire byte
 // counts include encoding overhead and cannot be used to seek decoded data.
 func parseNZB(data []byte) ([]record, error) {
-	return parseNZBWithPassword(data, false)
+	records, _, err := parseNZBWithPassword(data, false)
+	return records, err
 }
 
-func parseNZBWithPassword(data []byte, acceptPassword bool) ([]record, error) {
+// nzbAdmission holds the proof requirement and temporary password separately
+// from the records used for manifest encoding and release identity.
+type nzbAdmission struct {
+	verifyPlain bool
+	password    []byte
+}
+
+func parseNZBWithPassword(data []byte, acceptPassword bool) ([]record, nzbAdmission, error) {
 	if len(data) > MaxNZBBytes {
-		return nil, ErrInvalidNZB
+		return nil, nzbAdmission{}, ErrInvalidNZB
 	}
 	d := xml.NewDecoder(bytes.NewReader(data))
 	var records []record
@@ -143,20 +151,20 @@ func parseNZBWithPassword(data []byte, acceptPassword bool) ([]record, error) {
 			break
 		}
 		if err != nil {
-			return nil, ErrInvalidNZB
+			return nil, nzbAdmission{}, ErrInvalidNZB
 		}
 		switch t := token.(type) {
 		case xml.StartElement:
 			if len(stack) == 0 {
 				if root || t.Name.Local != "nzb" {
-					return nil, ErrInvalidNZB
+					return nil, nzbAdmission{}, ErrInvalidNZB
 				}
 				root, rootSpace = true, t.Name.Space
 			}
 			attrs := make(map[string]string)
 			for _, a := range t.Attr {
 				if _, exists := attrs[a.Name.Local]; exists {
-					return nil, ErrInvalidNZB
+					return nil, nzbAdmission{}, ErrInvalidNZB
 				}
 				attrs[a.Name.Local] = a.Value
 			}
@@ -168,7 +176,7 @@ func parseNZBWithPassword(data []byte, acceptPassword bool) ([]record, error) {
 			case "nzb/head/meta":
 				if strings.EqualFold(strings.TrimSpace(attrs["type"]), "password") {
 					if passwordTag {
-						return nil, ErrUnsupported
+						return nil, nzbAdmission{}, ErrUnsupported
 					}
 					passwordTag = true
 					// The legacy tag check still requires proof for clear content.
@@ -181,21 +189,21 @@ func parseNZBWithPassword(data []byte, acceptPassword bool) ([]record, error) {
 				files++
 				subject := attrs["subject"]
 				if files > maxFiles || subject == "" {
-					return nil, ErrInvalidNZB
+					return nil, nzbAdmission{}, ErrInvalidNZB
 				}
 				posted, err := postedName(subject)
 				if err != nil {
-					return nil, err
+					return nil, nzbAdmission{}, err
 				}
 				name = posted
 				if archiveVolume.MatchString(strings.TrimSpace(posted)) {
 					if !safeFlatName(posted) {
-						return nil, ErrInvalidNZB
+						return nil, nzbAdmission{}, ErrInvalidNZB
 					}
 				} else {
 					name, err = checkVideoName(posted)
 					if err != nil {
-						return nil, err
+						return nil, nzbAdmission{}, err
 					}
 					if name == "" {
 						switch extension := strings.ToLower(path.Ext(posted)); {
@@ -216,19 +224,19 @@ func parseNZBWithPassword(data []byte, acceptPassword bool) ([]record, error) {
 				segments++
 				if raw, ok := attrs["bytes"]; ok {
 					if size, err := strconv.ParseUint(raw, 10, 64); err != nil || size == 0 {
-						return nil, ErrInvalidNZB
+						return nil, nzbAdmission{}, ErrInvalidNZB
 					}
 				}
 				n, err := strconv.Atoi(attrs["number"])
 				if err != nil || n < 1 || n > maxSegments || segments > maxSegments || ids[n] != "" {
-					return nil, ErrInvalidNZB
+					return nil, nzbAdmission{}, ErrInvalidNZB
 				}
 				var segment struct {
 					ID    string    `xml:",chardata"`
 					Child *struct{} `xml:",any"`
 				}
 				if d.DecodeElement(&segment, &t) != nil || segment.Child != nil {
-					return nil, ErrInvalidNZB
+					return nil, nzbAdmission{}, ErrInvalidNZB
 				}
 				stack = stack[:len(stack)-1]
 				id := strings.TrimSpace(segment.ID)
@@ -236,12 +244,12 @@ func parseNZBWithPassword(data []byte, acceptPassword bool) ([]record, error) {
 					id = strings.Clone(id)
 				}
 				if !validMessageID(id) || seen[id] {
-					return nil, ErrInvalidNZB
+					return nil, nzbAdmission{}, ErrInvalidNZB
 				}
 				seen[id] = true
 				ids[n] = id
 			default:
-				return nil, ErrInvalidNZB
+				return nil, nzbAdmission{}, ErrInvalidNZB
 			}
 		case xml.EndElement:
 			if collectPassword && t.Name.Local == "meta" {
@@ -250,12 +258,12 @@ func parseNZBWithPassword(data []byte, acceptPassword bool) ([]record, error) {
 			stack = stack[:len(stack)-1]
 			if t.Name.Local == "file" {
 				if len(ids) == 0 {
-					return nil, ErrInvalidNZB
+					return nil, nzbAdmission{}, ErrInvalidNZB
 				}
 				ordered := make([]string, len(ids))
 				for i := range ordered {
 					if ids[i+1] == "" {
-						return nil, ErrInvalidNZB
+						return nil, nzbAdmission{}, ErrInvalidNZB
 					}
 					ordered[i] = ids[i+1]
 				}
@@ -264,14 +272,14 @@ func parseNZBWithPassword(data []byte, acceptPassword bool) ([]record, error) {
 					if len(records) == 0 {
 						archive = archiveVolume.MatchString(name)
 					} else if archive != archiveVolume.MatchString(name) {
-						return nil, ErrUnsupported
+						return nil, nzbAdmission{}, ErrUnsupported
 					}
 					if archive && len(records) >= maxVolumes || !archive && len(records) >= maxVideos {
-						return nil, ErrInvalidNZB
+						return nil, nzbAdmission{}, ErrInvalidNZB
 					}
 					for _, r := range records {
 						if strings.EqualFold(name, r.Name) {
-							return nil, ErrInvalidNZB
+							return nil, nzbAdmission{}, ErrInvalidNZB
 						}
 					}
 					records = append(records, record{Name: strings.Clone(name), IDs: ordered})
@@ -292,33 +300,33 @@ func parseNZBWithPassword(data []byte, acceptPassword bool) ([]record, error) {
 				}
 			}
 			if len(bytes.TrimSpace(t)) != 0 && (len(stack) == 0 || stack[len(stack)-1] != "meta" && stack[len(stack)-1] != "group") {
-				return nil, ErrInvalidNZB
+				return nil, nzbAdmission{}, ErrInvalidNZB
 			}
 		}
 	}
 	if !root || files == 0 {
-		return nil, ErrInvalidNZB
+		return nil, nzbAdmission{}, ErrInvalidNZB
 	}
 	if len(records) == 0 {
-		return nil, ErrUnsupported
+		return nil, nzbAdmission{}, ErrUnsupported
 	}
 	if passwordTag && (otherFile || sfvSidecars > 1 || nfoSidecars > 1 || !archive && len(records) != 1) {
-		return nil, ErrUnsupported
+		return nil, nzbAdmission{}, ErrUnsupported
 	}
+	admission := nzbAdmission{verifyPlain: passwordTag}
 	if archive {
 		ordered, err := orderedRAR(records)
 		if err != nil {
-			return nil, err
+			return nil, nzbAdmission{}, err
 		}
 		records = ordered
 		value := password[:passwordLen]
 		if len(value) != 0 && utf8.Valid(value) && utf8.RuneCount(value) <= maxRARPasswordChars &&
 			bytes.IndexByte(value, 0) < 0 {
-			records[0].password = bytes.Clone(value)
+			admission.password = bytes.Clone(value)
 		}
 	} else {
 		sort.Slice(records, func(i, j int) bool { return records[i].Name < records[j].Name })
 	}
-	records[0].verifyPlain = passwordTag
-	return records, nil
+	return records, admission, nil
 }

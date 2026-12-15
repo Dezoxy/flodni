@@ -37,17 +37,13 @@ type File struct {
 	crypt *archiveKey
 }
 
-// record is the on-disk representation. IDs are in yEnc part order.
+// record is the metadata-only on-disk representation. IDs are in yEnc part order.
 type record struct {
 	Name   string   `json:"name"`
 	Size   int64    `json:"size"`
 	Stride int64    `json:"stride,omitempty"`
 	IDs    []string `json:"ids,omitempty"`
 	Spans  []span   `json:"spans,omitempty"`
-
-	crypt       *archiveKey
-	password    []byte // Admission only. It is never serialized.
-	verifyPlain bool   // Admission only. It is never serialized.
 }
 
 // A direct post is a single span containing the entire file. Persist spans
@@ -99,12 +95,11 @@ func validManifestLayout(records []record, sealed bool) bool {
 			r.Stride != 0 || r.IDs != nil) {
 			return false
 		}
-		encrypted := sealed || r.crypt != nil
-		if encrypted && r.Spans == nil {
+		if sealed && r.Spans == nil {
 			return false
 		}
 		remaining := r.Size
-		if encrypted {
+		if sealed {
 			remaining = encryptedMemberSize(r.Size)
 		}
 		if remaining <= 0 {
@@ -130,10 +125,13 @@ func validManifestLayout(records []record, sealed bool) bool {
 	return true
 }
 
-func mediaFiles(records []record) []*File {
+func mediaFiles(records []record, key *archiveKey) []*File {
 	files := make([]*File, len(records))
 	for i, r := range records {
-		files[i] = &File{Name: r.Name, Size: r.Size, spans: r.mediaSpans(), crypt: r.crypt}
+		files[i] = &File{Name: r.Name, Size: r.Size, spans: r.mediaSpans()}
+	}
+	if key != nil {
+		files[0].crypt = key
 	}
 	return files
 }
@@ -188,35 +186,36 @@ func (l *Library) List() []*Release {
 }
 
 func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
-	records, err := parseNZBWithPassword(nzb, l.ArchiveKeyReady())
+	records, admission, err := parseNZBWithPassword(nzb, l.ArchiveKeyReady())
 	if err != nil {
 		return nil, err
 	}
+	var key *archiveKey
 	if archiveVolume.MatchString(records[0].Name) {
-		media, err := l.probeArchive(ctx, records)
-		clear(records[0].password)
-		records[0].password = nil
+		media, memberKey, err := l.probeArchive(ctx, records, admission)
+		clear(admission.password)
 		if err != nil {
 			return nil, err
 		}
 		records = []record{media}
+		key = memberKey
 	} else {
 		for i := range records {
-			if _, _, err := l.probe(ctx, &records[i]); err != nil {
+			if _, _, err := l.probe(ctx, &records[i], admission.verifyPlain); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if !validRecords(records) {
+	if !validManifestLayout(records, key != nil) {
 		return nil, ErrInvalidNZB
 	}
 	// Only check playable content. Probe bodies may have come from cache,
 	// so include the endpoints even when reimporting a known release.
-	files := mediaFiles(records)
+	files := mediaFiles(records, key)
 	if err := l.checkAvailable(ctx, files); err != nil {
 		return nil, fmt.Errorf("check article availability: %w", err)
 	}
-	id, data, err := l.encodeManifest(records)
+	id, data, err := l.encodeManifest(records, key)
 	if err != nil {
 		return nil, err
 	}

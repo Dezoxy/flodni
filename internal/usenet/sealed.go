@@ -31,12 +31,11 @@ func sealedManifestDigest(records []byte) [sha256.Size]byte {
 	return digest
 }
 
-func (l *Library) encodeManifest(records []record) (string, []byte, error) {
+func (l *Library) encodeManifest(records []record, key *archiveKey) (string, []byte, error) {
 	metadata, err := json.Marshal(records)
 	if err != nil || len(metadata) > MaxNZBBytes {
 		return "", nil, ErrInvalidNZB
 	}
-	key := records[0].crypt
 	if key == nil {
 		return manifestID(metadata), metadata, nil
 	}
@@ -64,41 +63,40 @@ func (l *Library) encodeManifest(records []record) (string, []byte, error) {
 
 func archiveKeyLength(n int) bool { return n == 16 || n == 32 }
 
-func sealedRecords(data []byte, id string, seal cipher.AEAD) ([]record, error) {
+func sealedRecords(data []byte, id string, seal cipher.AEAD) ([]record, *archiveKey, error) {
 	var envelope sealedManifest
 	// Random-nonce GCM prepends a 12-byte nonce and appends a 16-byte tag.
 	const overhead = 12 + 16
 	if json.Unmarshal(data, &envelope) != nil || envelope.Version != sealedManifestVersion ||
 		!archiveKeyLength(len(envelope.Sealed)-overhead-aes.BlockSize) ||
 		len(envelope.Records) != 1 || !validManifestLayout(envelope.Records, true) {
-		return nil, ErrInvalidNZB
+		return nil, nil, ErrInvalidNZB
 	}
 	// Reject duplicate and unknown fields and alternate encodings.
 	canonical, err := json.Marshal(envelope)
 	if err != nil || !bytes.Equal(canonical, data) {
-		return nil, ErrInvalidNZB
+		return nil, nil, ErrInvalidNZB
 	}
 	metadata, err := json.Marshal(envelope.Records)
 	if err != nil {
-		return nil, ErrInvalidNZB
+		return nil, nil, ErrInvalidNZB
 	}
 	digest := sealedManifestDigest(metadata)
 	if hex.EncodeToString(digest[:]) != id {
-		return nil, ErrInvalidNZB
+		return nil, nil, ErrInvalidNZB
 	}
 	if seal == nil {
-		return nil, errLockedManifest
+		return nil, nil, errLockedManifest
 	}
 	payload, err := seal.Open(nil, nil, envelope.Sealed, digest[:])
 	if err != nil {
-		return nil, errLockedManifest
+		return nil, nil, errLockedManifest
 	}
 	defer clear(payload)
 	if !archiveKeyLength(len(payload) - aes.BlockSize) {
-		return nil, ErrInvalidNZB
+		return nil, nil, ErrInvalidNZB
 	}
 	key := &archiveKey{key: bytes.Clone(payload[aes.BlockSize:])}
 	copy(key.iv[:], payload[:aes.BlockSize])
-	envelope.Records[0].crypt = key
-	return envelope.Records, nil
+	return envelope.Records, key, nil
 }

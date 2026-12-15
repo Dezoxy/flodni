@@ -31,7 +31,7 @@ func videoMagic(name string, data []byte) bool {
 	return len(data) >= 8 && string(data[4:8]) == "ftyp"
 }
 
-func (l *Library) probe(ctx context.Context, r *record) (Article, Article, error) {
+func (l *Library) probe(ctx context.Context, r *record, verifyPlain bool) (Article, Article, error) {
 	if err := ctx.Err(); err != nil {
 		return Article{}, Article{}, err
 	}
@@ -60,7 +60,7 @@ func (l *Library) probe(ctx context.Context, r *record) (Article, Article, error
 	if !validPart(last, n-1, n, r.Size, r.Stride) {
 		return Article{}, Article{}, ErrUnsupported
 	}
-	if r.verifyPlain && !archive {
+	if verifyPlain && !archive {
 		ends := verifiedBoundaries{{offset: first.Begin, data: first.Data}, {offset: last.Begin, data: last.Data}}
 		if err := verifyPlainVideo(r.Name, r.Size, ends); err != nil {
 			return Article{}, Article{}, err

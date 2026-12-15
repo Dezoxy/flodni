@@ -15,14 +15,14 @@ import (
 
 func syntheticWrappingKey(fill byte) []byte { return bytes.Repeat([]byte{fill}, 32) }
 
-func syntheticSealedRecord(name string, keyBytes int) record {
+func syntheticSealedRecords(name string, keyBytes int) ([]record, *archiveKey) {
 	r := storedRecord()
 	r.Name = name
 	r.Spans[0].Length = 8
 	r.Spans[1].Size, r.Spans[1].Stride, r.Spans[1].Length = 12, 12, 8
-	r.crypt = &archiveKey{key: bytes.Repeat([]byte("d"), keyBytes)}
-	copy(r.crypt.iv[:], []byte("synthetic-IV-123"))
-	return r
+	key := &archiveKey{key: bytes.Repeat([]byte("d"), keyBytes)}
+	copy(key.iv[:], []byte("synthetic-IV-123"))
+	return []record{r}, key
 }
 
 func TestArchiveKeyConfiguration(t *testing.T) {
@@ -47,16 +47,17 @@ func TestSealedManifestStableIdentityAndPrivateEncoding(t *testing.T) {
 			t.Fatal("synthetic wrapping key did not enable encryption")
 		}
 		clear(key) // Opening the catalog has already copied its key schedule.
-		r := syntheticSealedRecord("encrypted.mkv", width)
-		r.password = []byte("this-synthetic-password-must-not-be-serialized")
-		id, data, err := lib.encodeManifest([]record{r})
-		same, again, repeat := lib.encodeManifest([]record{r})
-		records, _ := json.Marshal([]record{r})
-		if err != nil || repeat != nil || id == "" || same != id || id == manifestID(records) ||
+		records, member := syntheticSealedRecords("encrypted.mkv", width)
+		id, data, err := lib.encodeManifest(records, member)
+		other := &archiveKey{key: bytes.Repeat([]byte("w"), width), iv: [16]byte{0xbd}}
+		same, again, repeat := lib.encodeManifest(records, other)
+		metadata, _ := json.Marshal(records)
+		const previousID = "eb355e088bed4a28ca243bd2df2c05cc0df7eefb5c8f15deb3162ed94c65abfb"
+		if err != nil || repeat != nil || id != previousID || same != id || id == manifestID(metadata) ||
 			bytes.Equal(data, again) || len(data) != len(again) || data[0] != '{' {
 			t.Fatal("unstable encrypted identity or missing randomized authenticated envelope")
 		}
-		for _, secret := range [][]byte{r.password, r.crypt.key, r.crypt.iv[:], recovery} {
+		for _, secret := range [][]byte{member.key, member.iv[:], other.key, recovery} {
 			for _, encoded := range []string{string(secret), hex.EncodeToString(secret), base64.StdEncoding.EncodeToString(secret)} {
 				if bytes.Contains(data, []byte(encoded)) {
 					t.Fatal("secret material appeared in the manifest")
@@ -83,7 +84,7 @@ func TestSealedManifestStableIdentityAndPrivateEncoding(t *testing.T) {
 			t.Fatal("encrypted release identity or catalog accounting changed after restart")
 		}
 		f := release.Files[0]
-		if f.Size != r.Size || !f.crypt.equal(r.crypt) {
+		if f.Size != records[0].Size || !f.crypt.equal(member) {
 			t.Fatal("restored catalog did not preserve the logical size and archive cipher")
 		}
 		api, err := json.Marshal(release)
@@ -105,11 +106,11 @@ func TestLockedManifestsPreserveClearAndReadableReleases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstID, first, err := firstLib.encodeManifest([]record{syntheticSealedRecord("first.mkv", 16)})
+	firstID, first, err := firstLib.encodeManifest(syntheticSealedRecords("first.mkv", 16))
 	if err != nil {
 		t.Fatal(err)
 	}
-	secondID, second, err := secondLib.encodeManifest([]record{syntheticSealedRecord("second.mkv", 32)})
+	secondID, second, err := secondLib.encodeManifest(syntheticSealedRecords("second.mkv", 32))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +151,7 @@ func TestLockedManifestsPreserveClearAndReadableReleases(t *testing.T) {
 			s.Releases != loaded || s.UsedBytes != total || lib.Get(plainID) == nil {
 			t.Fatal("locked release accounting affected clear media or admission readiness")
 		}
-		if _, _, err := lib.encodeManifest([]record{syntheticSealedRecord("new.mkv", 16)}); !errors.Is(err, ErrUnsupported) {
+		if _, _, err := lib.encodeManifest(syntheticSealedRecords("new.mkv", 16)); !errors.Is(err, ErrUnsupported) {
 			t.Fatal("a catalog with locked entries admitted a newly encrypted manifest")
 		}
 		if _, err := lib.Add(t.Context(), []byte(videoNZB)); !errors.Is(err, ErrCatalogFull) {
@@ -176,7 +177,7 @@ func TestSealedManifestRejectsMalformedAndUnauthenticEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, good, err := original.encodeManifest([]record{syntheticSealedRecord("encrypted.mkv", 32)})
+	id, good, err := original.encodeManifest(syntheticSealedRecords("encrypted.mkv", 32))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +232,7 @@ func TestSealedManifestRejectsMalformedAndUnauthenticEntries(t *testing.T) {
 		bytes.Replace(good, []byte(`{"name":"encrypted.mkv"`), []byte(`{"name":"encrypted.mkv","name":"encrypted.mkv"`), 1),
 		append(bytes.Clone(good), '\n'),
 	} {
-		if _, err := sealedRecords(data, id, original.archiveSeal); !errors.Is(err, ErrInvalidNZB) {
+		if _, _, err := sealedRecords(data, id, original.archiveSeal); !errors.Is(err, ErrInvalidNZB) {
 			t.Fatal("noncanonical or duplicate JSON fields were admitted")
 		}
 	}
@@ -260,28 +261,27 @@ func TestExactNZBPasswordIntake(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := bytes.Replace(raw, []byte("<nzb>"), []byte("<nzb><head>"+tc.meta+"</head>"), 1)
-			results, err := parseNZBWithPassword(body, true)
+			results, admission, err := parseNZBWithPassword(body, true)
 			if tc.invalid {
 				if err == nil {
 					t.Fatal("malformed password tag was accepted")
 				}
 				return
 			}
-			if err != nil || len(results) != 2 || !results[0].verifyPlain ||
-				results[0].Name != "asset.part01.rar" || string(results[0].password) != tc.want ||
-				len(results[1].password) != 0 {
+			if err != nil || len(results) != 2 || !admission.verifyPlain ||
+				results[0].Name != "asset.part01.rar" || string(admission.password) != tc.want {
 				t.Fatal("incorrect selection or handling of tagged password text")
 			}
-			clear(results[0].password)
-			disabled, err := parseNZB(body)
-			if err != nil || len(disabled[0].password) != 0 || !disabled[0].verifyPlain {
+			clear(admission.password)
+			_, disabled, err := parseNZBWithPassword(body, false)
+			if err != nil || len(disabled.password) != 0 || !disabled.verifyPlain {
 				t.Fatal("disabled parser retained password or dropped clear video proof")
 			}
 		})
 	}
 	body := bytes.Replace(namedVolumesNZB("asset.mkv"), []byte("<nzb>"), []byte(`<nzb><head><meta type="password">a</meta></head>`), 1)
-	results, err := parseNZBWithPassword(body, true)
-	if err != nil || len(results) != 1 || !results[0].verifyPlain || len(results[0].password) != 0 {
+	results, admission, err := parseNZBWithPassword(body, true)
+	if err != nil || len(results) != 1 || !admission.verifyPlain || len(admission.password) != 0 {
 		t.Fatal("a direct-media tag was retained as executable password material")
 	}
 }
@@ -295,11 +295,58 @@ func TestNZBPasswordIntakeNamespace(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := bytes.Replace(raw, []byte("<nzb>"), []byte(tc.root+`<head><meta type="password">synthetic</meta></head>`), 1)
-			records, err := parseNZBWithPassword(body, true)
-			if err != nil || len(records) != 2 || !records[0].verifyPlain || string(records[0].password) != tc.want {
+			records, admission, err := parseNZBWithPassword(body, true)
+			if err != nil || len(records) != 2 || !admission.verifyPlain || string(admission.password) != tc.want {
 				t.Fatal("NZB namespace did not preserve clear proof and limit password intake")
 			}
-			clear(records[0].password)
+			clear(admission.password)
+		})
+	}
+}
+
+func TestClearManifestIdentityIgnoresNZBPassword(t *testing.T) {
+	for _, kind := range []string{"direct", "archive"} {
+		t.Run(kind, func(t *testing.T) {
+			var source *stubSource
+			var raw string
+			if kind == "direct" {
+				source, raw = directTaggedFixture(".mkv")
+			} else {
+				video := taggedArchiveVideo(".mkv")
+				var nzb []byte
+				source, nzb = fixtureVolumeNZBWithStride(taggedArchiveVolumes(4, ".mkv", video), taggedArchiveStride)
+				raw = string(nzb)
+			}
+			var wantID string
+			var wantEncoded []byte
+			for _, value := range []string{"", "synthetic-alpha-secret", "synthetic-beta-secret"} {
+				input := raw
+				if value != "" {
+					input = strings.Replace(passwordTagged(raw), ignoredPassword, value, 1)
+				}
+				dir := t.TempDir()
+				lib, err := OpenWithArchiveKey(dir, source, DefaultCatalogQuotaBytes, syntheticWrappingKey(17))
+				if err != nil {
+					t.Fatal(err)
+				}
+				rel, err := lib.Add(t.Context(), []byte(input))
+				if err != nil {
+					t.Fatal(err)
+				}
+				encoded, err := os.ReadFile(filepath.Join(dir, rel.ID+".json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if value == "" {
+					wantID, wantEncoded = rel.ID, encoded
+				} else if rel.ID != wantID || !bytes.Equal(encoded, wantEncoded) ||
+					bytes.Contains(encoded, []byte(value)) {
+					t.Fatal("changing the NZB password changed a clear manifest or its release identity")
+				}
+				if len(encoded) == 0 || encoded[0] != '[' || rel.ID != manifestID(encoded) {
+					t.Fatal("clear manifest did not preserve the legacy identity format")
+				}
+			}
 		})
 	}
 }

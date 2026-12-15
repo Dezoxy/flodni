@@ -198,17 +198,17 @@ func readManifest(root *os.Root, name, id string, entry os.FileInfo, seal cipher
 		return nil, ErrInvalidNZB
 	}
 	if len(data) > 0 && data[0] == '{' {
-		records, err := sealedRecords(data, id, seal)
+		records, key, err := sealedRecords(data, id, seal)
 		if err != nil {
 			return nil, err
 		}
-		return mediaFiles(records), nil
+		return mediaFiles(records, key), nil
 	}
 	var records []record
 	if manifestID(data) != id || json.Unmarshal(data, &records) != nil || !validRecords(records) {
 		return nil, ErrInvalidNZB
 	}
-	return mediaFiles(records), nil
+	return mediaFiles(records, nil), nil
 }
 
 // Publish complete files with an exclusive hard link. A corrupt manifest,
