@@ -464,8 +464,8 @@ make preparation yield. Other phases still wait for playback to end.
 A scheduling wait ends when pressure subsides. A manual pause or restart
 needs an explicit resume. Check the job's wait reason in `status`.
 
-Whole-piece grants refill at 4 MiB/s in normal conditions and 1 MiB/s
-during steady playback, with a burst allowance of 32 MiB in both modes.
+Whole-piece grants refill at 100 Mbit/s (12,500,000 bytes/s) while idle
+and at 1 MiB/s during steady playback. Both modes allow a 32 MiB burst.
 The worker spaces new torrent activations at least three seconds apart.
 During steady playback it can start a new torrent only if every still-live
 torrent it previously started is serving confirmed playback. All live

@@ -26,7 +26,7 @@ func TestSubtitlePassScheduleWaitsForTokensBeforeItemDeadline(t *testing.T) {
 		if err := s.wait(t.Context(), subtitleLocalPieceBytes, false, 0, func() error { return nil }); err != nil {
 			t.Fatal(err)
 		}
-		if elapsed := time.Since(now); elapsed != 8*time.Second {
+		if elapsed := time.Since(now); elapsed != 2_684_354_560*time.Nanosecond {
 			t.Fatalf("waiting before attempt = %v", elapsed)
 		}
 		if err := s.permitPiece(4<<20, false); err != nil {
@@ -36,8 +36,36 @@ func TestSubtitlePassScheduleWaitsForTokensBeforeItemDeadline(t *testing.T) {
 			t.Fatalf("wait consumed unused tokens: balance=%d", balance)
 		}
 		status := s.status()
-		if status.Waiting != "" || status.Waits["piece_rate"] != 1 || status.WaitMS["piece_rate"] != 8_000 {
+		if status.Waiting != "" || status.Waits["piece_rate"] != 1 || status.WaitMS["piece_rate"] != 2_684 {
 			t.Fatalf("rate wait accounting: %+v", status)
+		}
+	})
+}
+
+func TestSubtitlePassSchedulePreservesTokensAcrossPlaybackRates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newSubtitlePassSchedule()
+		if err := s.permitPiece(subtitleLocalPieceBytes, false); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(125 * time.Millisecond)
+		s.steady.Store(true)
+		now := time.Now()
+		if speed, tokens := s.pieceLimit(now), int(s.piece.TokensAt(now)); speed != 1<<20 || tokens != 1_562_500 {
+			t.Fatalf("entering playback: rate=%v tokens=%d", speed, tokens)
+		}
+
+		time.Sleep(2 * time.Second)
+		s.steady.Store(false)
+		now = time.Now()
+		if speed, tokens := s.pieceLimit(now), int(s.piece.TokensAt(now)); speed != 12_500_000 || tokens != 3_659_652 {
+			t.Fatalf("leaving playback: rate=%v tokens=%d", speed, tokens)
+		}
+		if err := s.wait(t.Context(), subtitleLocalPieceBytes, false, 0, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(now); elapsed != 2_391_582_400*time.Nanosecond {
+			t.Fatalf("remaining refill after playback = %v", elapsed)
 		}
 	})
 }
