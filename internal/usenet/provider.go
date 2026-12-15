@@ -1,0 +1,164 @@
+package usenet
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/javi11/nntppool/v5"
+)
+
+const (
+	MaxArticleBytes     = 4 << 20
+	providerConnections = 4
+)
+
+// Article describes one verified yEnc span. Data is shared and read-only.
+// Size counts decoded bytes in the entire file. Begin is zero-based, Part
+// is one-based and Total is zero when the poster omitted the part count.
+type Article struct {
+	Data        []byte
+	Size, Begin int64
+	Part, Total int
+}
+
+// Provider owns a lazy NNTP pool and a small FIFO of decoded articles.
+// Adjacent FUSE reads often need different slices of the same article.
+type Provider struct {
+	client *nntppool.Client
+	slots  chan struct{}
+	mu     sync.Mutex
+	cache  [8]cachedArticle
+	next   int
+}
+
+type cachedArticle struct {
+	id      string
+	article Article
+}
+
+// NewProvider prepares a TLS-only provider without contacting it.
+func NewProvider(ctx context.Context, address, username, password string) (*Provider, error) {
+	return newProvider(ctx, address, username, password, nil)
+}
+
+func newProvider(ctx context.Context, address, username, password string, roots *x509.CertPool) (*Provider, error) {
+	host, port, err := net.SplitHostPort(address)
+	n, portErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || portErr != nil || n == 0 || host == "" || strings.ContainsAny(host, " \t\r\n\x00/@?#") {
+		return nil, errors.New("invalid NNTP host or port")
+	}
+	for _, field := range []string{username, password} {
+		if strings.TrimSpace(field) == "" || len(field) > 480 || strings.ContainsAny(field, "\r\n\x00") {
+			return nil, errors.New("invalid NNTP credentials")
+		}
+	}
+	client, err := nntppool.NewClient(ctx, []nntppool.Provider{{
+		Name:        "usenet",
+		Host:        address,
+		Auth:        nntppool.Auth{Username: username, Password: password},
+		TLSConfig:   &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, RootCAs: roots},
+		Connections: providerConnections,
+		IdleTimeout: time.Minute,
+		SkipPing:    true,
+	}})
+	if err != nil {
+		return nil, errors.New("creating NNTP pool failed")
+	}
+	return &Provider{client: client, slots: make(chan struct{}, providerConnections)}, nil
+}
+
+func (p *Provider) Close() error { return p.client.Close() }
+
+// BODY commands interpolate the bare ID inside angle brackets. The RFC 5536
+// size limit includes those two brackets.
+func validMessageID(id string) bool {
+	left, right, ok := strings.Cut(id, "@")
+	if !ok || left == "" || right == "" || strings.Contains(right, "@") || len(id) > 248 {
+		return false
+	}
+	for _, r := range id {
+		if r < 33 || r > 126 || r == '<' || r == '>' {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *Provider) Fetch(ctx context.Context, id string) (Article, error) {
+	if !validMessageID(id) {
+		return Article{}, errors.New("invalid NNTP message ID")
+	}
+	if err := ctx.Err(); err != nil {
+		return Article{}, err
+	}
+	p.mu.Lock()
+	for _, entry := range p.cache {
+		if entry.id == id {
+			p.mu.Unlock()
+			return entry.article, nil
+		}
+	}
+	p.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	select {
+	case p.slots <- struct{}{}:
+		defer func() { <-p.slots }()
+	case <-ctx.Done():
+		return Article{}, ctx.Err()
+	}
+	var data articleBuffer
+	body, err := p.client.Fetch(ctx, nntppool.Req{MessageID: id, Writer: &data})
+	if ctx.Err() != nil {
+		return Article{}, ctx.Err()
+	}
+	// Only a definitive miss makes the NZB unusable. Timeouts and
+	// unconfirmed misses must not cause a release to be blocklisted.
+	if errors.Is(err, nntppool.ErrArticleNotFound) {
+		return Article{}, ErrUnsupported
+	}
+	if err != nil {
+		// A provider error can contain the message ID or the full server reply.
+		return Article{}, errors.New("NNTP article fetch failed")
+	}
+	if body.Encoding != nntppool.EncodingYEnc || !body.CRCValid || len(data) == 0 || len(data) != body.BytesDecoded {
+		return Article{}, errors.New("invalid or unverified yEnc article")
+	}
+	m := body.YEnc
+	// nntppool already subtracts one from =ypart begin. A single-part
+	// article without =ypart has Part=0 and spans the entire file.
+	if m.Part == 0 && m.PartBegin == 0 && m.FileSize == int64(len(data)) {
+		m.Part = 1
+	}
+	if m.Part < 1 || m.Total < 0 || (m.Total != 0 && m.Part > m.Total) ||
+		m.PartSize != int64(len(data)) || m.PartBegin < 0 || m.FileSize < m.PartSize ||
+		m.PartBegin > m.FileSize-m.PartSize || (m.Part == 1) != (m.PartBegin == 0) {
+		return Article{}, errors.New("inconsistent yEnc span")
+	}
+	article := Article{Data: data, Size: m.FileSize, Begin: m.PartBegin, Part: int(m.Part), Total: int(m.Total)}
+	p.mu.Lock()
+	p.cache[p.next] = cachedArticle{id, article}
+	p.next = (p.next + 1) % len(p.cache)
+	p.mu.Unlock()
+	return article, nil
+}
+
+// Stream into a limited writer instead of letting the pool allocate from
+// size declarations in an untrusted article.
+type articleBuffer []byte
+
+func (b *articleBuffer) Write(data []byte) (int, error) {
+	if len(data) > MaxArticleBytes-len(*b) {
+		return 0, errors.New("NNTP article exceeds size limit")
+	}
+	*b = append(*b, data...)
+	return len(data), nil
+}

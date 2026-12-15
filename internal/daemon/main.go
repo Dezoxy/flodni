@@ -326,6 +326,16 @@ func Run() {
 		os.Exit(1)
 	}
 	app.jwt = jwtVerifier
+	usenetLibrary, stopUsenet, usenetErr := startUsenet(os.Getenv("FLODNI_USENET_CONFIG"), source, GetStateDir(), auth)
+	if usenetErr != nil {
+		logger.Error("[Usenet] refusing to start: " + usenetErr.Error())
+		fmt.Fprintln(os.Stderr, "refusing to start: "+usenetErr.Error())
+		os.Exit(1)
+	}
+	defer stopUsenet()
+	if usenetLibrary != nil {
+		logger.Info("[Usenet] embedded provider enabled")
+	}
 	app.cacheVolume = warmup.OpenAllocationGuard(gc().WarmupDir, gc().CacheVolumeQuotaGiB)
 	if app.cacheVolume != nil {
 		defer func() { _ = app.cacheVolume.Close() }()
@@ -809,6 +819,7 @@ func Run() {
 		startWarmNext(libMgr)
 		libHandler := library.NewHandler(libMgr)
 		ctl.LibraryAdd = libHandler.Add
+		ctl.LibraryNZB = newNZBHandler(usenetLibrary)
 		ctl.LibraryRemove = libHandler.Remove
 		ctl.LibraryList = libHandler.List
 		ctl.LibraryInspect = libHandler.Inspect
@@ -852,7 +863,11 @@ func Run() {
 		WriteTimeout:      600 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	rootData := &VirtualMkvRoot{sourcePath: source, subtitleMount: newConfiguredSubtitleMount(gc(), backgroundStopChan)}
+	rootData := &VirtualMkvRoot{
+		sourcePath:    source,
+		subtitleMount: newConfiguredSubtitleMount(gc(), backgroundStopChan),
+		usenet:        usenetLibrary,
+	}
 	defer stopSubtitleMount(rootData.subtitleMount)
 	app.subtitlePlanMount.Store(rootData.subtitleMount)
 	defer app.subtitlePlanMount.Store(nil)
@@ -912,8 +927,11 @@ func Run() {
 				}
 				return server.Unmount()
 			},
-			detach:          func() error { return lazyDetach(mount) },
-			closeEngine:     torr.StopEngine,
+			detach: func() error { return lazyDetach(mount) },
+			closeEngine: func() {
+				torr.StopEngine()
+				stopUsenet()
+			},
 			restartRequired: restartRequested.Load(),
 			logf:            flog.Logf(logger),
 		}, shutdownDeadline, shutdownDetachAfter)
@@ -929,6 +947,7 @@ func Run() {
 		logger.Error("FUSE mount failed", "err", err)
 		app.closeSubtitlePass()
 		stopSubtitleMount(rootData.subtitleMount)
+		stopUsenet()
 		os.Exit(1)
 	}
 

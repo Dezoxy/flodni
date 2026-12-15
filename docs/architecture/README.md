@@ -6,8 +6,8 @@ Flodni
 
 ## Purpose
 
-Presents torrents as ordinary media files and streams their bytes on demand
-to a media server.
+Presents torrents and optional direct Usenet posts as ordinary files and
+streams their bytes on demand to a media server.
 
 ## Architecture model
 
@@ -43,6 +43,7 @@ to a media server.
 - [0014 Bound cache growth on a dedicated volume](decisions/0014-bound-cache-growth.md) (accepted)
 - [0015 Prepare subtitles during steady playback](decisions/0015-prepare-subtitles-during-steady-playback.md) (accepted)
 - [0016 Prepare subtitles in parallel when idle](decisions/0016-prepare-subtitles-in-parallel.md) (accepted)
+- [0017 Embed an optional Usenet reader](decisions/0017-embed-usenet.md) (accepted)
 
 New ADR: copy [templates/adr.md](templates/adr.md) to
 `decisions/NNNN-short-title.md`. Keep this index up to date; there is

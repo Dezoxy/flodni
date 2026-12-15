@@ -9,7 +9,7 @@ when they are read. Nothing is downloaded to disk in full.
 ### Context
 
 A media server (Plex) reads files from a FUSE mount that Flodni
-provides. Each file is backed by a small stub on the host that names a
+provides. Each torrent file is backed by a small stub on the host that names a
 torrent and a file inside it. When the media server reads a byte range, Flodni
 asks its torrent engine for the pieces that hold it.
 
@@ -21,16 +21,22 @@ add is not Flodni's job.
 
 ### What runs
 
-Flodni is one Go process. It owns three kinds of state on the host: the stub
-library, the engine's stores and one configuration file.
+Flodni runs as one Go process. It uses the stub library, engine state,
+configuration and, when enabled, private Usenet manifests and a separate
+provider secret file.
 
 ![Container view: the daemon and the stores it owns](embed:Containers)
 
 ### Inside the daemon
 
-A read enters through the virtual filesystem. Head and index bytes come from
-the on-disk index cache; everything else comes from the torrent engine, which
-talks to the swarm. The library manager owns the stubs and the per-release
+The optional [Usenet reader](../decisions/0017-embed-usenet.md) accepts
+authenticated NZB uploads, probes the selected files and saves manifests.
+Reads below `usenet/` fetch and verify yEnc articles over TLS. Only the
+decoded articles in a small memory cache survive between reads.
+
+For torrents, a read enters through the virtual filesystem. Head and index
+bytes come from the on-disk index cache. The torrent engine gets the rest
+from the swarm. The library manager owns the stubs and the per-release
 warm policy. With warming enabled, the warmer fills eligible files on add
 and a catch-up pass covers the existing library. Catch-up uses free cache
 space by default and can optionally evict windows of files with no recorded

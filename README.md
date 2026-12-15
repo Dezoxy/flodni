@@ -4,8 +4,10 @@ Flodni presents torrents as ordinary media files. Plex scans and plays them
 from a FUSE mount, and the bytes are fetched
 from the swarm when they are read. Nothing is downloaded to disk in full.
 
-It is one Go binary: a torrent engine, a FUSE virtual filesystem and a small
-control API.
+One Go binary runs the torrent engine, FUSE filesystem and control API.
+The optional [embedded Usenet reader](docs/deploy/usenet.md) presents direct
+video posts under `usenet/` on the same mount. It requires authentication.
+Release selection stays with external automation.
 
 ## Status
 
@@ -578,7 +580,7 @@ also holds `read`).
 | `webhook` | The two play webhooks (`POST`), the only routes that take `?token=`. |
 | `metrics` | `GET /metrics*` on the control port. |
 | `read` | Health detail, the startup report, sessions, the library list, file, audit and file-action previews. |
-| `library` | Library add, remove, confirm, inspect and release warm policy. |
+| `library` | Library add, remove, confirm, inspect, release warm policy and optional raw NZB admission. |
 | `file_action` | Dispatch one previewed library file action. |
 | `scrape` | `POST /api/torrents/scrape` and its status. |
 | `engine` | The control port's library probe and the engine's torrent list, active and get, settings get, cache and streaming routes. `/stream` plays or reports a hash the engine already holds and never adds by link. |

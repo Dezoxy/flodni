@@ -4,6 +4,20 @@ What is being worked on, in order. Each step is one pull request, merged only
 when every required check passes. [ideas.md](ideas.md) holds what is not
 planned yet.
 
+## Embedded Usenet
+
+1. **Direct video posts.** [IMPLEMENTED] Optional authenticated NZB admission,
+   immutable manifests and read-only FUSE ranges over TLS. See the
+   [operator guide](deploy/usenet.md). Live provider compatibility and
+   playback performance still need a trial.
+2. **Admission and playback trial.** [PLANNED] Measure unsupported layouts,
+   missing articles, admission time, start latency and random seeks.
+   Test simultaneous playback and restore before changing defaults.
+3. **Lifecycle and coverage.** [DESIGNED] Add reference-aware retirement
+   and capacity reporting. Use trial results to prioritize obfuscated direct
+   files and stored, unencrypted multi-volume archives. Require seekable
+   ranges, bounded memory and corruption tests before accepting each format.
+
 ## Trim to the streaming core
 
 Flodni keeps what streams a torrent through the FUSE mount: the virtual file
