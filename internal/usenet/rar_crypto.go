@@ -74,7 +74,7 @@ func (d *rarDecoder) discardPassword() {
 
 func (d *rarDecoder) lockKDF(ctx context.Context) error {
 	if d == nil || len(d.password) == 0 {
-		return ErrUnsupported
+		return reject(reasonArchivePassword, ErrUnsupported)
 	}
 	select {
 	case <-ctx.Done():
@@ -105,7 +105,7 @@ func (d *rarDecoder) rar4Key(ctx context.Context, salt [8]byte) (*archiveKey, er
 		return cached, nil
 	}
 	if !d.reserveKDF(rar4Rounds) {
-		return nil, ErrUnsupported
+		return nil, reject(reasonArchiveKDF, ErrUnsupported)
 	}
 	key, err := deriveRAR4(ctx, d.password, salt)
 	if err != nil {
@@ -181,11 +181,11 @@ func rar4MixBlock(block []byte) {
 
 func (d *rarDecoder) rar5Key(ctx context.Context, salt rar5Salt, check []byte) (*rar5Secret, error) {
 	if salt.log2 > maxRAR5KDF || len(check) != 12 {
-		return nil, ErrUnsupported
+		return nil, reject(reasonArchiveEncryption, ErrUnsupported)
 	}
 	sum := sha256.Sum256(check[:8])
 	if !hmac.Equal(check[8:], sum[:4]) {
-		return nil, ErrUnsupported
+		return nil, reject(reasonArchiveEncryption, ErrUnsupported)
 	}
 	if err := d.lockKDF(ctx); err != nil {
 		return nil, err
@@ -195,7 +195,7 @@ func (d *rarDecoder) rar5Key(ctx context.Context, salt rar5Salt, check []byte) (
 	if secret == nil {
 		rounds := 1 << salt.log2
 		if !d.reserveKDF(rounds + 32) {
-			return nil, ErrUnsupported
+			return nil, reject(reasonArchiveKDF, ErrUnsupported)
 		}
 		var err error
 		secret, err = deriveRAR5(ctx, d.password, salt.salt, rounds)
@@ -205,7 +205,7 @@ func (d *rarDecoder) rar5Key(ctx context.Context, salt rar5Salt, check []byte) (
 		d.rar5[salt] = secret
 	}
 	if !hmac.Equal(check, secret.check[:]) {
-		return nil, ErrUnsupported
+		return nil, reject(reasonArchivePasswordBad, ErrUnsupported)
 	}
 	return secret, nil
 }

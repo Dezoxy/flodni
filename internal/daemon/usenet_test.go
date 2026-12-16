@@ -242,11 +242,26 @@ func TestUsenetUpload(t *testing.T) {
 	}
 	handler = newNZBHandler(&usenetRuntime{enabled: true, library: lib})
 	call(handler, "GET", nzb, 405)
-	call(handler, "POST", "https://example.org", 400)
-	call(handler, "POST", strings.Repeat("x", usenet.MaxNZBBytes+1), 413)
-	call(handler, "POST", strings.Replace(nzb, ".mkv", ".rar", 1), 422)
+	for _, tc := range []struct {
+		body   string
+		code   int
+		text   string
+		reason string
+	}{
+		{"https://example.org", 400, "invalid NZB\n", "nzb_invalid"},
+		{strings.Replace(nzb, `number="1"`, `number="2"`, 1), 400, "invalid NZB\n", "nzb_segment_gap"},
+		{strings.Repeat("x", usenet.MaxNZBBytes+1), 413, "NZB too large\n", "nzb_too_large"},
+		{strings.Replace(nzb, ".mkv", ".rar", 1), 422, "unsupported NZB\n", "nzb_archive_volumes"},
+	} {
+		rec := call(handler, "POST", tc.body, tc.code)
+		if got := rec.Header().Get(nzbReasonHeader); got != tc.reason || rec.Body.String() != tc.text {
+			t.Fatalf("got header %q and body %q, want %q and %q", got, rec.Body.String(), tc.reason, tc.text)
+		}
+	}
 	failure = errors.New("provider detail one@example.org")
-	call(handler, "POST", nzb, 502)
+	if rec := call(handler, "POST", nzb, 502); rec.Header().Get(nzbReasonHeader) != "" {
+		t.Fatal("unknown provider error exposed a reason")
+	}
 	failure = context.DeadlineExceeded
 	call(handler, "POST", nzb, 504)
 	failure = usenet.ErrCatalogFull
