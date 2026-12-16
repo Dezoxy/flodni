@@ -292,14 +292,17 @@ func TestLibraryRejectBeforePublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []Article{
-		{Size: 10, Part: 1, Data: []byte("RAR!")},
-		{Size: 10, Part: 1, Data: []byte("\x1a\x45\xdf\xa3"), Total: 4},
-		{Size: 12, Part: 1, Data: []byte("\x1a\x45\xdf\xa3")},
+	for _, tc := range []struct {
+		bad    Article
+		reason Reason
+	}{
+		{Article{Size: 10, Part: 1, Data: []byte("RAR!")}, reasonBoundaryVideo},
+		{Article{Size: 10, Part: 1, Data: []byte("\x1a\x45\xdf\xa3"), Total: 4}, reasonBoundaryGeometry},
+		{Article{Size: 12, Part: 1, Data: []byte("\x1a\x45\xdf\xa3")}, reasonBoundaryGeometry},
 	} {
-		s.articles["a@example.invalid"] = bad
-		if _, err = l.Add(t.Context(), []byte(videoNZB)); !errors.Is(err, ErrUnsupported) {
-			t.Error(err)
+		s.articles["a@example.invalid"] = tc.bad
+		if _, err = l.Add(t.Context(), []byte(videoNZB)); !errors.Is(err, ErrUnsupported) || RejectionReason(err) != tc.reason {
+			t.Errorf("error = %v, reason = %q, want %q", err, RejectionReason(err), tc.reason)
 		}
 	}
 	if len(s.checks) != 0 {
