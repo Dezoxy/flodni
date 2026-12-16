@@ -123,8 +123,11 @@ func loadUsenetProviderConfig(path string) (usenetProviderConfig, error) {
 	}
 	if cfg.Connections != nil {
 		var count int
-		if err := json.Unmarshal(cfg.Connections, &count); err != nil || count < 2 || count > 8 {
-			return usenetProviderConfig{}, errors.New("NNTP connections must be between 2 and 8")
+		if err := json.Unmarshal(cfg.Connections, &count); err != nil {
+			return usenetProviderConfig{}, errors.New("NNTP connections must be an integer")
+		}
+		if err := usenet.ValidateProviderConnections(count); err != nil {
+			return usenetProviderConfig{}, err
 		}
 		result.Connections = count
 	}

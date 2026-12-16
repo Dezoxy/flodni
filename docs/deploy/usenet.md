@@ -39,10 +39,21 @@ for proposed integration tests, recovery rules and cache experiments.
 ```
 
 Both numeric settings are optional. `connections` accepts integers from
-2 through 8 and defaults to 4. Playback gets half the slots rounded up.
-Admission, rechecks and prefetch share the remaining slots.
+2 through 8 or exactly 12 and defaults to 4. For totals from 2 through 8,
+playback gets half the slots rounded up. Setting `"connections": 12` opts
+into ten playback slots and two maintenance slots. Admission, rechecks
+and prefetch share the maintenance pool.
 `catalog_quota_bytes` accepts integers from 1 through 536870912 and defaults
 to 134217728 (128 MiB).
+
+Playback slots govern concurrent article fetches. Multiple viewers can reuse
+a cached article or share an in-flight fetch, and uncached reads may queue.
+Ten streams averaging 50 Mbit/s each need 500 Mbit/s of aggregate media
+throughput before protocol overhead. Provider throughput, network capacity,
+bitrate peaks and seeks all affect whether ten viewers can play smoothly.
+To roll back to an older binary, set `"connections": 4` in the provider
+config before starting it. Versions that accept only 2 through 8 reject 12
+and report Usenet as degraded.
 
 TLS requires a trusted certificate matching the host, with TLS 1.2 or
 later. Keep the control port private. Use a protected network or HTTPS
@@ -112,8 +123,8 @@ articles again and reuses the same manifest if its contents match.
 After layout probes, Flodni sends NNTP `STAT` for every required article,
 including any already cached. It requires a positive 223 reply naming
 the same article. Unselected samples and sidecars are excluded. The
-maintenance pool pipelines up to 16 checks per connection. The default
-two maintenance connections allow up to 32 simultaneous checks. A sweep
+maintenance pool pipelines up to 16 checks per connection. Both the default
+and the 12-connection profile allow up to 32 simultaneous checks. A sweep
 stops on failure. Only a complete successful sweep allows publication.
 A playback read requests the articles that contain the requested bytes.
 
@@ -243,10 +254,11 @@ still send the whole reply. One maintenance connection can finish
 receiving it while another handles a new request. Both count toward the
 configured connection limit.
 
-Each decoded article is at most 4 MiB. The eight-article cache holds up
-to 32 MiB of payload. Active requests, allocation overhead, manifests and
-kernel caching add to process or system memory use. Flodni does not
-extract an archive to disk.
+Each decoded article is at most 4 MiB. The shared first-in, first-out cache
+holds eight articles (up to 32 MiB of verified decoded payload) for totals
+from 2 through 8 and 24 (up to 96 MiB) for the 12-connection profile.
+In-flight requests, allocation overhead, manifests and kernel caching add
+to process or system memory use. Flodni does not extract an archive to disk.
 
 Encrypted playback reads the complete AES blocks that cover the requested
 range and at most one preceding block. A block can span articles or

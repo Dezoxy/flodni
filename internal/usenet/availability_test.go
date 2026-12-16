@@ -15,9 +15,17 @@ import (
 	"time"
 )
 
-// Delaying responses until there are more outstanding commands than
-// connections proves that STATs are pipelined even on a cold pool.
 func statProvider(t *testing.T, pipeline bool, reply func(string) string) *Provider {
+	t.Helper()
+	threshold := 0
+	if pipeline {
+		threshold = DefaultProviderConnections + 1
+	}
+	return statProviderWithGate(t, DefaultProviderConnections, threshold, reply)
+}
+
+// Deferring replies until the threshold is reached tests pipelining on a cold pool.
+func statProviderWithGate(t *testing.T, connections, threshold int, reply func(string) string) *Provider {
 	t.Helper()
 	cert := httptest.NewTLSServer(nil)
 	defer cert.Close()
@@ -28,7 +36,7 @@ func statProvider(t *testing.T, pipeline bool, reply func(string) string) *Provi
 		t.Fatal(err)
 	}
 	gate := make(chan struct{})
-	if !pipeline {
+	if threshold == 0 {
 		close(gate)
 	}
 	var wg sync.WaitGroup
@@ -72,7 +80,7 @@ func statProvider(t *testing.T, pipeline bool, reply func(string) string) *Provi
 					}
 					mu.Lock()
 					count++
-					if pipeline && count == DefaultProviderConnections+1 {
+					if count == threshold {
 						close(gate)
 					}
 					response := reply(in.Text()[6 : len(in.Text())-1])
@@ -85,7 +93,7 @@ func statProvider(t *testing.T, pipeline bool, reply func(string) string) *Provi
 		}
 	})
 	t.Cleanup(func() { _ = ln.Close(); wg.Wait() })
-	p, err := newProvider(t.Context(), ln.Addr().String(), "reader", "fixture", DefaultProviderConnections, roots)
+	p, err := newProvider(t.Context(), ln.Addr().String(), "reader", "fixture", connections, roots)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,6 +127,22 @@ func TestAvailabilityPipelinesAllArticles(t *testing.T) {
 		if !got[id] {
 			t.Fatal("omitted article")
 		}
+	}
+}
+
+func TestAvailabilityTenViewerPipelineDepth(t *testing.T) {
+	const pending = 32 // Two maintenance connections with sixteen pending STATs apiece.
+	p := statProviderWithGate(t, 12, pending, func(id string) string {
+		return "223 0 <" + id + ">"
+	})
+	ids := make([]string, pending+1)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("article%d@test", i)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := p.CheckAvailable(ctx, ids); err != nil {
+		t.Fatal(err)
 	}
 }
 
