@@ -211,7 +211,11 @@ article availability with the recheck API.
   and contiguous numbered parts. Direct manifests keep their IDs.
 - One video split across 2–128 stored RAR4 or RAR5 volumes.
   Use one contiguous `.part01.rar` family or `.rar`, `.r00` through
-  `.r99`. Names must be flat. The first article holds the main and file
+  `.r99`. Volume names must be flat. A single video member may use a safe
+  relative path with no sample components. Its complete path must match byte
+  for byte across volumes.
+  Flodni exposes only the basename and never creates archive directories.
+  The first article holds the main and file
   headers, plus the signature at the start of the video. The last must
   contain the end block. Header CRCs, ordering, split flags, member name
   and total unpacked size must agree. Reads skip archive framing.
@@ -241,7 +245,7 @@ article availability with the recheck API.
   those metadata bytes. Missing or protected metadata fails admission
   without extra fetches. RAR4 has no password check field for the member,
   so the video proof is also needed to reject wrong passwords.
-- Compressed, solid, multi-member, nested and mixed video and archive posts
+- Compressed, solid, multi-member and mixed video and archive posts
   are outside this subset. So are service and recovery blocks and PAR2
   reconstruction. A valid layout and a complete STAT check establish
   eligibility. They do not authenticate every byte of decrypted media.

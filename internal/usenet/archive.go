@@ -40,6 +40,7 @@ func (l *Library) probeArchive(parent context.Context, volumes []record, admissi
 	decoder := newRARDecoder(admission.password)
 	defer decoder.discardPassword()
 	var memberKey *archiveKey
+	var memberName string
 	var version int
 	var packed int64
 	var ends verifiedBoundaries
@@ -60,7 +61,7 @@ func (l *Library) probeArchive(parent context.Context, volumes []record, admissi
 			return reject(reasonArchiveSpan, ErrUnsupported)
 		}
 		if i == 0 {
-			name, err := checkVideoName(m.name)
+			name, err := archiveVideoName(m.name)
 			if err != nil || name == "" || (m.version != 4 && m.version != 5) || s.Offset >= int64(len(first.Data)) {
 				return reject(reasonArchiveMember, ErrUnsupported)
 			}
@@ -84,13 +85,13 @@ func (l *Library) probeArchive(parent context.Context, volumes []record, admissi
 				}
 			}
 			media.Name, media.Size, memberKey = name, m.size, m.crypt
-			version = m.version
+			version, memberName = m.version, m.name
 			remaining.Store(packed)
 			if retain != nil {
 				retain(windowHead, boundary)
 			}
 		}
-		if m.name != media.Name || m.version != version || m.size != media.Size || !memberKey.equal(m.crypt) {
+		if m.name != memberName || m.version != version || m.size != media.Size || !memberKey.equal(m.crypt) {
 			return reject(reasonArchiveMember, ErrUnsupported)
 		}
 		if remaining.Add(-s.Length) < 0 {

@@ -8,7 +8,6 @@ import (
 	"hash/crc32"
 	"math"
 	"math/bits"
-	"unicode/utf8"
 )
 
 // RAR 5.0 archive format (https://www.rarlab.com/technote.htm).
@@ -245,10 +244,10 @@ func (d *rarDecoder) parseRAR5(ctx context.Context, first, last Article, index, 
 		return rarMember{}, reject(reasonArchiveMember, ErrUnsupported)
 	}
 	name := file.take(file.vint())
-	if !file.done() || len(name) == 0 || len(name) > 255 || !utf8.Valid(name) {
+	if !file.done() {
 		return rarMember{}, reject(reasonArchiveMember, ErrUnsupported)
 	}
-	if checked, err := checkVideoName(string(name)); err != nil || checked == "" {
+	if _, err := archiveVideoName(string(name)); err != nil {
 		return rarMember{}, reject(reasonArchiveMember, ErrUnsupported)
 	}
 	offset := int64(len(first.Data) - len(b))

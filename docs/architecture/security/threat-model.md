@@ -29,9 +29,10 @@ connections. The scoped status route reads local aggregate data and
 returns no paths, credentials, provider identities or release IDs.
 [Startup isolation](../decisions/0018-isolate-usenet-startup-failures.md)
 retains the authentication, namespace and path checks when Usenet
-degrades. The reader accepts only
-bounded stored archive ranges and safe flat member names. It never unpacks
-an archive or follows a member link. Availability and header checks cannot
+degrades. The reader accepts only bounded stored archive ranges and safe
+relative member paths. It compares each full path across volumes and exposes
+only the basename. It never unpacks an archive or follows a member link.
+Availability and header checks cannot
 detect all corrupt payloads or prevent a trusted caller filling the
 bounded catalog.
 

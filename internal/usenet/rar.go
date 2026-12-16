@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/crc32"
-	"unicode/utf8"
 )
 
 // A stored, split file occupies one contiguous range per decoded volume.
@@ -89,9 +88,9 @@ func (d *rarDecoder) parseRAR4(ctx context.Context, first, last Article, index, 
 	if endSalt > len(file) || !rar4Times(file[endSalt:], flags&0x1000 != 0) {
 		return rarMember{}, reject(reasonArchiveMember, ErrUnsupported)
 	}
-	// No alternate encoded Unicode suffixes or nested paths.
+	// Alternate encoded Unicode suffixes are still outside this subset.
 	name := string(file[nameAt:endName])
-	if checked, err := checkVideoName(name); !utf8.ValidString(name) || err != nil || checked == "" {
+	if _, err := archiveVideoName(name); err != nil {
 		return rarMember{}, reject(reasonArchiveMember, ErrUnsupported)
 	}
 	if !headerCrypt {
