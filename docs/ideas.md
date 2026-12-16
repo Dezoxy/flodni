@@ -13,8 +13,9 @@ The [reader](deploy/usenet.md) already verifies the layout, checks every
 selected article with STAT and serves direct video or a single video in
 stored RAR volumes on demand. The reader can open supported encrypted
 members when the NZB includes a password and an archive key is configured.
-Playback has separate NNTP connections,
-and the scoped status route reports catalog usage and startup degradation.
+Playback has separate NNTP connections. Optional disk windows retain
+verified media ranges and can warm on new imports. The scoped status
+route reports catalog usage, startup degradation and cache activity.
 The [roadmap](roadmap.md#embedded-usenet) calls for a trial before
 automation. The proposals below describe what to measure and build next.
 
@@ -99,11 +100,11 @@ priority. Try the following in disposable profiles before rollout.
   concurrency or batching. Preserve the complete availability check.
   Keep the queue pending while it runs. Playback should start from the
   requested range without a fresh sweep or a whole-file download.
-- Compare the current one-article prefetch with a bounded adaptive window
-  based on bitrate, latency and available connections. Cancel speculative
-  reads on seeks and close. Retain the reserved playback capacity and
-  shared article transfers. Measure peak process memory, kernel cache,
-  wasted bytes and p95 seek latency under concurrent load.
+- Compare [sequential read-ahead](deploy/usenet.md#cost-and-buffering)
+  with an adaptive window based on bitrate, latency and available
+  connections. Preserve cancellation on seeks and close, reserved
+  playback capacity and shared transfers. Measure peak process memory,
+  kernel cache, wasted bytes and p95 seek latency under concurrent load.
 - Compare torrent evictions with and without the
   [verified range cache](deploy/usenet.md#verified-video-ranges).
   Measure repeat starts after a restart and after eviction under a

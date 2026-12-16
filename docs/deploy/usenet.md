@@ -226,11 +226,23 @@ or incomplete checks do not publish partial video files.
 
 Limits are 16 MiB per NZB, 2,048 file entries, 64 selected videos and
 200,000 segments. Admission has five minutes after upload and a recheck
-has two minutes. Playback uses a 15-second article budget. Two contiguous
-successful FUSE reads can trigger one speculative article fetch on a
-spare maintenance slot with a three-second deadline. Playback has separate
-connections and a priority queue. Concurrent reads of the same article
-share a transfer, including when a speculative read already started.
+has two minutes. Playback uses a 15-second article budget, separate
+connections and a priority queue.
+
+After consecutive reads on one open file, Flodni can request the next
+article on a spare maintenance connection. A read served entirely from
+the cached start of the video does not trigger a request beyond it.
+If playback continues, the first read past that boundary can wait for
+the provider. A player that stops at the boundary avoids that transfer.
+
+Flodni schedules one speculative request at a time with a three-second
+deadline. A seek into that article can reuse the transfer. Seeking
+elsewhere or closing the file cancels the request when the last reader
+loses interest. If the command has already gone out, the provider can
+still send the whole reply. One maintenance connection can finish
+receiving it while another handles a new request. Both count toward the
+configured connection limit.
+
 Each decoded article is at most 4 MiB. The eight-article cache holds up
 to 32 MiB of payload. Active requests, allocation overhead, manifests and
 kernel caching add to process or system memory use. Flodni does not

@@ -48,7 +48,7 @@ type Provider struct {
 	changed     chan struct{}
 	waiting     list.List
 	nonPlayback int
-	prefetching bool
+	hint        *prefetchFlight
 	warming     context.CancelCauseFunc
 	statSweeps  int
 	cache       [8]cachedArticle
@@ -157,26 +157,6 @@ func (p *Provider) cached(id string) Article {
 	return Article{}
 }
 
-// Prefetch only uses spare capacity. A miss or failed transfer leaves the
-// next foreground read free to fetch the article under its own deadline.
-func (p *Provider) Prefetch(id string) {
-	if !validMessageID(id) || !p.mu.TryLock() {
-		return
-	}
-	defer p.mu.Unlock()
-	if p.lifetime.Err() != nil || p.prefetching || p.warming != nil || p.waiting.Len() != 0 ||
-		p.nonPlayback >= p.maintenanceSlots() || p.active[id] || p.cached(id).Data != nil {
-		return
-	}
-	p.active[id], p.prefetching = true, true
-	p.nonPlayback++
-	p.background.Go(func() {
-		ctx, cancel := context.WithTimeout(p.lifetime, 3*time.Second)
-		defer cancel()
-		_, _ = p.request(ctx, id, nntppool.LaneBackground)
-	})
-}
-
 // Fetch reads an article for admission.
 func (p *Provider) Fetch(ctx context.Context, id string) (Article, error) {
 	return p.fetch(ctx, id, nntppool.LaneNormal)
@@ -222,7 +202,7 @@ func (p *Provider) fetchWindow(ctx context.Context, id string, limit int) (Artic
 		p.mu.Unlock()
 		return hit, false, nil
 	}
-	if p.prefetching || p.warming != nil || p.statSweeps != 0 || p.waiting.Len() != 0 ||
+	if p.hint != nil || p.warming != nil || p.statSweeps != 0 || p.waiting.Len() != 0 ||
 		p.nonPlayback >= p.maintenanceSlots() || p.active[id] {
 		p.mu.Unlock()
 		return Article{}, false, errWindowBusy

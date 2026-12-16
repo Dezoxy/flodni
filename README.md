@@ -1,21 +1,45 @@
 # Flodni
 
-Flodni presents torrents as ordinary media files. Plex scans and plays them
-from a FUSE mount, and the bytes are fetched
-from the swarm when they are read. Nothing is downloaded to disk in full.
+Flodni lets Plex and other media servers play torrents and Usenet videos
+through one Linux FUSE mount. A player can open a file, seek and start
+playing without waiting for a full download. Flodni fetches the requested
+ranges from the swarm or the Usenet provider and reuses cached bytes.
 
-One Go binary runs the torrent engine, FUSE filesystem and control API.
-The optional [embedded Usenet reader](docs/deploy/usenet.md) presents direct
-video posts and supported split RAR videos under `usenet/` on the same
-mount. It requires authentication and checks article availability before
-publishing links. Stored encrypted RAR videos require an opt-in archive
-recovery key. Playback uses a small RAM cache and its own provider
-connections. An optional disk cache retains verified video ranges from
-successful imports. A separate opt-in fills missing startup ranges for
-new imports while idle. Encrypted members stay encrypted on disk.
-Local Usenet configuration or catalog failures leave torrent
-service available when the authentication and path checks pass.
-Release selection stays with external automation.
+One Go binary runs the torrent engine, optional Usenet reader, filesystem
+and control API. Your other tools handle search and release selection.
+
+## Choose a source
+
+| Source | What appears on the mount | Where to start |
+|---|---|---|
+| BitTorrent | Media files backed by torrent stubs. Episodes in a season pack share the same torrent. | [Run Flodni](#running) and [file a release](#filing-and-naming). |
+| Usenet, opt-in | Read-only videos under `usenet/` from direct MKV or MP4 posts and supported split RAR4 or RAR5 archives. | [Configure the reader](docs/deploy/usenet.md#enable-on-an-isolated-instance) and [submit an NZB](docs/deploy/usenet.md#file-a-release). |
+
+Usenet requires API authentication. Flodni checks that the articles are
+available before publishing files. A supported archive contains one video
+stored without compression.
+[Encrypted archives](docs/deploy/usenet.md#enable-encrypted-archives)
+require a password in the submitted NZB and a separate recovery key.
+Keep that key when restoring the catalog. See the
+[format limits](docs/deploy/usenet.md#what-will-play) before importing.
+
+## Playback and caching
+
+- **Torrents.** [Read-ahead](#read-ahead-cache) buffers sequential reads.
+  The [warmup cache](#warmup-cache-eviction) can keep the start and end
+  of a video on disk for later opens.
+- **Usenet.** Playback has its own provider connections and a small
+  RAM cache. During [sequential reads](docs/deploy/usenet.md#cost-and-buffering)
+  Flodni can fetch the next article in advance. The optional
+  [disk cache](docs/deploy/usenet.md#verified-video-ranges) keeps
+  verified bytes from imports. A separate
+  [warmup option](docs/deploy/usenet.md#warm-new-imports)
+  can fill the first and last 4 MiB of each new video while idle.
+  For encrypted videos the cache stores only the original ciphertext.
+
+Uncached ranges still need an available source. Local Usenet configuration
+or catalog failures leave torrent service available when the authentication
+and path checks pass.
 
 ## Status
 
@@ -122,12 +146,16 @@ fits inside Docker's default 10 s `stop_grace_period`. A longer grace period
 is fine; do not set it below 10 s, or Docker kills the process before the
 deadline.
 
-Deleting a title with `rm` through the mount removes its stub. The torrent
-and its cache files go only when no other stub uses it, so deleting one
-episode of a season pack keeps the pack for the others. The release is not
-added to the blacklist. An `.mkv` outside the `movies/` and `tv/` directories
-is refused with `EPERM` and left in place. A media server may rescan after the
-removal.
+Deleting a torrent title with `rm` through the mount removes its stub.
+Flodni keeps the torrent and its cache files while another stub uses
+them. Deleting one episode of a season pack leaves the others available.
+Removing the stub does not blacklist the release. Flodni returns `EPERM`
+if asked to delete an `.mkv` outside the `movies/` and `tv/` directories.
+A media server may rescan after removal.
+
+The optional `usenet/` tree is read-only. Follow the
+[Usenet recovery guide](docs/deploy/usenet.md#state-checks-and-rollback)
+when restoring that catalog.
 
 ### Foreground read deadlines
 

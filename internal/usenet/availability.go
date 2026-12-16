@@ -25,6 +25,9 @@ func (p *Provider) CheckAvailable(ctx context.Context, ids []string) error {
 	}
 	p.mu.Lock()
 	p.statSweeps++
+	if p.hint != nil {
+		p.hint.yield()
+	}
 	if p.warming != nil {
 		p.warming(errWindowPaused)
 	}

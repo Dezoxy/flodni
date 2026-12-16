@@ -35,9 +35,11 @@ for the trial matrix, source selection, recovery and performance ideas.
    remaining startup windows. It yields to playback, bounds provider
    work and leaves the existing catalog alone. See
    [new-import warming](deploy/usenet.md#warm-new-imports).
-6. **Sequential playback.** [PLANNED] Measure bounded read-ahead against
-   one speculative article. Cancel on seeks and close. Check cold and
-   warm reads, foreground contention and wasted bytes.
+6. **Sequential playback.** [IMPLEMENTED] Track consecutive reads per
+   open file. Skip speculative reads inside the cached head and request
+   at most one article ahead. Seeks and closes release unused requests.
+   See [buffering and cancellation](deploy/usenet.md#cost-and-buffering)
+   for what can still cross the network.
 7. **Admission and playback trial.** [PLANNED] Measure unsupported layouts,
    missing articles, STAT time, start latency and random seeks. Test
    concurrent playback and restore before changing defaults.
