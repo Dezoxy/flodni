@@ -75,8 +75,10 @@ type mountArticles struct {
 	prefetched []string
 }
 
-func (a *mountArticles) Prefetch(id string) {
-	a.prefetched = append(a.prefetched, id)
+func (a *mountArticles) PrefetchContext(ctx context.Context, id string) {
+	if ctx.Err() == nil {
+		a.prefetched = append(a.prefetched, id)
+	}
 }
 
 func (a *mountArticles) Fetch(ctx context.Context, id string) (usenet.Article, error) {

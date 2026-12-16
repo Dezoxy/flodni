@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
-	"sync/atomic"
+	"sync"
 	"syscall"
 	"time"
 
@@ -116,20 +116,102 @@ func (v *usenetVideo) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.Attr
 	return 0
 }
 
-// FUSE can complete several reads on the same handle concurrently. Only
-// adjacent completions on that open are evidence of sequential playback.
+// Demand reads stay concurrent. A hint requires two contiguous successful
+// reads, and overlapping requests break the sequence. Only the newest request
+// may establish a new baseline, regardless of completion order.
 type usenetHandle struct {
-	lastEnd       atomic.Int64 // exclusive, zero until the first successful read
+	mu            sync.Mutex
+	closed        bool
+	sequence      uint64
+	inFlight      int
+	lastEnd       int64
+	hintCtx       context.Context
+	cancelHint    context.CancelFunc
 	releaseWarmup func()
+}
+
+type usenetReadSequence struct {
+	id         uint64
+	contiguous bool
 }
 
 var _ fs.FileReleaser = (*usenetHandle)(nil)
 
+// resetHints is called with h.mu held. Hint contexts never have syscall parents.
+func (h *usenetHandle) resetHints() {
+	h.lastEnd = 0
+	if h.cancelHint != nil {
+		h.cancelHint()
+		h.hintCtx, h.cancelHint = nil, nil
+	}
+}
+
+func (h *usenetHandle) interruptSequence() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.sequence++
+	h.resetHints()
+}
+
 func (h *usenetHandle) Release(context.Context) syscall.Errno {
-	if h.releaseWarmup != nil {
-		h.releaseWarmup()
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return 0
+	}
+	h.closed = true
+	h.resetHints()
+	releaseWarmup := h.releaseWarmup
+	h.releaseWarmup = nil
+	h.mu.Unlock()
+	if releaseWarmup != nil {
+		releaseWarmup()
 	}
 	return 0
+}
+
+func (v *usenetVideo) beginRead(ctx context.Context, h *usenetHandle, off int64, size int) (usenetReadSequence, func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return usenetReadSequence{}, nil
+	}
+	contiguous := h.inFlight == 0 && h.lastEnd != 0 && h.lastEnd == off
+	var release func()
+	if !contiguous {
+		if h.cancelHint != nil {
+			// Retain a matching transfer before canceling the old generation.
+			// This only updates provider bookkeeping. ReadAt still owns the I/O.
+			release = v.lib.KeepPrefetchForRead(ctx, v.file, off, size)
+		}
+		h.resetHints()
+	}
+	h.inFlight++
+	h.sequence++
+	return usenetReadSequence{id: h.sequence, contiguous: contiguous}, release
+}
+
+func (v *usenetVideo) finishRead(h *usenetHandle, read usenetReadSequence, end int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.inFlight--
+	if h.closed || read.id != h.sequence {
+		return
+	}
+	if end == 0 || end >= v.file.Size {
+		h.resetHints()
+		return
+	}
+	h.lastEnd = end
+	if !read.contiguous {
+		return
+	}
+	if h.hintCtx == nil {
+		h.hintCtx, h.cancelHint = context.WithCancel(context.Background())
+	}
+	// The library only schedules work here. Keep this ordered with the seek
+	// handoff so cancellation cannot miss the hint while it is being registered.
+	v.lib.PrefetchNextContext(h.hintCtx, v.file, end-1)
 }
 
 func (v *usenetVideo) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
@@ -143,10 +225,17 @@ func (v *usenetVideo) Open(ctx context.Context, flags uint32) (fs.FileHandle, ui
 }
 
 func (v *usenetVideo) Read(ctx context.Context, handle fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
-	if off < 0 {
-		return nil, syscall.EINVAL
+	h, _ := handle.(*usenetHandle)
+	if off < 0 || off >= v.file.Size {
+		if h != nil {
+			h.interruptSequence()
+		}
+		if off < 0 {
+			return nil, syscall.EINVAL
+		}
+		return fuse.ReadResultData(nil), 0
 	}
-	if off >= v.file.Size || len(dest) == 0 {
+	if len(dest) == 0 {
 		return fuse.ReadResultData(nil), 0
 	}
 	dest = dest[:min(int64(len(dest)), v.file.Size-off)]
@@ -155,6 +244,16 @@ func (v *usenetVideo) Read(ctx context.Context, handle fs.FileHandle, dest []byt
 	defer fuseReadsInFlight.Delete(&started)
 	ctx, cancel := context.WithTimeout(ctx, fusePlaybackReadBudget)
 	defer cancel()
+	var end int64
+	if h != nil {
+		read, release := v.beginRead(ctx, h, off, len(dest))
+		if read.id != 0 {
+			defer func() { v.finishRead(h, read, end) }()
+		}
+		if release != nil {
+			defer release()
+		}
+	}
 	n, err := v.lib.ReadAt(ctx, v.file, dest, off)
 	switch {
 	case errors.Is(ctx.Err(), context.Canceled):
@@ -165,11 +264,6 @@ func (v *usenetVideo) Read(ctx context.Context, handle fs.FileHandle, dest []byt
 	case n != len(dest) || (err != nil && err != io.EOF):
 		return nil, syscall.EIO
 	}
-	if h, ok := handle.(*usenetHandle); ok && h != nil {
-		end := off + int64(n)
-		if previous := h.lastEnd.Swap(end); previous != 0 && previous == off && end < v.file.Size {
-			v.lib.PrefetchNext(v.file, end-1)
-		}
-	}
+	end = off + int64(n)
 	return fuse.ReadResultData(dest[:n]), 0
 }

@@ -18,7 +18,12 @@ func (p *Provider) acquire(ctx context.Context, id string, lane nntppool.Lane) (
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var waiter *list.Element
+	var joined *prefetchFlight
 	defer func() {
+		if joined != nil {
+			joined.demand--
+			joined.cancelIfIdle()
+		}
 		if waiter != nil {
 			p.waiting.Remove(waiter)
 			p.wakeWaiters()
@@ -39,6 +44,18 @@ func (p *Provider) acquire(ctx context.Context, id string, lane nntppool.Lane) (
 		}
 		if waiter == nil {
 			waiter = p.waiting.PushBack(articleWaiter{id, lane})
+		}
+		if hint := p.hint; hint != nil && hint.ctx.Err() == nil {
+			switch {
+			case hint.id == id && joined != hint:
+				if joined != nil {
+					joined.demand--
+				}
+				hint.demand++
+				joined = hint
+			case lane == nntppool.LaneNormal && p.nonPlayback >= p.maintenanceSlots():
+				hint.yield()
+			}
 		}
 		if p.nextWaiter() == waiter {
 			p.active[id] = true
@@ -89,9 +106,6 @@ func (p *Provider) release(id string, lane nntppool.Lane) {
 	delete(p.active, id)
 	if lane != nntppool.LanePriority {
 		p.nonPlayback--
-	}
-	if lane == nntppool.LaneBackground {
-		p.prefetching = false
 	}
 	p.wakeWaiters()
 }

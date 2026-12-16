@@ -2,20 +2,22 @@
 
 ### Purpose
 
-Flodni presents torrents as ordinary media files. A media server scans and
-plays them like any other library, and the bytes are fetched from the swarm
-when they are read. Nothing is downloaded to disk in full.
+Flodni presents torrents and optional Usenet videos as ordinary files on
+one FUSE mount. A media server can scan, play and seek within the files
+without downloading a whole release first.
 
 ### Context
 
 A media server (Plex) reads files from a FUSE mount that Flodni
 provides. Each torrent file is backed by a small stub on the host that names a
 torrent and a file inside it. When the media server reads a byte range, Flodni
-asks its torrent engine for the pieces that hold it.
+asks its torrent engine for the pieces that hold it. The optional read-only
+`usenet/` tree uses a persisted manifest to map file ranges to articles
+on the news provider.
 
-Titles are added, replaced and removed through the control API, by the
-operator or by automation outside this repository. Choosing which release to
-add is not Flodni's job.
+An operator or external automation selects releases, manages torrent
+stubs and submits NZBs through the control API. The caller manages
+library links to admitted Usenet files.
 
 ![System context view: what Flodni depends on, and who depends on it](embed:SystemContext)
 
@@ -46,8 +48,11 @@ volume guard. Reads fetch missing ranges as verified yEnc articles over
 TLS using a separate playback pool. Admission, rechecks and prefetch
 share a maintenance pool with one optional worker that fills startup
 ranges for new imports. The worker yields to playback and never queues
-the saved catalog on restart. Rechecks use the saved IDs without fetching
-bodies. [Usenet startup isolation](../decisions/0018-isolate-usenet-startup-failures.md)
+the saved catalog on restart. Each open file tracks sequential reads.
+A seek or close drops its interest in speculative work. Other readers
+can keep a shared transfer running. Rechecks use the saved IDs without
+fetching bodies.
+[Usenet startup isolation](../decisions/0018-isolate-usenet-startup-failures.md)
 keeps torrents available when the provider configuration or catalog is
 unusable. A scoped route reports local readiness and catalog usage.
 
