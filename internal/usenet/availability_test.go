@@ -191,6 +191,13 @@ func TestAvailabilityRefusals(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
 			err := p.CheckAvailable(ctx, []string{"private@test"})
+			wantReason := reasonArticleUnconfirmed
+			if tc.missing {
+				wantReason = reasonArticleMissing
+			}
+			if got := RejectionReason(err); got != wantReason {
+				t.Fatalf("reason = %q, want %q", got, wantReason)
+			}
 			if err == nil || errors.Is(err, ErrUnsupported) != tc.missing || strings.Contains(err.Error(), "private") || strings.Contains(err.Error(), "@") || ctx.Err() != nil {
 				t.Fatalf("unexpected or unsanitized result: %v", err)
 			}

@@ -29,13 +29,13 @@ func (l *Library) verifyDirectPlainVideo(ctx context.Context, r *record, first, 
 	}
 	if !(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) ||
 		len(r.IDs) < 2 || r.Stride > maxPlainContinuationBytes {
-		return ErrUnsupported
+		return reject(reasonPlainVideo, ErrUnsupported)
 	}
 
 	index := 1
 	if !matroska {
 		if gap.missing < r.Stride || gap.missing >= last.Begin {
-			return ErrUnsupported
+			return reject(reasonPlainVideo, ErrUnsupported)
 		}
 		index = int(gap.missing / r.Stride)
 	}
@@ -50,7 +50,7 @@ func (l *Library) verifyDirectPlainVideo(ctx context.Context, r *record, first, 
 		}
 	}
 	if !validPart(extra, index, len(r.IDs), size, r.Stride) {
-		return ErrUnsupported
+		return reject(reasonBoundaryGeometry, ErrUnsupported)
 	}
 	if matroska {
 		prefix := append(first.Data[:len(first.Data):len(first.Data)], extra.Data...)
@@ -60,7 +60,7 @@ func (l *Library) verifyDirectPlainVideo(ctx context.Context, r *record, first, 
 		err = mkvfilter.VerifyPlainMP4(gap, size)
 	}
 	if err != nil {
-		return ErrUnsupported
+		return reject(reasonPlainVideo, ErrUnsupported)
 	}
 	return nil
 }

@@ -214,6 +214,14 @@ func startUsenet(path, source, state string, auth *apiauth.Tokens) (*usenetRunti
 
 // Only the selected NZB is accepted. No search terms, provider settings,
 // remote URLs or filesystem paths are taken from the caller.
+const nzbReasonHeader = "X-Flodni-NZB-Reason"
+
+func setNZBReason(w http.ResponseWriter, err error) {
+	if reason := usenet.RejectionReason(err); reason != "" {
+		w.Header().Set(nzbReasonHeader, string(reason))
+	}
+}
+
 func newNZBHandler(runtime *usenetRuntime) http.HandlerFunc {
 	var importing sync.Mutex
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -239,8 +247,10 @@ func newNZBHandler(runtime *usenetRuntime) http.HandlerFunc {
 		if err != nil {
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
+				w.Header().Set(nzbReasonHeader, "nzb_too_large")
 				http.Error(w, "NZB too large", http.StatusRequestEntityTooLarge)
 			} else {
+				w.Header().Set(nzbReasonHeader, "nzb_body_unreadable")
 				http.Error(w, "cannot read NZB", http.StatusBadRequest)
 			}
 			return
@@ -249,6 +259,7 @@ func newNZBHandler(runtime *usenetRuntime) http.HandlerFunc {
 		defer cancel()
 		release, err := runtime.library.Add(ctx, data)
 		if err != nil {
+			setNZBReason(w, err)
 			switch {
 			case errors.Is(err, usenet.ErrInvalidNZB):
 				http.Error(w, "invalid NZB", http.StatusBadRequest)
@@ -335,6 +346,7 @@ func newNZBCheckHandler(runtime *usenetRuntime) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 		defer cancel()
 		err := runtime.library.Recheck(ctx, id)
+		setNZBReason(w, err)
 		switch {
 		case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded):
 			http.Error(w, "NZB check timed out", http.StatusGatewayTimeout)
