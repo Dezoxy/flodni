@@ -20,6 +20,7 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"golang.org/x/sys/unix"
 )
 
 const mountNZB = `<nzb><file subject="clip.mkv"><segments>
@@ -127,11 +128,11 @@ func TestUsenetReadOnlyMount(t *testing.T) {
 	}
 
 	seen := map[uint64]bool{}
-	lookup := func(dir fs.NodeLookuper, entry fuse.DirEntry) fs.InodeEmbedder {
+	lookup := func(dir fs.NodeLookuper, entry fuse.DirEntry, mode uint32) fs.InodeEmbedder {
 		t.Helper()
 		var out fuse.EntryOut
 		child, errno := dir.Lookup(ctx, entry.Name, &out)
-		if errno != 0 || out.Ino != entry.Ino || seen[out.Ino] || out.Ino < 2 || out.Mode&0222 != 0 {
+		if errno != 0 || out.Ino != entry.Ino || seen[out.Ino] || out.Ino < 2 || out.Mode != mode {
 			t.Fatalf("lookup %+v: %v attr %+v", entry, errno, out.Attr)
 		}
 		seen[out.Ino] = true
@@ -142,7 +143,7 @@ func TestUsenetReadOnlyMount(t *testing.T) {
 		}
 		return node
 	}
-	top := lookup(root, entries[2])
+	top := lookup(root, entries[2], syscall.S_IFDIR|0555)
 	if got := usenetEntries(t, top.(fs.NodeReaddirer)); len(got) != 0 {
 		t.Fatalf("initial listing %v", got)
 	}
@@ -155,12 +156,27 @@ func TestUsenetReadOnlyMount(t *testing.T) {
 	if len(releases) != 1 || releases[0].Name != release.ID {
 		t.Fatalf("catalog: %v", releases)
 	}
-	dir := lookup(top.(fs.NodeLookuper), releases[0])
+	dir := lookup(top.(fs.NodeLookuper), releases[0], syscall.S_IFDIR|0555)
 	files := usenetEntries(t, dir.(fs.NodeReaddirer))
 	if len(files) != 1 || files[0].Name != "clip.mkv" {
 		t.Fatalf("files: %v", files)
 	}
-	file := lookup(dir.(fs.NodeLookuper), files[0])
+	file := lookup(dir.(fs.NodeLookuper), files[0], syscall.S_IFREG|0644)
+	access := file.(fs.NodeAccesser)
+	for mask, want := range map[uint32]syscall.Errno{
+		unix.F_OK:             0,
+		unix.R_OK:             0,
+		unix.W_OK:             syscall.EACCES,
+		unix.R_OK | unix.W_OK: syscall.EACCES,
+		unix.X_OK:             syscall.EACCES,
+	} {
+		if got := access.Access(ctx, mask); got != want {
+			t.Fatalf("access(%d): %v want %v", mask, got, want)
+		}
+	}
+	if got := file.(fs.NodeSetattrer).Setattr(ctx, nil, &fuse.SetAttrIn{}, &fuse.AttrOut{}); got != syscall.EROFS {
+		t.Fatalf("setattr: %v", got)
+	}
 	for _, parent := range []fs.InodeEmbedder{top, dir} {
 		if _, errno := parent.(fs.NodeLookuper).Lookup(ctx, "..", &fuse.EntryOut{}); errno != syscall.ENOENT {
 			t.Fatalf("unknown child lookup: %v", errno)

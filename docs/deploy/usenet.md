@@ -443,6 +443,12 @@ leaves them in place for recovery. A crash after the final hard link was
 published can leave two names for the same file. Usage then counts both
 names until the operator reviews the remnant.
 
+Virtual videos report mode `0644` to match torrent files. This lets Radarr
+remove a library symlink during an upgrade without trying to clear the
+read-only attribute on the target. Flodni rejects write access, truncation,
+and attribute changes on the virtual video. Replacing a library link
+leaves the original Usenet release in the catalog.
+
 The read-only tree has no torrent stubs, torrent warmup, subtitle rewriting,
 automatic cleanup or library removal API. History removal in automation
 must keep any still-linked release. Monitor manifest usage and review
