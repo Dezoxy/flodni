@@ -232,7 +232,7 @@ func TestProviderConnectionLimits(t *testing.T) {
 		playback, maintenance := (connections+1)/2, connections/2
 		entries := 8
 		if connections == 12 {
-			playback, maintenance, entries = 10, 2, 24
+			playback, maintenance, entries = 10, 2, 48
 		}
 		if p.cacheEntries() != entries {
 			t.Errorf("%d connections: FIFO capacity = %d, want %d", connections, p.cacheEntries(), entries)
@@ -675,7 +675,7 @@ func TestProviderTenViewerSaturation(t *testing.T) {
 func TestProviderArticleCacheFIFO(t *testing.T) {
 	for _, tc := range []struct {
 		connections, entries int
-	}{{4, 8}, {12, 24}} {
+	}{{4, 8}, {12, 48}} {
 		t.Run(fmt.Sprint(tc.connections), func(t *testing.T) {
 			addr, roots, requests := articleServer(t)
 			p, err := newProvider(t.Context(), addr, "reader", "fixture", tc.connections, roots)
@@ -696,7 +696,12 @@ func TestProviderArticleCacheFIFO(t *testing.T) {
 					t.Fatalf("read %s at %d: %d bytes %q, err = %v", id, offset, n, data, err)
 				}
 			}
-			viewers := min(10, tc.entries)
+			viewers := min(20, tc.entries)
+			p.Prefetch("viewer-0@test")
+			p.background.Wait()
+			if got := requests.Load(); got != 1 {
+				t.Fatalf("prefetch issued %d BODY requests, want 1", got)
+			}
 			for i := range viewers {
 				read(i, 0, "ab")
 			}
@@ -722,4 +727,61 @@ func TestProviderArticleCacheFIFO(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProviderArticleCacheBackingBudget(t *testing.T) {
+	const budget = 120
+	p := &Provider{connections: 12}
+	put := func(id string, capacity int) Article {
+		t.Helper()
+		article := Article{Data: make([]byte, 1, capacity)}
+		p.remember(id, article, budget)
+		return article
+	}
+	check := func(count, total int) {
+		t.Helper()
+		var actual int
+		for i, entry := range p.cache {
+			if i >= count && (entry.id != "" || entry.article.Data != nil) {
+				t.Fatalf("unused entry %d retains a reference", i)
+			}
+			actual += cap(entry.article.Data)
+		}
+		if p.cacheCount != count || p.cacheBytes != total || actual != total {
+			t.Fatalf("cache count = %d, bytes = %d (sum %d), want %d and %d",
+				p.cacheCount, p.cacheBytes, actual, count, total)
+		}
+	}
+	reader := put("first@test", 40)
+	reader.Data[0] = 7
+	put("second@test", 40)
+	third := put("third@test", 20)
+	put("third@test", 1) // Duplicate insertion must not change size, data or order.
+	check(3, 100)
+	put("oversized@test", budget+1)
+	check(3, 100)
+	replacement := put("replacement@test", 100)
+	check(2, 120)
+	gotThird, gotReplacement := p.cached("third@test").Data, p.cached("replacement@test").Data
+	if p.cached("first@test").Data != nil || p.cached("second@test").Data != nil ||
+		len(gotThird) != 1 || &gotThird[0] != &third.Data[0] ||
+		len(gotReplacement) != 1 || &gotReplacement[0] != &replacement.Data[0] || reader.Data[0] != 7 {
+		t.Fatal("eviction order, shared backing data, or reader lifetime changed")
+	}
+	put("full@test", budget)
+	check(1, budget)
+
+	const entries = 48
+	for i := range entries * 3 {
+		put(fmt.Sprintf("wrap-%d@test", i), 1)
+		check(min(i+1, entries), min(i+1, entries))
+	}
+	for i := range entries * 3 {
+		id := fmt.Sprintf("wrap-%d@test", i)
+		if got, want := p.cached(id).Data != nil, i >= entries*2; got != want {
+			t.Fatalf("after wrap, cached(%q) = %t, want %t", id, got, want)
+		}
+	}
+	put("last@test", budget)
+	check(1, budget)
 }

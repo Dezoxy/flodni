@@ -23,6 +23,7 @@ const (
 	maxStandardConnections     = 8
 	tenViewerConnections       = 12
 	statPipelineDepth          = 16
+	tenViewerCacheBytes        = 96 << 20
 )
 
 // Article describes one verified yEnc span. Data is shared and read-only.
@@ -52,8 +53,10 @@ type Provider struct {
 	hint        *prefetchFlight
 	warming     context.CancelCauseFunc
 	statSweeps  int
-	cache       [24]cachedArticle
+	cache       [48]cachedArticle
 	next        int
+	cacheCount  int
+	cacheBytes  int
 }
 
 type cachedArticle struct {
@@ -171,12 +174,44 @@ func validMessageID(id string) bool {
 
 // cached returns the immutable article or a zero value on a miss. Caller holds mu.
 func (p *Provider) cached(id string) Article {
-	for _, entry := range p.cache[:p.cacheEntries()] {
+	count := p.cacheEntries()
+	if p.connections == tenViewerConnections {
+		count = p.cacheCount
+	}
+	for _, entry := range p.cache[:count] {
 		if entry.id == id {
 			return entry.article
 		}
 	}
 	return Article{}
+}
+
+// remember stores a verified article. Caller holds mu.
+func (p *Provider) remember(id string, article Article, byteLimit int) {
+	if p.connections != tenViewerConnections {
+		p.cache[p.next] = cachedArticle{id, article}
+		p.next = (p.next + 1) % p.cacheEntries()
+		return
+	}
+	size := cap(article.Data)
+	if size > byteLimit || p.cached(id).Data != nil {
+		return
+	}
+
+	// Entries are ordered oldest first. Compact once after all evictions.
+	evicted := 0
+	for p.cacheCount-evicted >= len(p.cache) || p.cacheBytes > byteLimit-size {
+		p.cacheBytes -= cap(p.cache[evicted].article.Data)
+		evicted++
+	}
+	if evicted > 0 {
+		remaining := copy(p.cache[:], p.cache[evicted:p.cacheCount])
+		clear(p.cache[remaining:p.cacheCount])
+		p.cacheCount = remaining
+	}
+	p.cache[p.cacheCount] = cachedArticle{id, article}
+	p.cacheCount++
+	p.cacheBytes += size
 }
 
 // Fetch reads an article for admission.
@@ -299,8 +334,7 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	}
 	article := Article{Data: data, Size: m.FileSize, Begin: m.PartBegin, Part: int(m.Part), Total: int(m.Total)}
 	p.mu.Lock()
-	p.cache[p.next] = cachedArticle{id, article}
-	p.next = (p.next + 1) % p.cacheEntries()
+	p.remember(id, article, tenViewerCacheBytes)
 	p.mu.Unlock()
 	return article, nil
 }

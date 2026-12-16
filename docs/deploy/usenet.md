@@ -256,9 +256,12 @@ configured connection limit.
 
 Each decoded article is at most 4 MiB. The shared first-in, first-out cache
 holds eight articles (up to 32 MiB of verified decoded payload) for totals
-from 2 through 8 and 24 (up to 96 MiB) for the 12-connection profile.
-In-flight requests, allocation overhead, manifests and kernel caching add
-to process or system memory use. Flodni does not extract an archive to disk.
+from 2 through 8. The 12-connection profile holds up to 48 articles within
+96 MiB of combined backing-buffer capacity, including unused capacity in
+each decoded buffer. The oldest entries are evicted until a new article
+fits both limits. In-flight requests, evicted buffers still held by readers,
+allocation overhead, manifests and kernel caching add to process or system
+memory use. Flodni does not extract an archive to disk.
 
 Encrypted playback reads the complete AES blocks that cover the requested
 range and at most one preceding block. A block can span articles or
