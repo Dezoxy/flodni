@@ -36,7 +36,7 @@ var (
 // yEnc part information. Reject ambiguous video names instead of guessing.
 func postedName(subject string) (string, error) {
 	if strings.Contains(subject, "{{") {
-		return "", ErrUnsupported
+		return "", reject(reasonNZBSubject, ErrUnsupported)
 	}
 	if len(subject) > 4096 {
 		return "", ErrInvalidNZB
@@ -77,7 +77,7 @@ func checkVideoName(name string) (string, error) {
 // by number so gaps, repeats and aliases like part1 and part01 fail closed.
 func orderedRAR(records []record) ([]record, error) {
 	if len(records) < 2 || len(records) > maxVolumes {
-		return nil, ErrUnsupported
+		return nil, reject(reasonNZBArchiveVolumes, ErrUnsupported)
 	}
 	out := make([]record, len(records))
 	var base string
@@ -85,18 +85,18 @@ func orderedRAR(records []record) ([]record, error) {
 	for i, r := range records {
 		match := rarName.FindStringSubmatch(r.Name)
 		if match == nil || !safeFlatName(r.Name) {
-			return nil, ErrUnsupported
+			return nil, reject(reasonNZBArchiveVolumes, ErrUnsupported)
 		}
 		if i == 0 {
 			base, modern = match[1], match[2] != ""
 		} else if !strings.EqualFold(base, match[1]) || modern != (match[2] != "") {
-			return nil, ErrUnsupported
+			return nil, reject(reasonNZBArchiveVolumes, ErrUnsupported)
 		}
 		n := 1
 		if modern {
 			part, err := strconv.Atoi(match[2])
 			if err != nil {
-				return nil, ErrUnsupported
+				return nil, reject(reasonNZBArchiveVolumes, ErrUnsupported)
 			}
 			n = part
 		} else if match[3] != "" {
@@ -104,7 +104,7 @@ func orderedRAR(records []record) ([]record, error) {
 			n = suffix + 2
 		}
 		if n < 1 || n > len(out) || out[n-1].Name != "" {
-			return nil, ErrUnsupported
+			return nil, reject(reasonNZBArchiveVolumes, ErrUnsupported)
 		}
 		out[n-1] = r
 	}
@@ -184,7 +184,7 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 			case "nzb/head/meta":
 				if strings.EqualFold(strings.TrimSpace(attrs["type"]), "password") {
 					if passwordTag {
-						return nil, ErrUnsupported
+						return nil, reject(reasonNZBPassword, ErrUnsupported)
 					}
 					passwordTag = true
 					// The legacy tag check still requires proof for clear content.
@@ -271,7 +271,7 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 				ordered := make([]string, len(ids))
 				for i := range ordered {
 					if ids[i+1] == "" {
-						return nil, ErrInvalidNZB
+						return nil, reject(reasonNZBSegmentGap, ErrInvalidNZB)
 					}
 					ordered[i] = ids[i+1]
 				}
@@ -280,7 +280,7 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 					if len(records) == 0 {
 						archive = archiveVolume.MatchString(name)
 					} else if archive != archiveVolume.MatchString(name) {
-						return nil, ErrUnsupported
+						return nil, reject(reasonNZBMixedLayout, ErrUnsupported)
 					}
 					if archive && len(records) >= maxVolumes || !archive && len(records) >= maxVideos {
 						return nil, ErrInvalidNZB
@@ -316,10 +316,10 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 		return nil, ErrInvalidNZB
 	}
 	if len(records) == 0 {
-		return nil, ErrUnsupported
+		return nil, reject(reasonNZBNoVideo, ErrUnsupported)
 	}
 	if passwordTag && (otherFile || sfvSidecars > 1 || nfoSidecars > 1 || !archive && len(records) != 1) {
-		return nil, ErrUnsupported
+		return nil, reject(reasonNZBPassword, ErrUnsupported)
 	}
 	if archive {
 		ordered, err := orderedRAR(records)

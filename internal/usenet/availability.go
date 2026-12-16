@@ -86,19 +86,19 @@ func (p *Provider) statArticle(ctx context.Context, id string) error {
 	}
 	if reply.Err != nil {
 		if confirmedMissingArticle(reply.Err) {
-			return ErrUnsupported
+			return reject(reasonArticleMissing, ErrUnsupported)
 		}
-		return errStatUnconfirmed
+		return reject(reasonArticleUnconfirmed, errStatUnconfirmed)
 	}
 	fields := strings.SplitN(reply.Status, " ", 4)
 	if fields[0] == "430" || fields[0] == "423" {
-		return ErrUnsupported
+		return reject(reasonArticleMissing, ErrUnsupported)
 	}
 	if len(fields) < 3 || fields[0] != "223" || fields[2] != "<"+id+">" {
-		return errStatUnconfirmed
+		return reject(reasonArticleUnconfirmed, errStatUnconfirmed)
 	}
 	if _, err := strconv.ParseUint(fields[1], 10, 64); err != nil {
-		return errStatUnconfirmed
+		return reject(reasonArticleUnconfirmed, errStatUnconfirmed)
 	}
 	return nil
 }

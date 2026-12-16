@@ -2,6 +2,7 @@ package usenet
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -129,7 +130,7 @@ func TestDirectProbeRejectsBeforeTailFetch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = l.Add(t.Context(), []byte(videoNZB)); err != ErrUnsupported || len(s.calls) != 1 {
+	if _, err = l.Add(t.Context(), []byte(videoNZB)); !errors.Is(err, ErrUnsupported) || len(s.calls) != 1 {
 		t.Fatalf("invalid signature: %v, fetches %v", err, s.calls)
 	}
 }

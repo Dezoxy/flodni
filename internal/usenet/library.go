@@ -243,7 +243,7 @@ func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
 		}
 	}
 	if !validManifestLayout(records, key != nil) {
-		return nil, ErrInvalidNZB
+		return nil, reject(reasonManifestLayout, ErrInvalidNZB)
 	}
 	// Only check playable content. Probe bodies may have come from cache,
 	// so include the endpoints even when reimporting a known release.

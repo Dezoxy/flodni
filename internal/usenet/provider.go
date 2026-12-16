@@ -312,14 +312,14 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	// Only a definitive miss makes the NZB unusable. Timeouts and
 	// unconfirmed misses must not cause a release to be blocklisted.
 	if confirmedMissingArticle(err) {
-		return Article{}, ErrUnsupported
+		return Article{}, reject(reasonArticleMissing, ErrUnsupported)
 	}
 	if err != nil {
 		// A provider error can contain the message ID or the full server reply.
-		return Article{}, errors.New("NNTP article fetch failed")
+		return Article{}, reject(reasonArticleUnconfirmed, errors.New("NNTP article fetch failed"))
 	}
 	if body.Encoding != nntppool.EncodingYEnc || !body.CRCValid || len(data) == 0 || len(data) != body.BytesDecoded {
-		return Article{}, errors.New("invalid or unverified yEnc article")
+		return Article{}, reject(reasonArticleInvalid, errors.New("invalid or unverified yEnc article"))
 	}
 	m := body.YEnc
 	// nntppool already subtracts one from =ypart begin. A single-part
@@ -330,7 +330,7 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	if m.Part < 1 || m.Total < 0 || (m.Total != 0 && m.Part > m.Total) ||
 		m.PartSize != int64(len(data)) || m.PartBegin < 0 || m.FileSize < m.PartSize ||
 		m.PartBegin > m.FileSize-m.PartSize || (m.Part == 1) != (m.PartBegin == 0) {
-		return Article{}, errors.New("inconsistent yEnc span")
+		return Article{}, reject(reasonArticleInvalid, errors.New("inconsistent yEnc span"))
 	}
 	article := Article{Data: data, Size: m.FileSize, Begin: m.PartBegin, Part: int(m.Part), Total: int(m.Total)}
 	p.mu.Lock()

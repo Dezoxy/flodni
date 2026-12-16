@@ -42,13 +42,13 @@ func (l *Library) probe(ctx context.Context, r *record, verifyPlain bool) (Artic
 	r.Size, r.Stride = first.Size, int64(len(first.Data))
 	n := len(r.IDs)
 	if !validGeometry(r.Size, r.Stride, n) || !validPart(first, 0, n, r.Size, r.Stride) {
-		return Article{}, Article{}, ErrUnsupported
+		return Article{}, Article{}, reject(reasonBoundaryGeometry, ErrUnsupported)
 	}
 	// Stored volumes begin with an archive header. Check those separately
 	// at the first member's payload offset.
 	archive := archiveVolume.MatchString(r.Name)
 	if !archive && !videoMagic(r.Name, first.Data) {
-		return Article{}, Article{}, ErrUnsupported
+		return Article{}, Article{}, reject(reasonBoundaryVideo, ErrUnsupported)
 	}
 	last := first
 	if n > 1 {
@@ -58,7 +58,7 @@ func (l *Library) probe(ctx context.Context, r *record, verifyPlain bool) (Artic
 		}
 	}
 	if !validPart(last, n-1, n, r.Size, r.Stride) {
-		return Article{}, Article{}, ErrUnsupported
+		return Article{}, Article{}, reject(reasonBoundaryGeometry, ErrUnsupported)
 	}
 	if verifyPlain && !archive {
 		ends := verifiedBoundaries{{offset: first.Begin, data: first.Data}, {offset: last.Begin, data: last.Data}}
@@ -77,7 +77,7 @@ func verifyPlainVideo(name string, size int64, ends verifiedBoundaries) error {
 		err = mkvfilter.VerifyPlainMP4(ends, size)
 	}
 	if err != nil {
-		return ErrUnsupported
+		return reject(reasonPlainVideo, ErrUnsupported)
 	}
 	return nil
 }

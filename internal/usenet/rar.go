@@ -27,7 +27,7 @@ func (d *rarDecoder) parse(ctx context.Context, first, last Article, index, coun
 	if count < 2 || count > maxVolumes || index < 0 || index >= count ||
 		first.Begin != 0 || first.Size < int64(len(first.Data)) || first.Size != last.Size ||
 		last.Begin < 0 || last.Begin != last.Size-int64(len(last.Data)) {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveHeader, ErrUnsupported)
 	}
 	if bytes.HasPrefix(first.Data, []byte("Rar!\x1a\x07\x01\x00")) {
 		return d.parseRAR5(ctx, first, last, index, count)
@@ -38,14 +38,14 @@ func (d *rarDecoder) parse(ctx context.Context, first, last Article, index, coun
 func (d *rarDecoder) parseRAR4(ctx context.Context, first, last Article, index, count int) (rarMember, error) {
 	const magic = "Rar!\x1a\x07\x00"
 	if !bytes.HasPrefix(first.Data, []byte(magic)) {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveHeader, ErrUnsupported)
 	}
 	main, flags := rar4Header(first.Data[len(magic):], 0x73)
 	const encryptedHeaders = 0x0080
 	// The main header is always clear, even with encryption enabled.
 	if len(main) != 13 || flags&^(0x0115|encryptedHeaders) != 0 || flags&1 == 0 || (flags&0x100 != 0) != (index == 0) ||
 		!bytes.Equal(main[7:], make([]byte, 6)) {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveHeader, ErrUnsupported)
 	}
 	headerCrypt := flags&encryptedHeaders != 0
 	start := len(magic) + len(main)
@@ -59,8 +59,11 @@ func (d *rarDecoder) parseRAR4(ctx context.Context, first, last Article, index, 
 	if len(file) < 32 || flags&0x8000 == 0 || flags&^(0x93e3|memberCrypt|memberSalt) != 0 || flags&0xe0 == 0xe0 ||
 		(flags&1 != 0) != (index > 0) || (flags&2 != 0) != (index < count-1) ||
 		encrypted != (flags&memberSalt != 0) || headerCrypt && !encrypted || encrypted && file[24] < 29 ||
-		file[24] < 15 || file[24] > 36 || file[25] != 0x30 || !rar4Regular(file) {
-		return rarMember{}, ErrUnsupported
+		file[24] < 15 || file[24] > 36 || !rar4Regular(file) {
+		return rarMember{}, reject(reasonArchiveMember, ErrUnsupported)
+	}
+	if file[25] != 0x30 {
+		return rarMember{}, reject(reasonArchiveCompression, ErrUnsupported)
 	}
 
 	le := binary.LittleEndian
@@ -69,13 +72,13 @@ func (d *rarDecoder) parseRAR4(ctx context.Context, first, last Article, index, 
 	nameAt := 32
 	if flags&0x0100 != 0 {
 		if len(file) < 40 {
-			return rarMember{}, ErrUnsupported
+			return rarMember{}, reject(reasonArchiveSpan, ErrUnsupported)
 		}
 		length |= int64(le.Uint32(file[32:])) << 32
 		size |= int64(le.Uint32(file[36:])) << 32
 		nameAt = 40
 	} else if size == 0xffffffff { // unknown unpacked size
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveSpan, ErrUnsupported)
 	}
 	endName := nameAt + int(le.Uint16(file[26:]))
 	endSalt := endName
@@ -83,19 +86,19 @@ func (d *rarDecoder) parseRAR4(ctx context.Context, first, last Article, index, 
 		endSalt += 8
 	}
 	if endSalt > len(file) || !rar4Times(file[endSalt:], flags&0x1000 != 0) {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveMember, ErrUnsupported)
 	}
 	// Alternate encoded Unicode suffixes are still outside this subset.
 	name := string(file[nameAt:endName])
 	if _, err := archiveVideoName(name); err != nil {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveMember, ErrUnsupported)
 	}
 	if !headerCrypt {
 		headerSize = len(file)
 	}
 	offset := int64(start + headerSize)
 	if length <= 0 || size <= 0 || !encrypted && size <= length || length > first.Size-offset || offset+length < last.Begin {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveSpan, ErrUnsupported)
 	}
 	lastData := last.Data[offset+length-last.Begin:]
 	end, endSize, err := d.openRAR4Header(ctx, lastData, headerCrypt)
@@ -103,7 +106,7 @@ func (d *rarDecoder) parseRAR4(ctx context.Context, first, last Article, index, 
 		return rarMember{}, err
 	}
 	if endSize != len(lastData) || !rar4End(end, index, count) {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveTail, ErrUnsupported)
 	}
 	var key *archiveKey
 	if encrypted {
@@ -121,7 +124,7 @@ func (d *rarDecoder) openRAR4Header(ctx context.Context, data []byte, encrypted 
 	}
 	const saltSize = 8
 	if len(data) < saltSize+16 {
-		return nil, 0, ErrUnsupported
+		return nil, 0, reject(reasonArchiveEncryption, ErrUnsupported)
 	}
 	key, err := d.rar4Key(ctx, [8]byte(data[:saltSize]))
 	if err != nil {
@@ -131,7 +134,7 @@ func (d *rarDecoder) openRAR4Header(ctx context.Context, data []byte, encrypted 
 		return int(binary.LittleEndian.Uint16(plain[5:]))
 	})
 	if n == 0 {
-		return nil, 0, ErrUnsupported
+		return nil, 0, reject(reasonArchiveEncryption, ErrUnsupported)
 	}
 	return header, saltSize + n, nil
 }

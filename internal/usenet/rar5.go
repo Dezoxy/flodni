@@ -193,7 +193,7 @@ func parseRAR5(first, last Article, index, count int) (rarMember, error) {
 func (d *rarDecoder) parseRAR5(ctx context.Context, first, last Article, index, count int) (rarMember, error) {
 	const magic = "Rar!\x1a\x07\x01\x00"
 	if !bytes.HasPrefix(first.Data, []byte(magic)) {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveHeader, ErrUnsupported)
 	}
 	b := rar5Bytes(first.Data[len(magic):])
 	var headerKey []byte
@@ -201,7 +201,7 @@ func (d *rarDecoder) parseRAR5(ctx context.Context, first, last Article, index, 
 		block, _ := b.block(4, 0, nil, nil)
 		var crypt rar5Encryption
 		if !crypt.read(block, false) {
-			return rarMember{}, ErrUnsupported
+			return rarMember{}, reject(reasonArchiveEncryption, ErrUnsupported)
 		}
 		secret, err := d.rar5Key(ctx, crypt.salt, crypt.check)
 		if err != nil {
@@ -220,14 +220,14 @@ func (d *rarDecoder) parseRAR5(ctx context.Context, first, last Article, index, 
 		more = 1
 	}
 	if main.vint()&^0x10 != archiveFlags || index > 0 && main.vint() != int64(index) || !main.done() {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveHeader, ErrUnsupported)
 	}
 	var memberCrypt rar5Encryption
 	file, packed := b.block(2, split, headerKey, &memberCrypt)
 	encrypted := memberCrypt.check != nil
 	flags, size, attrs := file.vint(), file.vint(), file.vint()
 	if flags&^6 != 0 || size <= 0 || !encrypted && size <= packed || headerKey != nil && !encrypted || attrs < 0 || attrs > math.MaxUint32 {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveMember, ErrUnsupported)
 	}
 	if flags&2 != 0 {
 		file.take(4) // Unix mtime
@@ -238,27 +238,27 @@ func (d *rarDecoder) parseRAR5(ctx context.Context, first, last Article, index, 
 	compression, host := file.vint(), file.vint()
 	// Stored, non-solid. The dictionary size does not affect stored bytes.
 	if compression&^0x3c00 != 0 && compression&^0x1ffc00 != 1 || (compression>>10)&31 > 23 {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveCompression, ErrUnsupported)
 	}
 	if host == 0 && attrs&0x458 != 0 || host == 1 && attrs&0xf000 != 0x8000 || host < 0 || host > 1 {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveMember, ErrUnsupported)
 	}
 	name := file.take(file.vint())
 	if !file.done() {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveMember, ErrUnsupported)
 	}
 	if _, err := archiveVideoName(string(name)); err != nil {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveMember, ErrUnsupported)
 	}
 	offset := int64(len(first.Data) - len(b))
 	if packed <= 0 || packed > first.Size-offset || last.Begin < 0 || last.Begin > offset+packed {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveSpan, ErrUnsupported)
 	}
 	tail := rar5Bytes(last.Data)
 	tail.take(offset + packed - last.Begin)
 	end, _ := tail.block(5, 0, headerKey, nil)
 	if end.vint() != more || !end.done() || len(tail) > 4096 || len(bytes.Trim(tail, "\x00")) != 0 {
-		return rarMember{}, ErrUnsupported
+		return rarMember{}, reject(reasonArchiveTail, ErrUnsupported)
 	}
 	var key *archiveKey
 	if encrypted {

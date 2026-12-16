@@ -118,6 +118,30 @@ articles again and reuses the same manifest if its contents match.
 | 503 | Usenet is configured and unavailable. Check Usenet status before retrying. |
 | 507 | Check catalog usage and state disk capacity. |
 
+### Rejection reason header
+
+Flodni includes the optional `X-Flodni-NZB-Reason` response header when it
+can classify a rejection. The HTTP status and existing response body keep
+their original meaning. The header uses fixed codes and excludes input,
+filenames, article IDs, credentials and provider replies. Clients should
+handle an absent or unrecognized code using the existing status rules.
+
+| Codes | What Flodni found |
+|---|---|
+| `nzb_invalid`, `nzb_too_large`, `nzb_body_unreadable`, `nzb_segment_gap` | Invalid or unreadable request, oversized input, or noncontiguous NZB segment numbers. |
+| `nzb_subject_unsupported`, `nzb_no_supported_video`, `nzb_mixed_layout`, `nzb_archive_volumes`, `nzb_password_layout` | The NZB declaration does not describe a supported selection. |
+| `boundary_geometry`, `boundary_video_signature`, `plaintext_video_unverified` | The verified endpoint articles do not prove the expected byte layout, video signature or clear video. |
+| `archive_header`, `archive_member`, `archive_compression`, `archive_span`, `archive_tail` | The archive headers, selected member, storage method or byte offsets do not meet admission rules. |
+| `archive_encryption`, `archive_password_unavailable`, `archive_password_unverified`, `archive_kdf_limit` | Flodni could not establish supported encrypted access using the NZB password and its configured key. |
+| `manifest_layout` | The verified selection does not form a valid manifest. |
+| `article_missing` | The provider confirmed at least one required article is absent. |
+| `article_unconfirmed`, `article_invalid` | The provider did not establish availability or returned a body that failed validation. Investigate before rejecting the release. |
+
+A segment numbering gap is evidence about the NZB declaration. A confirmed
+article miss is evidence from the provider. The availability check can also
+return the article reason codes while preserving its existing JSON status
+and HTTP responses.
+
 ## Availability before and after import
 
 After layout probes, Flodni sends NNTP `STAT` for every required article,

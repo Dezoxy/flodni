@@ -32,7 +32,7 @@ func (s span) memberBoundary(a Article, logicalStart int64) verifiedBoundary {
 
 func (l *Library) probeArchive(parent context.Context, volumes []record, admission nzbAdmission, retain func(int, verifiedBoundary)) (record, *archiveKey, error) {
 	if len(volumes) < 2 || len(volumes) > maxVolumes {
-		return record{}, nil, ErrUnsupported
+		return record{}, nil, reject(reasonArchiveSpan, ErrUnsupported)
 	}
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
@@ -58,21 +58,21 @@ func (l *Library) probeArchive(parent context.Context, volumes []record, admissi
 		}
 		s := span{Size: v.Size, Stride: v.Stride, IDs: v.IDs, Offset: m.offset, Length: m.length}
 		if !s.validSize() || s.Offset == 0 {
-			return ErrUnsupported
+			return reject(reasonArchiveSpan, ErrUnsupported)
 		}
 		if i == 0 {
 			name, err := archiveVideoName(m.name)
 			if err != nil || name == "" || (m.version != 4 && m.version != 5) || s.Offset >= int64(len(first.Data)) {
-				return ErrUnsupported
+				return reject(reasonArchiveMember, ErrUnsupported)
 			}
 			packed = packedMemberSize(m.size, m.crypt)
 			if packed == 0 || s.Length > packed {
-				return ErrUnsupported
+				return reject(reasonArchiveSpan, ErrUnsupported)
 			}
 			boundary := s.memberBoundary(first, 0)
 			head, err := decryptMemberBoundary(m.crypt, boundary, m.size)
 			if err != nil || !videoMagic(name, head.data) {
-				return ErrUnsupported
+				return reject(reasonBoundaryVideo, ErrUnsupported)
 			}
 			if admission.verifyPlain {
 				if isMatroska(name) {
@@ -92,10 +92,10 @@ func (l *Library) probeArchive(parent context.Context, volumes []record, admissi
 			}
 		}
 		if m.name != memberName || m.version != version || m.size != media.Size || !memberKey.equal(m.crypt) {
-			return ErrUnsupported
+			return reject(reasonArchiveMember, ErrUnsupported)
 		}
 		if remaining.Add(-s.Length) < 0 {
-			return ErrUnsupported
+			return reject(reasonArchiveSpan, ErrUnsupported)
 		}
 		if (verifyMP4 || retain != nil) && i == len(volumes)-1 {
 			// The final span's position follows from the packed length,
@@ -143,7 +143,7 @@ func (l *Library) probeArchive(parent context.Context, volumes []record, admissi
 		return record{}, nil, err
 	}
 	if remaining.Load() != 0 {
-		return record{}, nil, ErrUnsupported
+		return record{}, nil, reject(reasonArchiveSpan, ErrUnsupported)
 	}
 	if verifyMP4 {
 		if err := verifyPlainVideo(media.Name, media.Size, ends); err != nil {

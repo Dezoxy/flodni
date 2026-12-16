@@ -2,6 +2,7 @@ package usenet
 
 import (
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"testing"
 )
@@ -103,7 +104,7 @@ func TestRAR4Unsupported(t *testing.T) {
 			sealRAR4Header(main)
 			sealRAR4Header(file)
 			sealRAR4Header(last.Data)
-			if _, err := parseRARVolume(first, last, 0, 3); err != ErrUnsupported {
+			if _, err := parseRARVolume(first, last, 0, 3); !errors.Is(err, ErrUnsupported) {
 				t.Fatal(err)
 			}
 		})
@@ -114,7 +115,7 @@ func TestRAR4Boundaries(t *testing.T) {
 	first, last := rar4Articles(0)
 	reject := func(a, b Article, index, count int) {
 		t.Helper()
-		if _, err := parseRARVolume(a, b, index, count); err != ErrUnsupported {
+		if _, err := parseRARVolume(a, b, index, count); !errors.Is(err, ErrUnsupported) {
 			t.Fatal(err)
 		}
 	}
