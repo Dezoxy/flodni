@@ -242,8 +242,9 @@ article availability with the recheck API.
   fails admission. For archives, only the first article of the first volume
   and the last article of the final volume are used, clipped to the member.
   For encrypted members, those endpoints must also cover the ciphertext
-  needed to decrypt the metadata. RAR4 has no password check field for the
-  member, so the video proof is also needed to reject wrong passwords.
+  needed to decrypt the metadata.
+  RAR4 has no password check field for the member,
+  so the video proof is also needed to reject wrong passwords.
 - Compressed, solid, multi-member, nested and mixed video and archive posts
   are outside this subset. So are service and recovery blocks and PAR2
   reconstruction. A valid layout and a complete STAT check establish
