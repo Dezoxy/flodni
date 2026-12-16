@@ -32,11 +32,12 @@ type Release struct {
 }
 
 type File struct {
-	Name       string `json:"name"`
-	Size       int64  `json:"size"`
-	spans      []span
-	crypt      *archiveKey
-	windowKeys [2][32]byte
+	Name           string `json:"name"`
+	Size           int64  `json:"size"`
+	spans          []span
+	crypt          *archiveKey
+	windowKeys     [2][32]byte
+	windowCoverage [2]atomic.Int64
 }
 
 // record is the metadata-only on-disk representation. IDs are in yEnc part order.
@@ -74,6 +75,7 @@ type Library struct {
 	windowStore WindowStore
 	windowSaves chan struct{}
 	windowBytes atomic.Int64
+	windowWarm  atomic.Pointer[windowWarmer]
 }
 
 func manifestID(data []byte) string {
@@ -156,6 +158,7 @@ func (l *Library) Get(id string) *Release {
 // Recheck verifies the published selection without fetching bodies, changing
 // the catalog, or holding the library lock across provider calls.
 func (l *Library) Recheck(ctx context.Context, id string) error {
+	defer l.HoldWindowWarmup()()
 	r := l.Get(id)
 	if r == nil {
 		return os.ErrNotExist
@@ -191,6 +194,7 @@ func (l *Library) List() []*Release {
 }
 
 func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
+	defer l.HoldWindowWarmup()()
 	var admission nzbAdmission
 	defer admission.reset()
 	records, err := admission.parse(nzb, l.ArchiveKeyReady())
@@ -253,8 +257,12 @@ func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
 	}
 	setWindowKeys(files, sha256.Sum256(data))
 	release, committed, err := l.commit(ctx, id, data, files)
-	if committed && l.saveWindows(ctx, files, capture) {
-		capture = nil // The cache worker releases any retained bytes.
+	if committed {
+		if l.saveWindows(ctx, files, capture) {
+			capture = nil // The cache worker releases any retained bytes.
+		} else {
+			l.enqueueWindows(files)
+		}
 	}
 	return release, err
 }

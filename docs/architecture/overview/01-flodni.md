@@ -44,7 +44,9 @@ retains verified bytes at the ends of admitted files. Encrypted members
 retain only ciphertext. Usenet evicts its own records under the shared
 volume guard. Reads fetch missing ranges as verified yEnc articles over
 TLS using a separate playback pool. Admission, rechecks and prefetch
-use a maintenance pool. Rechecks use the saved IDs without fetching
+share a maintenance pool with one optional worker that fills startup
+ranges for new imports. The worker yields to playback and never queues
+the saved catalog on restart. Rechecks use the saved IDs without fetching
 bodies. [Usenet startup isolation](../decisions/0018-isolate-usenet-startup-failures.md)
 keeps torrents available when the provider configuration or catalog is
 unusable. A scoped route reports local readiness and catalog usage.

@@ -152,6 +152,9 @@ type Config struct {
 	// UsenetCacheQuotaMiB opts into a separate Usenet window cache on the guarded volume.
 	// Zero disables it. Only the config file can set it, and it takes effect at startup.
 	UsenetCacheQuotaMiB int64 `json:"usenet_cache_quota_mib"`
+	// UsenetWarmOnAdd fills missing startup ranges for newly admitted Usenet media.
+	// Off by default. It requires the guarded Usenet cache and takes effect at startup.
+	UsenetWarmOnAdd bool `json:"usenet_warm_on_add"`
 	// WarmupDir turns the warmup into an index cache (Dezoxy fork): set, the head and
 	// tail copies live there whether or not GoStorm stores pieces on disk (UseDisk),
 	// tail coverage survives restarts, and the head is capped at WarmupHeadSizeMB
@@ -378,6 +381,7 @@ func (c *Config) OptInSwitches() map[string]bool {
 		"subtitle_plan_maintenance":       c.SubtitlePlanMaintenance,
 		"pause_plex_subtitle_migration":   c.PausePlexSubtitleMigration,
 		"warm_catchup_evict_never_played": c.WarmCatchupEvictNeverPlayed,
+		"usenet_warm_on_add":              c.UsenetWarmOnAdd,
 	}
 }
 

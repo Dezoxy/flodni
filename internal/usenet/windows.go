@@ -103,6 +103,7 @@ func (l *Library) saveWindows(ctx context.Context, files []*File, capture *captu
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer l.enqueueWindows(files)
 		defer func() { <-l.windowSaves }()
 		defer capture.release()
 		for i, file := range files {
@@ -111,7 +112,9 @@ func (l *Library) saveWindows(ctx context.Context, files []*File, capture *captu
 					return
 				}
 				if len(b.data) != 0 {
-					l.windowStore.Save(ctx, file.windowKeys[side], b.offset, b.data)
+					if l.windowStore.Save(ctx, file.windowKeys[side], b.offset, b.data) {
+						file.noteWindowCoverage(side, int64(len(b.data)))
+					}
 				}
 			}
 		}
@@ -151,10 +154,12 @@ func (l *Library) readFilePayload(ctx context.Context, file *File, off, count in
 			return err
 		}
 		length := int64(len(data))
-		if !ok || length == 0 || start < 0 || start > packed || length > packed-start ||
-			(side == windowHead && (start != 0 || length > MaxWindowBytes)) ||
-			(side == windowTail && (length > tailLimit || start+length != packed)) ||
-			start >= end || start+length <= off {
+		if !ok || !validStoredWindow(file, side, start, length) {
+			file.windowCoverage[side].Store(0)
+			continue
+		}
+		file.windowCoverage[side].Store(length)
+		if start >= end || start+length <= off {
 			continue
 		}
 		if off < start {
@@ -175,4 +180,42 @@ func (l *Library) readFilePayload(ctx context.Context, file *File, off, count in
 		}
 	}
 	return l.readPayload(ctx, file.spans, off, count, consume)
+}
+
+// validStoredWindow bounds offsets and size independently of the store.
+func validStoredWindow(file *File, side int, offset, length int64) bool {
+	packed := packedMemberSize(file.Size, file.crypt)
+	if length <= 0 || offset < 0 || offset > packed || length > packed-offset {
+		return false
+	}
+	if side == windowHead {
+		return offset == 0 && length <= MaxWindowBytes
+	}
+	limit := int64(MaxWindowBytes)
+	if file.crypt != nil {
+		limit += WindowTailExtra
+	}
+	return length <= limit && offset+length == packed
+}
+
+// A successful Save may report coverage by a longer existing record.
+func (f *File) noteWindowCoverage(side int, length int64) {
+	coverage := &f.windowCoverage[side]
+	for known := coverage.Load(); known < length; known = coverage.Load() {
+		if coverage.CompareAndSwap(known, length) {
+			return
+		}
+	}
+}
+
+// coversPrefetch observes only geometry already loaded or saved by a read or
+// fill. A later Load refreshes the hint after eviction or unavailable storage.
+func (f *File) coversPrefetch(start, end int64) bool {
+	head := f.windowCoverage[windowHead].Load()
+	if head >= end {
+		return true
+	}
+	tail := f.windowCoverage[windowTail].Load()
+	packed := packedMemberSize(f.Size, f.crypt)
+	return tail > 0 && packed-tail <= max(start, head)
 }

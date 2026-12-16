@@ -131,7 +131,7 @@ func oldestFuseRead(now time.Time) time.Duration {
 	return oldest
 }
 
-func subtitlePassReadInFlight() bool {
+func fuseReadInFlight() bool {
 	active := false
 	fuseReadsInFlight.Range(func(_, _ any) bool { active = true; return false })
 	return active

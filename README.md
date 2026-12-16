@@ -11,7 +11,8 @@ mount. It requires authentication and checks article availability before
 publishing links. Stored encrypted RAR videos require an opt-in archive
 recovery key. Playback uses a small RAM cache and its own provider
 connections. An optional disk cache retains verified video ranges from
-successful imports. Encrypted members stay encrypted on disk.
+successful imports. A separate opt-in fills missing startup ranges for
+new imports while idle. Encrypted members stay encrypted on disk.
 Local Usenet configuration or catalog failures leave torrent
 service available when the authentication and path checks pass.
 Release selection stays with external automation.
@@ -2313,6 +2314,12 @@ for it **within** the volume budget. For example, on a dedicated volume
 with a 200 GiB allowance, set the torrent quota to 190 GiB and the
 Usenet quota to 8192 MiB. That leaves 2 GiB for the reserves above,
 filesystem overhead and working space. The two caches evict separately.
+
+With the Usenet cache enabled, set `usenet_warm_on_add` to `true` and
+restart for [new-import warming](docs/deploy/usenet.md#warm-new-imports).
+One worker can fetch the rest of the first and last 4 MiB per video.
+It yields to playback. Leave it off to retain only verified admission
+bytes without extra provider requests.
 
 A writer reserves its estimated peak before making room by eviction.
 Flodni keeps unsettled allocations charged until a filesystem sync

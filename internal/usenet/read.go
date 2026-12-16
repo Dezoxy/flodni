@@ -111,6 +111,9 @@ func (l *Library) ReadAt(ctx context.Context, file *File, p []byte, off int64) (
 	if off < 0 || file == nil || len(file.spans) == 0 {
 		return 0, os.ErrInvalid
 	}
+	if len(p) > 0 {
+		defer l.HoldWindowWarmup()()
+	}
 	if file.crypt != nil {
 		return l.readEncryptedAt(ctx, file, p, off)
 	}

@@ -35,6 +35,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			SubtitlePlanMaintenance   *bool  `json:"subtitle_plan_maintenance"`
 			CacheVolumeQuotaGiB       *int64 `json:"cache_volume_quota_gib"`
 			UsenetCacheQuotaMiB       *int64 `json:"usenet_cache_quota_mib"`
+			UsenetWarmOnAdd           *bool  `json:"usenet_warm_on_add"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&posted); err != nil {
 			http.Error(w, err.Error(), 400)
@@ -103,6 +104,11 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		newCfg.UsenetCacheQuotaMiB = onDisk.UsenetCacheQuotaMiB
+		if v := posted.UsenetWarmOnAdd; v != nil && *v != onDisk.UsenetWarmOnAdd && *v != gc().UsenetWarmOnAdd {
+			http.Error(w, "edit usenet_warm_on_add in config.json and restart", http.StatusForbidden)
+			return
+		}
+		newCfg.UsenetWarmOnAdd = onDisk.UsenetWarmOnAdd
 		// Scoped mode holds the auth settings at the copy read at start (refuseScopedSave).
 		// The other modes keep the file's own values, as before.
 		scoped := app.auth.Mode() == apiauth.ModeScoped
@@ -206,6 +212,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		// Keep the running startup value so a panel can keep echoing it while
 		// an on-disk change waits for restart.
 		cfg.UsenetCacheQuotaMiB = gc().UsenetCacheQuotaMiB
+		cfg.UsenetWarmOnAdd = gc().UsenetWarmOnAdd
 		globalConfig.Store(&cfg)
 		applyLogConfig()
 		logger.Info("[Config] Updated via Dashboard API")

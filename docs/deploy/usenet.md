@@ -154,6 +154,7 @@ paths, provider identities or release IDs.
 | `catalog.limit_bytes` | The configured admission quota in bytes. |
 | `catalog.usage_known` | Whether startup could account for manifest usage. |
 | `window_cache` | Readiness, disk usage and counters for [verified video ranges](#verified-video-ranges). Independent of catalog readiness. |
+| `window_warmup` | Readiness, queue and outcomes for [new-import warming](#warm-new-imports). |
 
 `provider_config_invalid` and `catalog_unavailable` keep Usenet offline.
 `invalid_manifests`, `catalog_load_limit` and `catalog_crash_remnants`
@@ -270,10 +271,14 @@ files and reserves. Neither cache can evict entries from the other.
 Flodni evicts the oldest written Usenet records first. Each new write
 must fit the quota and the 16,384-record limit. After a quota reduction
 the next write makes room. Restarting alone keeps committed data.
-A busy or full cache can skip a write. Admission
-can retain up to 32 MiB across concurrent imports and waits up to 250 ms
-for saving after a successful commit. A cache miss or corrupt record
-falls back to the provider.
+A busy or full cache can skip a write. Admission can retain up to 32 MiB
+across concurrent imports and waits up to 250 ms for saving after a
+successful commit.
+
+A disk lookup has 40 ms, including queue time. On the first read after
+restart, Flodni checksums the whole record even for a small request.
+A missing, corrupt or slow record falls back to the provider. A ready
+store alone cannot guarantee playback during a provider outage.
 
 Files in `warmup_dir/usenet-v1/` are disposable. They contain private
 video bytes for clear posts and original ciphertext for encrypted
@@ -306,6 +311,55 @@ and the provider. Compare `used_bytes` with
 Refusals include canceled requests, busy queues and quota failures.
 Prometheus uses the `flodni_usenet_window_cache_` prefix for the four
 gauges and appends `_total` to counter names.
+
+### Warm new imports
+
+Set `usenet_warm_on_add` to `true` in the daemon configuration alongside
+a positive `usenet_cache_quota_mib` and restart. The default is off.
+Retention alone costs no extra article requests. Warming can use provider
+bandwidth even if nobody ever opens the file.
+
+After a new manifest is committed, one worker can fill gaps in the first
+and last 4 MiB of each video. It reuses verified ranges and keeps the
+original ciphertext for encrypted members. Article boundaries and AES
+alignment can increase the bytes fetched. The worker uses spare
+maintenance capacity and yields to playback. It opens no additional
+provider connections beyond the configured pool.
+
+The worker holds up to 128 waiting files and one active file. Each file
+has 20 seconds of active work, at most 128 transfer attempts and a
+32 MiB estimated decoded payload budget. Each BODY has at most three
+seconds. Paused time does not consume the active work allowance. An
+interrupted transfer still counts against both request limits and may
+use network bytes after cancellation. A resumed fill can reuse parts
+already accepted in memory. A background write gets up to one second
+within this budget. Admission keeps its shorter save deadline.
+
+The queue lives in memory. A restart drops pending work and retains
+completed disk records. Opening an older release, submitting a duplicate
+or rechecking availability does not queue it. An import can succeed
+before warming finishes. A full queue, a missing article or a disk
+refusal can leave a file partially warm. A fill skipped because the
+disk queue was busy does not retry when that queue clears. Reads still
+fetch missing bytes on demand.
+
+Check `window_warmup` in [Usenet status](#usenet-status) separately from
+the store. For a configured reader with `ready` false, check `reason`
+for `disabled`, `cache_unavailable` or `worker_unavailable`.
+
+| Status fields | Meaning |
+|---|---|
+| `enabled`, `ready` | Configured and started, respectively. |
+| `queued`, `inflight`, `paused` | Files waiting, a file in progress and a foreground hold. |
+| `enqueued`, `dropped` | Files accepted or dropped at the queue limit. |
+| `completed`, `skipped`, `failed` | File outcomes since startup. Already covered files can be skipped. Eviction can remove completed windows. |
+| `pauses`, `canceled` | Interruptions of background work. |
+| `fetch_starts`, `estimated_bytes` | Attempted BODY transfers and their budgeted payload. |
+| `fetched_bytes` | Decoded bytes from successful background fetches. Excludes canceled transfers and wire overhead. |
+
+Prometheus uses the `flodni_usenet_window_warmup_` prefix for the five
+gauges and appends `_total` to the cumulative counters. The metrics
+exclude file names, release IDs and article IDs.
 
 ## State, checks and rollback
 

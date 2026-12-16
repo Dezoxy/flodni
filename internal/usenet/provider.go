@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -48,6 +49,8 @@ type Provider struct {
 	waiting     list.List
 	nonPlayback int
 	prefetching bool
+	warming     context.CancelCauseFunc
+	statSweeps  int
 	cache       [8]cachedArticle
 	next        int
 }
@@ -117,6 +120,9 @@ func (p *Provider) Close() error {
 	// Serialize cancellation against starting a new speculative request.
 	p.mu.Lock()
 	p.stop()
+	if p.warming != nil {
+		p.warming(context.Canceled)
+	}
 	p.mu.Unlock()
 	p.background.Wait()
 	return errors.Join(p.playback.Close(), p.maintenance.Close())
@@ -158,7 +164,7 @@ func (p *Provider) Prefetch(id string) {
 		return
 	}
 	defer p.mu.Unlock()
-	if p.lifetime.Err() != nil || p.prefetching || p.waiting.Len() != 0 ||
+	if p.lifetime.Err() != nil || p.prefetching || p.warming != nil || p.waiting.Len() != 0 ||
 		p.nonPlayback >= p.maintenanceSlots() || p.active[id] || p.cached(id).Data != nil {
 		return
 	}
@@ -196,6 +202,60 @@ func (p *Provider) fetch(ctx context.Context, id string, lane nntppool.Lane) (Ar
 
 func (p *Provider) request(ctx context.Context, id string, lane nntppool.Lane) (Article, error) {
 	defer p.release(id, lane)
+	return p.transfer(ctx, id, lane, MaxArticleBytes)
+}
+
+// fetchWindow tries the lowest-priority lane without queuing or reserving
+// a playback socket. The decoded cap is the expected size of this part.
+func (p *Provider) fetchWindow(ctx context.Context, id string, limit int) (Article, bool, error) {
+	if !validMessageID(id) || limit <= 0 || limit > MaxArticleBytes {
+		return Article{}, false, ErrUnsupported
+	}
+	if !p.mu.TryLock() {
+		return Article{}, false, errWindowBusy
+	}
+	if ctx.Err() != nil || p.lifetime.Err() != nil {
+		p.mu.Unlock()
+		return Article{}, false, context.Canceled
+	}
+	if hit := p.cached(id); hit.Data != nil {
+		p.mu.Unlock()
+		return hit, false, nil
+	}
+	if p.prefetching || p.warming != nil || p.statSweeps != 0 || p.waiting.Len() != 0 ||
+		p.nonPlayback >= p.maintenanceSlots() || p.active[id] {
+		p.mu.Unlock()
+		return Article{}, false, errWindowBusy
+	}
+	deadline, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancelCause(deadline)
+	p.active[id] = true
+	p.nonPlayback++
+	p.warming = cancel
+	p.background.Add(1)
+	p.mu.Unlock()
+	defer p.background.Done()
+	defer cancel(nil)
+	defer func() {
+		p.mu.Lock()
+		delete(p.active, id)
+		p.nonPlayback--
+		p.warming = nil
+		p.wakeWaiters()
+		p.mu.Unlock()
+	}()
+	if ctx.Err() != nil {
+		return Article{}, false, context.Cause(ctx)
+	}
+	article, err := p.transfer(ctx, id, nntppool.LaneBackground, limit)
+	if ctx.Err() != nil {
+		err = context.Cause(ctx)
+	}
+	return article, true, err
+}
+
+func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, limit int) (Article, error) {
 	if err := ctx.Err(); err != nil {
 		return Article{}, err
 	}
@@ -204,7 +264,11 @@ func (p *Provider) request(ctx context.Context, id string, lane nntppool.Lane) (
 		client = p.playback
 	}
 	var data articleBuffer
-	body, err := client.Fetch(ctx, nntppool.Req{MessageID: id, Writer: &data, Lane: lane})
+	var writer io.Writer = &data
+	if limit < MaxArticleBytes {
+		writer = limitedArticle{data: &data, limit: limit}
+	}
+	body, err := client.Fetch(ctx, nntppool.Req{MessageID: id, Writer: writer, Lane: lane})
 	if ctx.Err() != nil {
 		return Article{}, ctx.Err()
 	}
@@ -253,4 +317,16 @@ func (b *articleBuffer) Write(data []byte) (int, error) {
 	}
 	*b = append(*b, data...)
 	return len(data), nil
+}
+
+type limitedArticle struct {
+	data  *articleBuffer
+	limit int
+}
+
+func (w limitedArticle) Write(data []byte) (int, error) {
+	if len(data) > w.limit-len(*w.data) {
+		return 0, errors.New("NNTP article exceeds expected size")
+	}
+	return w.data.Write(data)
 }

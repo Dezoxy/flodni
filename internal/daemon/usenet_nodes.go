@@ -119,14 +119,27 @@ func (v *usenetVideo) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.Attr
 // FUSE can complete several reads on the same handle concurrently. Only
 // adjacent completions on that open are evidence of sequential playback.
 type usenetHandle struct {
-	lastEnd atomic.Int64 // exclusive, zero until the first successful read
+	lastEnd       atomic.Int64 // exclusive, zero until the first successful read
+	releaseWarmup func()
 }
 
-func (v *usenetVideo) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+var _ fs.FileReleaser = (*usenetHandle)(nil)
+
+func (h *usenetHandle) Release(context.Context) syscall.Errno {
+	if h.releaseWarmup != nil {
+		h.releaseWarmup()
+	}
+	return 0
+}
+
+func (v *usenetVideo) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
 	if flags&(syscall.O_ACCMODE|syscall.O_TRUNC|syscall.O_APPEND) != 0 {
 		return nil, 0, syscall.EROFS
 	}
-	return &usenetHandle{}, 0, 0
+	if ctx.Err() != nil {
+		return nil, 0, syscall.EINTR
+	}
+	return &usenetHandle{releaseWarmup: v.lib.HoldWindowWarmup()}, 0, 0
 }
 
 func (v *usenetVideo) Read(ctx context.Context, handle fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {

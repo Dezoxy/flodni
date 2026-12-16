@@ -40,11 +40,21 @@ type record struct {
 	data   []byte
 }
 
+type jobKind uint8
+
+const (
+	loadJob jobKind = iota
+	saveJob
+	canSaveJob
+)
+
 type job struct {
-	ctx  context.Context
-	key  [32]byte
-	save *record
-	done chan result
+	ctx    context.Context
+	kind   jobKind
+	key    [32]byte
+	record record
+	length int64
+	done   chan result
 }
 
 type result struct {
@@ -108,23 +118,26 @@ func (s *Store) run() {
 			if req.ctx.Err() != nil {
 				continue
 			}
-			if req.save != nil {
-				req.done <- result{ok: s.disk.save(req.ctx, req.key, *req.save)}
-				continue
+			switch req.kind {
+			case saveJob:
+				req.done <- result{ok: s.disk.save(req.ctx, req.key, req.record)}
+			case canSaveJob:
+				req.done <- result{ok: s.disk.canSave(req.ctx, req.key, req.record.offset, req.length)}
+			default:
+				item, ok := s.disk.load(req.key)
+				req.done <- result{record: item, ok: ok}
 			}
-			item, ok := s.disk.load(req.key)
-			req.done <- result{record: item, ok: ok}
 		}
 	}
 }
 
-func (s *Store) request(ctx context.Context, key [32]byte, save *record, wait time.Duration) result {
+func (s *Store) request(ctx context.Context, req job, wait time.Duration) result {
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	if ctx.Err() != nil {
 		return result{}
 	}
-	req := job{ctx: ctx, key: key, save: save, done: make(chan result, 1)}
+	req.ctx, req.done = ctx, make(chan result, 1)
 	select {
 	case <-s.stop:
 		return result{}
@@ -147,7 +160,7 @@ func (s *Store) request(ctx context.Context, key [32]byte, save *record, wait ti
 
 // Load returns immutable bytes from an intact cached record.
 func (s *Store) Load(ctx context.Context, key [32]byte) (offset int64, data []byte, ok bool) {
-	if found := s.request(ctx, key, nil, readWait); found.ok {
+	if found := s.request(ctx, job{key: key}, readWait); found.ok {
 		s.hits.Add(1)
 		return found.offset, found.data, true
 	}
@@ -158,11 +171,22 @@ func (s *Store) Load(ctx context.Context, key [32]byte) (offset int64, data []by
 // Save accepts immutable bytes. True means the record was stored or already
 // covered. A save interrupted during publication may still become visible.
 func (s *Store) Save(ctx context.Context, key [32]byte, offset int64, data []byte) bool {
-	if validRange(offset, int64(len(data))) && s.request(ctx, key, &record{offset, data}, saveWait).ok {
+	if validRange(offset, int64(len(data))) && s.request(ctx, job{kind: saveJob, key: key, record: record{offset, data}}, saveWait).ok {
 		return true
 	}
 	s.refusals.Add(1)
 	return false
+}
+
+// CanSave reports whether a future save could fit without staging any data
+// or evicting records. The result is advisory. Save still checks the target
+// and reserves the actual allocation under the worker.
+func (s *Store) CanSave(ctx context.Context, key [32]byte, offset, length int64) bool {
+	if s == nil || s.disk == nil || !validRange(offset, length) {
+		return false
+	}
+	req := job{kind: canSaveJob, key: key, record: record{offset: offset}, length: length}
+	return s.request(ctx, req, readWait).ok && ctx.Err() == nil
 }
 
 // Close stops accepting jobs and waits briefly for the current I/O. If the

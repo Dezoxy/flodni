@@ -344,21 +344,83 @@ func (d *diskStore) makeRoom(ctx context.Context, peak int64, added int, keep [3
 	return false
 }
 
-func (d *diskStore) save(ctx context.Context, key [32]byte, value record) (saved bool) {
+// saveTarget verifies a known target's identity, or requires the destination
+// to be absent. Foreign files and changed records cannot be replaced.
+func (d *diskStore) saveTarget(key [32]byte) (old entry, added int, ok bool) {
 	if d.writeBlocked || !d.attached() {
-		return false
+		return entry{}, 0, false
 	}
 	name := entryName(key)
 	fd := int(d.dir.Fd())
-	old, exists := d.entries[key]
-	added := 1
-	length := int64(len(value.data))
-	if exists {
-		added = 0
+	if old, exists := d.entries[key]; exists {
 		st, ok := statAt(fd, name, 0)
-		if !ok || !sameRecord(st, old.stat) {
+		return old, 0, ok && sameRecord(st, old.stat)
+	}
+	var st unix.Statx_t
+	err := unix.Statx(fd, name, unix.AT_SYMLINK_NOFOLLOW, statMask, &st)
+	return entry{}, 1, errors.Is(err, unix.ENOENT)
+}
+
+func (d *diskStore) stagingBytes(size int64) int64 {
+	return ((size + d.block - 1) / d.block) * d.block
+}
+
+func (d *diskStore) canSave(ctx context.Context, key [32]byte, offset, length int64) bool {
+	old, added, ok := d.saveTarget(key)
+	if !ok || ctx.Err() != nil || unix.Faccessat(int(d.dir.Fd()), ".", unix.W_OK|unix.X_OK, unix.AT_EACCESS) != nil {
+		return false
+	}
+	if added == 0 {
+		if covers(old.offset, old.length, offset, length) {
+			return true // Save verifies the data before treating it as already covered.
+		}
+		if !covers(offset, length, old.offset, old.length) {
 			return false
 		}
+	}
+	peak := d.stagingBytes(int64(headerSize) + length)
+	if peak > d.limit-old.bytes || !d.couldMakeRoom(ctx, peak, added, key) || ctx.Err() != nil {
+		return false
+	}
+	finish, reserved := d.guard.ReserveUsenetMedia(peak)
+	if !reserved {
+		return false
+	}
+	finish(true) // The probe allocated no bytes.
+	return ctx.Err() == nil
+}
+
+// A real save still evicts oldest-first and validates each victim. Compute
+// only what could be reclaimed, retaining the replacement and all bytes not
+// associated with evictable inventory records.
+func (d *diskStore) couldMakeRoom(ctx context.Context, peak int64, added int, keep [32]byte) bool {
+	used, count := d.used, len(d.entries)+added
+	if used <= d.limit-peak && count <= maxEntries {
+		return true
+	}
+	for key, item := range d.entries {
+		if ctx.Err() != nil {
+			return false
+		}
+		if key != keep {
+			used -= item.bytes
+			count--
+			if used <= d.limit-peak && count <= maxEntries {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (d *diskStore) save(ctx context.Context, key [32]byte, value record) (saved bool) {
+	old, added, ok := d.saveTarget(key)
+	if !ok {
+		return false
+	}
+	exists := added == 0
+	length := int64(len(value.data))
+	if exists {
 		if covers(old.offset, old.length, value.offset, length) {
 			if _, valid := d.load(key); valid {
 				return true
@@ -367,14 +429,9 @@ func (d *diskStore) save(ctx context.Context, key [32]byte, value record) (saved
 		if !covers(value.offset, length, old.offset, old.length) {
 			return false
 		}
-	} else {
-		var st unix.Statx_t
-		if err := unix.Statx(fd, name, unix.AT_SYMLINK_NOFOLLOW, statMask, &st); !errors.Is(err, unix.ENOENT) {
-			return false
-		}
 	}
 	size := int64(headerSize) + length
-	peak := ((size + d.block - 1) / d.block) * d.block
+	peak := d.stagingBytes(size)
 	if peak > d.limit-old.bytes || ctx.Err() != nil {
 		return false
 	}
