@@ -4,7 +4,9 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -197,18 +199,25 @@ func readManifest(root *os.Root, name, id string, entry os.FileInfo, seal cipher
 	if err != nil || int64(len(data)) != info.Size() {
 		return nil, ErrInvalidNZB
 	}
+	digest := sha256.Sum256(data)
+	// Use the full persisted envelope for window keys. A sealed release ID
+	// identifies the layout alone and does not distinguish archive keys.
 	if len(data) > 0 && data[0] == '{' {
 		records, key, err := sealedRecords(data, id, seal)
 		if err != nil {
 			return nil, err
 		}
-		return mediaFiles(records, key), nil
+		files := mediaFiles(records, key)
+		setWindowKeys(files, digest)
+		return files, nil
 	}
 	var records []record
-	if manifestID(data) != id || json.Unmarshal(data, &records) != nil || !validRecords(records) {
+	if hex.EncodeToString(digest[:]) != id || json.Unmarshal(data, &records) != nil || !validRecords(records) {
 		return nil, ErrInvalidNZB
 	}
-	return mediaFiles(records, nil), nil
+	files := mediaFiles(records, nil)
+	setWindowKeys(files, digest)
+	return files, nil
 }
 
 // Publish complete files with an exclusive hard link. A corrupt manifest,

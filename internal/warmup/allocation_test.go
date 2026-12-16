@@ -8,8 +8,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func testAllocationGuard(t *testing.T, dir string, room int64) *AllocationGuard {
@@ -300,5 +303,219 @@ func TestAllocationGuardRequiresExactMountFilesystemType(t *testing.T) {
 	}
 	if got := findExt4Mount(strings.NewReader(""), 43); got != 0 {
 		t.Fatalf("missing mount information accepted, ID %d", got)
+	}
+}
+
+func testUsenetAllocationGuard(t *testing.T, dir string, room int64) *AllocationGuard {
+	t.Helper()
+	g := testAllocationGuard(t, dir, room)
+	fd := int(g.dir.Fd())
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		t.Fatal(err)
+	}
+	g.indexDev, g.indexInode, g.indexMount = st.Dev, st.Ino, allocationMountID(fd)
+	if g.indexMount == 0 {
+		t.Fatal("test filesystem did not provide a mount ID")
+	}
+	g.usenetSample = func(int) (allocationStats, error) { return g.sample() }
+	return g
+}
+
+func awaitUsenetTest[T any](t *testing.T, events <-chan T) T {
+	t.Helper()
+	select {
+	case event := <-events:
+		return event
+	case <-time.After(time.Second):
+		t.Fatal("allocation guard operation stalled")
+		var zero T
+		return zero
+	}
+}
+
+func TestAllocationGuardUsenetRequiresVerifiedMediaAllowance(t *testing.T) {
+	var absent *AllocationGuard
+	for _, guard := range []*AllocationGuard{absent, {}} {
+		if _, ok := guard.ReserveUsenetMedia(0); ok {
+			t.Fatal("unverified guard granted a Usenet reservation")
+		}
+		if guard.MatchesUsenetIndex(nil) {
+			t.Fatal("unverified or nil guard matched a Usenet index")
+		}
+	}
+	dir := t.TempDir()
+	g := testUsenetAllocationGuard(t, dir, 12<<10)
+	same, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = same.Close() }()
+	other, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	if !g.MatchesUsenetIndex(same) || g.MatchesUsenetIndex(other) {
+		t.Fatal("Usenet guard did not check the pinned index identity")
+	}
+	release, ok := g.ReserveUsenetMedia(4 << 10)
+	if !ok {
+		t.Fatal("valid media reservation failed")
+	}
+	if _, ok := g.ReserveUsenetMedia(0); ok {
+		t.Fatal("Usenet used reserved plan allowance")
+	}
+	if finishPlan, ok := g.ReservePlan(0); !ok {
+		t.Fatal("separate plan reserve lost")
+	} else {
+		finishPlan(true)
+	}
+	release(true)
+}
+
+func TestAllocationSnapshotUsenetQuota(t *testing.T) {
+	if got := DiskQuotaBytes(0); got != warmupQuota {
+		t.Fatalf("disk quota fallback = %d", got)
+	}
+	if got := DiskQuotaBytes(12); got != 12<<30 {
+		t.Fatalf("configured disk quota = %d", got)
+	}
+	reserved := int64(allocationCheckpoint + allocationSlack + allocationPlanSpace)
+	if got := (AllocationSnapshot{LimitBytes: reserved - 1}).MediaLimitBytes(); got != 0 {
+		t.Fatalf("media ceiling below reserves = %d", got)
+	}
+	if got := (AllocationSnapshot{LimitBytes: reserved + 12345}).MediaLimitBytes(); got != 12345 {
+		t.Fatalf("media ceiling = %d", got)
+	}
+}
+
+func TestAllocationGuardUsenetSamplesRespectConcurrentWriters(t *testing.T) {
+	for _, transition := range []string{"commit", "reconcile", "new active"} {
+		t.Run(transition, func(t *testing.T) {
+			const bytes = 4 << 10
+			const held = bytes + allocationMetadata
+			g := testUsenetAllocationGuard(t, t.TempDir(), held)
+			initial := g.sample
+			var recentlySettled atomic.Int64
+			g.sample = func() (allocationStats, error) {
+				st, err := initial()
+				st.used += recentlySettled.Load()
+				return st, err
+			}
+			g.syncDisk = func() error { recentlySettled.Add(held); return nil }
+			var finish func(bool)
+			if transition != "new active" {
+				var ok bool
+				finish, ok = g.reserveMedia(bytes, false)
+				if !ok {
+					t.Fatal("regular media reservation rejected")
+				}
+				if transition == "reconcile" {
+					finish(false)
+				}
+			}
+
+			start, resume := make(chan struct{}), make(chan struct{})
+			var release sync.Once
+			defer release.Do(func() { close(resume) })
+			g.usenetSample = func(int) (allocationStats, error) {
+				st, err := g.sample()
+				close(start)
+				<-resume
+				return st, err
+			}
+			usenet := make(chan bool, 1)
+			go func() {
+				release, ok := g.ReserveUsenetMedia(bytes)
+				if ok {
+					release(true)
+				}
+				usenet <- ok
+			}()
+			awaitUsenetTest(t, start)
+
+			mandatory := make(chan bool, 1)
+			go func() {
+				switch transition {
+				case "commit":
+					recentlySettled.Add(held)
+					finish(true)
+				case "reconcile":
+					g.mu.Lock()
+					g.kickSync()
+					reconciled := g.syncDone
+					g.mu.Unlock()
+					<-reconciled
+				case "new active":
+					release, ok := g.reserveMedia(bytes, false)
+					if !ok {
+						mandatory <- false
+						return
+					}
+					finish = release
+				}
+				mandatory <- g.CanPrepare()
+			}()
+			if !awaitUsenetTest(t, mandatory) {
+				t.Fatal("ordinary plan allowance changed while optional sample stalled")
+			}
+			release.Do(func() { close(resume) })
+			if awaitUsenetTest(t, usenet) {
+				t.Fatal("optional writer exceeded the media allowance")
+			}
+			if transition == "new active" {
+				finish(true)
+			}
+		})
+	}
+}
+
+func TestAllocationGuardUsenetCloseDoesNotWaitForSample(t *testing.T) {
+	dir := t.TempDir()
+	g := testUsenetAllocationGuard(t, dir, 32<<10)
+	original := int(g.dir.Fd())
+	start := make(chan int, 1)
+	resume := make(chan struct{})
+	var release sync.Once
+	defer release.Do(func() { close(resume) })
+	checked := make(chan bool, 1)
+	g.usenetSample = func(fd int) (allocationStats, error) {
+		start <- fd
+		<-resume
+		var st unix.Stat_t
+		checked <- unix.Fstat(fd, &st) == nil && st.Ino == g.indexInode && st.Dev == g.indexDev
+		return g.sample()
+	}
+	done := make(chan bool, 1)
+	go func() {
+		finish, ok := g.ReserveUsenetMedia(0)
+		if ok {
+			finish(true)
+		}
+		done <- ok
+	}()
+	if dup := awaitUsenetTest(t, start); dup == original {
+		t.Fatal("optional sample used the original descriptor")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- g.Close() }()
+	if err := awaitUsenetTest(t, closed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.dir.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("original descriptor survived guard close: %v", err)
+	}
+	unrelated, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unrelated.Close() }()
+	release.Do(func() { close(resume) })
+	if !awaitUsenetTest(t, checked) {
+		t.Fatal("in-progress sample lost its original mount identity")
+	}
+	if awaitUsenetTest(t, done) {
+		t.Fatal("sample admitted a new write after guard close")
 	}
 }

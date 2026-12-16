@@ -149,6 +149,9 @@ type Config struct {
 	// CacheVolumeQuotaGiB limits growth on a dedicated cache filesystem.
 	// Zero disables the additional check. Only the config file can set it.
 	CacheVolumeQuotaGiB int64 `json:"cache_volume_quota_gib"`
+	// UsenetCacheQuotaMiB opts into a separate Usenet window cache on the guarded volume.
+	// Zero disables it. Only the config file can set it, and it takes effect at startup.
+	UsenetCacheQuotaMiB int64 `json:"usenet_cache_quota_mib"`
 	// WarmupDir turns the warmup into an index cache (Dezoxy fork): set, the head and
 	// tail copies live there whether or not GoStorm stores pieces on disk (UseDisk),
 	// tail coverage survives restarts, and the head is capped at WarmupHeadSizeMB
@@ -530,7 +533,13 @@ func LoadConfig() (Config, error) {
 	if readErr == nil {
 		// V138: Support comments in JSON by stripping them before unmarshaling
 		cleanData := stripJSONComments(data)
-		if err := json.Unmarshal(cleanData, &cfg); err != nil {
+		// A malformed optional cache quota disables only that cache. All other
+		// settings, including auth, keep their normal decoding and validation.
+		fileCfg := struct {
+			*Config
+			UsenetCacheQuota json.RawMessage `json:"usenet_cache_quota_mib"`
+		}{Config: &cfg}
+		if err := json.Unmarshal(cleanData, &fileCfg); err != nil {
 			ParseFailed.Store(true)
 			flog.Printf(flog.Std, parseFailedFmt, cfg.ConfigPath, err)
 			loadErr = fmt.Errorf("config file %s does not parse: %w", cfg.ConfigPath, err)
@@ -541,6 +550,9 @@ func LoadConfig() (Config, error) {
 		} else {
 			ParseFailed.Store(false)
 			cfg.unknownKeys = unknown
+			if v := fileCfg.UsenetCacheQuota; len(v) != 0 && json.Unmarshal(v, &cfg.UsenetCacheQuotaMiB) != nil {
+				cfg.UsenetCacheQuotaMiB = -1
+			}
 			flog.Std.Info(fmt.Sprintf("[Config] Loaded settings from %s", cfg.ConfigPath), "config_path", cfg.ConfigPath)
 			cfg.fileAPIToken = cfg.APIToken
 			cfg.fileAuthTokensFile = cfg.AuthTokensFile

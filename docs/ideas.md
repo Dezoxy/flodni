@@ -104,12 +104,10 @@ priority. Try the following in disposable profiles before rollout.
   reads on seeks and close. Retain the reserved playback capacity and
   shared article transfers. Measure peak process memory, kernel cache,
   wasted bytes and p95 seek latency under concurrent load.
-- Keep RAM as the baseline. If repeated starts justify SSD use, share the
-  existing disk budget and accounting with torrents. Give verified ranges
-  separate keys (manifest, file, offset) and eviction. Test a 200 GiB cap
-  with 190 GiB for torrents, 8 GiB for Usenet and 2 GiB reserved. Start
-  with heads and tails, skip bulk warming and fall back to RAM when the
-  disk is missing or full. Compare torrent evictions against the baseline.
+- Compare torrent evictions with and without the
+  [verified range cache](deploy/usenet.md#verified-video-ranges).
+  Measure repeat starts after a restart and after eviction under a
+  fixed shared volume allowance.
 
 #### Expand coverage from measured rejection reasons
 

@@ -59,6 +59,7 @@ entries remain available.
 | `config.json` | Holds the API token, tracker credentials and the media server token. Written by `POST /api/config`. |
 | Usenet archive recovery key | Opens saved member keys. The daemon reads it from a protected file outside the source and backed-up state directories. |
 | Usenet catalog | Contains private article IDs, names and offsets in plaintext. Encrypted releases also carry sealed decryption material. |
+| Usenet media cache | Can contain clear video fragments or a whole short video. Encrypted members retain only ciphertext and still need the unlocked manifest. Restrict the dedicated volume to the daemon. A checksum detects accidental corruption, not a malicious disk owner. |
 | Stub library on the host | Adding or removing titles through the library routes changes what the media server sees. |
 | The process and its host | `POST /api/restart` and the engine's shutdown route stop playback. |
 | Playback state | A play webhook raises a torrent's priority and holds it open. |

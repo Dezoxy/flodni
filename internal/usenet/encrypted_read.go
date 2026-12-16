@@ -79,7 +79,7 @@ func (l *Library) readEncryptedAt(ctx context.Context, file *File, p []byte, off
 	var ciphertext, plaintext [aes.BlockSize]byte
 	var filled, n int
 	pos := start
-	err = l.readPayload(ctx, file.spans, start, stop-start, func(data []byte) error {
+	err = l.readFilePayload(ctx, file, start, stop-start, func(data []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

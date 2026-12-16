@@ -34,6 +34,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			PrepareSubtitlePlansOnAdd *bool  `json:"prepare_subtitle_plans_on_add"`
 			SubtitlePlanMaintenance   *bool  `json:"subtitle_plan_maintenance"`
 			CacheVolumeQuotaGiB       *int64 `json:"cache_volume_quota_gib"`
+			UsenetCacheQuotaMiB       *int64 `json:"usenet_cache_quota_mib"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&posted); err != nil {
 			http.Error(w, err.Error(), 400)
@@ -97,6 +98,11 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		newCfg.CacheVolumeQuotaGiB = onDisk.CacheVolumeQuotaGiB
+		if v := posted.UsenetCacheQuotaMiB; v != nil && *v != onDisk.UsenetCacheQuotaMiB && *v != gc().UsenetCacheQuotaMiB {
+			http.Error(w, "edit usenet_cache_quota_mib in config.json and restart", http.StatusForbidden)
+			return
+		}
+		newCfg.UsenetCacheQuotaMiB = onDisk.UsenetCacheQuotaMiB
 		// Scoped mode holds the auth settings at the copy read at start (refuseScopedSave).
 		// The other modes keep the file's own values, as before.
 		scoped := app.auth.Mode() == apiauth.ModeScoped
@@ -197,6 +203,9 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		// RootPath comes from -path at startup, not from the file; without it
 		// GetStateDir falls back to /home/pi/STATE after every save.
 		cfg.RootPath = gc().RootPath
+		// Keep the running startup value so a panel can keep echoing it while
+		// an on-disk change waits for restart.
+		cfg.UsenetCacheQuotaMiB = gc().UsenetCacheQuotaMiB
 		globalConfig.Store(&cfg)
 		applyLogConfig()
 		logger.Info("[Config] Updated via Dashboard API")

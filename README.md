@@ -10,7 +10,9 @@ video posts and supported split RAR videos under `usenet/` on the same
 mount. It requires authentication and checks article availability before
 publishing links. Stored encrypted RAR videos require an opt-in archive
 recovery key. Playback uses a small RAM cache and its own provider
-connections. Local Usenet configuration or catalog failures leave torrent
+connections. An optional disk cache retains verified video ranges from
+successful imports. Encrypted members stay encrypted on disk.
+Local Usenet configuration or catalog failures leave torrent
 service available when the authentication and path checks pass.
 Release selection stays with external automation.
 
@@ -2304,6 +2306,13 @@ for the checkpoint allowance, even when the checkpoint is on another
 disk. Media writes leave a further 256 MiB for plan records. Set
 `disk_warmup_quota_gb` in GiB below the volume allowance to leave room
 for these reserves, filesystem metadata and staged replacements.
+
+The optional [Usenet cache](docs/deploy/usenet.md#verified-video-ranges)
+uses `usenet_cache_quota_mib` in MiB. It defaults to zero. Leave space
+for it **within** the volume budget. For example, on a dedicated volume
+with a 200 GiB allowance, set the torrent quota to 190 GiB and the
+Usenet quota to 8192 MiB. That leaves 2 GiB for the reserves above,
+filesystem overhead and working space. The two caches evict separately.
 
 A writer reserves its estimated peak before making room by eviction.
 Flodni keeps unsettled allocations charged until a filesystem sync
