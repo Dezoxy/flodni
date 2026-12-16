@@ -3,6 +3,7 @@ package mkvfilter
 import (
 	"bytes"
 	"io"
+	"math/bits"
 )
 
 // VerifyPlainMatroskaPrefix examines the track metadata before the first
@@ -33,10 +34,17 @@ func VerifyPlainMatroskaPrefix(prefix []byte, size int64) error {
 	haveTracks := false
 	for off, count := segment.payload, 0; off < segment.end && count < maxMetadataElements; count++ {
 		if off >= int64(len(prefix)) {
-			return formatError("unverified initial track metadata")
+			if segment.end-off >= 2 {
+				return io.ErrUnexpectedEOF
+			}
+			return formatError("truncated element")
 		}
 		stop := min(off+maxElementHeader, int64(len(prefix)), segment.end)
-		e, err := parseElement(prefix[off:stop], off, segment.end)
+		head := prefix[off:stop]
+		if stop < segment.end && incompletePlainElementHeader(head, segment.end-off) {
+			return io.ErrUnexpectedEOF
+		}
+		e, err := parseElement(head, off, segment.end)
 		if err != nil {
 			return err
 		}
@@ -47,8 +55,11 @@ func VerifyPlainMatroskaPrefix(prefix []byte, size int64) error {
 			return formatError("unverified initial track metadata")
 		}
 		if e.id == idTracks {
-			if haveTracks || e.end > int64(len(prefix)) {
-				return formatError("ambiguous or incomplete Tracks")
+			if haveTracks {
+				return formatError("ambiguous Tracks")
+			}
+			if e.end > int64(len(prefix)) {
+				return io.ErrUnexpectedEOF
 			}
 			if err := p.verifyPlainTracks(e); err != nil {
 				return err
@@ -58,6 +69,28 @@ func VerifyPlainMatroskaPrefix(prefix []byte, size int64) error {
 		off = e.end
 	}
 	return formatError("missing initial video or Cluster")
+}
+
+// Distinguish a missing part of the header from a zero-width VINT or
+// a declared width that cannot fit in the parent element.
+func incompletePlainElementHeader(head []byte, remaining int64) bool {
+	idWidth := bits.LeadingZeros8(head[0]) + 1
+	if idWidth > 4 || int64(idWidth+1) > remaining {
+		return false
+	}
+	if len(head) < idWidth {
+		return true
+	}
+	id, _, err := vint(head)
+	if err != nil || id == vintMask(idWidth) || (idWidth > 1 && id < vintMask(idWidth-1)) {
+		return false
+	}
+	if len(head) == idWidth {
+		return true
+	}
+	sizeWidth := bits.LeadingZeros8(head[idWidth]) + 1
+	width := idWidth + sizeWidth
+	return sizeWidth <= 8 && int64(width) <= remaining && len(head) < width
 }
 
 func (p *planner) verifyPlainTracks(tracks element) error {

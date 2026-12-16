@@ -61,8 +61,7 @@ func (l *Library) probe(ctx context.Context, r *record, verifyPlain bool) (Artic
 		return Article{}, Article{}, reject(reasonBoundaryGeometry, ErrUnsupported)
 	}
 	if verifyPlain && !archive {
-		ends := verifiedBoundaries{{offset: first.Begin, data: first.Data}, {offset: last.Begin, data: last.Data}}
-		if err := verifyPlainVideo(r.Name, r.Size, ends); err != nil {
+		if err := l.verifyDirectPlainVideo(ctx, r, first, last); err != nil {
 			return Article{}, Article{}, err
 		}
 	}
