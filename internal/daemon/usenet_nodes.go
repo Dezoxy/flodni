@@ -13,6 +13,7 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"golang.org/x/sys/unix"
 )
 
 const usenetRootName = "usenet"
@@ -108,12 +109,25 @@ type usenetVideo struct {
 
 func (v *usenetVideo) attr() fuse.Attr {
 	size := uint64(v.file.Size)
-	return fuse.Attr{Ino: v.ino, Mode: syscall.S_IFREG | 0444, Nlink: 1, Size: size, Blocks: (size + 511) / 512}
+	// Match torrent files so importers can unlink a library symlink without
+	// first trying to clear the read-only attribute on its target.
+	return fuse.Attr{Ino: v.ino, Mode: syscall.S_IFREG | 0644, Nlink: 1, Size: size, Blocks: (size + 511) / 512}
 }
 
 func (v *usenetVideo) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
 	out.Attr = v.attr()
 	return 0
+}
+
+func (v *usenetVideo) Access(_ context.Context, mask uint32) syscall.Errno {
+	if mask&(unix.W_OK|unix.X_OK) != 0 {
+		return syscall.EACCES
+	}
+	return 0
+}
+
+func (v *usenetVideo) Setattr(context.Context, fs.FileHandle, *fuse.SetAttrIn, *fuse.AttrOut) syscall.Errno {
+	return syscall.EROFS
 }
 
 // Demand reads stay concurrent. A hint requires two contiguous successful
