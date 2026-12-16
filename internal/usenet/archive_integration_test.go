@@ -259,7 +259,7 @@ func TestStoredArchiveProbeBoundAndCancellation(t *testing.T) {
 		defer cancel()
 		result := make(chan error, 1)
 		go func() {
-			_, _, err := l.probeArchive(ctx, volumes, nzbAdmission{})
+			_, _, err := l.probeArchive(ctx, volumes, nzbAdmission{}, nil)
 			result <- err
 		}()
 		synctest.Wait()

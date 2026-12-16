@@ -34,6 +34,25 @@ type AllocationSnapshot struct {
 	Refusals                             uint64
 }
 
+// MediaLimitBytes is the aggregate ceiling available to media caches.
+func (s AllocationSnapshot) MediaLimitBytes() int64 {
+	if s.LimitBytes <= allocationCheckpoint+allocationSlack+allocationPlanSpace {
+		return 0
+	}
+	return s.LimitBytes - allocationCheckpoint - allocationSlack - allocationPlanSpace
+}
+
+// DiskQuotaBytes resolves the configured disk quota with the warmup fallback.
+func DiskQuotaBytes(quotaGB int64) int64 {
+	if quotaGB <= 0 {
+		return warmupQuota
+	}
+	if quotaGB > math.MaxInt64>>30 {
+		return math.MaxInt64
+	}
+	return quotaGB << 30
+}
+
 type allocationStats struct {
 	used, available, block int64
 }
@@ -42,18 +61,23 @@ type allocationStats struct {
 // does not perform I/O on playback cache reads. A non-nil unverified guard
 // declines all cache writes.
 type AllocationGuard struct {
-	mu       sync.Mutex
-	sample   func() (allocationStats, error)
-	syncDisk func() error
-	dir      *os.File
-	root     *os.Root
-	limit    int64
-	active   int64
-	pending  int64
-	refusals uint64
-	syncDone chan struct{}
-	nextSync time.Time
-	closed   bool
+	mu           sync.Mutex
+	sample       func() (allocationStats, error)
+	usenetSample func(fd int) (allocationStats, error)
+	syncDisk     func() error
+	dir          *os.File
+	root         *os.Root
+	indexDev     uint64
+	indexInode   uint64
+	indexMount   uint64
+	limit        int64
+	active       int64
+	pending      int64
+	settlements  uint64
+	refusals     uint64
+	syncDone     chan struct{}
+	nextSync     time.Time
+	closed       bool
 }
 
 // OpenAllocationGuard verifies an existing cache index in a separate ext4
@@ -118,7 +142,7 @@ func OpenAllocationGuard(indexDir string, quotaGiB int64) *AllocationGuard {
 		_ = dir.Close()
 		return g
 	}
-	sample := func() (allocationStats, error) {
+	sample := func(fd int) (allocationStats, error) {
 		item, err := os.Lstat(indexDir)
 		if err != nil || !os.SameFile(orig, item) {
 			return allocationStats{}, errAllocationMount
@@ -134,12 +158,15 @@ func OpenAllocationGuard(indexDir string, quotaGiB int64) *AllocationGuard {
 		}
 		return allocationStats{int64(used * block), int64(fs.Bavail * block), int64(block)}, nil
 	}
-	if _, err := sample(); err != nil {
+	if _, err := sample(fd); err != nil {
 		_ = root.Close()
 		_ = dir.Close()
 		return g
 	}
-	g.dir, g.root, g.sample = dir, root, sample
+	g.dir, g.root = dir, root
+	g.indexDev, g.indexInode, g.indexMount = dev.Dev, dev.Ino, mountID
+	g.sample = func() (allocationStats, error) { return sample(fd) }
+	g.usenetSample = sample
 	g.syncDisk = func() error { return unix.Syncfs(fd) }
 	return g
 }
@@ -187,6 +214,71 @@ func findExt4Mount(info io.Reader, id uint64) uint64 {
 // only after closing file handles and cleaning up temporary allocations.
 func (g *AllocationGuard) ReservePlan(bytes int64) (finish func(settled bool), ok bool) {
 	return g.reserve(bytes, false)
+}
+
+// ReserveUsenetMedia reserves peak growth from the media allowance. Usenet
+// requires a verified aggregate guard even when other caches permit opt-out.
+func (g *AllocationGuard) ReserveUsenetMedia(bytes int64) (func(bool), bool) {
+	if g == nil {
+		return nil, false
+	}
+	g.mu.Lock()
+	if g.closed || g.usenetSample == nil || g.dir == nil || bytes < 0 {
+		g.refusals++
+		g.mu.Unlock()
+		return nil, false
+	}
+	// Duplicate only the descriptor under the lock. A stuck optional disk
+	// sample must not block other reservations or pin the guard's lifetime.
+	fd, err := unix.FcntlInt(g.dir.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		g.refusals++
+		g.mu.Unlock()
+		return nil, false
+	}
+	epoch := g.settlements
+	g.mu.Unlock()
+
+	st, sampleErr := g.usenetSample(fd)
+	_ = unix.Close(fd)
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	// Active and pending reservations still cover concurrent allocations.
+	// A settlement can remove that coverage before an older filesystem
+	// sample sees the bytes. Decline any sample that raced a settlement.
+	if !g.closed && sampleErr == nil && epoch == g.settlements {
+		if charge, ok := g.checkSample(bytes, true, st); ok {
+			return g.hold(charge), true
+		}
+	}
+	g.refusals++
+	g.kickSync()
+	return nil, false
+}
+
+// MatchesUsenetIndex checks the pinned index inode and Linux mount identity.
+// A bind alias of the same inode does not match.
+func (g *AllocationGuard) MatchesUsenetIndex(candidate *os.File) bool {
+	if g == nil || candidate == nil || g.indexMount == 0 {
+		return false
+	}
+	raw, err := candidate.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var st unix.Statx_t
+	var statErr error
+	const mask = unix.STATX_MNT_ID | unix.STATX_INO
+	if err := raw.Control(func(fd uintptr) {
+		statErr = unix.Statx(int(fd), "", unix.AT_EMPTY_PATH, mask, &st)
+	}); err != nil || statErr != nil || st.Mask&mask != mask || st.Mnt_id != g.indexMount ||
+		st.Ino != g.indexInode || unix.Mkdev(st.Dev_major, st.Dev_minor) != g.indexDev {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !g.closed
 }
 
 // CanPrepare reports whether one plan could presently be admitted.
@@ -253,6 +345,11 @@ func (g *AllocationGuard) reserve(bytes int64, media bool) (func(bool), bool) {
 		g.kickSync()
 		return nil, false
 	}
+	return g.hold(charge), true
+}
+
+// hold expects mu locked and accounts for the bytes until the permit settles.
+func (g *AllocationGuard) hold(charge int64) func(bool) {
 	g.active += charge
 	done := false
 	return func(settled bool) {
@@ -262,6 +359,7 @@ func (g *AllocationGuard) reserve(bytes int64, media bool) (func(bool), bool) {
 			return
 		}
 		done = true
+		g.settlements++
 		g.active -= charge
 		if !settled {
 			g.pending += charge
@@ -269,7 +367,7 @@ func (g *AllocationGuard) reserve(bytes int64, media bool) (func(bool), bool) {
 		if g.pending >= allocationSyncAt {
 			g.kickSync()
 		}
-	}, true
+	}
 }
 
 func (g *AllocationGuard) check(bytes int64, media bool) (int64, bool) {
@@ -277,7 +375,15 @@ func (g *AllocationGuard) check(bytes int64, media bool) (int64, bool) {
 		return 0, false
 	}
 	st, err := g.sample()
-	if err != nil || st.block <= 0 || st.block > 1<<20 || st.used < 0 || st.available < 0 {
+	if err != nil {
+		return 0, false
+	}
+	return g.checkSample(bytes, media, st)
+}
+
+// checkSample expects mu locked so every current reservation is included.
+func (g *AllocationGuard) checkSample(bytes int64, media bool, st allocationStats) (int64, bool) {
+	if st.block <= 0 || st.block > 1<<20 || st.used < 0 || st.available < 0 {
 		return 0, false
 	}
 	metadata := max(allocationMetadata, 2*st.block)
@@ -308,6 +414,7 @@ func (g *AllocationGuard) kickSync() {
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		if err == nil {
+			g.settlements++
 			g.pending -= pending
 			g.nextSync = time.Time{}
 		} else {

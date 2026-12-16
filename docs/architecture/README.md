@@ -46,6 +46,7 @@ ordinary files and streams their bytes on demand to a media server.
 - [0017 Embed an optional Usenet reader](decisions/0017-embed-usenet.md) (accepted)
 - [0018 Isolate Usenet startup failures](decisions/0018-isolate-usenet-startup-failures.md) (accepted)
 - [0019 Seal Usenet archive keys](decisions/0019-seal-usenet-archive-keys.md) (accepted)
+- [0020 Cache verified Usenet ranges](decisions/0020-cache-verified-usenet-ranges.md) (accepted)
 
 New ADR: copy [templates/adr.md](templates/adr.md) to
 `decisions/NNNN-short-title.md`. Keep this index up to date; there is

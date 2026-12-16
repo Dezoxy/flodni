@@ -27,10 +27,20 @@ for the trial matrix, source selection, recovery and performance ideas.
    an opt-in archive recovery key. Only the derived member key and IV are
    sealed in the manifest. See
    [ADR 19](architecture/decisions/0019-seal-usenet-archive-keys.md).
-4. **Admission and playback trial.** [PLANNED] Measure unsupported layouts,
+4. **Cache verified video ranges.** [IMPLEMENTED] Save verified endpoint
+   bytes after publication with an opt-in disk allowance. Keep encrypted
+   media in its original packed form and use the shared volume guard.
+   See [ADR 20](architecture/decisions/0020-cache-verified-usenet-ranges.md).
+5. **Warm new imports.** [PLANNED] Fill the remaining startup windows
+   with one low-priority worker. Yield to playback, bound provider work
+   and leave the existing catalog alone.
+6. **Sequential playback.** [PLANNED] Measure bounded read-ahead against
+   one speculative article. Cancel on seeks and close. Check cold and
+   warm reads, foreground contention and wasted bytes.
+7. **Admission and playback trial.** [PLANNED] Measure unsupported layouts,
    missing articles, STAT time, start latency and random seeks. Test
    concurrent playback and restore before changing defaults.
-5. **Lifecycle and coverage.** [DESIGNED] Add reference-aware retirement
+8. **Lifecycle and coverage.** [DESIGNED] Add reference-aware retirement
    and per-release diagnostics. Use trial results to prioritize obfuscated
    names and additional archive layouts. Require seekable ranges,
    bounded memory and corruption tests before accepting each format.

@@ -115,7 +115,7 @@ func (l *Library) ReadAt(ctx context.Context, file *File, p []byte, off int64) (
 		return l.readEncryptedAt(ctx, file, p, off)
 	}
 	n := 0
-	err := l.readPayload(ctx, file.spans, off, int64(len(p)), func(data []byte) error {
+	err := l.readFilePayload(ctx, file, off, int64(len(p)), func(data []byte) error {
 		n += copy(p[n:], data)
 		return nil
 	})

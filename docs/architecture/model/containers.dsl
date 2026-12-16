@@ -26,7 +26,7 @@ flodni = softwareSystem "Flodni" "Presents torrents and optional Usenet posts as
     daemon.vfs -> daemon.usenet "Reads decoded ranges from" "In-process"
     daemon.control -> daemon.usenet "Submits authenticated NZBs to" "In-process"
     daemon.usenet -> news "Checks availability and fetches article bodies from" "NNTP over TLS"
-    daemon.usenet -> state "Stores immutable manifests in" "File I/O"
+    daemon.usenet -> state "Stores manifests and optional verified ranges in" "File I/O"
     daemon.usenet -> config "Reads provider settings and an optional recovery key at startup" "File I/O"
     daemon.vfs -> daemon.warmup "Reads head and index bytes from" "In-process"
     daemon.vfs -> daemon.engine "Requests byte ranges from" "In-process"

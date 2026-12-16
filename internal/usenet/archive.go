@@ -30,7 +30,7 @@ func (s span) memberBoundary(a Article, logicalStart int64) verifiedBoundary {
 	return verifiedBoundary{offset: logicalStart + (start - s.Offset), data: a.Data[start-a.Begin : end-a.Begin]}
 }
 
-func (l *Library) probeArchive(parent context.Context, volumes []record, admission nzbAdmission) (record, *archiveKey, error) {
+func (l *Library) probeArchive(parent context.Context, volumes []record, admission nzbAdmission, retain func(int, verifiedBoundary)) (record, *archiveKey, error) {
 	if len(volumes) < 2 || len(volumes) > maxVolumes {
 		return record{}, nil, ErrUnsupported
 	}
@@ -68,7 +68,8 @@ func (l *Library) probeArchive(parent context.Context, volumes []record, admissi
 			if packed == 0 || s.Length > packed {
 				return ErrUnsupported
 			}
-			head, err := decryptMemberBoundary(m.crypt, s.memberBoundary(first, 0), m.size)
+			boundary := s.memberBoundary(first, 0)
+			head, err := decryptMemberBoundary(m.crypt, boundary, m.size)
 			if err != nil || !videoMagic(name, head.data) {
 				return ErrUnsupported
 			}
@@ -85,6 +86,9 @@ func (l *Library) probeArchive(parent context.Context, volumes []record, admissi
 			media.Name, media.Size, memberKey = name, m.size, m.crypt
 			version = m.version
 			remaining.Store(packed)
+			if retain != nil {
+				retain(windowHead, boundary)
+			}
 		}
 		if m.name != media.Name || m.version != version || m.size != media.Size || !memberKey.equal(m.crypt) {
 			return ErrUnsupported
@@ -92,12 +96,18 @@ func (l *Library) probeArchive(parent context.Context, volumes []record, admissi
 		if remaining.Add(-s.Length) < 0 {
 			return ErrUnsupported
 		}
-		if verifyMP4 && i == len(volumes)-1 {
+		if (verifyMP4 || retain != nil) && i == len(volumes)-1 {
 			// The final span's position follows from the packed length,
 			// including any padding after the logical end of the video.
-			ends[1], err = decryptMemberBoundary(memberKey, s.memberBoundary(last, packed-s.Length), media.Size)
-			if err != nil {
-				return err
+			boundary := s.memberBoundary(last, packed-s.Length)
+			if verifyMP4 {
+				ends[1], err = decryptMemberBoundary(memberKey, boundary, media.Size)
+				if err != nil {
+					return err
+				}
+			}
+			if retain != nil {
+				retain(windowTail, boundary)
 			}
 		}
 		media.Spans[i] = s

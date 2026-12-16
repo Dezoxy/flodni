@@ -345,12 +345,19 @@ func Run() {
 			"releases", status.Catalog.Releases, "limit_bytes", status.Catalog.LimitBytes)
 	}
 	app.cacheVolume = warmup.OpenAllocationGuard(gc().WarmupDir, gc().CacheVolumeQuotaGiB)
-	if app.cacheVolume != nil {
-		defer func() { _ = app.cacheVolume.Close() }()
-		if !app.cacheVolume.Snapshot().Available {
-			logger.Warn("[DiskWarmup] Cannot verify the dedicated cache volume. Cache writes disabled")
-		}
+	cacheVolume := app.cacheVolume.Snapshot()
+	if cacheVolume.Enabled && !cacheVolume.Available {
+		logger.Warn("[DiskWarmup] Cannot verify the dedicated cache volume. Cache writes disabled")
 	}
+	usenetRuntime.openWindowCache(gc(), GetStateDir(), cacheVolume, app.cacheVolume)
+	if status := usenetRuntime.windowCache; status.Reason != "" {
+		logger.Warn("[Usenet] window cache unavailable", "reason", status.Reason)
+	}
+	closeCacheVolume := func() {
+		usenetRuntime.closeWindowCache()
+		_ = app.cacheVolume.Close()
+	}
+	defer closeCacheVolume()
 	if u := gc().UnknownKeys(); len(u) > 0 {
 		// Names only: an old config with a removed key must still start.
 		logger.Warn(fmt.Sprintf("[Config] config.json holds keys no setting reads: %s", strings.Join(u, ", ")), "keys", u)
@@ -942,6 +949,7 @@ func Run() {
 			closeEngine: func() {
 				torr.StopEngine()
 				stopUsenet()
+				closeCacheVolume()
 			},
 			restartRequired: restartRequested.Load(),
 			logf:            flog.Logf(logger),
@@ -958,6 +966,7 @@ func Run() {
 		logger.Error("FUSE mount failed", "err", err)
 		app.closeSubtitlePass()
 		stopSubtitleMount(rootData.subtitleMount)
+		closeCacheVolume()
 		stopUsenet()
 		os.Exit(1)
 	}

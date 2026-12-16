@@ -153,6 +153,7 @@ paths, provider identities or release IDs.
 | `catalog.used_bytes` | Known bytes in regular manifests and publish remnants, including invalid and unopened entries. |
 | `catalog.limit_bytes` | The configured admission quota in bytes. |
 | `catalog.usage_known` | Whether startup could account for manifest usage. |
+| `window_cache` | Readiness, disk usage and counters for [verified video ranges](#verified-video-ranges). Independent of catalog readiness. |
 
 `provider_config_invalid` and `catalog_unavailable` keep Usenet offline.
 `invalid_manifests`, `catalog_load_limit` and `catalog_crash_remnants`
@@ -231,12 +232,80 @@ connections and a priority queue. Concurrent reads of the same article
 share a transfer, including when a speculative read already started.
 Each decoded article is at most 4 MiB. The eight-article cache holds up
 to 32 MiB of payload. Active requests, allocation overhead, manifests and
-kernel caching add to process or system memory use. No video or extracted
-archive is staged on disk.
+kernel caching add to process or system memory use. Flodni does not
+extract an archive to disk.
 
 Encrypted playback reads the complete AES blocks that cover the requested
 range and at most one preceding block. A block can span articles or
 volumes. Admission probes do not fetch more articles for decryption.
+
+## Verified video ranges
+
+The optional disk cache retains bytes that admission already verified.
+For a direct video these come from its first and last articles. For a
+stored archive they come from the start and end of the packed member.
+An article containing only a volume footer adds no video. Short files
+can fit entirely in these ranges. No extra articles are requested to
+save them. The full availability check still runs before publication.
+Existing releases are not scanned on restart.
+
+Use the daemon configuration file and restart. Leave
+`usenet_cache_quota_mib` at zero to disable the cache. To enable it,
+prepare the dedicated ext4 mount and its existing index directory as in
+[warmup cache eviction](../../README.md#warmup-cache-eviction). Use a
+private directory outside the stub tree and state. One example is
+
+```json
+{
+  "warmup_dir": "/cache/index",
+  "cache_volume_quota_gib": 200,
+  "disk_warmup_quota_gb": 190,
+  "usenet_cache_quota_mib": 8192
+}
+```
+
+The Usenet quota counts allocated record blocks, including replacements
+while they are being written. The volume guard also accounts for other
+files and reserves. Neither cache can evict entries from the other.
+Flodni evicts the oldest written Usenet records first. Each new write
+must fit the quota and the 16,384-record limit. After a quota reduction
+the next write makes room. Restarting alone keeps committed data.
+A busy or full cache can skip a write. Admission
+can retain up to 32 MiB across concurrent imports and waits up to 250 ms
+for saving after a successful commit. A cache miss or corrupt record
+falls back to the provider.
+
+Files in `warmup_dir/usenet-v1/` are disposable. They contain private
+video bytes for clear posts and original ciphertext for encrypted
+members. Protect this directory and exclude it from catalog backups.
+Record keys bind the exact saved manifest, file ordinal and end of the
+video. Checksums detect accidental damage. A cache hit for an encrypted
+member still requires the original archive recovery key at startup.
+See [ADR 20](../architecture/decisions/0020-cache-verified-usenet-ranges.md).
+
+Check `window_cache.enabled`, `ready` and optional `reason` in
+[Usenet status](#usenet-status). Readiness means the cache attached
+at startup. After the shared volume check, the optional cache has
+three seconds to attach. A late store closes without attaching. Restart
+after correcting a startup issue to try again.
+
+| Reason | What to check |
+|---|---|
+| `invalid_quota` | Use a whole number of MiB. A malformed quota can be saved as `-1` on a configuration update. |
+| `quota_exceeds_media_allowance` | Leave space for both media quotas and all shared reserves. |
+| `usenet_unavailable` | Check the reader and local catalog. |
+| `unsafe_path` | Use an absolute, separate index directory. |
+| `volume_unavailable` | Verify the dedicated ext4 volume and volume allowance. |
+| `storage_unavailable` | Check directory permissions, storage and exclusive ownership. |
+| `startup_timeout` | Check the disk and the time needed to inventory the cache. |
+
+With the cache unavailable a healthy reader can still serve from memory
+and the provider. Compare `used_bytes` with
+`limit_bytes`. The process counters are `hits`, `misses`, `writes`,
+`refusals`, `evictions` and `corrupt`. Hits count record lookups.
+Refusals include canceled requests, busy queues and quota failures.
+Prometheus uses the `flodni_usenet_window_cache_` prefix for the four
+gauges and appends `_total` to counter names.
 
 ## State, checks and rollback
 
@@ -261,7 +330,7 @@ leaves them in place for recovery. A crash after the final hard link was
 published can leave two names for the same file. Usage then counts both
 names until the operator reviews the remnant.
 
-The read-only tree has no torrent stubs, warmup, subtitle rewriting,
+The read-only tree has no torrent stubs, torrent warmup, subtitle rewriting,
 automatic cleanup or library removal API. History removal in automation
 must keep any still-linked release. Monitor manifest usage and review
 orphan retention before a large rollout. Before admitting archives, back

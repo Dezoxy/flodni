@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 var ErrCatalogFull = errors.New("Usenet catalog full")
@@ -31,10 +32,11 @@ type Release struct {
 }
 
 type File struct {
-	Name  string `json:"name"`
-	Size  int64  `json:"size"`
-	spans []span
-	crypt *archiveKey
+	Name       string `json:"name"`
+	Size       int64  `json:"size"`
+	spans      []span
+	crypt      *archiveKey
+	windowKeys [2][32]byte
 }
 
 // record is the metadata-only on-disk representation. IDs are in yEnc part order.
@@ -69,6 +71,9 @@ type Library struct {
 	unloaded    int64
 	remnants    int64
 	usageKnown  bool
+	windowStore WindowStore
+	windowSaves chan struct{}
+	windowBytes atomic.Int64
 }
 
 func manifestID(data []byte) string {
@@ -192,9 +197,27 @@ func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
 	if err != nil {
 		return nil, err
 	}
+	archive := archiveVolume.MatchString(records[0].Name)
+	var capture *capturedWindows
+	if l.windowStore != nil {
+		count := len(records)
+		if archive {
+			count = 1
+		}
+		capture = &capturedWindows{library: l, files: make([]verifiedBoundaries, count)}
+		defer func() {
+			if capture != nil {
+				capture.release()
+			}
+		}()
+	}
 	var key *archiveKey
-	if archiveVolume.MatchString(records[0].Name) {
-		media, memberKey, err := l.probeArchive(ctx, records, admission)
+	if archive {
+		var retain func(int, verifiedBoundary)
+		if capture != nil {
+			retain = func(side int, b verifiedBoundary) { capture.retain(0, side, b) }
+		}
+		media, memberKey, err := l.probeArchive(ctx, records, admission, retain)
 		admission.reset()
 		if err != nil {
 			return nil, err
@@ -203,8 +226,15 @@ func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
 		key = memberKey
 	} else {
 		for i := range records {
-			if _, _, err := l.probe(ctx, &records[i], admission.verifyPlain); err != nil {
+			first, last, err := l.probe(ctx, &records[i], admission.verifyPlain)
+			if err != nil {
 				return nil, err
+			}
+			if capture != nil {
+				capture.retain(i, windowHead, verifiedBoundary{offset: first.Begin, data: first.Data})
+				if len(records[i].IDs) > 1 {
+					capture.retain(i, windowTail, verifiedBoundary{offset: last.Begin, data: last.Data})
+				}
 			}
 		}
 	}
@@ -221,20 +251,29 @@ func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
 	if err != nil {
 		return nil, err
 	}
+	setWindowKeys(files, sha256.Sum256(data))
+	release, committed, err := l.commit(ctx, id, data, files)
+	if committed && l.saveWindows(ctx, files, capture) {
+		capture = nil // The cache worker releases any retained bytes.
+	}
+	return release, err
+}
+
+func (l *Library) commit(ctx context.Context, id string, data []byte, files []*File) (*Release, bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if prev := l.releases[id]; prev != nil {
-		return prev, nil
+		return prev, false, nil
 	}
 	if !l.usageKnown || int64(len(data)) > l.limit-l.used {
-		return nil, ErrCatalogFull
+		return nil, false, ErrCatalogFull
 	}
 	if err := l.writeManifest(id+".json", data); err != nil {
-		return nil, fmt.Errorf("save manifest: %w", err)
+		return nil, false, fmt.Errorf("save manifest: %w", err)
 	}
 	l.used += int64(len(data))
-	return l.publish(id, files), nil
+	return l.publish(id, files), true, nil
 }

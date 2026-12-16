@@ -22,6 +22,7 @@
   "fuse_mount_path": "/mnt/flodni-virtual",
   "disk_warmup_quota_gb": 15,
   "cache_volume_quota_gib": 0,
+  "usenet_cache_quota_mib": 0,
   "warmup_head_size_mb": 64,
   "warm_on_add": false,
   "warm_catchup_per_hour": 20,
