@@ -106,11 +106,11 @@ func TestOptInSwitchesListsEverySwitchUnderItsJSONName(t *testing.T) {
 		UnconfirmedReadaheadClamp: true, AttributeFillsToReader: true, RedialDroppedPeer: true,
 		EngineRefillV2: true, EngineColdBoost: true, TrackerTLSInsecure: true, ScrapeOnFailure: true,
 		HideEmbeddedSubtitles: true, PersistSubtitlePlans: true, PrepareSubtitlePlansOnAdd: true, SubtitlePlanMaintenance: true, PausePlexSubtitleMigration: true,
-		WarmCatchupEvictNeverPlayed: true,
+		WarmCatchupEvictNeverPlayed: true, UsenetWarmOnAdd: true,
 	}
 	got := all.OptInSwitches()
-	if len(got) != 13 {
-		t.Fatalf("OptInSwitches has %d entries, want 13: %v", len(got), got)
+	if len(got) != 14 {
+		t.Fatalf("OptInSwitches has %d entries, want 14: %v", len(got), got)
 	}
 	b, err := json.Marshal(*all)
 	if err != nil {

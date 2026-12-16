@@ -31,9 +31,10 @@ for the trial matrix, source selection, recovery and performance ideas.
    bytes after publication with an opt-in disk allowance. Keep encrypted
    media in its original packed form and use the shared volume guard.
    See [ADR 20](architecture/decisions/0020-cache-verified-usenet-ranges.md).
-5. **Warm new imports.** [PLANNED] Fill the remaining startup windows
-   with one low-priority worker. Yield to playback, bound provider work
-   and leave the existing catalog alone.
+5. **Warm new imports.** [IMPLEMENTED] One opt-in worker fills the
+   remaining startup windows. It yields to playback, bounds provider
+   work and leaves the existing catalog alone. See
+   [new-import warming](deploy/usenet.md#warm-new-imports).
 6. **Sequential playback.** [PLANNED] Measure bounded read-ahead against
    one speculative article. Cancel on seeks and close. Check cold and
    warm reads, foreground contention and wasted bytes.

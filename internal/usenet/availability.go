@@ -23,6 +23,17 @@ func (p *Provider) CheckAvailable(ctx context.Context, ids []string) error {
 			return ErrInvalidNZB
 		}
 	}
+	p.mu.Lock()
+	p.statSweeps++
+	if p.warming != nil {
+		p.warming(errWindowPaused)
+	}
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.statSweeps--
+		p.mu.Unlock()
+	}()
 	if _, ok := ctx.Deadline(); !ok {
 		var stop context.CancelFunc
 		ctx, stop = context.WithTimeout(ctx, AdmissionTimeout)

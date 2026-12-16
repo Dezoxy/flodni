@@ -358,6 +358,8 @@ func Run() {
 		_ = app.cacheVolume.Close()
 	}
 	defer closeCacheVolume()
+	usenetRuntime.startWindowWarmup(gc().UsenetWarmOnAdd)
+	defer usenetRuntime.stopWindowWarmup()
 	if u := gc().UnknownKeys(); len(u) > 0 {
 		// Names only: an old config with a removed key must still start.
 		logger.Warn(fmt.Sprintf("[Config] config.json holds keys no setting reads: %s", strings.Join(u, ", ")), "keys", u)
@@ -927,6 +929,7 @@ func Run() {
 			// Stop the managers explicitly: os.Exit bypasses defer statements.
 			stopBackground: func() {
 				backgroundStopOnce.Do(func() { close(backgroundStopChan) })
+				usenetRuntime.stopWindowWarmup()
 				app.closeSubtitlePass()
 				if globalRateLimiter != nil {
 					globalRateLimiter.Stop()
@@ -966,6 +969,7 @@ func Run() {
 		logger.Error("FUSE mount failed", "err", err)
 		app.closeSubtitlePass()
 		stopSubtitleMount(rootData.subtitleMount)
+		usenetRuntime.stopWindowWarmup()
 		closeCacheVolume()
 		stopUsenet()
 		os.Exit(1)

@@ -149,7 +149,7 @@ func newSubtitlePass(mount *subtitleMount, source, dir string) (*subtitlePass, e
 			return app != nil && app.subtitlePlanMount.Load() == mount
 		},
 		busy: func() bool {
-			return playbackOpen() || hasForegroundSubtitleAttempt(mount) || subtitlePassReadInFlight()
+			return playbackOpen() || hasForegroundSubtitleAttempt(mount) || fuseReadInFlight()
 		},
 		warmBusy:       func() bool { return !addWarmer.Idle() || addWarmer.NextBusy() },
 		steady:         subtitlePassSteadyPlayback,

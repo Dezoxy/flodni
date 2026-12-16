@@ -12,31 +12,38 @@ func (l *Library) PrefetchNext(file *File, lastOffset int64) {
 		// asks for only part of its plaintext.
 		lastOffset |= archiveBlockMask
 	}
-	if id := nextPayloadArticle(file.spans, lastOffset); validMessageID(id) {
+	id, start, end := nextPayloadArticle(file.spans, lastOffset)
+	if validMessageID(id) && !file.coversPrefetch(start, end) {
 		source.Prefetch(id)
 	}
 }
 
 // Work only from resolved spans. A hint must never trigger layout discovery.
-func nextPayloadArticle(spans []span, off int64) string {
+func nextPayloadArticle(spans []span, off int64) (id string, start, end int64) {
+	var base int64
 	for i, s := range spans {
 		if !s.validSize() {
-			return ""
+			return "", 0, 0
 		}
 		if off >= s.Length {
 			off -= s.Length
+			base += s.Length
 			continue
 		}
 		next := (s.Offset+off)/s.Stride + 1
 		if next*s.Stride < s.Offset+s.Length {
-			return s.IDs[next]
+			start := next*s.Stride - s.Offset
+			return s.IDs[next], base + start, base + min(start+s.Stride, s.Length)
 		}
 		// Skip articles containing only a footer or the next volume's header.
 		if i+1 < len(spans) && spans[i+1].validSize() {
 			following := spans[i+1]
-			return following.IDs[following.Offset/following.Stride]
+			index := following.Offset / following.Stride
+			start := base + s.Length
+			length := min((index+1)*following.Stride-following.Offset, following.Length)
+			return following.IDs[index], start, start + length
 		}
-		return ""
+		break
 	}
-	return ""
+	return "", 0, 0
 }

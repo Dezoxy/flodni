@@ -17,17 +17,19 @@ type usenetRuntime struct {
 	catalogQuota int64
 	windowCache  usenetWindowCacheStatus
 	windowStore  usenetWindowCacheStore
+	windowWarmup usenetWindowWarmupStatus
 }
 
 type usenetStatus struct {
-	Enabled         bool                    `json:"enabled"`
-	Ready           bool                    `json:"ready"`
-	ArchiveKeyReady bool                    `json:"archive_key_ready"`
-	Degraded        bool                    `json:"degraded"`
-	Reason          string                  `json:"reason,omitempty"`
-	Connections     int                     `json:"connections"`
-	Catalog         usenet.CatalogStatus    `json:"catalog"`
-	WindowCache     usenetWindowCacheStatus `json:"window_cache"`
+	Enabled         bool                     `json:"enabled"`
+	Ready           bool                     `json:"ready"`
+	ArchiveKeyReady bool                     `json:"archive_key_ready"`
+	Degraded        bool                     `json:"degraded"`
+	Reason          string                   `json:"reason,omitempty"`
+	Connections     int                      `json:"connections"`
+	Catalog         usenet.CatalogStatus     `json:"catalog"`
+	WindowCache     usenetWindowCacheStatus  `json:"window_cache"`
+	WindowWarmup    usenetWindowWarmupStatus `json:"window_warmup"`
 }
 
 type usenetWindowCacheStatus struct {
@@ -51,7 +53,7 @@ func (u *usenetRuntime) status() usenetStatus {
 	status := usenetStatus{
 		Enabled: u.enabled, Ready: u.library != nil, Reason: u.reason,
 		Connections: u.connections, Catalog: usenet.CatalogStatus{LimitBytes: u.catalogQuota},
-		WindowCache: u.windowCache,
+		WindowCache: u.windowCache, WindowWarmup: u.windowWarmupStatus(),
 	}
 	if u.windowStore != nil {
 		stats := u.windowStore.Stats()
@@ -128,4 +130,5 @@ func collectUsenetProm(w *promtext.Writer) {
 	w.Counter("flodni_usenet_window_cache_refusals_total", "Usenet window cache saves that were declined or failed.", promtext.Sample{Value: float64(cache.Refusals)})
 	w.Counter("flodni_usenet_window_cache_evictions_total", "Usenet window cache records evicted by the store.", promtext.Sample{Value: float64(cache.Evictions)})
 	w.Counter("flodni_usenet_window_cache_corrupt_total", "Usenet window cache records rejected as corrupt.", promtext.Sample{Value: float64(cache.Corrupt)})
+	collectUsenetWindowWarmupProm(w, s.WindowWarmup)
 }

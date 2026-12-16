@@ -31,6 +31,9 @@ func (p *Provider) acquire(ctx context.Context, id string, lane nntppool.Lane) (
 		if err := p.lifetime.Err(); err != nil {
 			return Article{}, err
 		}
+		if p.warming != nil {
+			p.warming(errWindowPaused)
+		}
 		if hit := p.cached(id); hit.Data != nil {
 			return hit, nil
 		}
