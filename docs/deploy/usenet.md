@@ -208,15 +208,18 @@ article availability with the recheck API.
   flat NFO. Flodni skips those sidecars. Unknown or unsafe sidecars,
   repeated password tags and extra video files cause rejection.
 - For a tagged video, Matroska needs its initial video track metadata before
-  the first Cluster, without content encodings, in the first article.
-  MP4 needs conventional metadata, a recognized clear video sample entry
-  and nonempty video tables available from the first and last articles.
-  For archives, use the first article of the first volume and the last
-  article of the final volume, clipped to the member. For encrypted
-  members, the endpoint must also hold any ciphertext needed to decrypt
-  those metadata bytes. Missing or protected metadata fails admission
-  without extra fetches. RAR4 has no password check field for the member,
-  so the video proof is also needed to reject wrong passwords.
+  the first Cluster, without content encodings. MP4 needs conventional
+  metadata, a recognized clear video sample entry and nonempty video tables.
+  For direct posts, Flodni starts with the verified endpoint articles. If
+  the parser runs out of metadata and the decoded article stride is at most
+  1 MiB, it can use one more verified article. For Matroska this extends the
+  prefix by one article. For MP4 the article must cover the offset where the
+  parser reached a gap. Protected, invalid or still-incomplete metadata
+  fails admission. For archives, only the first article of the first volume
+  and the last article of the final volume are used, clipped to the member.
+  For encrypted members, those endpoints must also cover the ciphertext
+  needed to decrypt the metadata. RAR4 has no password check field for the
+  member, so the video proof is also needed to reject wrong passwords.
 - Compressed, solid, multi-member, nested and mixed video and archive posts
   are outside this subset. So are service and recovery blocks and PAR2
   reconstruction. A valid layout and a complete STAT check establish
