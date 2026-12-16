@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,11 @@ func articleServerWithGate(t *testing.T, started chan<- string, release <-chan s
 }
 
 func articleServerWithGates(t *testing.T, started chan<- string, release <-chan struct{}, statStarted chan<- struct{}, statRelease <-chan struct{}) (string, *x509.CertPool, *atomic.Int32) {
+	t.Helper()
+	return articleServerWithBodyGate(t, started, func(string) <-chan struct{} { return release }, statStarted, statRelease)
+}
+
+func articleServerWithBodyGate(t *testing.T, started chan<- string, bodyGate func(string) <-chan struct{}, statStarted chan<- struct{}, statRelease <-chan struct{}) (string, *x509.CertPool, *atomic.Int32) {
 	t.Helper()
 	cert := httptest.NewTLSServer(nil)
 	defer cert.Close()
@@ -89,7 +95,7 @@ func articleServerWithGates(t *testing.T, started chan<- string, release <-chan 
 							return
 						}
 						select {
-						case <-release:
+						case <-bodyGate(in.Text()):
 						case <-t.Context().Done():
 							return
 						}
@@ -119,8 +125,12 @@ func articleServerWithGates(t *testing.T, started chan<- string, release <-chan 
 					case "BODY <stall@test>":
 						continue
 					default:
-						_, _ = fmt.Fprint(conn, "430 do not echo private details\r\n")
-						continue
+						if !strings.HasPrefix(in.Text(), "BODY <viewer-") || !strings.HasSuffix(in.Text(), "@test>") {
+							_, _ = fmt.Fprint(conn, "430 do not echo private details\r\n")
+							continue
+						}
+						header = "=ybegin line=128 size=4 name=fixture.mkv"
+						checksum = strings.TrimPrefix(checksum, "p")
 					}
 					_, _ = fmt.Fprintf(conn, "222 0 %s\r\n%s\r\n%s\r\n=yend size=4 %s\r\n.\r\n", strings.TrimPrefix(in.Text(), "BODY "), header, payload, checksum)
 				}
@@ -204,9 +214,9 @@ func TestProviderValidation(t *testing.T) {
 }
 
 func TestProviderConnectionLimits(t *testing.T) {
-	for _, connections := range []int{0, 1, 2, DefaultProviderConnections, 8, 9} {
+	for _, connections := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 100} {
 		p, err := NewProviderWithConnections(t.Context(), "example.test:563", "reader", "fixture", connections)
-		if connections < 2 || connections > 8 {
+		if connections < 2 || (connections > 8 && connections != 12) {
 			if err == nil {
 				t.Errorf("accepted %d connections", connections)
 				_ = p.Close()
@@ -218,6 +228,18 @@ func TestProviderConnectionLimits(t *testing.T) {
 		}
 		if p.connections != connections {
 			t.Errorf("connections = %d, want %d", p.connections, connections)
+		}
+		playback, maintenance := (connections+1)/2, connections/2
+		entries := 8
+		if connections == 12 {
+			playback, maintenance, entries = 10, 2, 48
+		}
+		if p.cacheEntries() != entries {
+			t.Errorf("%d connections: FIFO capacity = %d, want %d", connections, p.cacheEntries(), entries)
+		}
+		if p.playbackSlots() != playback || p.maintenanceSlots() != maintenance {
+			t.Errorf("%d connections: playback = %d, maintenance = %d, want %d and %d",
+				connections, p.playbackSlots(), p.maintenanceSlots(), playback, maintenance)
 		}
 		if err := p.Close(); err != nil {
 			t.Fatal(err)
@@ -295,7 +317,7 @@ func TestProviderPlaybackRetainsSlotDuringSlowAdmission(t *testing.T) {
 }
 
 func TestProviderPlaybackDuringSlowSTATOnAllMaintenanceConnections(t *testing.T) {
-	for _, connections := range []int{2, DefaultProviderConnections} {
+	for _, connections := range []int{2, DefaultProviderConnections, 12} {
 		t.Run(fmt.Sprint(connections), func(t *testing.T) {
 			started := make(chan struct{}, connections)
 			replies := make(chan struct{})
@@ -518,4 +540,248 @@ func TestProviderPrefetchDropsWhenBusy(t *testing.T) {
 	if requests.Load() != DefaultProviderConnections {
 		t.Fatalf("queued prefetch while busy, got %d requests", requests.Load())
 	}
+}
+
+func TestProviderTenViewerSaturation(t *testing.T) {
+	started := make(chan string, 16)
+	firstGate, restGate := make(chan struct{}), make(chan struct{})
+	releaseFirst := sync.OnceFunc(func() { close(firstGate) })
+	releaseRest := sync.OnceFunc(func() { close(restGate) })
+	addr, roots, requests := articleServerWithBodyGate(t, started, func(command string) <-chan struct{} {
+		if command == "BODY <viewer-0@test>" {
+			return firstGate
+		}
+		return restGate
+	}, nil, nil)
+	p, err := newProvider(t.Context(), addr, "reader", "fixture", 12, roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	defer releaseFirst()
+	defer releaseRest()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	fetch := func(ctx context.Context, id string, playback bool) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			read := p.Fetch
+			if playback {
+				read = p.FetchPlayback
+			}
+			article, err := read(ctx, id)
+			if err == nil && string(article.Data) != "abcd" {
+				err = fmt.Errorf("%s returned %q", id, article.Data)
+			}
+			done <- err
+		}()
+		return done
+	}
+	wait := func(done <-chan error) error {
+		t.Helper()
+		select {
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			t.Fatal("fetch did not finish:", ctx.Err())
+			return ctx.Err()
+		}
+	}
+	body := func() string {
+		t.Helper()
+		select {
+		case command := <-started:
+			return command
+		case <-ctx.Done():
+			t.Fatal("BODY did not start:", ctx.Err())
+			return ""
+		}
+	}
+	queued := func(id string, wantActive, wantMaintenance int) {
+		t.Helper()
+		for ctx.Err() == nil {
+			p.mu.Lock()
+			for e := p.waiting.Front(); e != nil; e = e.Next() {
+				if e.Value.(articleWaiter).id == id {
+					active, maintenance := len(p.active), p.nonPlayback
+					p.mu.Unlock()
+					if active != wantActive || maintenance != wantMaintenance {
+						t.Fatalf("active = %d (%d maintenance), want %d (%d maintenance)",
+							active, maintenance, wantActive, wantMaintenance)
+					}
+					return
+				}
+			}
+			p.mu.Unlock()
+			runtime.Gosched()
+		}
+		t.Fatalf("%s did not queue: %v", id, ctx.Err())
+	}
+
+	var pending []<-chan error
+	want := make(map[string]bool)
+	for i := range 12 {
+		id := fmt.Sprintf("viewer-%d@test", i)
+		want["BODY <"+id+">"] = true
+		pending = append(pending, fetch(ctx, id, i < 10))
+	}
+	for range 12 {
+		command := body()
+		if !want[command] {
+			t.Fatalf("unexpected BODY command %q", command)
+		}
+		delete(want, command)
+	}
+	cancelledCtx, cancelWaiter := context.WithCancel(ctx)
+	defer cancelWaiter()
+	cancelled := fetch(cancelledCtx, "viewer-cancelled@test", true)
+	queued("viewer-cancelled@test", 12, 2)
+	next := fetch(ctx, "viewer-next@test", true)
+	queued("viewer-next@test", 12, 2)
+	duplicate := fetch(ctx, "viewer-0@test", true)
+	queued("viewer-0@test", 12, 2)
+	if got := requests.Load(); got != 12 {
+		t.Fatalf("BODY requests while saturated = %d, want 12", got)
+	}
+	cancelWaiter()
+	if err := wait(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled fetch: %v", err)
+	}
+	releaseFirst()
+	if got := body(); got != "BODY <viewer-next@test>" {
+		t.Fatalf("next BODY command = %q", got)
+	}
+	if err := wait(duplicate); err != nil {
+		t.Fatal(err)
+	}
+	releaseRest()
+	for _, done := range append(pending, next) {
+		if err := wait(done); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := requests.Load(); got != 13 {
+		t.Fatalf("BODY requests after drain = %d, want 13", got)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.active) != 0 || p.nonPlayback != 0 || p.waiting.Len() != 0 {
+		t.Fatalf("scheduler leaked work: %d active, %d maintenance, %d waiting",
+			len(p.active), p.nonPlayback, p.waiting.Len())
+	}
+}
+
+func TestProviderArticleCacheFIFO(t *testing.T) {
+	for _, tc := range []struct {
+		connections, entries int
+	}{{4, 8}, {12, 48}} {
+		t.Run(fmt.Sprint(tc.connections), func(t *testing.T) {
+			addr, roots, requests := articleServer(t)
+			p, err := newProvider(t.Context(), addr, "reader", "fixture", tc.connections, roots)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = p.Close() })
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			library := &Library{source: p}
+			read := func(viewer int, offset int64, want string) {
+				t.Helper()
+				id := fmt.Sprintf("viewer-%d@test", viewer)
+				file := &File{Size: 4, spans: []span{{Size: 4, Stride: 4, Length: 4, IDs: []string{id}}}}
+				var data [2]byte
+				n, err := library.ReadAt(ctx, file, data[:], offset)
+				if err != nil || n != len(data) || string(data[:]) != want {
+					t.Fatalf("read %s at %d: %d bytes %q, err = %v", id, offset, n, data, err)
+				}
+			}
+			viewers := min(20, tc.entries)
+			p.Prefetch("viewer-0@test")
+			p.background.Wait()
+			if got := requests.Load(); got != 1 {
+				t.Fatalf("prefetch issued %d BODY requests, want 1", got)
+			}
+			for i := range viewers {
+				read(i, 0, "ab")
+			}
+			for i := range viewers {
+				read(i, 2, "cd")
+			}
+			if got := requests.Load(); got != int32(viewers) {
+				t.Fatalf("adjacent reads issued %d BODY requests, want %d", got, viewers)
+			}
+			for i := viewers; i < tc.entries; i++ {
+				read(i, 0, "ab")
+			}
+			read(0, 0, "ab") // A hit does not refresh FIFO order.
+			read(tc.entries, 0, "ab")
+			read(1, 2, "cd")
+			if got := requests.Load(); got != int32(tc.entries+1) {
+				t.Fatalf("after first wrap: %d BODY requests, want %d", got, tc.entries+1)
+			}
+			read(0, 2, "cd")
+			read(1, 0, "ab")
+			if got := requests.Load(); got != int32(tc.entries+3) {
+				t.Fatalf("after two evictions: %d BODY requests, want %d", got, tc.entries+3)
+			}
+		})
+	}
+}
+
+func TestProviderArticleCacheBackingBudget(t *testing.T) {
+	const budget = 120
+	p := &Provider{connections: 12}
+	put := func(id string, capacity int) Article {
+		t.Helper()
+		article := Article{Data: make([]byte, 1, capacity)}
+		p.remember(id, article, budget)
+		return article
+	}
+	check := func(count, total int) {
+		t.Helper()
+		var actual int
+		for i, entry := range p.cache {
+			if i >= count && (entry.id != "" || entry.article.Data != nil) {
+				t.Fatalf("unused entry %d retains a reference", i)
+			}
+			actual += cap(entry.article.Data)
+		}
+		if p.cacheCount != count || p.cacheBytes != total || actual != total {
+			t.Fatalf("cache count = %d, bytes = %d (sum %d), want %d and %d",
+				p.cacheCount, p.cacheBytes, actual, count, total)
+		}
+	}
+	reader := put("first@test", 40)
+	reader.Data[0] = 7
+	put("second@test", 40)
+	third := put("third@test", 20)
+	put("third@test", 1) // Duplicate insertion must not change size, data or order.
+	check(3, 100)
+	put("oversized@test", budget+1)
+	check(3, 100)
+	replacement := put("replacement@test", 100)
+	check(2, 120)
+	gotThird, gotReplacement := p.cached("third@test").Data, p.cached("replacement@test").Data
+	if p.cached("first@test").Data != nil || p.cached("second@test").Data != nil ||
+		len(gotThird) != 1 || &gotThird[0] != &third.Data[0] ||
+		len(gotReplacement) != 1 || &gotReplacement[0] != &replacement.Data[0] || reader.Data[0] != 7 {
+		t.Fatal("eviction order, shared backing data, or reader lifetime changed")
+	}
+	put("full@test", budget)
+	check(1, budget)
+
+	const entries = 48
+	for i := range entries * 3 {
+		put(fmt.Sprintf("wrap-%d@test", i), 1)
+		check(min(i+1, entries), min(i+1, entries))
+	}
+	for i := range entries * 3 {
+		id := fmt.Sprintf("wrap-%d@test", i)
+		if got, want := p.cached(id).Data != nil, i >= entries*2; got != want {
+			t.Fatalf("after wrap, cached(%q) = %t, want %t", id, got, want)
+		}
+	}
+	put("last@test", budget)
+	check(1, budget)
 }

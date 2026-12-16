@@ -20,8 +20,10 @@ const (
 	MaxArticleBytes            = 4 << 20
 	DefaultProviderConnections = 4
 	minProviderConnections     = 2
-	maxProviderConnections     = 8
+	maxStandardConnections     = 8
+	tenViewerConnections       = 12
 	statPipelineDepth          = 16
+	tenViewerCacheBytes        = 96 << 20
 )
 
 // Article describes one verified yEnc span. Data is shared and read-only.
@@ -51,8 +53,10 @@ type Provider struct {
 	hint        *prefetchFlight
 	warming     context.CancelCauseFunc
 	statSweeps  int
-	cache       [8]cachedArticle
+	cache       [48]cachedArticle
 	next        int
+	cacheCount  int
+	cacheBytes  int
 }
 
 type cachedArticle struct {
@@ -65,15 +69,24 @@ func NewProvider(ctx context.Context, address, username, password string) (*Prov
 	return NewProviderWithConnections(ctx, address, username, password, DefaultProviderConnections)
 }
 
-// NewProviderWithConnections requires 2–8 provider connections. Playback
+// ValidateProviderConnections checks the configured NNTP connection total.
+func ValidateProviderConnections(connections int) error {
+	if (connections >= minProviderConnections && connections <= maxStandardConnections) ||
+		connections == tenViewerConnections {
+		return nil
+	}
+	return errors.New("NNTP connections must be between 2 and 8, or exactly 12")
+}
+
+// NewProviderWithConnections accepts 2–8 or 12 provider connections. Playback
 // has a separate share of the total so maintenance cannot occupy its sockets.
 func NewProviderWithConnections(ctx context.Context, address, username, password string, connections int) (*Provider, error) {
 	return newProvider(ctx, address, username, password, connections, nil)
 }
 
 func newProvider(ctx context.Context, address, username, password string, connections int, roots *x509.CertPool) (*Provider, error) {
-	if connections < minProviderConnections || connections > maxProviderConnections {
-		return nil, errors.New("NNTP connections must be between 2 and 8")
+	if err := ValidateProviderConnections(connections); err != nil {
+		return nil, err
 	}
 	host, port, err := net.SplitHostPort(address)
 	n, portErr := strconv.ParseUint(port, 10, 16)
@@ -128,9 +141,21 @@ func (p *Provider) Close() error {
 	return errors.Join(p.playback.Close(), p.maintenance.Close())
 }
 
-func (p *Provider) playbackSlots() int { return (p.connections + 1) / 2 }
+func (p *Provider) playbackSlots() int { return p.connections - p.maintenanceSlots() }
 
-func (p *Provider) maintenanceSlots() int { return p.connections / 2 }
+func (p *Provider) maintenanceSlots() int {
+	if p.connections == tenViewerConnections {
+		return 2
+	}
+	return p.connections / 2
+}
+
+func (p *Provider) cacheEntries() int {
+	if p.connections == tenViewerConnections {
+		return len(p.cache)
+	}
+	return 8
+}
 
 // BODY commands interpolate the bare ID inside angle brackets. The RFC 5536
 // size limit includes those two brackets.
@@ -149,12 +174,44 @@ func validMessageID(id string) bool {
 
 // cached returns the immutable article or a zero value on a miss. Caller holds mu.
 func (p *Provider) cached(id string) Article {
-	for _, entry := range p.cache {
+	count := p.cacheEntries()
+	if p.connections == tenViewerConnections {
+		count = p.cacheCount
+	}
+	for _, entry := range p.cache[:count] {
 		if entry.id == id {
 			return entry.article
 		}
 	}
 	return Article{}
+}
+
+// remember stores a verified article. Caller holds mu.
+func (p *Provider) remember(id string, article Article, byteLimit int) {
+	if p.connections != tenViewerConnections {
+		p.cache[p.next] = cachedArticle{id, article}
+		p.next = (p.next + 1) % p.cacheEntries()
+		return
+	}
+	size := cap(article.Data)
+	if size > byteLimit || p.cached(id).Data != nil {
+		return
+	}
+
+	// Entries are ordered oldest first. Compact once after all evictions.
+	evicted := 0
+	for p.cacheCount-evicted >= len(p.cache) || p.cacheBytes > byteLimit-size {
+		p.cacheBytes -= cap(p.cache[evicted].article.Data)
+		evicted++
+	}
+	if evicted > 0 {
+		remaining := copy(p.cache[:], p.cache[evicted:p.cacheCount])
+		clear(p.cache[remaining:p.cacheCount])
+		p.cacheCount = remaining
+	}
+	p.cache[p.cacheCount] = cachedArticle{id, article}
+	p.cacheCount++
+	p.cacheBytes += size
 }
 
 // Fetch reads an article for admission.
@@ -277,8 +334,7 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	}
 	article := Article{Data: data, Size: m.FileSize, Begin: m.PartBegin, Part: int(m.Part), Total: int(m.Total)}
 	p.mu.Lock()
-	p.cache[p.next] = cachedArticle{id, article}
-	p.next = (p.next + 1) % len(p.cache)
+	p.remember(id, article, tenViewerCacheBytes)
 	p.mu.Unlock()
 	return article, nil
 }

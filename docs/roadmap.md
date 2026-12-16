@@ -42,7 +42,11 @@ for the trial matrix, source selection, recovery and performance ideas.
    for what can still cross the network.
 7. **Admission and playback trial.** [PLANNED] Measure unsupported layouts,
    missing articles, STAT time, start latency and random seeks. Test
-   concurrent playback and restore before changing defaults.
+   concurrent playback and restore before changing defaults. The opt-in
+   12-connection profile gives playback ten slots. Synthetic loopback tests
+   cover ten concurrent playback article requests while maintenance is busy.
+   Live viewer capacity and restore remain to be verified. See the
+   [operator guide](deploy/usenet.md) for sizing and rollback.
 8. **Lifecycle and coverage.** [DESIGNED] Add reference-aware retirement
    and per-release diagnostics. Use trial results to prioritize obfuscated
    names and additional archive layouts. Require seekable ranges,
