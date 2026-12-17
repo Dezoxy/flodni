@@ -8,6 +8,11 @@ ranges from the swarm or the Usenet provider and reuses cached bytes.
 One Go binary runs the torrent engine, optional Usenet reader, filesystem
 and control API. Your other tools handle search and release selection.
 
+[Flodni Bridge](bridge/README.md) is an optional Python service for Sonarr
+and Radarr. It accepts their download jobs and stages links into the
+mount. Playback goes directly through Flodni. You can upgrade the bridge
+without restarting the filesystem.
+
 ## Choose a source
 
 | Source | What appears on the mount | Where to start |
@@ -58,6 +63,7 @@ and no support.
 | Document | What it holds |
 |---|---|
 | [docs/roadmap.md](docs/roadmap.md) | What is planned, in order, and what is done. |
+| [Flodni Bridge](bridge/README.md) | Client setup, shared paths, tests and independent releases. |
 | [docs/deploy/usenet.md](docs/deploy/usenet.md) | Usenet configuration, scoped routes, status and recovery. |
 | [docs/ideas.md](docs/ideas.md) | What could be improved, not yet planned. |
 | [docs/architecture/README.md](docs/architecture/README.md) | The C4 model, its views and the decisions. |
@@ -114,10 +120,13 @@ player buffering.
 
 ## Releases
 
-A release is a git tag `vYYYY.M.N`: the year, the month with no leading zero,
+A core release is a git tag `vYYYY.M.N`: the year and month without padding,
 and the count of releases in that month from 0 (`v2026.11.0`, `v2026.11.1`,
 `v2026.12.0`). A tag publishes the image `ghcr.io/dezoxy/flodni` with the same
 tag. Tags are never moved or deleted.
+
+The bridge has its own `bridge-vYYYY.M.N` tags and image repository,
+`ghcr.io/dezoxy/flodni-bridge`. The two release counters are independent.
 
 The number says when a build was made, not whether an upgrade breaks. Every
 release's notes carry a `Breaking:` line (`Breaking: none` when nothing

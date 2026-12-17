@@ -4,6 +4,17 @@ What is being worked on, in order. Each step is one pull request, merged only
 when every required check passes. [ideas.md](ideas.md) holds what is not
 planned yet.
 
+## Flodni Bridge
+
+1. **Optional companion.** [IMPLEMENTED] Keep the Sonarr and Radarr
+   download client adapters, job journals and import helper in the
+   [bridge project](../bridge/README.md). Package it separately from the
+   Go daemon. Use synthetic fixtures for rejection and tracker handling.
+2. **Release qualification.** [PLANNED] Exercise complete imports,
+   upgrades, cleanup and rollback with both applications in isolation.
+   Record tested versions before publishing a bridge image. Move existing
+   installations only after checking paths, credentials and saved jobs.
+
 ## Embedded Usenet
 
 See [Usenet future improvements](ideas.md#usenet-future-improvements)

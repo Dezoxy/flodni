@@ -1,0 +1,79 @@
+#!/bin/sh
+# Radarr's and Sonarr's import script. They call it with the source and the
+# library destination for every import and rename.
+#
+# A streamed file (a symlink into /cloud) is placed as a symlink: renamed on Move,
+# linked again on Copy or HardLink, so the library never holds a copy of a streamed
+# film. Everything else goes back to Radarr or Sonarr with DeferMove, which runs their
+# normal transfer. Without a status line they assume the script moved the file, so
+# every path below prints one.
+set -u
+
+src=${1:-}
+dest=${2:-}
+mode=${Radarr_TransferMode:-${Sonarr_TransferMode:-}}
+link_root=${LINK_ROOT:-/media/cloud-downloads}
+cloud_root=${CLOUD_ROOT:-/cloud/virtual}
+while [ "${link_root%/}" != "$link_root" ]; do link_root=${link_root%/}; done
+while [ "${cloud_root%/}" != "$cloud_root" ]; do cloud_root=${cloud_root%/}; done
+
+defer() {
+    echo "[MoveStatus] DeferMove"
+    exit 0
+}
+
+for path in "$src" "$dest" "$link_root" "$cloud_root"; do
+    case $path in
+        */../* | */.. | */./* | */. | /) defer ;;
+        /*) ;;
+        *) defer ;;
+    esac
+done
+
+case $src in
+    "$link_root"/*)
+        relative=${src#"$link_root"/}
+        case $relative in
+            */*/*/*) defer ;;
+            radarr-cloud/*/* | sonarr-cloud/*/* | radarr-usenet/*/* | sonarr-usenet/*/*) ;;
+            *) defer ;;
+        esac
+        [ ! -L "$link_root" ] || defer
+        root_physical=$(CDPATH='' cd -P "$link_root" 2>/dev/null && pwd -P) || defer
+        folder_physical=$(CDPATH='' cd -P "${src%/*}" 2>/dev/null && pwd -P) || defer
+        [ "$folder_physical" = "$root_physical/${relative%/*}" ] || defer
+        ;;
+esac
+
+[ -L "$src" ] || defer
+target=$(readlink "$src" 2>/dev/null) || defer
+# Only Flodni's virtual files, with no traversal out of the media root.
+case $target in
+    */../* | */..) defer ;;
+    "$cloud_root"/*) ;;
+    *) defer ;;
+esac
+
+# SAB imports can request Move even though the bridge staging mount is
+# read-only. Recreate that link and leave cleanup to the bridge. A later
+# Move inside the library still renames the symlink.
+case $src in
+    "$link_root"/radarr-usenet/*/* | "$link_root"/sonarr-usenet/*/*)
+        case $target in
+            "$cloud_root"/usenet/*/*) mode=Copy ;;
+        esac
+        ;;
+esac
+
+[ ! -d "$dest" ] || defer
+mkdir -p "$(dirname "$dest")" 2>/dev/null || exit 1
+case $mode in
+    Move)
+        # mv renames the symlink itself; it never follows it.
+        mv -f "$src" "$dest" 2>/dev/null || exit 1
+        ;;
+    *)
+        ln -sfn "$target" "$dest" 2>/dev/null || exit 1
+        ;;
+esac
+echo "[MoveStatus] MoveComplete"
