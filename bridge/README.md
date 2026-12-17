@@ -6,9 +6,9 @@ these applications use. The bridge stages symlinks after admission.
 The media server reads the linked files through Flodni's FUSE mount.
 An existing library link continues to work while the bridge is offline.
 
-**Status** — Implemented and tested with isolated services. No bridge
-image has been released. Qualify production paths, permissions and saved
-jobs before migration. The bridge and import helper use the repository's
+**Status** — The `2026.12.0` source candidate has been tested with
+isolated services. Qualify production paths, permissions and saved jobs
+before migration. The bridge and import helper use the repository's
 [GPL-3.0 license](../LICENSE.md).
 
 ## Build and test
@@ -183,9 +183,9 @@ describe protocol compatibility and stay independent of that build.
 
 | Bridge | Counterpart | Coverage |
 |---|---|---|
-| Development | Flodni v2026.12.26 source | Real daemon, private local seeder, TLS news fixture, FUSE reads, rejection codes and restart. |
-| Development | Sonarr 4.0.20.3014 and 4.0.19.2979 | Multi-episode NZB import, torrent season upgrade, rejected replacement and cleanup. |
-| Development | Radarr 7.0.3.10918 and 6.1.1.10360 | Torrent import, NZB upgrade, rejected replacement and cleanup. |
+| 2026.12.0 source candidate | Flodni v2026.12.26 source | Real daemon, private local seeder, TLS news fixture, FUSE reads, rejection codes and restart. |
+| 2026.12.0 source candidate | Sonarr 4.0.20.3014 and 4.0.19.2979 | Multi-episode NZB import, torrent season upgrade, rejected replacement and cleanup. |
+| 2026.12.0 source candidate | Radarr 7.0.3.10918 and 6.1.1.10360 | Torrent import, NZB upgrade, rejected replacement and cleanup. |
 
 The application tests use simulated Flodni responses and generated
 videos. The separate mounted-read suite uses simulated client requests
@@ -197,7 +197,7 @@ Matching the core's calendar version is unnecessary. See
 [ADR 21](../docs/architecture/decisions/0021-separate-bridge.md)
 for the process and release boundaries.
 
-Before the first release, protect the `bridge-v*` tag pattern and
+Before enabling releases, protect the `bridge-v*` tag pattern and
 restrict the `bridge-release` environment to those tags with maintainer
 approval. Only then set the repository variable `BRIDGE_RELEASE_ENABLED`
 to `true`. The [release workflow](../.github/workflows/bridge.yml)
