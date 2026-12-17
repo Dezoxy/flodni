@@ -10,10 +10,13 @@ planned yet.
    download client adapters, job journals and import helper in the
    [bridge project](../bridge/README.md). Package it separately from the
    Go daemon. Use synthetic fixtures for rejection and tracker handling.
-2. **Release qualification.** [PLANNED] Exercise complete imports,
-   upgrades, cleanup and rollback with both applications in isolation.
-   Record tested versions before publishing a bridge image. Move existing
-   installations only after checking paths, credentials and saved jobs.
+2. **Isolated qualification.** [IMPLEMENTED] Exercise imports, upgrades,
+   failed replacements and cleanup in both applications. Test mounted
+   reads, restart and bridge rollback separately. The
+   [test matrix](../bridge/TESTING.md) records which services are simulated.
+3. **First release.** [PLANNED] Verify the release on both architectures
+   and record tested versions before publishing a bridge image. Move
+   existing installations only after checking paths and saved jobs.
 
 ## Embedded Usenet
 

@@ -8,16 +8,28 @@ on:
     paths:
       - 'bridge/**'
       - '.github/workflows/bridge.yml'
-      - 'internal/daemon/usenet.go'
-      - 'internal/usenet/rejection.go'
+      - '.dockerignore'
+      - 'docker/Dockerfile'
+      - 'docker/docker-entrypoint.sh'
+      - 'go.mod'
+      - 'go.sum'
+      - 'cmd/**'
+      - 'internal/**'
+      - 'tests/e2e/seeder/**'
   push:
     branches: [main]
     tags: ['bridge-v*']
     paths:
       - 'bridge/**'
       - '.github/workflows/bridge.yml'
-      - 'internal/daemon/usenet.go'
-      - 'internal/usenet/rejection.go'
+      - '.dockerignore'
+      - 'docker/Dockerfile'
+      - 'docker/docker-entrypoint.sh'
+      - 'go.mod'
+      - 'go.sum'
+      - 'cmd/**'
+      - 'internal/**'
+      - 'tests/e2e/seeder/**'
 
 permissions:
   contents: read
@@ -46,6 +58,7 @@ jobs:
         run: docker build -t flodni-bridge:ci bridge/
 
       - name: Run unit tests in the packaged Python runtime
+        if: matrix.runner == 'ubuntu-24.04-arm'
         run: |
           docker run --rm --network none \
             --mount "type=bind,source=$PWD/bridge,target=/work/bridge,readonly" \
@@ -53,6 +66,49 @@ jobs:
             --mount "type=bind,source=$PWD/internal/usenet/rejection.go,target=/work/internal/usenet/rejection.go,readonly" \
             --workdir /work --entrypoint python3 flodni-bridge:ci \
             -B -m unittest discover -s bridge/tests
+
+      - name: Install pinned test tools in a local test image
+        if: matrix.runner == 'ubuntu-24.04'
+        env:
+          # renovate: datasource=pypi depName=coverage
+          COVERAGE_VERSION: '7.18.0'
+          # renovate: datasource=pypi depName=ruff
+          RUFF_VERSION: '0.17.7'
+        run: |
+          docker build --build-arg COVERAGE_VERSION --build-arg RUFF_VERSION -t flodni-bridge-check:ci - <<'DOCKERFILE'
+          FROM flodni-bridge:ci
+          USER root
+          ARG COVERAGE_VERSION
+          ARG RUFF_VERSION
+          RUN python3 -m pip --disable-pip-version-check install --no-cache-dir --no-deps --only-binary=:all: \
+              "coverage==$COVERAGE_VERSION" "ruff==$RUFF_VERSION"
+          USER 65534:65534
+          DOCKERFILE
+
+      - name: Run unit tests with independent coverage gates
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          set -o pipefail
+          docker run --rm --network none \
+            --mount "type=bind,source=$PWD/bridge,target=/work/bridge,readonly" \
+            --mount "type=bind,source=$PWD/internal/daemon/usenet.go,target=/work/internal/daemon/usenet.go,readonly" \
+            --mount "type=bind,source=$PWD/internal/usenet/rejection.go,target=/work/internal/usenet/rejection.go,readonly" \
+            --env COVERAGE_FILE=/tmp/bridge.coverage --workdir /work --entrypoint sh flodni-bridge-check:ci -ec '
+              python3 -B -m coverage --version
+              python3 -B -m coverage run --branch --include=bridge/flodni_bridge.py -m unittest discover -s bridge/tests
+              python3 -B -m coverage json -o /tmp/coverage.json
+              python3 -B bridge/coverage_gate.py /tmp/coverage.json
+            ' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Ruff and ShellCheck
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          docker run --rm --network none \
+            --mount "type=bind,source=$PWD/bridge,target=/work/bridge,readonly" \
+            --workdir /work --entrypoint ruff flodni-bridge-check:ci check --no-cache bridge
+          docker run --rm --network none \
+            --mount "type=bind,source=$PWD/bridge,target=/mnt,readonly" --workdir /mnt \
+            koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149 cloud-import
 
       - name: Smoke-test the image
         run: |
@@ -86,6 +142,123 @@ jobs:
             sleep 1
           done
           exit 1
+
+      - name: Record packaged runtime
+        run: |
+          version=$(docker run --rm --network none flodni-bridge:ci --version)
+          python=$(docker run --rm --network none --entrypoint python3 flodni-bridge:ci --version)
+          image=$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' flodni-bridge:ci)
+          {
+            printf '\n### Packaged runtime\n\n'
+            printf -- '- Source commit %s\n- Bridge %s\n- %s\n- Image %s\n' "$GITHUB_SHA" "$version" "$python" "$image"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  qualification:
+    name: Bridge qualification (${{ matrix.suite }})
+    # Like the core image jobs, qualify the pull request and repeat for each
+    # release tag. The main push runs the fast test matrix.
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/bridge-v')
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [arr, mounted-reads, extended]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ matrix.suite == 'mounted-reads' && github.ref_type == 'tag' && '0' || '1' }}
+          persist-credentials: false
+
+      - name: Install FFmpeg and record the version
+        if: matrix.suite == 'arr'
+        run: |
+          set -o pipefail
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version | sed -n '1p' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Precache pinned Arr fixtures
+        if: matrix.suite == 'arr'
+        working-directory: bridge/integration
+        run: |
+          set -o pipefail
+          python3 -B - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import subprocess
+
+          from run import DEFAULT_APPS, PYTHON
+
+          subprocess.run(["docker", "pull", PYTHON], check=True, stdout=subprocess.DEVNULL, timeout=300)
+          for name, (image, _, version) in DEFAULT_APPS.items():
+              subprocess.run(["docker", "pull", image], check=True, stdout=subprocess.DEVNULL, timeout=300)
+              print(f"- {name} {version} ({image})", flush=True)
+          print(f"- Fixture Python image {PYTHON}", flush=True)
+          PY
+
+      - name: Run real Sonarr and Radarr imports
+        if: matrix.suite == 'arr'
+        run: python3 -B bridge/integration/run.py
+
+      - name: Build Bridge
+        if: matrix.suite != 'arr'
+        run: docker build -t flodni-bridge:ci bridge/
+
+      - name: Build the Flodni daemon and local seeder
+        if: matrix.suite == 'mounted-reads'
+        run: |
+          set -o pipefail
+          test -c /dev/fuse
+          git archive HEAD | docker build -f docker/Dockerfile --build-arg "APP_VERSION=dev-$GITHUB_SHA" -t flodni:ci -
+          git archive HEAD | docker build -f docker/Dockerfile --target e2e-seeder -t flodni-e2e-seeder:ci -
+
+      - name: Check real FUSE reads and Bridge recovery
+        if: matrix.suite == 'mounted-reads'
+        run: |
+          set -euo pipefail
+          previous=()
+          if [[ "$GITHUB_REF" == refs/tags/bridge-v* ]]; then
+            refs=$(git for-each-ref --merged=HEAD --sort=-version:refname --format='%(refname)' 'refs/tags/bridge-v*')
+            while IFS= read -r ref; do
+              if [[ "$ref" != "$GITHUB_REF" && "$ref" =~ ^refs/tags/bridge-v[0-9]{4}\.([1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]] &&
+                [[ "$(git cat-file -t "$ref")" == tag ]] && git merge-base --is-ancestor "$ref^{commit}" origin/main; then
+                git archive "$ref^{commit}:bridge" | docker build -t flodni-bridge:previous -
+                previous=(--previous-bridge flodni-bridge:previous)
+                printf 'Rollback baseline rebuilt from previous Bridge source %s (commit %s)\n\n' \
+                  "$ref" "$(git rev-parse "$ref^{commit}")" >> "$GITHUB_STEP_SUMMARY"
+                break
+              fi
+            done <<< "$refs"
+          fi
+          if [ "${#previous[@]}" = 0 ]; then
+            printf 'Rollback baseline uses same-image recreation.\n\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          python3 -B bridge/e2e/run.py
+          if [ "${#previous[@]}" != 0 ]; then
+            python3 -B bridge/e2e/run.py "${previous[@]}"
+          fi
+          docker image inspect --format '{{index .RepoTags 0}} {{.Id}}' flodni:ci flodni-e2e-seeder:ci flodni-bridge:ci |
+            tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run crash recovery, load and parser qualification
+        if: matrix.suite == 'extended'
+        run: |
+          set -o pipefail
+          docker run --rm --network none --read-only --tmpfs /tmp:mode=1777 \
+            --mount "type=bind,source=$PWD/bridge,target=/bridge,readonly" \
+            --entrypoint python3 flodni-bridge:ci -B /bridge/extended/run.py \
+            --cycles 250 --fuzz-cases 1500 --large-mib 8 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Record qualification result and source
+        if: always()
+        env:
+          SUITE: ${{ matrix.suite }}
+          RESULT: ${{ job.status }}
+        run: |
+          {
+            printf '\n### Qualification result\n\n'
+            printf -- '- Suite %s\n- Result %s\n- Source commit %s\n' "$SUITE" "$RESULT" "$GITHUB_SHA"
+            printf -- '- Bridge version %s\n- Harness runtime %s\n' "$(cat bridge/VERSION)" "$(python3 --version)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   release-check:
     name: Validate Bridge release
@@ -136,7 +309,7 @@ jobs:
   publish:
     name: Build and attest Bridge image
     if: vars.BRIDGE_RELEASE_ENABLED == 'true'
-    needs: [test, release-check]
+    needs: [test, qualification, release-check]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # Configure before setting BRIDGE_RELEASE_ENABLED=true. Allow only
@@ -405,6 +578,7 @@ jobs:
             printf 'gh attestation verify oci://%s@%s -R %s --source-ref %s --source-digest %s --signer-workflow %s/.github/workflows/bridge.yml\n' \
               "$IMAGE" "$DIGEST" "$GITHUB_REPOSITORY" "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_REPOSITORY"
             echo '```'
+            printf '\n[Qualification results](%s/%s/actions/runs/%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
           } > "$notes"
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \

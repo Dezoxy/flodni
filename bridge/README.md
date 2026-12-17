@@ -6,16 +6,16 @@ these applications use. The bridge stages symlinks after admission.
 The media server reads the linked files through Flodni's FUSE mount.
 An existing library link continues to work while the bridge is offline.
 
-**Status** — Implemented in source. No bridge image has been released.
-Complete imports with both clients and an upgrade from an existing
-installation still need qualification. The bridge and import helper
-use the repository's [GPL-3.0 license](../LICENSE.md).
+**Status** — Implemented and tested with isolated services. No bridge
+image has been released. Qualify production paths, permissions and saved
+jobs before migration. The bridge and import helper use the repository's
+[GPL-3.0 license](../LICENSE.md).
 
 ## Build and test
 
 From the repository root, use Python 3.15 or the container image.
-The application and tests use the Python standard library. The import
-helper also needs a POSIX shell and standard file utilities.
+The application and unit tests use the Python standard library. The
+import helper also needs a POSIX shell and standard file utilities.
 
 ```sh
 python3 -m unittest discover -s bridge/tests
@@ -27,11 +27,14 @@ The tests use temporary directories, synthetic metadata and loopback
 servers. They need no indexer, swarm, news account or application key.
 When the Go sources are present, the contract test also checks the
 bridge's allowlist against the rejection codes declared by Flodni.
+See [Testing](TESTING.md) for the separate coverage thresholds, isolated
+application imports, mounted reads and recovery checks.
 
 ## Connect the services
 
 Use a private network shared with Flodni and the media applications.
 The bridge listens on HTTP port 8080. Keep it off the public internet.
+Use it for service-to-service traffic only. Keep browser access disabled.
 It needs no FUSE device, privileged container or news credentials.
 Run with a read-only root filesystem, all Linux capabilities dropped
 and `no-new-privileges` enabled. Set container memory and process
@@ -42,7 +45,9 @@ limits after measuring peak usage with the intended upload sizes.
 2. Give the bridge a private, persistent `/state` directory and a separate
    writable staging directory at `/media/cloud-downloads`. The image
    runs as UID and GID 65534 by default. Choose permissions that let
-   the applications traverse staging and the bridge write there.
+   the applications traverse staging and the bridge write there. A
+   shared non-root UID for the bridge and importers also allows torrent
+   moves from the bridge's staging folders.
 3. Mount staging at that same absolute path in Sonarr and Radarr. Mount
    Flodni's virtual filesystem at `/cloud/virtual` in the applications
    and player. Absolute symlinks must resolve in each container.
@@ -112,6 +117,17 @@ example file or request log.
 
 ### Privacy and admission
 
+Use POST for qBittorrent login, add and delete. Send the password in the
+login form. A query parameter cannot log in. Native clients can omit
+`Origin`. When present, it must match the bridge's HTTP host and port.
+Requests marked as coming from another origin on the same site or a
+different site are refused. The session cookie uses `HttpOnly` and
+`SameSite=Strict`.
+
+The bridge connects directly to its configured services and ignores
+proxy environment variables. Make sure those addresses are reachable
+from its private network.
+
 Submit the original torrent file for private releases. A bare magnet
 cannot establish privacy before the engine obtains metadata. The
 bridge adds no trackers to magnets and performs no seeder check on them.
@@ -167,9 +183,13 @@ describe protocol compatibility and stay independent of that build.
 
 | Bridge | Counterpart | Coverage |
 |---|---|---|
-| Development | Flodni v2026.12.26 API | Simulated responses for admission and rejection. Full import qualification pending. |
-| Development | Sonarr 4.0.20.3014 | Isolated qBittorrent and SABnzbd connection tests passed with simulated Flodni readiness. |
-| Development | Radarr 7.0.3.10918 | Isolated qBittorrent and SABnzbd connection tests passed with simulated Flodni readiness. |
+| Development | Flodni v2026.12.26 source | Real daemon, private local seeder, TLS news fixture, FUSE reads, rejection codes and restart. |
+| Development | Sonarr 4.0.20.3014 and 4.0.19.2979 | Multi-episode NZB import, torrent season upgrade, rejected replacement and cleanup. |
+| Development | Radarr 7.0.3.10918 and 6.1.1.10360 | Torrent import, NZB upgrade, rejected replacement and cleanup. |
+
+The application tests use simulated Flodni responses and generated
+videos. The separate mounted-read suite uses simulated client requests
+and a real Flodni daemon. See the [test matrix](TESTING.md).
 
 Bridge releases use `bridge-vYYYY.M.N` tags and the separate
 `ghcr.io/dezoxy/flodni-bridge` image. Pin a qualified image by digest.

@@ -265,7 +265,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-HTTP = urllib.request.build_opener(NoRedirect())
+HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
 def request(url, data=None, headers=None, timeout=60, method=None):
@@ -1235,6 +1235,12 @@ class Usenet:
 
 # --- the qBittorrent Web API ----------------------------------------------------------
 
+QBIT_WRITE_ROUTES = {
+    "/api/v2/auth/login",
+    "/api/v2/torrents/add",
+    "/api/v2/torrents/delete",
+}
+
 PREFERENCES = {
     "save_path": str(LINK_ROOT),
     # A ratio limit of 0 with "pause" lets Radarr and Sonarr remove a finished
@@ -1251,6 +1257,18 @@ PREFERENCES = {
     # when DHT is on. Flodni's own DHT setting is separate.
     "dht": True,
 }
+
+
+def http_authority(value):
+    """Parse an HTTP host with an optional port, excluding URL components."""
+    if not re.fullmatch(r"(?:[a-zA-Z0-9._-]+|\[[0-9a-fA-F:.]+\])(?::[0-9]+)?", value):
+        return None
+    try:
+        host = urllib.parse.urlsplit("//" + value)
+        port = host.port
+    except ValueError:
+        return None
+    return host.hostname, 80 if port is None else port
 
 
 def torrent_info(t):
@@ -1329,6 +1347,23 @@ class Bridge(BaseHTTPRequestHandler):
         )
         return sid in self.sessions
 
+    def same_origin_write(self):
+        fetch_sites = self.headers.get_all("Sec-Fetch-Site", [])
+        if fetch_sites and fetch_sites not in (["same-origin"], ["none"]):
+            return False
+        origins = self.headers.get_all("Origin", [])
+        if not origins:
+            return True  # Native download clients do not send Origin.
+        hosts = self.headers.get_all("Host", [])
+        if (
+            len(origins) != 1
+            or len(hosts) != 1
+            or not origins[0].lower().startswith("http://")
+        ):
+            return False
+        origin = http_authority(origins[0][len("http://") :])
+        return origin is not None and origin == http_authority(hosts[0])
+
     def do_GET(self):
         self.route("GET")
 
@@ -1345,8 +1380,14 @@ class Bridge(BaseHTTPRequestHandler):
                 return self.sab(method, query)
             if path == "/health":
                 return self.reply("ok")
+            if path in QBIT_WRITE_ROUTES:
+                if method != "POST":
+                    return self.reply(
+                        "method not allowed", 405, headers=[("Allow", "POST")]
+                    )
+                if not self.same_origin_write():
+                    return self.reply("Forbidden", 403)
             fields, files = self.form() if method == "POST" else ({}, [])
-            fields = {**query, **fields}
             if path == "/api/v2/auth/login":
                 if secrets.compare_digest(
                     fields.get("password", "").encode(), self.password.encode()
@@ -1354,14 +1395,20 @@ class Bridge(BaseHTTPRequestHandler):
                     sid = secrets.token_hex(16)
                     self.sessions.add(sid)
                     return self.reply(
-                        "Ok.", headers=[("Set-Cookie", f"SID={sid}; HttpOnly; path=/")]
+                        "Ok.",
+                        headers=[
+                            (
+                                "Set-Cookie",
+                                f"SID={sid}; HttpOnly; path=/; SameSite=Strict",
+                            )
+                        ],
                     )
                 return self.reply("Fails.")
             if not path.startswith("/api/v2/"):
                 return self.reply("not found", 404)
             if not self.authorized():
                 return self.reply("Forbidden", 403)
-            return self.api(path[len("/api/v2/") :], fields, files)
+            return self.api(path[len("/api/v2/") :], {**query, **fields}, files)
         except Exception:  # noqa: BLE001 - request failures can contain private text
             log("Bridge request failed")
             if path == "/api":
