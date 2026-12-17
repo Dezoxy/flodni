@@ -1,5 +1,5 @@
-// People and the systems around Flodni. Everything here except Flodni itself is
-// outside this repository.
+// The core's runtime boundary. Library Automation includes the optional
+// Flodni Bridge, which ships separately from the same repository.
 
 operator = person "Operator" "Runs Flodni, adds and removes titles, and watches its health."
 viewer = person "Viewer" "Watches films and series through the media server."

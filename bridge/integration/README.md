@@ -1,0 +1,55 @@
+# Bridge integration with Sonarr and Radarr
+
+Run from the checkout with Docker, Python 3.11 or newer, and FFmpeg with
+the `libx264` and AAC encoders.
+
+```sh
+python3 bridge/integration/run.py
+```
+
+Precache the fixture images before running offline. The runner reads the
+Python pin from the [Dockerfile](../Dockerfile) and the LinuxServer image
+digests and expected application versions from [run.py](run.py).
+
+```sh
+(
+  cd bridge/integration
+  python3 -B - <<'PY'
+import subprocess
+
+from run import DEFAULT_APPS, PYTHON
+
+images = (PYTHON, *(image for image, _, _ in DEFAULT_APPS.values()))
+for image in images:
+    subprocess.run(["docker", "pull", image], check=True, timeout=300)
+PY
+)
+```
+
+The runner builds the local bridge image, creates an internal Docker
+network without published ports, and removes its containers, network,
+image tag, and temporary files on exit.
+
+Use `FLODNI_TEST_SONARR_IMAGE`, `FLODNI_TEST_SONARR_VERSION`,
+`FLODNI_TEST_RADARR_IMAGE`, and `FLODNI_TEST_RADARR_VERSION` to qualify a
+second cached digest pair. Point each image variable at the corresponding
+LinuxServer repository by digest. A new application's database schema may
+need an update to the fixture metadata seed.
+
+The runner seeds only local media metadata into the disposable databases.
+The applications use their actual indexer search, download-client login,
+grab history, completed download handling, import script, and cleanup.
+The synthetic indexer and Flodni endpoints run inside the same internal
+network. Short generated videos on a shared filesystem stand in for the
+Flodni mount. Each application reads its imported symlinks and the runner
+verifies the file hashes from inside that application's container. The
+Flodni core's separate end-to-end harness verifies the actual FUSE reads.
+
+- Radarr imports a torrent, replaces the movie with a higher-quality NZB,
+  and retains the upgraded link when Flodni rejects a later NZB.
+- Sonarr imports a two-episode NZB and then a higher-quality torrent season
+  pack covering three episodes. The pack keeps the joined episode file
+  intact as a pair, which Sonarr requires for automatic replacement.
+  A rejected NZB pack leaves the existing links in place.
+- Both applications remove completed and failed jobs. The runner checks
+  their staging folders and bridge journals after cleanup.

@@ -1,0 +1,1866 @@
+#!/usr/bin/env python3
+"""A qBittorrent Web API for Radarr and Sonarr that streams instead of downloading.
+
+Radarr and Sonarr add a grab to the "Cloud" download client as to qBittorrent. The bridge
+files the torrent into Flodni, which presents its video as a virtual file under
+/cloud/virtual, and reports the torrent complete with a folder of symlinks to those files.
+The import script (cloud-import) then places the symlink in the library instead of a copy.
+
+Nothing is downloaded here: Flodni fetches pieces only when a file is read. The bridge
+keeps its own list of torrents; removing one from Radarr removes only its symlinks, never
+the Flodni entry that the library link points at.
+
+When enabled, /api accepts SABnzbd file submissions from the same applications.
+The NZB goes to Flodni for probing. Only the job record and staging links remain.
+"""
+
+import base64
+import contextlib
+import email.parser
+import email.policy
+import hashlib
+import http.client
+import json
+import os
+import re
+import secrets
+import socket
+import stat
+import struct
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import ClassVar
+
+FLODNI_URL = os.environ.get("FLODNI_URL", "http://flodni:9080")
+GOSTORM_URL = os.environ.get("GOSTORM_URL", "http://flodni:8090")
+
+# An optional bearer token for Flodni and GoStorm, loaded from a secret file.
+FLODNI_TOKEN_FILE = Path(
+    os.environ.get("FLODNI_TOKEN_FILE", "/run/secrets/flodni-token")
+)
+
+
+def flodni_auth():
+    try:
+        token = FLODNI_TOKEN_FILE.read_text().strip()
+    except OSError:
+        return {}
+    return {"Authorization": "Bearer " + token} if token else {}
+
+
+APPS = {
+    "radarr": os.environ.get("RADARR_URL", "http://radarr:7878"),
+    "sonarr": os.environ.get("SONARR_URL", "http://sonarr:8989"),
+}
+KEY_DIR = Path(os.environ.get("KEY_DIR", "/run/secrets"))
+STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
+# Where the symlink folders live, as Radarr and Sonarr see the path too.
+LINK_ROOT = Path(os.environ.get("LINK_ROOT", "/media/cloud-downloads"))
+CLOUD_ROOT = os.environ.get("CLOUD_ROOT", "/cloud/virtual").rstrip("/")
+PORT = int(os.environ.get("PORT", "8080"))
+# Category -> the application that grabs into it.
+CATEGORIES = {"radarr-cloud": "radarr", "sonarr-cloud": "sonarr"}
+USENET_CATEGORIES = ("radarr-usenet", "sonarr-usenet")
+# Radarr and Sonarr write the grab to their history just after the add returns.
+HISTORY_WAIT = 120
+LIBRARY_BODY_LIMIT = 1024 * 1024
+WEBAPI_VERSION = "2.11.2"
+APP_VERSION = "v5.0.0"
+
+
+def log(message):
+    with contextlib.suppress(OSError, ValueError):
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), message, flush=True)
+
+
+# --- torrent files --------------------------------------------------------------------
+
+
+def bdecode(data, i=0, *, spans=None, depth=0):
+    """Decode one bencoded value at i; return (value, end). Byte strings stay bytes."""
+    if depth > 256 or i >= len(data):
+        raise ValueError("invalid bencoded value")
+    c = data[i : i + 1]
+    if c == b"i":
+        end = data.index(b"e", i)
+        value = data[i + 1 : end]
+        if not re.fullmatch(rb"0|-?[1-9][0-9]*", value):
+            raise ValueError("invalid bencoded integer")
+        return int(value), end + 1
+    if c == b"l":
+        i, items = i + 1, []
+        while data[i : i + 1] != b"e":
+            value, i = bdecode(data, i, depth=depth + 1)
+            items.append(value)
+        return items, i + 1
+    if c == b"d":
+        i, items = i + 1, {}
+        while data[i : i + 1] != b"e":
+            key, start = bdecode(data, i, depth=depth + 1)
+            if not isinstance(key, bytes) or key in items:
+                raise ValueError("invalid or duplicate bencoded dictionary key")
+            items[key], i = bdecode(data, start, depth=depth + 1)
+            if spans is not None:
+                spans[key] = (start, i)
+        return items, i + 1
+    if not b"0" <= c <= b"9":
+        raise ValueError("invalid bencoded value")
+    colon = data.index(b":", i)
+    length = data[i:colon]
+    if not re.fullmatch(rb"0|[1-9][0-9]*", length):
+        raise ValueError("invalid bencoded string length")
+    start = colon + 1
+    end = start + int(length)
+    if end > len(data):
+        raise ValueError("truncated bencoded string")
+    return data[start:end], end
+
+
+def read_torrent(data):
+    """Return validated metainfo and its identity without re-encoding the info bytes."""
+    spans = {}
+    top, end = bdecode(data, spans=spans)
+    if end != len(data) or not isinstance(top, dict):
+        raise ValueError("invalid torrent metainfo")
+    info = top.get(b"info")
+    if not isinstance(info, dict):
+        raise ValueError("torrent has no info dictionary")  # noqa: TRY004
+    privacy = info.get(b"private")
+    if privacy not in (None, 0, 1):
+        raise ValueError("invalid torrent private flag")
+    name = info.get(b"name", b"")
+    announce = top.get(b"announce", b"")
+    tiers = top.get(b"announce-list", [])
+    if (
+        not isinstance(name, bytes)
+        or not isinstance(announce, bytes)
+        or not isinstance(tiers, list)
+    ):
+        raise ValueError("invalid torrent name or announce fields")  # noqa: TRY004
+    tracker_bytes = [announce] if announce else []
+    for tier in tiers:
+        if not isinstance(tier, list) or not all(isinstance(t, bytes) for t in tier):
+            raise ValueError("invalid torrent announce list")
+        tracker_bytes.extend(tier)
+    trackers = [t.decode() for t in dict.fromkeys(tracker_bytes)]
+    start, end = spans[b"info"]
+    info_hash = hashlib.sha1(data[start:end]).hexdigest()
+    return info_hash, info, trackers, privacy
+
+
+def torrent_metadata(data):
+    """Return the identity and the private flag, preserving an absent flag as None."""
+    info_hash, info, trackers, privacy = read_torrent(data)
+    return info_hash, info.get(b"name", b"").decode(errors="replace"), trackers, privacy
+
+
+SOURCE_EPISODES = re.compile(
+    r"(?<![a-z0-9])s([0-9]{1,2})e([0-9]{1,3})((?:e[0-9]{1,3})*)(?![a-z0-9])",
+    re.IGNORECASE | re.ASCII,
+)
+# The daemon accepts an optional separator and does not require a leading
+# boundary. A competing daemon marker can change which episode was filed.
+DAEMON_EPISODE_TAG = re.compile(r"[Ss][0-9]+[ ._-]?[Ee][0-9]+")
+OTHER_EPISODE_TOKEN = re.compile(
+    r"(?<![a-z0-9])(?:e[0-9]{1,3}|[0-9]{1,2}x[0-9]{1,3})(?![a-z0-9])",
+    re.IGNORECASE | re.ASCII,
+)
+FUSE_EPISODE = re.compile(
+    r"(?P<stem>.+_S(?P<season>[0-9]{2})E(?P<episode>[0-9]{2,3}))"
+    r"(?P<tail>_(?P<hash>[0-9a-f]{8})\.mkv)"
+)
+
+
+def source_episode_numbers(name):
+    matches = list(SOURCE_EPISODES.finditer(name))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    daemon_tags = list(DAEMON_EPISODE_TAG.finditer(name))
+    if len(daemon_tags) != 1 or daemon_tags[0].span() != (
+        match.start(),
+        match.start(3),
+    ):
+        return None
+    if OTHER_EPISODE_TOKEN.search(name) or re.match(
+        r"[ \t]*[-–—][ \t]*[eE]?[0-9]", name[match.end() :]
+    ):
+        return None
+    first = int(match[2])
+    extra = tuple(int(value) for value in re.findall(r"[0-9]+", match[3]))
+    if first < 1 or any(
+        number != first + offset for offset, number in enumerate(extra, 1)
+    ):
+        return None
+    return int(match[1]), first, extra
+
+
+def torrent_episode_sources(info):
+    # Hybrid torrents can have two independent file manifests. Use the v1
+    # manifest only when it is the sole source of file identity.
+    if b"file tree" in info or b"meta version" in info:
+        return {}, set()
+    files = info.get(b"files")
+    if files is None:
+        name = info.get(b"name", b"")
+        if info.get(b"name.utf-8", name) != name:
+            return {}, set()
+        files = [{b"path": [name], b"length": info.get(b"length")}]
+    elif not isinstance(files, list) or b"length" in info:
+        return {}, set()
+    candidates = {}
+    unknown_sizes = set()
+    for file in files:
+        if not isinstance(file, dict):
+            return {}, set()
+        path = file.get(b"path")
+        size = file.get(b"length")
+        if (
+            type(size) is not int
+            or size < 0
+            or not isinstance(path, list)
+            or not path
+            or file.get(b"path.utf-8", path) != path
+            or any(
+                not isinstance(part, bytes)
+                or part in (b"", b".", b"..")
+                or any(char in part for char in (b"/", b"\\", b"\x00"))
+                for part in path
+            )
+        ):
+            return {}, set()
+        try:
+            name = path[-1].decode()
+        except UnicodeDecodeError:
+            unknown_sizes.add(size)
+            continue
+        if not name.lower().endswith((".mkv", ".mp4", ".avi", ".mov", ".m4v")):
+            continue
+        episode = source_episode_numbers(name)
+        if episode is None:
+            # The daemon can name this file from its immediate directory or
+            # scene number. It could be the same-sized file the daemon filed.
+            unknown_sizes.add(size)
+            continue
+        season, first, extra = episode
+        candidates.setdefault((season, first, size), []).append(extra)
+    return candidates, unknown_sizes
+
+
+def episode_link_name(stub, extra):
+    suffix = "".join(f"E{episode:02d}" for episode in extra)
+    return stub["stem"] + suffix + stub["tail"]
+
+
+def torrent_episode_aliases(info, files, info_hash):
+    candidates, unknown_sizes = torrent_episode_sources(info)
+    if not candidates:
+        return {}
+    paths = [Path(file["fuse_path"]) for file in files]
+    names = {path.name for path in paths}
+    aliases = {}
+    episodes = [(file.get("season"), file.get("episode")) for file in files]
+    counts = Counter(
+        (season, first)
+        for season, first in episodes
+        if type(season) is int and type(first) is int
+    )
+    for path, file, (season, first) in zip(paths, files, episodes, strict=True):
+        size = file.get("size")
+        if (
+            path.parts[:1] != ("tv",)
+            or type(season) is not int
+            or type(first) is not int
+            or type(size) is not int
+            or size <= 0
+            or size in unknown_sizes
+            or counts[(season, first)] != 1
+        ):
+            continue
+        matches = candidates.get((season, first, size), [])
+        if len(matches) != 1 or not matches[0]:
+            continue
+        extra = matches[0]
+        stub = FUSE_EPISODE.fullmatch(path.name)
+        if (
+            not stub
+            or source_episode_numbers(path.name) != (season, first, ())
+            or stub["hash"] != info_hash[:8]
+            or any((season, episode) in counts for episode in extra)
+        ):
+            continue
+        name = episode_link_name(stub, extra)
+        if name not in names and len(os.fsencode(name)) <= 255:
+            aliases[path.name] = name
+    return aliases
+
+
+def torrent_identity(data):
+    """Return (info hash, name, trackers) of a .torrent file."""
+    info_hash, name, trackers, _ = torrent_metadata(data)
+    return info_hash, name, trackers
+
+
+def magnet_identity(magnet):
+    """Return (info hash, name) of a magnet link; the hash as lower-case hex."""
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(magnet).query)
+    for xt in query.get("xt", []):
+        if xt.lower().startswith("urn:btih:"):
+            value = xt[9:]
+            if len(value) == 32:
+                value = base64.b32decode(value.upper()).hex()
+            if re.fullmatch(r"[0-9a-fA-F]{40}", value):
+                return value.lower(), (query.get("dn") or [""])[0]
+    raise ValueError("magnet has no BitTorrent v1 info hash")
+
+
+# Optional, operator-supplied public trackers. Only a verified public torrent
+# file may be scraped or have these trackers appended.
+PUBLIC_TRACKERS = tuple(
+    dict.fromkeys(
+        tracker.strip()
+        for tracker in os.environ.get("BRIDGE_PUBLIC_TRACKERS", "").splitlines()
+        if tracker.strip()
+    )
+)
+# An answering open tracker must report this many seeders for a public grab.
+MIN_PUBLIC_SEEDERS = 5
+# A public swarm that cannot send the metadata in this long is dead; the app moves on
+# to its next release sooner. Private releases keep the full wait.
+PUBLIC_METADATA_WAIT = 90
+METADATA_WAIT = 300
+
+
+def scrape_udp(tracker, info_hash, timeout=3, tries=2):
+    """Seeders one UDP tracker reports for a torrent (BEP 15)."""
+    parts = urllib.parse.urlsplit(tracker)
+    if parts.scheme != "udp" or not parts.hostname or parts.port is None:
+        raise ValueError("not a UDP tracker")
+    address = socket.getaddrinfo(
+        parts.hostname, parts.port, socket.AF_INET, socket.SOCK_DGRAM
+    )[0][4]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout)
+
+        def exchange(packet, size, tx):
+            for _ in range(tries):
+                sock.sendto(packet, address)
+                try:
+                    data = sock.recvfrom(size)[0]
+                except TimeoutError:
+                    continue
+                if struct.unpack(">II", data[:8]) == (0 if size == 16 else 2, tx):
+                    return data
+            raise TimeoutError("no response from tracker")
+
+        tx = secrets.randbits(32)
+        connection = struct.unpack(
+            ">Q", exchange(struct.pack(">QII", 0x41727101980, 0, tx), 16, tx)[8:16]
+        )[0]
+        tx = secrets.randbits(32)
+        data = exchange(
+            struct.pack(">QII", connection, 2, tx) + bytes.fromhex(info_hash), 20, tx
+        )
+        return struct.unpack(">I", data[8:12])[0]
+
+
+def public_seeders(info_hash, trackers=None, scrape=None):
+    """The best seeder count the open trackers report, or None if none answered."""
+    scrape = scrape or scrape_udp
+    best = None
+    for tracker in PUBLIC_TRACKERS if trackers is None else trackers:
+        try:
+            seeders = scrape(tracker, info_hash)
+        except (OSError, ValueError, struct.error):
+            continue
+        best = seeders if best is None else max(best, seeders)
+    return best
+
+
+def with_public_trackers(magnet):
+    """A public magnet with the open trackers it does not name yet."""
+    named = set(
+        urllib.parse.parse_qs(urllib.parse.urlsplit(magnet).query).get("tr", [])
+    )
+    extra = [("tr", t) for t in PUBLIC_TRACKERS if t not in named]
+    return magnet + ("&" + urllib.parse.urlencode(extra) if extra else "")
+
+
+def own_trackers_magnet(info_hash, trackers, name):
+    """A magnet naming only the torrent's own trackers.
+
+    A private torrent may announce only to its own trackers (BEP 27). Only the
+    name and tracker URLs are encoded. Flodni expects a literal "xt=urn:btih:".
+    """
+    query = [("dn", name)] + [("tr", t) for t in trackers]
+    return f"magnet:?xt=urn:btih:{info_hash}&" + urllib.parse.urlencode(query)
+
+
+# --- HTTP clients ---------------------------------------------------------------------
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
+def request(url, data=None, headers=None, timeout=60, method=None):
+    body = json.dumps(data).encode() if isinstance(data, (dict, list)) else data
+    hdrs = (
+        {"Content-Type": "application/json"} if isinstance(data, (dict, list)) else {}
+    )
+    req = urllib.request.Request(
+        url, data=body, headers={**hdrs, **(headers or {})}, method=method
+    )
+    with HTTP.open(req, timeout=timeout) as response:
+        raw = response.read()
+    try:
+        return json.loads(raw) if raw else None
+    except ValueError:
+        return raw
+
+
+def app_get(app, path, *, timeout=60):
+    key = (KEY_DIR / f"{app}-key").read_text().strip()
+    return request(
+        APPS[app] + "/api/v3" + path, headers={"X-Api-Key": key}, timeout=timeout
+    )
+
+
+def multipart_body(fields, file_name, file_data, boundary):
+    """A multipart/form-data body for GoStorm's /torrent/upload."""
+    parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+        for k, v in fields.items()
+    ]
+    parts.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+        f'filename="{file_name}"\r\nContent-Type: application/x-bittorrent\r\n\r\n'.encode()
+        + file_data
+        + b"\r\n"
+    )
+    return b"".join(parts) + f"--{boundary}--\r\n".encode()
+
+
+def parse_form(content_type, body, *, filenames=False):
+    """Fields and uploaded files of a form request: ({name: value}, [(name, bytes)])."""
+    if content_type.startswith("application/x-www-form-urlencoded"):
+        fields = urllib.parse.parse_qs(
+            body.decode(errors="replace"), keep_blank_values=True
+        )
+        return {k: v[0] for k, v in fields.items()}, []
+    if not content_type.startswith("multipart/form-data"):
+        return {}, []
+    message = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
+        b"Content-Type: " + content_type.encode() + b"\r\n\r\n" + body
+    )
+    fields, files = {}, []
+    for part in message.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        payload = part.get_payload(decode=True) or b""
+        if part.get_filename() is not None:
+            files.append(
+                (name, payload, part.get_filename()) if filenames else (name, payload)
+            )
+        elif name:
+            fields[name] = payload.decode(errors="replace")
+    return fields, files
+
+
+# --- what was grabbed -----------------------------------------------------------------
+
+
+def refresh_sonarr_history(path, records, timeout):
+    try:
+        refreshed = (app_get("sonarr", path, timeout=timeout) or {}).get("records", [])
+    except urllib.error.HTTPError as error:
+        error.close()
+        if error.code not in (429, 500, 502, 503, 504):
+            raise
+    except (
+        urllib.error.URLError,
+        ConnectionError,
+        TimeoutError,
+        http.client.IncompleteRead,
+    ):
+        pass
+    else:
+        return refreshed or records
+    log("Sonarr history refresh temporarily unavailable; using the initial grab record")
+    return records
+
+
+def grab_history(app, info_hash):
+    """The grab records Radarr or Sonarr wrote for this download, waiting for them."""
+    deadline = time.monotonic() + HISTORY_WAIT
+    query = urllib.parse.urlencode(
+        {"downloadId": info_hash.upper(), "eventType": 1, "pageSize": 250}
+    )
+    path = f"/history?{query}"
+    poll_interval = 3
+    while True:
+        records = (app_get(app, path) or {}).get("records", [])
+        if records:
+            # Sonarr may write the episode records of a multi-episode grab separately.
+            if (
+                app == "sonarr"
+                and len(records) == 1
+                and time.monotonic() + poll_interval < deadline
+            ):
+                time.sleep(poll_interval)
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    return refresh_sonarr_history(path, records, min(60, remaining))
+            return records
+        if time.monotonic() > deadline:
+            raise LookupError(f"{app} recorded no grab for {info_hash}")
+        time.sleep(poll_interval)
+
+
+def library_request(app, info_hash):
+    """The Library add fields for what Radarr or Sonarr grabbed with this hash."""
+    records = grab_history(app, info_hash)
+    if app == "radarr":
+        movie = app_get(app, f"/movie/{records[0]['movieId']}")
+        fields = {"type": "movie", "title": movie["title"], "year": movie.get("year")}
+        if movie.get("imdbId"):
+            fields["imdb"] = movie["imdbId"]
+        return fields
+    series = app_get(app, f"/series/{records[0]['seriesId']}")
+    episodes = [app_get(app, f"/episode/{r['episodeId']}") for r in records]
+    seasons = {e["seasonNumber"] for e in episodes}
+    if len(seasons) != 1:
+        raise ValueError(f"grab spans seasons {sorted(seasons)}; file it by hand")
+    fields = {"type": "tv", "title": series["title"], "season": seasons.pop()}
+    if len(episodes) == 1:
+        fields["episode"] = episodes[0]["episodeNumber"]
+    first_aired = (series.get("firstAired") or "")[:10]
+    if first_aired:
+        fields["first_air_date"] = first_aired
+    return fields
+
+
+# --- torrent state --------------------------------------------------------------------
+
+
+def save_journal(path, rows, *, indent=None):
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=path.parent, prefix=f".{path.stem}-journal-", delete=False
+    ) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(rows, stream, indent=indent)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+class Store:
+    """The bridge's torrents, persisted as JSON; every access holds the lock."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.torrents = {}
+        if path.exists():
+            self.torrents = json.loads(path.read_text())
+        # An update that once landed after its torrent was deleted left an entry
+        # with no hash or category, which broke every torrents/info call.
+        self.torrents = {
+            h: t
+            for h, t in self.torrents.items()
+            if t.get("hash") == h and t.get("category") in CATEGORIES
+        }
+        for t in self.torrents.values():
+            if t["state"] == "metaDL":  # a filing cut short by a restart
+                t["state"], t["message"] = (
+                    "error",
+                    "interrupted by a restart; grab it again",
+                )
+        self.save()
+
+    def save(self):
+        save_journal(self.path, self.torrents, indent=1)
+
+    def persist(self, info_hash, row):
+        """Replace one row under the lock and restore the old state on failure."""
+        previous = self.torrents
+        self.torrents = previous.copy()
+        if row is None:
+            del self.torrents[info_hash]
+        else:
+            self.torrents[info_hash] = row
+        try:
+            self.save()
+        except Exception:
+            self.torrents = previous
+            raise
+
+    def claim(self, info_hash, name, category):
+        with self.lock:
+            existing = self.torrents.get(info_hash)
+            if existing is not None and existing["state"] != "error":
+                return None
+            job = {
+                "hash": info_hash,
+                "name": name,
+                "category": category,
+                "state": "metaDL",
+                "progress": 0,
+                "size": 0,
+                "added_on": int(time.time()),
+                "message": "",
+            }
+            self.persist(info_hash, job)
+            return job
+
+    def complete(self, job, files, aliases=None):
+        info_hash = job["hash"]
+        paths = [f["fuse_path"] for f in files]
+        aliases = aliases or {}
+        entries = [
+            {"name": aliases.get(name, name), "size": int(file.get("size") or 0)}
+            for name, file in zip(
+                (Path(path).name for path in paths), files, strict=True
+            )
+        ]
+        with self.lock:
+            # Row identity distinguishes a re-grab of the same hash.
+            if self.torrents.get(info_hash) is not job:
+                return False
+            with stage_torrent(job, paths, aliases=aliases) as folder:
+                self.persist(
+                    info_hash,
+                    {
+                        **job,
+                        "state": "stoppedUP",
+                        "progress": 1,
+                        "size": sum(entry["size"] for entry in entries),
+                        "content_path": str(folder),
+                        "completion_on": int(time.time()),
+                        "files": entries,
+                        "message": "",
+                    },
+                )
+            return True
+
+    def fail(self, job, reason):
+        info_hash = job["hash"]
+        with self.lock:
+            if self.torrents.get(info_hash) is not job:
+                return False
+            failed = {**job, "state": "error", "message": reason}
+            try:
+                self.persist(info_hash, failed)
+            except OSError:
+                # The worker is finished. Allow a new claim even if the journal
+                # still has to recover this interrupted grab on restart.
+                self.torrents[info_hash] = failed
+                raise
+            return True
+
+    def get(self, info_hash):
+        with self.lock:
+            t = self.torrents.get(info_hash)
+            return dict(t) if t else None
+
+    def all(self):
+        with self.lock:
+            return [dict(t) for t in self.torrents.values()]
+
+    def remove(self, info_hash, *, delete_files=False):
+        with self.lock:
+            job = self.torrents.get(info_hash)
+            if job is None:
+                return
+            self.persist(info_hash, None)
+            if not delete_files or not job.get("content_path"):
+                return
+            folder = Path(job["content_path"])
+            if any(
+                folder == Path(row["content_path"])
+                for row in self.torrents.values()
+                if row.get("content_path")
+            ):
+                return  # A legacy folder can be shared by active rows.
+            try:
+                unlink_torrent_folder(job, folder)
+            except OSError:
+                log("Torrent removed; staging cleanup incomplete")
+
+
+def safe_name(name):
+    """A single path component for a torrent's symlink folder."""
+    name = re.sub(r"[/\x00]", "_", name).strip().lstrip(".")
+    return name[:200] or "torrent"
+
+
+@contextlib.contextmanager
+def open_directory(path, *, parent=None):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def staging_category(category, *, create=False):
+    if category not in CATEGORIES and category not in USENET_CATEGORIES:
+        raise ValueError("invalid staging category")
+    with open_directory(LINK_ROOT) as root:
+        if create:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(category, dir_fd=root)
+        with open_directory(category, parent=root) as fd:
+            yield fd
+
+
+def remove_empty_directory(name, parent):
+    with contextlib.suppress(OSError):  # Leave a directory that still has files.
+        os.rmdir(name, dir_fd=parent)
+
+
+def link_targets(fuse_paths):
+    targets = {}
+    for fuse_path in fuse_paths:
+        path = Path(fuse_path)
+        if (
+            path.is_absolute()
+            or not path.parts
+            or ".." in path.parts
+            or "\x00" in fuse_path
+            or path.name in targets
+        ):
+            raise ValueError("Flodni returned an unsafe or duplicate staging target")
+        targets[path.name] = f"{CLOUD_ROOT}/{fuse_path}"
+    return targets
+
+
+@contextlib.contextmanager
+def stage_torrent(job, paths, *, aliases=None):
+    targets = link_targets(paths)
+    if aliases:
+        targets = {aliases.get(name, name): target for name, target in targets.items()}
+    title = safe_name(job["name"]).encode()[:200].decode(errors="ignore")
+    name = f"{title}.{uuid.uuid4().hex}"
+    category = job["category"]
+    with staging_category(category, create=True) as parent:
+        os.mkdir(name, dir_fd=parent)
+        try:
+            with open_directory(name, parent=parent) as fd:
+                created = {}
+                try:
+                    for link, target in targets.items():
+                        os.symlink(target, link, dir_fd=fd)
+                        created[link] = target
+                    yield LINK_ROOT / category / name
+                except Exception:
+                    for link, target in created.items():
+                        with contextlib.suppress(OSError):
+                            if os.readlink(link, dir_fd=fd) == target:
+                                os.unlink(link, dir_fd=fd)
+                    raise
+        except Exception:
+            remove_empty_directory(name, parent)
+            raise
+
+
+def matches_torrent_link(job, name, relative):
+    path = Path(relative)
+    if path.is_absolute() or ".." in path.parts:
+        return False
+    if path.name == name:
+        return True
+    if (
+        job["category"] != "sonarr-cloud"
+        or path.parts[:1] != ("tv",)
+        or relative != str(path)
+    ):
+        return False
+    stub = FUSE_EPISODE.fullmatch(path.name)
+    if not stub or stub["hash"] != job["hash"][:8]:
+        return False
+    suffix = name.removeprefix(stub["stem"]).removesuffix(stub["tail"])
+    if not re.fullmatch(r"(?:E[0-9]{2,3})+", suffix):
+        return False
+    extra = [int(value) for value in re.findall(r"[0-9]+", suffix)]
+    first = int(stub["episode"])
+    return (
+        first > 0
+        and all(number == first + offset for offset, number in enumerate(extra, 1))
+        and name == episode_link_name(stub, extra)
+    )
+
+
+def unlink_torrent_folder(job, folder):
+    """Remove only documented file links in the job's own staging category."""
+    category = job["category"]
+    if category not in CATEGORIES or folder.parent != LINK_ROOT / category:
+        return
+    if folder.name == "..":
+        return
+    with contextlib.suppress(FileNotFoundError), staging_category(category) as parent:
+        with open_directory(folder.name, parent=parent) as fd:
+            for entry in job.get("files", []):
+                name = entry["name"]
+                if name in ("", ".", "..") or Path(name).name != name or "\x00" in name:
+                    continue
+                try:
+                    target = os.readlink(name, dir_fd=fd)
+                except OSError:
+                    continue
+                relative = target.removeprefix(f"{CLOUD_ROOT}/")
+                if relative != target and matches_torrent_link(job, name, relative):
+                    os.unlink(name, dir_fd=fd)
+        remove_empty_directory(folder.name, parent)
+
+
+def file_torrent(store, job, torrent, magnet):
+    """File one grab into Flodni and mark it complete, or failed with a reason."""
+    info_hash = job["hash"]
+    try:
+        app = CATEGORIES[job["category"]]
+        name = job["name"]
+        trackers, public = (), False
+        info = None
+        if torrent is not None:
+            parsed_hash, info, trackers, privacy = read_torrent(torrent)
+            if parsed_hash != info_hash:
+                raise ValueError("torrent info hash mismatch")
+            # Only an explicit integer 0 authorizes extra tracker contact.
+            public = privacy == 0
+        if public and PUBLIC_TRACKERS:
+            seeders = public_seeders(info_hash)
+            if seeders is not None and seeders < MIN_PUBLIC_SEEDERS:
+                # Reported as an error, the app blocklists the release and takes its next.
+                message = f"only {seeders} seeders on the open trackers (need {MIN_PUBLIC_SEEDERS})"
+                fail_torrent(store, job, message)
+                return
+        payload = {
+            "hash": info_hash,
+            "release_title": name,
+            "metadata_wait": PUBLIC_METADATA_WAIT if public else METADATA_WAIT,
+            **library_request(app, info_hash),
+        }
+        if torrent is not None:
+            payload["magnet"] = own_trackers_magnet(info_hash, trackers, name)
+            if public:
+                payload["magnet"] = with_public_trackers(payload["magnet"])
+            payload["torrent_file"] = base64.b64encode(torrent).decode()
+            if len(json.dumps(payload)) > LIBRARY_BODY_LIMIT:
+                # Hand the .torrent to the engine first; the add finds its metadata there.
+                boundary = uuid.uuid4().hex
+                body = multipart_body(
+                    {"save": "true", "title": name},
+                    "release.torrent",
+                    torrent,
+                    boundary,
+                )
+                uploaded = request(
+                    GOSTORM_URL + "/torrent/upload",
+                    body,
+                    {
+                        "Content-Type": f"multipart/form-data; boundary={boundary}",
+                        **flodni_auth(),
+                    },
+                    timeout=120,
+                )
+                if not isinstance(uploaded, dict) or uploaded.get("hash") != info_hash:
+                    fail_torrent(
+                        store,
+                        job,
+                        "GoStorm upload did not confirm the requested torrent",
+                    )
+                    return
+                del payload["torrent_file"]
+        else:
+            payload["magnet"] = magnet
+        answer = request(
+            FLODNI_URL + "/api/library/add", payload, flodni_auth(), timeout=330
+        )
+        files = [f for f in (answer or {}).get("files", []) if f.get("fuse_path")]
+        if not files:
+            raise ValueError("Flodni filed no video file")
+        aliases = (
+            torrent_episode_aliases(info, files, info_hash)
+            if app == "sonarr" and info is not None
+            else None
+        )
+        completed = store.complete(job, files, aliases)
+    except urllib.error.HTTPError as err:
+        err.close()
+        fail_torrent(store, job, f"upstream HTTP {err.code}")
+    except LookupError:
+        fail_torrent(store, job, "grab history unavailable")
+    except Exception:  # noqa: BLE001 - worker failures can contain private text
+        fail_torrent(store, job, "filing or staging failed")
+    else:
+        if completed:
+            log(f"Torrent filed ({len(files)} files)")
+
+
+def fail_torrent(store, job, reason):
+    try:
+        if store.fail(job, reason):
+            log(f"Torrent failed: {reason}")
+    except OSError:
+        log("Torrent error state could not be saved")
+
+
+# --- optional SABnzbd API for Radarr and Sonarr ---------------------------------------
+
+USENET_TEMPORARY = "temporary Flodni or staging failure"
+USENET_INTERRUPTED = "interrupted by restart"
+USENET_REJECTED = "invalid or unsupported NZB"
+USENET_QUEUE_STATES = ("Queued", "Paused")
+NZB_LIMIT = 16 * 1024 * 1024
+# Match Flodni internal/daemon/usenet.go and internal/usenet/rejection.go.
+# Provider failures outside these terminal statuses stay on hold.
+NZB_REJECTIONS = {
+    400: (
+        "Flodni rejected the NZB as invalid",
+        {
+            "nzb_body_unreadable": "Flodni could not read the NZB upload",
+            "nzb_invalid": "NZB structure or metadata is invalid",
+            "nzb_segment_gap": "NZB segment numbering has a gap",
+            "manifest_layout": "The probed file layout cannot form a valid manifest",
+        },
+    ),
+    413: (
+        "Flodni rejected the NZB upload size",
+        {"nzb_too_large": "NZB exceeds Flodni's upload size limit"},
+    ),
+    422: (
+        "Flodni rejected the NZB as unsupported",
+        {
+            "nzb_subject_unsupported": "NZB subject does not identify a supported filename",
+            "nzb_no_supported_video": "NZB contains no supported video or archive set",
+            "nzb_password_layout": "NZB password metadata or layout is unsupported",
+            "nzb_mixed_layout": "NZB mixes incompatible file layouts",
+            "nzb_archive_volumes": "Archive volume numbering or set is unsupported",
+            "boundary_geometry": "Article boundaries do not match the file layout",
+            "boundary_video_signature": "Flodni could not verify the video signature",
+            "plaintext_video_unverified": "Flodni could not verify the plaintext video",
+            "archive_header": "Archive headers could not be verified",
+            "archive_member": "Archive members do not match a supported video layout",
+            "archive_compression": "Archive compression is unsupported",
+            "archive_span": "Archive member byte ranges could not be verified",
+            "archive_tail": "Archive ending could not be verified",
+            "archive_encryption": "Archive encryption is unsupported",
+            "archive_password_unavailable": "Required archive password or recovery key is unavailable",
+            "archive_password_unverified": "Flodni could not verify the archive password",
+            "archive_kdf_limit": "Archive key derivation exceeds Flodni's resource limit",
+            "article_missing": "Provider confirmed a required article is missing",
+        },
+    ),
+}
+
+
+class UnsupportedNZB(Exception):
+    pass
+
+
+def usenet_ready(*, require_archive_key=False):
+    """Verify configured limits and capability from the scoped bridge caller."""
+    if os.environ.get("FLODNI_USENET_ENABLED") != "1":
+        return False
+    headers = flodni_auth()
+    if not headers:
+        return False
+    try:
+        connections = int(os.environ["FLODNI_USENET_CONNECTIONS"])
+        quota = int(os.environ["FLODNI_USENET_CATALOG_QUOTA_BYTES"])
+        if not (
+            (2 <= connections <= 8 or connections == 12) and 1 <= quota <= 536870912
+        ):
+            return False
+        url = urllib.parse.urlsplit(FLODNI_URL)
+        client = (
+            http.client.HTTPSConnection
+            if url.scheme == "https"
+            else http.client.HTTPConnection
+        )
+        with contextlib.closing(client(url.netloc, timeout=5)) as conn:
+            conn.request(
+                "GET", url.path.rstrip("/") + "/api/library/nzb/status", headers=headers
+            )
+            with conn.getresponse() as reply:
+                if reply.status != 200:
+                    return False
+                body = reply.read(8193)
+                if len(body) > 8192:
+                    return False
+                status = json.loads(body)
+        catalog = status["catalog"]
+        if not isinstance(catalog, dict):
+            return False
+        if (
+            require_archive_key
+            or os.environ.get("FLODNI_USENET_ARCHIVE_KEY_REQUIRED") == "1"
+        ):
+            locked = catalog.get("locked", 0)
+            if (
+                status.get("archive_key_ready") is not True
+                or type(locked) is not int
+                or locked != 0
+                or status.get("reason")
+            ):
+                return False
+        return (
+            status["enabled"] is True
+            and status["ready"] is True
+            and status["degraded"] is False
+            and type(status["connections"]) is int
+            and status["connections"] == connections
+            and type(catalog["limit_bytes"]) is int
+            and catalog["limit_bytes"] == quota
+            and type(catalog["releases"]) is int
+            and catalog["releases"] >= 0
+            and type(catalog["invalid"]) is int
+            and catalog["invalid"] == 0
+            and type(catalog["used_bytes"]) is int
+            and 0 <= catalog["used_bytes"] < quota
+        )
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        return False
+
+
+def usenet_enabled():
+    return os.environ.get("FLODNI_USENET_ENABLED") == "1"
+
+
+def usenet_key():
+    key = (KEY_DIR / "cloud-bridge-usenet-key").read_text().strip()
+    if not re.fullmatch("[A-Fa-f0-9]{32}", key):
+        raise ValueError("invalid Usenet key")
+    return key
+
+
+def check_running_usenet(*, require_archive_key=False):
+    """Exercise the authenticated live SAB listener and its reader gate."""
+    if not usenet_enabled():
+        return False
+    if require_archive_key and not usenet_ready(require_archive_key=True):
+        return False
+    try:
+        query = urllib.parse.urlencode({"mode": "version", "apikey": usenet_key()})
+        with contextlib.closing(
+            http.client.HTTPConnection("127.0.0.1", PORT, timeout=8)
+        ) as conn:
+            conn.request("GET", "/api?" + query)
+            with conn.getresponse() as reply:
+                if reply.status != 200:
+                    return False
+                body = reply.read(1025)
+                if len(body) > 1024:
+                    return False
+                value = json.loads(body)
+        return (
+            isinstance(value, dict)
+            and isinstance(value.get("version"), str)
+            and bool(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value["version"]))
+        )
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        return False
+
+
+def submit_nzb(data):
+    # A fixed endpoint, no redirects and no response text in errors or history.
+    url = urllib.parse.urlsplit(FLODNI_URL)
+    client = (
+        http.client.HTTPSConnection
+        if url.scheme == "https"
+        else http.client.HTTPConnection
+    )
+    with contextlib.closing(client(url.netloc, timeout=330)) as conn:
+        conn.request(
+            "POST",
+            url.path.rstrip("/") + "/api/library/nzb",
+            data,
+            {"Content-Type": "application/x-nzb", **flodni_auth()},
+        )
+        with conn.getresponse() as reply:
+            if reply.status in NZB_REJECTIONS:
+                fallback, reasons = NZB_REJECTIONS[reply.status]
+                codes = reply.headers.get_all("X-Flodni-NZB-Reason", [])
+                code = codes[0] if len(codes) == 1 else ""
+                detail = reasons.get(code)
+                if detail is None:
+                    code, detail = "unspecified", fallback
+                # A broken log stream must not turn a terminal rejection into a hold.
+                with contextlib.suppress(OSError):
+                    log(f"Usenet NZB rejected status={reply.status} reason={code}")
+                raise UnsupportedNZB(f"{detail} (Flodni HTTP {reply.status}, {code})")
+            if reply.status != 201:
+                raise OSError
+            return json.loads(reply.read(128 * 1024))
+
+
+def nzb_files(answer):
+    release = answer["id"]
+    files = answer["files"]
+    if not re.fullmatch("[a-f0-9]{64}", release) or not 1 <= len(files) <= 64:
+        raise ValueError
+    paths = []
+    size = 0
+    for item in files:
+        path, length = item["path"], item["size"]
+        name = path.split("/")[-1]
+        if (
+            path != f"usenet/{release}/{name}"
+            or name.startswith(".")
+            or "\\" in name
+            or not name.isprintable()
+            or len(name.encode()) > 255
+            or not name.lower().endswith((".mkv", ".mp4"))
+            or path in paths
+            or type(length) is not int
+            or length <= 0
+        ):
+            raise ValueError
+        paths.append(path)
+        size += length
+    return paths, size
+
+
+def release_title(filename):
+    title = re.sub(r"(?i)\.nzb$", "", filename)
+    title = re.sub(r"[^\w .()+\[\]-]", "_", title).strip(" .")
+    return title.encode()[:160].decode(errors="ignore").rstrip(" .") or "release"
+
+
+def job_folder(job):
+    return LINK_ROOT / job["category"] / f"{job['name']}.{job['nzo_id'][:12]}"
+
+
+def clear_job_links(fd):
+    for entry in os.listdir(fd):
+        try:
+            target = os.readlink(entry, dir_fd=fd)
+        except OSError:
+            continue
+        if target.startswith(f"{CLOUD_ROOT}/usenet/"):
+            os.unlink(entry, dir_fd=fd)
+
+
+def job_links(job, paths=None):
+    """Create or clean one staging directory, never following a directory symlink."""
+    folder = job_folder(job)
+    if folder.parent != LINK_ROOT / job["category"]:
+        raise ValueError("invalid Usenet staging folder")
+    with staging_category(job["category"]) as parent:
+        if not paths:
+            with open_directory(folder.name, parent=parent) as fd:
+                clear_job_links(fd)
+            remove_empty_directory(folder.name, parent)
+            return
+        os.mkdir(folder.name, dir_fd=parent)
+        try:
+            with open_directory(folder.name, parent=parent) as fd:
+                try:
+                    for link, target in link_targets(paths).items():
+                        os.symlink(target, link, dir_fd=fd)
+                except (OSError, ValueError):
+                    clear_job_links(fd)
+                    raise
+        except (OSError, ValueError):
+            remove_empty_directory(folder.name, parent)
+            raise
+
+
+class Usenet:
+    """Only job metadata survives restart. Neither NZBs nor provider responses do."""
+
+    @classmethod
+    def from_env(cls):
+        if not usenet_enabled():
+            return None
+        try:
+            key = usenet_key()
+        except (OSError, ValueError):
+            log("Usenet unavailable: check the private SAB key and restart the bridge")
+            return None
+        try:
+            LINK_ROOT.mkdir(parents=True, exist_ok=True)
+            for category in USENET_CATEGORIES:
+                with staging_category(category, create=True) as fd:
+                    if not os.access(".", os.R_OK | os.W_OK | os.X_OK, dir_fd=fd):
+                        raise OSError
+        except OSError:
+            log("Usenet unavailable: check category folders and restart the bridge")
+            return None
+        try:
+            return cls(key)
+        except (OSError, ValueError, RecursionError):
+            log(
+                "Usenet unavailable: check the private job journal and restart the bridge"
+            )
+            return None
+
+    def __init__(self, key):
+        self.key = key
+        self.lock = threading.Lock()
+        # Flodni admits one probe at a time. Hold at most one more NZB in memory.
+        self.probe = threading.Lock()
+        self.slots = threading.BoundedSemaphore(2)
+        self.uploads = threading.BoundedSemaphore(2)
+        self.path = STATE_DIR / "usenet.json"
+        self.jobs = self.load_jobs()
+        # Detailed rejection messages live only as long as this bridge process.
+        self.rejection_messages = {}
+
+        # Validate the whole journal before writing it or touching staging links.
+        for job in self.jobs.values():
+            if job["status"] == "Queued":
+                job.update(status="Paused", fail_message=USENET_INTERRUPTED)
+            if job["status"] == "Failed" and job["fail_message"] in (
+                USENET_TEMPORARY,
+                USENET_INTERRUPTED,
+            ):
+                # Restore the hold for jobs written by an older bridge.
+                job.update(status="Paused")
+        self.save()
+        for job in self.jobs.values():
+            if job["status"] == "Paused":
+                self.clean_held_staging(job)
+
+    def load_jobs(self):
+        try:
+            raw = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return {}
+        with os.fdopen(raw) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("invalid Usenet job journal")
+            rows = json.load(stream)
+        if not isinstance(rows, dict):
+            raise ValueError("invalid Usenet job journal")  # noqa: TRY004
+        for uid, job in rows.items():
+            if (
+                not isinstance(job, dict)
+                or set(job)
+                != {
+                    "category",
+                    "nzo_id",
+                    "digest",
+                    "name",
+                    "status",
+                    "bytes",
+                    "fail_message",
+                }
+                or job["category"] not in USENET_CATEGORIES
+                or job["nzo_id"] != uid
+                or not re.fullmatch("[a-f0-9]{32}", uid)
+                or not isinstance(job["digest"], str)
+                or not re.fullmatch("[a-f0-9]{64}", job["digest"])
+                or not isinstance(job["name"], str)
+                or not job["name"]
+                or job["name"] != release_title(job["name"] + ".nzb")
+                or job["status"] not in (*USENET_QUEUE_STATES, "Completed", "Failed")
+                or type(job["bytes"]) is not int
+                or job["bytes"] < 0
+                or job["fail_message"]
+                not in (
+                    "",
+                    USENET_TEMPORARY,
+                    USENET_INTERRUPTED,
+                    USENET_REJECTED,
+                )
+            ):
+                raise ValueError("invalid Usenet job journal")
+        return rows
+
+    @staticmethod
+    def clean_held_staging(job):
+        try:
+            job_links(job)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            # Leave the hold in place. Removing it requires successful cleanup.
+            log("Usenet held job staging cleanup unavailable")
+
+    def save(self):
+        save_journal(self.path, self.jobs)
+
+    def add(self, category, filename, data):
+        digest = hashlib.sha256(data).hexdigest()
+        with self.lock:
+            for job in self.jobs.values():
+                if (
+                    job["status"] != "Failed"
+                    and job["category"] == category
+                    and job["digest"] == digest
+                ):
+                    return job["nzo_id"]
+            if not self.slots.acquire(blocking=False):
+                return None
+            uid = uuid.uuid4().hex
+            try:
+                self.jobs[uid] = {
+                    "nzo_id": uid,
+                    "category": category,
+                    "digest": digest,
+                    "name": release_title(filename),
+                    "status": "Queued",
+                    "bytes": 0,
+                    "fail_message": "",
+                }
+                self.save()
+                threading.Thread(
+                    target=self.file, args=(uid, data), daemon=True
+                ).start()
+            except Exception:
+                self.jobs.pop(uid, None)
+                self.slots.release()
+                raise
+            return uid
+
+    def file(self, uid, data):
+        rejection_message = ""
+        try:
+            try:
+                with self.probe:
+                    with self.lock:
+                        if uid not in self.jobs:
+                            return
+                    paths, size = nzb_files(submit_nzb(data))
+                with self.lock:
+                    job = self.jobs.get(uid)
+                    if job is None:  # removed while the request was in flight
+                        return
+                    job_links(job, paths)
+                    job.update(status="Completed", bytes=size)
+                    try:
+                        self.save()
+                    except OSError:
+                        # Keep a staged job out of completed history if its
+                        # state could not be saved.
+                        job.update(status="Queued", bytes=0)
+                        raise
+                return
+            except UnsupportedNZB as err:
+                status, reason = "Failed", USENET_REJECTED
+                rejection_message = str(err)
+            except Exception:  # noqa: BLE001 - transmit only the fixed hold reason
+                status, reason = "Paused", USENET_TEMPORARY
+            with self.lock:
+                if job := self.jobs.get(uid):
+                    job.update(status=status, bytes=0, fail_message=reason)
+                    if status == "Paused":
+                        self.clean_held_staging(job)
+                        log("Usenet job held: temporary Flodni or staging failure")
+                    self.save()
+                    if rejection_message:
+                        self.rejection_messages[uid] = rejection_message
+        except OSError:
+            log("Usenet job state could not be saved")
+        finally:
+            self.slots.release()
+
+    def poll(self, mode, fields):
+        category = fields.get("category")
+        start, limit = int(fields.get("start", 0)), int(fields.get("limit", 0))
+        if min(start, limit) < 0:
+            raise ValueError
+        with self.lock:
+            slots = []
+            for uid, job in reversed(self.jobs.items()):
+                if category and category != job["category"]:
+                    continue
+                if (mode == "queue") != (job["status"] in USENET_QUEUE_STATES):
+                    continue
+                if mode == "queue":
+                    slots.append(
+                        {
+                            "nzo_id": uid,
+                            "filename": job["name"],
+                            "cat": job["category"],
+                            "status": job["status"],
+                            "mb": 0,
+                            "mbleft": 0,
+                            "timeleft": "0:00:00",
+                        }
+                    )
+                else:
+                    storage = (
+                        str(job_folder(job)) if job["status"] == "Completed" else ""
+                    )
+                    slots.append(
+                        {k: v for k, v in job.items() if k != "digest"}
+                        | {
+                            "storage": storage,
+                            "fail_message": self.rejection_messages.get(
+                                uid, job["fail_message"]
+                            ),
+                        }
+                    )
+            return {
+                mode: {
+                    "paused": False,
+                    "slots": slots[start : start + limit if limit else None],
+                }
+            }
+
+    def remove(self, fields):
+        uid = fields.get("value")
+        with self.lock:
+            job = self.jobs.get(uid)
+            if not job or fields.get("category", job["category"]) != job["category"]:
+                return
+            clean_links = job["status"] == "Paused" or (
+                fields.get("del_files") == "1" and job["status"] == "Completed"
+            )
+            del self.jobs[uid]
+            try:
+                # A failed journal write must leave the completed job readable.
+                self.save()
+            except OSError:
+                self.jobs[uid] = job
+                raise
+            self.rejection_messages.pop(uid, None)
+            if clean_links:
+                # After the durable removal, a cleanup error can leave staging
+                # behind but cannot resurrect a Completed job with no file.
+                self.clean_removed_staging(job)
+
+    @staticmethod
+    def clean_removed_staging(job):
+        try:
+            job_links(job)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            log("Usenet job removed; staging cleanup incomplete")
+
+
+# --- the qBittorrent Web API ----------------------------------------------------------
+
+QBIT_WRITE_ROUTES = {
+    "/api/v2/auth/login",
+    "/api/v2/torrents/add",
+    "/api/v2/torrents/delete",
+}
+
+PREFERENCES = {
+    "save_path": str(LINK_ROOT),
+    # A ratio limit of 0 with "pause" lets Radarr and Sonarr remove a finished
+    # download, which removes only its symlinks.
+    "max_ratio_enabled": True,
+    "max_ratio": 0,
+    "max_ratio_act": 0,
+    "max_seeding_time_enabled": False,
+    "max_seeding_time": -1,
+    "max_inactive_seeding_time_enabled": False,
+    "max_inactive_seeding_time": -1,
+    "queueing_enabled": False,
+    # While a grab is being filed it reports metaDL, which Radarr shows as queued only
+    # when DHT is on. Flodni's own DHT setting is separate.
+    "dht": True,
+}
+
+
+def http_authority(value):
+    """Parse an HTTP host with an optional port, excluding URL components."""
+    if not re.fullmatch(r"(?:[a-zA-Z0-9._-]+|\[[0-9a-fA-F:.]+\])(?::[0-9]+)?", value):
+        return None
+    try:
+        host = urllib.parse.urlsplit("//" + value)
+        port = host.port
+    except ValueError:
+        return None
+    return host.hostname, 80 if port is None else port
+
+
+def torrent_info(t):
+    folder = LINK_ROOT / t["category"]
+    return {
+        "hash": t["hash"],
+        "name": t["name"],
+        "size": t.get("size", 0),
+        "total_size": t.get("size", 0),
+        "progress": t.get("progress", 0),
+        "eta": 0 if t.get("progress") == 1 else 8640000,
+        "state": t["state"],
+        "category": t["category"],
+        "tags": "",
+        "save_path": str(folder),
+        "content_path": t.get("content_path") or str(folder / safe_name(t["name"])),
+        "added_on": t["added_on"],
+        "completion_on": t.get("completion_on", -1),
+        "ratio": 0,
+        "ratio_limit": -2,
+        "seeding_time": 0,
+        "seeding_time_limit": -2,
+        "inactive_seeding_time_limit": -2,
+        "last_activity": t.get("completion_on", t["added_on"]),
+        "dlspeed": 0,
+        "upspeed": 0,
+        "num_seeds": 0,
+        "num_leechs": 0,
+        "message": t.get("message", ""),
+    }
+
+
+class Bridge(BaseHTTPRequestHandler):
+    server_version = "flodni-bridge"
+    store = None
+    password = None
+    sessions: ClassVar[set[str]] = set()
+    usenet = None
+
+    def log_message(self, fmt, *args):
+        pass  # the bridge logs what it files, not every poll
+
+    def reply(self, body, status=200, content_type="text/plain", headers=()):
+        raw = (
+            body
+            if isinstance(body, bytes)
+            else (
+                json.dumps(body).encode()
+                if not isinstance(body, str)
+                else body.encode()
+            )
+        )
+        if not isinstance(body, (str, bytes)):
+            content_type = "application/json"
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def form(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if not 0 <= length <= 16 * 1024 * 1024:
+            raise ValueError("invalid request size")
+        body = self.rfile.read(length) if length else b""
+        if len(body) != length:
+            raise ValueError("incomplete request")
+        return parse_form(self.headers.get("Content-Type", ""), body)
+
+    def authorized(self):
+        cookie = self.headers.get("Cookie", "")
+        sid = dict(p.strip().split("=", 1) for p in cookie.split(";") if "=" in p).get(
+            "SID"
+        )
+        return sid in self.sessions
+
+    def same_origin_write(self):
+        fetch_sites = self.headers.get_all("Sec-Fetch-Site", [])
+        if fetch_sites and fetch_sites not in (["same-origin"], ["none"]):
+            return False
+        origins = self.headers.get_all("Origin", [])
+        if not origins:
+            return True  # Native download clients do not send Origin.
+        hosts = self.headers.get_all("Host", [])
+        if (
+            len(origins) != 1
+            or len(hosts) != 1
+            or not origins[0].lower().startswith("http://")
+        ):
+            return False
+        origin = http_authority(origins[0][len("http://") :])
+        return origin is not None and origin == http_authority(hosts[0])
+
+    def do_GET(self):
+        self.route("GET")
+
+    def do_POST(self):
+        self.route("POST")
+
+    def route(self, method):
+        path = ""
+        try:
+            url = urllib.parse.urlsplit(self.path)
+            query = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+            path = url.path.rstrip("/")
+            if path == "/api":
+                return self.sab(method, query)
+            if path == "/health":
+                return self.reply("ok")
+            if path in QBIT_WRITE_ROUTES:
+                if method != "POST":
+                    return self.reply(
+                        "method not allowed", 405, headers=[("Allow", "POST")]
+                    )
+                if not self.same_origin_write():
+                    return self.reply("Forbidden", 403)
+            fields, files = self.form() if method == "POST" else ({}, [])
+            if path == "/api/v2/auth/login":
+                if secrets.compare_digest(
+                    fields.get("password", "").encode(), self.password.encode()
+                ):
+                    sid = secrets.token_hex(16)
+                    self.sessions.add(sid)
+                    return self.reply(
+                        "Ok.",
+                        headers=[
+                            (
+                                "Set-Cookie",
+                                f"SID={sid}; HttpOnly; path=/; SameSite=Strict",
+                            )
+                        ],
+                    )
+                return self.reply("Fails.")
+            if not path.startswith("/api/v2/"):
+                return self.reply("not found", 404)
+            if not self.authorized():
+                return self.reply("Forbidden", 403)
+            return self.api(path[len("/api/v2/") :], {**query, **fields}, files)
+        except Exception:  # noqa: BLE001 - request failures can contain private text
+            log("Bridge request failed")
+            if path == "/api":
+                return self.reply({"status": False, "error": "bridge failure"}, 500)
+            return self.reply("bridge failure", 500)
+
+    def sab(self, method, fields):
+        backend = self.usenet
+        if not backend:
+            if usenet_enabled():
+                return self.reply({"status": False, "error": "Usenet unavailable"}, 503)
+            return self.reply("not found", 404)
+        if not secrets.compare_digest(
+            fields.get("apikey", "").encode(), backend.key.encode()
+        ):
+            return self.reply("Forbidden", 403)
+        mode = fields.get("mode")
+        admission = (
+            mode == "addfile"
+            and method == "POST"
+            and fields.get("cat") in USENET_CATEGORIES
+        )
+        if (
+            mode in ("version", "get_config", "fullstatus") or admission
+        ) and not usenet_ready():
+            return self.reply({"status": False, "error": "Usenet unavailable"}, 503)
+        if mode == "version":
+            return self.reply({"version": "4.3.0"})
+        if mode == "get_config":
+            return self.reply(
+                {
+                    "config": {
+                        "misc": {
+                            "complete_dir": str(LINK_ROOT),
+                            "history_retention_option": "all",
+                        },
+                        "categories": [
+                            {"name": c, "dir": c} for c in USENET_CATEGORIES
+                        ],
+                        "sorters": [],
+                    }
+                }
+            )
+        if mode == "fullstatus":
+            return self.reply({"status": {"completedir": str(LINK_ROOT)}})
+        try:
+            if mode in ("queue", "history"):
+                if fields.get("name") == "delete":
+                    backend.remove(fields)
+                    return self.reply({"status": True})
+                return self.reply(backend.poll(mode, fields))
+            category = fields.get("cat")
+            if admission:
+                length = int(self.headers.get("Content-Length", 0))
+                if not 0 < length <= NZB_LIMIT + 65536:
+                    return self.reply("invalid size", 413)
+                if not backend.uploads.acquire(blocking=False):
+                    return self.reply("busy", 503)
+                try:
+                    self.connection.settimeout(30)
+                    body = self.rfile.read(length)
+                    if len(body) != length:
+                        raise ValueError
+                    _, files = parse_form(
+                        self.headers.get("Content-Type", ""), body, filenames=True
+                    )
+                    ((name, data, filename),) = files
+                    if name != "name" or not 0 < len(data) <= NZB_LIMIT:
+                        raise ValueError
+                    uid = backend.add(category, filename, data)
+                finally:
+                    backend.uploads.release()
+                if not uid:
+                    return self.reply("busy", 503)
+                return self.reply({"status": True, "nzo_ids": [uid]})
+        except ValueError:
+            pass
+        return self.reply({"status": False, "error": "invalid request"}, 400)
+
+    def api(self, name, fields, files):
+        store = self.store
+        if name == "app/version":
+            return self.reply(APP_VERSION)
+        if name == "app/webapiVersion":
+            return self.reply(WEBAPI_VERSION)
+        if name == "app/preferences":
+            return self.reply(PREFERENCES)
+        if name == "torrents/categories":
+            return self.reply(
+                {c: {"name": c, "savePath": str(LINK_ROOT / c)} for c in CATEGORIES}
+            )
+        if name == "torrents/info":
+            torrents = store.all()
+            if fields.get("category"):
+                torrents = [t for t in torrents if t["category"] == fields["category"]]
+            if fields.get("hashes"):
+                wanted = set(fields["hashes"].lower().split("|"))
+                torrents = [t for t in torrents if t["hash"] in wanted]
+            return self.reply([torrent_info(t) for t in torrents])
+        if name in ("torrents/properties", "torrents/files"):
+            t = store.get(fields.get("hash", "").lower())
+            if not t:
+                return self.reply("Not Found", 404)
+            if name == "torrents/files":
+                return self.reply(
+                    [
+                        {
+                            "index": i,
+                            "name": f["name"],
+                            "size": f["size"],
+                            "progress": 1,
+                            "priority": 1,
+                        }
+                        for i, f in enumerate(t.get("files", []))
+                    ]
+                )
+            info = torrent_info(t)
+            return self.reply(
+                {
+                    "save_path": info["save_path"],
+                    "total_size": info["size"],
+                    "seeding_time": 0,
+                }
+            )
+        if name == "torrents/add":
+            return self.add(fields, files)
+        if name == "torrents/delete":
+            hashes = fields.get("hashes", "").lower()
+            targets = (
+                [t["hash"] for t in store.all()]
+                if hashes == "all"
+                else hashes.split("|")
+            )
+            for h in filter(None, targets):
+                store.remove(h, delete_files=fields.get("deleteFiles") == "true")
+            return self.reply("")
+        if name in (
+            "torrents/createCategory",
+            "torrents/setCategory",
+            "torrents/setShareLimits",
+            "torrents/topPrio",
+            "torrents/bottomPrio",
+            "torrents/setForceStart",
+            "torrents/start",
+            "torrents/stop",
+            "torrents/resume",
+            "torrents/pause",
+        ):
+            return self.reply("")  # nothing to schedule: the bridge never downloads
+        return self.reply("Not Found", 404)
+
+    def add(self, fields, files):
+        category = fields.get("category", "")
+        if category not in CATEGORIES:
+            log("Torrent refused: unknown category")
+            return self.reply("Fails.")
+        grabs = []
+        try:
+            for _, data in files:
+                info_hash, name, _ = torrent_identity(data)
+                grabs.append((info_hash, name, data, None))
+            for url in filter(None, fields.get("urls", "").splitlines()):
+                # Radarr and Sonarr fetch .torrent links themselves.
+                if not url.startswith("magnet:"):
+                    raise ValueError("only magnets are accepted as URLs")
+                info_hash, name = magnet_identity(url)
+                grabs.append((info_hash, name or info_hash, None, url))
+        except ValueError:
+            log("Torrent refused: invalid torrent or magnet")
+            return self.reply("Fails.")
+        if not grabs:
+            return self.reply("Fails.")
+        for info_hash, name, data, magnet in grabs:
+            job = self.store.claim(info_hash, name, category)
+            if job is None:
+                continue  # already filed or filing
+            try:
+                threading.Thread(
+                    target=file_torrent,
+                    args=(self.store, job, data, magnet),
+                    daemon=True,
+                ).start()
+            except RuntimeError:
+                fail_torrent(self.store, job, "filing worker unavailable")
+                return self.reply("Fails.")
+        return self.reply("Ok.")
+
+
+class BridgeServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        log("Bridge connection failed")
+
+
+def main(args):
+    if args == ["--version"]:
+        try:
+            print(Path(__file__).with_name("VERSION").read_text().strip())
+        except OSError:
+            sys.exit("Bridge VERSION unavailable")
+        return
+    usage = "flodni-bridge [--version | --check-usenet [--require-archive-key]]"
+    if args in (["-h"], ["--help"]):
+        print(usage)
+        return
+    if args in (["--check-usenet"], ["--check-usenet", "--require-archive-key"]):
+        if not check_running_usenet(require_archive_key=len(args) == 2):
+            sys.exit("Running Usenet bridge or Flodni capability unavailable")
+        return
+    if args:
+        sys.exit(f"Usage: {usage}")
+    try:
+        LINK_ROOT.mkdir(parents=True, exist_ok=True)
+        # Arr health checks expect category folders before the first grab.
+        for category in CATEGORIES:
+            with staging_category(category, create=True):
+                pass
+    except OSError:
+        sys.exit("Bridge staging unavailable")
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        Bridge.store = Store(STATE_DIR / "torrents.json")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        sys.exit("Bridge torrent state unavailable")
+    Bridge.usenet = Usenet.from_env()
+    try:
+        Bridge.password = (KEY_DIR / "cloud-bridge-password").read_text().strip()
+    except (OSError, ValueError):
+        sys.exit("Bridge password unavailable")
+    if not Bridge.password:
+        sys.exit("Empty bridge password file")
+    try:
+        server = BridgeServer(("0.0.0.0", PORT), Bridge)
+    except (OSError, OverflowError):
+        sys.exit("Bridge listener unavailable")
+    log(f"Bridge listening on port {PORT}")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

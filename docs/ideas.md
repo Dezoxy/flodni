@@ -21,11 +21,10 @@ automation. The proposals below describe what to measure and build next.
 
 #### Prove the whole path first
 
-1. Run isolated Docker tests with real Sonarr and Radarr instances, a
-   download bridge, Flodni and a FUSE mount. Feed synthetic Newznab and
-   Torznab responses and a local TLS news server. Keep real accounts out
-   of CI. Exercise both movie and episode imports, completed-job cleanup,
-   duplicate submissions, interrupted jobs and cold restarts.
+1. Combine the two [bridge test suites](../bridge/TESTING.md) in one
+   deployment where Sonarr and Radarr read from the real FUSE mount.
+   The separate suites already test imports against a simulated daemon
+   and mounted reads with simulated clients. Keep real accounts out of CI.
 2. Compare bytes at the beginning, middle, end and across volume boundaries
    for direct and clear or encrypted RAR4 and RAR5 fixtures in the mounted
    workflow. Test missing and corrupt middle

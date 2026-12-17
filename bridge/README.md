@@ -1,0 +1,227 @@
+# Flodni Bridge
+
+Flodni Bridge lets Sonarr and Radarr submit torrents and optional NZBs
+to [Flodni](../README.md). It implements the download client operations
+these applications use. The bridge stages symlinks after admission.
+The media server reads the linked files through Flodni's FUSE mount.
+An existing library link continues to work while the bridge is offline.
+
+**Status** — The `2026.12.0` source candidate has been tested with
+isolated services. Qualify production paths, permissions and saved jobs
+before migration. The bridge and import helper use the repository's
+[GPL-3.0 license](../LICENSE.md).
+
+## Build and test
+
+From the repository root, use Python 3.15 or the container image.
+The application and unit tests use the Python standard library. The
+import helper also needs a POSIX shell and standard file utilities.
+
+```sh
+python3 -m unittest discover -s bridge/tests
+docker build -t flodni-bridge:dev bridge/
+docker run --rm --network none flodni-bridge:dev --version
+```
+
+The tests use temporary directories, synthetic metadata and loopback
+servers. They need no indexer, swarm, news account or application key.
+When the Go sources are present, the contract test also checks the
+bridge's allowlist against the rejection codes declared by Flodni.
+See [Testing](TESTING.md) for the separate coverage thresholds, isolated
+application imports, mounted reads and recovery checks.
+
+## Connect the services
+
+Use a private network shared with Flodni and the media applications.
+The bridge listens on HTTP port 8080. Keep it off the public internet.
+Use it for service-to-service traffic only. Keep browser access disabled.
+It needs no FUSE device, privileged container or news credentials.
+Run with a read-only root filesystem, all Linux capabilities dropped
+and `no-new-privileges` enabled. Set container memory and process
+limits after measuring peak usage with the intended upload sizes.
+
+1. Run Flodni with a dedicated [scoped token](../README.md) granting
+   `library` and `upload`. The latter handles large torrent uploads.
+2. Give the bridge a private, persistent `/state` directory and a separate
+   writable staging directory at `/media/cloud-downloads`. The image
+   runs as UID and GID 65534 by default. Choose permissions that let
+   the applications traverse staging and the bridge write there. A
+   shared non-root UID for the bridge and importers also allows torrent
+   moves from the bridge's staging folders.
+3. Mount staging at that same absolute path in Sonarr and Radarr. Mount
+   Flodni's virtual filesystem at `/cloud/virtual` in the applications
+   and player. Absolute symlinks must resolve in each container.
+4. Install [cloud-import](cloud-import) as an executable import script
+   inside each media application. It is also available in the bridge
+   image at `/usr/local/bin/cloud-import`. Configure the application to
+   run its own copy. The script recreates Usenet links on import from
+   read-only staging. A torrent move needs write access to its staging
+   folder. Ordinary files defer to the application's transfer logic.
+5. Mount secrets as read-only files. Configure a download client for
+   each enabled protocol using the bridge service name and port.
+   Use the application's connection test before enabling searches.
+
+| Client type | Sonarr category | Radarr category | Credential |
+|---|---|---|---|
+| qBittorrent | `sonarr-cloud` | `radarr-cloud` | Bridge password |
+| SABnzbd | `sonarr-usenet` | `radarr-usenet` | Separate SAB API key |
+
+### Example container
+
+This torrent-only example assumes an existing private Docker network
+and three absolute host paths in the shell environment. Prepare the
+directories and permissions first. Only the bridge should have write
+access to its state. Keep the directory of bridge secrets outside the
+checkout and give it only the files listed below.
+
+```sh
+docker run --name flodni-bridge --network "$MEDIA_NETWORK" \
+  --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+  --mount "type=bind,src=$BRIDGE_STATE,dst=/state" \
+  --mount "type=bind,src=$BRIDGE_STAGE,dst=/media/cloud-downloads" \
+  --mount "type=bind,src=$BRIDGE_SECRETS,dst=/run/secrets,readonly" \
+  flodni-bridge:dev
+```
+
+For NZBs, add the Usenet environment settings below before the image
+name. See the [reader guide](../docs/deploy/usenet.md) for the matching
+Flodni settings. The provider login and archive key stay in Flodni.
+
+### Secret files
+
+The default directory is `/run/secrets`. Never put keys in an image,
+example file or request log.
+
+| Filename | Purpose |
+|---|---|
+| `cloud-bridge-password` | Nonempty qBittorrent login password required at startup, even for an NZB-only setup. |
+| `sonarr-key`, `radarr-key` | Respective application API keys for torrent grab history and metadata. |
+| `flodni-token` | Dedicated Flodni bearer token. Required for Usenet. |
+| `cloud-bridge-usenet-key` | Separate 32-character hexadecimal API key for the optional SAB listener. |
+
+### Environment
+
+| Setting | Default or requirement |
+|---|---|
+| `FLODNI_URL`, `GOSTORM_URL` | `http://flodni:9080` and `http://flodni:8090` |
+| `SONARR_URL`, `RADARR_URL` | `http://sonarr:8989` and `http://radarr:7878` |
+| `PORT` | `8080` |
+| `STATE_DIR`, `KEY_DIR` | `/state` and `/run/secrets` |
+| `FLODNI_TOKEN_FILE` | `/run/secrets/flodni-token`, independent of `KEY_DIR` |
+| `LINK_ROOT`, `CLOUD_ROOT` | `/media/cloud-downloads` and `/cloud/virtual`. Set the same values in the importer's environment if you override them. |
+| `BRIDGE_PUBLIC_TRACKERS` | Empty. Optional newline-separated public UDP tracker URLs. |
+| `FLODNI_USENET_ENABLED` | Set to `1` to enable SAB file uploads. |
+| `FLODNI_USENET_CONNECTIONS` | When enabled, match the reader's connection count. |
+| `FLODNI_USENET_CATALOG_QUOTA_BYTES` | When enabled, match the reader's catalog limit in bytes. |
+| `FLODNI_USENET_ARCHIVE_KEY_REQUIRED` | Set to `1` to require an available archive key and no locked releases. |
+
+### Privacy and admission
+
+Use POST for qBittorrent login, add and delete. Send the password in the
+login form. A query parameter cannot log in. Native clients can omit
+`Origin`. When present, it must match the bridge's HTTP host and port.
+Requests marked as coming from another origin on the same site or a
+different site are refused. The session cookie uses `HttpOnly` and
+`SameSite=Strict`.
+
+The bridge connects directly to its configured services and ignores
+proxy environment variables. Make sure those addresses are reachable
+from its private network.
+
+Submit the original torrent file for private releases. A bare magnet
+cannot establish privacy before the engine obtains metadata. The
+bridge adds no trackers to magnets and performs no seeder check on them.
+It only uses the configured extra trackers when the torrent file has
+an explicit integer `private=0`. A missing flag leaves those trackers
+unused. When configured trackers respond, the bridge refuses a public
+grab if the highest reported seeder count is below five. No response
+leaves the count unknown and permits admission. Flodni's own peer
+discovery policy remains separate.
+
+For Sonarr, a combined video in an uploaded v1 torrent can have a
+staging name such as `S01E01E02` even when Flodni's mounted filename
+contains only `S01E01`. The bridge adds consecutive episode markers
+only when the source matches the returned season, first episode and
+byte size unambiguously, and the mounted name matches the torrent.
+The link still points to the exact file Flodni returned. Bare magnets,
+ambiguous matches and unsupported naming patterns keep the mounted
+name. Check Sonarr's episode associations before assuming a complete
+season upgrade in those cases.
+
+Sonarr can record a season grab one episode at a time. If the bridge
+initially sees a single episode, it waits three seconds and reads the
+history once more when the polling deadline allows. This also delays
+single-episode torrent grabs. An empty result or temporary connection
+failure on that second read leaves the first result in use. A partial
+history can still look like a single episode if Sonarr takes longer
+to finish recording the grab.
+
+SAB accepts NZB file uploads up to 16 MiB. Flodni checks the layout,
+decoded byte boundaries and selected articles. A terminal refusal
+shows a fixed message and an allowlisted
+[rejection reason](../docs/deploy/usenet.md#rejection-reason-header).
+A missing or unexpected header yields a status-specific fallback.
+Only `article_missing` indicates a confirmed provider miss. A gap in
+the NZB declaration alone says nothing about provider availability.
+
+## Operate and recover
+
+- `GET /health` checks the HTTP listener. Run `--check-usenet` inside
+  the running bridge container to test authenticated SAB readiness.
+  Add `--require-archive-key` for the encrypted archive gate.
+- Run one bridge instance per state directory. Protect `torrents.json`,
+  `usenet.json` and staging as private metadata. The Usenet journal
+  stores job metadata and a digest. It does not retain NZB bodies.
+- Each new torrent job gets its own directory, even when two release
+  titles are identical. Use the completed job's `content_path` instead
+  of constructing a path from the title. Existing journal paths remain
+  valid. Removing one job leaves a shared legacy folder in place while
+  another job references it.
+- Detailed NZB refusal messages live in memory until removal or restart.
+  The journal retains the generic failure so an older reader can reopen
+  it. The rejection log includes the status and fixed code.
+- A temporary failure or interrupted NZB admission leaves a paused job.
+  Diagnose the cause before explicitly removing and resubmitting it.
+  Retrying the identical upload while held returns its existing job ID.
+- Before upgrading, drain active jobs and back up state and staging
+  together, preserving symlinks. Keep the previous image digest and
+  configuration. Stop the old instance before starting its replacement.
+  Verify client connections, history and existing library links. If a
+  rollback needs a snapshot, reconcile jobs added since that snapshot
+  before restoring. Never run two writers against the same journals.
+- Unlike a paused NZB, an interrupted torrent job reports an error on
+  restart. Check the library before retrying a submission. A previous
+  admission may have completed even if the bridge lost its response.
+
+## Versions and compatibility
+
+The bridge reports its own [build version](VERSION) with `--version`.
+The versions advertised by its qBittorrent and SABnzbd endpoints
+describe protocol compatibility and stay independent of that build.
+
+| Bridge | Counterpart | Coverage |
+|---|---|---|
+| 2026.12.0 source candidate | Flodni v2026.12.26 source | Real daemon, private local seeder, TLS news fixture, FUSE reads, rejection codes and restart. |
+| 2026.12.0 source candidate | Sonarr 4.0.20.3014 and 4.0.19.2979 | Multi-episode NZB import, torrent season upgrade, rejected replacement and cleanup. |
+| 2026.12.0 source candidate | Radarr 7.0.3.10918 and 6.1.1.10360 | Torrent import, NZB upgrade, rejected replacement and cleanup. |
+
+The application tests use simulated Flodni responses and generated
+videos. The separate mounted-read suite uses simulated client requests
+and a real Flodni daemon. See the [test matrix](TESTING.md).
+
+Bridge releases use `bridge-vYYYY.M.N` tags and the separate
+`ghcr.io/dezoxy/flodni-bridge` image. Pin a qualified image by digest.
+Matching the core's calendar version is unnecessary. See
+[ADR 21](../docs/architecture/decisions/0021-separate-bridge.md)
+for the process and release boundaries.
+
+Before enabling releases, protect the `bridge-v*` tag pattern and
+restrict the `bridge-release` environment to those tags with maintainer
+approval. Only then set the repository variable `BRIDGE_RELEASE_ENABLED`
+to `true`. The [release workflow](../.github/workflows/bridge.yml)
+requires an annotated tag on a commit reachable from `main`. Its numeric
+part must match `VERSION`. Include a `Breaking:` line in the tag message.
+The workflow tests both Linux architectures and checks provenance before
+assigning the image tag. A bridge release leaves the latest core release
+in place. Check package visibility and verify an unauthenticated pull
+of the qualified digest before advertising public availability.
