@@ -138,6 +138,24 @@ grab if the highest reported seeder count is below five. No response
 leaves the count unknown and permits admission. Flodni's own peer
 discovery policy remains separate.
 
+For Sonarr, a combined video in an uploaded v1 torrent can have a
+staging name such as `S01E01E02` even when Flodni's mounted filename
+contains only `S01E01`. The bridge adds consecutive episode markers
+only when the source matches the returned season, first episode and
+byte size unambiguously, and the mounted name matches the torrent.
+The link still points to the exact file Flodni returned. Bare magnets,
+ambiguous matches and unsupported naming patterns keep the mounted
+name. Check Sonarr's episode associations before assuming a complete
+season upgrade in those cases.
+
+Sonarr can record a season grab one episode at a time. If the bridge
+initially sees a single episode, it waits three seconds and reads the
+history once more when the polling deadline allows. This also delays
+single-episode torrent grabs. An empty result or temporary connection
+failure on that second read leaves the first result in use. A partial
+history can still look like a single episode if Sonarr takes longer
+to finish recording the grab.
+
 SAB accepts NZB file uploads up to 16 MiB. Flodni checks the layout,
 decoded byte boundaries and selected articles. A terminal refusal
 shows a fixed message and an allowlisted

@@ -49,19 +49,49 @@ def nzb(release):
     return XML.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
-def torrent(release):
-    def bstring(value):
-        return str(len(value)).encode() + b":" + value
+def bstring(value):
+    return str(len(value)).encode() + b":" + value
 
-    info = (
+
+def torrent_info(release):
+    if source := release.get("source_files"):
+        files = b"".join(
+            b"d6:lengthi"
+            + str(size).encode()
+            + b"e4:pathl"
+            + bstring(name.encode())
+            + b"ee"
+            for name, size in source
+        )
+        piece_length = 16384
+        piece_count = (
+            sum(size for _, size in source) + piece_length - 1
+        ) // piece_length
+        return (
+            b"d5:filesl"
+            + files
+            + b"e4:name"
+            + bstring(release["title"].encode())
+            + b"12:piece lengthi16384e6:pieces"
+            + bstring(b"A" * (20 * piece_count))
+            + b"7:privatei1ee"
+        )
+    return (
         b"d6:lengthi104857600e4:name"
         + bstring(release["title"].encode())
         + b"12:piece lengthi16777216e6:pieces140:"
         + b"A" * 140
         + b"7:privatei1ee"
     )
+
+
+def torrent(release):
     return (
-        b"d8:announce" + bstring((ROOT + "/unused").encode()) + b"4:info" + info + b"e"
+        b"d8:announce"
+        + bstring((ROOT + "/unused").encode())
+        + b"4:info"
+        + torrent_info(release)
+        + b"e"
     )
 
 
@@ -214,24 +244,38 @@ class Upstream(BaseHTTPRequestHandler):
         elif self.path == "/api/library/add" and release["protocol"] == "torrent":
             payload = json.loads(read)
             trackers = parse_qs(urlsplit(payload["magnet"]).query).get("tr", [])
+            if payload["torrent_file"] != base64.b64encode(torrent(release)).decode():
+                print("Fixture refused changed torrent metainfo", flush=True)
+                self.send(400)
+                return
+            if trackers != [ROOT + "/unused"]:
+                print("Fixture refused changed torrent trackers", flush=True)
+                self.send(400)
+                return
             if (
-                payload["torrent_file"] != base64.b64encode(torrent(release)).decode()
-                or trackers != [ROOT + "/unused"]
-                or payload.get("type")
+                payload.get("type")
                 != {"sonarr": "tv", "radarr": "movie"}[release["app"]]
             ):
+                print("Fixture refused a mismatched library type", flush=True)
                 self.send(400)
                 return
             if release["app"] == "sonarr" and (
                 payload.get("season") != 1 or "episode" in payload
             ):
+                print(
+                    "Fixture refused inconsistent season pack grab history", flush=True
+                )
                 self.send(400)
                 return
             self.json(
                 200,
                 {
                     "files": [
-                        {"fuse_path": name, "size": size}
+                        {
+                            "fuse_path": name,
+                            "size": size,
+                            **release.get("file_metadata", {}).get(name, {}),
+                        }
                         for name, size in release["files"]
                     ],
                 },

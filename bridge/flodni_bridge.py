@@ -35,6 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import ClassVar
@@ -124,8 +125,8 @@ def bdecode(data, i=0, *, spans=None, depth=0):
     return data[start:end], end
 
 
-def torrent_metadata(data):
-    """Return the identity and the private flag, preserving an absent flag as None."""
+def read_torrent(data):
+    """Return validated metainfo and its identity without re-encoding the info bytes."""
     spans = {}
     top, end = bdecode(data, spans=spans)
     if end != len(data) or not isinstance(top, dict):
@@ -153,7 +154,154 @@ def torrent_metadata(data):
     trackers = [t.decode() for t in dict.fromkeys(tracker_bytes)]
     start, end = spans[b"info"]
     info_hash = hashlib.sha1(data[start:end]).hexdigest()
-    return info_hash, name.decode(errors="replace"), trackers, privacy
+    return info_hash, info, trackers, privacy
+
+
+def torrent_metadata(data):
+    """Return the identity and the private flag, preserving an absent flag as None."""
+    info_hash, info, trackers, privacy = read_torrent(data)
+    return info_hash, info.get(b"name", b"").decode(errors="replace"), trackers, privacy
+
+
+SOURCE_EPISODES = re.compile(
+    r"(?<![a-z0-9])s([0-9]{1,2})e([0-9]{1,3})((?:e[0-9]{1,3})*)(?![a-z0-9])",
+    re.IGNORECASE | re.ASCII,
+)
+# The daemon accepts an optional separator and does not require a leading
+# boundary. A competing daemon marker can change which episode was filed.
+DAEMON_EPISODE_TAG = re.compile(r"[Ss][0-9]+[ ._-]?[Ee][0-9]+")
+OTHER_EPISODE_TOKEN = re.compile(
+    r"(?<![a-z0-9])(?:e[0-9]{1,3}|[0-9]{1,2}x[0-9]{1,3})(?![a-z0-9])",
+    re.IGNORECASE | re.ASCII,
+)
+FUSE_EPISODE = re.compile(
+    r"(?P<stem>.+_S(?P<season>[0-9]{2})E(?P<episode>[0-9]{2,3}))"
+    r"(?P<tail>_(?P<hash>[0-9a-f]{8})\.mkv)"
+)
+
+
+def source_episode_numbers(name):
+    matches = list(SOURCE_EPISODES.finditer(name))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    daemon_tags = list(DAEMON_EPISODE_TAG.finditer(name))
+    if len(daemon_tags) != 1 or daemon_tags[0].span() != (
+        match.start(),
+        match.start(3),
+    ):
+        return None
+    if OTHER_EPISODE_TOKEN.search(name) or re.match(
+        r"[ \t]*[-–—][ \t]*[eE]?[0-9]", name[match.end() :]
+    ):
+        return None
+    first = int(match[2])
+    extra = tuple(int(value) for value in re.findall(r"[0-9]+", match[3]))
+    if first < 1 or any(
+        number != first + offset for offset, number in enumerate(extra, 1)
+    ):
+        return None
+    return int(match[1]), first, extra
+
+
+def torrent_episode_sources(info):
+    # Hybrid torrents can have two independent file manifests. Use the v1
+    # manifest only when it is the sole source of file identity.
+    if b"file tree" in info or b"meta version" in info:
+        return {}, set()
+    files = info.get(b"files")
+    if files is None:
+        name = info.get(b"name", b"")
+        if info.get(b"name.utf-8", name) != name:
+            return {}, set()
+        files = [{b"path": [name], b"length": info.get(b"length")}]
+    elif not isinstance(files, list) or b"length" in info:
+        return {}, set()
+    candidates = {}
+    unknown_sizes = set()
+    for file in files:
+        if not isinstance(file, dict):
+            return {}, set()
+        path = file.get(b"path")
+        size = file.get(b"length")
+        if (
+            type(size) is not int
+            or size < 0
+            or not isinstance(path, list)
+            or not path
+            or file.get(b"path.utf-8", path) != path
+            or any(
+                not isinstance(part, bytes)
+                or part in (b"", b".", b"..")
+                or any(char in part for char in (b"/", b"\\", b"\x00"))
+                for part in path
+            )
+        ):
+            return {}, set()
+        try:
+            name = path[-1].decode()
+        except UnicodeDecodeError:
+            unknown_sizes.add(size)
+            continue
+        if not name.lower().endswith((".mkv", ".mp4", ".avi", ".mov", ".m4v")):
+            continue
+        episode = source_episode_numbers(name)
+        if episode is None:
+            # The daemon can name this file from its immediate directory or
+            # scene number. It could be the same-sized file the daemon filed.
+            unknown_sizes.add(size)
+            continue
+        season, first, extra = episode
+        candidates.setdefault((season, first, size), []).append(extra)
+    return candidates, unknown_sizes
+
+
+def episode_link_name(stub, extra):
+    suffix = "".join(f"E{episode:02d}" for episode in extra)
+    return stub["stem"] + suffix + stub["tail"]
+
+
+def torrent_episode_aliases(info, files, info_hash):
+    candidates, unknown_sizes = torrent_episode_sources(info)
+    if not candidates:
+        return {}
+    paths = [Path(file["fuse_path"]) for file in files]
+    names = {path.name for path in paths}
+    aliases = {}
+    episodes = [(file.get("season"), file.get("episode")) for file in files]
+    counts = Counter(
+        (season, first)
+        for season, first in episodes
+        if type(season) is int and type(first) is int
+    )
+    for path, file, (season, first) in zip(paths, files, episodes, strict=True):
+        size = file.get("size")
+        if (
+            path.parts[:1] != ("tv",)
+            or type(season) is not int
+            or type(first) is not int
+            or type(size) is not int
+            or size <= 0
+            or size in unknown_sizes
+            or counts[(season, first)] != 1
+        ):
+            continue
+        matches = candidates.get((season, first, size), [])
+        if len(matches) != 1 or not matches[0]:
+            continue
+        extra = matches[0]
+        stub = FUSE_EPISODE.fullmatch(path.name)
+        if (
+            not stub
+            or source_episode_numbers(path.name) != (season, first, ())
+            or stub["hash"] != info_hash[:8]
+            or any((season, episode) in counts for episode in extra)
+        ):
+            continue
+        name = episode_link_name(stub, extra)
+        if name not in names and len(os.fsencode(name)) <= 255:
+            aliases[path.name] = name
+    return aliases
 
 
 def torrent_identity(data):
@@ -284,9 +432,11 @@ def request(url, data=None, headers=None, timeout=60, method=None):
         return raw
 
 
-def app_get(app, path):
+def app_get(app, path, *, timeout=60):
     key = (KEY_DIR / f"{app}-key").read_text().strip()
-    return request(APPS[app] + "/api/v3" + path, headers={"X-Api-Key": key})
+    return request(
+        APPS[app] + "/api/v3" + path, headers={"X-Api-Key": key}, timeout=timeout
+    )
 
 
 def multipart_body(fields, file_name, file_data, boundary):
@@ -332,19 +482,51 @@ def parse_form(content_type, body, *, filenames=False):
 # --- what was grabbed -----------------------------------------------------------------
 
 
+def refresh_sonarr_history(path, records, timeout):
+    try:
+        refreshed = (app_get("sonarr", path, timeout=timeout) or {}).get("records", [])
+    except urllib.error.HTTPError as error:
+        error.close()
+        if error.code not in (429, 500, 502, 503, 504):
+            raise
+    except (
+        urllib.error.URLError,
+        ConnectionError,
+        TimeoutError,
+        http.client.IncompleteRead,
+    ):
+        pass
+    else:
+        return refreshed or records
+    log("Sonarr history refresh temporarily unavailable; using the initial grab record")
+    return records
+
+
 def grab_history(app, info_hash):
     """The grab records Radarr or Sonarr wrote for this download, waiting for them."""
     deadline = time.monotonic() + HISTORY_WAIT
     query = urllib.parse.urlencode(
         {"downloadId": info_hash.upper(), "eventType": 1, "pageSize": 250}
     )
+    path = f"/history?{query}"
+    poll_interval = 3
     while True:
-        records = (app_get(app, f"/history?{query}") or {}).get("records", [])
+        records = (app_get(app, path) or {}).get("records", [])
         if records:
+            # Sonarr may write the episode records of a multi-episode grab separately.
+            if (
+                app == "sonarr"
+                and len(records) == 1
+                and time.monotonic() + poll_interval < deadline
+            ):
+                time.sleep(poll_interval)
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    return refresh_sonarr_history(path, records, min(60, remaining))
             return records
         if time.monotonic() > deadline:
             raise LookupError(f"{app} recorded no grab for {info_hash}")
-        time.sleep(3)
+        time.sleep(poll_interval)
 
 
 def library_request(app, info_hash):
@@ -445,18 +627,21 @@ class Store:
             self.persist(info_hash, job)
             return job
 
-    def complete(self, job, files):
+    def complete(self, job, files, aliases=None):
         info_hash = job["hash"]
         paths = [f["fuse_path"] for f in files]
+        aliases = aliases or {}
         entries = [
-            {"name": Path(f["fuse_path"]).name, "size": int(f.get("size") or 0)}
-            for f in files
+            {"name": aliases.get(name, name), "size": int(file.get("size") or 0)}
+            for name, file in zip(
+                (Path(path).name for path in paths), files, strict=True
+            )
         ]
         with self.lock:
             # Row identity distinguishes a re-grab of the same hash.
             if self.torrents.get(info_hash) is not job:
                 return False
-            with stage_torrent(job, paths) as folder:
+            with stage_torrent(job, paths, aliases=aliases) as folder:
                 self.persist(
                     info_hash,
                     {
@@ -566,8 +751,10 @@ def link_targets(fuse_paths):
 
 
 @contextlib.contextmanager
-def stage_torrent(job, paths):
+def stage_torrent(job, paths, *, aliases=None):
     targets = link_targets(paths)
+    if aliases:
+        targets = {aliases.get(name, name): target for name, target in targets.items()}
     title = safe_name(job["name"]).encode()[:200].decode(errors="ignore")
     name = f"{title}.{uuid.uuid4().hex}"
     category = job["category"]
@@ -592,6 +779,33 @@ def stage_torrent(job, paths):
             raise
 
 
+def matches_torrent_link(job, name, relative):
+    path = Path(relative)
+    if path.is_absolute() or ".." in path.parts:
+        return False
+    if path.name == name:
+        return True
+    if (
+        job["category"] != "sonarr-cloud"
+        or path.parts[:1] != ("tv",)
+        or relative != str(path)
+    ):
+        return False
+    stub = FUSE_EPISODE.fullmatch(path.name)
+    if not stub or stub["hash"] != job["hash"][:8]:
+        return False
+    suffix = name.removeprefix(stub["stem"]).removesuffix(stub["tail"])
+    if not re.fullmatch(r"(?:E[0-9]{2,3})+", suffix):
+        return False
+    extra = [int(value) for value in re.findall(r"[0-9]+", suffix)]
+    first = int(stub["episode"])
+    return (
+        first > 0
+        and all(number == first + offset for offset, number in enumerate(extra, 1))
+        and name == episode_link_name(stub, extra)
+    )
+
+
 def unlink_torrent_folder(job, folder):
     """Remove only documented file links in the job's own staging category."""
     category = job["category"]
@@ -610,12 +824,7 @@ def unlink_torrent_folder(job, folder):
                 except OSError:
                     continue
                 relative = target.removeprefix(f"{CLOUD_ROOT}/")
-                if (
-                    relative != target
-                    and Path(relative).name == name
-                    and not Path(relative).is_absolute()
-                    and ".." not in Path(relative).parts
-                ):
+                if relative != target and matches_torrent_link(job, name, relative):
                     os.unlink(name, dir_fd=fd)
         remove_empty_directory(folder.name, parent)
 
@@ -627,8 +836,9 @@ def file_torrent(store, job, torrent, magnet):
         app = CATEGORIES[job["category"]]
         name = job["name"]
         trackers, public = (), False
+        info = None
         if torrent is not None:
-            parsed_hash, _, trackers, privacy = torrent_metadata(torrent)
+            parsed_hash, info, trackers, privacy = read_torrent(torrent)
             if parsed_hash != info_hash:
                 raise ValueError("torrent info hash mismatch")
             # Only an explicit integer 0 authorizes extra tracker contact.
@@ -685,7 +895,12 @@ def file_torrent(store, job, torrent, magnet):
         files = [f for f in (answer or {}).get("files", []) if f.get("fuse_path")]
         if not files:
             raise ValueError("Flodni filed no video file")
-        completed = store.complete(job, files)
+        aliases = (
+            torrent_episode_aliases(info, files, info_hash)
+            if app == "sonarr" and info is not None
+            else None
+        )
+        completed = store.complete(job, files, aliases)
     except urllib.error.HTTPError as err:
         err.close()
         fail_torrent(store, job, f"upstream HTTP {err.code}")

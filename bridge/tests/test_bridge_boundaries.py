@@ -310,16 +310,13 @@ class MetadataBoundaries(LocalBridgeTest):
 
     def test_grab_polling_retries_until_history_or_deadline(self):
         bridge = self.bridge
+        records = [{"episodeId": 2}, {"episodeId": 1}]
         with (
-            patch.object(
-                bridge, "app_get", side_effect=[None, {"records": [{"episodeId": 2}]}]
-            ),
+            patch.object(bridge, "app_get", side_effect=[None, {"records": records}]),
             patch.object(bridge.time, "monotonic", side_effect=[10, 11]),
             patch.object(bridge.time, "sleep") as sleep,
         ):
-            self.assertEqual(
-                bridge.grab_history("sonarr", "a" * 40), [{"episodeId": 2}]
-            )
+            self.assertEqual(bridge.grab_history("sonarr", "a" * 40), records)
             sleep.assert_called_once_with(3)
         with (
             patch.object(bridge, "app_get", return_value={}),
@@ -329,6 +326,120 @@ class MetadataBoundaries(LocalBridgeTest):
             self.assertRaises(LookupError),
         ):
             bridge.grab_history("sonarr", "a" * 40)
+
+    def test_sonarr_history_rechecks_one_row_after_settling(self):
+        bridge = self.bridge
+        first = [{"episodeId": 2}]
+        complete = [{"episodeId": 3}, *first, {"episodeId": 1}]
+        for refreshed in (complete, first, []):
+            with (
+                self.subTest(refreshed=refreshed),
+                patch.object(
+                    bridge,
+                    "app_get",
+                    side_effect=[{"records": first}, {"records": refreshed}],
+                ) as get,
+                patch.object(bridge.time, "monotonic", side_effect=[0, 100, 103]),
+                patch.object(bridge.time, "sleep") as sleep,
+            ):
+                self.assertEqual(
+                    bridge.grab_history("sonarr", "a" * 40), refreshed or first
+                )
+                self.assertEqual(get.call_count, 2)
+                self.assertEqual(get.call_args_list[1].args, get.call_args_list[0].args)
+                self.assertEqual(get.call_args.kwargs, {"timeout": 17})
+                sleep.assert_called_once_with(3)
+
+    def test_single_history_row_does_not_wait_for_radarr_or_past_deadline(self):
+        bridge = self.bridge
+        records = [{"episodeId": 2}]
+        for app, times, delays in (
+            ("radarr", [0], []),
+            ("sonarr", [0, bridge.HISTORY_WAIT - 1], []),
+            ("sonarr", [0, bridge.HISTORY_WAIT - 4, bridge.HISTORY_WAIT], [3]),
+        ):
+            with (
+                self.subTest(app=app, times=times),
+                patch.object(
+                    bridge, "app_get", return_value={"records": records}
+                ) as get,
+                patch.object(bridge.time, "monotonic", side_effect=times),
+                patch.object(bridge.time, "sleep") as sleep,
+            ):
+                self.assertEqual(bridge.grab_history(app, "a" * 40), records)
+                get.assert_called_once()
+                self.assertEqual(
+                    [call.args[0] for call in sleep.call_args_list], delays
+                )
+
+    def test_optional_sonarr_history_refresh_preserves_row_on_transient_failures(self):
+        bridge = self.bridge
+        records = [{"episodeId": 2}]
+        for error in (
+            TimeoutError("synthetic private detail"),
+            urllib.error.URLError("synthetic private detail"),
+            urllib.error.HTTPError(
+                "http://synthetic.invalid",
+                503,
+                "synthetic private detail",
+                None,
+                io.BytesIO(),
+            ),
+            urllib.error.HTTPError(
+                "http://synthetic.invalid",
+                429,
+                "synthetic private detail",
+                None,
+                io.BytesIO(),
+            ),
+        ):
+            bridge.log.reset_mock()
+            with (
+                self.subTest(error=type(error), code=getattr(error, "code", None)),
+                patch.object(
+                    bridge, "app_get", side_effect=[{"records": records}, error]
+                ),
+                patch.object(bridge.time, "monotonic", side_effect=[0, 100, 103]),
+                patch.object(bridge.time, "sleep"),
+            ):
+                self.assertEqual(bridge.grab_history("sonarr", "a" * 40), records)
+                bridge.log.assert_called_once_with(
+                    "Sonarr history refresh temporarily unavailable; using the initial grab record"
+                )
+                if isinstance(error, urllib.error.HTTPError):
+                    self.assertTrue(error.fp.closed)
+
+    def test_sonarr_history_keeps_initial_and_nontransient_errors_visible(self):
+        bridge = self.bridge
+        records = [{"episodeId": 2}]
+        for first, error in (
+            (True, TimeoutError("synthetic private detail")),
+            (False, FileNotFoundError("synthetic missing key")),
+            (
+                False,
+                urllib.error.HTTPError(
+                    "http://synthetic.invalid", 403, "", None, io.BytesIO()
+                ),
+            ),
+            (
+                False,
+                urllib.error.HTTPError(
+                    "http://synthetic.invalid", 501, "", None, io.BytesIO()
+                ),
+            ),
+        ):
+            replies = [error] if first else [{"records": records}, error]
+            with (
+                self.subTest(
+                    first=first, error=type(error), code=getattr(error, "code", None)
+                ),
+                patch.object(bridge, "app_get", side_effect=replies),
+                patch.object(bridge.time, "monotonic", side_effect=[0, 100, 103]),
+                patch.object(bridge.time, "sleep"),
+                self.assertRaises(type(error)),
+            ):
+                bridge.grab_history("sonarr", "a" * 40)
+        bridge.log.assert_not_called()
 
     def test_library_metadata_requires_one_season_and_preserves_episode_identity(self):
         bridge = self.bridge

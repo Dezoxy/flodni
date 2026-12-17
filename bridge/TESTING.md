@@ -61,9 +61,16 @@ python3 bridge/coverage_gate.py "$work/coverage.json"
    Release CI rebuilds a prior annotated bridge tag when available.
    This checks compatibility with the earlier source. Verify the actual
    deployed digest and saved state separately before a migration.
+   The mounted-read rollback case uses a single video. Older builds
+   that require identical link and target names can leave a staging
+   link behind when removing a combined episode job. Check for these
+   jobs before reverting and reconcile staging against both journals.
 
 The Sonarr fixture upgrades a two-episode file with a season pack that
-keeps those episodes together and adds a third episode. During testing,
+keeps those episodes together and adds a third episode. The uploaded
+torrent names both episodes, but the simulated daemon names just the
+first in the mounted path. It returns files in a different order from
+the torrent so a match by position would be wrong. During testing,
 Sonarr declined to split an existing pair into separate files in one
 upgrade. A successful grab alone does not establish that all episodes
 were replaced. Check the episode-to-file associations after import.

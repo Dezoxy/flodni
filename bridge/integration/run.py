@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from xml.etree import ElementTree as XML
 
-from upstream import nzb
+from upstream import nzb, torrent_info
 
 BRIDGE = Path(__file__).resolve().parents[1]
 
@@ -555,7 +555,9 @@ class Harness:
         )
         return output
 
-    def stage_release(self, key, app, protocol, title, names, color, reject=False):
+    def stage_release(
+        self, key, app, protocol, title, names, color, reject=False, episodes=()
+    ):
         fixture = {
             "key": key,
             "app": app,
@@ -571,6 +573,25 @@ class Harness:
         fixture["files"] = []
         if not reject:
             video = self.video(key, color)
+            if episodes:
+                # The engine's sorted file index differs from metainfo order.
+                fixture["source_files"] = [
+                    (name, video.stat().st_size) for name in reversed(names)
+                ]
+                info_hash = hashlib.sha1(torrent_info(fixture)).hexdigest()
+                season_dir = "tv/Synthetic_Series (2020)/Season.01"
+                fixture["file_metadata"] = {}
+                for index, episode in enumerate(episodes, 1):
+                    name = f"Synthetic_Series_S01E{episode:02d}_{info_hash[:8]}.mkv"
+                    path = f"{season_dir}/{name}"
+                    fixture["file_metadata"][path] = {
+                        "path": f"/stubs/{path}",
+                        "season": 1,
+                        "episode": episode,
+                        "file_index": index,
+                    }
+                prefix = season_dir
+                names = [Path(path).name for path in fixture["file_metadata"]]
             for name in names:
                 path = self.media / prefix / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -731,6 +752,7 @@ class Harness:
                 "Synthetic.Series.S01E03.1080p.BluRay-GROUP.mkv",
             ],
             "white",
+            episodes=(1, 3),
         )
         self.verify_import(sonarr, pack, "seriesId=1&seasonNumber=1")
         episodes = sonarr.api("episode?seriesId=1")
