@@ -73,7 +73,7 @@ jobs:
           # renovate: datasource=pypi depName=coverage
           COVERAGE_VERSION: '7.18.0'
           # renovate: datasource=pypi depName=ruff
-          RUFF_VERSION: '0.17.7'
+          RUFF_VERSION: '0.17.8'
         run: |
           docker build --build-arg COVERAGE_VERSION --build-arg RUFF_VERSION -t flodni-bridge-check:ci - <<'DOCKERFILE'
           FROM flodni-bridge:ci
