@@ -4,6 +4,57 @@ What is being worked on, in order. Each step is one pull request, merged only
 when every required check passes. [ideas.md](ideas.md) holds what is not
 planned yet.
 
+## Playback, imports and Bridge
+
+1. **Torrent resume reads.** [PLANNED] Reproduce the gap when the first
+   playback read lands several chunks before or after the saved position but
+   within the jump threshold. Correct the read pump only if reproduced. Test
+   both directions, ignore opening and secondary-reader probes, and preserve
+   the reader budget.
+   [Upstream resume fix](https://github.com/MrRobotoGit/tiramisu/commit/d274cad)
+2. **NZB and RAR failure reasons.** [PLANNED] Refine the existing Flodni core
+   reasons with fixed details that omit input metadata. For `archive_header`,
+   distinguish signature errors, truncation, checksum failures, unsupported
+   flags and volume mismatch. For `nzb_no_supported_video`, distinguish
+   samples only, sidecars only, unknown suffix, and opaque or ambiguous names.
+   Keep parent error codes, HTTP statuses and strict validation. Use
+   synthetic fixtures to verify each detail, rejection before provider access
+   where applicable, and separate reporting for article availability failures.
+3. **Primary video duration warning.** [PLANNED] Warn from Flodni core when
+   already verified bytes show an extremely short primary video stream
+   alongside long audio or a long container duration. Test that the warning
+   needs no extra provider reads, excludes cover art and unknown durations,
+   and preserves admission and byte offsets.
+4. **Movie title conflicts.** [PLANNED] Report confident movie filename and
+   release-title conflicts for Radarr torrents before naming, so that a
+   mismatch is visible before a file is staged. Test clear conflicts and
+   inconclusive cases involving aliases, years and unclear names. Keep raw
+   filenames and titles out of logs.
+   [Upstream filename check](https://github.com/MrRobotoGit/tiramisu/pull/44)
+   and [release-title check](https://github.com/MrRobotoGit/tiramisu/pull/47).
+5. **NZB subject extraction.** [PLANNED] Recognize filenames in additional
+   subject formats when the result is unambiguous. Test supported and
+   ambiguous subjects and preserve name safety, validation and exact offsets.
+6. **Bridge status page.** [PLANNED] Add an optional, authenticated read-only
+   web UI for job stages, import holds and their reasons. Keep it off by
+   default. Confirm import only from matching Sonarr or Radarr history and
+   show it as unknown when that evidence is missing. Test that staging and
+   confirmed import appear separately, unauthenticated requests are denied,
+   secrets stay out of responses and no management actions are exposed.
+7. **Obfuscated file identification.** [PLANNED] Add an opt-in way to identify
+   files with obfuscated names when verified metadata identifies a single
+   file within bounded work and memory. Test that incomplete, ambiguous or
+   inconsistent evidence cannot publish a file.
+8. **Additional stored RAR headers.** [PLANNED] Support another header
+   variant only when a reproducible case demonstrates the need. Require CRC
+   checks, volume continuity, bounded memory and exact seeks across
+   boundaries. Reject corrupt and discontinuous fixtures.
+9. **Incremental library sync.** [PLANNED] Measure the cost of full scans
+   before adding incremental sync. If the measured need warrants it, use a
+   cursor and include removals. Test that applying changes yields the same
+   library as a full refresh and that a stale cursor triggers a full refresh.
+   [Upstream cursor](https://github.com/MrRobotoGit/tiramisu/commit/048afaa)
+
 ## Flodni Bridge
 
 1. **Optional companion.** [IMPLEMENTED] Keep the Sonarr and Radarr
@@ -14,9 +65,8 @@ planned yet.
    failed replacements and cleanup in both applications. Test mounted
    reads, restart and bridge rollback separately. The
    [test matrix](../bridge/TESTING.md) records which services are simulated.
-3. **First release.** [PLANNED] Verify the release on both architectures
-   and record tested versions before publishing a bridge image. Move
-   existing installations only after checking paths and saved jobs.
+3. **First release.** [FINISHED] Published `bridge-v2026.12.0` on 2026-12-17.
+   [Release](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.0).
 
 ## Embedded Usenet
 
@@ -61,10 +111,11 @@ for the trial matrix, source selection, recovery and performance ideas.
    cover ten concurrent playback article requests while maintenance is busy.
    Live viewer capacity and restore remain to be verified. See the
    [operator guide](deploy/usenet.md) for sizing and rollback.
-8. **Lifecycle and coverage.** [DESIGNED] Add reference-aware retirement
-   and per-release diagnostics. Use trial results to prioritize obfuscated
-   names and additional archive layouts. Require seekable ranges,
-   bounded memory and corruption tests before accepting each format.
+8. **Reference-aware retirement.** [DESIGNED] Retire releases only after
+   checking for references. The
+   [Playback, imports and Bridge](#playback-imports-and-bridge) plan schedules
+   per-release diagnostics, NZB subject extraction, obfuscated file
+   identification and additional stored RAR headers.
 
 ## Trim to the streaming core
 
