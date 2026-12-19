@@ -39,6 +39,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import Counter
+from datetime import UTC, date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import ClassVar
@@ -69,7 +70,7 @@ STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
 # Where the symlink folders live, as Radarr and Sonarr see the path too.
 LINK_ROOT = Path(os.environ.get("LINK_ROOT", "/media/cloud-downloads"))
 CLOUD_ROOT = os.environ.get("CLOUD_ROOT", "/cloud/virtual").rstrip("/")
-PORT = int(os.environ.get("PORT", "8080"))
+PORT = os.environ.get("PORT", "8080")
 # Category -> the application that grabs into it.
 CATEGORIES = {"radarr-cloud": "radarr", "sonarr-cloud": "sonarr"}
 USENET_CATEGORIES = ("radarr-usenet", "sonarr-usenet")
@@ -545,7 +546,7 @@ def refresh_sonarr_history(path, records, timeout):
     return records
 
 
-def grab_history(app, info_hash):
+def grab_history(app, info_hash, *, check_current=lambda: None):
     """The grab records Radarr or Sonarr wrote for this download, waiting for them."""
     deadline = time.monotonic() + HISTORY_WAIT
     query = urllib.parse.urlencode(
@@ -554,7 +555,9 @@ def grab_history(app, info_hash):
     path = f"/history?{query}"
     poll_interval = 3
     while True:
+        check_current()
         records = (app_get(app, path) or {}).get("records", [])
+        check_current()
         if records:
             # Sonarr may write the episode records of a multi-episode grab separately.
             if (
@@ -565,6 +568,7 @@ def grab_history(app, info_hash):
                 time.sleep(poll_interval)
                 remaining = deadline - time.monotonic()
                 if remaining > 0:
+                    check_current()
                     return refresh_sonarr_history(path, records, min(60, remaining))
             return records
         if time.monotonic() > deadline:
@@ -648,11 +652,18 @@ def movie_title_conflict(movie, candidate):
     return True
 
 
-def library_request(app, info_hash, *, release_title=None, info=None):
+def library_request(
+    app, info_hash, *, release_title=None, info=None, check_current=lambda: None
+):
     """The Library add fields for what Radarr or Sonarr grabbed with this hash."""
-    records = grab_history(app, info_hash)
+
+    def metadata(path):
+        check_current()
+        return app_get(app, path)
+
+    records = grab_history(app, info_hash, check_current=check_current)
     if app == "radarr":
-        movie = app_get(app, f"/movie/{records[0]['movieId']}")
+        movie = metadata(f"/movie/{records[0]['movieId']}")
         if len(records) == 1:
             filename = torrent_movie_filename(info)
             if movie_title_conflict(movie, filename):
@@ -669,8 +680,8 @@ def library_request(app, info_hash, *, release_title=None, info=None):
         if movie.get("imdbId"):
             fields["imdb"] = movie["imdbId"]
         return fields
-    series = app_get(app, f"/series/{records[0]['seriesId']}")
-    episodes = [app_get(app, f"/episode/{r['episodeId']}") for r in records]
+    series = metadata(f"/series/{records[0]['seriesId']}")
+    episodes = [metadata(f"/episode/{r['episodeId']}") for r in records]
     seasons = {e["seasonNumber"] for e in episodes}
     if len(seasons) != 1:
         raise ValueError(f"grab spans seasons {sorted(seasons)}; file it by hand")
@@ -681,6 +692,274 @@ def library_request(app, info_hash, *, release_title=None, info=None):
     if first_aired:
         fields["first_air_date"] = first_aired
     return fields
+
+
+# --- local daily statistics ----------------------------------------------------------
+
+STATS_FILE = "stats.json"
+STATS_LIMIT = 256 * 1024
+STATS_MAX = (1 << 63) - 1
+STATS_ERRORS = (OSError, ValueError, TypeError, RuntimeError, OverflowError)
+SUBMISSIONS = frozenset(
+    {
+        "posts",
+        "items",
+        "deduplicated_posts",
+        "deduplicated_items",
+        "jobs",
+        "retries",
+        "saturated",
+        "admission_failed",
+        "staged",
+        "interrupted",
+    }
+)
+TORRENT_POLLS = frozenset({"info_polls", "files_polls", "properties_polls"})
+SAB_POLLS = frozenset({"queue_polls", "history_polls"})
+STATS_EVENTS = {
+    **dict.fromkeys(CATEGORIES, SUBMISSIONS | TORRENT_POLLS | {"failed", "oversized"}),
+    **dict.fromkeys(
+        USENET_CATEGORIES,
+        SUBMISSIONS
+        | SAB_POLLS
+        | {"held", "rejected", "busy_uploads", "oversized_uploads"},
+    ),
+    "unknown-cloud": TORRENT_POLLS,
+    "unknown-usenet": SAB_POLLS,
+}
+
+
+def stats_day():
+    return datetime.now(UTC).date()
+
+
+def stats_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError
+    return fields
+
+
+def stats_stamp(info):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+
+
+def valid_counts(category, totals):
+    return (
+        category in STATS_EVENTS
+        and isinstance(totals, dict)
+        and bool(totals)
+        and all(
+            event in STATS_EVENTS[category] and type(n) is int and 0 < n <= STATS_MAX
+            for event, n in totals.items()
+        )
+    )
+
+
+def retained_days(days, today):
+    kept = {}
+    for key, rows in days.items():
+        day = date.fromisoformat(key)
+        if key != day.isoformat() or day > today:
+            raise ValueError
+        if (today - day).days < 30:
+            kept[key] = rows
+    return kept
+
+
+def read_counts(directory):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    for _ in range(3):
+        with os.fdopen(os.open(STATS_FILE, flags, dir_fd=directory), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 0:
+                # A writer replaced the snapshot between open and fstat.
+                continue
+            stamp = stats_stamp(info)
+            raw = stream.read(STATS_LIMIT + 1)
+            break
+    else:
+        raise ValueError
+    if len(raw) > STATS_LIMIT:
+        raise ValueError
+    result = json.loads(raw, object_pairs_hook=stats_fields)
+    if (
+        not isinstance(result, dict)
+        or set(result) != {"version", "days"}
+        or type(result["version"]) is not int
+        or result["version"] != 1
+        or not isinstance(result["days"], dict)
+        or len(result["days"]) > 30
+    ):
+        raise ValueError
+    for rows in result["days"].values():
+        if (
+            not isinstance(rows, dict)
+            or not rows
+            or not all(
+                valid_counts(category, totals) for category, totals in rows.items()
+            )
+        ):
+            raise ValueError
+    return result["days"], stamp
+
+
+def show_counts():
+    # The reader never locks, initializes or repairs the state directory.
+    try:
+        if len(STATE_DIR.parts) > 64:
+            raise ValueError
+        with contextlib.ExitStack() as stack:
+            directory = None
+            for part in STATE_DIR.parts or (".",):
+                if part == "..":
+                    raise ValueError
+                directory = stack.enter_context(open_directory(part, parent=directory))
+            days, _ = read_counts(directory)
+            days = retained_days(days, stats_day())
+    except STATS_ERRORS:
+        print(json.dumps({"status": "degraded"}))
+        sys.exit(2)
+    print(json.dumps({"status": "ok", "version": 1, "days": days}, sort_keys=True))
+
+
+class DailyCounts:
+    """One writer, using the locked directory descriptor for its whole lifetime."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.lock = threading.Lock()
+        self.timer = None
+        self.dirty = False
+        self.degraded = False
+        try:
+            try:
+                days, self.stamp = read_counts(directory)
+            except FileNotFoundError:
+                days, self.stamp = {}, None
+            self.days = retained_days(days, stats_day())
+            if self.stamp is None or len(self.days) != len(days):
+                self.save()
+        except STATS_ERRORS:
+            self.degrade()
+
+    def degrade(self):
+        # A stale snapshot is preferable to replacing unrecognized state.
+        self.degraded = True
+        with contextlib.suppress(OSError, ValueError):
+            log("Bridge statistics degraded")
+
+    def save(self):
+        temporary = ".stats-" + secrets.token_hex(16)
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+        fd = os.open(temporary, flags, 0o600, dir_fd=self.directory)
+        try:
+            with os.fdopen(fd, "w") as stream:
+                json.dump({"version": 1, "days": self.days}, stream)
+            current = None
+            with contextlib.suppress(FileNotFoundError):
+                current = stats_stamp(
+                    os.stat(STATS_FILE, dir_fd=self.directory, follow_symlinks=False)
+                )
+            if current != self.stamp:
+                raise ValueError
+            os.replace(
+                temporary,
+                STATS_FILE,
+                src_dir_fd=self.directory,
+                dst_dir_fd=self.directory,
+            )
+            self.stamp = stats_stamp(
+                os.stat(STATS_FILE, dir_fd=self.directory, follow_symlinks=False)
+            )
+            self.dirty = False
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=self.directory)
+
+    def flush_polls(self):
+        with self.lock:
+            self.timer = None
+            if self.dirty and not self.degraded:
+                try:
+                    self.days = retained_days(self.days, stats_day())
+                    self.save()
+                except STATS_ERRORS:
+                    self.degrade()
+
+    def record(self, category, *, poll=False, **changes):
+        with self.lock:
+            if self.degraded:
+                return
+            try:
+                if not valid_counts(category, changes):
+                    raise ValueError
+                today = stats_day()
+                self.days = retained_days(self.days, today)
+                rows = self.days.setdefault(today.isoformat(), {})
+                totals = Counter(rows.get(category, {}))
+                totals.update(changes)
+                if not valid_counts(category, totals):
+                    raise ValueError
+                rows[category] = totals
+                if not poll:
+                    self.save()
+                else:
+                    self.dirty = True
+                    if self.timer is None:
+                        self.timer = threading.Timer(30, self.flush_polls)
+                        self.timer.daemon = True
+                        self.timer.start()
+            except STATS_ERRORS:
+                self.degrade()
+
+
+def count(category, **changes):
+    """Add positive stage deltas together, outside the job locks."""
+    if Bridge.counts is not None:
+        Bridge.counts.record(category, **changes)
+
+
+class JournalOutcomes:
+    """Track only terminal rows whose first journal write failed."""
+
+    def __init__(self):
+        self.pending = {}
+        self.saved = Counter()
+
+    def committed(self, rows):
+        for key, (job, stage) in self.pending.items():
+            if rows.get(key) is job:
+                self.saved[job["category"], stage] += 1
+        self.pending.clear()
+
+    @contextlib.contextmanager
+    def updating(self, lock):
+        with lock:
+            yield
+            if not self.saved:
+                return
+            saved, self.saved = self.saved, Counter()
+        for (category, stage), n in saved.items():
+            count(category, **{stage: n})
+
+
+@contextlib.contextmanager
+def submission(category, items):
+    # Collect under the job lock and persist only after releasing it.
+    delta = Counter(posts=1, items=items)
+    try:
+        yield delta
+    except TorrentBatchTooLarge:
+        delta["oversized"] += 1
+        raise
+    except (OSError, RuntimeError):
+        delta["admission_failed"] += 1
+        raise
+    finally:
+        count(category, **+delta)
 
 
 # --- torrent state --------------------------------------------------------------------
@@ -699,6 +978,10 @@ def save_journal(path, rows, *, indent=None):
             temporary.unlink(missing_ok=True)
 
 
+class FilingCancelled(Exception):
+    """The original job was removed, possibly followed by a re-grab."""
+
+
 class TorrentBatchTooLarge(ValueError):
     """The new hashes cannot fit even when all workers are idle."""
 
@@ -710,6 +993,7 @@ class Store:
         self.path = path
         self.lock = threading.Lock()
         self.torrents = {}
+        self.outcomes = JournalOutcomes()
         self.pending = {}
         self.running = set()
         self.workers = 0
@@ -722,16 +1006,21 @@ class Store:
             for h, t in self.torrents.items()
             if t.get("hash") == h and t.get("category") in CATEGORIES
         }
+        interrupted = Counter()
         for t in self.torrents.values():
             if t["state"] == "metaDL":  # a filing cut short by a restart
+                interrupted[t["category"]] += 1
                 t["state"], t["message"] = (
                     "error",
                     "interrupted by a restart; grab it again",
                 )
         self.save()
+        for category, n in interrupted.items():
+            count(category, interrupted=n)
 
     def save(self):
         save_journal(self.path, self.torrents, indent=1)
+        self.outcomes.committed(self.torrents)
 
     def commit(self, rows):
         """Replace the journal under the lock, restoring the old rows on failure."""
@@ -766,8 +1055,12 @@ class Store:
 
     def claim(self, grabs, category):
         """Reserve a whole request or leave the journal and queue untouched."""
-        with self.lock:
+        with (
+            submission(category, len(grabs)) as delta,
+            self.outcomes.updating(self.lock),
+        ):
             batch = {}
+            retries = 0
             outstanding = len(self.running) + len(self.pending)
             for info_hash, name, data, magnet in grabs:
                 existing = self.torrents.get(info_hash)
@@ -775,14 +1068,22 @@ class Store:
                     continue
                 if len(batch) >= FILING_CAPACITY:
                     raise TorrentBatchTooLarge
+                if (
+                    existing
+                    and existing["category"] == category
+                    and info_hash not in self.outcomes.pending
+                ):
+                    retries += 1
                 batch[info_hash] = (
                     self.new_job(info_hash, name, category),
                     data,
                     magnet,
                 )
             if not batch:
+                delta.update(deduplicated_posts=1, deduplicated_items=len(grabs))
                 return True
             if outstanding + len(batch) > FILING_CAPACITY:
+                delta["saturated"] += 1
                 log("Torrent filing capacity exhausted")
                 return False
 
@@ -793,11 +1094,17 @@ class Store:
                 try:
                     threading.Thread(target=self.drain, args=(), daemon=True).start()
                 except RuntimeError:
+                    delta["admission_failed"] += 1
                     log("Torrent filing worker unavailable")
                     return False
                 self.workers += 1
             self.commit(self.torrents | {h: item[0] for h, item in batch.items()})
             self.pending.update(batch)
+            delta.update(
+                jobs=len(batch),
+                retries=retries,
+                deduplicated_items=len(grabs) - len(batch),
+            )
             return True
 
     def drain(self):
@@ -831,7 +1138,7 @@ class Store:
                 (Path(path).name for path in paths), files, strict=True
             )
         ]
-        with self.lock:
+        with self.outcomes.updating(self.lock):
             # Row identity distinguishes a re-grab of the same hash.
             if self.torrents.get(info_hash) is not job:
                 return False
@@ -849,11 +1156,12 @@ class Store:
                         "message": "",
                     },
                 )
-            return True
+        count(job["category"], staged=1)
+        return True
 
     def fail(self, job, reason):
         info_hash = job["hash"]
-        with self.lock:
+        with self.outcomes.updating(self.lock):
             if self.torrents.get(info_hash) is not job:
                 return False
             failed = {**job, "state": "error", "message": reason}
@@ -863,8 +1171,16 @@ class Store:
                 # The worker is finished. Allow a new claim even if the journal
                 # still has to recover this interrupted grab on restart.
                 self.torrents[info_hash] = failed
+                self.outcomes.pending[info_hash] = failed, "failed"
                 raise
-            return True
+        count(job["category"], failed=1)
+        return True
+
+    def require_current(self, job):
+        # A re-grab can match every field of a removed row, including its hash.
+        with self.lock:
+            if self.torrents.get(job["hash"]) is not job:
+                raise FilingCancelled
 
     def get(self, info_hash):
         with self.lock:
@@ -876,7 +1192,7 @@ class Store:
             return [dict(t) for t in self.torrents.values()]
 
     def remove(self, info_hash, *, delete_files=False):
-        with self.lock:
+        with self.outcomes.updating(self.lock):
             job = self.torrents.get(info_hash)
             if job is None:
                 return
@@ -1049,7 +1365,13 @@ def file_torrent(store, job, torrent, magnet):
             "hash": info_hash,
             "release_title": name,
             "metadata_wait": PUBLIC_METADATA_WAIT if public else METADATA_WAIT,
-            **library_request(app, info_hash, release_title=name, info=info),
+            **library_request(
+                app,
+                info_hash,
+                release_title=name,
+                info=info,
+                check_current=lambda: store.require_current(job),
+            ),
         }
         if torrent is not None:
             payload["magnet"] = own_trackers_magnet(info_hash, trackers, name)
@@ -1065,6 +1387,7 @@ def file_torrent(store, job, torrent, magnet):
                     torrent,
                     boundary,
                 )
+                store.require_current(job)
                 uploaded = request(
                     GOSTORM_URL + "/torrent/upload",
                     body,
@@ -1084,6 +1407,7 @@ def file_torrent(store, job, torrent, magnet):
                 del payload["torrent_file"]
         else:
             payload["magnet"] = magnet
+        store.require_current(job)
         answer = request(
             FLODNI_URL + "/api/library/add", payload, flodni_auth(), timeout=330
         )
@@ -1096,6 +1420,8 @@ def file_torrent(store, job, torrent, magnet):
             else None
         )
         completed = store.complete(job, files, aliases)
+    except FilingCancelled:
+        return
     except urllib.error.HTTPError as err:
         err.close()
         fail_torrent(store, job, f"upstream HTTP {err.code}")
@@ -1262,6 +1588,13 @@ def usenet_key():
     return key
 
 
+def bridge_port():
+    port = int(PORT)
+    if not 0 <= port <= 65535:
+        raise ValueError
+    return port
+
+
 def check_running_usenet(*, require_archive_key=False):
     """Exercise the authenticated live SAB listener and its reader gate."""
     if not usenet_enabled():
@@ -1271,7 +1604,7 @@ def check_running_usenet(*, require_archive_key=False):
     try:
         query = urllib.parse.urlencode({"mode": "version", "apikey": usenet_key()})
         with contextlib.closing(
-            http.client.HTTPConnection("127.0.0.1", PORT, timeout=8)
+            http.client.HTTPConnection("127.0.0.1", bridge_port(), timeout=8)
         ) as conn:
             conn.request("GET", "/api?" + query)
             with conn.getresponse() as reply:
@@ -1444,12 +1777,15 @@ class Usenet:
         self.uploads = threading.BoundedSemaphore(2)
         self.path = STATE_DIR / "usenet.json"
         self.jobs = self.load_jobs()
+        self.outcomes = JournalOutcomes()
         # Detailed rejection messages live only as long as this bridge process.
         self.rejection_messages = {}
 
         # Validate the whole journal before writing it or touching staging links.
+        interrupted = Counter()
         for job in self.jobs.values():
             if job["status"] == "Queued":
+                interrupted[job["category"]] += 1
                 job.update(status="Paused", fail_message=USENET_INTERRUPTED)
             if job["status"] == "Failed" and job["fail_message"] in (
                 USENET_TEMPORARY,
@@ -1458,6 +1794,8 @@ class Usenet:
                 # Restore the hold for jobs written by an older bridge.
                 job.update(status="Paused")
         self.save()
+        for category, n in interrupted.items():
+            count(category, interrupted=n)
         for job in self.jobs.values():
             if job["status"] == "Paused":
                 self.clean_held_staging(job)
@@ -1524,19 +1862,32 @@ class Usenet:
 
     def save(self):
         save_journal(self.path, self.jobs)
+        self.outcomes.committed(self.jobs)
 
     def add(self, category, filename, data):
         digest = hashlib.sha256(data).hexdigest()
-        with self.lock:
+        with submission(category, 1) as delta, self.outcomes.updating(self.lock):
+            retry = False
             for job in self.jobs.values():
-                if (
-                    job["status"] != "Failed"
-                    and job["category"] == category
-                    and job["digest"] == digest
-                ):
+                if job["category"] != category or job["digest"] != digest:
+                    continue
+                if job["status"] != "Failed":
+                    delta.update(deduplicated_posts=1, deduplicated_items=1)
                     return job["nzo_id"]
+                retry = retry or job["nzo_id"] not in self.outcomes.pending
             if not self.slots.acquire(blocking=False):
+                delta["saturated"] += 1
                 return None
+            # Start before publishing. Until the journal commits, add owns
+            # the slot and the worker cannot submit or release it.
+            committed = False
+
+            def file_if_committed(uid, data):
+                with self.lock:
+                    if not committed:
+                        return
+                self.file(uid, data)
+
             uid = uuid.uuid4().hex
             try:
                 self.jobs[uid] = {
@@ -1548,14 +1899,16 @@ class Usenet:
                     "bytes": 0,
                     "fail_message": "",
                 }
-                self.save()
                 threading.Thread(
-                    target=self.file, args=(uid, data), daemon=True
+                    target=file_if_committed, args=(uid, data), daemon=True
                 ).start()
+                self.save()
             except Exception:
                 self.jobs.pop(uid, None)
                 self.slots.release()
                 raise
+            committed = True
+            delta.update(jobs=1, retries=int(retry))
             return uid
 
     def file(self, uid, data):
@@ -1567,7 +1920,7 @@ class Usenet:
                         if uid not in self.jobs:
                             return
                     paths, size = nzb_files(submit_nzb(data))
-                with self.lock:
+                with self.outcomes.updating(self.lock):
                     job = self.jobs.get(uid)
                     if job is None:  # removed while the request was in flight
                         return
@@ -1580,21 +1933,29 @@ class Usenet:
                         # state could not be saved.
                         job.update(status="Queued", bytes=0)
                         raise
+                count(job["category"], staged=1)
                 return
             except UnsupportedNZB as err:
                 status, reason = "Failed", USENET_REJECTED
                 rejection_message = str(err)
             except Exception:  # noqa: BLE001 - transmit only the fixed hold reason
                 status, reason = "Paused", USENET_TEMPORARY
-            with self.lock:
+            stage = "held" if status == "Paused" else "rejected"
+            with self.outcomes.updating(self.lock):
                 if job := self.jobs.get(uid):
                     job.update(status=status, bytes=0, fail_message=reason)
                     if status == "Paused":
                         self.clean_held_staging(job)
                         log("Usenet job held: temporary Flodni or staging failure")
-                    self.save()
+                    try:
+                        self.save()
+                    except OSError:
+                        self.outcomes.pending[uid] = job, stage
+                        raise
                     if rejection_message:
                         self.rejection_messages[uid] = rejection_message
+            if job:
+                count(job["category"], **{stage: 1})
         except OSError:
             log("Usenet job state could not be saved")
         finally:
@@ -1605,6 +1966,11 @@ class Usenet:
         start, limit = int(fields.get("start", 0)), int(fields.get("limit", 0))
         if min(start, limit) < 0:
             raise ValueError
+        count(
+            category if category in USENET_CATEGORIES else "unknown-usenet",
+            poll=True,
+            **({"queue_polls": 1} if mode == "queue" else {"history_polls": 1}),
+        )
         with self.lock:
             slots = []
             for uid, job in reversed(self.jobs.items()):
@@ -1646,7 +2012,7 @@ class Usenet:
 
     def remove(self, fields):
         uid = fields.get("value")
-        with self.lock:
+        with self.outcomes.updating(self.lock):
             job = self.jobs.get(uid)
             if not job or fields.get("category", job["category"]) != job["category"]:
                 return
@@ -1747,6 +2113,7 @@ def torrent_info(t):
 class Bridge(BaseHTTPRequestHandler):
     server_version = "flodni-bridge"
     store = None
+    counts = None
     password = None
     sessions: ClassVar[set[str]] = set()
     usenet = None
@@ -1907,8 +2274,11 @@ class Bridge(BaseHTTPRequestHandler):
             if admission:
                 length = int(self.headers.get("Content-Length", 0))
                 if not 0 < length <= NZB_LIMIT + 65536:
+                    if length > NZB_LIMIT + 65536:
+                        count(category, oversized_uploads=1)
                     return self.reply("invalid size", 413)
                 if not backend.uploads.acquire(blocking=False):
+                    count(category, busy_uploads=1)
                     return self.reply("busy", 503)
                 try:
                     self.connection.settimeout(30)
@@ -1920,6 +2290,8 @@ class Bridge(BaseHTTPRequestHandler):
                     )
                     ((name, data, filename),) = files
                     if name != "name" or not 0 < len(data) <= NZB_LIMIT:
+                        if len(data) > NZB_LIMIT:
+                            count(category, oversized_uploads=1)
                         raise ValueError
                     uid = backend.add(category, filename, data)
                 finally:
@@ -1944,6 +2316,12 @@ class Bridge(BaseHTTPRequestHandler):
                 {c: {"name": c, "savePath": str(LINK_ROOT / c)} for c in CATEGORIES}
             )
         if name == "torrents/info":
+            category = fields.get("category")
+            count(
+                category if category in CATEGORIES else "unknown-cloud",
+                poll=True,
+                info_polls=1,
+            )
             torrents = store.all()
             if fields.get("category"):
                 torrents = [t for t in torrents if t["category"] == fields["category"]]
@@ -1953,6 +2331,15 @@ class Bridge(BaseHTTPRequestHandler):
             return self.reply([torrent_info(t) for t in torrents])
         if name in ("torrents/properties", "torrents/files"):
             t = store.get(fields.get("hash", "").lower())
+            count(
+                t["category"] if t else "unknown-cloud",
+                poll=True,
+                **(
+                    {"files_polls": 1}
+                    if name == "torrents/files"
+                    else {"properties_polls": 1}
+                ),
+            )
             if not t:
                 return self.reply("Not Found", 404)
             if name == "torrents/files":
@@ -2257,7 +2644,9 @@ def main(args):
         except OSError:
             sys.exit("Bridge VERSION unavailable")
         return
-    usage = "flodni-bridge [--version | --check-staging | --check-usenet [--require-archive-key]]"
+    if args == ["--stats"]:
+        return show_counts()
+    usage = "flodni-bridge [--version | --stats | --check-staging | --check-usenet [--require-archive-key]]"
     if args in (["-h"], ["--help"]):
         print(usage)
         return
@@ -2269,6 +2658,10 @@ def main(args):
         return
     if args:
         sys.exit(f"Usage: {usage}")
+    try:
+        port = bridge_port()
+    except ValueError:
+        sys.exit("Bridge listener unavailable")
     # Both journals are atomically replaced. Lock their stable parent for
     # the whole server lifetime, including startup recovery and staging.
     with contextlib.ExitStack() as stack:
@@ -2281,14 +2674,15 @@ def main(args):
             sys.exit("Bridge state directory already in use")
         except OSError:
             sys.exit("Bridge state lock unavailable")
-        server = start_server()
+        Bridge.counts = DailyCounts(directory)
+        server = start_server(port)
         # Daemon writers can outlive serve_forever() during exception
         # handling. Only the OS may close this descriptor after startup.
         stack.pop_all()
     server.serve_forever()
 
 
-def start_server():
+def start_server(port):
     try:
         LINK_ROOT.mkdir(parents=True, exist_ok=True)
         # Arr health checks expect category folders before the first grab.
@@ -2309,10 +2703,10 @@ def start_server():
     if not Bridge.password:
         sys.exit("Empty bridge password file")
     try:
-        server = BridgeServer(("0.0.0.0", PORT), Bridge)
+        server = BridgeServer(("0.0.0.0", port), Bridge)
     except (OSError, OverflowError):
         sys.exit("Bridge listener unavailable")
-    log(f"Bridge listening on port {PORT}")
+    log(f"Bridge listening on port {port}")
     return server
 
 

@@ -142,9 +142,12 @@ discovery policy remains separate.
 Bridge runs up to four torrent filings at once and holds at most eight
 running and queued jobs combined across both categories. A duplicate
 hash already queued, running or filed needs no new slot. A failed job can
-be submitted again. Removing a queued job frees its slot. A running job
-keeps its slot until the worker finishes, even after removal. A re-grab of
-the same hash waits for the previous call to finish.
+be submitted again. Removing a queued job frees its slot. For a running
+job, removal stops further history polls and metadata lookups at the next
+check. An in-flight request or a three-second polling sleep can still
+finish. The worker checks the original job again before submitting to
+GoStorm or Flodni. A re-grab of the same hash waits for the previous
+worker to release it.
 
 Bridge accepts all new jobs in a request together or none of them.
 An accepted add still returns `Ok.` and pending jobs report `metaDL`.
@@ -247,6 +250,52 @@ to confirm a mismatch.
 - Unlike a paused NZB, an interrupted torrent job reports an error on
   restart. Check the library before retrying a submission. A previous
   admission may have completed even if the bridge lost its response.
+
+### Daily Bridge counts
+
+Run `python3 -B /app/flodni_bridge.py --stats` inside the container to
+read the last saved `stats.json` in `STATE_DIR`. The command needs no
+keys, network or running listener. It skips recovery, takes no writer
+lock and changes no files. The JSON report groups counts by UTC date
+and configured category. `-cloud` means torrent and `-usenet` means SAB.
+An unscoped poll goes under `unknown-cloud` or `unknown-usenet` unless a
+requested torrent identifies its category. Missing counters mean zero
+observations. The file contains no job identifiers, names or error text.
+
+- `posts` counts valid submissions reaching admission, including refused
+  batches. `items` counts the submitted torrents, magnets or NZBs.
+  `deduplicated_posts` counts successful posts with no new job.
+  `deduplicated_items` includes repeated items in accepted mixed batches.
+- `jobs` counts committed claims. A `retries` event is a new claim with
+  a matching failed row still in that application's journal. Removed
+  rows and failures still waiting for a successful journal save provide
+  no evidence for a retry. These counts cannot establish how many distinct
+  releases were ever submitted.
+- `saturated` counts capacity refusals, `oversized` counts torrent
+  batches too large to admit and `admission_failed` counts worker start
+  or journal errors. SAB can refuse an upload before validating its
+  contents. `busy_uploads` and `oversized_uploads` count those separately
+  from valid posts.
+- `staged`, `failed`, `rejected`, `held` and `interrupted` count saved
+  transitions, including interruptions recovered at restart. If a failure
+  or hold first reaches disk in a later save, it counts once on the day
+  of that save. Rows removed or replaced before that save do not count.
+  A season pack can stage several files in one job. `info_polls`, `files_polls`,
+  `properties_polls`, `queue_polls` and `history_polls` count requests
+  separately. Neither staging nor polling confirms a library import.
+
+Bridge keeps today and the previous 29 UTC dates, pruning on startup
+and writes and filtering on reads. Polls share a 30-second timer.
+Other events save immediately and include pending polls. A restart can
+lose unflushed polls. Journal and statistics writes are independent, so
+a crash can also leave gaps. If the file is invalid, changes unexpectedly
+or cannot be written, Bridge logs `Bridge statistics degraded` once and
+stops recording until restart. Filing continues. Check the private state
+directory and preserve the original file before investigating.
+
+Exit `0` and `status=ok` describe a readable snapshot. It can be stale
+after a writer failure. A missing, unsafe or invalid snapshot produces
+`status=degraded` and exit `2`.
 
 ### Check staging
 

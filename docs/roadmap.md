@@ -32,23 +32,32 @@ requests. Each merges only after review and all required checks pass.
    names, log privacy and warning order.
    [Upstream filename check](https://github.com/MrRobotoGit/tiramisu/pull/44)
    and [release-title check](https://github.com/MrRobotoGit/tiramisu/pull/47).
-5. **NZB subject extraction.** [PLANNED] Recognize filenames in additional
-   subject formats when the result is unambiguous. Test supported and
-   ambiguous subjects and preserve name safety, validation and exact offsets.
+5. **NZB subject extraction.** [IMPLEMENTED] Flodni recognizes
+   [unquoted filenames](deploy/usenet.md#nzb-subject-names) with a posting
+   counter or byte count and a complete yEnc part counter. Synthetic tests
+   cover ambiguous and unsafe names before provider access, RAR ordering
+   and exact reads across articles and volumes.
 6. **Bridge status page.** [PLANNED] Add an optional, authenticated read-only
    web UI for job stages, import holds and their reasons. Keep it off by
    default. Confirm import only from matching Sonarr or Radarr history and
    show it as unknown when that evidence is missing. Test that staging and
    confirmed import appear separately, unauthenticated requests are denied,
    secrets stay out of responses and no management actions are exposed.
-7. **Obfuscated file identification.** [PLANNED] Add an opt-in way to identify
-   files with obfuscated names when verified metadata identifies a single
-   file within bounded work and memory. Test that incomplete, ambiguous or
-   inconsistent evidence cannot publish a file.
-8. **Additional stored RAR headers.** [PLANNED] Support another header
-   variant only when a reproducible case demonstrates the need. Require CRC
-   checks, volume continuity, bounded memory and exact seeks across
-   boundaries. Reject corrupt and discontinuous fixtures.
+7. **Obfuscated file identification.** [IMPLEMENTED] The
+   [opt-in PAR2 check](deploy/usenet.md#identify-an-obfuscated-direct-post)
+   matches one extensionless direct post by size and verified prefix. It
+   requires one bounded index and clear video proof. Extra files, ambiguous
+   subjects and inconsistent evidence fail closed.
+   [Synthetic tests](../internal/usenet/obfuscated_test.go) cover provider
+   calls, rejection before publication, restart and cross-article reads.
+8. **Additional stored RAR headers.** [IMPLEMENTED] Flodni rejected a
+   [synthetic stored RAR5 split](../internal/usenet/rar5_quick_open_test.go)
+   that libarchive 3.7.4 read back byte for byte. The
+   [parser](../internal/usenet/rar5.go) now verifies one clear Quick Open
+   service per volume against the original header using only the endpoint
+   articles. Tests cover exact seeks across both volume boundaries, corrupt
+   records and wrong volume order. See the
+   [format limits](deploy/usenet.md#what-will-play).
 9. **Incremental library sync.** [SIMULATED] Full scans on test data. The
    [cursor](https://github.com/MrRobotoGit/tiramisu/commit/048afaa) is deferred,
    with no API change. No recurring HTTP caller was found in this repository.
@@ -121,15 +130,16 @@ requests. Each merges only after review and all required checks pass.
     residue, missing links, unsafe directories and shared legacy folders.
     They check that journals and staging stay unchanged and media links
     are never followed.
-15. **Count Bridge submissions, jobs and client history separately.** [PLANNED]
-    [Bridge admission and polling](../bridge/flodni_bridge.py) deduplicate
-    uploads and report job status. Use local aggregate counts with bounded stage
-    and outcome labels to distinguish attempts, retries, deduplicated posts,
-    distinct jobs and downstream history rows. Report unavailable or unknown
-    client outcomes separately and exclude identifiers from labels. Simulate
-    duplicate posts, delayed or absent client polling and history, a Bridge
-    restart and a season pack. Verify that one job can produce several episode
-    rows and that unknown outcomes stay distinct from failures.
+15. **Count Bridge submissions, jobs and client history separately.** [PARTIAL]
+    Implemented [daily Bridge counts](../bridge/README.md#daily-bridge-counts)
+    for submissions, duplicate items and posts, observed retries, committed
+    jobs, filing outcomes and client polls. The read-only `--stats` command
+    shows up to 30 UTC days of local aggregates.
+    [Synthetic tests](../bridge/tests/test_counts.py) cover duplicate posts,
+    absent and delayed polling, restart and a season pack.
+    Planned work includes background client history reconciliation and a
+    user interface. Verify that one job can produce several episode rows.
+    Keep missing or unavailable import evidence separate from failures.
 
 ## Flodni Bridge
 

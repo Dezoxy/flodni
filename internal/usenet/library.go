@@ -62,6 +62,8 @@ func (r record) mediaSpans() []span {
 }
 
 type Library struct {
+	identifyObfuscated bool
+
 	dir         string
 	archiveSeal cipher.AEAD
 	locked      int64
@@ -198,7 +200,7 @@ func (l *Library) List() []*Release {
 
 func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
 	defer l.HoldWindowWarmup()()
-	var admission nzbAdmission
+	admission := nzbAdmission{identifyObfuscated: l.identifyObfuscated}
 	defer admission.reset()
 	records, err := admission.parse(nzb, l.ArchiveKeyReady())
 	if err != nil {
@@ -234,7 +236,7 @@ func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
 		key = memberKey
 	} else {
 		for i := range records {
-			first, last, err := l.probe(ctx, &records[i], admission.verifyPlain)
+			first, last, err := l.probe(ctx, &records[i], admission)
 			if err != nil {
 				return nil, err
 			}

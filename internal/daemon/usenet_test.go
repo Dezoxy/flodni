@@ -389,3 +389,27 @@ func TestUsenetCheck(t *testing.T) {
 	}
 	call(check, "POST", body+strings.Repeat(" ", 1024-len(body)), 200)
 }
+
+func TestUsenetIdentifyObfuscatedConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "provider.json")
+	for _, value := range []string{"", "true", "false", "null", "0", "1", `"true"`, "[]", "{}", `false,"identify_obfuscated":true`} {
+		config := `{"address":"localhost:563"`
+		if value != "" {
+			config += `,"identify_obfuscated":` + value
+		}
+		if err := os.WriteFile(path, []byte(config+"}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := loadUsenetProviderConfig(path)
+		switch value {
+		case "", "true", "false":
+			if err != nil || cfg.IdentifyObfuscated != (value == "true") {
+				t.Fatalf("option %q: %v", value, err)
+			}
+		default:
+			if err == nil {
+				t.Errorf("accepted ambiguous or non-boolean value %q", value)
+			}
+		}
+	}
+}
