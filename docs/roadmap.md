@@ -12,14 +12,11 @@ requests. Each merges only after review and all required checks pass.
    both directions, ignore opening and secondary-reader probes, and preserve
    the reader budget.
    [Upstream resume fix](https://github.com/MrRobotoGit/tiramisu/commit/d274cad)
-2. **NZB and RAR failure reasons.** [PLANNED] Refine the existing Flodni core
-   reasons with fixed details that omit input metadata. For `archive_header`,
-   distinguish signature errors, truncation, checksum failures, unsupported
-   flags and volume mismatch. For `nzb_no_supported_video`, distinguish
-   samples only, sidecars only, unknown suffix, and opaque or ambiguous names.
-   Keep parent error codes, HTTP statuses and strict validation. Use
-   synthetic fixtures to verify each detail, rejection before provider access
-   where applicable, and separate reporting for article availability failures.
+2. **NZB and RAR failure reasons.** [IMPLEMENTED] Flodni reports optional
+   [fixed details](deploy/usenet.md#rejection-reason-header) for unsupported
+   NZB selections and RAR header failures. Bridge checks each detail against
+   its parent reason before showing it. Synthetic tests cover both formats,
+   rejection before provider access and separate article failures.
 3. **Primary video duration warning.** [PLANNED] Warn from Flodni core when
    already verified bytes show an extremely short primary video stream
    alongside long audio or a long container duration. Test that the warning

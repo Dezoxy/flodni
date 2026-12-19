@@ -161,7 +161,10 @@ SAB accepts NZB file uploads up to 16 MiB. Flodni checks the layout,
 decoded byte boundaries and selected articles. A terminal refusal
 shows a fixed message and an allowlisted
 [rejection reason](../docs/deploy/usenet.md#rejection-reason-header).
-A missing or unexpected header yields a status-specific fallback.
+A missing or unexpected reason yields a status-specific fallback.
+For HTTP 422, Bridge also shows a single recognized detail matching
+`archive_header` or `nzb_no_supported_video`. Missing, duplicate or
+mismatched details leave the parent message unchanged.
 Only `article_missing` indicates a confirmed provider miss. A gap in
 the NZB declaration alone says nothing about provider availability.
 
@@ -186,7 +189,7 @@ the NZB declaration alone says nothing about provider availability.
   another job references it.
 - Detailed NZB refusal messages live in memory until removal or restart.
   The journal retains the generic failure so an older reader can reopen
-  it. The rejection log includes the status and fixed code.
+  it. The rejection log includes the status, reason and any fixed detail.
 - A temporary failure or interrupted NZB admission leaves a paused job.
   Diagnose the cause before explicitly removing and resubmitting it.
   Retrying the identical upload while held returns its existing job ID.
