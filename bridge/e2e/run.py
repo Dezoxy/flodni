@@ -43,6 +43,57 @@ def wait_for(description, probe, timeout=90):
     raise RuntimeError(f"Timed out waiting for {description}")
 
 
+def core_exit_reason(container):
+    # Core logs can include paths, credentials and provider data. Only fixed
+    # startup errors from the entrypoint, daemon and engine may select a label.
+    try:
+        logs = command(
+            "docker", "logs", "--tail", "100", container, check=False, timeout=5
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "logs_unavailable"
+    if logs.returncode:
+        return "logs_unavailable"
+    tail = logs.stdout[-65536:] + b"\n" + logs.stderr[-65536:]
+    for marker, category in (
+        (b"Missing required config file at ", "config_missing"),
+        (
+            b"flodni: refusing to start: config file /config.json exists but cannot be read",
+            "config_read",
+        ),
+        (
+            b"flodni: refusing to start: config file /config.json does not parse",
+            "config_parse",
+        ),
+        (b"flodni: refusing to start:", "config_invalid"),
+        (b"[Auth] refusing to start: auth_tokens_file ", "auth_token_file"),
+        (b"[Auth] refusing to start:", "auth"),
+        (
+            b"[Usenet] refusing to start: Usenet requires control API authentication",
+            "usenet_auth",
+        ),
+        (
+            b"[Usenet] refusing to start: cannot reserve usenet under the mount",
+            "usenet_mount_conflict",
+        ),
+        (
+            b"[Usenet] refusing to start: FLODNI_USENET_CONFIG and the Usenet catalog",
+            "usenet_paths",
+        ),
+        (b"[Usenet] refusing to start:", "usenet"),
+        (b"FUSE mount failed", "fuse_mount"),
+        (b"is stale or unreadable.", "fuse_stale"),
+        (b"Error open bboltDB:", "state_bbolt"),
+        (b"Error open jsonDB", "state_json"),
+        (b"already in use! Please set different port for HTTP.", "engine_port"),
+        (b"BTS.Connect() error!", "engine_connect"),
+        (b"panic: ", "panic"),
+    ):
+        if marker in tail:
+            return category
+    return "unexpected"
+
+
 class Stack:
     def __init__(self, args, work):
         self.args = args
@@ -287,23 +338,37 @@ class Stack:
                 "SSL_CERT_FILE=/fixtures-secrets/news.crt",
             ],
         )
-        wait_for(
-            "Flodni FUSE and engine readiness",
-            lambda: (
-                command(
-                    "docker",
-                    "exec",
-                    self.name("flodni"),
-                    "flodni",
-                    "healthcheck",
-                    check=False,
-                ).returncode
-                == 0
-            ),
-        )
+        wait_for("Flodni FUSE and engine readiness", self.core_ready)
         self.execute(
             "flodni", "sh", "-ec", 'grep -q " $1 fuse" /proc/mounts', "sh", MOUNT
         )
+
+    def core_ready(self):
+        name = self.name("flodni")
+        if (
+            command(
+                "docker", "exec", name, "flodni", "healthcheck", check=False
+            ).returncode
+            == 0
+        ):
+            return True
+        try:
+            state = command(
+                "docker",
+                "inspect",
+                "--format",
+                "{{.State.Status}}",
+                name,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if not state.returncode and state.stdout.strip() in (b"exited", b"dead"):
+            raise RuntimeError(
+                f"Flodni exited before readiness ({core_exit_reason(name)})"
+            )
+        return False
 
     def start_bridge(self, image):
         self.start(
