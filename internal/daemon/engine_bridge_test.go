@@ -1269,6 +1269,37 @@ func TestOverlappingResumeReadsKeepTheNewerSeek(t *testing.T) {
 	}
 }
 
+func TestResumeCorrectionSurvivesOlderDemandCompletion(t *testing.T) {
+	fe := useEngineReadPath(t)
+	h := engineHandle("/test/resume-demand.mkv", probeSize)
+	h.isPrimaryHandle.Store(true)
+	h.pumpState = &NativePumpState{path: h.path}
+	app.playbackRegistry.Store(h.path, &PlaybackState{Path: h.path, IsHealthy: true})
+	if !h.seedResumeAnchor(nil, probeAt) {
+		t.Fatal("expected a saved resume position")
+	}
+	const older, newer = 420 * mb, 404 * mb
+	fe.aheadFn = func(_ int, off int64, buf, dest []byte, onFill func(int, bool, error)) (int, error) {
+		if got := h.pumpState.resumeTarget.Load(); got != older {
+			t.Fatalf("first read queued %d MiB, want %d MiB", got/mb, older/mb)
+		}
+		// The second read has published its landing under the handle lock.
+		// Let the first demand fetch finish before the second queues it.
+		h.mu.Lock()
+		h.resumeFollow.Store(newer)
+		atomic.StoreInt64(&h.lastOff, newer)
+		h.mu.Unlock()
+		return fillAhead(off, buf, dest, onFill)
+	}
+	if got := readBytes(t, h, probeStep, older); !bytes.Equal(got, wantPattern(probeStep, older)) {
+		t.Fatal("wrong bytes from the older demand fetch")
+	}
+	h.queueResumeCorrection(h.pumpState, newer)
+	if got := h.pumpState.resumeTarget.Load(); got != newer || h.followOff() != newer {
+		t.Fatalf("after older demand completion: queued %d MiB, following %d MiB, want %d MiB", got/mb, h.followOff()/mb, newer/mb)
+	}
+}
+
 func TestDelayedResumeSeedLeavesTheLiveReadAlone(t *testing.T) {
 	useEngineReadPath(t)
 	h := engineHandle("/test/resume-late.mkv", probeSize)

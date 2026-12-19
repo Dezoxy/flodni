@@ -422,7 +422,9 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		globalCleanupManager.UpdateActivity(h.path)
 		h.lastGlobalUpdate = now
 	}
-	// Publish the live offset under the same lock as seedResumeAnchor.
+	// Publish the offset once, under the same lock as seedResumeAnchor.
+	// Cache hits and demand fetches can complete out of order. Neither
+	// may move the pump back to an older request at completion.
 	// Opening probes can outlast the first corrected fill. Keep the
 	// latest landing for them until the handle proves sequential playback.
 	landing := h.resumeFollow.Load()
@@ -647,7 +649,6 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 				if off == 0 {
 					logger.Info(fmt.Sprintf("[DiskWarmup] HIT %s off=0 (%dKB)", filepath.Base(h.path), n/1024), "file", filepath.Base(h.path))
 				}
-				atomic.StoreInt64(&h.lastOff, off)
 
 				h.mu.Lock()
 				h.lastLen = n
@@ -712,8 +713,6 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		timing.CacheHitTime = time.Since(cacheStart)
 		timing.UsedCache = true
 		timing.BytesRead = n
-
-		atomic.StoreInt64(&h.lastOff, off)
 
 		// Predictive prefetch: fetch next chunk if pump is absent or near boundary.
 		chunkSize := raCache.ChunkSize(h.path)
@@ -832,7 +831,6 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	h.mu.Lock()
 	h.lastLen, h.lastTime = len(dest), now
 	h.mu.Unlock()
-	atomic.StoreInt64(&h.lastOff, off)
 
 	if h.hasSlot.Load() {
 		h.dropOrphanedPumpRef()
@@ -945,7 +943,6 @@ pumpSlotResolved:
 	// Queueing (semaphore/rate-limiter) is not cache service time — re-stamp.
 	cacheStart = time.Now()
 	if n := raCache.CopyTo(h.path, off, end, dest); n > 0 {
-		atomic.StoreInt64(&h.lastOff, off)
 		h.mu.Lock()
 		h.lastLen = n
 		h.lastTime = now
@@ -984,7 +981,6 @@ pumpSlotResolved:
 					fetchFlightDedupCount.Add(1)
 					timing.UsedCache = true
 					timing.BytesRead = nCopy
-					atomic.StoreInt64(&h.lastOff, off)
 					h.mu.Lock()
 					h.lastLen = nCopy
 					h.lastTime = now
@@ -1130,7 +1126,6 @@ DATA_READY:
 		noteFetchStall(h.path, probe)
 
 		// Update sequential detection state
-		atomic.StoreInt64(&h.lastOff, off)
 		h.mu.Lock()
 		h.lastLen = target
 		h.mu.Unlock()
