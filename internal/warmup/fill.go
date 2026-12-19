@@ -65,8 +65,7 @@ var (
 	// ErrTimeout means a chunk or the file did not verify in time. It wraps the last
 	// error of the reader that drove the download, if there was one.
 	ErrTimeout = errors.New("warmup fill: timed out")
-	// ErrNotWired means RangeVerified or TailFetch is nil: the fill would have to write
-	// bytes it cannot verify, or cannot fetch any.
+	// ErrNotWired means the fill lacks a verification, RAM copy or fetch hook.
 	ErrNotWired = errors.New("warmup fill: verification or fetch not wired")
 )
 
@@ -113,8 +112,8 @@ type FillResult struct {
 // before any fetch. A rolling catch-up fill stages every missing range on disk
 // before it can evict anything. For each chunk it asks for the pieces, reads
 // through TailFetch to drive the download and keep the torrent alive, waits for
-// RangeVerified, reads the whole chunk again, checks RangeVerified once more
-// and only then writes. It never uses WriteChunk's
+// RangeVerified and copies the completed bytes under the engine's piece locks
+// before writing. It never uses WriteChunk's
 // EvictAny and never fires OnWarmupStateChange. It adds no peer discovery: it reads a
 // torrent the engine already has (hard rule 3).
 //
@@ -123,7 +122,7 @@ type FillResult struct {
 func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	var res FillResult
 	verify, fetch, request, pieces := RangeVerified, TailFetch, RequestPieces, PiecesVerified
-	if d == nil || verify == nil || fetch == nil {
+	if d == nil || verify == nil || fetch == nil || ReadVerified == nil {
 		return res, ErrNotWired
 	}
 	if req.Key.Hash == "" {
@@ -322,11 +321,12 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 				}
 				counted = true
 			}
-			// Verified before and after the read: the bytes come from hashed pieces.
+			// A responsive fetch may span a failure and repair. Only the
+			// resident copy ties these bytes to the successful hash.
 			if stopped() {
 				return ErrStopped
 			}
-			if got, err := fetch(hash, id, off, buf[:n]); err == nil && int64(got) == n && verify(hash, id, off, n) {
+			if ReadVerified(hash, id, off, buf[:n]) {
 				return nil
 			}
 			time.Sleep(verifyPollInterval)
