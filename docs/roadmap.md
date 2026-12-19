@@ -110,14 +110,15 @@ requests. Each merges only after review and all required checks pass.
     Synthetic tests cover duplicate submissions, saturation and retries
     after worker failure. The [application tests](../bridge/integration/README.md)
     check explicit retries and blocklists in Sonarr and Radarr.
-14. **Report Bridge journal and staging discrepancies.** [PLANNED]
-    The [cleanup failure test](../bridge/tests/test_bridge.py) leaves a staging
-    link after its journal row is removed. Compare journals and staging
-    directory entries read-only. Report missing and unreferenced staging entries
-    without following links or probing media through FUSE. Test cleanup residue,
-    missing links, unsafe directory links and a legacy folder shared by active
-    rows. The shared folder must stay referenced and journals and staging must
-    stay unchanged.
+14. **Report Bridge journal and staging discrepancies.** [FINISHED]
+    The read-only [Bridge check](../bridge/README.md#check-staging) reports
+    aggregate counts for missing and unreferenced staging entries and flags
+    incomplete scans. Usenet records folders without filenames, so only
+    torrent links can be compared individually.
+    [Synthetic tests](../bridge/tests/test_staging_audit.py) cover cleanup
+    residue, missing links, unsafe directories and shared legacy folders.
+    They check that journals and staging stay unchanged and media links
+    are never followed.
 15. **Count Bridge submissions, jobs and client history separately.** [PLANNED]
     [Bridge admission and polling](../bridge/flodni_bridge.py) deduplicate
     uploads and report job status. Use local aggregate counts with bounded stage
