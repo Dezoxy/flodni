@@ -187,6 +187,7 @@ func TestPieceDropCutsTheSSDInLegacyModeOnly(t *testing.T) {
 			useEngineReadPath(t)
 			hash := useDiskWarmup(t)
 			old := warmup.RangeVerified
+			useRepairedBytes(t)
 			warmup.RangeVerified = tc.gate
 			t.Cleanup(func() { warmup.RangeVerified = old })
 			const path = "/m/ssd.mkv"

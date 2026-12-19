@@ -434,6 +434,23 @@ func Run() {
 		warmup.RangeVerified = func(hash string, fileID int, off, n int64) bool {
 			return torr.PeekTorrent(hash).RangeVerified(fileID, off, n)
 		}
+		warmup.ReadVerified = func(hash string, fileID int, off int64, dst []byte) bool {
+			size, ok := torr.PeekTorrent(hash).CachedResidentFileLength(fileID)
+			if !ok {
+				return false
+			}
+			// The resident reader accepts at most 1 MiB per call. The
+			// warmup cache discards the whole block if any part misses.
+			for len(dst) > 0 {
+				n := min(len(dst), 1<<20)
+				if !torr.ReadVerifiedResident(hash, fileID, size, off, dst[:n]) {
+					return false
+				}
+				off += int64(n)
+				dst = dst[n:]
+			}
+			return true
+		}
 		warmup.PiecesVerified = func(hash string, fileID int, off, n int64) (int, int) {
 			return torr.PeekTorrent(hash).VerifiedPieces(fileID, off, n)
 		}

@@ -2250,11 +2250,13 @@ file opened last.
   runs again after the fetch timeout (8 s) plus 500 ms, for a fetch that started
   before the failure. Legacy mode (`warmup_dir` empty) also cuts the SSD head at
   the failed range and drops an overlapping tail, since nothing verified those
-  bytes; the head then refills only from the start. Index mode keeps its SSD:
-  it holds only verified bytes. Its gate still trusts the bytes a caller hands
-  it, so a fetch that spans the failure and the repair can still write stale
-  ones; the drop makes that rare, not impossible. Each drop logs one
-  `[HashFail]` line.
+  bytes. The head then refills only from the start. Index mode keeps its
+  verified disk windows. It copies new bytes directly from completed pieces
+  under the engine's RAM locks, even when a read started before the failure
+  and finished after the repair. If a piece has changed or left RAM, the
+  cache skips that write and preserves existing coverage. This protects
+  future cache reads. A responsive read can still return bytes before their
+  checksum is known. Each drop logs one `[HashFail]` line.
 - **Metrics.** `flodni_readahead_evictions_total` is split by `reason` (`idle`,
   `behind`, `ahead`). `flodni_readahead_evictions_near_player_total` counts the
   harmful drops (a chunk within the player's fair share of the budget) and

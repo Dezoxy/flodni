@@ -54,15 +54,15 @@ requests. Each merges only after review and all required checks pass.
    cursor and include removals. Test that applying changes yields the same
    library as a full refresh and that a stale cursor triggers a full refresh.
    [Upstream cursor](https://github.com/MrRobotoGit/tiramisu/commit/048afaa)
-10. **Reject stale warmup buffers after piece repair.** [PLANNED] **Must fix.**
-    The [warmup gate](../internal/warmup/warmup.go) checks the range's current
-    verification state. The
-    [synthetic cache test](../internal/warmup/index_test.go)
-    `TestStaleBytesPassTheGateOfARepairedPieceToday` shows that bytes copied
-    before repair can overwrite verified data. Full playback remains unverified.
-    Test a read spanning hash failure and repair through FUSE. Require repaired
-    bytes across the affected range and preserve the existing verified disk
-    window during a failed refetch.
+10. **Reject stale warmup buffers after piece repair.** [IMPLEMENTED]
+    The [warmup gate](../internal/warmup/warmup.go) copies verified bytes
+    from resident pieces. A missing or changed piece leaves existing head
+    and tail coverage intact. The
+    [FUSE regression](../internal/daemon/warmup_repair_test.go) simulates
+    a hash failure and repair during read-ahead and checks the full affected
+    range through the read handler. Set `FLODNI_TEST_REPAIR_FUSE=1` to run
+    `TestWarmupReadAcrossPieceRepair` through a Linux kernel mount. The
+    engine is simulated in both cases. Full playback remains unverified.
 11. **Enforce one Bridge writer per state directory.** [FINISHED]
     [Bridge startup](../bridge/flodni_bridge.py) locks the state directory
     before staging and journal recovery. The lock survives atomic journal
@@ -1517,10 +1517,10 @@ code, not a reproduction. In merge order, one pull request each:
    file, ends pump reads over it and restarts a stream positioned on it, and
    drops again after the fetch bound. Only legacy mode cuts the SSD: index
    mode holds only verified bytes, the one good copy a failed refetch must
-   not take. Residual: index mode's gate still trusts a caller's bytes, so a
-   fetch spanning the failure and the repair can still write stale ones; no
-   test drives a live engine's hash failure end to end. Adapted from upstream
-   71393a5 and its `piecedrop` design.
+   not take. At this step the gate still trusted caller buffers across a
+   failure and repair. [Step 10](#playback-imports-and-bridge) closes that
+   gap. No test drives a live engine's hash failure end to end. Adapted from
+   upstream 71393a5 and its `piecedrop` design.
 4. **Short read-ahead chunks.** [FINISHED] A chunk under half the base size,
    such as a partial fill at the end of a file, uses a buffer sized to its
    data and bypasses the pool. Full adaptive chunks still use pooled buffers.
