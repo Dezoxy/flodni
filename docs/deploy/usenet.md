@@ -330,6 +330,40 @@ off leaves existing imports readable without their indexes.
   reply cannot guarantee later availability or whole-file integrity.
   The pinned decoder can reject valid zero CRCs and single-byte tails.
 
+### NZB subject names
+
+A filename in double quotes can contain spaces. For unquoted posts,
+Flodni also recognizes a single filename with a posting counter, a byte
+count or both. These examples show the supported forms.
+
+```text
+[01/04] clip.mkv yEnc (1/3)
+clip.mkv 987 bytes yEnc (1/3)
+[02/04] - clip.part01.rar 12345 bytes yEnc (1/20)
+```
+
+These forms require a complete yEnc part counter. Use single spaces as
+shown. The hyphen after the posting counter is optional. The filename
+must start with a letter or number and contain only letters, numbers,
+dots, underscores and hyphens, within 255 bytes. Flodni rejects ambiguous
+names and paths instead of choosing one filename. An embedded archive
+suffix such as `.zip`, `.001` or `.0001` makes the name ambiguous.
+Dotted years from 1900 through 2099 and the dotted codec labels `x264`
+and `x265` are allowed, for example `clip.2025.x265.mkv`.
+
+A PAR2 sidecar can include the protected filename, for example
+`clip.rar.par2`. Unambiguous NFO, SFV and PAR2 sidecars outside the new
+syntax retain the previous skip and password rules. This includes names
+with spaces and yEnc endings with trailing spaces, bracketed counters or
+extra byte counts. The exception does not apply to media or archive names.
+
+Both counters must be positive, with the index no greater than the total.
+The posting total is limited to 2,048 and the part total to 200,000. A
+displayed byte count must be a positive signed 64-bit decimal integer.
+These numbers never determine offsets or ordering. Flodni still uses the
+NZB segment numbers, RAR volume names and verified decoded article layout.
+The same sample, sidecar and archive checks apply after extraction.
+
 ## Primary video duration warning
 
 Core can log one warning when it adds a new release with a direct MKV file.

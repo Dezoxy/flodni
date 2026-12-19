@@ -32,9 +32,11 @@ requests. Each merges only after review and all required checks pass.
    names, log privacy and warning order.
    [Upstream filename check](https://github.com/MrRobotoGit/tiramisu/pull/44)
    and [release-title check](https://github.com/MrRobotoGit/tiramisu/pull/47).
-5. **NZB subject extraction.** [PLANNED] Recognize filenames in additional
-   subject formats when the result is unambiguous. Test supported and
-   ambiguous subjects and preserve name safety, validation and exact offsets.
+5. **NZB subject extraction.** [IMPLEMENTED] Flodni recognizes
+   [unquoted filenames](deploy/usenet.md#nzb-subject-names) with a posting
+   counter or byte count and a complete yEnc part counter. Synthetic tests
+   cover ambiguous and unsafe names before provider access, RAR ordering
+   and exact reads across articles and volumes.
 6. **Bridge status page.** [PLANNED] Add an optional, authenticated read-only
    web UI for job stages, import holds and their reasons. Keep it off by
    default. Confirm import only from matching Sonarr or Radarr history and
