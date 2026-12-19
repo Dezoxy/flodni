@@ -161,7 +161,10 @@ SAB accepts NZB file uploads up to 16 MiB. Flodni checks the layout,
 decoded byte boundaries and selected articles. A terminal refusal
 shows a fixed message and an allowlisted
 [rejection reason](../docs/deploy/usenet.md#rejection-reason-header).
-A missing or unexpected header yields a status-specific fallback.
+A missing or unexpected reason yields a status-specific fallback.
+For HTTP 422, Bridge also shows a single recognized detail matching
+`archive_header` or `nzb_no_supported_video`. Missing, duplicate or
+mismatched details leave the parent message unchanged.
 Only `article_missing` indicates a confirmed provider miss. A gap in
 the NZB declaration alone says nothing about provider availability.
 
@@ -170,9 +173,15 @@ the NZB declaration alone says nothing about provider availability.
 - `GET /health` checks the HTTP listener. Run `--check-usenet` inside
   the running bridge container to test authenticated SAB readiness.
   Add `--require-archive-key` for the encrypted archive gate.
-- Run one bridge instance per state directory. Protect `torrents.json`,
-  `usenet.json` and staging as private metadata. The Usenet journal
-  stores job metadata and a digest. It does not retain NZB bodies.
+- Run one bridge instance per private state directory. Bridge refuses
+  to start if `STATE_DIR` is a symlink or the filesystem cannot lock
+  the directory with `flock`. Bridge holds the lock until exit. A second
+  writer exits before touching staging or either journal, even on a
+  different port. Older versions do not honor this lock.
+  `--check-usenet` can still run while the lock is held.
+  Protect `torrents.json`, `usenet.json` and staging as private metadata.
+  The Usenet journal stores job metadata and a digest. It does not
+  retain NZB bodies.
 - Each new torrent job gets its own directory, even when two release
   titles are identical. Use the completed job's `content_path` instead
   of constructing a path from the title. Existing journal paths remain
@@ -180,7 +189,7 @@ the NZB declaration alone says nothing about provider availability.
   another job references it.
 - Detailed NZB refusal messages live in memory until removal or restart.
   The journal retains the generic failure so an older reader can reopen
-  it. The rejection log includes the status and fixed code.
+  it. The rejection log includes the status, reason and any fixed detail.
 - A temporary failure or interrupted NZB admission leaves a paused job.
   Diagnose the cause before explicitly removing and resubmitting it.
   Retrying the identical upload while held returns its existing job ID.

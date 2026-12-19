@@ -18,6 +18,7 @@ import base64
 import contextlib
 import email.parser
 import email.policy
+import fcntl
 import hashlib
 import http.client
 import json
@@ -969,6 +970,23 @@ NZB_REJECTIONS = {
     ),
 }
 
+# A detail may refine only its own status-checked parent reason.
+NZB_DETAILS = {
+    "archive_header": {
+        "signature": "The probed bytes do not start with a supported RAR signature",
+        "truncated": "The probed bytes do not contain a complete RAR header",
+        "checksum": "The RAR header checksum failed",
+        "unsupported_flags": "The RAR header flags are unsupported",
+        "volume_mismatch": "The RAR header does not match the expected volume position",
+    },
+    "nzb_no_supported_video": {
+        "samples_only": "The only recognized video names are samples",
+        "sidecars_only": "The NZB lists only recognized sidecars",
+        "unknown_suffix": "The NZB includes an unrecognized file suffix",
+        "opaque_or_ambiguous": "The NZB includes opaque or ambiguous filenames",
+    },
+}
+
 
 class UnsupportedNZB(Exception):
     pass
@@ -1098,13 +1116,25 @@ def submit_nzb(data):
                 fallback, reasons = NZB_REJECTIONS[reply.status]
                 codes = reply.headers.get_all("X-Flodni-NZB-Reason", [])
                 code = codes[0] if len(codes) == 1 else ""
-                detail = reasons.get(code)
-                if detail is None:
-                    code, detail = "unspecified", fallback
+                message = reasons.get(code)
+                if message is None:
+                    code, message = "unspecified", fallback
+                details = reply.headers.get_all("X-Flodni-NZB-Detail", [])
+                detail = details[0] if len(details) == 1 else ""
+                explanation = NZB_DETAILS.get(code, {}).get(detail)
+                log_detail = history_detail = ""
+                if explanation:
+                    message = explanation
+                    log_detail = f" detail={detail}"
+                    history_detail = f", {detail}"
                 # A broken log stream must not turn a terminal rejection into a hold.
                 with contextlib.suppress(OSError):
-                    log(f"Usenet NZB rejected status={reply.status} reason={code}")
-                raise UnsupportedNZB(f"{detail} (Flodni HTTP {reply.status}, {code})")
+                    log(
+                        f"Usenet NZB rejected status={reply.status} reason={code}{log_detail}"
+                    )
+                raise UnsupportedNZB(
+                    f"{message} (Flodni HTTP {reply.status}, {code}{history_detail})"
+                )
             if reply.status != 201:
                 raise OSError
             return json.loads(reply.read(128 * 1024))
@@ -1834,6 +1864,26 @@ def main(args):
         return
     if args:
         sys.exit(f"Usage: {usage}")
+    # Both journals are atomically replaced. Lock their stable parent for
+    # the whole server lifetime, including startup recovery and staging.
+    with contextlib.ExitStack() as stack:
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            directory = os.open(STATE_DIR, os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, directory)
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Bridge state directory already in use")
+        except OSError:
+            sys.exit("Bridge state lock unavailable")
+        server = start_server()
+        # Daemon writers can outlive serve_forever() during exception
+        # handling. Only the OS may close this descriptor after startup.
+        stack.pop_all()
+    server.serve_forever()
+
+
+def start_server():
     try:
         LINK_ROOT.mkdir(parents=True, exist_ok=True)
         # Arr health checks expect category folders before the first grab.
@@ -1843,7 +1893,6 @@ def main(args):
     except OSError:
         sys.exit("Bridge staging unavailable")
     try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
         Bridge.store = Store(STATE_DIR / "torrents.json")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         sys.exit("Bridge torrent state unavailable")
@@ -1859,7 +1908,7 @@ def main(args):
     except (OSError, OverflowError):
         sys.exit("Bridge listener unavailable")
     log(f"Bridge listening on port {PORT}")
-    server.serve_forever()
+    return server
 
 
 if __name__ == "__main__":

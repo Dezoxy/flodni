@@ -1,8 +1,8 @@
 # Roadmap
 
-What is being worked on, in order. Each step is one pull request, merged only
-when every required check passes. [ideas.md](ideas.md) holds what is not
-planned yet.
+What is being worked on, in order. A step may span independently tested pull
+requests. Each merges only after review and all required checks pass.
+[ideas.md](ideas.md) holds what is not planned yet.
 
 ## Playback, imports and Bridge
 
@@ -12,14 +12,11 @@ planned yet.
    both directions, ignore opening and secondary-reader probes, and preserve
    the reader budget.
    [Upstream resume fix](https://github.com/MrRobotoGit/tiramisu/commit/d274cad)
-2. **NZB and RAR failure reasons.** [PLANNED] Refine the existing Flodni core
-   reasons with fixed details that omit input metadata. For `archive_header`,
-   distinguish signature errors, truncation, checksum failures, unsupported
-   flags and volume mismatch. For `nzb_no_supported_video`, distinguish
-   samples only, sidecars only, unknown suffix, and opaque or ambiguous names.
-   Keep parent error codes, HTTP statuses and strict validation. Use
-   synthetic fixtures to verify each detail, rejection before provider access
-   where applicable, and separate reporting for article availability failures.
+2. **NZB and RAR failure reasons.** [IMPLEMENTED] Flodni reports optional
+   [fixed details](deploy/usenet.md#rejection-reason-header) for unsupported
+   NZB selections and RAR header failures. Bridge checks each detail against
+   its parent reason before showing it. Synthetic tests cover both formats,
+   rejection before provider access and separate article failures.
 3. **Primary video duration warning.** [IMPLEMENTED] Core logs a
    [duration warning](deploy/usenet.md#primary-video-duration-warning) when
    verified direct MKV metadata shows a single video of at most 60 seconds
@@ -55,23 +52,22 @@ planned yet.
    cursor and include removals. Test that applying changes yields the same
    library as a full refresh and that a stale cursor triggers a full refresh.
    [Upstream cursor](https://github.com/MrRobotoGit/tiramisu/commit/048afaa)
-10. **Reject stale warmup buffers after piece repair.** [PLANNED] **Must fix.**
-    The [warmup gate](../internal/warmup/warmup.go) checks the range's current
-    verification state. The
-    [synthetic cache test](../internal/warmup/index_test.go)
-    `TestStaleBytesPassTheGateOfARepairedPieceToday` shows that bytes copied
-    before repair can overwrite verified data. Full playback remains unverified.
-    Test a read spanning hash failure and repair through FUSE. Require repaired
-    bytes across the affected range and preserve the existing verified disk
-    window during a failed refetch.
-11. **Enforce one Bridge writer per state directory.** [PLANNED] **Must fix.**
-    [Bridge startup](../bridge/flodni_bridge.py) creates staging directories and
-    rewrites interrupted torrent rows before binding its listener. Acquire an
-    exclusive lock before staging and journal mutations and hold it across
-    atomic journal replacements. Start two processes with the same state and
-    distinct ports. After the first replaces the journal, check that the second
-    still exits without changing journals or staging. Check that retrying
-    startup succeeds after the first exits.
+10. **Reject stale warmup buffers after piece repair.** [IMPLEMENTED]
+    The [warmup gate](../internal/warmup/warmup.go) copies verified bytes
+    from resident pieces. A missing or changed piece leaves existing head
+    and tail coverage intact. The
+    [FUSE regression](../internal/daemon/warmup_repair_test.go) simulates
+    a hash failure and repair during read-ahead and checks the full affected
+    range through the read handler. Set `FLODNI_TEST_REPAIR_FUSE=1` to run
+    `TestWarmupReadAcrossPieceRepair` through a Linux kernel mount. The
+    engine is simulated in both cases. Full playback remains unverified.
+11. **Enforce one Bridge writer per state directory.** [FINISHED]
+    [Bridge startup](../bridge/flodni_bridge.py) locks the state directory
+    before staging and journal recovery. The lock survives atomic journal
+    replacements. A [two-process test](../bridge/tests/test_bridge_boundaries.py)
+    checks that a second writer on another port exits without touching either
+    journal or creating staging, the first keeps serving, and a replacement
+    can start after it exits.
 12. **Evict torrent RAM by bytes released from the active cache.** [PLANNED]
     The [eviction loop](../internal/gostorm/torr/storage/torrstor/cache.go)
     estimates how many pieces to drop using the nominal piece length. Use the
@@ -1519,10 +1515,10 @@ code, not a reproduction. In merge order, one pull request each:
    file, ends pump reads over it and restarts a stream positioned on it, and
    drops again after the fetch bound. Only legacy mode cuts the SSD: index
    mode holds only verified bytes, the one good copy a failed refetch must
-   not take. Residual: index mode's gate still trusts a caller's bytes, so a
-   fetch spanning the failure and the repair can still write stale ones; no
-   test drives a live engine's hash failure end to end. Adapted from upstream
-   71393a5 and its `piecedrop` design.
+   not take. At this step the gate still trusted caller buffers across a
+   failure and repair. [Step 10](#playback-imports-and-bridge) closes that
+   gap. No test drives a live engine's hash failure end to end. Adapted from
+   upstream 71393a5 and its `piecedrop` design.
 4. **Short read-ahead chunks.** [FINISHED] A chunk under half the base size,
    such as a partial fill at the end of a file, uses a buffer sized to its
    data and bypasses the pool. Full adaptive chunks still use pooled buffers.

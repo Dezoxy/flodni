@@ -17,7 +17,10 @@ import (
 func indexCache(t *testing.T, dir string) *DiskWarmupCache {
 	t.Helper()
 	oldHead, oldTail, oldBoundary, oldPersist, oldVerified, oldFetch := FileSize, TailWarmupSize, headBoundaryChunk, persistTails, RangeVerified, TailFetch
+	oldRead := ReadVerified
+	ReadVerified = nil
 	t.Cleanup(func() {
+		ReadVerified = oldRead
 		FileSize, TailWarmupSize, headBoundaryChunk, persistTails, RangeVerified, TailFetch = oldHead, oldTail, oldBoundary, oldPersist, oldVerified, oldFetch
 	})
 	FileSize, TailWarmupSize = 1<<20, 1<<20
@@ -147,11 +150,11 @@ func TestUnverifiedBlocksWaitForTheirPieces(t *testing.T) {
 	defer func() { RequestPieces = nil }()
 	// The piece is re-downloaded after a failed hash: the verified bytes are 2s, the
 	// copy the read handed out was 1s. The cache must hold the verified bytes.
-	TailFetch = func(_ string, _ int, _ int64, buf []byte) (int, error) {
+	ReadVerified = func(_ string, _ int, _ int64, buf []byte) bool {
 		for i := range buf {
 			buf[i] = 2
 		}
-		return len(buf), nil
+		return true
 	}
 	d.WriteChunk("h", 4, bytes.Repeat([]byte{1}, 1<<20), 0)
 	time.Sleep(50 * time.Millisecond)
@@ -179,7 +182,7 @@ func TestWaiterDoesNotResurrectARemovedFile(t *testing.T) {
 
 	var ok atomic.Bool
 	RangeVerified = func(string, int, int64, int64) bool { return ok.Load() }
-	TailFetch = func(_ string, _ int, _ int64, buf []byte) (int, error) { return len(buf), nil }
+	ReadVerified = func(_ string, _ int, _ int64, buf []byte) bool { return true }
 	const fileSize = 10 << 20
 	d.WriteTail("h", 6, make([]byte, 4096), fileSize-4096, fileSize)
 	d.RemoveHash("h")
@@ -197,6 +200,7 @@ func TestBlocksThatNeverVerifyAreDropped(t *testing.T) {
 	verifyPollInterval, verifyWaitMax = 5*time.Millisecond, 30*time.Millisecond
 
 	RangeVerified = func(string, int, int64, int64) bool { return false }
+	ReadVerified = func(string, int, int64, []byte) bool { t.Error("read before verification"); return false }
 	before := UnverifiedDrops()
 	const fileSize = 10 << 20
 	d.WriteTail("h", 5, make([]byte, 4096), fileSize-4096, fileSize)
@@ -217,11 +221,11 @@ func TestIndexTailFillWaitsAndWritesTheWholeWindow(t *testing.T) {
 	var reqOff, reqLen atomic.Int64
 	RangeVerified = func(string, int, int64, int64) bool { return ok.Load() }
 	RequestPieces = func(_ string, _ int, off, n int64) { reqOff.Store(off); reqLen.Store(n) }
-	TailFetch = func(_ string, _ int, _ int64, buf []byte) (int, error) {
+	ReadVerified = func(_ string, _ int, _ int64, buf []byte) bool {
 		for i := range buf {
 			buf[i] = 3
 		}
-		return len(buf), nil
+		return true
 	}
 	d.EnsureTail("h", 7, fileSize)
 	waitFor(t, "piece request", func() bool { return reqLen.Load() > 0 })
@@ -241,48 +245,70 @@ func TestIndexTailFillWaitsAndWritesTheWholeWindow(t *testing.T) {
 	}
 }
 
-// The two tests below are characterization tests, not specifications: they pin what the
-// verification gate does today when the bytes handed to it predate a failed hash, as
-// evidence for the design of a drop. The "Today" suffix says so; when a drop exists they
-// are to be replaced, not kept.
-
-// The gate asks one question, whether the range is verified now. It never asks whether the
-// bytes in hand are the ones that were verified. A RAM copy taken before a hash failure,
-// handed over after the piece was repaired, therefore passes and replaces the SSD bytes.
-func TestStaleBytesPassTheGateOfARepairedPieceToday(t *testing.T) {
+// A late responsive read can overlap a known-good prefix and extend the
+// window. Checking completion now cannot vouch for a pre-repair buffer.
+func TestRepairedBytesReachBothWindows(t *testing.T) {
 	d := indexCache(t, t.TempDir())
-	const verifiedByte, staleByte = 2, 1
-
-	var refetches atomic.Int32
-	RangeVerified = func(string, int, int64, int64) bool { return true } // the piece was repaired
-	TailFetch = func(_ string, _ int, _ int64, buf []byte) (int, error) {
-		refetches.Add(1)
+	const size = 10<<20 + 173
+	const prefix, overlap, end = 8192, 4123, 16739
+	tail := TailStart(size)
+	want := func(off int64, n int) []byte {
+		buf := make([]byte, n)
 		for i := range buf {
-			buf[i] = verifiedByte
+			buf[i] = byte((off + int64(i)) % 251)
 		}
-		return len(buf), nil
+		return buf
+	}
+	RangeVerified = func(string, int, int64, int64) bool { return true }
+	fail := false
+	ReadVerified = func(hash string, id int, off int64, buf []byte) bool {
+		if id == 9 {
+			return true // head write barrier
+		}
+		if hash != "h" || id != 8 {
+			t.Fatalf("wrong file %q %d", hash, id)
+		}
+		if fail {
+			clear(buf)
+			return false
+		}
+		copy(buf, want(off, len(buf)))
+		return true
 	}
 
-	// The verified bytes reach the SSD first.
-	d.WriteChunk("h", 8, bytes.Repeat([]byte{verifiedByte}, 1<<20), 0)
-	waitFor(t, "verified head write", func() bool { return d.GetAvailableRange("h", 8) == 1<<20 })
-	buf := make([]byte, 16)
-	if n, _ := d.ReadAt("h", 8, buf, 0); n != 16 || buf[0] != verifiedByte {
-		t.Fatalf("setup: n=%d first=%d", n, buf[0])
+	d.WriteChunk("h", 8, want(0, prefix), 0)
+	d.WriteTail("h", 8, want(tail, prefix), tail, size)
+	waitFor(t, "verified prefix", func() bool { return d.GetAvailableRange("h", 8) == prefix })
+	check := func(n int) {
+		t.Helper()
+		buf := make([]byte, n+1)
+		if got, _ := d.ReadAt("h", 8, buf, 0); got != n || !bytes.Equal(buf[:n], want(0, n)) {
+			t.Errorf("head differs from repaired range [0,%d), got %d bytes", n, got)
+		}
+		if got, _ := d.ReadTail("h", 8, buf[:n], tail, size); got != n || !bytes.Equal(buf[:n], want(tail, n)) {
+			t.Errorf("tail differs from repaired range [%d,%d), got %d bytes", tail, tail+int64(n), got)
+		}
+		if got, _ := d.ReadTail("h", 8, buf[:1], tail+int64(n), size); got != 0 {
+			t.Error("tail coverage extends beyond verified data")
+		}
 	}
-
-	// A stale RAM copy of the same range arrives after the repair: the gate lets it
-	// through and it overwrites the covered, verified bytes.
-	d.WriteChunk("h", 8, bytes.Repeat([]byte{staleByte}, 1<<20), 0)
-	waitFor(t, "stale bytes served", func() bool {
-		n, _ := d.ReadAt("h", 8, buf, 0)
-		return n == 16 && buf[0] == staleByte
-	})
-	if refetches.Load() != 0 {
-		t.Fatalf("the gate re-read the range %d times: it can tell old bytes from new now, update this test", refetches.Load())
+	stale := bytes.Repeat([]byte{0xff}, end-overlap)
+	late := func() {
+		d.WriteChunk("h", 8, stale, overlap)
+		d.WriteTail("h", 8, stale, tail+overlap, size)
 	}
-	if d.GetAvailableRange("h", 8) != 1<<20 {
-		t.Fatalf("coverage changed: %d", d.GetAvailableRange("h", 8))
+	fail = true
+	late()
+	// A later head on the same worker is a barrier for the failed write.
+	d.WriteChunk("h", 9, []byte{1}, 0)
+	waitFor(t, "head write barrier", func() bool { return d.GetAvailableRange("h", 9) == 1 })
+	check(prefix)
+	fail = false
+	late()
+	waitFor(t, "repaired head", func() bool { return d.GetAvailableRange("h", 8) == end })
+	check(end)
+	if !bytes.Equal(stale, bytes.Repeat([]byte{0xff}, len(stale))) {
+		t.Error("changed the caller's responsive read buffer")
 	}
 }
 
@@ -349,9 +375,9 @@ func TestColdPolicySkipsNewQueuedAndRunningTailFills(t *testing.T) {
 		}
 	}
 	RangeVerified = func(hash string, _ int, _, _ int64) bool { return hash == "normal" }
-	TailFetch = func(_ string, _ int, _ int64, buf []byte) (int, error) {
+	ReadVerified = func(_ string, _ int, _ int64, buf []byte) bool {
 		fetches.Add(1)
-		return len(buf), nil
+		return true
 	}
 	d.EnsureTail("running", 1, fileSize)
 	select {

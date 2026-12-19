@@ -21,7 +21,9 @@ ports, and uses isolated Docker volumes and temporary credentials.
 Docker resolves service aliases inside that network. DNS forwarding for
 other names is directed to container loopback. The harness
 removes its own containers, volumes, and network at exit. Only the Flodni
-container receives the FUSE device and mount capability.
+container receives the FUSE device and mount capability. The harness uses
+Core's default mount at `/mnt/flodni-virtual` and sets `CLOUD_ROOT` to
+that path for both the bridge and the import helper.
 
 The existing Go seeder serves the tracker and torrent peer. A fixture
 HTTP service captures the `.torrent` the seeder generates and supplies
