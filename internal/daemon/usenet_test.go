@@ -254,8 +254,24 @@ func TestUsenetUpload(t *testing.T) {
 		{strings.Replace(nzb, ".mkv", ".rar", 1), 422, "unsupported NZB\n", "nzb_archive_volumes"},
 	} {
 		rec := call(handler, "POST", tc.body, tc.code)
-		if got := rec.Header().Get(nzbReasonHeader); got != tc.reason || rec.Body.String() != tc.text {
+		if got := rec.Header().Get(nzbReasonHeader); got != tc.reason || rec.Body.String() != tc.text || rec.Header().Get("X-Flodni-NZB-Detail") != "" {
 			t.Fatalf("got header %q and body %q, want %q and %q", got, rec.Body.String(), tc.reason, tc.text)
+		}
+	}
+	const archive = `<nzb>
+	<file subject="test.rar"><segments><segment number="1">one@example.org</segment></segments></file>
+	<file subject="test.r00"><segments><segment number="1">two@example.org</segment></segments></file>
+	</nzb>`
+	for _, tc := range []struct {
+		body, reason, detail string
+	}{
+		{strings.Replace(nzb, ".mkv", ".nfo", 1), "nzb_no_supported_video", "sidecars_only"},
+		{archive, "archive_header", "signature"},
+	} {
+		rec := call(handler, "POST", tc.body, 422)
+		if rec.Header().Get(nzbReasonHeader) != tc.reason || rec.Header().Get("X-Flodni-NZB-Detail") != tc.detail ||
+			rec.Body.String() != "unsupported NZB\n" {
+			t.Fatalf("unexpected NZB rejection: %v %q", rec.Header(), rec.Body.String())
 		}
 	}
 	failure = errors.New("provider detail one@example.org")

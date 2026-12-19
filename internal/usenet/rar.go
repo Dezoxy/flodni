@@ -35,17 +35,37 @@ func (d *rarDecoder) parse(ctx context.Context, first, last Article, index, coun
 	return d.parseRAR4(ctx, first, last, index, count)
 }
 
+func rejectHeader(detail rejectionDetail) error {
+	return rejection{reason: reasonArchiveHeader, detail: detail, cause: ErrUnsupported}
+}
+
+// An incomplete prefix does not establish a different file format.
+func rejectSignature(data []byte) error {
+	if bytes.HasPrefix([]byte("Rar!\x1a\x07\x01\x00"), data) {
+		return rejectHeader(detailTruncated)
+	}
+	return rejectHeader(detailSignature)
+}
+
 func (d *rarDecoder) parseRAR4(ctx context.Context, first, last Article, index, count int) (rarMember, error) {
 	const magic = "Rar!\x1a\x07\x00"
 	if !bytes.HasPrefix(first.Data, []byte(magic)) {
-		return rarMember{}, reject(reasonArchiveHeader, ErrUnsupported)
+		return rarMember{}, rejectSignature(first.Data)
 	}
-	main, flags := rar4Header(first.Data[len(magic):], 0x73)
+	main, flags, detail := rar4Header(first.Data[len(magic):], 0x73)
 	const encryptedHeaders = 0x0080
 	// The main header is always clear, even with encryption enabled.
-	if len(main) != 13 || flags&^(0x0115|encryptedHeaders) != 0 || flags&1 == 0 || (flags&0x100 != 0) != (index == 0) ||
-		!bytes.Equal(main[7:], make([]byte, 6)) {
-		return rarMember{}, reject(reasonArchiveHeader, ErrUnsupported)
+	if len(main) != 13 {
+		return rarMember{}, rejectHeader(detail)
+	}
+	if flags&^(0x0115|encryptedHeaders) != 0 || flags&1 == 0 {
+		return rarMember{}, rejectHeader(detailUnsupportedFlags)
+	}
+	if (flags&0x100 != 0) != (index == 0) {
+		return rarMember{}, rejectHeader(detailVolumeMismatch)
+	}
+	if !bytes.Equal(main[7:], make([]byte, 6)) {
+		return rarMember{}, rejectHeader("")
 	}
 	headerCrypt := flags&encryptedHeaders != 0
 	start := len(magic) + len(main)
@@ -53,7 +73,7 @@ func (d *rarDecoder) parseRAR4(ctx context.Context, first, last Article, index, 
 	if err != nil {
 		return rarMember{}, err
 	}
-	file, flags := rar4Header(fileData, 0x74)
+	file, flags, _ := rar4Header(fileData, 0x74)
 	const memberCrypt, memberSalt = 0x0004, 0x0400
 	encrypted := flags&memberCrypt != 0
 	if len(file) < 32 || flags&0x8000 == 0 || flags&^(0x93e3|memberCrypt|memberSalt) != 0 || flags&0xe0 == 0xe0 ||
@@ -140,16 +160,22 @@ func (d *rarDecoder) openRAR4Header(ctx context.Context, data []byte, encrypted 
 }
 
 // RAR 4.x headers carry the low 16 bits of CRC32 over type through header end.
-func rar4Header(data []byte, kind byte) ([]byte, uint16) {
+func rar4Header(data []byte, kind byte) ([]byte, uint16, rejectionDetail) {
 	le := binary.LittleEndian
-	if len(data) < 7 || data[2] != kind {
-		return nil, 0
+	if len(data) < 7 {
+		return nil, 0, detailTruncated
 	}
 	n := int(le.Uint16(data[5:]))
-	if n < 7 || n > len(data) || le.Uint16(data) != uint16(crc32.ChecksumIEEE(data[2:n])) {
-		return nil, 0
+	if data[2] != kind || n < 7 {
+		return nil, 0, ""
 	}
-	return data[:n], le.Uint16(data[3:])
+	if n > len(data) {
+		return nil, 0, detailTruncated
+	}
+	if le.Uint16(data) != uint16(crc32.ChecksumIEEE(data[2:n])) {
+		return nil, 0, detailChecksum
+	}
+	return data[:n], le.Uint16(data[3:]), ""
 }
 
 func rar4Regular(file []byte) bool {
@@ -189,7 +215,7 @@ func rar4Times(data []byte, extended bool) bool {
 }
 
 func rar4End(data []byte, index, count int) bool {
-	end, flags := rar4Header(data, 0x7b)
+	end, flags, _ := rar4Header(data, 0x7b)
 	if end == nil || len(end) != len(data) || flags&^0x400f != 0 || (flags&1 != 0) != (index < count-1) {
 		return false
 	}
