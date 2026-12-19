@@ -1242,6 +1242,255 @@ func TestStartNativePumpResumesFromTheCachedOffsetAndAnchorsToThePlayer(t *testi
 	}
 }
 
+func TestOverlappingResumeReadsKeepTheNewerSeek(t *testing.T) {
+	useEngineReadPath(t)
+	h := engineHandle("/test/resume-overlap.mkv", probeSize)
+	h.isPrimaryHandle.Store(true)
+	h.pumpState = &NativePumpState{path: h.path}
+	h.pumpState.resumeTarget.Store(-probeAt)
+	const older, newer = 420 * mb, 380 * mb
+	// Both reads have recorded their positions. The older read reaches
+	// the correction step only after the newer one has published its seek.
+	atomic.StoreInt64(&h.lastOff, older)
+	atomic.StoreInt64(&h.lastOff, newer)
+	h.resumeFollow.Store(newer)
+	// A header arrives after the landing was recorded but before it
+	// was queued. It must not restore the older persisted position.
+	app.playbackRegistry.Store(h.path, &PlaybackState{Path: h.path, IsHealthy: true})
+	raCache.Put(h.path, 4096, 8191, wantPattern(4096, 4096))
+	readBytes(t, h, 4096, 4096)
+	if got := h.followOff(); got != newer {
+		t.Fatalf("header replaced the live landing at %d MiB with %d MiB", newer/mb, got/mb)
+	}
+	h.queueResumeCorrection(h.pumpState, newer)
+	h.queueResumeCorrection(h.pumpState, older)
+	if got := h.pumpState.resumeTarget.Load(); got != newer {
+		t.Fatalf("queued %d MiB, want the newer read at %d MiB", got/mb, newer/mb)
+	}
+}
+
+func TestResumeCorrectionSurvivesOlderDemandCompletion(t *testing.T) {
+	fe := useEngineReadPath(t)
+	h := engineHandle("/test/resume-demand.mkv", probeSize)
+	h.isPrimaryHandle.Store(true)
+	h.pumpState = &NativePumpState{path: h.path}
+	app.playbackRegistry.Store(h.path, &PlaybackState{Path: h.path, IsHealthy: true})
+	if !h.seedResumeAnchor(nil, probeAt) {
+		t.Fatal("expected a saved resume position")
+	}
+	const older, newer = 420 * mb, 404 * mb
+	fe.aheadFn = func(_ int, off int64, buf, dest []byte, onFill func(int, bool, error)) (int, error) {
+		if got := h.pumpState.resumeTarget.Load(); got != older {
+			t.Fatalf("first read queued %d MiB, want %d MiB", got/mb, older/mb)
+		}
+		// The second read has published its landing under the handle lock.
+		// Let the first demand fetch finish before the second queues it.
+		h.mu.Lock()
+		h.resumeFollow.Store(newer)
+		atomic.StoreInt64(&h.lastOff, newer)
+		h.mu.Unlock()
+		return fillAhead(off, buf, dest, onFill)
+	}
+	if got := readBytes(t, h, probeStep, older); !bytes.Equal(got, wantPattern(probeStep, older)) {
+		t.Fatal("wrong bytes from the older demand fetch")
+	}
+	h.queueResumeCorrection(h.pumpState, newer)
+	if got := h.pumpState.resumeTarget.Load(); got != newer || h.followOff() != newer {
+		t.Fatalf("after older demand completion: queued %d MiB, following %d MiB, want %d MiB", got/mb, h.followOff()/mb, newer/mb)
+	}
+}
+
+func TestDelayedResumeSeedLeavesTheLiveReadAlone(t *testing.T) {
+	useEngineReadPath(t)
+	h := engineHandle("/test/resume-late.mkv", probeSize)
+	// A read wins while startup is still looking up the persisted offset.
+	const off = 380 * mb
+	raCache.Put(h.path, off, off+probeStep-1, wantPattern(probeStep, off))
+	readBytes(t, h, probeStep, off)
+	if h.seedResumeAnchor(nil, probeAt) || h.followOff() != off {
+		t.Fatalf("late seed replaced the live read at %d MiB with %d MiB", off/mb, h.followOff()/mb)
+	}
+}
+
+func checkResumeOpenCount(t *testing.T, path string) {
+	start := globalOpenTracker.CountByPath(path)
+	t.Cleanup(func() {
+		if got := globalOpenTracker.CountByPath(path); got != start {
+			t.Errorf("open count after resume cleanup = %d, want %d", got, start)
+		}
+	})
+}
+
+func TestNativePumpKeepsTheResumeAnchorThroughOpeningProbes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		off  int64
+	}{
+		{"header", 4096},
+		{"index after header", probeSize - 4*mb},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const path = "/test/resume-opening.mkv"
+			checkResumeOpenCount(t, path)
+			sim := newPumpSim(t, path, probeSize, probeAt, 0)
+			player := sim.open("player")
+			t.Cleanup(player.h.uncountOpen)
+			sim.settle()
+			player.read(0, 4096)
+			player.read(tc.off, 4096)
+			sim.settle()
+			if !pumpRegistered(sim.path) {
+				t.Fatal("opening probe ended the pump")
+			}
+			for _, call := range sim.pumpReads() {
+				if call.off < probeAt || call.off > probeAt+gc().ReadAheadBudget {
+					t.Fatalf("opening probe sent the pump to %d MiB, want it near %d MiB", call.off/mb, probeAt/mb)
+				}
+			}
+		})
+	}
+}
+
+// Pause the first ReadAt so opening probes and the first playback read
+// arrive while the pump is still filling the persisted resume chunk.
+func TestNativePumpCorrectsTheFirstResumeRead(t *testing.T) {
+	const chunk = 4 * mb
+	for _, tc := range []struct {
+		name             string
+		seed, target     int64
+		hold, seek, late bool
+		headers          []int64
+	}{
+		{name: "before", seed: probeAt, target: 380 * mb},
+		{name: "after", seed: probeAt, target: 420 * mb},
+		{name: "newer seek wins", seed: probeAt, target: 380 * mb, seek: true},
+		{name: "inside the head window", seed: 80 * mb, target: 60 * mb},
+		{name: "restart from zero", seed: probeAt},
+		{name: "budget checks the corrected chunk", seed: warmup.FileSize - 2*chunk, target: warmup.FileSize + 3*chunk, hold: true},
+		{name: "header after landing", seed: probeAt, target: 380 * mb, headers: []int64{4096}},
+		{name: "zero after landing", seed: probeAt, target: 380 * mb, headers: []int64{0}},
+		{name: "header during corrected fill", seed: probeAt, target: 380 * mb, late: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fe, s, h := wireEnv(t)
+			checkResumeOpenCount(t, s.path)
+			secondary := engineHandle(s.path, s.size)
+			secondary.hasSlot.Store(false)
+			// Run after the pump has been cancelled and joined.
+			t.Cleanup(h.uncountOpen)
+			t.Cleanup(secondary.uncountOpen)
+			play := &PlaybackState{Path: s.path, IsHealthy: true, LastSeekOff: tc.seed}
+			app.playbackRegistry.Store(s.path, play)
+			h.hasSlot.Store(false)
+			h.lastActivityTime = time.Now()
+			registerHandle(t, h)
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			corrected := make(chan struct{})
+			releaseCorrected := sync.OnceFunc(func() { close(corrected) })
+			rd := &fakeReader{readFn: func(i int, p []byte, off int64) (int, error) {
+				if i == 0 {
+					<-resume
+				} else if i == 1 && tc.late {
+					<-corrected
+				}
+				fillPattern(p, off)
+				return len(p), nil
+			}}
+			fe.newRead = func() *fakeReader { return rd }
+			h.startNativePump(testHash, 3)
+			t.Cleanup(func() {
+				h.pumpCancel()
+				release()
+				releaseCorrected()
+				waitUntil(t, "the pump to stop", func() bool { return !h.hasSlot.Load() })
+			})
+			waitUntil(t, "the first pump read", func() bool { return len(rd.readCalls()) > 0 })
+			if first := rd.readCalls()[0].off; first != tc.seed {
+				t.Fatalf("first pump read = %d, want saved position %d", first, tc.seed)
+			}
+
+			// Partial hits serve the exact request without filling the whole
+			// chunk. The pump must fill the gap at the next chunk decision.
+			read := func(reader *MkvHandle, off int64) {
+				t.Helper()
+				data := wantPattern(probeStep, off)
+				raCache.Put(s.path, off, off+probeStep-1, data)
+				if got := readBytes(t, reader, probeStep, off); !bytes.Equal(got, data) {
+					t.Fatalf("wrong bytes at %d", off)
+				}
+			}
+			secondary.startNativePump(testHash, 3)
+			registerHandle(t, secondary)
+			read(secondary, tc.seed+8*chunk)
+			read(h, s.size-chunk)
+			read(h, 0)
+			if tc.seek {
+				read(h, tc.target+8*chunk+probeStep)
+			}
+			if tc.target == 0 {
+				for i := int64(1); i <= primaryProofReads; i++ {
+					read(h, i*probeStep)
+				}
+			} else {
+				read(h, tc.target+probeStep)
+			}
+			for _, off := range tc.headers {
+				read(h, off)
+			}
+			read(secondary, tc.seed+6*chunk)
+			if n := rd.interrupts.Load(); n != 0 {
+				t.Fatalf("opening probes interrupted the pump %d times", n)
+			}
+			if tc.hold {
+				play.SetHealthy(false)
+				if budgetBlocksFetch(s.path, tc.seed+chunk, chunk, s.size) || !budgetBlocksFetch(s.path, tc.target, chunk, s.size) {
+					t.Fatal("setup: only the corrected chunk should be refused")
+				}
+			}
+			release()
+			if tc.hold {
+				waitUntil(t, "the first fill", func() bool {
+					return raCache.Covered(s.path, tc.seed, tc.seed+chunk-1)
+				})
+				time.Sleep(300 * time.Millisecond)
+				if calls := rd.readCalls(); len(calls) != 1 {
+					t.Fatalf("pump did not park at the refused target: %+v", calls)
+				}
+				play.SetHealthy(true)
+			}
+			waitUntil(t, "the next pump read", func() bool { return len(rd.readCalls()) > 1 })
+			if got := rd.readCalls()[1].off; got != tc.target {
+				t.Fatalf("next pump read = %d MiB, want playback chunk %d MiB", got/mb, tc.target/mb)
+			}
+			if tc.late {
+				read(h, 4096)
+				releaseCorrected()
+				if n := rd.interrupts.Load(); n != 0 {
+					t.Errorf("header interrupted the corrected fill %d times", n)
+				}
+			}
+			if len(tc.headers) != 0 || tc.late {
+				waitUntil(t, "the next chunk after the corrected read", func() bool { return len(rd.readCalls()) > 2 })
+				if next := rd.readCalls()[2].off; next != tc.target+chunk {
+					t.Fatalf("header dragged the pump back to %d MiB", next/mb)
+				}
+			}
+			if tc.late {
+				// Once the player has proved sequential playback a rewind
+				// to the same header offset must be a genuine seek again.
+				for i := int64(0); i <= primaryProofReads; i++ {
+					read(h, tc.target+i*probeStep)
+				}
+				read(h, 4096)
+				if h.followOff() != 4096 || rd.interrupts.Load() != 1 {
+					t.Fatalf("rewind: follow=%d interrupts=%d", h.followOff(), rd.interrupts.Load())
+				}
+			}
+		})
+	}
+}
+
 func TestStartNativePumpAttachesToARunningPump(t *testing.T) {
 	cases := []struct {
 		name         string
