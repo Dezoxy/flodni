@@ -62,6 +62,11 @@ var persistTails = false
 // is written to SSD until this says so. Wired at startup; nil skips the check.
 var RangeVerified func(hash string, fileID int, off, n int64) bool
 
+// ReadVerified copies only bytes that are still resident and verified under
+// the engine's piece locks. A miss may leave a partial copy in dst. Discard
+// the entire buffer then, without opening a reader. Wired with RangeVerified.
+var ReadVerified func(hash string, fileID int, off int64, dst []byte) bool
+
 // RequestPieces asks for the whole pieces under a block that waits for verification, so
 // they complete and get hashed. Wired at startup; nil leaves it to the readers.
 var RequestPieces func(hash string, fileID int, off, n int64)
@@ -820,26 +825,37 @@ func (d *DiskWarmupCache) WriteChunk(hash string, fileID int, data []byte, off i
 			data = data[:FileSize-off]
 		}
 	}
-	if !d.verified(hash, fileID, off, data, func(buf []byte) { d.writeChunk(hash, fileID, buf, off) }) {
+	n := len(data)
+	if RangeVerified == nil {
+		d.queueHead(hash, fileID, off, n, func(dst []byte) bool {
+			copy(dst, data)
+			return true
+		})
 		return
 	}
-	d.writeChunk(hash, fileID, data, off)
+	d.whenVerified(hash, fileID, off, int64(n), func() {
+		d.queueHead(hash, fileID, off, n, func(dst []byte) bool {
+			return ReadVerified(hash, fileID, off, dst)
+		})
+	})
 }
 
-// writeChunk queues a head write that already passed the verification gate.
-func (d *DiskWarmupCache) writeChunk(hash string, fileID int, data []byte, off int64) {
+// queueHead fills the worker's own buffer so neither a pooled read buffer
+// nor a second full chunk has to live until the disk write.
+func (d *DiskWarmupCache) queueHead(hash string, fileID int, off int64, n int, fill func([]byte) bool) {
 	bufPtr := warmupWritePool.Get().(*[]byte)
-	if len(*bufPtr) < len(data) {
+	if len(*bufPtr) < n {
 		warmupWritePool.Put(bufPtr)
-		buf := make([]byte, len(data))
-		copy(buf, data)
+		buf := make([]byte, n)
 		bufPtr = &buf
-	} else {
-		copy(*bufPtr, data)
+	}
+	if !fill((*bufPtr)[:n]) {
+		warmupWritePool.Put(bufPtr)
+		return
 	}
 
 	select {
-	case d.writeCh <- warmupWrite{hash, fileID, bufPtr, len(data), off}:
+	case d.writeCh <- warmupWrite{hash, fileID, bufPtr, n, off}:
 	default:
 		writeQueueDrops.Add(1)
 		warmupWritePool.Put(bufPtr)
@@ -1253,14 +1269,21 @@ func readLostToClose(ch *cachedHandle, err error) bool {
 }
 
 func (d *DiskWarmupCache) WriteTail(hash string, fileID int, data []byte, absoluteOffset, fileSize int64) {
-	if !d.verified(hash, fileID, absoluteOffset, data, func(buf []byte) {
+	write := func(buf []byte) {
 		d.writeTail(hash, fileID, buf, absoluteOffset, fileSize)
 		d.noteWrite(hash, fileID)
-	}) {
+	}
+	if RangeVerified == nil {
+		write(data)
 		return
 	}
-	d.writeTail(hash, fileID, data, absoluteOffset, fileSize)
-	d.noteWrite(hash, fileID)
+	n := int64(len(data))
+	d.whenVerified(hash, fileID, absoluteOffset, n, func() {
+		buf := make([]byte, n)
+		if ReadVerified(hash, fileID, absoluteOffset, buf) {
+			write(buf)
+		}
+	})
 }
 
 // writeTail stores a tail write that already passed the verification gate.
@@ -1508,7 +1531,10 @@ var tailFillPacing = 250 * time.Millisecond
 // partially downloaded file compete with the sequential download front and stall the
 // playhead (observed 2026-08-12).
 func (d *DiskWarmupCache) EnsureTail(hash string, fileID int, fileSize int64) {
-	if d == nil || TailFetch == nil || hash == "" || fileSize <= 0 {
+	if d == nil || hash == "" || fileSize <= 0 {
+		return
+	}
+	if (persistTails && ReadVerified == nil) || (!persistTails && TailFetch == nil) {
 		return
 	}
 	job := tailJob{hash: hash, fileID: fileID, fileSize: fileSize}
@@ -1595,29 +1621,30 @@ var (
 	verifyWaitMax      = 60 * time.Second
 )
 
-// verified reports whether data may be written now. When it may not, a copy waits for
-// the pieces in the background and write runs once they verify.
-func (d *DiskWarmupCache) verified(hash string, fileID int, off int64, data []byte, write func([]byte)) bool {
+// whenVerified schedules a fresh resident copy, now or when the pieces
+// complete. A caller's responsive bytes may predate a failed hash and
+// repair even on the immediate path. Never retain them in a waiter.
+func (d *DiskWarmupCache) whenVerified(hash string, fileID int, off, n int64, write func()) {
 	check := RangeVerified
-	if check == nil || len(data) == 0 {
-		return true
+	if ReadVerified == nil || n <= 0 {
+		return
 	}
-	n := int64(len(data))
 	if check(hash, fileID, off, n) {
-		return true
+		write()
+		return
 	}
 	key := hash + "-" + strconv.Itoa(fileID) + "@" + strconv.FormatInt(off, 10) + "+" + strconv.FormatInt(n, 10)
 	if _, busy := d.pendingVerify.LoadOrStore(key, true); busy {
-		return false
+		return
 	}
 	select {
 	case verifySlots <- struct{}{}:
 	default:
 		d.pendingVerify.Delete(key)
-		return false // a scan burst: the next open fetches it again
+		return // a scan burst: the next open fetches it again
 	}
 	gen := d.removals.Load()
-	fetch, poll, wait, request := TailFetch, verifyPollInterval, verifyWaitMax, RequestPieces
+	poll, wait, request := verifyPollInterval, verifyWaitMax, RequestPieces
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -1638,21 +1665,11 @@ func (d *DiskWarmupCache) verified(hash string, fileID int, off int64, data []by
 			if d.removals.Load() != gen {
 				return // the file was removed or evicted meanwhile; don't resurrect it
 			}
-			// The bytes held from the read may predate a failed hash and a re-download:
-			// write a fresh copy of the now verified pieces instead.
-			if fetch == nil {
-				break
-			}
-			buf := make([]byte, n)
-			if got, err := fetch(hash, fileID, off, buf); err != nil || int64(got) != n || !check(hash, fileID, off, n) {
-				break
-			}
-			write(buf)
+			write()
 			return
 		}
 		atomic.AddInt64(&unverifiedDrops, 1)
 	}()
-	return false
 }
 
 // unverifiedDrops counts blocks never written because their pieces did not verify in time.
@@ -1801,7 +1818,7 @@ func (d *DiskWarmupCache) fillIndexTail(job tailJob) {
 			logf.Info(fmt.Sprintf("[DiskWarmup] index tail fill panicked for %s: %v", filepath.Base(job.path), r), "file", filepath.Base(job.path), "r", r)
 		}
 	}()
-	if d.tailBlocked(job) || d.TailReady(job.hash, job.fileID) || TailFetch == nil {
+	if d.tailBlocked(job) || d.TailReady(job.hash, job.fileID) || ReadVerified == nil {
 		return
 	}
 	tailStart, tailLen := d.tailWindow(job.path, job.fileSize)
@@ -1832,16 +1849,7 @@ func (d *DiskWarmupCache) fillIndexTail(job tailJob) {
 	if d.tailBlocked(job) {
 		return
 	}
-	n, err := TailFetch(job.hash, job.fileID, tailStart, buf)
-	if d.tailBlocked(job) {
-		return
-	}
-	if err != nil || int64(n) != tailLen {
-		logf.Info(fmt.Sprintf("[DiskWarmup] Tail fill of %s failed: %d/%d bytes, %v", filepath.Base(job.path), n, tailLen, err), "file", filepath.Base(job.path), "n", n, "tail_len", tailLen, "err", err)
-		return
-	}
-	// Verified before and after the read: the bytes come from hashed pieces.
-	if RangeVerified != nil && !RangeVerified(job.hash, job.fileID, tailStart, tailLen) {
+	if !ReadVerified(job.hash, job.fileID, tailStart, buf) || d.tailBlocked(job) {
 		return
 	}
 	d.writeTail(job.hash, job.fileID, buf, tailStart, job.fileSize)

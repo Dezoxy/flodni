@@ -82,8 +82,7 @@ func TestPumpCachesNothingOfAnInvalidatedRead(t *testing.T) {
 
 // After a hash failure drops the chunk's range, the pump's covered-skip finds nothing to
 // skip: it reads the chunk again and what reaches the SSD is the fresh read, not the RAM
-// copy that predates the failure. (RangeVerified true models the repaired piece, the case
-// phase 1 showed leaking: TestPumpCoveredSkipFeedsRAMBytesToTheSSDToday.)
+// copy that predates the failure.
 func TestPumpCoveredSkipFeedsNothingStaleAfterAHashFailure(t *testing.T) {
 	useEngineReadPath(t)
 	hash := useDiskWarmup(t)
@@ -93,6 +92,7 @@ func TestPumpCoveredSkipFeedsNothingStaleAfterAHashFailure(t *testing.T) {
 		stale = 0xEE // a byte the engine would never serve for this file
 	)
 	oldVerified := warmup.RangeVerified
+	useRepairedBytes(t)
 	warmup.RangeVerified = func(string, int, int64, int64) bool { return true } // the piece was repaired
 	t.Cleanup(func() { warmup.RangeVerified = oldVerified })
 	watchPath(t, path, hash, 3, 100*mb)
@@ -126,10 +126,9 @@ func TestPumpCoveredSkipFeedsNothingStaleAfterAHashFailure(t *testing.T) {
 	}
 }
 
-// The residue: while the gate trusts the caller's bytes, a stale RAM copy handed over after
-// a repair still lands on the SSD. The RAM drop is what closes this, not the gate; this test
-// is the phase-1 characterization kept to show what the drop stands in for.
-func TestPumpCoveredSkipFeedsRAMBytesToTheSSDToday(t *testing.T) {
+// A late fetch can repopulate RAM between the first and second drops. The
+// covered skip must still put repaired bytes on disk without a stream read.
+func TestPumpCoveredSkipStoresRepairedBytes(t *testing.T) {
 	useEngineReadPath(t)
 	hash := useDiskWarmup(t)
 	const (
@@ -138,6 +137,7 @@ func TestPumpCoveredSkipFeedsRAMBytesToTheSSDToday(t *testing.T) {
 		stale = 0xEE
 	)
 	oldVerified := warmup.RangeVerified
+	useRepairedBytes(t)
 	warmup.RangeVerified = func(string, int, int64, int64) bool { return true }
 	t.Cleanup(func() { warmup.RangeVerified = oldVerified })
 
@@ -152,11 +152,11 @@ func TestPumpCoveredSkipFeedsRAMBytesToTheSSDToday(t *testing.T) {
 		t.Fatalf("got (stop=%v, next=%d)", stop, next)
 	}
 	if n := len(rd.readCalls()); n != 0 {
-		t.Fatalf("the pump read %d times: it no longer feeds the SSD from RAM, update this test", n)
+		t.Fatalf("the pump read %d times on a covered range", n)
 	}
 	waitUntil(t, "the head file", func() bool { return warmup.DiskWarmup.GetAvailableRange(hash, 3) >= chunk })
 	onDisk := make([]byte, chunk)
-	if n, _ := warmup.DiskWarmup.ReadAt(hash, 3, onDisk, 0); n != chunk || !bytes.Equal(onDisk, staleBytes) {
-		t.Errorf("the SSD does not hold the RAM copy (n=%d first=%#x)", n, onDisk[0])
+	if n, _ := warmup.DiskWarmup.ReadAt(hash, 3, onDisk, 0); n != chunk || !bytes.Equal(onDisk, wantPattern(chunk, 0)) {
+		t.Errorf("the SSD does not hold the repaired copy (n=%d first=%#x)", n, onDisk[0])
 	}
 }

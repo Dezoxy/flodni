@@ -125,7 +125,7 @@ func TestEvictionCountersByWindow(t *testing.T) {
 func TestWriteQueueDropIsCounted(t *testing.T) {
 	d := &DiskWarmupCache{dir: t.TempDir(), writeCh: make(chan warmupWrite)} // unbuffered, no worker: always full
 	before := CounterStats().WriteQueueDrops
-	d.writeChunk("h", 1, []byte("x"), 0)
+	d.WriteChunk("h", 1, []byte("x"), 0)
 	if got := CounterStats().WriteQueueDrops - before; got != 1 {
 		t.Fatalf("drops +%d, want 1", got)
 	}
