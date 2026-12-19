@@ -57,7 +57,7 @@ func TestTaggedPlainContinuation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, _, err = lib.probe(t.Context(), &r, true)
+			_, _, err = lib.probe(t.Context(), &r, nzbAdmission{verifyPlain: true})
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("probe error = %v, want %v", err, tc.want)
 			}
