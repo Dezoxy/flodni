@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import select
 import socket
 import struct
 import subprocess
@@ -753,6 +754,132 @@ class RecoveryBoundaries(LocalBridgeTest):
 
 
 class BridgeStartupBoundaries(LocalBridgeTest):
+    @contextlib.contextmanager
+    def bridge_process(self, links, *, run="bridge.main([])"):
+        # Keep the real startup path but bind only to loopback on a test host.
+        with socket.socket() as chosen:
+            chosen.bind(("127.0.0.1", 0))
+            port = chosen.getsockname()[1]
+        with subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                (
+                    "import flodni_bridge as bridge\n"
+                    "server = bridge.BridgeServer\n"
+                    "bridge.BridgeServer = lambda addr, h: server(('127.0.0.1', addr[1]), h)\n"
+                    + run
+                ),
+            ],
+            cwd=Path(self.bridge.__file__).parent,
+            env={
+                **os.environ,
+                "FLODNI_USENET_ENABLED": "1",
+                "LINK_ROOT": str(links),
+                "PORT": str(port),
+            },
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        ) as process:
+            try:
+                self.assertTrue(select.select([process.stdout], [], [], 5)[0])
+                yield process, port, process.stdout.readline().strip()
+            finally:
+                process.terminate()
+                process.wait(timeout=5)
+
+    def assert_healthy(self, port):
+        with contextlib.closing(
+            http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        ) as conn:
+            conn.request("GET", "/health")
+            with conn.getresponse() as reply:
+                self.assertEqual((reply.status, reply.read()), (200, b"ok"))
+
+    def test_second_writer_refused_after_replacements_until_owner_exits(self):
+        (self.root / "cloud-bridge-password").write_text("synthetic")
+        (self.root / "cloud-bridge-usenet-key").write_text("a" * 32)
+        journals = (self.root / "torrents.json", self.root / "usenet.json")
+        for path in journals:
+            path.write_text("{}")
+        other_links = self.root / "other-links"
+        with (
+            journals[0].open() as old_torrents,
+            journals[1].open() as old_usenet,
+            self.bridge_process(self.bridge.LINK_ROOT) as (_, port, message),
+        ):
+            self.assertIn(f"Bridge listening on port {port}", message)
+            self.assert_healthy(port)
+            for path, old in zip(journals, (old_torrents, old_usenet), strict=True):
+                self.assertNotEqual(path.stat().st_ino, os.fstat(old.fileno()).st_ino)
+
+            def snapshot():
+                return [(path.stat().st_ino, path.read_bytes()) for path in journals]
+
+            before = snapshot()
+            with self.bridge_process(other_links) as (second, other_port, error):
+                self.assertNotEqual(port, other_port)
+                self.assertEqual(error, "Bridge state directory already in use")
+                self.assertEqual(second.wait(timeout=5), 1)
+            self.assertFalse(other_links.exists())
+            self.assertEqual(snapshot(), before)
+            self.assert_healthy(port)
+            with patch.object(self.bridge, "check_running_usenet", return_value=True):
+                self.bridge.main(["--check-usenet"])
+        with self.bridge_process(other_links) as (_, port, message):
+            self.assertIn(f"Bridge listening on port {port}", message)
+            self.assert_healthy(port)
+            self.assertTrue((other_links / "sonarr-cloud").is_dir())
+
+    def test_writer_stays_locked_during_server_unwind(self):
+        (self.root / "cloud-bridge-password").write_text("synthetic")
+        (self.root / "cloud-bridge-usenet-key").write_text("a" * 32)
+        # Hold a real daemon writer across main() unwinding. The parent
+        # releases it only after a competing process tries to acquire state.
+        run = """
+import sys, threading
+bridge.log = lambda message: None
+def write():
+    sys.stdin.readline()
+    bridge.Bridge.store.claim("a" * 40, "Synthetic", "sonarr-cloud")
+writer = threading.Thread(target=write, daemon=True)
+def interrupt(self):
+    writer.start()
+    raise KeyboardInterrupt
+server.serve_forever = interrupt
+try:
+    bridge.main([])
+except KeyboardInterrupt:
+    print("unwound", flush=True)
+    writer.join(15)
+"""
+        other_links = self.root / "other-links"
+        with self.bridge_process(self.bridge.LINK_ROOT, run=run) as (first, _, message):
+            self.assertEqual(message, "unwound")
+            with self.bridge_process(other_links) as (second, _, error):
+                self.assertEqual(error, "Bridge state directory already in use")
+                self.assertEqual(second.wait(timeout=5), 1)
+            self.assertFalse(other_links.exists())
+            first.stdin.write("\n")
+            first.stdin.flush()
+            self.assertEqual(first.wait(timeout=5), 0)
+            rows = json.loads((self.root / "torrents.json").read_text())
+            self.assertIn("a" * 40, rows)
+
+    def test_state_directory_symlink_refused_before_staging_or_journals(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        with (
+            patch.object(self.bridge, "STATE_DIR", alias),
+            self.assertRaisesRegex(SystemExit, "^Bridge state lock unavailable$"),
+        ):
+            self.bridge.main([])
+        self.assertFalse(self.bridge.LINK_ROOT.exists())
+        self.assertFalse((self.root / "torrents.json").exists())
+
     def test_failed_checks_and_unknown_cli_arguments_have_sanitized_errors(self):
         bridge = self.bridge
         for args, message in (
@@ -788,8 +915,13 @@ class BridgeStartupBoundaries(LocalBridgeTest):
             self.assertRaisesRegex(SystemExit, "^Bridge listener unavailable$"),
         ):
             bridge.main([])
-        with patch.object(bridge, "BridgeServer") as server:
+        with (
+            patch.object(bridge, "BridgeServer") as server,
+            patch.object(bridge.fcntl, "flock", wraps=bridge.fcntl.flock) as lock,
+        ):
             bridge.main([])
+            # This successful startup is in the test runner itself.
+            self.addCleanup(os.close, lock.call_args.args[0])
         server.return_value.serve_forever.assert_called_once_with()
 
 
