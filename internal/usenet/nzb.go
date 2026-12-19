@@ -137,14 +137,17 @@ func parseNZB(data []byte) ([]record, error) {
 // nzbAdmission holds the proof requirement and temporary password separately
 // from the records used for manifest encoding and release identity.
 type nzbAdmission struct {
-	verifyPlain bool
-	password    []byte
+	identifyObfuscated bool
+	indexID            string
+	verifyPlain        bool
+	password           []byte
 }
 
 func (a *nzbAdmission) reset() {
 	clear(a.password)
 	a.password = nil
 	a.verifyPlain = false
+	a.indexID = ""
 }
 
 // parse bounds the number of records while consuming the XML. Wire byte
@@ -166,7 +169,10 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 		defer clear(password[:])
 	}
 	var stack []string
-	var name string
+	var name, subject, posted string
+	var opaqueFile, indexFile bool
+	var opaqueIDs []string
+	var indexID string
 	var ids map[int]string
 	seen := make(map[string]bool)
 	var files, segments, sfvSidecars, nfoSidecars int
@@ -214,15 +220,16 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 				}
 			case "nzb/file":
 				files++
-				subject := attrs["subject"]
+				subject = attrs["subject"]
 				if files > maxFiles || subject == "" {
 					return nil, ErrInvalidNZB
 				}
-				posted, err := postedName(subject)
+				posted, err = postedName(subject)
 				if err != nil {
 					return nil, err
 				}
 				name = posted
+				opaqueFile, indexFile = false, false
 				if archiveVolume.MatchString(strings.TrimSpace(posted)) {
 					if !safeFlatName(posted) {
 						return nil, ErrInvalidNZB
@@ -238,6 +245,8 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 							otherFile = true
 							noVideo = detailOpaque
 						case extension == ".par2":
+							indexFile = a.identifyObfuscated && par2IndexName.MatchString(posted) &&
+								!par2Volume.MatchString(posted) && !par2Sample.MatchString(posted)
 						case extension == ".sfv":
 							sfvSidecars++
 						case extension == ".nfo":
@@ -245,6 +254,7 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 						default:
 							otherFile = true
 							noVideo = skippedNameDetail(noVideo, extension)
+							opaqueFile = a.identifyObfuscated && extension == "" && opaqueName.MatchString(posted) && !par2Sample.MatchString(posted)
 						}
 					}
 				}
@@ -252,8 +262,12 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 			case "nzb/file/segments/segment":
 				segments++
 				if raw, ok := attrs["bytes"]; ok {
-					if size, err := strconv.ParseUint(raw, 10, 64); err != nil || size == 0 {
+					size, err := strconv.ParseUint(raw, 10, 64)
+					if err != nil || size == 0 {
 						return nil, ErrInvalidNZB
+					}
+					if size > maxPAR2IndexBytes {
+						indexFile = false
 					}
 				}
 				n, err := strconv.Atoi(attrs["number"])
@@ -296,6 +310,13 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 					}
 					ordered[i] = ids[i+1]
 				}
+				if (opaqueFile || indexFile) && identificationSubject(subject, posted, len(ordered)) {
+					if opaqueFile {
+						opaqueIDs = ordered
+					} else if len(ordered) == 1 {
+						indexID = ordered[0]
+					}
+				}
 				if name != "" {
 					// An apparent video next to an archive may be a trailer.
 					if len(records) == 0 {
@@ -337,6 +358,12 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 		return nil, ErrInvalidNZB
 	}
 	if len(records) == 0 {
+		// Only a fully validated two-file declaration can trigger an index
+		// probe. Neither the opaque name nor the index enters the manifest.
+		if files == 2 && !passwordTag && opaqueIDs != nil && indexID != "" {
+			a.indexID, a.verifyPlain = indexID, true
+			return []record{{IDs: opaqueIDs}}, nil
+		}
 		return nil, rejection{reason: reasonNZBNoVideo, detail: noVideo, cause: ErrUnsupported}
 	}
 	if passwordTag && (otherFile || sfvSidecars > 1 || nfoSidecars > 1 || !archive && len(records) != 1) {

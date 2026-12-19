@@ -31,9 +31,18 @@ func videoMagic(name string, data []byte) bool {
 	return len(data) >= 8 && string(data[4:8]) == "ftyp"
 }
 
-func (l *Library) probe(ctx context.Context, r *record, verifyPlain bool) (Article, Article, error) {
+func (l *Library) probe(ctx context.Context, r *record, admission nzbAdmission) (Article, Article, error) {
 	if err := ctx.Err(); err != nil {
 		return Article{}, Article{}, err
+	}
+	var index par2Index
+	if admission.indexID != "" {
+		var err error
+		index, err = l.fetchPAR2Index(ctx, admission.indexID)
+		if err != nil {
+			return Article{}, Article{}, err
+		}
+		r.Name = index.name
 	}
 	first, err := l.source.Fetch(ctx, r.IDs[0])
 	if err != nil {
@@ -43,6 +52,9 @@ func (l *Library) probe(ctx context.Context, r *record, verifyPlain bool) (Artic
 	n := len(r.IDs)
 	if !validGeometry(r.Size, r.Stride, n) || !validPart(first, 0, n, r.Size, r.Stride) {
 		return Article{}, Article{}, reject(reasonBoundaryGeometry, ErrUnsupported)
+	}
+	if admission.indexID != "" && !index.matches(r.Size, first.Data) {
+		return Article{}, Article{}, opaqueMismatch()
 	}
 	// Stored volumes begin with an archive header. Check those separately
 	// at the first member's payload offset.
@@ -60,7 +72,12 @@ func (l *Library) probe(ctx context.Context, r *record, verifyPlain bool) (Artic
 	if !validPart(last, n-1, n, r.Size, r.Stride) {
 		return Article{}, Article{}, reject(reasonBoundaryGeometry, ErrUnsupported)
 	}
-	if verifyPlain && !archive {
+	if admission.indexID != "" && n > 1 {
+		if !index.matchesSlices(first.Data, last.Data) || (n == 2 && !index.matchesPair(first.Data, last.Data)) {
+			return Article{}, Article{}, opaqueMismatch()
+		}
+	}
+	if admission.verifyPlain && !archive {
 		if err := l.verifyDirectPlainVideo(ctx, r, first, last); err != nil {
 			return Article{}, Article{}, err
 		}
