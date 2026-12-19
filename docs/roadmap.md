@@ -38,10 +38,13 @@ requests. Each merges only after review and all required checks pass.
    show it as unknown when that evidence is missing. Test that staging and
    confirmed import appear separately, unauthenticated requests are denied,
    secrets stay out of responses and no management actions are exposed.
-7. **Obfuscated file identification.** [PLANNED] Add an opt-in way to identify
-   files with obfuscated names when verified metadata identifies a single
-   file within bounded work and memory. Test that incomplete, ambiguous or
-   inconsistent evidence cannot publish a file.
+7. **Obfuscated file identification.** [IMPLEMENTED] The
+   [opt-in PAR2 check](deploy/usenet.md#identify-an-obfuscated-direct-post)
+   matches one extensionless direct post by size and verified prefix. It
+   requires one bounded index and clear video proof. Extra files, ambiguous
+   subjects and inconsistent evidence fail closed.
+   [Synthetic tests](../internal/usenet/obfuscated_test.go) cover provider
+   calls, rejection before publication, restart and cross-article reads.
 8. **Additional stored RAR headers.** [PLANNED] Support another header
    variant only when a reproducible case demonstrates the need. Require CRC
    checks, volume continuity, bounded memory and exact seeks across

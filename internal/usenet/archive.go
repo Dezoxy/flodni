@@ -48,7 +48,7 @@ func (l *Library) probeArchive(parent context.Context, volumes []record, admissi
 	var remaining atomic.Int64
 	probe := func(i int) error {
 		v := &volumes[i]
-		first, last, err := l.probe(ctx, v, false)
+		first, last, err := l.probe(ctx, v, nzbAdmission{})
 		if err != nil {
 			return err
 		}
