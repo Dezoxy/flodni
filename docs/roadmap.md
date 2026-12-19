@@ -23,11 +23,11 @@ requests. Each merges only after review and all required checks pass.
    alongside audio or a container of at least 10 minutes. Synthetic tests
    cover uncertain metadata, cover art, unchanged provider calls, admission
    and byte offsets.
-4. **Movie title conflicts.** [PLANNED] Report confident movie filename and
-   release-title conflicts for Radarr torrents before naming, so that a
-   mismatch is visible before a file is staged. Test clear conflicts and
-   inconclusive cases involving aliases, years and unclear names. Keep raw
-   filenames and titles out of logs.
+4. **Movie title conflicts.** [IMPLEMENTED] Bridge checks Radarr torrent
+   release titles and unambiguous video filenames before naming and staging.
+   [Fixed warnings](../bridge/README.md#radarr-movie-title-warnings) leave
+   the import unchanged. Synthetic tests cover aliases, years, unclear
+   names, log privacy and warning order.
    [Upstream filename check](https://github.com/MrRobotoGit/tiramisu/pull/44)
    and [release-title check](https://github.com/MrRobotoGit/tiramisu/pull/47).
 5. **NZB subject extraction.** [PLANNED] Recognize filenames in additional
