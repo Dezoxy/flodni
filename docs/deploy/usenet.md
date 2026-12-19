@@ -257,8 +257,9 @@ declared size and checksum of the first 16 KiB (the whole file if smaller)
 must match the first verified video article. A shorter first part fails
 without fetching another part to complete the prefix. Flodni also checks
 the whole-file checksum for videos of one or two articles, using the
-verified endpoints. It checks slice checksums covered by the first article
-and limits zero padding for a final short slice to 16 KiB.
+verified endpoints. It checks every slice fully covered by those endpoints,
+including slices across two adjacent articles. It limits zero padding for
+a final short slice to 16 KiB.
 
 The identified file must pass the same clear video checks as a tagged
 direct post, the endpoint checks and the availability check for every

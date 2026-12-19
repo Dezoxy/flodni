@@ -38,32 +38,48 @@ func (i par2Index) matches(size int64, verifiedPrefix []byte) bool {
 	if available == size && size > par2PrefixBytes && md5.Sum(verifiedPrefix[:size]) != i.full {
 		return false
 	}
-	// Check every slice covered by the verified first article. Never read
-	// another article to finish a slice or allocate an untrusted slice size.
-	if len(i.checks) == 0 {
-		return true
-	}
-	if i.sliceSize > MaxArticleBytes {
-		return size > available // a complete short file would require excessive padding
-	}
-	stride := int64(i.sliceSize)
-	for off, checks := int64(0), i.checks; off < available; off, checks = off+stride, checks[20:] {
-		part := verifiedPrefix[off:min(available, off+stride)]
-		padding := stride - int64(len(part))
-		if padding > 0 && available < size {
-			break // only the final slice of a file has zero padding
+	return i.matchesSlices(verifiedPrefix[:available], nil)
+}
+
+// matchesSlices checks the prefix first, then only newly covered slices
+// when the verified last article arrives. A slice spanning both articles
+// is complete only if the two ranges touch. Never fetch across a gap.
+func (i par2Index) matchesSlices(first, last []byte) bool {
+	headEnd := uint64(len(first))
+	tailStart := uint64(i.size) - uint64(len(last))
+	for pos := 0; pos < len(i.checks); pos += 20 {
+		// The parser checked the slice count. Bound the last slice by
+		// the file length before adding an untrusted slice size.
+		start := uint64(pos/20) * i.sliceSize
+		end := start + min(i.sliceSize, uint64(i.size)-start)
+		if last == nil {
+			if end > headEnd {
+				break
+			}
+		} else if end <= headEnd || (headEnd < tailStart && start < tailStart) {
+			continue // already checked or includes unverified bytes
 		}
+
+		padding := i.sliceSize - (end - start)
 		if padding > par2PrefixBytes {
 			return false
 		}
 		sum := md5.New()
-		_, _ = sum.Write(part)
-		crc := crc32.ChecksumIEEE(part)
-		if padding > 0 {
-			zeros := make([]byte, padding)
-			_, _ = sum.Write(zeros)
-			crc = crc32.Update(crc, crc32.IEEETable, zeros)
+		var crc uint32
+		write := func(part []byte) {
+			_, _ = sum.Write(part)
+			crc = crc32.Update(crc, crc32.IEEETable, part)
 		}
+		if start < headEnd {
+			write(first[start:min(end, headEnd)])
+		}
+		if end > tailStart {
+			write(last[max(start, tailStart)-tailStart : end-tailStart])
+		}
+		if padding > 0 {
+			write(make([]byte, padding))
+		}
+		checks := i.checks[pos : pos+20]
 		var digest [md5.Size]byte
 		if !bytes.Equal(sum.Sum(digest[:0]), checks[:16]) || crc != binary.LittleEndian.Uint32(checks[16:]) {
 			return false

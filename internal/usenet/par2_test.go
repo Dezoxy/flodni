@@ -199,6 +199,18 @@ func TestPAR2IndexUnrepresentableSize(t *testing.T) {
 	rejectPAR2(t, par2TestSet(main, desc))
 }
 
+func par2TestChecks(desc, video []byte, slice int) []byte {
+	checks := bytes.Clone(desc[:16])
+	for off := 0; off < len(video); off += slice {
+		data := make([]byte, slice)
+		copy(data, video[off:])
+		sum := md5.Sum(data)
+		checks = append(checks, sum[:]...)
+		checks = binary.LittleEndian.AppendUint32(checks, crc32.ChecksumIEEE(data))
+	}
+	return checks
+}
+
 // These packets have valid packet checksums but contradict a slice covered
 // by the verified prefix. No additional article is needed to detect this.
 func TestPAR2IndexSliceEvidence(t *testing.T) {
@@ -208,14 +220,7 @@ func TestPAR2IndexSliceEvidence(t *testing.T) {
 		video := bytes.Repeat([]byte{9}, tc.size)
 		main, desc := par2TestBodies("test.mkv", video)
 		binary.LittleEndian.PutUint64(main, uint64(tc.slice))
-		checks := bytes.Clone(desc[:16])
-		for off := 0; off < len(video); off += tc.slice {
-			data := make([]byte, tc.slice)
-			copy(data, video[off:])
-			sum := md5.Sum(data)
-			checks = append(checks, sum[:]...)
-			checks = binary.LittleEndian.AppendUint32(checks, crc32.ChecksumIEEE(data))
-		}
+		checks := par2TestChecks(desc, video, tc.slice)
 		available := min(tc.size, max(tc.slice, 16384))
 		matches := func() bool {
 			b := append(par2TestSet(main, desc), par2TestPacket("IFSC", md5.Sum(main), checks)...)
@@ -260,5 +265,56 @@ func TestPAR2IndexWholeArticleEvidence(t *testing.T) {
 	}
 	if index.matches(size, video) {
 		t.Fatal("complete first article contradicted file checksum")
+	}
+}
+
+// Keep the descriptor and file data intact. Recompute the packet checksum
+// after changing just a slice hash or CRC in the verified endpoints.
+func TestPAR2EndpointSliceEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		size, stride, slice, bad int
+		wantCalls                string
+	}{
+		{"split across two articles", 22000, 18000, 4096, 4, "index@test,1@test,2@test"},
+		{"whole slice in third article", 41000, 16384, 4096, 8, "index@test,1@test,3@test"},
+		{"padded final slice in third article", 41000, 16384, 4096, 10, "index@test,1@test,3@test"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			video := make([]byte, tc.size)
+			copy(video, opaqueVideo())
+			s, nzb := opaqueFixture("video.mkv", video, tc.stride)
+			l, err := Open(t.TempDir(), s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l.EnableObfuscatedIdentification()
+			main, desc := par2TestBodies("video.mkv", video)
+			binary.LittleEndian.PutUint64(main, uint64(tc.slice))
+			checks := par2TestChecks(desc, video, tc.slice)
+			for _, field := range []int{0, 16, -1} {
+				body := bytes.Clone(checks)
+				if field >= 0 {
+					body[16+20*tc.bad+field] ^= 1
+				}
+				index := append(par2TestSet(main, desc), par2TestPacket("IFSC", md5.Sum(main), body)...)
+				s.articles["index@test"] = Article{Data: index, Size: int64(len(index)), Part: 1}
+				s.calls = nil
+				r, err := l.Add(t.Context(), []byte(nzb))
+				if got := strings.Join(s.calls, ","); got != tc.wantCalls {
+					t.Fatalf("provider calls %s, want %s", got, tc.wantCalls)
+				}
+				if field < 0 {
+					if err != nil || r == nil {
+						t.Fatalf("valid index: %v", err)
+					}
+				} else {
+					checkDetail(t, err, reasonNZBNoVideo, string(detailOpaque))
+					if r != nil || len(s.checks) != 0 || len(l.List()) != 0 {
+						t.Fatal("contradictory slice reached availability or publication")
+					}
+				}
+			}
+		})
 	}
 }

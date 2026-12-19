@@ -72,8 +72,10 @@ func (l *Library) probe(ctx context.Context, r *record, admission nzbAdmission) 
 	if !validPart(last, n-1, n, r.Size, r.Stride) {
 		return Article{}, Article{}, reject(reasonBoundaryGeometry, ErrUnsupported)
 	}
-	if admission.indexID != "" && n == 2 && !index.matchesPair(first.Data, last.Data) {
-		return Article{}, Article{}, opaqueMismatch()
+	if admission.indexID != "" && n > 1 {
+		if !index.matchesSlices(first.Data, last.Data) || (n == 2 && !index.matchesPair(first.Data, last.Data)) {
+			return Article{}, Article{}, opaqueMismatch()
+		}
 	}
 	if admission.verifyPlain && !archive {
 		if err := l.verifyDirectPlainVideo(ctx, r, first, last); err != nil {
