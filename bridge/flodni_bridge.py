@@ -634,9 +634,17 @@ def retained_days(days, today):
 
 def read_counts(directory):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(STATS_FILE, flags, dir_fd=directory), "rb") as stream:
-        stamp = stats_stamp(os.fstat(stream.fileno()))
-        raw = stream.read(STATS_LIMIT + 1)
+    for _ in range(3):
+        with os.fdopen(os.open(STATS_FILE, flags, dir_fd=directory), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 0:
+                # A writer replaced the snapshot between open and fstat.
+                continue
+            stamp = stats_stamp(info)
+            raw = stream.read(STATS_LIMIT + 1)
+            break
+    else:
+        raise ValueError
     if len(raw) > STATS_LIMIT:
         raise ValueError
     result = json.loads(raw, object_pairs_hook=stats_fields)
@@ -777,6 +785,30 @@ def count(category, **changes):
         Bridge.counts.record(category, **changes)
 
 
+class JournalOutcomes:
+    """Track only terminal rows whose first journal write failed."""
+
+    def __init__(self):
+        self.pending = {}
+        self.saved = Counter()
+
+    def committed(self, rows):
+        for key, (job, stage) in self.pending.items():
+            if rows.get(key) is job:
+                self.saved[job["category"], stage] += 1
+        self.pending.clear()
+
+    @contextlib.contextmanager
+    def updating(self, lock):
+        with lock:
+            yield
+            if not self.saved:
+                return
+            saved, self.saved = self.saved, Counter()
+        for (category, stage), n in saved.items():
+            count(category, **{stage: n})
+
+
 @contextlib.contextmanager
 def submission(category, items):
     # Collect under the job lock and persist only after releasing it.
@@ -820,6 +852,7 @@ class Store:
         self.path = path
         self.lock = threading.Lock()
         self.torrents = {}
+        self.outcomes = JournalOutcomes()
         self.pending = {}
         self.running = set()
         self.workers = 0
@@ -846,7 +879,7 @@ class Store:
 
     def save(self):
         save_journal(self.path, self.torrents, indent=1)
-        self.unsaved = False
+        self.outcomes.committed(self.torrents)
 
     def commit(self, rows):
         """Replace the journal under the lock, restoring the old rows on failure."""
@@ -881,7 +914,10 @@ class Store:
 
     def claim(self, grabs, category):
         """Reserve a whole request or leave the journal and queue untouched."""
-        with submission(category, len(grabs)) as delta, self.lock:
+        with (
+            submission(category, len(grabs)) as delta,
+            self.outcomes.updating(self.lock),
+        ):
             batch = {}
             retries = 0
             outstanding = len(self.running) + len(self.pending)
@@ -891,7 +927,11 @@ class Store:
                     continue
                 if len(batch) >= FILING_CAPACITY:
                     raise TorrentBatchTooLarge
-                if existing and existing["category"] == category and not self.unsaved:
+                if (
+                    existing
+                    and existing["category"] == category
+                    and info_hash not in self.outcomes.pending
+                ):
                     retries += 1
                 batch[info_hash] = (
                     self.new_job(info_hash, name, category),
@@ -957,7 +997,7 @@ class Store:
                 (Path(path).name for path in paths), files, strict=True
             )
         ]
-        with self.lock:
+        with self.outcomes.updating(self.lock):
             # Row identity distinguishes a re-grab of the same hash.
             if self.torrents.get(info_hash) is not job:
                 return False
@@ -980,7 +1020,7 @@ class Store:
 
     def fail(self, job, reason):
         info_hash = job["hash"]
-        with self.lock:
+        with self.outcomes.updating(self.lock):
             if self.torrents.get(info_hash) is not job:
                 return False
             failed = {**job, "state": "error", "message": reason}
@@ -990,7 +1030,7 @@ class Store:
                 # The worker is finished. Allow a new claim even if the journal
                 # still has to recover this interrupted grab on restart.
                 self.torrents[info_hash] = failed
-                self.unsaved = True
+                self.outcomes.pending[info_hash] = failed, "failed"
                 raise
         count(job["category"], failed=1)
         return True
@@ -1005,7 +1045,7 @@ class Store:
             return [dict(t) for t in self.torrents.values()]
 
     def remove(self, info_hash, *, delete_files=False):
-        with self.lock:
+        with self.outcomes.updating(self.lock):
             job = self.torrents.get(info_hash)
             if job is None:
                 return
@@ -1580,6 +1620,7 @@ class Usenet:
         self.uploads = threading.BoundedSemaphore(2)
         self.path = STATE_DIR / "usenet.json"
         self.jobs = self.load_jobs()
+        self.outcomes = JournalOutcomes()
         # Detailed rejection messages live only as long as this bridge process.
         self.rejection_messages = {}
 
@@ -1664,11 +1705,11 @@ class Usenet:
 
     def save(self):
         save_journal(self.path, self.jobs)
-        self.unsaved = False
+        self.outcomes.committed(self.jobs)
 
     def add(self, category, filename, data):
         digest = hashlib.sha256(data).hexdigest()
-        with submission(category, 1) as delta, self.lock:
+        with submission(category, 1) as delta, self.outcomes.updating(self.lock):
             retry = False
             for job in self.jobs.values():
                 if job["category"] != category or job["digest"] != digest:
@@ -1676,10 +1717,20 @@ class Usenet:
                 if job["status"] != "Failed":
                     delta.update(deduplicated_posts=1, deduplicated_items=1)
                     return job["nzo_id"]
-                retry = not self.unsaved
+                retry = retry or job["nzo_id"] not in self.outcomes.pending
             if not self.slots.acquire(blocking=False):
                 delta["saturated"] += 1
                 return None
+            # Start before publishing. Until the journal commits, add owns
+            # the slot and the worker cannot submit or release it.
+            committed = False
+
+            def file_if_committed(uid, data):
+                with self.lock:
+                    if not committed:
+                        return
+                self.file(uid, data)
+
             uid = uuid.uuid4().hex
             try:
                 self.jobs[uid] = {
@@ -1691,15 +1742,16 @@ class Usenet:
                     "bytes": 0,
                     "fail_message": "",
                 }
-                self.save()
-                delta.update(jobs=1, retries=int(retry))
                 threading.Thread(
-                    target=self.file, args=(uid, data), daemon=True
+                    target=file_if_committed, args=(uid, data), daemon=True
                 ).start()
+                self.save()
             except Exception:
                 self.jobs.pop(uid, None)
                 self.slots.release()
                 raise
+            committed = True
+            delta.update(jobs=1, retries=int(retry))
             return uid
 
     def file(self, uid, data):
@@ -1711,7 +1763,7 @@ class Usenet:
                         if uid not in self.jobs:
                             return
                     paths, size = nzb_files(submit_nzb(data))
-                with self.lock:
+                with self.outcomes.updating(self.lock):
                     job = self.jobs.get(uid)
                     if job is None:  # removed while the request was in flight
                         return
@@ -1731,7 +1783,8 @@ class Usenet:
                 rejection_message = str(err)
             except Exception:  # noqa: BLE001 - transmit only the fixed hold reason
                 status, reason = "Paused", USENET_TEMPORARY
-            with self.lock:
+            stage = "held" if status == "Paused" else "rejected"
+            with self.outcomes.updating(self.lock):
                 if job := self.jobs.get(uid):
                     job.update(status=status, bytes=0, fail_message=reason)
                     if status == "Paused":
@@ -1740,15 +1793,12 @@ class Usenet:
                     try:
                         self.save()
                     except OSError:
-                        self.unsaved = True
+                        self.outcomes.pending[uid] = job, stage
                         raise
                     if rejection_message:
                         self.rejection_messages[uid] = rejection_message
             if job:
-                count(
-                    job["category"],
-                    **({"held": 1} if status == "Paused" else {"rejected": 1}),
-                )
+                count(job["category"], **{stage: 1})
         except OSError:
             log("Usenet job state could not be saved")
         finally:
@@ -1805,7 +1855,7 @@ class Usenet:
 
     def remove(self, fields):
         uid = fields.get("value")
-        with self.lock:
+        with self.outcomes.updating(self.lock):
             job = self.jobs.get(uid)
             if not job or fields.get("category", job["category"]) != job["category"]:
                 return
@@ -2439,9 +2489,7 @@ def main(args):
         return
     if args == ["--stats"]:
         return show_counts()
-    usage = (
-        "flodni-bridge [--version | --stats | --check-staging | --check-usenet [--require-archive-key]]"
-    )
+    usage = "flodni-bridge [--version | --stats | --check-staging | --check-usenet [--require-archive-key]]"
     if args in (["-h"], ["--help"]):
         print(usage)
         return

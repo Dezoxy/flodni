@@ -238,17 +238,19 @@ observations. The file contains no job identifiers, names or error text.
   `deduplicated_items` includes repeated items in accepted mixed batches.
 - `jobs` counts committed claims. A `retries` event is a new claim with
   a matching failed row still in that application's journal. Removed
-  rows provide no evidence for a retry. After a failed state write,
-  retry attribution waits for a successful journal save. These counts
-  cannot establish how many distinct releases were ever submitted.
+  rows and failures still waiting for a successful journal save provide
+  no evidence for a retry. These counts cannot establish how many distinct
+  releases were ever submitted.
 - `saturated` counts capacity refusals, `oversized` counts torrent
   batches too large to admit and `admission_failed` counts worker start
   or journal errors. SAB can refuse an upload before validating its
   contents. `busy_uploads` and `oversized_uploads` count those separately
   from valid posts.
 - `staged`, `failed`, `rejected`, `held` and `interrupted` count saved
-  transitions, including interruptions recovered at restart. A season
-  pack can stage several files in one job. `info_polls`, `files_polls`,
+  transitions, including interruptions recovered at restart. If a failure
+  or hold first reaches disk in a later save, it counts once on the day
+  of that save. Rows removed or replaced before that save do not count.
+  A season pack can stage several files in one job. `info_polls`, `files_polls`,
   `properties_polls`, `queue_polls` and `history_polls` count requests
   separately. Neither staging nor polling confirms a library import.
 

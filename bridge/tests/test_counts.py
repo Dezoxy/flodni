@@ -410,3 +410,137 @@ class BridgeCounts(LocalBridgeTest):
             ):
                 self.bridge.main([])
             self.assertFalse(self.bridge.LINK_ROOT.exists())
+
+    def assert_slots_free(self):
+        slots = self.usenet.slots
+        self.assertTrue(slots.acquire(blocking=False))
+        self.assertTrue(slots.acquire(blocking=False))
+        self.assertFalse(slots.acquire(blocking=False))
+        slots.release()
+        slots.release()
+
+    def test_sab_start_failure_leaves_no_job_to_recover(self):
+        with (
+            patch.object(threading.Thread, "start", side_effect=RuntimeError),
+            self.assertRaises(RuntimeError),
+        ):
+            self.usenet.add(self.sab, "Private.nzb", b"data")
+        self.assert_slots_free()
+        self.assertEqual(self.usenet.jobs, {})
+        self.restart()
+        self.assertEqual(self.usenet.jobs, {})
+        self.assertEqual(
+            self.totals(self.sab), {"posts": 1, "items": 1, "admission_failed": 1}
+        )
+
+    def test_sab_save_failure_aborts_worker_and_returns_one_slot(self):
+        workers = []
+        start = threading.Thread.start
+
+        def launch(worker):
+            workers.append(worker)
+            start(worker)
+
+        with (
+            patch.object(threading.Thread, "start", launch),
+            patch.object(self.bridge, "submit_nzb") as submit,
+            patch.object(self.usenet, "save", side_effect=OSError),
+            patch.object(
+                self.usenet.slots, "release", wraps=self.usenet.slots.release
+            ) as release,
+        ):
+            with self.assertRaises(OSError):
+                self.usenet.add(self.sab, "Private.nzb", b"data")
+            self.assertEqual(len(workers), 1)
+            workers[0].join(5)
+            self.assertFalse(workers[0].is_alive())
+            submit.assert_not_called()
+            release.assert_called_once_with()
+        self.assert_slots_free()
+        self.restart()
+        self.assertEqual(self.usenet.jobs, {})
+        self.assertEqual(
+            self.totals(self.sab), {"posts": 1, "items": 1, "admission_failed": 1}
+        )
+
+    def test_delayed_torrent_failure_counts_only_rows_that_commit(self):
+        with patch.object(threading.Thread, "start"):
+            self.submit(1, 2, 3)
+            for job in list(self.store.torrents.values()):
+                with (
+                    patch.object(self.store, "save", side_effect=OSError),
+                    self.assertRaises(OSError),
+                ):
+                    self.store.fail(job, "Private")
+            self.assertNotIn("failed", self.totals(self.torrent))
+            self.submit(1)  # Replaces the first failed row and saves the other two.
+            self.assertEqual(self.totals(self.torrent)["failed"], 2)
+            self.submit(4)
+            self.assertEqual(self.totals(self.torrent)["failed"], 2)
+            with (
+                patch.object(self.store, "save", side_effect=OSError),
+                self.assertRaises(OSError),
+            ):
+                self.store.fail(self.store.torrents[f"{4:040x}"], "Private")
+            self.store.remove(f"{4:040x}")
+            self.submit(5)
+            self.assertEqual(self.totals(self.torrent)["failed"], 2)
+
+    def test_delayed_sab_outcomes_count_only_rows_that_commit(self):
+        b = self.bridge
+        with patch.object(threading.Thread, "start"):
+            ids = [
+                self.usenet.add(self.sab, "Private.nzb", data)
+                for data in (b"one", b"two")
+            ]
+        with (
+            patch.object(self.usenet, "save", side_effect=OSError),
+            patch.object(
+                b,
+                "submit_nzb",
+                side_effect=[b.UnsupportedNZB("Private"), OSError("Private")],
+            ),
+        ):
+            for uid in ids:
+                self.usenet.file(uid, b"data")
+        self.assertEqual(self.totals(self.sab), {"posts": 2, "items": 2, "jobs": 2})
+        with patch.object(threading.Thread, "start"):
+            third = self.usenet.add(self.sab, "Private.nzb", b"three")
+        self.assertEqual(
+            self.totals(self.sab),
+            {"posts": 3, "items": 3, "jobs": 3, "rejected": 1, "held": 1},
+        )
+        with (
+            patch.object(self.usenet, "save", side_effect=OSError),
+            patch.object(b, "submit_nzb", side_effect=b.UnsupportedNZB("Private")),
+        ):
+            self.usenet.file(third, b"three")
+        self.usenet.remove({"value": third})
+        self.restart()
+        self.assertEqual(self.totals(self.sab)["rejected"], 1)
+        self.assertEqual(self.totals(self.sab)["held"], 1)
+
+    def test_cli_retries_detached_snapshot_but_rejects_hardlinks(self):
+        fstat = os.fstat
+        calls = []
+
+        def replace_before_stat(fd):
+            if not calls:
+                replacement = self.root / "replacement"
+                replacement.write_bytes(self.path.read_bytes())
+                replacement.replace(self.path)
+            info = fstat(fd)
+            calls.append(info.st_nlink)
+            return info
+
+        with patch.object(os, "fstat", side_effect=replace_before_stat):
+            self.assertEqual(self.cli()["status"], "ok")
+        self.assertEqual(calls, [0, 1])
+        (self.root / "Private").hardlink_to(self.path)
+        self.assertEqual(self.cli(2), {"status": "degraded"})
+
+    def test_cli_detached_snapshot_retries_are_bounded(self):
+        detached = SimpleNamespace(st_mode=stat.S_IFREG, st_nlink=0)
+        with patch.object(os, "fstat", side_effect=[detached] * 3) as fstat:
+            self.assertEqual(self.cli(2), {"status": "degraded"})
+            self.assertEqual(fstat.call_count, 3)
