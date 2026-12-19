@@ -23,7 +23,12 @@ class TorrentJobChecks(LocalBridgeTest):
         self.stage.mkdir()
         self.journal = self.root / "torrents.json"
         self.store = self.bridge.Store(self.journal)
-        self.handler = SimpleNamespace(store=self.store, reply=lambda body: body)
+        self.handler = SimpleNamespace(
+            store=self.store,
+            reply=lambda body, status=200, **kw: (
+                body if status == 200 else (status, body)
+            ),
+        )
         metadata = patch.object(
             self.bridge, "library_request", return_value={"type": "movie"}
         )
@@ -52,14 +57,23 @@ class TorrentJobChecks(LocalBridgeTest):
         return Path(self.store.get(info_hash)["content_path"])
 
     def synchronous_add(self, info_hash, fit="first", name="Synthetic"):
-        def thread(*, target, args, daemon):
-            return SimpleNamespace(start=lambda: target(*args))
+        started = threading.Event()
+        workers = []
+        file_torrent = self.bridge.file_torrent
+
+        def run(*args):
+            workers.append(threading.current_thread())
+            started.set()
+            file_torrent(*args)
 
         with (
-            patch.object(self.bridge.threading, "Thread", side_effect=thread),
+            patch.object(self.bridge, "file_torrent", side_effect=run),
             patch.object(self.bridge, "request", return_value=self.answer(fit)),
         ):
             self.assertEqual(self.add(info_hash, name), "Ok.")
+            self.assertTrue(started.wait(5))
+            workers[0].join(5)
+            self.assertFalse(workers[0].is_alive())
 
     def test_colliding_jobs_each_own_an_exclusive_folder(self):
         legacy = self.stage / "Synthetic"
@@ -111,6 +125,138 @@ class TorrentJobChecks(LocalBridgeTest):
         self.delete(self.second)
         self.assertFalse(folder.exists())
 
+    def batch(self, hashes):
+        urls = "\n".join(f"magnet:?xt=urn:btih:{h}" for h in hashes)
+        return self.bridge.Bridge.add(
+            self.handler, {"category": self.category, "urls": urls}, []
+        )
+
+    def test_bounded_burst_and_atomic_saturation(self):
+        hashes = [f"{i:040x}" for i in range(10)]
+        started = threading.Event()
+        release = threading.Event()
+        lock = threading.Lock()
+        calls = []
+        workers = set()
+        active = 0
+        peak = 0
+
+        def blocked(_store, job, *_):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                calls.append(job["hash"])
+                workers.add(threading.current_thread())
+                if active == 4:
+                    started.set()
+            try:
+                if not release.wait(10):
+                    raise TimeoutError
+            finally:
+                with lock:
+                    active -= 1
+
+        with patch.object(self.bridge, "file_torrent", side_effect=blocked):
+            try:
+                self.assertEqual(self.batch(hashes[:7] + hashes[:2]), "Ok.")
+                self.assertTrue(started.wait(5))
+                before = self.journal.read_bytes()
+                self.assertEqual(self.batch(hashes[6:9]), (503, "busy"))
+                self.assertEqual(self.journal.read_bytes(), before)
+                self.assertIsNone(self.store.get(hashes[7]))
+                self.assertIsNone(self.store.get(hashes[8]))
+                self.assertEqual(self.batch(hashes[:8]), "Ok.")
+                self.assertEqual(self.batch(hashes[:8]), "Ok.")
+                self.assertEqual(self.add(hashes[8]), (503, "busy"))
+                self.assertEqual(len(calls), 4)
+                self.assertEqual(len(self.store.all()), 8)
+                self.delete(hashes[0])  # Running, still counts toward capacity.
+                self.assertEqual(self.add(hashes[8]), (503, "busy"))
+                self.delete(hashes[7])  # Queued, releases its place immediately.
+                self.assertEqual(self.add(hashes[8]), "Ok.")
+            finally:
+                release.set()
+                for worker in list(workers):
+                    worker.join(5)
+        self.assertEqual(peak, 4)
+        self.assertCountEqual(calls, hashes[:7] + [hashes[8]])
+        self.assertEqual(len(workers), 4)
+
+    def test_worker_failure_releases_capacity_and_allows_retry(self):
+        workers = []
+
+        def launch(*, target, args, daemon):
+            return SimpleNamespace(start=lambda: workers.append((target, args)))
+
+        with (
+            patch.object(self.bridge.threading, "Thread", side_effect=launch),
+            patch.object(
+                self.bridge, "file_torrent", side_effect=RuntimeError("private")
+            ),
+        ):
+            self.assertEqual(self.add(self.first), "Ok.")
+            target, args = workers.pop()
+            target(*args)
+        self.assertEqual(self.store.get(self.first)["state"], "error")
+        self.assertNotIn("private", self.journal.read_text())
+        self.synchronous_add(self.first)
+        self.assertEqual(self.store.get(self.first)["state"], "stoppedUP")
+
+    def test_batch_rollback_on_worker_start_or_journal_failure(self):
+        with patch.object(
+            self.bridge.threading.Thread, "start", side_effect=RuntimeError
+        ):
+            self.assertEqual(self.batch([self.first, self.second]), (503, "busy"))
+        self.assertEqual(json.loads(self.journal.read_text()), {})
+        with (
+            patch.object(self.store, "save", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.batch([self.first, self.second])
+        self.assertEqual(self.store.all(), [])
+        self.assertEqual(json.loads(self.journal.read_text()), {})
+
+    def test_second_start_failure_publishes_nothing_and_batch_can_retry(self):
+        started = []
+        start = threading.Thread.start
+
+        def fail_second(worker):
+            if started:
+                raise RuntimeError("no second worker")
+            started.append(worker)
+            start(worker)
+
+        hashes = [self.first, self.second]
+        with (
+            patch.object(threading.Thread, "start", new=fail_second),
+            patch.object(self.bridge, "file_torrent") as file_torrent,
+        ):
+            self.assertEqual(self.batch(hashes), (503, "busy"))
+            (worker,) = started
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+            file_torrent.assert_not_called()
+        self.assertEqual(self.store.all(), [])
+        self.assertEqual(json.loads(self.journal.read_text()), {})
+        self.assertEqual(self.store.workers, 0)
+        self.assertEqual(self.store.pending, {})
+
+        workers = []
+
+        def launch(*, target, args, daemon):
+            return SimpleNamespace(start=lambda: workers.append((target, args)))
+
+        with (
+            patch.object(threading, "Thread", side_effect=launch),
+            patch.object(self.bridge, "request", return_value=self.answer("retry")),
+        ):
+            self.assertEqual(self.batch(hashes), "Ok.")
+            for target, args in workers:
+                target(*args)
+        for info_hash in hashes:
+            self.assertEqual(self.store.get(info_hash)["state"], "stoppedUP")
+
     def test_one_worker_claimed_for_a_duplicate_add(self):
         barrier = threading.Barrier(2)
         claim = self.store.claim
@@ -142,42 +288,36 @@ class TorrentJobChecks(LocalBridgeTest):
         self.assertEqual(self.store.get(self.first)["state"], "metaDL")
 
     def test_deleted_worker_cannot_stage_or_complete_replacement(self):
-        workers = []
-        started = threading.Event()
-        release = threading.Event()
+        started = {name: threading.Event() for name in ("Old", "New")}
+        release = {name: threading.Event() for name in started}
+        workers = {}
 
-        def mock_request(*_args, **_kwargs):
-            started.set()
-            if not release.wait(5):
+        def mock_request(_url, payload, *_args, **_kwargs):
+            name = payload["release_title"]
+            workers[name] = threading.current_thread()
+            started[name].set()
+            if not release[name].wait(10):
                 raise TimeoutError
-            return self.answer("old")
-
-        def launch(*, target, args, daemon):
-            workers.append((target, args))
-            return SimpleNamespace(start=lambda: None)
-
-        with patch.object(self.bridge.threading, "Thread", side_effect=launch):
-            self.assertEqual(self.add(self.first, name="Old"), "Ok.")
+            return self.answer(name.lower())
 
         with patch.object(self.bridge, "request", side_effect=mock_request):
-            target, args = workers.pop()
-            worker = threading.Thread(target=target, args=args)
-            worker.start()
             try:
-                self.assertTrue(started.wait(5))
+                self.assertEqual(self.add(self.first, name="Old"), "Ok.")
+                self.assertTrue(started["Old"].wait(5))
                 self.delete(self.first)
-                with patch.object(self.bridge.threading, "Thread", side_effect=launch):
-                    self.assertEqual(self.add(self.first, name="New"), "Ok.")
+                self.assertEqual(self.add(self.first, name="New"), "Ok.")
+                self.assertFalse(started["New"].wait(0.2))
+                self.assertEqual(self.add(self.first, name="Duplicate"), "Ok.")
+                release["Old"].set()
+                self.assertTrue(started["New"].wait(5))
+                self.assertEqual(list(self.stage.iterdir()), [])
+                self.assertEqual(self.store.get(self.first)["name"], "New")
+                self.assertEqual(self.store.get(self.first)["state"], "metaDL")
             finally:
-                release.set()
-                worker.join(5)
-        self.assertFalse(worker.is_alive())
-        self.assertEqual(list(self.stage.iterdir()), [])
-        self.assertEqual(self.store.get(self.first)["name"], "New")
-        self.assertEqual(self.store.get(self.first)["state"], "metaDL")
-        with patch.object(self.bridge, "request", return_value=self.answer("new")):
-            target, args = workers.pop()
-            target(*args)
+                for event in release.values():
+                    event.set()
+                for worker in list(workers.values()):
+                    worker.join(5)
         self.assertEqual(
             os.readlink(self.folder(self.first) / "Sample.mkv"),
             "/cloud/virtual/movies/new/Sample.mkv",

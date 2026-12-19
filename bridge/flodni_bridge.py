@@ -72,6 +72,8 @@ CATEGORIES = {"radarr-cloud": "radarr", "sonarr-cloud": "sonarr"}
 USENET_CATEGORIES = ("radarr-usenet", "sonarr-usenet")
 # Radarr and Sonarr write the grab to their history just after the add returns.
 HISTORY_WAIT = 120
+FILING_WORKERS = 4
+FILING_CAPACITY = 8  # Includes jobs already running, even if their rows were removed.
 LIBRARY_BODY_LIMIT = 1024 * 1024
 WEBAPI_VERSION = "2.11.2"
 APP_VERSION = "v5.0.0"
@@ -568,6 +570,10 @@ def save_journal(path, rows, *, indent=None):
             temporary.unlink(missing_ok=True)
 
 
+class TorrentBatchTooLarge(ValueError):
+    """The new hashes cannot fit even when all workers are idle."""
+
+
 class Store:
     """The bridge's torrents, persisted as JSON; every access holds the lock."""
 
@@ -575,6 +581,9 @@ class Store:
         self.path = path
         self.lock = threading.Lock()
         self.torrents = {}
+        self.pending = {}
+        self.running = set()
+        self.workers = 0
         if path.exists():
             self.torrents = json.loads(path.read_text())
         # An update that once landed after its torrent was deleted left an entry
@@ -595,37 +604,93 @@ class Store:
     def save(self):
         save_journal(self.path, self.torrents, indent=1)
 
-    def persist(self, info_hash, row):
-        """Replace one row under the lock and restore the old state on failure."""
+    def commit(self, rows):
+        """Replace the journal under the lock, restoring the old rows on failure."""
         previous = self.torrents
-        self.torrents = previous.copy()
-        if row is None:
-            del self.torrents[info_hash]
-        else:
-            self.torrents[info_hash] = row
+        self.torrents = rows
         try:
             self.save()
         except Exception:
             self.torrents = previous
             raise
 
-    def claim(self, info_hash, name, category):
+    def persist(self, info_hash, row):
+        rows = self.torrents.copy()
+        if row is None:
+            del rows[info_hash]
+        else:
+            rows[info_hash] = row
+        self.commit(rows)
+
+    @staticmethod
+    def new_job(info_hash, name, category):
+        return {
+            "hash": info_hash,
+            "name": name,
+            "category": category,
+            "state": "metaDL",
+            "progress": 0,
+            "size": 0,
+            "added_on": int(time.time()),
+            "message": "",
+        }
+
+    def claim(self, grabs, category):
+        """Reserve a whole request or leave the journal and queue untouched."""
         with self.lock:
-            existing = self.torrents.get(info_hash)
-            if existing is not None and existing["state"] != "error":
-                return None
-            job = {
-                "hash": info_hash,
-                "name": name,
-                "category": category,
-                "state": "metaDL",
-                "progress": 0,
-                "size": 0,
-                "added_on": int(time.time()),
-                "message": "",
-            }
-            self.persist(info_hash, job)
-            return job
+            batch = {}
+            outstanding = len(self.running) + len(self.pending)
+            for info_hash, name, data, magnet in grabs:
+                existing = self.torrents.get(info_hash)
+                if info_hash in batch or existing and existing["state"] != "error":
+                    continue
+                if len(batch) >= FILING_CAPACITY:
+                    raise TorrentBatchTooLarge
+                batch[info_hash] = (
+                    self.new_job(info_hash, name, category),
+                    data,
+                    magnet,
+                )
+            if not batch:
+                return True
+            if outstanding + len(batch) > FILING_CAPACITY:
+                log("Torrent filing capacity exhausted")
+                return False
+
+            # Start before publishing. Workers cannot take a job until this
+            # lock is released, including when a start or journal write fails.
+            runnable = self.running | self.pending.keys() | batch.keys()
+            while self.workers < min(FILING_WORKERS, len(runnable)):
+                try:
+                    threading.Thread(target=self.drain, args=(), daemon=True).start()
+                except RuntimeError:
+                    log("Torrent filing worker unavailable")
+                    return False
+                self.workers += 1
+            self.commit(self.torrents | {h: item[0] for h, item in batch.items()})
+            self.pending.update(batch)
+            return True
+
+    def drain(self):
+        while True:
+            with self.lock:
+                # A delete can remove the row before its upstream call ends.
+                # That worker can drain the re-grab once it releases the hash.
+                info_hash = next(
+                    (h for h in self.pending if h not in self.running), None
+                )
+                if info_hash is None:
+                    self.workers -= 1
+                    return
+                job, data, magnet = self.pending.pop(info_hash)
+                self.running.add(info_hash)
+            try:
+                file_torrent(self, job, data, magnet)
+            except Exception:  # noqa: BLE001 - keep the queue moving without exposing input
+                fail_torrent(self, job, "filing worker failed")
+            finally:
+                with self.lock:
+                    self.running.remove(info_hash)
 
     def complete(self, job, files, aliases=None):
         info_hash = job["hash"]
@@ -687,6 +752,7 @@ class Store:
             if job is None:
                 return
             self.persist(info_hash, None)
+            self.pending.pop(info_hash, None)
             if not delete_files or not job.get("content_path"):
                 return
             folder = Path(job["content_path"])
@@ -1796,19 +1862,14 @@ class Bridge(BaseHTTPRequestHandler):
             return self.reply("Fails.")
         if not grabs:
             return self.reply("Fails.")
-        for info_hash, name, data, magnet in grabs:
-            job = self.store.claim(info_hash, name, category)
-            if job is None:
-                continue  # already filed or filing
-            try:
-                threading.Thread(
-                    target=file_torrent,
-                    args=(self.store, job, data, magnet),
-                    daemon=True,
-                ).start()
-            except RuntimeError:
-                fail_torrent(self.store, job, "filing worker unavailable")
-                return self.reply("Fails.")
+        try:
+            admitted = self.store.claim(grabs, category)
+        except TorrentBatchTooLarge:
+            hint = f"Split into batches of at most {FILING_CAPACITY} new torrents"
+            log(f"Torrent batch refused: {hint}")
+            return self.reply("Fails.", headers=[("X-Flodni-Torrent-Hint", hint)])
+        if not admitted:
+            return self.reply("busy", 503, headers=[("Retry-After", "5")])
         return self.reply("Ok.")
 
 
