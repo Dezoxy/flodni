@@ -31,7 +31,22 @@ const (
 	reasonArticleInvalid     Reason = "article_invalid"
 )
 
+type rejectionDetail string
+
+const (
+	detailSignature        rejectionDetail = "signature"
+	detailTruncated        rejectionDetail = "truncated"
+	detailChecksum         rejectionDetail = "checksum"
+	detailUnsupportedFlags rejectionDetail = "unsupported_flags"
+	detailVolumeMismatch   rejectionDetail = "volume_mismatch"
+	detailSamplesOnly      rejectionDetail = "samples_only"
+	detailSidecarsOnly     rejectionDetail = "sidecars_only"
+	detailUnknownSuffix    rejectionDetail = "unknown_suffix"
+	detailOpaque           rejectionDetail = "opaque_or_ambiguous"
+)
+
 type rejection struct {
+	detail rejectionDetail
 	reason Reason
 	cause  error
 }
@@ -51,6 +66,28 @@ func RejectionReason(err error) Reason {
 	}
 	if errors.Is(err, ErrInvalidNZB) {
 		return reasonNZBInvalid
+	}
+	return ""
+}
+
+// RejectionDetail returns only a fixed detail belonging to the outer reason.
+// Leave inconclusive failures and other reasons unqualified.
+func RejectionDetail(err error) string {
+	r, ok := errors.AsType[rejection](err)
+	if !ok {
+		return ""
+	}
+	switch r.reason {
+	case reasonArchiveHeader:
+		switch r.detail {
+		case detailSignature, detailTruncated, detailChecksum, detailUnsupportedFlags, detailVolumeMismatch:
+			return string(r.detail)
+		}
+	case reasonNZBNoVideo:
+		switch r.detail {
+		case detailSamplesOnly, detailSidecarsOnly, detailUnknownSuffix, detailOpaque:
+			return string(r.detail)
+		}
 	}
 	return ""
 }

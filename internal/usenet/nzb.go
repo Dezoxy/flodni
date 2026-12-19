@@ -72,6 +72,24 @@ func checkVideoName(name string) (string, error) {
 	return name, nil
 }
 
+// Called only for skipped, safe non-sidecars. Video suffixes here are
+// excluded samples. A less identifiable name takes priority in either order.
+func skippedNameDetail(current rejectionDetail, extension string) rejectionDetail {
+	switch {
+	case current == detailOpaque:
+		return current
+	case extension == ".mp4" || extension == ".mkv":
+		if current == detailSidecarsOnly {
+			return detailSamplesOnly
+		}
+		return current
+	case len(extension) < 2 || strings.IndexFunc(extension, unicode.IsSpace) >= 0:
+		return detailOpaque
+	default:
+		return detailUnknownSuffix
+	}
+}
+
 // orderedRAR accepts one family. Modern sets start at part1.rar and old
 // sets start at .rar, followed by .r00 through .r99. Place each whole record
 // by number so gaps, repeats and aliases like part1 and part01 fail closed.
@@ -152,6 +170,7 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 	var ids map[int]string
 	seen := make(map[string]bool)
 	var files, segments, sfvSidecars, nfoSidecars int
+	noVideo := detailSidecarsOnly
 	root := false
 	for {
 		token, err := d.Token()
@@ -217,6 +236,7 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 						switch extension := strings.ToLower(path.Ext(posted)); {
 						case !safeFlatName(posted):
 							otherFile = true
+							noVideo = detailOpaque
 						case extension == ".par2":
 						case extension == ".sfv":
 							sfvSidecars++
@@ -224,6 +244,7 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 							nfoSidecars++
 						default:
 							otherFile = true
+							noVideo = skippedNameDetail(noVideo, extension)
 						}
 					}
 				}
@@ -316,7 +337,7 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 		return nil, ErrInvalidNZB
 	}
 	if len(records) == 0 {
-		return nil, reject(reasonNZBNoVideo, ErrUnsupported)
+		return nil, rejection{reason: reasonNZBNoVideo, detail: noVideo, cause: ErrUnsupported}
 	}
 	if passwordTag && (otherFile || sfvSidecars > 1 || nfoSidecars > 1 || !archive && len(records) != 1) {
 		return nil, reject(reasonNZBPassword, ErrUnsupported)

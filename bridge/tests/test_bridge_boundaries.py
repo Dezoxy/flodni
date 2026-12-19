@@ -32,7 +32,9 @@ class QBitBoundaries(LocalBridgeTest):
         super().setUp()
         self.bridge.Bridge.password = self.password
         self.bridge.Bridge.store = self.bridge.Store(self.root / "torrents.json")
-        self.bridge.Bridge.store.claim(self.info_hash, "Synthetic", "sonarr-cloud")
+        self.pending_job(
+            self.bridge.Bridge.store, self.info_hash, "Synthetic", "sonarr-cloud"
+        )
         self.server = urllib.parse.urlsplit(self.serve(self.bridge.Bridge))
 
     def call(
@@ -85,6 +87,47 @@ class QBitBoundaries(LocalBridgeTest):
         cookie = self.login()
         self.assertIn("HttpOnly", cookie)
         self.assertIn("SameSite=Strict", cookie)
+
+    def test_temporary_saturation_recommends_retry_without_partial_claims(self):
+        cookie = self.login()
+        store = self.bridge.Bridge.store
+        hashes = [f"{i:040x}" for i in range(10)]
+
+        def add(batch):
+            return self.call(
+                "POST",
+                "/api/v2/torrents/add",
+                cookie=cookie,
+                fields={
+                    "category": "sonarr-cloud",
+                    "urls": "\n".join(f"magnet:?xt=urn:btih:{h}" for h in batch),
+                },
+            )
+
+        def oversized():
+            before = store.path.read_bytes()
+            status, body, headers = add(hashes[1:10])
+            self.assertEqual((status, body), (200, b"Fails."))
+            self.assertEqual(
+                headers["X-Flodni-Torrent-Hint"],
+                "Split into batches of at most 8 new torrents",
+            )
+            self.assertNotIn("Retry-After", headers)
+            self.assertEqual(store.path.read_bytes(), before)
+
+        with patch.object(self.bridge.Store, "drain", return_value=None):
+            oversized()
+            self.assertEqual(add(hashes[:1])[:2], (200, b"Ok."))
+            oversized()  # A permanent limit still applies while workers are occupied.
+            self.assertEqual(add(hashes[:7])[:2], (200, b"Ok."))
+            status, body, headers = add(hashes[7:9])
+            self.assertEqual(
+                (status, body, headers["Retry-After"]), (503, b"busy", "5")
+            )
+            self.assertNotIn("X-Flodni-Torrent-Hint", headers)
+            self.assertIsNone(store.get(hashes[7]))
+            self.assertIsNone(store.get(hashes[8]))
+            self.assertEqual(add(hashes[:8] + hashes[:8])[:2], (200, b"Ok."))
 
     def test_get_cannot_add_or_delete_even_with_a_valid_session(self):
         cookie = self.login().split(";", 1)[0]
@@ -629,7 +672,7 @@ class RecoveryBoundaries(LocalBridgeTest):
                     "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
                     "resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4))\n"
                     "try:\n"
-                    "    store.claim('a' * 40, 'Synthetic', 'radarr-cloud')\n"
+                    "    store.claim([('a' * 40, 'Synthetic', None, None)], 'radarr-cloud')\n"
                     "except OSError as err:\n"
                     "    sys.exit(0 if err.errno == errno.EFBIG and not store.all() else 2)\n"
                     "else:\n"
@@ -976,7 +1019,7 @@ class FilingBoundaries(LocalBridgeTest):
 
     def test_torrent_removal_with_a_symlinked_folder_leaves_destination_untouched(self):
         bridge = self.bridge
-        job = self.store.claim(self.info_hash, "Synthetic", "radarr-cloud")
+        job = self.pending_job(self.store, self.info_hash, "Synthetic", "radarr-cloud")
         self.store.complete(job, [{"fuse_path": "movies/safe.mkv", "size": 1}])
         folder = Path(self.store.get(self.info_hash)["content_path"])
         displaced = self.root / "displaced"
@@ -989,7 +1032,7 @@ class FilingBoundaries(LocalBridgeTest):
 
     def test_long_unicode_job_title_stages_and_rollback_preserves_replaced_link(self):
         bridge = self.bridge
-        job = self.store.claim(self.info_hash, "界" * 200, "radarr-cloud")
+        job = self.pending_job(self.store, self.info_hash, "界" * 200, "radarr-cloud")
         folder = None
         with (
             self.assertRaisesRegex(OSError, "fixture rollback"),
@@ -1019,7 +1062,9 @@ class FilingBoundaries(LocalBridgeTest):
             (None, LookupError("private fixture"), "grab history unavailable"),
         ):
             with self.subTest(expected=expected):
-                job = self.store.claim(self.info_hash, "Synthetic", "radarr-cloud")
+                job = self.pending_job(
+                    self.store, self.info_hash, "Synthetic", "radarr-cloud"
+                )
                 options = (
                     {"side_effect": upstream}
                     if isinstance(upstream, Exception)

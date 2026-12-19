@@ -162,9 +162,7 @@ func TestHookRunsWithNoCacheLockHeld(t *testing.T) {
 	d.WriteTail("b", 1, tail, fileSize-1<<20, fileSize)
 	// fillIndexTail site.
 	d.processWrite("c", 1, bytes.Repeat([]byte{1}, 1<<20), 0)
-	old := TailFetch
-	t.Cleanup(func() { TailFetch = old })
-	TailFetch = func(_ string, _ int, _ int64, buf []byte) (int, error) { return copy(buf, tail), nil }
+	ReadVerified = func(_ string, _ int, _ int64, buf []byte) bool { return copy(buf, tail) == len(buf) }
 	d.fillIndexTail(tailJob{path: d.tailPath("c", 1), hash: "c", fileID: 1, fileSize: fileSize})
 
 	if rec.count() != 3 {
