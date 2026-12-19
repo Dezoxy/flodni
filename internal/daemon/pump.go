@@ -27,6 +27,7 @@ type NativePumpState struct {
 	playerOff        int64        // last known player position, saved on handle release
 	pumpOff          atomic.Int64 // where the pump fetches next; read by /api/sessions
 	interruptPending atomic.Bool  // prevents cascade: only the first handle per seek fires Interrupt()
+	resumeTarget     atomic.Int64 // negative saved offset while awaiting playback, positive correction, zero inactive
 
 	// Fill pacing (pump_pace.go). startedAt is the pump's start on the pacer's clock, in
 	// Unix nanoseconds (0 = not set); startOff is where it started, the anchor of its lead
@@ -331,8 +332,8 @@ func (h *MkvHandle) startNativePump(finalHash string, fileIdx int) {
 
 		// Only a handle with no position yet takes the pump's start as its own: a started pump
 		// (the watchdog starts one from its own goroutine) leaves a player's position alone.
-		if resumeOffset > 0 && atomic.LoadInt64(&h.lastOff) <= 0 {
-			atomic.StoreInt64(&h.lastOff, resumeOffset)
+		if resumeOffset > 0 {
+			atomic.CompareAndSwapInt64(&h.lastOff, -1, resumeOffset)
 		}
 
 		pumpStart := resumeOffset
@@ -504,13 +505,13 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 			return
 		}
 
-		// Reader budget: park, never cancel, while the next chunk is refused. The engine reader
-		// stays open and unread (the state of the lead-limit park below); a confirmation
-		// resumes the pump with no recovery, and the exits above and the context still run.
-		if budgetBlocksFetch(h.path, offset, chunkSize, h.size) {
+		// A persisted position is an estimate. Correct it once even when
+		// the first playback read is inside the ordinary jump thresholds.
+		pending := sharedState.resumeTarget.Load()
+		if pending > 0 {
+			offset = sharedState.resumeTarget.Swap(0) / chunkSize * chunkSize
+			pumpedBytes = 0
 			watchSamples = watchSamples[:0]
-			time.Sleep(100 * time.Millisecond)
-			continue
 		}
 
 		// Sync to primary handles only; secondary metadata probes cause false 10GB+ jumps.
@@ -540,6 +541,15 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 			offset = jumpTo
 			pumpedBytes = 0
 			watchSamples = watchSamples[:0]
+		}
+
+		// Reader budget: park, never cancel, while the next chunk is refused. The engine reader
+		// stays open and unread (the state of the lead-limit park below); a confirmation
+		// resumes the pump with no recovery, and the exits above and the context still run.
+		if budgetBlocksFetch(h.path, offset, chunkSize, h.size) {
+			watchSamples = watchSamples[:0]
+			time.Sleep(100 * time.Millisecond)
+			continue
 		}
 
 		// V752: starvation watchdog — revive a pump that crawls below the player's
@@ -653,13 +663,18 @@ func primaryFollowOffsetFound(path string) (int64, bool) {
 	return playerOff, found
 }
 
-// followOff is the offset the pump follows for this handle: its last read, except while a
-// jump into the tail zone is held (noteTailHold), when it is the position before that jump.
+// followOff keeps the pump at playback during a header or tail index probe.
 func (h *MkvHandle) followOff() int64 {
 	if hold := h.tailHold.Load(); hold > 0 {
 		return hold
 	}
-	return atomic.LoadInt64(&h.lastOff)
+	off := atomic.LoadInt64(&h.lastOff)
+	if off <= resumeHeaderLimit {
+		if hold := h.resumeFollow.Load(); hold > 0 {
+			return hold
+		}
+	}
+	return off
 }
 
 // playbackIsLive reports whether the file has a confirmed or inferred playback: a scan's
@@ -1087,6 +1102,8 @@ func shouldServeTailFromSSD(off, size, tailWarmupSize int64) bool {
 	return off >= warmup.TailStartFor(size, tailWarmupSize)
 }
 
+const resumeHeaderLimit = 2 * 1024 * 1024
+
 // shouldRecordResumeOff reports whether a read may update the persisted resume position.
 // PlaybackState is per-path, so before the single-primary invariant any handle touching the file
 // could write here, and the monotonic guard it used to carry made the value a high-water mark
@@ -1098,7 +1115,7 @@ func shouldRecordResumeOff(healthy, isPrimary bool, off, size int64) bool {
 	if !healthy || !isPrimary || size <= 0 {
 		return false
 	}
-	return off > 2*1024*1024 && off < size-tailProbeZoneSize(size)
+	return off > resumeHeaderLimit && off < size-tailProbeZoneSize(size)
 }
 
 // resumeAnchorFromPersisted applies the tail-probe guard to a persisted resume
@@ -1108,7 +1125,7 @@ func shouldRecordResumeOff(healthy, isPrimary bool, off, size int64) bool {
 // look like a real playback position. Shared by the registry seeding and the DB
 // fallback so both paths apply identical semantics.
 func resumeAnchorFromPersisted(lastSeekOff, size int64) (anchor int64, zeroed bool) {
-	if lastSeekOff > 2*1024*1024 && lastSeekOff < size-tailProbeZoneSize(size) {
+	if lastSeekOff > resumeHeaderLimit && lastSeekOff < size-tailProbeZoneSize(size) {
 		return lastSeekOff, false
 	}
 	if lastSeekOff >= size-tailProbeZoneSize(size) {
@@ -1329,12 +1346,22 @@ func shouldFireStarvationRevival(confirmed bool, leadBytes int64, pumpRate, play
 // path). Returns true when the pump start was anchored. Zeroing a poisoned tail-probe
 // value is a targeted UPDATE - it must never clobber the previous session's flags.
 func (h *MkvHandle) seedResumeAnchor(ps *PlaybackState, lastSeekOff int64) bool {
-	if lastSeekOff <= 2*1024*1024 {
+	if lastSeekOff <= resumeHeaderLimit {
 		return false
 	}
 	anchor, zeroed := resumeAnchorFromPersisted(lastSeekOff, h.size)
 	if anchor > 0 {
-		atomic.StoreInt64(&h.lastOff, anchor)
+		// A live read can win while the registry or database is queried.
+		// Publish the seed and arm its correction together with respect to Read.
+		h.mu.Lock()
+		if !atomic.CompareAndSwapInt64(&h.lastOff, -1, anchor) {
+			h.mu.Unlock()
+			return false
+		}
+		if h.pumpState != nil {
+			h.pumpState.resumeTarget.Store(-anchor)
+		}
+		h.mu.Unlock()
 		logger.Info(fmt.Sprintf("[ResumeAnchor] Seeding pump start from persisted resume position: %.1fMB", float64(anchor)/(1<<20)))
 		return true
 	}

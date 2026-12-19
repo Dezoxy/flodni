@@ -6,11 +6,13 @@ requests. Each merges only after review and all required checks pass.
 
 ## Playback, imports and Bridge
 
-1. **Torrent resume reads.** [PLANNED] Reproduce the gap when the first
-   playback read lands several chunks before or after the saved position but
-   within the jump threshold. Correct the read pump only if reproduced. Test
-   both directions, ignore opening and secondary-reader probes, and preserve
-   the reader budget.
+1. **Torrent resume reads.** [FINISHED] With a saved position at 400 MiB,
+   [synthetic reads](../internal/daemon/engine_bridge_test.go) near 380 and
+   420 MiB both left the pump fetching at 404 MiB. The
+   [pump](../internal/daemon/pump.go) now corrects the saved start once,
+   using the primary player's latest eligible read. Opening probes and
+   secondary readers leave it alone. The reader budget checks the selected
+   chunk before fetching.
    [Upstream resume fix](https://github.com/MrRobotoGit/tiramisu/commit/d274cad)
 2. **NZB and RAR failure reasons.** [IMPLEMENTED] Flodni reports optional
    [fixed details](deploy/usenet.md#rejection-reason-header) for unsupported
@@ -23,11 +25,11 @@ requests. Each merges only after review and all required checks pass.
    alongside audio or a container of at least 10 minutes. Synthetic tests
    cover uncertain metadata, cover art, unchanged provider calls, admission
    and byte offsets.
-4. **Movie title conflicts.** [PLANNED] Report confident movie filename and
-   release-title conflicts for Radarr torrents before naming, so that a
-   mismatch is visible before a file is staged. Test clear conflicts and
-   inconclusive cases involving aliases, years and unclear names. Keep raw
-   filenames and titles out of logs.
+4. **Movie title conflicts.** [IMPLEMENTED] Bridge checks Radarr torrent
+   release titles and unambiguous video filenames before naming and staging.
+   [Fixed warnings](../bridge/README.md#radarr-movie-title-warnings) leave
+   the import unchanged. Synthetic tests cover aliases, years, unclear
+   names, log privacy and warning order.
    [Upstream filename check](https://github.com/MrRobotoGit/tiramisu/pull/44)
    and [release-title check](https://github.com/MrRobotoGit/tiramisu/pull/47).
 5. **NZB subject extraction.** [PLANNED] Recognize filenames in additional
@@ -46,10 +48,14 @@ requests. Each merges only after review and all required checks pass.
    subjects and inconsistent evidence fail closed.
    [Synthetic tests](../internal/usenet/obfuscated_test.go) cover provider
    calls, rejection before publication, restart and cross-article reads.
-8. **Additional stored RAR headers.** [PLANNED] Support another header
-   variant only when a reproducible case demonstrates the need. Require CRC
-   checks, volume continuity, bounded memory and exact seeks across
-   boundaries. Reject corrupt and discontinuous fixtures.
+8. **Additional stored RAR headers.** [IMPLEMENTED] Flodni rejected a
+   [synthetic stored RAR5 split](../internal/usenet/rar5_quick_open_test.go)
+   that libarchive 3.7.4 read back byte for byte. The
+   [parser](../internal/usenet/rar5.go) now verifies one clear Quick Open
+   service per volume against the original header using only the endpoint
+   articles. Tests cover exact seeks across both volume boundaries, corrupt
+   records and wrong volume order. See the
+   [format limits](deploy/usenet.md#what-will-play).
 9. **Incremental library sync.** [SIMULATED] Full scans on test data. The
    [cursor](https://github.com/MrRobotoGit/tiramisu/commit/048afaa) is deferred,
    with no API change. No recurring HTTP caller was found in this repository.

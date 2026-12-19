@@ -282,6 +282,14 @@ off leaves existing imports readable without their indexes.
   headers, plus the signature at the start of the video. The last must
   contain the end block. Header CRCs, ordering, split flags, member name
   and total unpacked size must agree. Reads skip archive framing.
+- A clear stored RAR5 volume may include one uncompressed Quick Open
+  (`QO`) service immediately after its video data. The main header must
+  point exactly to that service with a nonzero Quick Open locator and no
+  recovery offset. The service and end block must fit in the last article.
+  Only a single cache record with a valid CRC and an exact copy of the
+  original file header at the correct distance is supported. Flodni
+  checks the cache in place and takes the name and byte range from the
+  original header. It never fetches extra articles for Quick Open.
 - Encrypted members need the archive recovery key and the exact password
   supplied as text in one `<meta type="password">` element under the NZB
   `head`. The password can contain up to 127 Unicode characters and 508
@@ -313,8 +321,9 @@ off leaves existing imports readable without their indexes.
   RAR4 has no password check field for the member,
   so the video proof is also needed to reject wrong passwords.
 - Compressed, solid, multi-member and mixed video and archive posts
-  are outside this subset. So are service and recovery blocks and PAR2
-  reconstruction. A valid layout and a complete STAT check establish
+  are outside this subset. So are encrypted Quick Open records, other
+  service blocks, recovery records and PAR2 reconstruction.
+  A valid layout and a complete STAT check establish
   eligibility. They do not authenticate every byte of decrypted media.
 - All decoded yEnc parts within each posted file must be uniform except
   the tail. Each read checks position, length, file size and yEnc CRC. A STAT
