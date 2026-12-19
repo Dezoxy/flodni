@@ -90,15 +90,16 @@ requests. Each merges only after review and all required checks pass.
     missing links, unsafe directory links and a legacy folder shared by active
     rows. The shared folder must stay referenced and journals and staging must
     stay unchanged.
-15. **Count Bridge submissions, jobs and client history separately.** [PLANNED]
-    [Bridge admission and polling](../bridge/flodni_bridge.py) deduplicate
-    uploads and report job status. Use local aggregate counts with bounded stage
-    and outcome labels to distinguish attempts, retries, deduplicated posts,
-    distinct jobs and downstream history rows. Report unavailable or unknown
-    client outcomes separately and exclude identifiers from labels. Simulate
-    duplicate posts, delayed or absent client polling and history, a Bridge
-    restart and a season pack. Verify that one job can produce several episode
-    rows and that unknown outcomes stay distinct from failures.
+15. **Count Bridge submissions, jobs and client history separately.** [PARTIAL]
+    Implemented [daily Bridge counts](../bridge/README.md#daily-bridge-counts)
+    for submissions, duplicate items and posts, observed retries, committed
+    jobs, filing outcomes and client polls. The read-only `--stats` command
+    shows up to 30 UTC days of local aggregates.
+    [Synthetic tests](../bridge/tests/test_counts.py) cover duplicate posts,
+    absent and delayed polling, restart and a season pack.
+    Planned work includes background client history reconciliation and a
+    user interface. Verify that one job can produce several episode rows.
+    Keep missing or unavailable import evidence separate from failures.
 
 ## Flodni Bridge
 

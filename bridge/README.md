@@ -221,6 +221,50 @@ the NZB declaration alone says nothing about provider availability.
   restart. Check the library before retrying a submission. A previous
   admission may have completed even if the bridge lost its response.
 
+### Daily Bridge counts
+
+Run `python3 -B /app/flodni_bridge.py --stats` inside the container to
+read the last saved `stats.json` in `STATE_DIR`. The command needs no
+keys, network or running listener. It skips recovery, takes no writer
+lock and changes no files. The JSON report groups counts by UTC date
+and configured category. `-cloud` means torrent and `-usenet` means SAB.
+An unscoped poll goes under `unknown-cloud` or `unknown-usenet` unless a
+requested torrent identifies its category. Missing counters mean zero
+observations. The file contains no job identifiers, names or error text.
+
+- `posts` counts valid submissions reaching admission, including refused
+  batches. `items` counts the submitted torrents, magnets or NZBs.
+  `deduplicated_posts` counts successful posts with no new job.
+  `deduplicated_items` includes repeated items in accepted mixed batches.
+- `jobs` counts committed claims. A `retries` event is a new claim with
+  a matching failed row still in that application's journal. Removed
+  rows provide no evidence for a retry. After a failed state write,
+  retry attribution waits for a successful journal save. These counts
+  cannot establish how many distinct releases were ever submitted.
+- `saturated` counts capacity refusals, `oversized` counts torrent
+  batches too large to admit and `admission_failed` counts worker start
+  or journal errors. SAB can refuse an upload before validating its
+  contents. `busy_uploads` and `oversized_uploads` count those separately
+  from valid posts.
+- `staged`, `failed`, `rejected`, `held` and `interrupted` count saved
+  transitions, including interruptions recovered at restart. A season
+  pack can stage several files in one job. `info_polls`, `files_polls`,
+  `properties_polls`, `queue_polls` and `history_polls` count requests
+  separately. Neither staging nor polling confirms a library import.
+
+Bridge keeps today and the previous 29 UTC dates, pruning on startup
+and writes and filtering on reads. Polls share a 30-second timer.
+Other events save immediately and include pending polls. A restart can
+lose unflushed polls. Journal and statistics writes are independent, so
+a crash can also leave gaps. If the file is invalid, changes unexpectedly
+or cannot be written, Bridge logs `Bridge statistics degraded` once and
+stops recording until restart. Filing continues. Check the private state
+directory and preserve the original file before investigating.
+
+Exit `0` and `status=ok` describe a readable snapshot. It can be stale
+after a writer failure. A missing, unsafe or invalid snapshot produces
+`status=degraded` and exit `2`.
+
 ## Versions and compatibility
 
 The bridge reports its own [build version](VERSION) with `--version`.
