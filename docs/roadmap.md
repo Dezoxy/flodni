@@ -71,14 +71,14 @@ planned yet.
     distinct ports. After the first replaces the journal, check that the second
     still exits without changing journals or staging. Check that retrying
     startup succeeds after the first exits.
-12. **Evict torrent RAM by bytes released from the active cache.** [PLANNED]
+12. **Evict torrent RAM by bytes released from the active cache.** [IMPLEMENTED]
     The [eviction loop](../internal/gostorm/torr/storage/torrstor/cache.go)
-    estimates how many pieces to drop using the nominal piece length. Use the
-    bytes actually released from active pieces to reach capacity. When the
-    excess is exactly one whole piece and a whole piece is eligible, require
-    exactly one eviction. Test a short final piece and an already released
-    candidate while readers protect another piece. Check that eviction reaches
-    capacity when enough eligible bytes exist and stops there.
+    counts active bytes released and stops at capacity or when no eligible
+    pieces remain. For an excess of exactly one whole piece it prefers one
+    whole piece over a short tail.
+    [Tests](../internal/gostorm/torr/storage/torrstor/eviction_bytes_test.go)
+    cover a short final piece, stale candidates, partial refetches and
+    reader protection. Reusable buffers can remain allocated after eviction.
 13. **Bound concurrent torrent filing jobs.** [PLANNED]
     [Bridge filing](../bridge/flodni_bridge.py) starts a thread per claimed
     torrent, including during multi-grab requests. Bound active jobs and test a
