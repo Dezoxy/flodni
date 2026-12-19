@@ -12,7 +12,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 STAGE = "/media/cloud-downloads"
 READ_ONLY_STAGE = "/media/cloud-downloads-readonly"
-MOUNT = "/cloud/virtual"
+MOUNT = "/mnt/flodni-virtual"
 MOVIE = "radarr-cloud"
 NZB_CATEGORY = "radarr-usenet"
 ARTICLE_SIZE = 256 * 1024
@@ -41,6 +41,92 @@ def wait_for(description, probe, timeout=90):
             return result
         time.sleep(0.5)
     raise RuntimeError(f"Timed out waiting for {description}")
+
+
+def fuse_mount_reason(tail, marker):
+    reasons = {
+        b"permission denied": "fuse_permission",
+        b"operation not permitted": "fuse_permission",
+        b"device or resource busy": "fuse_busy",
+        b"no such file or directory": "fuse_missing",
+        b"no such device": "fuse_missing",
+        b"invalid argument": "fuse_invalid",
+    }
+    error = tail.rpartition(marker)[2].partition(b"\n")[0].lower()
+    for message, reason in reasons.items():
+        if message in error:
+            return reason
+
+    # The helper inherits stderr from go-fuse, which may report only its
+    # exit status to Core. Docker captures the two streams separately.
+    for line in reversed(tail.splitlines()):
+        program, _, failure = line.partition(b": ")
+        directory, _, binary = program.rpartition(b"/")
+        if directory not in (b"", b"/usr/bin", b"/bin") or binary not in (
+            b"fusermount3",
+            b"fusermount",
+        ):
+            continue
+        action, _, message = failure.rpartition(b": ")
+        if action in (
+            b"mount failed",
+            b"failed to open /dev/fuse",
+        ) or action.startswith(b"failed to access mountpoint "):
+            return reasons.get(message.lower(), "fuse_mount")
+    return "fuse_mount"
+
+
+def core_exit_reason(container):
+    # Core logs can include paths, credentials and provider data. Only fixed
+    # startup errors from the entrypoint, daemon and engine may select a label.
+    try:
+        logs = command(
+            "docker", "logs", "--tail", "100", container, check=False, timeout=5
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "logs_unavailable"
+    if logs.returncode:
+        return "logs_unavailable"
+    tail = logs.stdout[-65536:] + b"\n" + logs.stderr[-65536:]
+    for marker, category in (
+        (b"Missing required config file at ", "config_missing"),
+        (
+            b"flodni: refusing to start: config file /config.json exists but cannot be read",
+            "config_read",
+        ),
+        (
+            b"flodni: refusing to start: config file /config.json does not parse",
+            "config_parse",
+        ),
+        (b"flodni: refusing to start:", "config_invalid"),
+        (b"[Auth] refusing to start: auth_tokens_file ", "auth_token_file"),
+        (b"[Auth] refusing to start:", "auth"),
+        (
+            b"[Usenet] refusing to start: Usenet requires control API authentication",
+            "usenet_auth",
+        ),
+        (
+            b"[Usenet] refusing to start: cannot reserve usenet under the mount",
+            "usenet_mount_conflict",
+        ),
+        (
+            b"[Usenet] refusing to start: FLODNI_USENET_CONFIG and the Usenet catalog",
+            "usenet_paths",
+        ),
+        (b"[Usenet] refusing to start:", "usenet"),
+        (b"FUSE mount failed", "fuse_mount"),
+        (b"is stale or unreadable.", "fuse_stale"),
+        (b"Error open bboltDB:", "state_bbolt"),
+        (b"Error open jsonDB", "state_json"),
+        (b"already in use! Please set different port for HTTP.", "engine_port"),
+        (b"BTS.Connect() error!", "engine_connect"),
+        (b"panic: ", "panic"),
+    ):
+        if marker in tail:
+            if category == "fuse_mount":
+                return fuse_mount_reason(tail, marker)
+            return category
+    return "unexpected"
 
 
 class Stack:
@@ -287,23 +373,37 @@ class Stack:
                 "SSL_CERT_FILE=/fixtures-secrets/news.crt",
             ],
         )
-        wait_for(
-            "Flodni FUSE and engine readiness",
-            lambda: (
-                command(
-                    "docker",
-                    "exec",
-                    self.name("flodni"),
-                    "flodni",
-                    "healthcheck",
-                    check=False,
-                ).returncode
-                == 0
-            ),
-        )
+        wait_for("Flodni FUSE and engine readiness", self.core_ready)
         self.execute(
             "flodni", "sh", "-ec", 'grep -q " $1 fuse" /proc/mounts', "sh", MOUNT
         )
+
+    def core_ready(self):
+        name = self.name("flodni")
+        if (
+            command(
+                "docker", "exec", name, "flodni", "healthcheck", check=False
+            ).returncode
+            == 0
+        ):
+            return True
+        try:
+            state = command(
+                "docker",
+                "inspect",
+                "--format",
+                "{{.State.Status}}",
+                name,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if not state.returncode and state.stdout.strip() in (b"exited", b"dead"):
+            raise RuntimeError(
+                f"Flodni exited before readiness ({core_exit_reason(name)})"
+            )
+        return False
 
     def start_bridge(self, image):
         self.start(
@@ -319,6 +419,8 @@ class Stack:
                 f"{self.stage}:{STAGE}",
                 "-v",
                 f"{self.work / 'bridge'}:/run/secrets:ro",
+                "-e",
+                f"CLOUD_ROOT={MOUNT}",
                 "-e",
                 "RADARR_URL=http://fixtures:9080",
                 "-e",
@@ -527,6 +629,7 @@ class Stack:
             "env",
             "Radarr_TransferMode=Move",
             f"LINK_ROOT={staging}",
+            f"CLOUD_ROOT={MOUNT}",
             "/tmp/cloud-import",
             source,
             dest,

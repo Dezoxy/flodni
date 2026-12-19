@@ -1,8 +1,8 @@
 # Roadmap
 
-What is being worked on, in order. Each step is one pull request, merged only
-when every required check passes. [ideas.md](ideas.md) holds what is not
-planned yet.
+What is being worked on, in order. A step may span independently tested pull
+requests. Each merges only after review and all required checks pass.
+[ideas.md](ideas.md) holds what is not planned yet.
 
 ## Playback, imports and Bridge
 
@@ -60,14 +60,13 @@ planned yet.
     Test a read spanning hash failure and repair through FUSE. Require repaired
     bytes across the affected range and preserve the existing verified disk
     window during a failed refetch.
-11. **Enforce one Bridge writer per state directory.** [PLANNED] **Must fix.**
-    [Bridge startup](../bridge/flodni_bridge.py) creates staging directories and
-    rewrites interrupted torrent rows before binding its listener. Acquire an
-    exclusive lock before staging and journal mutations and hold it across
-    atomic journal replacements. Start two processes with the same state and
-    distinct ports. After the first replaces the journal, check that the second
-    still exits without changing journals or staging. Check that retrying
-    startup succeeds after the first exits.
+11. **Enforce one Bridge writer per state directory.** [FINISHED]
+    [Bridge startup](../bridge/flodni_bridge.py) locks the state directory
+    before staging and journal recovery. The lock survives atomic journal
+    replacements. A [two-process test](../bridge/tests/test_bridge_boundaries.py)
+    checks that a second writer on another port exits without touching either
+    journal or creating staging, the first keeps serving, and a replacement
+    can start after it exits.
 12. **Evict torrent RAM by bytes released from the active cache.** [PLANNED]
     The [eviction loop](../internal/gostorm/torr/storage/torrstor/cache.go)
     estimates how many pieces to drop using the nominal piece length. Use the
