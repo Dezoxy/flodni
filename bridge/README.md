@@ -96,7 +96,7 @@ example file or request log.
 | Filename | Purpose |
 |---|---|
 | `cloud-bridge-password` | Nonempty qBittorrent login password required at startup, even for an NZB-only setup. |
-| `sonarr-key`, `radarr-key` | Respective application API keys for torrent grab history and metadata. |
+| `sonarr-key`, `radarr-key` | Application API keys for torrent grab history, metadata and optional client history checks for both protocols. |
 | `flodni-token` | Dedicated Flodni bearer token. Required for Usenet. |
 | `cloud-bridge-usenet-key` | Separate 32-character hexadecimal API key for the optional SAB listener. |
 
@@ -111,6 +111,7 @@ example file or request log.
 | `FLODNI_TOKEN_FILE` | `/run/secrets/flodni-token`, independent of `KEY_DIR` |
 | `LINK_ROOT`, `CLOUD_ROOT` | `/media/cloud-downloads` and `/cloud/virtual`. Set the same values in the importer's environment if you override them. |
 | `BRIDGE_PUBLIC_TRACKERS` | Empty. Optional newline-separated public UDP tracker URLs. |
+| `BRIDGE_CLIENT_HISTORY` | `0` by default. Set to `1` for [client history checks](#client-history-checks). Other values prevent server startup. |
 | `FLODNI_USENET_ENABLED` | Set to `1` to enable SAB file uploads. |
 | `FLODNI_USENET_CONNECTIONS` | When enabled, match the reader's connection count. |
 | `FLODNI_USENET_CATALOG_QUOTA_BYTES` | When enabled, match the reader's catalog limit in bytes. |
@@ -293,6 +294,54 @@ directory and preserve the original file before investigating.
 Exit `0` and `status=ok` describe a readable snapshot. It can be stale
 after a writer failure. A missing, unsafe or invalid snapshot produces
 `status=degraded` and exit `2`.
+
+### Client history checks
+
+Set `BRIDGE_CLIENT_HISTORY=1` to let one background worker check Sonarr
+and Radarr history. Configure the corresponding application URLs and API
+key files above. Each request sends a download ID only to the client
+mapped to that job's category. The worker reads one page of at most 250
+history rows and 1 MiB per check. It follows no redirects and never
+saves history responses. A five-second socket timeout and a five-second
+deadline checked between body reads limit slow responses. A stalled header
+or a read already in progress can delay the worker past the deadline.
+
+The worker scans up to eight journal slots every 30 seconds, checking only
+staged jobs. It retains up to 256 recent outcomes in memory for five
+minutes. Polls do not increment the counters below. After Bridge saves
+a removal, it queues a final check for that staged, failed or held job.
+Removal never waits for the client. A restart can lose pending final
+checks and counts between the journal and statistics writes. Bridge
+does not reconstruct removed jobs or retry a failed statistics write.
+
+Each final observation adds one job outcome to the configured category
+on the UTC day the worker records it. Use `--stats` to inspect the totals.
+
+- `client_imported_jobs` and `client_failed_jobs` require one matching
+  grab and the corresponding import or explicit failure for every episode
+  or movie. An unstaged job cannot confirm import.
+- `client_partial_jobs` means only some targets have results.
+  `client_mixed_jobs` means different targets have imports and failures.
+- `client_unknown_jobs` covers missing or ambiguous evidence.
+  `client_unavailable_jobs` includes inaccessible clients, invalid or
+  incomplete pages and checks dropped when the 256-entry final queue
+  fills. `client_overflow_jobs` counts those drops within that total.
+- `client_grabbed_rows`, `client_imported_rows` and `client_failed_rows`
+  count matching history rows separately. A season pack can contribute
+  one imported job and several episode imports.
+
+Bridge checks the exact download ID, target IDs and UTC timestamps.
+An event whose time could overlap the removal cutoff is uncertain.
+Torrent hashes can recur. Bridge excludes earlier history and requires
+a known staging time for imports. A grab in the admission second can
+confirm only a complete import with no competing attempt and every import
+strictly after the staging second. The unique Usenet ID needs no admission
+timestamp.
+
+Before rolling back, preserve `stats.json` privately. Older versions with
+a smaller counter allowlist report degraded statistics when they see the
+new fields. Disabling checks stops new observations but keeps prior totals.
+Filing continues independently of statistics.
 
 ### Check staging
 

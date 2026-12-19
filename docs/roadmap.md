@@ -125,16 +125,20 @@ requests. Each merges only after review and all required checks pass.
     residue, missing links, unsafe directories and shared legacy folders.
     They check that journals and staging stay unchanged and media links
     are never followed.
-15. **Count Bridge submissions, jobs and client history separately.** [PARTIAL]
-    Implemented [daily Bridge counts](../bridge/README.md#daily-bridge-counts)
-    for submissions, duplicate items and posts, observed retries, committed
-    jobs, filing outcomes and client polls. The read-only `--stats` command
-    shows up to 30 UTC days of local aggregates.
+15. **Count Bridge submissions, jobs and client history separately.** [IMPLEMENTED]
+    [Daily Bridge counts](../bridge/README.md#daily-bridge-counts) cover
+    submissions, duplicate items and posts, observed retries, committed jobs,
+    filing outcomes and client polls. The read-only `--stats` command shows
+    up to 30 UTC days of local aggregates. Optional
+    [client history checks](../bridge/README.md#client-history-checks) count
+    final job outcomes and matching history rows separately after removal.
     [Synthetic tests](../bridge/tests/test_counts.py) cover duplicate posts,
-    absent and delayed polling, restart and a season pack.
-    Planned work includes background client history reconciliation and a
-    user interface. Verify that one job can produce several episode rows.
-    Keep missing or unavailable import evidence separate from failures.
+    absent and delayed polling and retries. The
+    [observer tests](../bridge/tests/test_client_history.py) and
+    [lifecycle tests](../bridge/tests/test_client_history_wiring.py) cover
+    a season pack with multiple episode rows, ambiguous and unavailable
+    evidence, restart and removal during a slow lookup. The status page
+    remains planned under step 6.
 
 ## Flodni Bridge
 

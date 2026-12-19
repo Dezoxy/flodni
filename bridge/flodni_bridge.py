@@ -41,6 +41,7 @@ import uuid
 from collections import Counter, deque
 from datetime import UTC, date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import islice
 from pathlib import Path
 from typing import ClassVar
 
@@ -906,7 +907,11 @@ class ClientHistoryObserver:
             self._offset = (
                 self._offset + len(rows) if len(rows) == self._batch_size else 0
             )
-            live = {id(job): job for job in rows if _history_eligible(job)}
+            live = {
+                id(job): job
+                for job in rows
+                if job is not None and _history_eligible(job)
+            }
         except Exception:  # noqa: BLE001 - a later scan can recover without disclosing rows
             log("Client history snapshot unavailable")
             return False
@@ -1245,11 +1250,25 @@ SUBMISSIONS = frozenset(
 )
 TORRENT_POLLS = frozenset({"info_polls", "files_polls", "properties_polls"})
 SAB_POLLS = frozenset({"queue_polls", "history_polls"})
+CLIENT_OUTCOMES = {
+    code: f"client_{code}_jobs"
+    for code in ("imported", "failed", "mixed", "partial", "unknown", "unavailable")
+}
+CLIENT_ROWS = {
+    name: f"client_{name}_rows" for name in ("grabbed", "imported", "failed")
+}
+CLIENT_EVENTS = frozenset(
+    (*CLIENT_OUTCOMES.values(), *CLIENT_ROWS.values(), "client_overflow_jobs")
+)
 STATS_EVENTS = {
-    **dict.fromkeys(CATEGORIES, SUBMISSIONS | TORRENT_POLLS | {"failed", "oversized"}),
+    **dict.fromkeys(
+        CATEGORIES,
+        SUBMISSIONS | CLIENT_EVENTS | TORRENT_POLLS | {"failed", "oversized"},
+    ),
     **dict.fromkeys(
         USENET_CATEGORIES,
         SUBMISSIONS
+        | CLIENT_EVENTS
         | SAB_POLLS
         | {"held", "rejected", "busy_uploads", "oversized_uploads"},
     ),
@@ -1449,6 +1468,17 @@ def count(category, **changes):
     """Add positive stage deltas together, outside the job locks."""
     if Bridge.counts is not None:
         Bridge.counts.record(category, **changes)
+
+
+def count_client_history(category, result, *, jobs, overflow):
+    """Credit only the final observation, on the day the worker records it."""
+    changes = {CLIENT_OUTCOMES[result["outcome"]]: jobs}
+    if overflow:
+        changes["client_overflow_jobs"] = jobs
+    for name, event in CLIENT_ROWS.items():
+        if result[name] > 0:
+            changes[event] = result[name]
+    count(category, **changes)
 
 
 class JournalOutcomes:
@@ -1711,11 +1741,17 @@ class Store:
             return [dict(t) for t in self.torrents.values()]
 
     def remove(self, info_hash, *, delete_files=False):
-        with self.outcomes.updating(self.lock):
+        observer = Bridge.history
+        cutoff = time.time() if observer else None
+        with contextlib.ExitStack() as removed, self.outcomes.updating(self.lock):
             job = self.torrents.get(info_hash)
             if job is None:
                 return
             self.persist(info_hash, None)
+            # Notify only after the lock is released, including early exits
+            # from staging cleanup. A failed journal write never registers.
+            if observer:
+                removed.callback(observer.removed, job, observed_at=cutoff)
             self.pending.pop(info_hash, None)
             if not delete_files or not job.get("content_path"):
                 return
@@ -2520,8 +2556,10 @@ class Usenet:
             }
 
     def remove(self, fields):
+        observer = Bridge.history
+        cutoff = time.time() if observer else None
         uid = fields.get("value")
-        with self.outcomes.updating(self.lock):
+        with contextlib.ExitStack() as removed, self.outcomes.updating(self.lock):
             job = self.jobs.get(uid)
             if not job or fields.get("category", job["category"]) != job["category"]:
                 return
@@ -2535,6 +2573,8 @@ class Usenet:
             except OSError:
                 self.jobs[uid] = job
                 raise
+            if observer:
+                removed.callback(observer.removed, job, observed_at=cutoff)
             self.rejection_messages.pop(uid, None)
             if clean_links:
                 # After the durable removal, a cleanup error can leave staging
@@ -2623,6 +2663,7 @@ class Bridge(BaseHTTPRequestHandler):
     server_version = "flodni-bridge"
     store = None
     counts = None
+    history = None
     password = None
     sessions: ClassVar[set[str]] = set()
     usenet = None
@@ -3141,6 +3182,27 @@ def check_staging():
     return int(any(counts[key] for key in discrepancies))
 
 
+def staged_jobs(offset, limit):
+    """Page original staged rows under one journal lock at a time.
+
+    Empty slots advance the cursor past unstaged jobs without retaining
+    their mutable rows or scanning ahead to fill a batch.
+    """
+    batch = []
+    for source, field in ((Bridge.store, "torrents"), (Bridge.usenet, "jobs")):
+        if source is None or len(batch) == limit:
+            break
+        with source.lock:
+            rows = getattr(source, field)
+            if offset >= len(rows):
+                offset -= len(rows)
+                continue
+            window = islice(rows.values(), offset, offset + limit - len(batch))
+            batch.extend(job if _history_eligible(job) else None for job in window)
+            offset = 0
+    return batch
+
+
 class BridgeServer(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
         log("Bridge connection failed")
@@ -3167,17 +3229,20 @@ def main(args):
         return
     if args:
         sys.exit(f"Usage: {usage}")
+    history = os.environ.get("BRIDGE_CLIENT_HISTORY", "0")
+    if history not in ("0", "1"):
+        sys.exit("Invalid BRIDGE_CLIENT_HISTORY setting")
     try:
         port = bridge_port()
     except ValueError:
         sys.exit("Bridge listener unavailable")
     # Both journals are atomically replaced. Lock their stable parent for
     # the whole server lifetime, including startup recovery and staging.
-    with contextlib.ExitStack() as stack:
+    with contextlib.ExitStack() as startup, contextlib.ExitStack() as lifetime:
         try:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
             directory = os.open(STATE_DIR, os.O_DIRECTORY | os.O_NOFOLLOW)
-            stack.callback(os.close, directory)
+            startup.callback(os.close, directory)
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit("Bridge state directory already in use")
@@ -3185,10 +3250,24 @@ def main(args):
             sys.exit("Bridge state lock unavailable")
         Bridge.counts = DailyCounts(directory)
         server = start_server(port)
+        lifetime.callback(server.server_close)
+        if history == "1":
+            observer = ClientHistoryObserver(staged_jobs, count_client_history)
+            try:
+                observer.start()
+            except RuntimeError:
+                sys.exit("Bridge client history unavailable")
+            Bridge.history = observer
         # Daemon writers can outlive serve_forever() during exception
         # handling. Only the OS may close this descriptor after startup.
-        stack.pop_all()
-    server.serve_forever()
+        startup.pop_all()
+        try:
+            log(f"Bridge listening on port {port}")
+            server.serve_forever()
+        finally:
+            observer, Bridge.history = Bridge.history, None
+            if observer and not observer.close():
+                log("Client history worker still draining at shutdown")
 
 
 def start_server(port):
@@ -3215,7 +3294,6 @@ def start_server(port):
         server = BridgeServer(("0.0.0.0", port), Bridge)
     except (OSError, OverflowError):
         sys.exit("Bridge listener unavailable")
-    log(f"Bridge listening on port {port}")
     return server
 
 
