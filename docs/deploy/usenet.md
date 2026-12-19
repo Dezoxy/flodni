@@ -34,7 +34,8 @@ for proposed integration tests, recovery rules and cache experiments.
   "username": "<account>",
   "password": "<secret>",
   "connections": 4,
-  "catalog_quota_bytes": 134217728
+  "catalog_quota_bytes": 134217728,
+  "identify_obfuscated": false
 }
 ```
 
@@ -44,7 +45,10 @@ playback gets half the slots rounded up. Setting `"connections": 12` opts
 into ten playback slots and two maintenance slots. Admission, rechecks
 and prefetch share the maintenance pool.
 `catalog_quota_bytes` accepts integers from 1 through 536870912 and defaults
-to 134217728 (128 MiB).
+to 134217728 (128 MiB). The optional `identify_obfuscated` setting accepts
+one JSON boolean and defaults to `false`. See
+[Identify an obfuscated direct post](#identify-an-obfuscated-direct-post).
+Remove the setting before rolling back to a binary that does not recognize it.
 
 Playback slots govern concurrent article fetches. Multiple viewers can reuse
 a cached article or share an in-flight fetch, and uncached reads may queue.
@@ -146,14 +150,17 @@ the parent reason or retry policy.
 | `nzb_no_supported_video` | `samples_only` | The only recognized videos were samples, possibly alongside sidecars. |
 | `nzb_no_supported_video` | `sidecars_only` | Only PAR2, SFV or NFO names were recognized and no other names appeared. |
 | `nzb_no_supported_video` | `unknown_suffix` | At least one name had an unrecognized suffix. |
-| `nzb_no_supported_video` | `opaque_or_ambiguous` | A name was unsafe, lacked a usable suffix or had ambiguous trailing text. |
+| `nzb_no_supported_video` | `opaque_or_ambiguous` | A name was unsafe, lacked a usable suffix or had ambiguous trailing text, or the optional PAR2 identification failed. |
 | `archive_header` | `signature` | The prefix did not match a supported RAR signature. |
 | `archive_header` | `truncated` | The probed bytes did not contain a complete signature or main header. |
 | `archive_header` | `checksum` | The main header failed its checksum. |
 | `archive_header` | `unsupported_flags` | The main header flags fall outside the supported split archive format. |
 | `archive_header` | `volume_mismatch` | The header's volume marker or number disagrees with the expected position. |
 
-NZB selection fails before any provider request. Opaque names take
+Flodni validates the NZB declaration before any provider request. With
+identification enabled, an eligible opaque post can still fail with
+`opaque_or_ambiguous` after the index or first media article is read.
+Provider errors retain their own classification. Opaque names take
 precedence over unknown suffixes, which take precedence over samples.
 RAR details use only the existing probes. A short probe alone cannot
 establish that an article is missing.
@@ -226,6 +233,41 @@ at or above the configured limit. Use the startup log and aggregate
 `flodni_usenet_*` metrics to diagnose these conditions. Check specific
 article availability with the recheck API.
 
+## Identify an obfuscated direct post
+
+Set `"identify_obfuscated": true` in the separate provider file and restart
+to allow one extra index article read for eligible submissions. This only
+applies when no supported video or archive was selected. The NZB must have
+exactly two files and no password tag.
+
+- One extensionless name starts with an ASCII letter or digit and contains
+  only ASCII letters, digits, underscores or hyphens.
+- One flat non-volume `.par2` name follows the same rules but also allows
+  dots. Its only segment may declare at most 1 MiB. The usual 4 MiB article
+  read limit still applies if the declaration is missing or inaccurate.
+  The decoded index must fit in 1 MiB.
+- Each subject must contain just the name, optionally double quoted, with
+  optional ` yEnc` or ` yEnc (1/N)` where N matches its segment count.
+  Extra labels, sample tags and extra sidecars disqualify this fallback.
+
+Flodni checks the single article's geometry and PAR2 v2 packet checksums.
+It accepts one Main, one Creator, one File Description for a single flat,
+non-sample ASCII MKV or MP4, and at most one slice checksum table. The
+declared size and checksum of the first 16 KiB (the whole file if smaller)
+must match the first verified video article. A shorter first part fails
+without fetching another part to complete the prefix. Flodni also checks
+the whole-file checksum for videos of one or two articles, using the
+verified endpoints. It checks every slice fully covered by those endpoints,
+including slices across two adjacent articles. It limits zero padding for
+a final short slice to 16 KiB.
+
+The identified file must pass the same clear video checks as a tagged
+direct post, the endpoint checks and the availability check for every
+video article. The index supplies a name only. It cannot authenticate
+the post or repair missing data. The ordinary direct manifest stores
+neither the opaque name nor the index article ID. Turning identification
+off leaves existing imports readable without their indexes.
+
 ## What will play
 
 - Direct MKV or MP4 with safe names, recognizable EBML or MP4 headers
@@ -287,6 +329,40 @@ article availability with the recheck API.
   the tail. Each read checks position, length, file size and yEnc CRC. A STAT
   reply cannot guarantee later availability or whole-file integrity.
   The pinned decoder can reject valid zero CRCs and single-byte tails.
+
+### NZB subject names
+
+A filename in double quotes can contain spaces. For unquoted posts,
+Flodni also recognizes a single filename with a posting counter, a byte
+count or both. These examples show the supported forms.
+
+```text
+[01/04] clip.mkv yEnc (1/3)
+clip.mkv 987 bytes yEnc (1/3)
+[02/04] - clip.part01.rar 12345 bytes yEnc (1/20)
+```
+
+These forms require a complete yEnc part counter. Use single spaces as
+shown. The hyphen after the posting counter is optional. The filename
+must start with a letter or number and contain only letters, numbers,
+dots, underscores and hyphens, within 255 bytes. Flodni rejects ambiguous
+names and paths instead of choosing one filename. An embedded archive
+suffix such as `.zip`, `.001` or `.0001` makes the name ambiguous.
+Dotted years from 1900 through 2099 and the dotted codec labels `x264`
+and `x265` are allowed, for example `clip.2025.x265.mkv`.
+
+A PAR2 sidecar can include the protected filename, for example
+`clip.rar.par2`. Unambiguous NFO, SFV and PAR2 sidecars outside the new
+syntax retain the previous skip and password rules. This includes names
+with spaces and yEnc endings with trailing spaces, bracketed counters or
+extra byte counts. The exception does not apply to media or archive names.
+
+Both counters must be positive, with the index no greater than the total.
+The posting total is limited to 2,048 and the part total to 200,000. A
+displayed byte count must be a positive signed 64-bit decimal integer.
+These numbers never determine offsets or ordering. Flodni still uses the
+NZB segment numbers, RAR volume names and verified decoded article layout.
+The same sample, sidecar and archive checks apply after extraction.
 
 ## Primary video duration warning
 

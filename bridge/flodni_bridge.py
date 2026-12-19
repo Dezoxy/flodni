@@ -1090,7 +1090,7 @@ def refresh_sonarr_history(path, records, timeout):
     return records
 
 
-def grab_history(app, info_hash):
+def grab_history(app, info_hash, *, check_current=lambda: None):
     """The grab records Radarr or Sonarr wrote for this download, waiting for them."""
     deadline = time.monotonic() + HISTORY_WAIT
     query = urllib.parse.urlencode(
@@ -1099,7 +1099,9 @@ def grab_history(app, info_hash):
     path = f"/history?{query}"
     poll_interval = 3
     while True:
+        check_current()
         records = (app_get(app, path) or {}).get("records", [])
+        check_current()
         if records:
             # Sonarr may write the episode records of a multi-episode grab separately.
             if (
@@ -1110,6 +1112,7 @@ def grab_history(app, info_hash):
                 time.sleep(poll_interval)
                 remaining = deadline - time.monotonic()
                 if remaining > 0:
+                    check_current()
                     return refresh_sonarr_history(path, records, min(60, remaining))
             return records
         if time.monotonic() > deadline:
@@ -1193,11 +1196,18 @@ def movie_title_conflict(movie, candidate):
     return True
 
 
-def library_request(app, info_hash, *, release_title=None, info=None):
+def library_request(
+    app, info_hash, *, release_title=None, info=None, check_current=lambda: None
+):
     """The Library add fields for what Radarr or Sonarr grabbed with this hash."""
-    records = grab_history(app, info_hash)
+
+    def metadata(path):
+        check_current()
+        return app_get(app, path)
+
+    records = grab_history(app, info_hash, check_current=check_current)
     if app == "radarr":
-        movie = app_get(app, f"/movie/{records[0]['movieId']}")
+        movie = metadata(f"/movie/{records[0]['movieId']}")
         if len(records) == 1:
             filename = torrent_movie_filename(info)
             if movie_title_conflict(movie, filename):
@@ -1214,8 +1224,8 @@ def library_request(app, info_hash, *, release_title=None, info=None):
         if movie.get("imdbId"):
             fields["imdb"] = movie["imdbId"]
         return fields
-    series = app_get(app, f"/series/{records[0]['seriesId']}")
-    episodes = [app_get(app, f"/episode/{r['episodeId']}") for r in records]
+    series = metadata(f"/series/{records[0]['seriesId']}")
+    episodes = [metadata(f"/episode/{r['episodeId']}") for r in records]
     seasons = {e["seasonNumber"] for e in episodes}
     if len(seasons) != 1:
         raise ValueError(f"grab spans seasons {sorted(seasons)}; file it by hand")
@@ -1537,6 +1547,10 @@ def save_journal(path, rows, *, indent=None):
             temporary.unlink(missing_ok=True)
 
 
+class FilingCancelled(Exception):
+    """The original job was removed, possibly followed by a re-grab."""
+
+
 class TorrentBatchTooLarge(ValueError):
     """The new hashes cannot fit even when all workers are idle."""
 
@@ -1731,6 +1745,12 @@ class Store:
         count(job["category"], failed=1)
         return True
 
+    def require_current(self, job):
+        # A re-grab can match every field of a removed row, including its hash.
+        with self.lock:
+            if self.torrents.get(job["hash"]) is not job:
+                raise FilingCancelled
+
     def get(self, info_hash):
         with self.lock:
             t = self.torrents.get(info_hash)
@@ -1920,7 +1940,13 @@ def file_torrent(store, job, torrent, magnet):
             "hash": info_hash,
             "release_title": name,
             "metadata_wait": PUBLIC_METADATA_WAIT if public else METADATA_WAIT,
-            **library_request(app, info_hash, release_title=name, info=info),
+            **library_request(
+                app,
+                info_hash,
+                release_title=name,
+                info=info,
+                check_current=lambda: store.require_current(job),
+            ),
         }
         if torrent is not None:
             payload["magnet"] = own_trackers_magnet(info_hash, trackers, name)
@@ -1936,6 +1962,7 @@ def file_torrent(store, job, torrent, magnet):
                     torrent,
                     boundary,
                 )
+                store.require_current(job)
                 uploaded = request(
                     GOSTORM_URL + "/torrent/upload",
                     body,
@@ -1955,6 +1982,7 @@ def file_torrent(store, job, torrent, magnet):
                 del payload["torrent_file"]
         else:
             payload["magnet"] = magnet
+        store.require_current(job)
         answer = request(
             FLODNI_URL + "/api/library/add", payload, flodni_auth(), timeout=330
         )
@@ -1967,6 +1995,8 @@ def file_torrent(store, job, torrent, magnet):
             else None
         )
         completed = store.complete(job, files, aliases)
+    except FilingCancelled:
+        return
     except urllib.error.HTTPError as err:
         err.close()
         fail_torrent(store, job, f"upstream HTTP {err.code}")

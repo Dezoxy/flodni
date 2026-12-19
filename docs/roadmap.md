@@ -32,19 +32,24 @@ requests. Each merges only after review and all required checks pass.
    names, log privacy and warning order.
    [Upstream filename check](https://github.com/MrRobotoGit/tiramisu/pull/44)
    and [release-title check](https://github.com/MrRobotoGit/tiramisu/pull/47).
-5. **NZB subject extraction.** [PLANNED] Recognize filenames in additional
-   subject formats when the result is unambiguous. Test supported and
-   ambiguous subjects and preserve name safety, validation and exact offsets.
+5. **NZB subject extraction.** [IMPLEMENTED] Flodni recognizes
+   [unquoted filenames](deploy/usenet.md#nzb-subject-names) with a posting
+   counter or byte count and a complete yEnc part counter. Synthetic tests
+   cover ambiguous and unsafe names before provider access, RAR ordering
+   and exact reads across articles and volumes.
 6. **Bridge status page.** [PLANNED] Add an optional, authenticated read-only
    web UI for job stages, import holds and their reasons. Keep it off by
    default. Confirm import only from matching Sonarr or Radarr history and
    show it as unknown when that evidence is missing. Test that staging and
    confirmed import appear separately, unauthenticated requests are denied,
    secrets stay out of responses and no management actions are exposed.
-7. **Obfuscated file identification.** [PLANNED] Add an opt-in way to identify
-   files with obfuscated names when verified metadata identifies a single
-   file within bounded work and memory. Test that incomplete, ambiguous or
-   inconsistent evidence cannot publish a file.
+7. **Obfuscated file identification.** [IMPLEMENTED] The
+   [opt-in PAR2 check](deploy/usenet.md#identify-an-obfuscated-direct-post)
+   matches one extensionless direct post by size and verified prefix. It
+   requires one bounded index and clear video proof. Extra files, ambiguous
+   subjects and inconsistent evidence fail closed.
+   [Synthetic tests](../internal/usenet/obfuscated_test.go) cover provider
+   calls, rejection before publication, restart and cross-article reads.
 8. **Additional stored RAR headers.** [IMPLEMENTED] Flodni rejected a
    [synthetic stored RAR5 split](../internal/usenet/rar5_quick_open_test.go)
    that libarchive 3.7.4 read back byte for byte. The

@@ -758,7 +758,7 @@ class Harness:
         files = wait(
             f"{app.name} completed import of {fixture['key']}",
             imported,
-            timeout=180 if fixture["key"] == "season-pack" else 90,
+            timeout=90,
         )
         if fixture["protocol"] == "torrent":
             self.check_blocklist(app, fixture)

@@ -51,8 +51,8 @@ remaining four jobs fill the queue. Both applications try their torrent
 release during saturation. The runner checks for a refusal, no grab
 history and no blocklist entry. It then removes the synthetic jobs,
 explicitly retries each release and checks the blocklist after import.
-The season pack can wait for the original workers' two-minute history
-timeout.
+After removal, workers stop polling for those jobs at the next check.
+The season-pack import uses the same 90-second deadline as other imports.
 
 With Sonarr 4.0.20.3014 and Radarr 7.0.3.10918, a Bridge HTTP 503 surfaced
 as HTTP 500 on the application's release API. The runner tests explicit

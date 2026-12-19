@@ -143,9 +143,12 @@ discovery policy remains separate.
 Bridge runs up to four torrent filings at once and holds at most eight
 running and queued jobs combined across both categories. A duplicate
 hash already queued, running or filed needs no new slot. A failed job can
-be submitted again. Removing a queued job frees its slot. A running job
-keeps its slot until the worker finishes, even after removal. A re-grab of
-the same hash waits for the previous call to finish.
+be submitted again. Removing a queued job frees its slot. For a running
+job, removal stops further history polls and metadata lookups at the next
+check. An in-flight request or a three-second polling sleep can still
+finish. The worker checks the original job again before submitting to
+GoStorm or Flodni. A re-grab of the same hash waits for the previous
+worker to release it.
 
 Bridge accepts all new jobs in a request together or none of them.
 An accepted add still returns `Ok.` and pending jobs report `metaDL`.

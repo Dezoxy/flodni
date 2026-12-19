@@ -21,15 +21,24 @@ const (
 	maxVolumes           = 128
 	maxSegments          = 200_000
 	standardNZBNamespace = "http://www.newzbin.com/DTD/2003/nzb"
+	archiveSuffix        = `rar|7z|zip|tar|gz|tgz|bz2|xz|zst|cab|arj|iso|[r-z][0-9]+|[0-9]{3,}`
 )
 
 var (
 	ErrInvalidNZB  = errors.New("invalid or oversized NZB")
 	ErrUnsupported = errors.New("unsupported Usenet release")
-	archiveVolume  = regexp.MustCompile(`(?i)\.(rar|7z|zip|tar|gz|tgz|bz2|xz|zst|cab|arj|iso|[r-z][0-9]+|[0-9]{3,})$`)
+	archiveVolume  = regexp.MustCompile(`(?i)\.(` + archiveSuffix + `)$`)
 	rarName        = regexp.MustCompile(`(?i)^(.+?)\.(?:(?:part([0-9]+)\.)?rar|r([0-9]{2}))$`)
 	sample         = regexp.MustCompile(`(?i)(^|[ ._-])sample([ ._-]|$)`)
 	yencSuffix     = regexp.MustCompile(`(?i)\s+yenc\b.*$`)
+	countedMarker  = regexp.MustCompile(`(?i)^\[[0-9]+/[0-9]+\] | [0-9]+ bytes yenc\b`)
+	countedHead    = regexp.MustCompile(`(?i)^(?:\[([0-9]{1,6})/([0-9]{1,6})\] (?:- )?)?(.+?)(?: ([0-9]{1,19}) bytes)?$`)
+	countedTail    = regexp.MustCompile(`(?i)^ yenc \(([0-9]{1,6})/([0-9]{1,6})\)$`)
+	sidecarTail    = regexp.MustCompile(`(?i)^ +yenc(?: +(?:-|\([0-9]+/[0-9]+\)|\[[0-9]+/[0-9]+\]|[0-9]+(?: bytes)?|\[[0-9]+ bytes\]))* *$`)
+	countedToken   = regexp.MustCompile(`^[\pL\pN][\pL\pN._-]*$`)
+	countedSidecar = regexp.MustCompile(`(?i)(?:\.(?:nfo|sfv)|(?:\.vol[0-9]+\+[0-9]+)?\.par2)$`)
+	dottedLabel    = regexp.MustCompile(`(?i)^\.(?:(?:19|20)[0-9]{2}|x26[45])\.$`)
+	embeddedSuffix = regexp.MustCompile(`(?i)\.(?:mkv|mp4|nfo|sfv|par2|` + archiveSuffix + `)[^\pL\pN]`)
 )
 
 // Posted subjects normally quote the filename between a release label and
@@ -42,13 +51,80 @@ func postedName(subject string) (string, error) {
 		return "", ErrInvalidNZB
 	}
 	parts := strings.SplitN(subject, `"`, 4)
-	name := strings.TrimSpace(yencSuffix.ReplaceAllString(subject, ""))
 	if len(parts) == 3 {
-		name = parts[1]
-	} else if len(parts) != 1 {
+		return parts[1], nil
+	}
+	if len(parts) != 1 {
 		return "", ErrInvalidNZB
 	}
+	if suffix := yencSuffix.FindStringIndex(subject); suffix != nil {
+		if countedMarker.MatchString(subject) {
+			return countedName(subject[:suffix[0]], subject[suffix[0]:])
+		}
+		subject = subject[:suffix[0]]
+	}
+	return strings.TrimSpace(subject), nil
+}
+
+// Match the whole unquoted post before removing a counter or byte count.
+// Only one flat token may occupy the filename position. These numbers never
+// supply segment order, RAR volume order or decoded byte offsets.
+func countedName(head, tail string) (string, error) {
+	m := countedHead.FindStringSubmatch(head)
+	if m == nil {
+		return "", reject(reasonNZBSubject, ErrUnsupported)
+	}
+	// A sidecar can include the protected filename.
+	name := m[3]
+	stem := countedSidecar.ReplaceAllString(name, "")
+	// Ignore counter padding only when checking a skipped sidecar for safety.
+	// Keep the original token for extraction and password handling below.
+	flat := name
+	if stem != name && m[1] != "" && strings.HasPrefix(name, " ") {
+		flat = strings.TrimLeft(name, " ")
+		flat = strings.TrimLeft(strings.TrimPrefix(flat, "- "), " ")
+	}
+	if !safeFlatName(flat) || hasEmbeddedSuffix(stem) {
+		return "", reject(reasonNZBSubject, ErrUnsupported)
+	}
+	part := countedTail.FindStringSubmatch(tail)
+	valid := countedToken.MatchString(name) && part != nil &&
+		validPostCount(part[1], part[2], maxSegments) &&
+		(m[1] == "" || validPostCount(m[1], m[2], maxFiles))
+	if m[4] != "" {
+		size, err := strconv.ParseInt(m[4], 10, 64)
+		valid = valid && err == nil && size > 0
+	}
+	if !valid && stem != name && sidecarTail.MatchString(tail) {
+		// Numeric decorations are harmless on a skipped sidecar. Retain the
+		// original head so the password and selection rules do not change.
+		return strings.TrimSpace(head), nil
+	}
+	if !valid {
+		return "", reject(reasonNZBSubject, ErrUnsupported)
+	}
 	return name, nil
+}
+
+// Dotted years and codec labels look like archive volumes. Keep the final
+// dot for the next check so .2025.x265.001. still catches the split suffix.
+func hasEmbeddedSuffix(name string) bool {
+	for {
+		loc := embeddedSuffix.FindStringIndex(name)
+		if loc == nil {
+			return false
+		}
+		if !dottedLabel.MatchString(name[loc[0]:loc[1]]) {
+			return true
+		}
+		name = name[loc[1]-1:]
+	}
+}
+
+func validPostCount(index, total string, limit int) bool {
+	i, _ := strconv.Atoi(index) // Both captures are at most six decimal digits.
+	n, _ := strconv.Atoi(total)
+	return i > 0 && i <= n && n <= limit
 }
 
 func safeFlatName(name string) bool {
@@ -137,14 +213,17 @@ func parseNZB(data []byte) ([]record, error) {
 // nzbAdmission holds the proof requirement and temporary password separately
 // from the records used for manifest encoding and release identity.
 type nzbAdmission struct {
-	verifyPlain bool
-	password    []byte
+	identifyObfuscated bool
+	indexID            string
+	verifyPlain        bool
+	password           []byte
 }
 
 func (a *nzbAdmission) reset() {
 	clear(a.password)
 	a.password = nil
 	a.verifyPlain = false
+	a.indexID = ""
 }
 
 // parse bounds the number of records while consuming the XML. Wire byte
@@ -166,7 +245,10 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 		defer clear(password[:])
 	}
 	var stack []string
-	var name string
+	var name, subject, posted string
+	var opaqueFile, indexFile bool
+	var opaqueIDs []string
+	var indexID string
 	var ids map[int]string
 	seen := make(map[string]bool)
 	var files, segments, sfvSidecars, nfoSidecars int
@@ -214,15 +296,16 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 				}
 			case "nzb/file":
 				files++
-				subject := attrs["subject"]
+				subject = attrs["subject"]
 				if files > maxFiles || subject == "" {
 					return nil, ErrInvalidNZB
 				}
-				posted, err := postedName(subject)
+				posted, err = postedName(subject)
 				if err != nil {
 					return nil, err
 				}
 				name = posted
+				opaqueFile, indexFile = false, false
 				if archiveVolume.MatchString(strings.TrimSpace(posted)) {
 					if !safeFlatName(posted) {
 						return nil, ErrInvalidNZB
@@ -238,6 +321,8 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 							otherFile = true
 							noVideo = detailOpaque
 						case extension == ".par2":
+							indexFile = a.identifyObfuscated && par2IndexName.MatchString(posted) &&
+								!par2Volume.MatchString(posted) && !par2Sample.MatchString(posted)
 						case extension == ".sfv":
 							sfvSidecars++
 						case extension == ".nfo":
@@ -245,6 +330,7 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 						default:
 							otherFile = true
 							noVideo = skippedNameDetail(noVideo, extension)
+							opaqueFile = a.identifyObfuscated && extension == "" && opaqueName.MatchString(posted) && !par2Sample.MatchString(posted)
 						}
 					}
 				}
@@ -252,8 +338,12 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 			case "nzb/file/segments/segment":
 				segments++
 				if raw, ok := attrs["bytes"]; ok {
-					if size, err := strconv.ParseUint(raw, 10, 64); err != nil || size == 0 {
+					size, err := strconv.ParseUint(raw, 10, 64)
+					if err != nil || size == 0 {
 						return nil, ErrInvalidNZB
+					}
+					if size > maxPAR2IndexBytes {
+						indexFile = false
 					}
 				}
 				n, err := strconv.Atoi(attrs["number"])
@@ -296,6 +386,13 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 					}
 					ordered[i] = ids[i+1]
 				}
+				if (opaqueFile || indexFile) && identificationSubject(subject, posted, len(ordered)) {
+					if opaqueFile {
+						opaqueIDs = ordered
+					} else if len(ordered) == 1 {
+						indexID = ordered[0]
+					}
+				}
 				if name != "" {
 					// An apparent video next to an archive may be a trailer.
 					if len(records) == 0 {
@@ -337,6 +434,12 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 		return nil, ErrInvalidNZB
 	}
 	if len(records) == 0 {
+		// Only a fully validated two-file declaration can trigger an index
+		// probe. Neither the opaque name nor the index enters the manifest.
+		if files == 2 && !passwordTag && opaqueIDs != nil && indexID != "" {
+			a.indexID, a.verifyPlain = indexID, true
+			return []record{{IDs: opaqueIDs}}, nil
+		}
 		return nil, rejection{reason: reasonNZBNoVideo, detail: noVideo, cause: ErrUnsupported}
 	}
 	if passwordTag && (otherFile || sfvSidecars > 1 || nfoSidecars > 1 || !archive && len(records) != 1) {
