@@ -54,6 +54,57 @@ planned yet.
    cursor and include removals. Test that applying changes yields the same
    library as a full refresh and that a stale cursor triggers a full refresh.
    [Upstream cursor](https://github.com/MrRobotoGit/tiramisu/commit/048afaa)
+10. **Reject stale warmup buffers after piece repair.** [PLANNED] **Must fix.**
+    The [warmup gate](../internal/warmup/warmup.go) checks the range's current
+    verification state. The
+    [synthetic cache test](../internal/warmup/index_test.go)
+    `TestStaleBytesPassTheGateOfARepairedPieceToday` shows that bytes copied
+    before repair can overwrite verified data. Full playback remains unverified.
+    Test a read spanning hash failure and repair through FUSE. Require repaired
+    bytes across the affected range and preserve the existing verified disk
+    window during a failed refetch.
+11. **Enforce one Bridge writer per state directory.** [PLANNED] **Must fix.**
+    [Bridge startup](../bridge/flodni_bridge.py) creates staging directories and
+    rewrites interrupted torrent rows before binding its listener. Acquire an
+    exclusive lock before staging and journal mutations and hold it across
+    atomic journal replacements. Start two processes with the same state and
+    distinct ports. After the first replaces the journal, check that the second
+    still exits without changing journals or staging. Check that retrying
+    startup succeeds after the first exits.
+12. **Evict torrent RAM by bytes released from the active cache.** [PLANNED]
+    The [eviction loop](../internal/gostorm/torr/storage/torrstor/cache.go)
+    estimates how many pieces to drop using the nominal piece length. Use the
+    bytes actually released from active pieces to reach capacity. When the
+    excess is exactly one whole piece and a whole piece is eligible, require
+    exactly one eviction. Test a short final piece and an already released
+    candidate while readers protect another piece. Check that eviction reaches
+    capacity when enough eligible bytes exist and stops there.
+13. **Bound concurrent torrent filing jobs.** [PLANNED]
+    [Bridge filing](../bridge/flodni_bridge.py) starts a thread per claimed
+    torrent, including during multi-grab requests. Bound active jobs and test a
+    burst of distinct and duplicate submissions with workers blocked. Check that
+    active jobs stay within the limit and a hash gets one claim while queued or
+    running. Test temporary saturation with Sonarr and Radarr. Check that both
+    can retry after capacity returns and that neither blocklists the release.
+    Force a worker failure and check that resubmission can claim the same
+    hash again.
+14. **Report Bridge journal and staging discrepancies.** [PLANNED]
+    The [cleanup failure test](../bridge/tests/test_bridge.py) leaves a staging
+    link after its journal row is removed. Compare journals and staging
+    directory entries read-only. Report missing and unreferenced staging entries
+    without following links or probing media through FUSE. Test cleanup residue,
+    missing links, unsafe directory links and a legacy folder shared by active
+    rows. The shared folder must stay referenced and journals and staging must
+    stay unchanged.
+15. **Count Bridge submissions, jobs and client history separately.** [PLANNED]
+    [Bridge admission and polling](../bridge/flodni_bridge.py) deduplicate
+    uploads and report job status. Use local aggregate counts with bounded stage
+    and outcome labels to distinguish attempts, retries, deduplicated posts,
+    distinct jobs and downstream history rows. Report unavailable or unknown
+    client outcomes separately and exclude identifiers from labels. Simulate
+    duplicate posts, delayed or absent client polling and history, a Bridge
+    restart and a season pack. Verify that one job can produce several episode
+    rows and that unknown outcomes stay distinct from failures.
 
 ## Flodni Bridge
 
