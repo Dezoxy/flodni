@@ -12,7 +12,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 STAGE = "/media/cloud-downloads"
 READ_ONLY_STAGE = "/media/cloud-downloads-readonly"
-MOUNT = "/cloud/virtual"
+MOUNT = "/mnt/flodni-virtual"
 MOVIE = "radarr-cloud"
 NZB_CATEGORY = "radarr-usenet"
 ARTICLE_SIZE = 256 * 1024
@@ -41,6 +41,39 @@ def wait_for(description, probe, timeout=90):
             return result
         time.sleep(0.5)
     raise RuntimeError(f"Timed out waiting for {description}")
+
+
+def fuse_mount_reason(tail, marker):
+    reasons = {
+        b"permission denied": "fuse_permission",
+        b"operation not permitted": "fuse_permission",
+        b"device or resource busy": "fuse_busy",
+        b"no such file or directory": "fuse_missing",
+        b"no such device": "fuse_missing",
+        b"invalid argument": "fuse_invalid",
+    }
+    error = tail.rpartition(marker)[2].partition(b"\n")[0].lower()
+    for message, reason in reasons.items():
+        if message in error:
+            return reason
+
+    # The helper inherits stderr from go-fuse, which may report only its
+    # exit status to Core. Docker captures the two streams separately.
+    for line in reversed(tail.splitlines()):
+        program, _, failure = line.partition(b": ")
+        directory, _, binary = program.rpartition(b"/")
+        if directory not in (b"", b"/usr/bin", b"/bin") or binary not in (
+            b"fusermount3",
+            b"fusermount",
+        ):
+            continue
+        action, _, message = failure.rpartition(b": ")
+        if action in (
+            b"mount failed",
+            b"failed to open /dev/fuse",
+        ) or action.startswith(b"failed to access mountpoint "):
+            return reasons.get(message.lower(), "fuse_mount")
+    return "fuse_mount"
 
 
 def core_exit_reason(container):
@@ -90,6 +123,8 @@ def core_exit_reason(container):
         (b"panic: ", "panic"),
     ):
         if marker in tail:
+            if category == "fuse_mount":
+                return fuse_mount_reason(tail, marker)
             return category
     return "unexpected"
 
@@ -385,6 +420,8 @@ class Stack:
                 "-v",
                 f"{self.work / 'bridge'}:/run/secrets:ro",
                 "-e",
+                f"CLOUD_ROOT={MOUNT}",
+                "-e",
                 "RADARR_URL=http://fixtures:9080",
                 "-e",
                 "FLODNI_USENET_ENABLED=1",
@@ -592,6 +629,7 @@ class Stack:
             "env",
             "Radarr_TransferMode=Move",
             f"LINK_ROOT={staging}",
+            f"CLOUD_ROOT={MOUNT}",
             "/tmp/cloud-import",
             source,
             dest,

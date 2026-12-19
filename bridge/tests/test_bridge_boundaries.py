@@ -844,7 +844,10 @@ import sys, threading
 bridge.log = lambda message: None
 def write():
     sys.stdin.readline()
-    bridge.Bridge.store.claim("a" * 40, "Synthetic", "sonarr-cloud")
+    store = bridge.Bridge.store
+    key = "a" * 40
+    with store.lock:
+        store.persist(key, {"hash": key, "category": "sonarr-cloud", "state": "metaDL", "name": "Synthetic"})
 writer = threading.Thread(target=write, daemon=True)
 def interrupt(self):
     writer.start()
