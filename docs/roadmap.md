@@ -45,10 +45,14 @@ requests. Each merges only after review and all required checks pass.
    files with obfuscated names when verified metadata identifies a single
    file within bounded work and memory. Test that incomplete, ambiguous or
    inconsistent evidence cannot publish a file.
-8. **Additional stored RAR headers.** [PLANNED] Support another header
-   variant only when a reproducible case demonstrates the need. Require CRC
-   checks, volume continuity, bounded memory and exact seeks across
-   boundaries. Reject corrupt and discontinuous fixtures.
+8. **Additional stored RAR headers.** [IMPLEMENTED] Flodni rejected a
+   [synthetic stored RAR5 split](../internal/usenet/rar5_quick_open_test.go)
+   that libarchive 3.7.4 read back byte for byte. The
+   [parser](../internal/usenet/rar5.go) now verifies one clear Quick Open
+   service per volume against the original header using only the endpoint
+   articles. Tests cover exact seeks across both volume boundaries, corrupt
+   records and wrong volume order. See the
+   [format limits](deploy/usenet.md#what-will-play).
 9. **Incremental library sync.** [SIMULATED] Full scans on test data. The
    [cursor](https://github.com/MrRobotoGit/tiramisu/commit/048afaa) is deferred,
    with no API change. No recurring HTTP caller was found in this repository.
@@ -121,15 +125,16 @@ requests. Each merges only after review and all required checks pass.
     residue, missing links, unsafe directories and shared legacy folders.
     They check that journals and staging stay unchanged and media links
     are never followed.
-15. **Count Bridge submissions, jobs and client history separately.** [PLANNED]
-    [Bridge admission and polling](../bridge/flodni_bridge.py) deduplicate
-    uploads and report job status. Use local aggregate counts with bounded stage
-    and outcome labels to distinguish attempts, retries, deduplicated posts,
-    distinct jobs and downstream history rows. Report unavailable or unknown
-    client outcomes separately and exclude identifiers from labels. Simulate
-    duplicate posts, delayed or absent client polling and history, a Bridge
-    restart and a season pack. Verify that one job can produce several episode
-    rows and that unknown outcomes stay distinct from failures.
+15. **Count Bridge submissions, jobs and client history separately.** [PARTIAL]
+    Implemented [daily Bridge counts](../bridge/README.md#daily-bridge-counts)
+    for submissions, duplicate items and posts, observed retries, committed
+    jobs, filing outcomes and client polls. The read-only `--stats` command
+    shows up to 30 UTC days of local aggregates.
+    [Synthetic tests](../bridge/tests/test_counts.py) cover duplicate posts,
+    absent and delayed polling, restart and a season pack.
+    Planned work includes background client history reconciliation and a
+    user interface. Verify that one job can produce several episode rows.
+    Keep missing or unavailable import evidence separate from failures.
 
 ## Flodni Bridge
 

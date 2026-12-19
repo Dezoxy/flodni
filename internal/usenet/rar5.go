@@ -66,23 +66,35 @@ func (e *rar5Encryption) read(b rar5Bytes, member bool) bool {
 	return true
 }
 
+type rar5Extras struct {
+	quickOpen int64
+	member    rar5Encryption
+}
+
 // Only consume metadata that cannot change the interpretation of the member.
-// A preallocated locator is harmless when all service offsets are zero.
-func (b rar5Bytes) validExtras(kind int64, crypt *rar5Encryption) bool {
+func (b rar5Bytes) validExtras(kind int64, extras *rar5Extras) bool {
+	var seenLocator bool
 	for len(b) > 0 {
 		record := b.take(b.vint())
 		tag := record.vint()
 		switch {
 		case kind == 1 && tag == 1:
+			// Only unused, all-zero locators may repeat. A live Quick Open
+			// locator must be the sole record in the main header.
 			flags := record.vint()
-			if flags&^3 != 0 {
+			if extras == nil || flags&^3 != 0 {
 				return false
 			}
-			for range bits.OnesCount64(uint64(flags)) {
-				if record.vint() != 0 {
+			if flags&1 != 0 {
+				extras.quickOpen = record.vint()
+				if extras.quickOpen < 0 || extras.quickOpen != 0 && (flags != 1 || seenLocator || len(b) != 0) {
 					return false
 				}
 			}
+			if flags&2 != 0 && record.vint() != 0 {
+				return false
+			}
+			seenLocator = true
 		case kind == 2 && tag == 2: // BLAKE2sp
 			if record.vint() != 0 {
 				return false
@@ -100,7 +112,7 @@ func (b rar5Bytes) validExtras(kind int64, crypt *rar5Encryption) bool {
 			}
 			record.take(int64(width * bits.OnesCount64(uint64(flags&14))))
 		case kind == 2 && tag == 1:
-			if crypt == nil || crypt.check != nil || !crypt.read(record, true) {
+			if extras == nil || extras.member.check != nil || !extras.member.read(record, true) {
 				return false
 			}
 			continue
@@ -116,7 +128,7 @@ func (b rar5Bytes) validExtras(kind int64, crypt *rar5Encryption) bool {
 
 // block validates one exact header and leaves the cursor at the first byte
 // after it. CRC includes the encoded header length, even for padded vints.
-func (b *rar5Bytes) block(kind, flags int64, key []byte, crypt *rar5Encryption) (rar5Bytes, int64, rejectionDetail) {
+func (b *rar5Bytes) block(kind, flags int64, key []byte, extras *rar5Extras) (rar5Bytes, int64, rejectionDetail) {
 	if key != nil {
 		iv := b.take(aes.BlockSize)
 		if iv == nil {
@@ -128,7 +140,7 @@ func (b *rar5Bytes) block(kind, flags int64, key []byte, crypt *rar5Encryption) 
 		}
 		b.take(int64(n))
 		plain := rar5Bytes(data)
-		return plain.block(kind, flags, nil, crypt)
+		return plain.block(kind, flags, nil, extras)
 	}
 	checksum := b.take(4)
 	if checksum == nil {
@@ -153,12 +165,13 @@ func (b *rar5Bytes) block(kind, flags int64, key []byte, crypt *rar5Encryption) 
 	if fields.vint() != kind {
 		return nil, 0, ""
 	}
-	// The skip-if-unknown bit does not affect a known header type.
+	// Ignore skip-if-unknown except on the one supported service header,
+	// which must carry exactly the skip and data flags.
 	common := fields.vint()
 	if common < 0 {
 		return nil, 0, ""
 	}
-	if common&^5 != flags {
+	if common&^5 != flags || kind == 3 && common != 6 {
 		return nil, 0, detailUnsupportedFlags
 	}
 	var extra, packed int64
@@ -175,10 +188,37 @@ func (b *rar5Bytes) block(kind, flags int64, key []byte, crypt *rar5Encryption) 
 		}
 	}
 	core := fields.take(int64(len(fields)) - extra)
-	if !fields.validExtras(kind, crypt) {
+	if !fields.validExtras(kind, extras) {
 		return nil, 0, ""
 	}
 	return core, packed, ""
+}
+
+// Consume one stored Quick Open service from the verified tail article.
+// Both offsets are checks only. The original file header defines the span.
+func (b *rar5Bytes) quickOpen(header []byte, distance int64) bool {
+	service, packed, _ := b.block(3, 2, nil, nil)
+	// No file flags or attributes, stored bytes, Windows or Unix host.
+	flags, size, attrs, compression := service.vint(), service.vint(), service.vint(), service.vint()
+	if flags != 0 || size != packed || attrs != 0 || compression != 0 {
+		return false
+	}
+	host := service.vint()
+	if (host != 0 && host != 1) || service.vint() != 2 || !bytes.Equal(service, []byte("QO")) {
+		return false
+	}
+
+	// A single cache structure has its own CRC over the encoded size and
+	// fields. Compare the cached bytes in place, including the header CRC.
+	data := b.take(packed)
+	checksum := data.take(4)
+	raw := data
+	structureSize := data.vint()
+	if structureSize != int64(len(data)) || len(raw)-len(data) > 3 || data.vint() != 0 ||
+		data.vint() != distance || data.vint() != int64(len(header)) || !bytes.Equal(data, header) {
+		return false
+	}
+	return crc32.ChecksumIEEE(raw) == binary.LittleEndian.Uint32(checksum)
 }
 
 func rar5HeaderSize(head []byte) int {
@@ -218,7 +258,8 @@ func (d *rarDecoder) parseRAR5(ctx context.Context, first, last Article, index, 
 		}
 		headerKey = secret.key[:]
 	}
-	main, _, detail := b.block(1, 0, headerKey, nil)
+	var extras rar5Extras
+	main, _, detail := b.block(1, 0, headerKey, &extras)
 	if main == nil {
 		return rarMember{}, rejectHeader(detail)
 	}
@@ -253,8 +294,9 @@ func (d *rarDecoder) parseRAR5(ctx context.Context, first, last Article, index, 
 	if !main.done() {
 		return rarMember{}, rejectHeader("")
 	}
-	var memberCrypt rar5Encryption
-	file, packed, _ := b.block(2, split, headerKey, &memberCrypt)
+	fileStart := int64(len(first.Data) - len(b))
+	file, packed, _ := b.block(2, split, headerKey, &extras)
+	memberCrypt := &extras.member
 	encrypted := memberCrypt.check != nil
 	flags, size, attrs := file.vint(), file.vint(), file.vint()
 	if flags&^6 != 0 || size <= 0 || !encrypted && size <= packed || headerKey != nil && !encrypted || attrs < 0 || attrs > math.MaxUint32 {
@@ -287,6 +329,12 @@ func (d *rarDecoder) parseRAR5(ctx context.Context, first, last Article, index, 
 	}
 	tail := rar5Bytes(last.Data)
 	tail.take(offset + packed - last.Begin)
+	if extras.quickOpen != 0 {
+		if headerKey != nil || encrypted || extras.quickOpen != offset+packed-int64(len(magic)) ||
+			!tail.quickOpen(first.Data[fileStart:offset], offset+packed-fileStart) {
+			return rarMember{}, reject(reasonArchiveTail, ErrUnsupported)
+		}
+	}
 	end, _, _ := tail.block(5, 0, headerKey, nil)
 	if end.vint() != more || !end.done() || len(tail) > 4096 || len(bytes.Trim(tail, "\x00")) != 0 {
 		return rarMember{}, reject(reasonArchiveTail, ErrUnsupported)

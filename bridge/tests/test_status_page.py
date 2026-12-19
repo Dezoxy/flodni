@@ -276,6 +276,13 @@ class StatusPageChecks(LocalBridgeTest):
                 status, _, body = self.read()
                 self.assertEqual((status, body), (503, "Status unavailable"))
 
+    def test_status_port_cannot_match_padded_api_port(self):
+        with (
+            patch.object(self.bridge, "PORT", f"0{self.port}"),
+            self.assertRaisesRegex(ValueError, "^invalid status port$"),
+        ):
+            self.bridge.status_address()
+
     def test_invalid_configuration_fails_before_listening(self):
         bridge = self.bridge
         for port in ("", "0", "65536", "08080", str(bridge.PORT), "private"):
@@ -332,6 +339,7 @@ class StatusPageChecks(LocalBridgeTest):
                 ),
             ):
                 bridge.main([])
+            bridge.log.assert_not_called()
             server.return_value.serve_forever.assert_not_called()
             server.return_value.server_close.assert_called_once()
         with (
@@ -344,12 +352,14 @@ class StatusPageChecks(LocalBridgeTest):
             bridge.main([])
         with (
             patch.object(bridge, "BridgeServer") as server,
+            patch.object(bridge, "PORT", "08080"),
             patch.object(bridge.fcntl, "flock", wraps=bridge.fcntl.flock) as lock,
         ):
             server.return_value.serve_forever.side_effect = KeyboardInterrupt
             with self.assertRaises(KeyboardInterrupt):
                 bridge.main([])
             self.addCleanup(os.close, lock.call_args.args[0])
+            bridge.log.assert_called_once_with("Bridge listening on port 8080")
             server.return_value.server_close.assert_called_once()
         with self.assertRaises(OSError):
             self.read()
