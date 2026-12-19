@@ -19,6 +19,13 @@ func newMetricsTestCache(t *testing.T) (*torrent.Torrent, *Cache) {
 	t.Helper()
 	const pieceLen = 1 << 20
 	const pieces = 40
+	info := metainfo.Info{PieceLength: pieceLen, Length: pieces * pieceLen, Name: "x", Pieces: make([]byte, 20*pieces)}
+	return newMetricsTestCacheFor(t, info)
+}
+
+func newMetricsTestCacheFor(t *testing.T, info metainfo.Info) (*torrent.Torrent, *Cache) {
+	t.Helper()
+	pieceLen := info.PieceLength
 	oldSets := settings.BTsets
 	settings.BTsets = &settings.BTSets{CacheSize: 6 * pieceLen, ReaderReadAHead: 50, ConnectionsLimit: 8}
 	t.Cleanup(func() { settings.BTsets = oldSets })
@@ -37,7 +44,6 @@ func newMetricsTestCache(t *testing.T) (*torrent.Torrent, *Cache) {
 	}
 	t.Cleanup(func() { cl.Close() })
 
-	info := metainfo.Info{PieceLength: pieceLen, Length: pieces * pieceLen, Name: "x", Pieces: make([]byte, 20*pieces)}
 	ib, err := bencode.Marshal(info)
 	if err != nil {
 		t.Fatal(err)
@@ -107,8 +113,8 @@ func TestRefetchedBytesAndStrandedPartial(t *testing.T) {
 		t.Errorf("refetched after first fetches = %d, want 0", got)
 	}
 
-	// Two more complete pieces push the cache over 6 MiB; the two oldest complete pieces go.
-	for _, id := range []int{25, 26, 27} {
+	// Four more pieces bring the total to 8 MiB. The two oldest complete pieces go.
+	for _, id := range []int{25, 26, 27, 28} {
 		fetch(t, c, id, int(mib), 100+int64(id))
 		if err := c.pieces[id].MarkComplete(); err != nil {
 			t.Fatal(err)

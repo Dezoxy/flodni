@@ -320,6 +320,31 @@ off leaves existing imports readable without their indexes.
   reply cannot guarantee later availability or whole-file integrity.
   The pinned decoder can reject valid zero CRCs and single-byte tails.
 
+## Primary video duration warning
+
+Core can log one warning when it adds a new release with a direct MKV file.
+
+```text
+[Usenet] MKV metadata declares an unusually short primary video relative to audio or container duration
+```
+
+The check requires a single recognized video track with a positive duration
+of at most 60 seconds and either audio or a container lasting at least
+10 minutes. It matches Matroska `DURATION` tags by track UID and reads the
+container duration from Segment Info when present. A short container that
+contradicts a long audio tag suppresses the warning.
+
+Core uses only the first and last articles already verified during admission.
+It follows declared element boundaries or a SeekHead entry pointing to tail
+tags. It skips attachments, recognizable still images and cover art, ambiguous
+video tracks, MP4 files and archive members. Missing, incomplete or conflicting
+timing evidence, unsupported layouts and exhausted parser limits can leave
+a mismatch undetected. The warning describes declared metadata only. It
+cannot establish whether playback will fail.
+
+The warning includes no input fields. It adds no provider requests or stored
+state and leaves admission, file size and byte offsets unchanged.
+
 ## Cost and buffering
 
 A 100-volume release may need 200 BODY requests to verify the layout,
