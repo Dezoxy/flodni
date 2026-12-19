@@ -49,11 +49,38 @@ planned yet.
    variant only when a reproducible case demonstrates the need. Require CRC
    checks, volume continuity, bounded memory and exact seeks across
    boundaries. Reject corrupt and discontinuous fixtures.
-9. **Incremental library sync.** [PLANNED] Measure the cost of full scans
-   before adding incremental sync. If the measured need warrants it, use a
-   cursor and include removals. Test that applying changes yields the same
-   library as a full refresh and that a stale cursor triggers a full refresh.
-   [Upstream cursor](https://github.com/MrRobotoGit/tiramisu/commit/048afaa)
+9. **Incremental library sync.** [SIMULATED] Full scans on test data. The
+   [cursor](https://github.com/MrRobotoGit/tiramisu/commit/048afaa) is deferred,
+   with no API change. No recurring HTTP caller was found in this repository.
+   Audit, startup policy inventory and optional warming call `Manager.List`
+   directly. Revisit for measured pressure, for example if a client's 95th
+   percentile refresh time approaches its polling interval. For parity with
+   a full walk, track external stub changes and removals, link changes and
+   warm policy updates. A stale cursor must trigger a full refresh.
+
+   The [benchmark](../internal/library/list_bench_test.go) scanned unchanged
+   synthetic stubs on Linux arm64 with Go 1.27.5 in Docker's local `/tmp`.
+   Each time is the median (range) of five samples of five calls, in ms per
+   call. The handler includes the walk and JSON encoding into a reused buffer.
+   Other work shared the machine during these separate runs. Times varied,
+   so subtracting the medians cannot isolate encoding cost. Allocations are
+   medians per handler call. Path lengths affect response sizes. Cold reads,
+   network transfer and client processing were outside the test.
+
+   | Stubs | Manager ms | Handler ms | JSON bytes | Allocated MB | Allocations |
+   |---|---:|---:|---:|---:|---:|
+   | 100 movies | 2.9 (1.5–7.3) | 1.8 (1.2–2.6) | 27,902 | 0.29 | 2,239 |
+   | 1,000 movies | 21.3 (14.7–39.1) | 23.1 (14.9–26.9) | 281,002 | 3.35 | 22,065 |
+   | 10,000 movies | 310.5 (195.5–1,113.1) | 220.8 (164.3–359.4) | 2,810,002 | 47.07 | 220,140 |
+   | 100 TV episodes | 1.6 (1.5–1.9) | 1.7 (1.6–1.8) | 34,322 | 0.33 | 2,815 |
+   | 1,000 TV episodes | 26.7 (19.3–41.3) | 26.1 (23.7–49.7) | 343,202 | 3.53 | 27,860 |
+   | 10,000 TV episodes | 184.2 (164.2–434.8) | 189.7 (169.0–209.5) | 3,452,002 | 55.82 | 278,144 |
+
+   ```sh
+   GOMAXPROCS=2 TMPDIR=/tmp go test -buildvcs=false -p 1 ./internal/library \
+     -run '^$' -bench '^BenchmarkLibraryList$' -benchmem -benchtime=5x -count=5
+   ```
+
 10. **Reject stale warmup buffers after piece repair.** [PLANNED] **Must fix.**
     The [warmup gate](../internal/warmup/warmup.go) checks the range's current
     verification state. The
