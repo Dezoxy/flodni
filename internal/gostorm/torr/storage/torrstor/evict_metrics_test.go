@@ -58,7 +58,7 @@ func evictionDelta(before [numEvictionZones][numReaderBuckets]int64) (d [numEvic
 }
 
 // scriptEviction completes pieces 10..12 and 25..28 of the 6 MiB cache; the last completion
-// evicts the two oldest, pieces 10 and 11.
+// evicts only the oldest, piece 10.
 func scriptEviction(t *testing.T, c *Cache) {
 	t.Helper()
 	const mib = 1 << 20
@@ -74,15 +74,12 @@ func scriptEviction(t *testing.T, c *Cache) {
 			t.Fatal(err)
 		}
 	}
-	for _, id := range []int{10, 11} {
-		if atomic.LoadInt64(&c.pieces[id].Size) != 0 {
-			t.Fatalf("setup: piece %d not evicted", id)
-		}
+	if atomic.LoadInt64(&c.pieces[10].Size) != 0 || !c.pieces[11].Complete.Load() || stored(c) != c.capacity {
+		t.Fatalf("one piece over capacity: want only piece 10 evicted, stored %d of %d", stored(c), c.capacity)
 	}
 }
 
-// Two pieces behind the only (open-ended) reader are evicted: both count under behind, with
-// one reader.
+// Piece 10 is behind the only open-ended reader.
 func TestEvictionCountedBehind(t *testing.T) {
 	const mib = int64(1 << 20)
 	tor, c := newMetricsTestCache(t)
@@ -94,8 +91,8 @@ func TestEvictionCountedBehind(t *testing.T) {
 	before := EvictionCounts()
 	scriptEviction(t, c)
 	d := evictionDelta(before)
-	if d[zoneBehind][1] != 2 {
-		t.Errorf("behind/1 reader = %d, want 2 (delta %v)", d[zoneBehind][1], d)
+	if d[zoneBehind][1] != 1 {
+		t.Errorf("behind/1 reader = %d, want 1 (delta %v)", d[zoneBehind][1], d)
 	}
 	var total int64
 	for z := range d {
@@ -103,13 +100,13 @@ func TestEvictionCountedBehind(t *testing.T) {
 			total += d[z][b]
 		}
 	}
-	if total != 2 {
-		t.Errorf("evictions counted = %d, want 2 (delta %v)", total, d)
+	if total != 1 {
+		t.Errorf("evictions counted = %d, want 1 (delta %v)", total, d)
 	}
 }
 
-// With the open-ended reader at piece 1 the evicted pieces 10 and 11 lie at or after it and
-// outside its window: ahead_unread. Marked bounded, the same reader makes them no_reader.
+// With the open-ended reader at piece 1 the evicted piece 10 lies at or after it and
+// outside its window: ahead_unread. Marked bounded, the same reader makes it no_reader.
 func TestEvictionCountedAheadUnreadAndBounded(t *testing.T) {
 	const mib = int64(1 << 20)
 	for _, tc := range []struct {
@@ -129,8 +126,8 @@ func TestEvictionCountedAheadUnreadAndBounded(t *testing.T) {
 			}
 			before := EvictionCounts()
 			scriptEviction(t, c)
-			if d := evictionDelta(before); d[tc.zone][1] != 2 {
-				t.Errorf("%s/1 reader = %d, want 2 (delta %v)", EvictionZoneNames[tc.zone], d[tc.zone][1], d)
+			if d := evictionDelta(before); d[tc.zone][1] != 1 {
+				t.Errorf("%s/1 reader = %d, want 1 (delta %v)", EvictionZoneNames[tc.zone], d[tc.zone][1], d)
 			}
 		})
 	}
@@ -143,8 +140,8 @@ func TestEvictionReaderBuckets(t *testing.T) {
 		_, c := newMetricsTestCache(t)
 		before := EvictionCounts()
 		scriptEviction(t, c)
-		if d := evictionDelta(before); d[zoneNoReader][0] != 2 {
-			t.Errorf("no_reader/0 readers = %d, want 2 (delta %v)", d[zoneNoReader][0], d)
+		if d := evictionDelta(before); d[zoneNoReader][0] != 1 {
+			t.Errorf("no_reader/0 readers = %d, want 1 (delta %v)", d[zoneNoReader][0], d)
 		}
 	})
 	t.Run("two", func(t *testing.T) {
@@ -158,8 +155,8 @@ func TestEvictionReaderBuckets(t *testing.T) {
 		}
 		before := EvictionCounts()
 		scriptEviction(t, c)
-		if d := evictionDelta(before); d[zoneBehind][2] != 2 {
-			t.Errorf("behind/2+ readers = %d, want 2 (delta %v)", d[zoneBehind][2], d)
+		if d := evictionDelta(before); d[zoneBehind][2] != 1 {
+			t.Errorf("behind/2+ readers = %d, want 1 (delta %v)", d[zoneBehind][2], d)
 		}
 	})
 }
