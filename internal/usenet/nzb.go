@@ -71,13 +71,20 @@ func postedName(subject string) (string, error) {
 // supply segment order, RAR volume order or decoded byte offsets.
 func countedName(head, tail string) (string, error) {
 	m := countedHead.FindStringSubmatch(head)
-	if m == nil || !safeFlatName(m[3]) {
+	if m == nil {
 		return "", reject(reasonNZBSubject, ErrUnsupported)
 	}
 	// A sidecar can include the protected filename.
 	name := m[3]
 	stem := countedSidecar.ReplaceAllString(name, "")
-	if hasEmbeddedSuffix(stem) {
+	// Ignore counter padding only when checking a skipped sidecar for safety.
+	// Keep the original token for extraction and password handling below.
+	flat := name
+	if stem != name && m[1] != "" && strings.HasPrefix(name, " ") {
+		flat = strings.TrimLeft(name, " ")
+		flat = strings.TrimLeft(strings.TrimPrefix(flat, "- "), " ")
+	}
+	if !safeFlatName(flat) || hasEmbeddedSuffix(stem) {
 		return "", reject(reasonNZBSubject, ErrUnsupported)
 	}
 	part := countedTail.FindStringSubmatch(tail)
