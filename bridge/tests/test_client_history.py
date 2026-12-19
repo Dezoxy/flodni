@@ -7,6 +7,7 @@ import queue
 import threading
 import time
 import urllib.parse
+import weakref
 from http.server import BaseHTTPRequestHandler
 from unittest.mock import patch
 
@@ -821,6 +822,74 @@ class ClientHistoryObserverChecks(LocalBridgeTest):
         for _ in range(2):
             self.finals.get(timeout=3)
         self.assertEqual(observer.outcome(old), "unknown")
+
+    def test_overflow_cancels_pending_rows_even_during_snapshot(self):
+        for during_snapshot in (False, True):
+            with self.subTest(during_snapshot=during_snapshot):
+                self.check_cancelled_batch(during_snapshot)
+
+    def check_cancelled_batch(self, during_snapshot):
+        first, removed = staged_nzb(1), staged_nzb(2)
+        started, release, rescanned = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        calls = []
+
+        def snapshot(offset, limit):
+            if started.is_set():
+                rescanned.set()
+                return []
+            if during_snapshot:
+                started.set()
+                release.wait(5)
+            return [first, removed]
+
+        def lookup(category, identifier, **kwargs):
+            calls.append(int(identifier, 16))
+            if not started.is_set():
+                started.set()
+                release.wait(5)
+            return outcome("imported", 1, 1)
+
+        self.staged = snapshot
+        self.lookup.side_effect = lookup
+        observer = self.observer(batch_size=2, capacity=1, interval=0.05)
+        self.addCleanup(release.set)
+        observer.start()
+        self.assertTrue(started.wait(3))
+        # Fill the final queue, then overflow twice to evict the earlier
+        # marker while the removed row is still in the live batch.
+        for job in (staged_nzb(3), removed, staged_nzb(4)):
+            self.assertTrue(observer.removed(job))
+        release.set()
+        self.assertCountEqual(
+            [self.finals.get(timeout=3) for _ in range(2)],
+            [
+                ("sonarr-usenet", outcome("imported", 1, 1), 1, False),
+                ("sonarr-usenet", outcome("unavailable"), 2, True),
+            ],
+        )
+        self.assertTrue(rescanned.wait(3))
+        self.assertNotIn(2, calls)
+        self.assertEqual(observer.outcome(removed), "unknown")
+        self.assertTrue(observer.close())
+
+    def test_idle_observer_releases_removed_row_after_duplicate_guard_expires(self):
+        class Job(dict):
+            pass
+
+        released = threading.Event()
+        job = Job(staged_nzb(), name="synthetic", content_path="fixture")
+        weakref.finalize(job, released.set)
+        observer = self.observer(interval=60, max_age=0.1)
+        observer.start()
+        self.assertTrue(observer.removed(job))
+        self.finals.get(timeout=3)
+        del job
+        self.assertTrue(released.wait(2))
+        self.assertEqual(self.lookup.call_count, 1)
 
     def test_worker_recovers_after_snapshot_error_and_does_not_lock_callbacks(self):
         calls = queue.Queue()

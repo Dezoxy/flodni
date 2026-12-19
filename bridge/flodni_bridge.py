@@ -785,6 +785,8 @@ class ClientHistoryObserver:
         self._condition = threading.Condition(threading.Lock())
         self._closed = False
         self._cache = {}
+        self._live = {}
+        self._generation = 0
         self._finals = {}
         self._overflow = Counter()
         self._retired = deque(maxlen=capacity)
@@ -800,6 +802,9 @@ class ClientHistoryObserver:
         with self._condition:
             self._closed = True
             self._cache.clear()
+            self._live.clear()
+            self._retired.clear()
+            self._polling = None
             self._condition.notify()
         if self._worker.is_alive():
             self._worker.join(timeout)
@@ -815,11 +820,17 @@ class ClientHistoryObserver:
                 del self._cache[id(job)]
             return "unknown"
 
+    def _retire(self, job):
+        # Keep the original row briefly for duplicate notifications. A bare
+        # object id could otherwise match a different row after reuse.
+        if not self._closed:
+            self._retired.append((time.monotonic() + min(5, self._max_age), job))
+
     def _removed(self, job):
         return (
             id(job) in self._finals
             or self._finishing is job
-            or any(old is job for old in self._retired)
+            or any(old is job for _, old in self._retired)
         )
 
     def removed(self, job, *, observed_at=None):
@@ -831,6 +842,8 @@ class ClientHistoryObserver:
         with self._condition:
             if self._closed or self._removed(job):
                 return False
+            self._generation += 1
+            self._live.pop(id(job), None)
             self._cache.pop(id(job), None)
             if self._polling is job:
                 self._polling = None
@@ -838,11 +851,13 @@ class ClientHistoryObserver:
                 self._finals[id(job)] = (job, observed_at)
             else:
                 self._overflow[job["category"]] += 1
-                self._retired.append(job)
+                self._retire(job)
             self._condition.notify()
             return True
 
     def _batch(self):
+        with self._condition:
+            generation = self._generation
         try:
             rows = self._staged_jobs(self._offset, self._batch_size)
             if self._offset and not rows:
@@ -851,10 +866,17 @@ class ClientHistoryObserver:
             self._offset = (
                 self._offset + len(rows) if len(rows) == self._batch_size else 0
             )
-            return deque(job for job in rows if _history_eligible(job))
+            live = {id(job): job for job in rows if _history_eligible(job)}
         except Exception:  # noqa: BLE001 - a later scan can recover without disclosing rows
             log("Client history snapshot unavailable")
-            return deque()
+            return False
+        with self._condition:
+            # A removal during the unlocked journal snapshot may have
+            # invalidated a row before we could register it for cancellation.
+            if self._closed or generation != self._generation:
+                return False
+            self._live = live
+            return bool(live)
 
     @staticmethod
     def _read(job, observed_at):
@@ -877,9 +899,12 @@ class ClientHistoryObserver:
             log("Client history lookup unavailable")
             return _history_result("unavailable")
 
-    def _poll(self, job):
+    def _poll(self):
         with self._condition:
-            if self._closed or self._removed(job):
+            if self._closed or not self._live:
+                return
+            job = self._live.pop(next(iter(self._live)))
+            if self._removed(job):
                 return
             self._polling = job
         started = time.monotonic()
@@ -903,8 +928,13 @@ class ClientHistoryObserver:
         except Exception:  # noqa: BLE001 - a retry could double count an already committed write
             log("Client history counts unavailable")
 
+    def _finish(self, job, cutoff):
+        self._report(job["category"], self._read(job, cutoff))
+        with self._condition:
+            self._retire(job)
+            self._finishing = None
+
     def _run(self):
-        batch = deque()
         due = 0
         burst = 0
         while True:
@@ -914,8 +944,12 @@ class ClientHistoryObserver:
                 pending = self._finals or self._overflow
                 if self._closed and not pending:
                     return
-                delay = due - time.monotonic()
-                live_due = batch or delay <= 0
+                now = time.monotonic()
+                while self._retired and self._retired[0][0] <= now:
+                    self._retired.popleft()
+                delay = due - now
+                live_pending = bool(self._live)
+                live_due = live_pending or delay <= 0
                 if pending and (
                     self._closed or not live_due or burst < self._batch_size
                 ):
@@ -924,16 +958,14 @@ class ClientHistoryObserver:
                         self._finishing = final[0]
                     overflow, self._overflow = self._overflow, Counter()
                 elif not live_due:
+                    if self._retired:
+                        delay = min(delay, self._retired[0][0] - now)
                     self._condition.wait(delay)
                     continue
             if final or overflow:
                 burst += 1
                 if final:
-                    job, cutoff = final
-                    self._report(job["category"], self._read(job, cutoff))
-                    with self._condition:
-                        self._retired.append(job)
-                        self._finishing = None
+                    self._finish(*final)
                 for category, count in overflow.items():
                     self._report(
                         category,
@@ -941,14 +973,13 @@ class ClientHistoryObserver:
                         jobs=count,
                         overflow=True,
                     )
-            elif batch:
+            elif live_pending:
                 burst = 0
-                self._poll(batch.popleft())
+                self._poll()
             else:
-                batch = self._batch()
-                due = time.monotonic() + self._interval
-                if not batch:
+                if not self._batch():
                     burst = 0
+                due = time.monotonic() + self._interval
 
 
 def multipart_body(fields, file_name, file_data, boundary):
