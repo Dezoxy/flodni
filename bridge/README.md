@@ -186,6 +186,33 @@ mismatched details leave the parent message unchanged.
 Only `article_missing` indicates a confirmed provider miss. A gap in
 the NZB declaration alone says nothing about provider availability.
 
+#### Radarr movie title warnings
+
+For a torrent with a single Radarr grab record, Bridge checks the movie
+title against the release name, the grab history title and, when available,
+the video filename. It can log one of these fixed messages before sending
+the release to Flodni for naming and staging.
+
+```text
+Radarr movie warning: torrent video filename conflicts with requested title
+Radarr movie warning: release title conflicts with requested title
+```
+
+The filename takes precedence. It is checked only for an uploaded v1
+torrent with one unambiguous video. Magnets, hybrid torrents and multiple
+videos still allow the release check. Bridge uses the metadata it already
+has. The warning adds no fields to logs, requests or saved jobs and leaves
+acceptance, naming and staging unchanged.
+
+The check requires a single year marker and at least two distinct,
+unrelated words on each side. It considers the original title and
+alternate titles from Radarr. A year difference alone never triggers a
+warning. For the same or adjacent years, Bridge also requires both the
+original title and an alternate title list. It skips uncertain evidence
+such as numeric titles, common sequel markers and unrecognized scripts.
+Missing aliases can still cause false warnings. Check the grab in Radarr
+to confirm a mismatch.
+
 ## Operate and recover
 
 - `GET /health` checks the HTTP listener. Run `--check-usenet` inside
@@ -220,6 +247,30 @@ the NZB declaration alone says nothing about provider availability.
 - Unlike a paused NZB, an interrupted torrent job reports an error on
   restart. Check the library before retrying a submission. A previous
   admission may have completed even if the bridge lost its response.
+
+### Check staging
+
+In the container, run `python3 -B /app/flodni_bridge.py --check-staging`
+with the same mounts, paths and Usenet setting as the bridge. It prints
+counts only, skips startup and recovery, reads no credentials and never
+follows links or opens media. It compares completed jobs with folders in
+the four Bridge categories and checks torrent link names once per folder,
+including shared legacy folders.
+A missing torrent folder also counts all its missing links. The Usenet
+journal lacks filenames, so the check counts observed links in completed
+folders and flags empty folders. It cannot detect individual missing Usenet
+links or tell whether media targets exist.
+
+Exit `0` means no discrepancies observed. Exit `1` means missing or
+unreferenced entries or empty completed Usenet folders. Exit `2` means
+incomplete results. Unsafe entries and malformed journals count as
+`unsafe`. Access failures, missing required journals and scan limits count
+as `unreadable`. A missing Usenet journal is optional only when Usenet is
+disabled and both Usenet categories are absent. An invalid journal skips
+its categories. The limits are 16 MiB per journal, 64 components per root
+and 100,000 staging entries overall. A live job can change between the
+journal read and directory scan. Repeat when idle before investigating
+residue. The command never repairs or deletes entries.
 
 ## Versions and compatibility
 
