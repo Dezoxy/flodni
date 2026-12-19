@@ -81,6 +81,14 @@ class LocalBridgeTest(unittest.TestCase):
         self.addCleanup(report.stop)
         return bridge
 
+    @staticmethod
+    def pending_job(store, info_hash, name, category):
+        """Install one job for tests that exercise the filing worker directly."""
+        job = store.new_job(info_hash, name, category)
+        with store.lock:
+            store.persist(info_hash, job)
+        return job
+
     def serve(self, handler):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.addCleanup(server.server_close)
@@ -962,7 +970,7 @@ class TorrentAndImportChecks(LocalBridgeTest):
             root = Path(tmp)
             (root / "links").mkdir()
             store = bridge.Store(root / "torrents.json")
-            job = store.claim(info_hash, "Synthetic film", "radarr-cloud")
+            job = self.pending_job(store, info_hash, "Synthetic film", "radarr-cloud")
             reply = {"files": [{"fuse_path": "movies/synthetic.mkv", "size": 10}]}
 
             def upstream(url, *_args, **_kwargs):
@@ -1162,12 +1170,12 @@ class TorrentAndImportChecks(LocalBridgeTest):
             store = bridge.Store(path)
             self.assertEqual([t["hash"] for t in store.all()], ["aa"])
             store.remove("aa")
-            job = store.claim("cc", "Synthetic", "radarr-cloud")
+            job = self.pending_job(store, "cc", "Synthetic", "radarr-cloud")
             # Sonarr deleted the grab; the filing thread then times out.
             store.remove("cc")
             store.fail(job, "no metadata after 300s")
             self.assertEqual(store.all(), [])
-            job = store.claim("cc", "Synthetic", "radarr-cloud")
+            job = self.pending_job(store, "cc", "Synthetic", "radarr-cloud")
             store.fail(job, "x")
             self.assertEqual(store.get("cc")["state"], "error")
             self.assertEqual(

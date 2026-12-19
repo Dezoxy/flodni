@@ -17,11 +17,12 @@ requests. Each merges only after review and all required checks pass.
    NZB selections and RAR header failures. Bridge checks each detail against
    its parent reason before showing it. Synthetic tests cover both formats,
    rejection before provider access and separate article failures.
-3. **Primary video duration warning.** [PLANNED] Warn from Flodni core when
-   already verified bytes show an extremely short primary video stream
-   alongside long audio or a long container duration. Test that the warning
-   needs no extra provider reads, excludes cover art and unknown durations,
-   and preserves admission and byte offsets.
+3. **Primary video duration warning.** [IMPLEMENTED] Core logs a
+   [duration warning](deploy/usenet.md#primary-video-duration-warning) when
+   verified direct MKV metadata shows a single video of at most 60 seconds
+   alongside audio or a container of at least 10 minutes. Synthetic tests
+   cover uncertain metadata, cover art, unchanged provider calls, admission
+   and byte offsets.
 4. **Movie title conflicts.** [PLANNED] Report confident movie filename and
    release-title conflicts for Radarr torrents before naming, so that a
    mismatch is visible before a file is staged. Test clear conflicts and
@@ -69,23 +70,21 @@ requests. Each merges only after review and all required checks pass.
     checks that a second writer on another port exits without touching either
     journal or creating staging, the first keeps serving, and a replacement
     can start after it exits.
-12. **Evict torrent RAM by bytes released from the active cache.** [PLANNED]
+12. **Evict torrent RAM by bytes released from the active cache.** [IMPLEMENTED]
     The [eviction loop](../internal/gostorm/torr/storage/torrstor/cache.go)
-    estimates how many pieces to drop using the nominal piece length. Use the
-    bytes actually released from active pieces to reach capacity. When the
-    excess is exactly one whole piece and a whole piece is eligible, require
-    exactly one eviction. Test a short final piece and an already released
-    candidate while readers protect another piece. Check that eviction reaches
-    capacity when enough eligible bytes exist and stops there.
-13. **Bound concurrent torrent filing jobs.** [PLANNED]
-    [Bridge filing](../bridge/flodni_bridge.py) starts a thread per claimed
-    torrent, including during multi-grab requests. Bound active jobs and test a
-    burst of distinct and duplicate submissions with workers blocked. Check that
-    active jobs stay within the limit and a hash gets one claim while queued or
-    running. Test temporary saturation with Sonarr and Radarr. Check that both
-    can retry after capacity returns and that neither blocklists the release.
-    Force a worker failure and check that resubmission can claim the same
-    hash again.
+    counts active bytes released and stops at capacity or when no eligible
+    pieces remain. For an excess of exactly one whole piece it prefers one
+    whole piece over a short tail.
+    [Tests](../internal/gostorm/torr/storage/torrstor/eviction_bytes_test.go)
+    cover a short final piece, stale candidates, partial refetches and
+    reader protection. Reusable buffers can remain allocated after eviction.
+13. **Bound concurrent torrent filing jobs.** [IMPLEMENTED]
+    [Bridge filing](../bridge/README.md#privacy-and-admission) runs at most
+    four jobs and holds at most eight including queued work. Admission is
+    atomic per request. A re-grab waits for a running call on the same hash.
+    Synthetic tests cover duplicate submissions, saturation and retries
+    after worker failure. The [application tests](../bridge/integration/README.md)
+    check explicit retries and blocklists in Sonarr and Radarr.
 14. **Report Bridge journal and staging discrepancies.** [PLANNED]
     The [cleanup failure test](../bridge/tests/test_bridge.py) leaves a staging
     link after its journal row is removed. Compare journals and staging
