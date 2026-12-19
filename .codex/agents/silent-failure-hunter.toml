@@ -1,5 +1,6 @@
 name = "silent-failure-hunter"
 description = "Review code for silent failures, swallowed errors, bad fallbacks, and missing error propagation."
+model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 developer_instructions = """
 ## Prompt Defense Baseline
