@@ -17,11 +17,12 @@ requests. Each merges only after review and all required checks pass.
    NZB selections and RAR header failures. Bridge checks each detail against
    its parent reason before showing it. Synthetic tests cover both formats,
    rejection before provider access and separate article failures.
-3. **Primary video duration warning.** [PLANNED] Warn from Flodni core when
-   already verified bytes show an extremely short primary video stream
-   alongside long audio or a long container duration. Test that the warning
-   needs no extra provider reads, excludes cover art and unknown durations,
-   and preserves admission and byte offsets.
+3. **Primary video duration warning.** [IMPLEMENTED] Core logs a
+   [duration warning](deploy/usenet.md#primary-video-duration-warning) when
+   verified direct MKV metadata shows a single video of at most 60 seconds
+   alongside audio or a container of at least 10 minutes. Synthetic tests
+   cover uncertain metadata, cover art, unchanged provider calls, admission
+   and byte offsets.
 4. **Movie title conflicts.** [PLANNED] Report confident movie filename and
    release-title conflicts for Radarr torrents before naming, so that a
    mismatch is visible before a file is staged. Test clear conflicts and
