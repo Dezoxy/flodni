@@ -18,6 +18,7 @@ import base64
 import contextlib
 import email.parser
 import email.policy
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -1610,6 +1611,10 @@ class Usenet:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ValueError("invalid Usenet job journal")
             rows = json.load(stream)
+        return self.validate_jobs(rows)
+
+    @staticmethod
+    def validate_jobs(rows):
         if not isinstance(rows, dict):
             raise ValueError("invalid Usenet job journal")  # noqa: TRY004
         for uid, job in rows.items():
@@ -2210,6 +2215,216 @@ class Bridge(BaseHTTPRequestHandler):
         return self.reply("Ok.")
 
 
+# --- Read-only staging audit. Never construct a store or run recovery here.
+
+AUDIT_MAX_BYTES = 16 * 1024 * 1024
+AUDIT_MAX_ENTRIES = 100_000
+
+
+@contextlib.contextmanager
+def audit_root(path):
+    # O_NOFOLLOW protects only the last component of each open.
+    if len(path.parts) > 64:
+        raise OverflowError
+    with contextlib.ExitStack() as stack:
+        parent = None
+        for part in path.parts or (".",):
+            if part == "..":
+                raise ValueError("invalid root")
+            parent = stack.enter_context(open_directory(part, parent=parent))
+        yield parent
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate journal key")
+    return fields
+
+
+def audit_references(state, journal, categories):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(journal, flags, dir_fd=state), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("invalid journal")
+        data = stream.read(AUDIT_MAX_BYTES + 1)
+    if len(data) > AUDIT_MAX_BYTES:
+        raise OSError("journal size limit")
+    rows = json.loads(data, object_pairs_hook=unique_fields)
+    refs = {category: {} for category in categories}
+    if journal == "usenet.json":
+        for job in Usenet.validate_jobs(rows).values():
+            if job["status"] == "Completed":
+                refs[job["category"]][job_folder(job).name] = set()
+        return refs
+
+    for key, job in rows.items():
+        category = job["category"]
+        if (
+            not re.fullmatch("[a-f0-9]{40}", key)
+            or job["hash"] != key
+            or category not in refs
+        ):
+            raise ValueError("invalid torrent")
+        if (
+            job["state"] in ("error", "metaDL")
+            and "content_path" not in job
+            and "files" not in job
+        ):
+            continue
+        folder = Path(job["content_path"])
+        if (
+            job["state"] != "stoppedUP"
+            or folder.parent != LINK_ROOT / category
+            or folder.name == ".."
+            or "\x00" in folder.name
+            or str(folder) != job["content_path"]
+            or not isinstance(job["files"], list)
+            or not job["files"]
+        ):
+            raise ValueError("invalid torrent folder")
+        # A legacy folder can be shared. Count each referenced name once.
+        names = refs[category].setdefault(folder.name, set())
+        for entry in job["files"]:
+            name = entry["name"]
+            if name in ("", ".", "..") or Path(name).name != name or "\x00" in name:
+                raise ValueError("invalid torrent link")
+            names.add(name)
+    return refs
+
+
+@contextlib.contextmanager
+def audit_errors(counts):
+    try:
+        yield
+    except OSError as exc:
+        unsafe = exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.EINVAL)
+        counts["unsafe" if unsafe else "unreadable"] += 1
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        counts["unsafe"] += 1
+
+
+def audit_entries(fd, counts):
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            counts["entries"] += 1
+            if counts["entries"] > AUDIT_MAX_ENTRIES:
+                raise OverflowError
+            yield entry.name
+
+
+def audit_links(fd, names, usenet, counts):
+    # Usenet records only the completed folder, so individual names are unknown.
+    seen = False
+    for name in audit_entries(fd, counts):
+        seen = True
+        referenced = names is not None and name in names
+        if referenced:
+            names.remove(name)
+        with audit_errors(counts):
+            target = os.readlink(name, dir_fd=fd)
+            prefix = f"{CLOUD_ROOT}/usenet/" if usenet else f"{CLOUD_ROOT}/"
+            relative = target.removeprefix(prefix)
+            if (
+                relative == target
+                or not relative
+                or relative.startswith("/")
+                or ".." in Path(relative).parts
+            ):
+                raise ValueError("invalid staging link")
+            if usenet and names is not None:
+                counts["observed_usenet_links"] += 1
+            else:
+                counts["referenced_links" if referenced else "unreferenced_links"] += 1
+    if names is not None:
+        counts["missing_links"] += len(names)
+        if usenet and not seen:
+            counts["empty_usenet_folders"] += 1
+
+
+def audit_category(root, category, refs, counts):
+    with contextlib.ExitStack() as stack:
+        try:
+            parent = stack.enter_context(open_directory(category, parent=root))
+        except FileNotFoundError:
+            pass
+        else:
+            for folder in audit_entries(parent, counts):
+                names = refs.pop(folder, None)
+                with audit_errors(counts), open_directory(folder, parent=parent) as fd:
+                    key = (
+                        "unreferenced_folders"
+                        if names is None
+                        else "referenced_folders"
+                    )
+                    counts[key] += 1
+                    audit_links(fd, names, category in USENET_CATEGORIES, counts)
+    counts["missing_folders"] += len(refs)
+    counts["missing_links"] += sum(map(len, refs.values()))
+
+
+def check_staging():
+    counts = Counter()
+    try:
+        with (
+            audit_errors(counts),
+            audit_root(STATE_DIR) as state,
+            audit_root(LINK_ROOT) as root,
+        ):
+            for journal, categories in (
+                ("torrents.json", CATEGORIES),
+                ("usenet.json", USENET_CATEGORIES),
+            ):
+                with audit_errors(counts):
+                    try:
+                        refs = audit_references(state, journal, categories)
+                    except FileNotFoundError:
+                        if journal != "usenet.json" or usenet_enabled():
+                            raise
+                        # An installation without Usenet need not have this journal.
+                        for category in categories:
+                            with contextlib.suppress(FileNotFoundError):
+                                info = os.stat(
+                                    category, dir_fd=root, follow_symlinks=False
+                                )
+                                counts[
+                                    "unreadable"
+                                    if stat.S_ISDIR(info.st_mode)
+                                    else "unsafe"
+                                ] += 1
+                                break
+                        continue
+                    for category in categories:
+                        with audit_errors(counts):
+                            audit_category(root, category, refs[category], counts)
+    except OverflowError:
+        counts["unreadable"] += 1
+
+    discrepancies = (
+        "missing_folders",
+        "unreferenced_folders",
+        "missing_links",
+        "unreferenced_links",
+        "empty_usenet_folders",
+    )
+    fields = (
+        "referenced_folders",
+        "missing_folders",
+        "unreferenced_folders",
+        "referenced_links",
+        "missing_links",
+        "unreferenced_links",
+        "observed_usenet_links",
+        "empty_usenet_folders",
+        "unsafe",
+        "unreadable",
+    )
+    print(" ".join(f"{key}={counts[key]}" for key in fields))
+    if counts["unsafe"] or counts["unreadable"]:
+        return 2
+    return int(any(counts[key] for key in discrepancies))
+
+
 class BridgeServer(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
         log("Bridge connection failed")
@@ -2225,11 +2440,13 @@ def main(args):
     if args == ["--stats"]:
         return show_counts()
     usage = (
-        "flodni-bridge [--version | --stats | --check-usenet [--require-archive-key]]"
+        "flodni-bridge [--version | --stats | --check-staging | --check-usenet [--require-archive-key]]"
     )
     if args in (["-h"], ["--help"]):
         print(usage)
         return
+    if args == ["--check-staging"]:
+        sys.exit(check_staging())
     if args in (["--check-usenet"], ["--check-usenet", "--require-archive-key"]):
         if not check_running_usenet(require_archive_key=len(args) == 2):
             sys.exit("Running Usenet bridge or Flodni capability unavailable")

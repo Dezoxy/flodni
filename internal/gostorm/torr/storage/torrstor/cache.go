@@ -375,13 +375,21 @@ func (c *Cache) closeNoWait() error {
 	return nil
 }
 
-// removePiece releases a piece, reporting whether it did (a closed cache releases nothing).
-func (c *Cache) removePiece(piece *Piece) bool {
-	if c.isClosed.Load() {
-		return false
+// removePiece returns the active bytes it released. The final piece may
+// occupy only part of its buffer. A candidate may have been released or
+// begun a partial refetch since the scan, so check under the write lock.
+func (c *Cache) removePiece(piece *Piece) int64 {
+	mem := piece.mPiece
+	mem.mu.Lock()
+	size := atomic.LoadInt64(&piece.Size)
+	if c.isClosed.Load() || !piece.Complete.Load() || size <= 0 || mem.buffer == nil {
+		mem.mu.Unlock()
+		return 0
 	}
-	piece.Release()
-	return true
+	mem.releaseLocked()
+	mem.mu.Unlock()
+	piece.notifyReleased()
+	return size
 }
 
 func (c *Cache) AdjustRA(readahead int64) {
@@ -519,6 +527,14 @@ func (c *Cache) evictNow() {
 	if c.isClosed.Load() || c.capacity <= 0 {
 		return
 	}
+	if c.activeBytes() <= c.capacity {
+		return
+	}
+	c.muRemove.Lock()
+	c.evictOverCapacity(time.Now())
+}
+
+func (c *Cache) activeBytes() int64 {
 	c.muReaders.RLock()
 	pieces := c.pieces
 	c.muReaders.RUnlock()
@@ -526,11 +542,7 @@ func (c *Cache) evictNow() {
 	for _, p := range pieces {
 		stored += atomic.LoadInt64(&p.Size)
 	}
-	if stored <= c.capacity {
-		return
-	}
-	c.muRemove.Lock()
-	c.evictOverCapacity(time.Now())
+	return stored
 }
 
 // evictOverCapacity drops the oldest evictable pieces while the cache holds more than its
@@ -543,10 +555,8 @@ func (c *Cache) evictOverCapacity(now time.Time) {
 		c.muRemove.Unlock()
 	}()
 
-	remPieces, view := c.scanEvictable()
-	filled := atomic.LoadInt64(&c.filled)
+	remPieces, view, filled := c.scanEvictable()
 	if filled > c.capacity {
-		rems := (filled-c.capacity)/c.pieceLength + 1
 		// Only the starved case is worth reporting: nothing evictable while over
 		// capacity means the protected window is too wide for the configured cache
 		// and the reader will thrash. Logging every cycle floods the log at several
@@ -560,30 +570,45 @@ func (c *Cache) evictOverCapacity(now time.Time) {
 				"protected/reader(MB):", c.capacity/readers*85/100>>20,
 				"filled(MB):", filled>>20, "capacity(MB):", c.capacity>>20)
 		}
-		for _, p := range remPieces {
-			if c.removePiece(p) {
-				countEviction(view, p.Id)
-			}
-			rems--
-			if rems <= 0 {
-				// V244-Fix: Removed FreeOSMemGC() - Stop-The-World latency killer!
-				// Go Runtime handles GC automatically. Forcing it here causes buffer underrun.
-				return
-			}
-		}
+		c.evictCandidates(remPieces, view)
 	}
+}
 
+// evictCandidates consumes the scan in order, while muRemove is held.
+func (c *Cache) evictCandidates(candidates []*Piece, view evictView) {
+	// Even a later candidate may have been released while the scan sorted
+	// the list. Refresh once before dropping the first eligible piece.
+	filled := c.activeBytes()
+	for len(candidates) > 0 && filled > c.capacity && !c.isClosed.Load() {
+		p := candidates[0]
+		candidates = candidates[1:]
+		// If exactly one whole piece will do, try it before a short tail.
+		// Keep the tail as a fallback if the next candidate went away.
+		if filled-c.capacity == c.pieceLength && p.Id == c.pieceCount-1 &&
+			atomic.LoadInt64(&p.Size) < c.pieceLength && len(candidates) > 0 {
+			p, candidates[0] = candidates[0], p
+		}
+		released := c.removePiece(p)
+		if released == 0 {
+			// A stale candidate changes the starting balance. Recheck it
+			// without crediting this pass for another release.
+			filled = c.activeBytes()
+			continue
+		}
+		filled -= released
+		countEviction(view, p.Id)
+	}
+	atomic.StoreInt64(&c.filled, filled)
 }
 
 func (c *Cache) getRemPieces() []*Piece {
-	pieces, _ := c.scanEvictable()
+	pieces, _, _ := c.scanEvictable()
 	return pieces
 }
 
-// scanEvictable is getRemPieces plus the view of the readers it saw, which classifies the
-// evictions that follow (evictView). The view comes from the loop over the readers that scan
-// already runs under the reader read lock; nothing new is locked.
-func (c *Cache) scanEvictable() ([]*Piece, evictView) {
+// scanEvictable returns the candidates, reader view and active bytes from
+// one scan. GetState can publish a different snapshot to c.filled at any time.
+func (c *Cache) scanEvictable() ([]*Piece, evictView, int64) {
 	piecesRemove := make([]*Piece, 0)
 	view := newEvictView()
 	fill := int64(0)
@@ -592,7 +617,7 @@ func (c *Cache) scanEvictable() ([]*Piece, evictView) {
 	c.muReaders.RLock()
 	if c.isClosed.Load() || c.pieces == nil || c.readers == nil {
 		c.muReaders.RUnlock()
-		return nil, view
+		return nil, view, 0
 	}
 	// Capture the map under the lock: the scan below runs unlocked, and Close nils the field
 	// while holding the write lock. The captured map stays valid on its own - a concurrent
@@ -648,7 +673,7 @@ func (c *Cache) scanEvictable() ([]*Piece, evictView) {
 	})
 
 	atomic.StoreInt64(&c.filled, fill)
-	return piecesRemove, view
+	return piecesRemove, view, fill
 }
 
 func (c *Cache) setLoadPriority(ranges []Range) {

@@ -17,11 +17,12 @@ requests. Each merges only after review and all required checks pass.
    NZB selections and RAR header failures. Bridge checks each detail against
    its parent reason before showing it. Synthetic tests cover both formats,
    rejection before provider access and separate article failures.
-3. **Primary video duration warning.** [PLANNED] Warn from Flodni core when
-   already verified bytes show an extremely short primary video stream
-   alongside long audio or a long container duration. Test that the warning
-   needs no extra provider reads, excludes cover art and unknown durations,
-   and preserves admission and byte offsets.
+3. **Primary video duration warning.** [IMPLEMENTED] Core logs a
+   [duration warning](deploy/usenet.md#primary-video-duration-warning) when
+   verified direct MKV metadata shows a single video of at most 60 seconds
+   alongside audio or a container of at least 10 minutes. Synthetic tests
+   cover uncertain metadata, cover art, unchanged provider calls, admission
+   and byte offsets.
 4. **Movie title conflicts.** [PLANNED] Report confident movie filename and
    release-title conflicts for Radarr torrents before naming, so that a
    mismatch is visible before a file is staged. Test clear conflicts and
@@ -46,11 +47,38 @@ requests. Each merges only after review and all required checks pass.
    variant only when a reproducible case demonstrates the need. Require CRC
    checks, volume continuity, bounded memory and exact seeks across
    boundaries. Reject corrupt and discontinuous fixtures.
-9. **Incremental library sync.** [PLANNED] Measure the cost of full scans
-   before adding incremental sync. If the measured need warrants it, use a
-   cursor and include removals. Test that applying changes yields the same
-   library as a full refresh and that a stale cursor triggers a full refresh.
-   [Upstream cursor](https://github.com/MrRobotoGit/tiramisu/commit/048afaa)
+9. **Incremental library sync.** [SIMULATED] Full scans on test data. The
+   [cursor](https://github.com/MrRobotoGit/tiramisu/commit/048afaa) is deferred,
+   with no API change. No recurring HTTP caller was found in this repository.
+   Audit, startup policy inventory and optional warming call `Manager.List`
+   directly. Revisit for measured pressure, for example if a client's 95th
+   percentile refresh time approaches its polling interval. For parity with
+   a full walk, track external stub changes and removals, link changes and
+   warm policy updates. A stale cursor must trigger a full refresh.
+
+   The [benchmark](../internal/library/list_bench_test.go) scanned unchanged
+   synthetic stubs on Linux arm64 with Go 1.27.5 in Docker's local `/tmp`.
+   Each time is the median (range) of five samples of five calls, in ms per
+   call. The handler includes the walk and JSON encoding into a reused buffer.
+   Other work shared the machine during these separate runs. Times varied,
+   so subtracting the medians cannot isolate encoding cost. Allocations are
+   medians per handler call. Path lengths affect response sizes. Cold reads,
+   network transfer and client processing were outside the test.
+
+   | Stubs | Manager ms | Handler ms | JSON bytes | Allocated MB | Allocations |
+   |---|---:|---:|---:|---:|---:|
+   | 100 movies | 2.9 (1.5–7.3) | 1.8 (1.2–2.6) | 27,902 | 0.29 | 2,239 |
+   | 1,000 movies | 21.3 (14.7–39.1) | 23.1 (14.9–26.9) | 281,002 | 3.35 | 22,065 |
+   | 10,000 movies | 310.5 (195.5–1,113.1) | 220.8 (164.3–359.4) | 2,810,002 | 47.07 | 220,140 |
+   | 100 TV episodes | 1.6 (1.5–1.9) | 1.7 (1.6–1.8) | 34,322 | 0.33 | 2,815 |
+   | 1,000 TV episodes | 26.7 (19.3–41.3) | 26.1 (23.7–49.7) | 343,202 | 3.53 | 27,860 |
+   | 10,000 TV episodes | 184.2 (164.2–434.8) | 189.7 (169.0–209.5) | 3,452,002 | 55.82 | 278,144 |
+
+   ```sh
+   GOMAXPROCS=2 TMPDIR=/tmp go test -buildvcs=false -p 1 ./internal/library \
+     -run '^$' -bench '^BenchmarkLibraryList$' -benchmem -benchtime=5x -count=5
+   ```
+
 10. **Reject stale warmup buffers after piece repair.** [IMPLEMENTED]
     The [warmup gate](../internal/warmup/warmup.go) copies verified bytes
     from resident pieces. A missing or changed piece leaves existing head
@@ -67,14 +95,14 @@ requests. Each merges only after review and all required checks pass.
     checks that a second writer on another port exits without touching either
     journal or creating staging, the first keeps serving, and a replacement
     can start after it exits.
-12. **Evict torrent RAM by bytes released from the active cache.** [PLANNED]
+12. **Evict torrent RAM by bytes released from the active cache.** [IMPLEMENTED]
     The [eviction loop](../internal/gostorm/torr/storage/torrstor/cache.go)
-    estimates how many pieces to drop using the nominal piece length. Use the
-    bytes actually released from active pieces to reach capacity. When the
-    excess is exactly one whole piece and a whole piece is eligible, require
-    exactly one eviction. Test a short final piece and an already released
-    candidate while readers protect another piece. Check that eviction reaches
-    capacity when enough eligible bytes exist and stops there.
+    counts active bytes released and stops at capacity or when no eligible
+    pieces remain. For an excess of exactly one whole piece it prefers one
+    whole piece over a short tail.
+    [Tests](../internal/gostorm/torr/storage/torrstor/eviction_bytes_test.go)
+    cover a short final piece, stale candidates, partial refetches and
+    reader protection. Reusable buffers can remain allocated after eviction.
 13. **Bound concurrent torrent filing jobs.** [IMPLEMENTED]
     [Bridge filing](../bridge/README.md#privacy-and-admission) runs at most
     four jobs and holds at most eight including queued work. Admission is
@@ -82,14 +110,15 @@ requests. Each merges only after review and all required checks pass.
     Synthetic tests cover duplicate submissions, saturation and retries
     after worker failure. The [application tests](../bridge/integration/README.md)
     check explicit retries and blocklists in Sonarr and Radarr.
-14. **Report Bridge journal and staging discrepancies.** [PLANNED]
-    The [cleanup failure test](../bridge/tests/test_bridge.py) leaves a staging
-    link after its journal row is removed. Compare journals and staging
-    directory entries read-only. Report missing and unreferenced staging entries
-    without following links or probing media through FUSE. Test cleanup residue,
-    missing links, unsafe directory links and a legacy folder shared by active
-    rows. The shared folder must stay referenced and journals and staging must
-    stay unchanged.
+14. **Report Bridge journal and staging discrepancies.** [FINISHED]
+    The read-only [Bridge check](../bridge/README.md#check-staging) reports
+    aggregate counts for missing and unreferenced staging entries and flags
+    incomplete scans. Usenet records folders without filenames, so only
+    torrent links can be compared individually.
+    [Synthetic tests](../bridge/tests/test_staging_audit.py) cover cleanup
+    residue, missing links, unsafe directories and shared legacy folders.
+    They check that journals and staging stay unchanged and media links
+    are never followed.
 15. **Count Bridge submissions, jobs and client history separately.** [PARTIAL]
     Implemented [daily Bridge counts](../bridge/README.md#daily-bridge-counts)
     for submissions, duplicate items and posts, observed retries, committed
