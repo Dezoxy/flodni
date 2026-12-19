@@ -165,6 +165,33 @@ A missing or unexpected header yields a status-specific fallback.
 Only `article_missing` indicates a confirmed provider miss. A gap in
 the NZB declaration alone says nothing about provider availability.
 
+#### Radarr movie title warnings
+
+For a torrent with a single Radarr grab record, Bridge checks the movie
+title against the release name, the grab history title and, when available,
+the video filename. It can log one of these fixed messages before sending
+the release to Flodni for naming and staging.
+
+```text
+Radarr movie warning: torrent video filename conflicts with requested title
+Radarr movie warning: release title conflicts with requested title
+```
+
+The filename takes precedence. It is checked only for an uploaded v1
+torrent with one unambiguous video. Magnets, hybrid torrents and multiple
+videos still allow the release check. Bridge uses the metadata it already
+has. The warning adds no fields to logs, requests or saved jobs and leaves
+acceptance, naming and staging unchanged.
+
+The check requires a single year marker and at least two distinct,
+unrelated words on each side. It considers the original title and
+alternate titles from Radarr. A year difference alone never triggers a
+warning. For the same or adjacent years, Bridge also requires both the
+original title and an alternate title list. It skips uncertain evidence
+such as numeric titles, common sequel markers and unrecognized scripts.
+Missing aliases can still cause false warnings. Check the grab in Radarr
+to confirm a mismatch.
+
 ## Operate and recover
 
 - `GET /health` checks the HTTP listener. Run `--check-usenet` inside
