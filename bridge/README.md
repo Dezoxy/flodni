@@ -186,6 +186,33 @@ mismatched details leave the parent message unchanged.
 Only `article_missing` indicates a confirmed provider miss. A gap in
 the NZB declaration alone says nothing about provider availability.
 
+#### Radarr movie title warnings
+
+For a torrent with a single Radarr grab record, Bridge checks the movie
+title against the release name, the grab history title and, when available,
+the video filename. It can log one of these fixed messages before sending
+the release to Flodni for naming and staging.
+
+```text
+Radarr movie warning: torrent video filename conflicts with requested title
+Radarr movie warning: release title conflicts with requested title
+```
+
+The filename takes precedence. It is checked only for an uploaded v1
+torrent with one unambiguous video. Magnets, hybrid torrents and multiple
+videos still allow the release check. Bridge uses the metadata it already
+has. The warning adds no fields to logs, requests or saved jobs and leaves
+acceptance, naming and staging unchanged.
+
+The check requires a single year marker and at least two distinct,
+unrelated words on each side. It considers the original title and
+alternate titles from Radarr. A year difference alone never triggers a
+warning. For the same or adjacent years, Bridge also requires both the
+original title and an alternate title list. It skips uncertain evidence
+such as numeric titles, common sequel markers and unrecognized scripts.
+Missing aliases can still cause false warnings. Check the grab in Radarr
+to confirm a mismatch.
+
 ## Operate and recover
 
 - `GET /health` checks the HTTP listener. Run `--check-usenet` inside
@@ -220,6 +247,76 @@ the NZB declaration alone says nothing about provider availability.
 - Unlike a paused NZB, an interrupted torrent job reports an error on
   restart. Check the library before retrying a submission. A previous
   admission may have completed even if the bridge lost its response.
+
+### Daily Bridge counts
+
+Run `python3 -B /app/flodni_bridge.py --stats` inside the container to
+read the last saved `stats.json` in `STATE_DIR`. The command needs no
+keys, network or running listener. It skips recovery, takes no writer
+lock and changes no files. The JSON report groups counts by UTC date
+and configured category. `-cloud` means torrent and `-usenet` means SAB.
+An unscoped poll goes under `unknown-cloud` or `unknown-usenet` unless a
+requested torrent identifies its category. Missing counters mean zero
+observations. The file contains no job identifiers, names or error text.
+
+- `posts` counts valid submissions reaching admission, including refused
+  batches. `items` counts the submitted torrents, magnets or NZBs.
+  `deduplicated_posts` counts successful posts with no new job.
+  `deduplicated_items` includes repeated items in accepted mixed batches.
+- `jobs` counts committed claims. A `retries` event is a new claim with
+  a matching failed row still in that application's journal. Removed
+  rows and failures still waiting for a successful journal save provide
+  no evidence for a retry. These counts cannot establish how many distinct
+  releases were ever submitted.
+- `saturated` counts capacity refusals, `oversized` counts torrent
+  batches too large to admit and `admission_failed` counts worker start
+  or journal errors. SAB can refuse an upload before validating its
+  contents. `busy_uploads` and `oversized_uploads` count those separately
+  from valid posts.
+- `staged`, `failed`, `rejected`, `held` and `interrupted` count saved
+  transitions, including interruptions recovered at restart. If a failure
+  or hold first reaches disk in a later save, it counts once on the day
+  of that save. Rows removed or replaced before that save do not count.
+  A season pack can stage several files in one job. `info_polls`, `files_polls`,
+  `properties_polls`, `queue_polls` and `history_polls` count requests
+  separately. Neither staging nor polling confirms a library import.
+
+Bridge keeps today and the previous 29 UTC dates, pruning on startup
+and writes and filtering on reads. Polls share a 30-second timer.
+Other events save immediately and include pending polls. A restart can
+lose unflushed polls. Journal and statistics writes are independent, so
+a crash can also leave gaps. If the file is invalid, changes unexpectedly
+or cannot be written, Bridge logs `Bridge statistics degraded` once and
+stops recording until restart. Filing continues. Check the private state
+directory and preserve the original file before investigating.
+
+Exit `0` and `status=ok` describe a readable snapshot. It can be stale
+after a writer failure. A missing, unsafe or invalid snapshot produces
+`status=degraded` and exit `2`.
+
+### Check staging
+
+In the container, run `python3 -B /app/flodni_bridge.py --check-staging`
+with the same mounts, paths and Usenet setting as the bridge. It prints
+counts only, skips startup and recovery, reads no credentials and never
+follows links or opens media. It compares completed jobs with folders in
+the four Bridge categories and checks torrent link names once per folder,
+including shared legacy folders.
+A missing torrent folder also counts all its missing links. The Usenet
+journal lacks filenames, so the check counts observed links in completed
+folders and flags empty folders. It cannot detect individual missing Usenet
+links or tell whether media targets exist.
+
+Exit `0` means no discrepancies observed. Exit `1` means missing or
+unreferenced entries or empty completed Usenet folders. Exit `2` means
+incomplete results. Unsafe entries and malformed journals count as
+`unsafe`. Access failures, missing required journals and scan limits count
+as `unreadable`. A missing Usenet journal is optional only when Usenet is
+disabled and both Usenet categories are absent. An invalid journal skips
+its categories. The limits are 16 MiB per journal, 64 components per root
+and 100,000 staging entries overall. A live job can change between the
+journal read and directory scan. Repeat when idle before investigating
+residue. The command never repairs or deletes entries.
 
 ## Versions and compatibility
 

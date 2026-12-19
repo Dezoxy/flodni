@@ -6,11 +6,13 @@ requests. Each merges only after review and all required checks pass.
 
 ## Playback, imports and Bridge
 
-1. **Torrent resume reads.** [PLANNED] Reproduce the gap when the first
-   playback read lands several chunks before or after the saved position but
-   within the jump threshold. Correct the read pump only if reproduced. Test
-   both directions, ignore opening and secondary-reader probes, and preserve
-   the reader budget.
+1. **Torrent resume reads.** [FINISHED] With a saved position at 400 MiB,
+   [synthetic reads](../internal/daemon/engine_bridge_test.go) near 380 and
+   420 MiB both left the pump fetching at 404 MiB. The
+   [pump](../internal/daemon/pump.go) now corrects the saved start once,
+   using the primary player's latest eligible read. Opening probes and
+   secondary readers leave it alone. The reader budget checks the selected
+   chunk before fetching.
    [Upstream resume fix](https://github.com/MrRobotoGit/tiramisu/commit/d274cad)
 2. **NZB and RAR failure reasons.** [IMPLEMENTED] Flodni reports optional
    [fixed details](deploy/usenet.md#rejection-reason-header) for unsupported
@@ -23,11 +25,11 @@ requests. Each merges only after review and all required checks pass.
    alongside audio or a container of at least 10 minutes. Synthetic tests
    cover uncertain metadata, cover art, unchanged provider calls, admission
    and byte offsets.
-4. **Movie title conflicts.** [PLANNED] Report confident movie filename and
-   release-title conflicts for Radarr torrents before naming, so that a
-   mismatch is visible before a file is staged. Test clear conflicts and
-   inconclusive cases involving aliases, years and unclear names. Keep raw
-   filenames and titles out of logs.
+4. **Movie title conflicts.** [IMPLEMENTED] Bridge checks Radarr torrent
+   release titles and unambiguous video filenames before naming and staging.
+   [Fixed warnings](../bridge/README.md#radarr-movie-title-warnings) leave
+   the import unchanged. Synthetic tests cover aliases, years, unclear
+   names, log privacy and warning order.
    [Upstream filename check](https://github.com/MrRobotoGit/tiramisu/pull/44)
    and [release-title check](https://github.com/MrRobotoGit/tiramisu/pull/47).
 5. **NZB subject extraction.** [PLANNED] Recognize filenames in additional
@@ -43,15 +45,46 @@ requests. Each merges only after review and all required checks pass.
    files with obfuscated names when verified metadata identifies a single
    file within bounded work and memory. Test that incomplete, ambiguous or
    inconsistent evidence cannot publish a file.
-8. **Additional stored RAR headers.** [PLANNED] Support another header
-   variant only when a reproducible case demonstrates the need. Require CRC
-   checks, volume continuity, bounded memory and exact seeks across
-   boundaries. Reject corrupt and discontinuous fixtures.
-9. **Incremental library sync.** [PLANNED] Measure the cost of full scans
-   before adding incremental sync. If the measured need warrants it, use a
-   cursor and include removals. Test that applying changes yields the same
-   library as a full refresh and that a stale cursor triggers a full refresh.
-   [Upstream cursor](https://github.com/MrRobotoGit/tiramisu/commit/048afaa)
+8. **Additional stored RAR headers.** [IMPLEMENTED] Flodni rejected a
+   [synthetic stored RAR5 split](../internal/usenet/rar5_quick_open_test.go)
+   that libarchive 3.7.4 read back byte for byte. The
+   [parser](../internal/usenet/rar5.go) now verifies one clear Quick Open
+   service per volume against the original header using only the endpoint
+   articles. Tests cover exact seeks across both volume boundaries, corrupt
+   records and wrong volume order. See the
+   [format limits](deploy/usenet.md#what-will-play).
+9. **Incremental library sync.** [SIMULATED] Full scans on test data. The
+   [cursor](https://github.com/MrRobotoGit/tiramisu/commit/048afaa) is deferred,
+   with no API change. No recurring HTTP caller was found in this repository.
+   Audit, startup policy inventory and optional warming call `Manager.List`
+   directly. Revisit for measured pressure, for example if a client's 95th
+   percentile refresh time approaches its polling interval. For parity with
+   a full walk, track external stub changes and removals, link changes and
+   warm policy updates. A stale cursor must trigger a full refresh.
+
+   The [benchmark](../internal/library/list_bench_test.go) scanned unchanged
+   synthetic stubs on Linux arm64 with Go 1.27.5 in Docker's local `/tmp`.
+   Each time is the median (range) of five samples of five calls, in ms per
+   call. The handler includes the walk and JSON encoding into a reused buffer.
+   Other work shared the machine during these separate runs. Times varied,
+   so subtracting the medians cannot isolate encoding cost. Allocations are
+   medians per handler call. Path lengths affect response sizes. Cold reads,
+   network transfer and client processing were outside the test.
+
+   | Stubs | Manager ms | Handler ms | JSON bytes | Allocated MB | Allocations |
+   |---|---:|---:|---:|---:|---:|
+   | 100 movies | 2.9 (1.5–7.3) | 1.8 (1.2–2.6) | 27,902 | 0.29 | 2,239 |
+   | 1,000 movies | 21.3 (14.7–39.1) | 23.1 (14.9–26.9) | 281,002 | 3.35 | 22,065 |
+   | 10,000 movies | 310.5 (195.5–1,113.1) | 220.8 (164.3–359.4) | 2,810,002 | 47.07 | 220,140 |
+   | 100 TV episodes | 1.6 (1.5–1.9) | 1.7 (1.6–1.8) | 34,322 | 0.33 | 2,815 |
+   | 1,000 TV episodes | 26.7 (19.3–41.3) | 26.1 (23.7–49.7) | 343,202 | 3.53 | 27,860 |
+   | 10,000 TV episodes | 184.2 (164.2–434.8) | 189.7 (169.0–209.5) | 3,452,002 | 55.82 | 278,144 |
+
+   ```sh
+   GOMAXPROCS=2 TMPDIR=/tmp go test -buildvcs=false -p 1 ./internal/library \
+     -run '^$' -bench '^BenchmarkLibraryList$' -benchmem -benchtime=5x -count=5
+   ```
+
 10. **Reject stale warmup buffers after piece repair.** [IMPLEMENTED]
     The [warmup gate](../internal/warmup/warmup.go) copies verified bytes
     from resident pieces. A missing or changed piece leaves existing head
@@ -83,23 +116,25 @@ requests. Each merges only after review and all required checks pass.
     Synthetic tests cover duplicate submissions, saturation and retries
     after worker failure. The [application tests](../bridge/integration/README.md)
     check explicit retries and blocklists in Sonarr and Radarr.
-14. **Report Bridge journal and staging discrepancies.** [PLANNED]
-    The [cleanup failure test](../bridge/tests/test_bridge.py) leaves a staging
-    link after its journal row is removed. Compare journals and staging
-    directory entries read-only. Report missing and unreferenced staging entries
-    without following links or probing media through FUSE. Test cleanup residue,
-    missing links, unsafe directory links and a legacy folder shared by active
-    rows. The shared folder must stay referenced and journals and staging must
-    stay unchanged.
-15. **Count Bridge submissions, jobs and client history separately.** [PLANNED]
-    [Bridge admission and polling](../bridge/flodni_bridge.py) deduplicate
-    uploads and report job status. Use local aggregate counts with bounded stage
-    and outcome labels to distinguish attempts, retries, deduplicated posts,
-    distinct jobs and downstream history rows. Report unavailable or unknown
-    client outcomes separately and exclude identifiers from labels. Simulate
-    duplicate posts, delayed or absent client polling and history, a Bridge
-    restart and a season pack. Verify that one job can produce several episode
-    rows and that unknown outcomes stay distinct from failures.
+14. **Report Bridge journal and staging discrepancies.** [FINISHED]
+    The read-only [Bridge check](../bridge/README.md#check-staging) reports
+    aggregate counts for missing and unreferenced staging entries and flags
+    incomplete scans. Usenet records folders without filenames, so only
+    torrent links can be compared individually.
+    [Synthetic tests](../bridge/tests/test_staging_audit.py) cover cleanup
+    residue, missing links, unsafe directories and shared legacy folders.
+    They check that journals and staging stay unchanged and media links
+    are never followed.
+15. **Count Bridge submissions, jobs and client history separately.** [PARTIAL]
+    Implemented [daily Bridge counts](../bridge/README.md#daily-bridge-counts)
+    for submissions, duplicate items and posts, observed retries, committed
+    jobs, filing outcomes and client polls. The read-only `--stats` command
+    shows up to 30 UTC days of local aggregates.
+    [Synthetic tests](../bridge/tests/test_counts.py) cover duplicate posts,
+    absent and delayed polling, restart and a season pack.
+    Planned work includes background client history reconciliation and a
+    user interface. Verify that one job can produce several episode rows.
+    Keep missing or unavailable import evidence separate from failures.
 
 ## Flodni Bridge
 
