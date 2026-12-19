@@ -82,7 +82,22 @@ func existingUsenetAnchor(path string) string {
 	}
 }
 
+// An explicit opt-in must be a single JSON boolean. Decoding directly to
+// bool would silently accept null and repeated, conflicting values.
+type usenetOptIn struct {
+	seen, enabled bool
+}
+
+func (opt *usenetOptIn) UnmarshalJSON(data []byte) error {
+	if opt.seen || (string(data) != "true" && string(data) != "false") {
+		return errors.New("expected a single boolean")
+	}
+	opt.seen, opt.enabled = true, string(data) == "true"
+	return nil
+}
+
 type usenetProviderConfig struct {
+	IdentifyObfuscated          bool
 	Address, Username, Password string
 	Connections                 int
 	CatalogQuotaBytes           int64
@@ -106,11 +121,12 @@ func loadUsenetProviderConfig(path string) (usenetProviderConfig, error) {
 		return usenetProviderConfig{}, errors.New("cannot read FLODNI_USENET_CONFIG within 16 KiB")
 	}
 	var cfg struct {
-		Address           string          `json:"address"`
-		Username          string          `json:"username"`
-		Password          string          `json:"password"`
-		Connections       json.RawMessage `json:"connections"`
-		CatalogQuotaBytes json.RawMessage `json:"catalog_quota_bytes"`
+		Address            string          `json:"address"`
+		Username           string          `json:"username"`
+		Password           string          `json:"password"`
+		Connections        json.RawMessage `json:"connections"`
+		CatalogQuotaBytes  json.RawMessage `json:"catalog_quota_bytes"`
+		IdentifyObfuscated usenetOptIn     `json:"identify_obfuscated"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -118,7 +134,8 @@ func loadUsenetProviderConfig(path string) (usenetProviderConfig, error) {
 		return usenetProviderConfig{}, errors.New("invalid FLODNI_USENET_CONFIG JSON")
 	}
 	result := usenetProviderConfig{
-		Address: cfg.Address, Username: cfg.Username, Password: cfg.Password,
+		IdentifyObfuscated: cfg.IdentifyObfuscated.enabled,
+		Address:            cfg.Address, Username: cfg.Username, Password: cfg.Password,
 		Connections: usenet.DefaultProviderConnections, CatalogQuotaBytes: usenet.DefaultCatalogQuotaBytes,
 	}
 	if cfg.Connections != nil {
@@ -203,6 +220,9 @@ func startUsenet(path, source, state string, auth *apiauth.Tokens) (*usenetRunti
 		stop()
 		result.reason = "catalog_unavailable"
 		return result, noop, nil
+	}
+	if cfg.IdentifyObfuscated {
+		lib.EnableObfuscatedIdentification()
 	}
 	result.library = lib
 	if keyErr != nil {
