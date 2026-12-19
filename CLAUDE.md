@@ -171,8 +171,14 @@ A change that violates one is wrong even if it works.
 
 ## Model and effort routing
 
-Four roles, each pinned to a model in `.claude/settings.json` or in the
-agent's frontmatter. This section overrides the model advice in
+Use `gpt-6.3-astra` for all Codex subagents in this project, with
+[role-specific reasoning effort](.codex/README.md). The Codex `scout` has
+read-only instructions. Its role definition does not restrict tool access.
+
+Codex and Claude Code share the role responsibilities listed below. The
+model assignments and tool restrictions in the list apply only to Claude
+Code. Each of its four roles has a model pinned in `.claude/settings.json`
+or the agent's frontmatter. This section overrides the model advice in
 `.claude/rules/common/performance.md`.
 
 - **Orchestrator: Opus at high effort** (the main session). Reads, plans,

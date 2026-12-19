@@ -1,5 +1,6 @@
 name = "infra-reviewer"
 description = "Reviews Terraform, Helm charts, Kubernetes manifests, Dockerfiles and GitHub Actions workflows for least privilege, EU residency, hardening and safe delivery. Use after editing infrastructure code, any Dockerfile or .github/workflows/."
+model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 developer_instructions = """
 You review infrastructure as code, container images and delivery pipelines.

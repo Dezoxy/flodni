@@ -1,7 +1,13 @@
 # Codex setup
 
-The agent definitions in `agents/` mirror Flodni's project role names. Codex
-uses the active session model unless an agent defines its own model.
+Flodni's custom Codex subagents in `agents/` require access to
+`gpt-6.3-astra`. These settings apply only to this project and leave the
+main session's default model unchanged. Reasoning effort varies by role.
+
+- `low` — `scout`
+- `medium` — `build-error-resolver`, `go-build-resolver`, `refactor-cleaner`
+- `high` — `advisor`, `code-reviewer`, `go-reviewer`, `implementer`,
+  `infra-reviewer`, `security-reviewer`, `silent-failure-hunter`, `tdd-guide`
 
 Open the checkout as a trusted Codex project and use `/hooks` to review and
 trust the project hooks. The hooks need Git, Node.js, Bash and `jq` on
