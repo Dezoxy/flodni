@@ -219,6 +219,9 @@ const nzbReasonHeader = "X-Flodni-NZB-Reason"
 func setNZBReason(w http.ResponseWriter, err error) {
 	if reason := usenet.RejectionReason(err); reason != "" {
 		w.Header().Set(nzbReasonHeader, string(reason))
+		if detail := usenet.RejectionDetail(err); detail != "" {
+			w.Header().Set("X-Flodni-NZB-Detail", detail)
+		}
 	}
 }
 

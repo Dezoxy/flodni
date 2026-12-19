@@ -167,6 +167,11 @@ func fillEnv(t *testing.T, s *fakeSwarm) *DiskWarmupCache {
 		defer s.mu.Unlock()
 		return s.verified(off, n)
 	}
+	ReadVerified = func(_ string, _ int, off int64, buf []byte) bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.verified(off, int64(len(buf))) && copy(buf, s.data[off:]) == len(buf)
+	}
 	RequestPieces = func(_ string, _ int, off, n int64) { s.request(off, n) }
 	TailFetch = func(_ string, _ int, off int64, buf []byte) (int, error) { return s.fetch(off, buf) }
 	PiecesVerified = func(_ string, _ int, off, n int64) (int, int) { return s.count(off, n) }
@@ -249,6 +254,12 @@ func TestFillOfAnAlreadyVerifiedTorrentDeliversNothing(t *testing.T) {
 		s.have[i] = true
 	}
 	d := fillEnv(t, s)
+	// A responsive reader can still have a pre-repair copy. A fill of
+	// completed pieces must use the current RAM contents directly.
+	TailFetch = func(_ string, _ int, _ int64, dst []byte) (int, error) {
+		clear(dst)
+		return len(dst), nil
+	}
 	res, err := d.FillWindows(fillReq())
 	if err != nil {
 		t.Fatal(err)
@@ -259,7 +270,8 @@ func TestFillOfAnAlreadyVerifiedTorrentDeliversNothing(t *testing.T) {
 	if res.DeliveredPieces != 0 {
 		t.Fatalf("delivered %d, want 0: RAM-held pieces are not swarm delivery", res.DeliveredPieces)
 	}
-	if res.HeadBytes != 9*mb || res.TailBytes != 5*mb || !bytes.Equal(onDisk(t, d), s.data[:9*mb]) {
+	if res.HeadBytes != 9*mb || res.TailBytes != 5*mb || !bytes.Equal(readTailWindow(t, d), s.data[fillFile-5*mb:]) ||
+		!bytes.Equal(onDisk(t, d), s.data[:9*mb]) {
 		t.Fatalf("windows not written: %+v", res)
 	}
 }
@@ -1170,8 +1182,8 @@ func TestRollingCatchupDownloadsOverlappingWindowsOnce(t *testing.T) {
 	req := fillReq()
 	req.FileSize, req.Trigger = tailPage, TriggerCatchup
 	res, err := d.FillWindows(req)
-	// One fetch drives the download, a second reads the verified piece.
-	if err != nil || s.fetchCount() != 2 || res.HeadBytes != tailPage || res.TailBytes != tailPage {
+	// One fetch drives the download. The verified copy comes from RAM.
+	if err != nil || s.fetchCount() != 1 || res.HeadBytes != tailPage || res.TailBytes != tailPage {
 		t.Fatalf("short file: res=%+v err=%v fetches=%d", res, err, s.fetchCount())
 	}
 	tail := make([]byte, tailPage)
