@@ -12,6 +12,9 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+
+	"flodni/internal/flog"
+	"flodni/internal/mkvfilter"
 )
 
 var ErrCatalogFull = errors.New("Usenet catalog full")
@@ -216,6 +219,7 @@ func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
 		}()
 	}
 	var key *archiveKey
+	var shortVideo bool
 	if archive {
 		var retain func(int, verifiedBoundary)
 		if capture != nil {
@@ -233,6 +237,10 @@ func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
 			first, last, err := l.probe(ctx, &records[i], admission.verifyPlain)
 			if err != nil {
 				return nil, err
+			}
+			if !shortVideo && isMatroska(records[i].Name) {
+				ends := verifiedBoundaries{{first.Begin, first.Data}, {last.Begin, last.Data}}
+				shortVideo = mkvfilter.ShortMatroskaVideo(ends, records[i].Size)
 			}
 			if capture != nil {
 				capture.retain(i, windowHead, verifiedBoundary{offset: first.Begin, data: first.Data})
@@ -258,6 +266,9 @@ func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
 	setWindowKeys(files, sha256.Sum256(data))
 	release, committed, err := l.commit(ctx, id, data, files)
 	if committed {
+		if shortVideo {
+			flog.Std.Warn("[Usenet] MKV metadata declares an unusually short primary video relative to audio or container duration")
+		}
 		if l.saveWindows(ctx, files, capture) {
 			capture = nil // The cache worker releases any retained bytes.
 		} else {
