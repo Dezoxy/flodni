@@ -35,6 +35,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -211,46 +212,84 @@ def source_episode_numbers(name):
     return int(match[1]), first, extra
 
 
-def torrent_episode_sources(info):
+def torrent_file_entries(info):
     # Hybrid torrents can have two independent file manifests. Use the v1
     # manifest only when it is the sole source of file identity.
     if b"file tree" in info or b"meta version" in info:
-        return {}, set()
+        return []
     files = info.get(b"files")
     if files is None:
         name = info.get(b"name", b"")
         if info.get(b"name.utf-8", name) != name:
-            return {}, set()
+            return []
         files = [{b"path": [name], b"length": info.get(b"length")}]
     elif not isinstance(files, list) or b"length" in info:
-        return {}, set()
+        return []
+    return files
+
+
+def torrent_basename(file):
+    if not isinstance(file, dict):
+        return None
+    path = file.get(b"path")
+    size = file.get(b"length")
+    if (
+        type(size) is not int
+        or size < 0
+        or not isinstance(path, list)
+        or not path
+        or file.get(b"path.utf-8", path) != path
+        or any(
+            not isinstance(part, bytes)
+            or part in (b"", b".", b"..")
+            or any(char in part for char in (b"/", b"\\", b"\x00"))
+            for part in path
+        )
+    ):
+        return None
+    return path[-1]
+
+
+VIDEO_SUFFIXES = (".mkv", ".mp4", ".avi", ".mov", ".m4v")
+
+
+def torrent_movie_filename(info):
+    # Core selects the file. Only report a filename when there is no choice.
+    if info is None:
+        return None
+    files = torrent_file_entries(info)
+    if len(files) > 1024:
+        return None
+    video = None
+    for file in files:
+        raw = torrent_basename(file)
+        if raw is None or len(raw) > 512:
+            return None
+        try:
+            name = raw.decode()
+        except UnicodeDecodeError:
+            return None
+        if name.lower().endswith(VIDEO_SUFFIXES):
+            if video is not None or not file[b"length"]:
+                return None
+            video = name
+    return video
+
+
+def torrent_episode_sources(info):
     candidates = {}
     unknown_sizes = set()
-    for file in files:
-        if not isinstance(file, dict):
+    for file in torrent_file_entries(info):
+        raw = torrent_basename(file)
+        if raw is None:
             return {}, set()
-        path = file.get(b"path")
-        size = file.get(b"length")
-        if (
-            type(size) is not int
-            or size < 0
-            or not isinstance(path, list)
-            or not path
-            or file.get(b"path.utf-8", path) != path
-            or any(
-                not isinstance(part, bytes)
-                or part in (b"", b".", b"..")
-                or any(char in part for char in (b"/", b"\\", b"\x00"))
-                for part in path
-            )
-        ):
-            return {}, set()
+        size = file[b"length"]
         try:
-            name = path[-1].decode()
+            name = raw.decode()
         except UnicodeDecodeError:
             unknown_sizes.add(size)
             continue
-        if not name.lower().endswith((".mkv", ".mp4", ".avi", ".mov", ".m4v")):
+        if not name.lower().endswith(VIDEO_SUFFIXES):
             continue
         episode = source_episode_numbers(name)
         if episode is None:
@@ -536,11 +575,99 @@ def grab_history(app, info_hash):
         time.sleep(poll_interval)
 
 
-def library_request(app, info_hash):
+MOVIE_YEAR = re.compile(r"(?<![a-z0-9])(?:19|20)[0-9]{2}(?![a-z0-9])")
+MOVIE_AMBIGUOUS = re.compile(
+    r"i|ii|iii|iv|v|vi|vii|viii|ix|x|part|chapter|vol|volume|disc|episode|season|"
+    r"movie|film|main|feature|unknown|untitled|cut|directors|edition|extended|"
+    r"remastered|release|bluray|web|rip|complete"
+)
+MOVIE_OTHER = re.compile(
+    r"[/\\]|(?<![a-z0-9])(?:sample|extras?|bonus|trailer|preview|s[0-9]+e[0-9]+)(?![a-z0-9])"
+)
+
+
+def fold_movie_title(title):
+    folded = unicodedata.normalize("NFKD", title.casefold())
+    return "".join(c for c in folded if not unicodedata.combining(c))
+
+
+def movie_title_conflict(movie, candidate):
+    """Report only a clearly delimited, unrelated title, never a year alone."""
+    title = movie.get("title")
+    year = movie.get("year")
+    if (
+        type(year) is not int
+        or not 1900 <= year <= 2099
+        or not isinstance(title, str)
+        or len(title) > 512
+        or not isinstance(candidate, str)
+        or len(candidate) > 512
+        or not candidate.isprintable()
+    ):
+        return False
+
+    candidate = fold_movie_title(candidate)
+    years = list(MOVIE_YEAR.finditer(candidate))
+    if len(years) != 1 or MOVIE_OTHER.search(candidate):
+        return False
+    prefix = candidate[: years[0].start()].rstrip(" ._-(")
+    original = movie.get("originalTitle")
+    aliases = movie.get("alternateTitles")
+    # Same-year translations and neighbouring release dates need alias evidence.
+    if abs(int(years[0][0]) - year) <= 1 and (not original or aliases is None):
+        return False
+    if aliases is None:
+        aliases = []
+    if not isinstance(aliases, list) or len(aliases) > 256:
+        return False
+
+    def distinctive(text):
+        if not re.fullmatch(r"[a-z ._-]+", text):
+            return set()
+        words = set(re.findall("[a-z]+", text))
+        if any(MOVIE_AMBIGUOUS.fullmatch(word) for word in words):
+            return set()
+        return {
+            word for word in words if len(word) >= 3 and re.search("[aeiou]", word)
+        } - {"the", "and", "for"}
+
+    actual = distinctive(prefix)
+    requested = distinctive(fold_movie_title(title))
+    if len(actual) < 2 or len(requested) < 2 or actual & requested:
+        return False
+    names = [
+        entry.get("title") if isinstance(entry, dict) else None for entry in aliases
+    ]
+    names.append(title)
+    if original is not None:
+        names.append(original)
+    compact = re.sub("[^a-z]", "", prefix)
+    for name in names:
+        if not isinstance(name, str) or len(name) > 512 or not name.strip():
+            return False
+        alias = re.findall("[a-z]+", fold_movie_title(name))
+        if actual.intersection(alias) or compact == "".join(alias):
+            return False
+    return True
+
+
+def library_request(app, info_hash, *, release_title=None, info=None):
     """The Library add fields for what Radarr or Sonarr grabbed with this hash."""
     records = grab_history(app, info_hash)
     if app == "radarr":
         movie = app_get(app, f"/movie/{records[0]['movieId']}")
+        if len(records) == 1:
+            filename = torrent_movie_filename(info)
+            if movie_title_conflict(movie, filename):
+                log(
+                    "Radarr movie warning: torrent video filename conflicts with requested title"
+                )
+            elif movie_title_conflict(movie, release_title) or movie_title_conflict(
+                movie, records[0].get("sourceTitle")
+            ):
+                log(
+                    "Radarr movie warning: release title conflicts with requested title"
+                )
         fields = {"type": "movie", "title": movie["title"], "year": movie.get("year")}
         if movie.get("imdbId"):
             fields["imdb"] = movie["imdbId"]
@@ -925,7 +1052,7 @@ def file_torrent(store, job, torrent, magnet):
             "hash": info_hash,
             "release_title": name,
             "metadata_wait": PUBLIC_METADATA_WAIT if public else METADATA_WAIT,
-            **library_request(app, info_hash),
+            **library_request(app, info_hash, release_title=name, info=info),
         }
         if torrent is not None:
             payload["magnet"] = own_trackers_magnet(info_hash, trackers, name)
