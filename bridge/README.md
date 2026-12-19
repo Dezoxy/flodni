@@ -6,10 +6,11 @@ these applications use. The bridge stages symlinks after admission.
 The media server reads the linked files through Flodni's FUSE mount.
 An existing library link continues to work while the bridge is offline.
 
-**Status** — The `2026.12.0` source candidate has been tested with
-isolated services. Qualify production paths, permissions and saved jobs
-before migration. The bridge and import helper use the repository's
-[GPL-3.0 license](../LICENSE.md).
+**Status** — The first public release is `2026.12.0`. See the
+[release page](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.0).
+The `2026.12.0` source candidate was tested with isolated services. Qualify
+production paths, permissions and saved jobs before migration. The bridge
+and import helper use the repository's [GPL-3.0 license](../LICENSE.md).
 
 ## Build and test
 
