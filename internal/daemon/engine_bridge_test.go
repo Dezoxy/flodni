@@ -1281,6 +1281,15 @@ func TestDelayedResumeSeedLeavesTheLiveReadAlone(t *testing.T) {
 	}
 }
 
+func checkResumeOpenCount(t *testing.T, path string) {
+	start := globalOpenTracker.CountByPath(path)
+	t.Cleanup(func() {
+		if got := globalOpenTracker.CountByPath(path); got != start {
+			t.Errorf("open count after resume cleanup = %d, want %d", got, start)
+		}
+	})
+}
+
 func TestNativePumpKeepsTheResumeAnchorThroughOpeningProbes(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -1290,8 +1299,11 @@ func TestNativePumpKeepsTheResumeAnchorThroughOpeningProbes(t *testing.T) {
 		{"index after header", probeSize - 4*mb},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sim := newPumpSim(t, "/test/resume-opening.mkv", probeSize, probeAt, 0)
+			const path = "/test/resume-opening.mkv"
+			checkResumeOpenCount(t, path)
+			sim := newPumpSim(t, path, probeSize, probeAt, 0)
 			player := sim.open("player")
+			t.Cleanup(player.h.uncountOpen)
 			sim.settle()
 			player.read(0, 4096)
 			player.read(tc.off, 4096)
@@ -1330,6 +1342,12 @@ func TestNativePumpCorrectsTheFirstResumeRead(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fe, s, h := wireEnv(t)
+			checkResumeOpenCount(t, s.path)
+			secondary := engineHandle(s.path, s.size)
+			secondary.hasSlot.Store(false)
+			// Run after the pump has been cancelled and joined.
+			t.Cleanup(h.uncountOpen)
+			t.Cleanup(secondary.uncountOpen)
 			play := &PlaybackState{Path: s.path, IsHealthy: true, LastSeekOff: tc.seed}
 			app.playbackRegistry.Store(s.path, play)
 			h.hasSlot.Store(false)
@@ -1371,8 +1389,6 @@ func TestNativePumpCorrectsTheFirstResumeRead(t *testing.T) {
 					t.Fatalf("wrong bytes at %d", off)
 				}
 			}
-			secondary := engineHandle(s.path, s.size)
-			secondary.hasSlot.Store(false)
 			secondary.startNativePump(testHash, 3)
 			registerHandle(t, secondary)
 			read(secondary, tc.seed+8*chunk)
