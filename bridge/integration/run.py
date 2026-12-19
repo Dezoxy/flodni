@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+from collections import Counter, defaultdict
 from pathlib import Path
 from xml.etree import ElementTree as XML
 
@@ -357,24 +358,25 @@ fi"""
     def refresh_downloads(self):
         self.api("command", {"name": "RefreshMonitoredDownloads"})
 
-    def history(self, release):
+    def history_rows(self, release):
         history = self.api("history?pageSize=100")["records"]
         download_ids = {
             entry["downloadId"]
             for entry in history
             if entry["eventType"] == "grabbed" and entry["sourceTitle"] == release
         }
-        return {
-            entry["eventType"]
-            for entry in history
-            if entry.get("downloadId") in download_ids
-        }
+        require(len(download_ids) <= 1, "multiple downloads for one fixture")
+        return [entry for entry in history if entry.get("downloadId") in download_ids]
+
+    def history(self, release):
+        return {entry["eventType"] for entry in self.history_rows(release)}
 
 
 class Harness:
     def __init__(self, root, cleanup):
         self.root = root
         self.cleanup = cleanup
+        self.expected_history = defaultdict(Counter)
         self.name = "flodni-integration-" + secrets.token_hex(4)
         self.image = "flodni-bridge:" + self.name
         self.fixtures = root / "fixtures"
@@ -491,6 +493,8 @@ class Harness:
             *mount(self.staging, STAGING),
             "-e",
             "FLODNI_URL=http://upstream:9080",
+            "-e",
+            "BRIDGE_CLIENT_HISTORY=1",
             "-e",
             "FLODNI_USENET_ENABLED=1",
             "-e",
@@ -669,7 +673,75 @@ class Harness:
             "saturation blocklisted the release",
         )
 
-    def verify_import(self, app, fixture, search):
+    def client_counts(self):
+        result = docker(
+            "exec",
+            f"{self.name}-bridge",
+            "python3",
+            "-B",
+            "/app/flodni_bridge.py",
+            "--stats",
+        )
+        snapshot = json.loads(result.stdout)
+        require(snapshot["status"] == "ok", "Bridge statistics unavailable")
+        # A run can span UTC midnight. Ignore submission and polling counters.
+        totals = defaultdict(Counter)
+        for day in snapshot["days"].values():
+            for category, counts in day.items():
+                for field, value in counts.items():
+                    if field.startswith("client_"):
+                        totals[category][field] += value
+        return totals
+
+    def verify_history(self, app, fixture, targets):
+        rows = app.history_rows(fixture["title"])
+        target = "episodeId" if app.name == "sonarr" else "movieId"
+        terminal = "downloadFailed" if fixture["reject"] else "downloadFolderImported"
+        grabs = [row[target] for row in rows if row["eventType"] == "grabbed"]
+        results = [row[target] for row in rows if row["eventType"] == terminal]
+        require(
+            len(set(grabs)) == len(grabs) == targets
+            and sorted(results) == sorted(grabs)
+            and all(row["eventType"] in ("grabbed", terminal) for row in rows),
+            f"{app.name}: expected one grab and one result per target",
+        )
+        suffix = "cloud" if fixture["protocol"] == "torrent" else "usenet"
+        category = f"{app.name}-{suffix}"
+        outcome = "failed" if fixture["reject"] else "imported"
+        self.expected_history[category].update(
+            {
+                f"client_{outcome}_jobs": 1,
+                "client_grabbed_rows": len(grabs),
+                f"client_{outcome}_rows": len(results),
+            }
+        )
+
+        def settled():
+            counts = self.client_counts()
+            # Overflow is already included in unavailable. Count each job once.
+            outcomes = (
+                "imported",
+                "failed",
+                "unknown",
+                "partial",
+                "mixed",
+                "unavailable",
+            )
+            observed = counts.get(category, Counter())
+            jobs = sum(observed[f"client_{name}_jobs"] for name in outcomes)
+            expected = self.expected_history[category]
+            if jobs < expected["client_imported_jobs"] + expected["client_failed_jobs"]:
+                return False
+            # Also catch unexpected outcomes or rows from saturation fillers.
+            require(
+                counts == self.expected_history, f"{category}: incorrect client counts"
+            )
+            return True
+
+        wait(f"{category} Bridge client history counts", settled)
+        print(f"{category}: one {outcome} job for {targets} targets", flush=True)
+
+    def verify_import(self, app, fixture, search, *, targets=1):
         app.grab(fixture, search)
         expected = {VIRTUAL + "/" + path for path, _ in fixture["files"]}
 
@@ -712,10 +784,11 @@ class Harness:
             f"{app.name} completed staging cleanup for {fixture['key']}",
             lambda: self.cleaned(app, fixture["protocol"]),
         )
+        self.verify_history(app, fixture, targets)
         print(f"{app.name}: {fixture['key']} imported and staging cleaned", flush=True)
         return files
 
-    def verify_rejection(self, app, fixture, search):
+    def verify_rejection(self, app, fixture, search, *, targets=1):
         before = {path: path.readlink() for path in self.library_files(app.name)}
         app.grab(fixture, search)
 
@@ -729,6 +802,7 @@ class Harness:
             {path: path.readlink() for path in self.library_files(app.name)} == before,
             "failed replacement changed existing library links",
         )
+        self.verify_history(app, fixture, targets)
         print(
             f"{app.name}: higher-quality rejection retained existing links", flush=True
         )
@@ -745,7 +819,7 @@ class Harness:
             ["Synthetic.Series.S01E01E02.720p.WEB-DL-GROUP.mkv"],
             "blue",
         )
-        self.verify_import(sonarr, multi, "episodeId=1")
+        self.verify_import(sonarr, multi, "episodeId=1", targets=2)
         episodes = sonarr.api("episode?seriesId=1")
         files = {
             episode["episodeNumber"]: episode["episodeFileId"] for episode in episodes
@@ -778,7 +852,7 @@ class Harness:
         )
         self.verify_saturation(sonarr, pack, "seriesId=1&seasonNumber=1")
         self.fillers("remove")
-        self.verify_import(sonarr, pack, "seriesId=1&seasonNumber=1")
+        self.verify_import(sonarr, pack, "seriesId=1&seasonNumber=1", targets=3)
         episodes = sonarr.api("episode?seriesId=1")
         packed_files = {
             episode["episodeNumber"]: episode["episodeFileId"] for episode in episodes
@@ -803,7 +877,7 @@ class Harness:
             "black",
             reject=True,
         )
-        self.verify_rejection(sonarr, rejection, "seriesId=1&seasonNumber=1")
+        self.verify_rejection(sonarr, rejection, "seriesId=1&seasonNumber=1", targets=3)
 
         self.release(first)
         previous = self.verify_import(radarr, first, "movieId=1")
