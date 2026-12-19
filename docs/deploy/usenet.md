@@ -137,6 +137,27 @@ handle an absent or unrecognized code using the existing status rules.
 | `article_missing` | The provider confirmed at least one required article is absent. |
 | `article_unconfirmed`, `article_invalid` | The provider did not establish availability or returned a body that failed validation. Investigate before rejecting the release. |
 
+For two HTTP 422 reasons, Flodni can also send `X-Flodni-NZB-Detail`.
+Ignore a missing, repeated, unknown or mismatched detail. It never changes
+the parent reason or retry policy.
+
+| Reason | Detail | What Flodni found |
+|---|---|---|
+| `nzb_no_supported_video` | `samples_only` | The only recognized videos were samples, possibly alongside sidecars. |
+| `nzb_no_supported_video` | `sidecars_only` | Only PAR2, SFV or NFO names were recognized and no other names appeared. |
+| `nzb_no_supported_video` | `unknown_suffix` | At least one name had an unrecognized suffix. |
+| `nzb_no_supported_video` | `opaque_or_ambiguous` | A name was unsafe, lacked a usable suffix or had ambiguous trailing text. |
+| `archive_header` | `signature` | The prefix did not match a supported RAR signature. |
+| `archive_header` | `truncated` | The probed bytes did not contain a complete signature or main header. |
+| `archive_header` | `checksum` | The main header failed its checksum. |
+| `archive_header` | `unsupported_flags` | The main header flags fall outside the supported split archive format. |
+| `archive_header` | `volume_mismatch` | The header's volume marker or number disagrees with the expected position. |
+
+NZB selection fails before any provider request. Opaque names take
+precedence over unknown suffixes, which take precedence over samples.
+RAR details use only the existing probes. A short probe alone cannot
+establish that an article is missing.
+
 A segment numbering gap is evidence about the NZB declaration. A confirmed
 article miss is evidence from the provider. The availability check can also
 return the article reason codes while preserving its existing JSON status

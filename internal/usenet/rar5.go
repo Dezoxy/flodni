@@ -116,15 +116,15 @@ func (b rar5Bytes) validExtras(kind int64, crypt *rar5Encryption) bool {
 
 // block validates one exact header and leaves the cursor at the first byte
 // after it. CRC includes the encoded header length, even for padded vints.
-func (b *rar5Bytes) block(kind, flags int64, key []byte, crypt *rar5Encryption) (rar5Bytes, int64) {
+func (b *rar5Bytes) block(kind, flags int64, key []byte, crypt *rar5Encryption) (rar5Bytes, int64, rejectionDetail) {
 	if key != nil {
 		iv := b.take(aes.BlockSize)
 		if iv == nil {
-			return nil, 0
+			return nil, 0, detailTruncated
 		}
 		data, n := openRARHeader(*b, &archiveKey{key: key, iv: [aes.BlockSize]byte(iv)}, rar5HeaderSize)
 		if n == 0 {
-			return nil, 0
+			return nil, 0, ""
 		}
 		b.take(int64(n))
 		plain := rar5Bytes(data)
@@ -132,44 +132,53 @@ func (b *rar5Bytes) block(kind, flags int64, key []byte, crypt *rar5Encryption) 
 	}
 	checksum := b.take(4)
 	if checksum == nil {
-		return nil, 0
+		return nil, 0, detailTruncated
 	}
 	start := *b
 	size, n := binary.Uvarint(start)
-	if n < 1 || n > 3 || size > uint64(len(start)-n) {
-		return nil, 0
+	if n == 0 && len(start) < 3 {
+		return nil, 0, detailTruncated
+	}
+	if n < 1 || n > 3 {
+		return nil, 0, ""
+	}
+	if size > uint64(len(start)-n) {
+		return nil, 0, detailTruncated
 	}
 	raw := b.take(int64(n) + int64(size))
 	if crc32.ChecksumIEEE(raw) != binary.LittleEndian.Uint32(checksum) {
-		return nil, 0
+		return nil, 0, detailChecksum
 	}
 	fields := raw[n:]
 	if fields.vint() != kind {
-		return nil, 0
+		return nil, 0, ""
 	}
 	// The skip-if-unknown bit does not affect a known header type.
 	common := fields.vint()
+	if common < 0 {
+		return nil, 0, ""
+	}
 	if common&^5 != flags {
-		return nil, 0
+		return nil, 0, detailUnsupportedFlags
 	}
 	var extra, packed int64
 	if common&1 != 0 {
 		extra = fields.vint()
 		if extra <= 0 {
-			return nil, 0
+			return nil, 0, ""
 		}
 	}
 	if common&2 != 0 {
 		packed = fields.vint()
 		if packed <= 0 {
-			return nil, 0
+			return nil, 0, ""
 		}
 	}
 	core := fields.take(int64(len(fields)) - extra)
 	if !fields.validExtras(kind, crypt) {
-		return nil, 0
+		return nil, 0, ""
 	}
-	return core, packed
+	return core, packed, ""
 }
 
 func rar5HeaderSize(head []byte) int {
@@ -193,12 +202,12 @@ func parseRAR5(first, last Article, index, count int) (rarMember, error) {
 func (d *rarDecoder) parseRAR5(ctx context.Context, first, last Article, index, count int) (rarMember, error) {
 	const magic = "Rar!\x1a\x07\x01\x00"
 	if !bytes.HasPrefix(first.Data, []byte(magic)) {
-		return rarMember{}, reject(reasonArchiveHeader, ErrUnsupported)
+		return rarMember{}, rejectSignature(first.Data)
 	}
 	b := rar5Bytes(first.Data[len(magic):])
 	var headerKey []byte
 	if b.startsEncryption() {
-		block, _ := b.block(4, 0, nil, nil)
+		block, _, _ := b.block(4, 0, nil, nil)
 		var crypt rar5Encryption
 		if !crypt.read(block, false) {
 			return rarMember{}, reject(reasonArchiveEncryption, ErrUnsupported)
@@ -209,21 +218,43 @@ func (d *rarDecoder) parseRAR5(ctx context.Context, first, last Article, index, 
 		}
 		headerKey = secret.key[:]
 	}
-	main, _ := b.block(1, 0, headerKey, nil)
-	archiveFlags, split, more := int64(1), int64(2), int64(0)
+	main, _, detail := b.block(1, 0, headerKey, nil)
+	if main == nil {
+		return rarMember{}, rejectHeader(detail)
+	}
+	archiveFlags := main.vint()
+	if archiveFlags < 0 {
+		return rarMember{}, rejectHeader("")
+	}
+	if archiveFlags&^0x13 != 0 || archiveFlags&1 == 0 {
+		return rarMember{}, rejectHeader(detailUnsupportedFlags)
+	}
+	if (archiveFlags&2 != 0) != (index > 0) {
+		return rarMember{}, rejectHeader(detailVolumeMismatch)
+	}
+	split, more := int64(2), int64(0)
 	if index > 0 {
-		archiveFlags |= 2 // volume number present
-		split |= 8        // from previous
+		if len(main) == 0 {
+			return rarMember{}, rejectHeader(detailTruncated)
+		}
+		number := main.vint()
+		if number < 0 {
+			return rarMember{}, rejectHeader("")
+		}
+		if number != int64(index) {
+			return rarMember{}, rejectHeader(detailVolumeMismatch)
+		}
+		split |= 8 // from previous
 	}
 	if index+1 < count {
 		split |= 16 // continues in next
 		more = 1
 	}
-	if main.vint()&^0x10 != archiveFlags || index > 0 && main.vint() != int64(index) || !main.done() {
-		return rarMember{}, reject(reasonArchiveHeader, ErrUnsupported)
+	if !main.done() {
+		return rarMember{}, rejectHeader("")
 	}
 	var memberCrypt rar5Encryption
-	file, packed := b.block(2, split, headerKey, &memberCrypt)
+	file, packed, _ := b.block(2, split, headerKey, &memberCrypt)
 	encrypted := memberCrypt.check != nil
 	flags, size, attrs := file.vint(), file.vint(), file.vint()
 	if flags&^6 != 0 || size <= 0 || !encrypted && size <= packed || headerKey != nil && !encrypted || attrs < 0 || attrs > math.MaxUint32 {
@@ -256,7 +287,7 @@ func (d *rarDecoder) parseRAR5(ctx context.Context, first, last Article, index, 
 	}
 	tail := rar5Bytes(last.Data)
 	tail.take(offset + packed - last.Begin)
-	end, _ := tail.block(5, 0, headerKey, nil)
+	end, _, _ := tail.block(5, 0, headerKey, nil)
 	if end.vint() != more || !end.done() || len(tail) > 4096 || len(bytes.Trim(tail, "\x00")) != 0 {
 		return rarMember{}, reject(reasonArchiveTail, ErrUnsupported)
 	}
