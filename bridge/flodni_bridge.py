@@ -21,11 +21,13 @@ import email.policy
 import fcntl
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import re
 import secrets
 import socket
+import socketserver
 import stat
 import struct
 import sys
@@ -39,6 +41,7 @@ import uuid
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from string import Template
 from typing import ClassVar
 
 FLODNI_URL = os.environ.get("FLODNI_URL", "http://flodni:9080")
@@ -1903,6 +1906,221 @@ class Bridge(BaseHTTPRequestHandler):
         return self.reply("Ok.")
 
 
+# --- optional read-only status listener ------------------------------------------------
+
+TORRENT_STAGES = {"metaDL": "In progress", "stoppedUP": "Staged", "error": "Failed"}
+USENET_STAGES = {
+    "Queued": "In progress",
+    "Paused": "On hold",
+    "Completed": "Staged",
+    "Failed": "Failed",
+}
+HOLD_REASONS = {
+    USENET_TEMPORARY: "Temporary Flodni or staging failure",
+    USENET_INTERRUPTED: "Interrupted by restart",
+}
+
+
+def status_snapshot(store, usenet):
+    """Count fixed labels only. Never copy titles, paths or arbitrary messages."""
+    groups = Counter()
+    for source in (store, usenet):
+        if source is None:
+            continue
+        if not source.lock.acquire(timeout=0.25):
+            return None
+        try:
+            torrent = source is store
+            jobs = store.torrents if torrent else usenet.jobs
+            for job in jobs.values():
+                category = job.get("category")
+                if torrent:
+                    app = CATEGORIES.get(category, "unknown").capitalize()
+                    stage = TORRENT_STAGES.get(job.get("state"), "Unknown")
+                    protocol = "Torrent"
+                else:
+                    app = {"sonarr-usenet": "Sonarr", "radarr-usenet": "Radarr"}.get(
+                        category, "Unknown"
+                    )
+                    stage = USENET_STAGES.get(job.get("status"), "Unknown")
+                    protocol = "Usenet"
+                reason = "—"
+                if stage == "On hold":
+                    reason = HOLD_REASONS.get(
+                        job.get("fail_message"), "Reason unavailable"
+                    )
+                # Staging alone is never evidence of a library import.
+                groups[app, protocol, stage, reason, "Unknown"] += 1
+        finally:
+            source.lock.release()
+    return groups
+
+
+def render_status(template, groups, usenet_available):
+    """Render the bounded set of aggregate rows after releasing both locks."""
+    totals = Counter()
+    rows = []
+    for (app, protocol, stage, reason, imported), count in sorted(groups.items()):
+        totals[stage] += count
+        rows.append(
+            f'<tr><th scope="row">{app}</th><td>{protocol}</td>'
+            f'<td><span class="badge" data-stage="{stage}">{stage}</span></td>'
+            f"<td>{reason}</td><td>{imported}</td><td>{count:,}</td></tr>"
+        )
+    if not rows:
+        rows.append(
+            '<tr><td class="empty" colspan="6">No jobs in the current journals.</td></tr>'
+        )
+    news = (
+        "Usenet enabled"
+        if usenet_available
+        else ("Usenet unavailable" if usenet_enabled() else "Usenet disabled")
+    )
+    return template.substitute(
+        snapshot=time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+        usenet=news,
+        total=f"{totals.total():,}",
+        active=f"{totals['In progress']:,}",
+        staged=f"{totals['Staged']:,}",
+        held=f"{totals['On hold']:,}",
+        failed=f"{totals['Failed']:,}",
+        rows="".join(rows),
+    )
+
+
+class StatusHandler(BaseHTTPRequestHandler):
+    timeout = 5
+
+    def log_message(self, fmt, *args):
+        pass  # The request line and headers are private.
+
+    def reply(self, status, text):
+        data = text.encode()
+        self.send_response_only(status)
+        if status == 401:
+            self.send_header(
+                "WWW-Authenticate", 'Basic realm="Flodni Bridge", charset="UTF-8"'
+            )
+        if status == 405:
+            self.send_header("Allow", "GET")
+        kind = "text/html" if status == 200 else "text/plain"
+        self.send_header("Content-Type", kind + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; "
+            "base-uri 'none'; form-action 'none'",
+        )
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def send_error(self, code, message=None, explain=None):
+        # BaseHTTPRequestHandler includes request text in its default errors.
+        if code == 501:
+            return self.reply(405, "Method not allowed")
+        return self.reply(400, "Bad request")
+
+    def do_GET(self):
+        # The base handler normalizes leading double slashes in self.path.
+        if self.requestline.split()[1] != "/":
+            return self.reply(404, "Not found")
+        headers = self.headers.get_all("Authorization", [])
+        scheme, _, token = (
+            headers[0].partition(" ") if len(headers) == 1 else ("", "", "")
+        )
+        if scheme.lower() != "basic" or not secrets.compare_digest(
+            token.encode(), self.server.credential
+        ):
+            return self.reply(401, "Authentication required")
+        try:
+            groups = status_snapshot(self.server.store, self.server.usenet)
+            if groups is None:
+                return self.reply(503, "Status unavailable")
+            text = render_status(
+                self.server.template, groups, self.server.usenet is not None
+            )
+        except (KeyError, TypeError, ValueError):
+            return self.reply(503, "Status unavailable")
+        return self.reply(200, text)
+
+
+class StatusServer(socketserver.TCPServer):
+    # One independent reader with a socket timeout. No per-request threads.
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        log("Bridge status connection failed")
+
+
+def status_address():
+    port = os.environ["BRIDGE_UI_PORT"]
+    if (
+        not re.fullmatch("[1-9][0-9]{0,4}", port)
+        or int(port) > 65535
+        or int(port) == PORT
+    ):
+        raise ValueError("invalid status port")
+    host = ipaddress.IPv4Address(os.environ.get("BRIDGE_UI_BIND", "127.0.0.1"))
+    if not (
+        host.is_loopback
+        or host.is_unspecified
+        or any(
+            host in ipaddress.IPv4Network(network)
+            for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+        )
+    ):
+        raise ValueError("invalid status bind address")
+    return str(host), int(port)
+
+
+@contextlib.contextmanager
+def status_listener(store, usenet, api_password):
+    if "BRIDGE_UI_PORT" not in os.environ:
+        yield None
+        return
+    try:
+        address = status_address()
+        password = (KEY_DIR / "bridge-ui-password").read_text().strip()
+        if (
+            not password
+            or not password.isprintable()
+            or len(password.encode()) > 4096
+            or password == api_password
+            or usenet is not None
+            and password == usenet.key
+        ):
+            raise ValueError("invalid status password")
+        template = Template(Path(__file__).with_name("status.html").read_text())
+        if "rows" not in template.get_identifiers():
+            raise ValueError("invalid status template")
+        render_status(template, Counter(), usenet is not None)
+    except (OSError, KeyError, ValueError):
+        sys.exit("Bridge status configuration unavailable")
+    try:
+        server = StatusServer(address, StatusHandler)
+    except OSError:
+        sys.exit("Bridge status listener unavailable")
+    with server:
+        server.credential = base64.b64encode(("viewer:" + password).encode())
+        server.store = store
+        server.usenet = usenet
+        server.template = template
+        worker = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True)
+        try:
+            worker.start()
+        except RuntimeError:
+            sys.exit("Bridge status listener unavailable")
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 class BridgeServer(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
         log("Bridge connection failed")
@@ -1927,7 +2145,7 @@ def main(args):
         sys.exit(f"Usage: {usage}")
     # Both journals are atomically replaced. Lock their stable parent for
     # the whole server lifetime, including startup recovery and staging.
-    with contextlib.ExitStack() as stack:
+    with contextlib.ExitStack() as listeners, contextlib.ExitStack() as stack:
         try:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
             directory = os.open(STATE_DIR, os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -1938,10 +2156,15 @@ def main(args):
         except OSError:
             sys.exit("Bridge state lock unavailable")
         server = start_server()
+        listeners.callback(server.server_close)
+        listeners.enter_context(
+            status_listener(Bridge.store, Bridge.usenet, Bridge.password)
+        )
         # Daemon writers can outlive serve_forever() during exception
         # handling. Only the OS may close this descriptor after startup.
         stack.pop_all()
-    server.serve_forever()
+        log(f"Bridge listening on port {PORT}")
+        server.serve_forever()
 
 
 def start_server():
@@ -1968,7 +2191,6 @@ def start_server():
         server = BridgeServer(("0.0.0.0", PORT), Bridge)
     except (OSError, OverflowError):
         sys.exit("Bridge listener unavailable")
-    log(f"Bridge listening on port {PORT}")
     return server
 
 

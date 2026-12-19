@@ -33,12 +33,12 @@ requests. Each merges only after review and all required checks pass.
 5. **NZB subject extraction.** [PLANNED] Recognize filenames in additional
    subject formats when the result is unambiguous. Test supported and
    ambiguous subjects and preserve name safety, validation and exact offsets.
-6. **Bridge status page.** [PLANNED] Add an optional, authenticated read-only
-   web UI for job stages, import holds and their reasons. Keep it off by
-   default. Confirm import only from matching Sonarr or Radarr history and
-   show it as unknown when that evidence is missing. Test that staging and
-   confirmed import appear separately, unauthenticated requests are denied,
-   secrets stay out of responses and no management actions are exposed.
+6. **Bridge status page.** [PARTIAL] The optional
+   [read-only page](../bridge/README.md#read-only-status-page) shows current
+   job stages, counts and hold reasons on a separate authenticated listener.
+   It is off by default. Loopback tests cover access controls, privacy and
+   the distinction between staging and import. Import remains unknown.
+   Matching Sonarr or Radarr history to confirm imports is still planned.
 7. **Obfuscated file identification.** [PLANNED] Add an opt-in way to identify
    files with obfuscated names when verified metadata identifies a single
    file within bounded work and memory. Test that incomplete, ambiguous or
