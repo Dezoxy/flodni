@@ -18,6 +18,7 @@ import base64
 import contextlib
 import email.parser
 import email.policy
+import fcntl
 import hashlib
 import http.client
 import json
@@ -1895,6 +1896,26 @@ def main(args):
         return
     if args:
         sys.exit(f"Usage: {usage}")
+    # Both journals are atomically replaced. Lock their stable parent for
+    # the whole server lifetime, including startup recovery and staging.
+    with contextlib.ExitStack() as stack:
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            directory = os.open(STATE_DIR, os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, directory)
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Bridge state directory already in use")
+        except OSError:
+            sys.exit("Bridge state lock unavailable")
+        server = start_server()
+        # Daemon writers can outlive serve_forever() during exception
+        # handling. Only the OS may close this descriptor after startup.
+        stack.pop_all()
+    server.serve_forever()
+
+
+def start_server():
     try:
         LINK_ROOT.mkdir(parents=True, exist_ok=True)
         # Arr health checks expect category folders before the first grab.
@@ -1904,7 +1925,6 @@ def main(args):
     except OSError:
         sys.exit("Bridge staging unavailable")
     try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
         Bridge.store = Store(STATE_DIR / "torrents.json")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         sys.exit("Bridge torrent state unavailable")
@@ -1920,7 +1940,7 @@ def main(args):
     except (OSError, OverflowError):
         sys.exit("Bridge listener unavailable")
     log(f"Bridge listening on port {PORT}")
-    server.serve_forever()
+    return server
 
 
 if __name__ == "__main__":

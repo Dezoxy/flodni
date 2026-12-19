@@ -188,9 +188,15 @@ the NZB declaration alone says nothing about provider availability.
 - `GET /health` checks the HTTP listener. Run `--check-usenet` inside
   the running bridge container to test authenticated SAB readiness.
   Add `--require-archive-key` for the encrypted archive gate.
-- Run one bridge instance per state directory. Protect `torrents.json`,
-  `usenet.json` and staging as private metadata. The Usenet journal
-  stores job metadata and a digest. It does not retain NZB bodies.
+- Run one bridge instance per private state directory. Bridge refuses
+  to start if `STATE_DIR` is a symlink or the filesystem cannot lock
+  the directory with `flock`. Bridge holds the lock until exit. A second
+  writer exits before touching staging or either journal, even on a
+  different port. Older versions do not honor this lock.
+  `--check-usenet` can still run while the lock is held.
+  Protect `torrents.json`, `usenet.json` and staging as private metadata.
+  The Usenet journal stores job metadata and a digest. It does not
+  retain NZB bodies.
 - Each new torrent job gets its own directory, even when two release
   titles are identical. Use the completed job's `content_path` instead
   of constructing a path from the title. Existing journal paths remain
