@@ -248,6 +248,12 @@ func (p *Piece) Completion() storage.Completion {
 
 func (p *Piece) Release() {
 	p.mPiece.Release()
+	p.notifyReleased()
+}
+
+// notifyReleased runs after unlocking the piece: Close drops its buffer
+// under the reader write lock, and the engine takes its own locks.
+func (p *Piece) notifyReleased() {
 	p.cache.muReaders.RLock()
 	closed := p.cache.isClosed.Load()
 	torr := p.cache.torrent

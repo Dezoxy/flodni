@@ -68,14 +68,14 @@ requests. Each merges only after review and all required checks pass.
     checks that a second writer on another port exits without touching either
     journal or creating staging, the first keeps serving, and a replacement
     can start after it exits.
-12. **Evict torrent RAM by bytes released from the active cache.** [PLANNED]
+12. **Evict torrent RAM by bytes released from the active cache.** [IMPLEMENTED]
     The [eviction loop](../internal/gostorm/torr/storage/torrstor/cache.go)
-    estimates how many pieces to drop using the nominal piece length. Use the
-    bytes actually released from active pieces to reach capacity. When the
-    excess is exactly one whole piece and a whole piece is eligible, require
-    exactly one eviction. Test a short final piece and an already released
-    candidate while readers protect another piece. Check that eviction reaches
-    capacity when enough eligible bytes exist and stops there.
+    counts active bytes released and stops at capacity or when no eligible
+    pieces remain. For an excess of exactly one whole piece it prefers one
+    whole piece over a short tail.
+    [Tests](../internal/gostorm/torr/storage/torrstor/eviction_bytes_test.go)
+    cover a short final piece, stale candidates, partial refetches and
+    reader protection. Reusable buffers can remain allocated after eviction.
 13. **Bound concurrent torrent filing jobs.** [IMPLEMENTED]
     [Bridge filing](../bridge/README.md#privacy-and-admission) runs at most
     four jobs and holds at most eight including queued work. Admission is
