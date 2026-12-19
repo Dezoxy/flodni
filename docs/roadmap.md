@@ -42,10 +42,14 @@ requests. Each merges only after review and all required checks pass.
    files with obfuscated names when verified metadata identifies a single
    file within bounded work and memory. Test that incomplete, ambiguous or
    inconsistent evidence cannot publish a file.
-8. **Additional stored RAR headers.** [PLANNED] Support another header
-   variant only when a reproducible case demonstrates the need. Require CRC
-   checks, volume continuity, bounded memory and exact seeks across
-   boundaries. Reject corrupt and discontinuous fixtures.
+8. **Additional stored RAR headers.** [IMPLEMENTED] Flodni rejected a
+   [synthetic stored RAR5 split](../internal/usenet/rar5_quick_open_test.go)
+   that libarchive 3.7.4 read back byte for byte. The
+   [parser](../internal/usenet/rar5.go) now verifies one clear Quick Open
+   service per volume against the original header using only the endpoint
+   articles. Tests cover exact seeks across both volume boundaries, corrupt
+   records and wrong volume order. See the
+   [format limits](deploy/usenet.md#what-will-play).
 9. **Incremental library sync.** [PLANNED] Measure the cost of full scans
    before adding incremental sync. If the measured need warrants it, use a
    cursor and include removals. Test that applying changes yields the same
