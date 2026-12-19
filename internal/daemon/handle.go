@@ -85,6 +85,7 @@ type MkvHandle struct {
 	seqRun          atomic.Int32 // consecutive streaming advances, primary or not (feeds streamedOnce)
 	streamedOnce    atomic.Bool  // read sequentially like a player at least once
 	coldBoostTried  atomic.Bool  // engine_cold_boost was asked for at this handle's first player read
+	resumeFollow    atomic.Int64 // saved or corrected playback position during an opening header probe
 	tailHold        atomic.Int64 // >0: the last offset before a jump into the tail zone; the pump keeps following it (noteTailHold)
 	wasPrimary      atomic.Bool  // recorded a resume position as the primary: an older handle may retake the primary from a later incumbent only then (defersTo)
 	openCounted     bool         // guarded by mu together with this handle's tracker update
@@ -333,6 +334,20 @@ func writeWarmupFromFetch(h *MkvHandle, off int64, data []byte) {
 	warmup.DiskWarmup.WriteTail(h.hash, h.fileID, data, off, h.size)
 }
 
+// An overlapping read may already have published a newer primary offset.
+// Recheck under the same lock as the read's position update. A header or
+// index probe still reports the player's position through followOff.
+func (h *MkvHandle) queueResumeCorrection(pump *NativePumpState, off int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.pumpState != pump || !h.isPrimaryHandle.Load() || h.followOff() != off {
+		return
+	}
+	if pending := pump.resumeTarget.Load(); pending != 0 {
+		pump.resumeTarget.CompareAndSwap(pending, off)
+	}
+}
+
 func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	now := time.Now()
 	timing := &ReadTiming{StartTime: now}
@@ -385,6 +400,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	h.lastActivityTime = now
 	h.lastRead.Store(now.UnixNano())
 	lastLen := h.lastLen
+	pump := h.pumpState
 
 	// V750: Update PlaybackState inference tracking
 	if val, ok := app.playbackRegistry.Load(h.path); ok {
@@ -406,14 +422,36 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		globalCleanupManager.UpdateActivity(h.path)
 		h.lastGlobalUpdate = now
 	}
+	// Publish the offset once, under the same lock as seedResumeAnchor.
+	// Cache hits and demand fetches can complete out of order. Neither
+	// may move the pump back to an older request at completion.
+	// Opening probes can outlast the first corrected fill. Keep the
+	// latest landing for them until the handle proves sequential playback.
+	landing := h.resumeFollow.Load()
+	if pump != nil && !h.streamedOnce.Load() && h.isPrimaryHandle.Load() {
+		pending := pump.resumeTarget.Load()
+		if (pending != 0 || landing > 0) && h.playbackIsLive() {
+			if off > resumeHeaderLimit && off < h.size-tailProbeZoneSize(h.size) {
+				h.resumeFollow.Store(off)
+			} else if landing == 0 && pending != 0 {
+				h.resumeFollow.Store(abs(pending))
+			}
+		}
+	}
+	prevOff := atomic.SwapInt64(&h.lastOff, off)
 	h.mu.Unlock()
 
-	prevOff := atomic.LoadInt64(&h.lastOff)
-	atomic.StoreInt64(&h.lastOff, off)
-
-	h.noteTailHold(prevOff, off, len(dest))
+	followFrom := prevOff
+	if landing > 0 && prevOff <= resumeHeaderLimit && off > resumeHeaderLimit {
+		followFrom = landing
+	}
+	h.noteTailHold(followFrom, off, len(dest))
 	if !coldDemand {
 		h.promoteIfStreaming(prevOff, off, len(dest))
+	}
+	pastHeader := off > resumeHeaderLimit || h.seqRun.Load() >= primaryProofReads
+	if h.resumeFollow.Load() != 0 && h.streamedOnce.Load() {
+		h.resumeFollow.Store(0)
 	}
 
 	// A probe is a second handle on a file somebody is watching that is not that player's
@@ -422,6 +460,13 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	probe := h.shadowsActivePlayer()
 	coldDemand = coldDemand || (h.cold != nil && probe)
 	h.boostColdStart(off, probe)
+
+	// A newer player seek can supersede a queued correction until the
+	// pump takes it. Probes and scans leave the correction armed.
+	if pump != nil && pump.resumeTarget.Load() != 0 && !coldDemand && !probe &&
+		pastHeader && off < h.size-tailProbeZoneSize(h.size) && h.playbackIsLive() {
+		h.queueResumeCorrection(pump, off)
+	}
 
 	// An opening MKV Cues probe can visit the SSD tail before returning to the head.
 	// Neither leg is a seek for warmup or the pump. Once streaming, a jump back to
@@ -519,7 +564,8 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	h.mu.Lock()
 	seekReader := h.nativeReader // capture: a concurrent Release nils the field
 	h.mu.Unlock()
-	if seekReader != nil && !coldDemand && shouldInterruptPump(prevOff, off, budget, inTail || backToHead || h.tailHold.Load() > 0) {
+	probing := inTail || backToHead || h.tailHold.Load() > 0 || (off <= resumeHeaderLimit && h.resumeFollow.Load() > 0)
+	if seekReader != nil && !coldDemand && shouldInterruptPump(followFrom, off, budget, probing) {
 		// Promote to primary on a genuine seek once playback is confirmed/inferred - mirrors the
 		// refCount 0->1 "primary reconnect" promotion at attach time (main.go:1030): a secondary
 		// (attached) handle doing a real seek during confirmed playback IS the player, and needs
@@ -603,7 +649,6 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 				if off == 0 {
 					logger.Info(fmt.Sprintf("[DiskWarmup] HIT %s off=0 (%dKB)", filepath.Base(h.path), n/1024), "file", filepath.Base(h.path))
 				}
-				atomic.StoreInt64(&h.lastOff, off)
 
 				h.mu.Lock()
 				h.lastLen = n
@@ -668,8 +713,6 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		timing.CacheHitTime = time.Since(cacheStart)
 		timing.UsedCache = true
 		timing.BytesRead = n
-
-		atomic.StoreInt64(&h.lastOff, off)
 
 		// Predictive prefetch: fetch next chunk if pump is absent or near boundary.
 		chunkSize := raCache.ChunkSize(h.path)
@@ -788,7 +831,6 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	h.mu.Lock()
 	h.lastLen, h.lastTime = len(dest), now
 	h.mu.Unlock()
-	atomic.StoreInt64(&h.lastOff, off)
 
 	if h.hasSlot.Load() {
 		h.dropOrphanedPumpRef()
@@ -901,7 +943,6 @@ pumpSlotResolved:
 	// Queueing (semaphore/rate-limiter) is not cache service time — re-stamp.
 	cacheStart = time.Now()
 	if n := raCache.CopyTo(h.path, off, end, dest); n > 0 {
-		atomic.StoreInt64(&h.lastOff, off)
 		h.mu.Lock()
 		h.lastLen = n
 		h.lastTime = now
@@ -940,7 +981,6 @@ pumpSlotResolved:
 					fetchFlightDedupCount.Add(1)
 					timing.UsedCache = true
 					timing.BytesRead = nCopy
-					atomic.StoreInt64(&h.lastOff, off)
 					h.mu.Lock()
 					h.lastLen = nCopy
 					h.lastTime = now
@@ -1086,7 +1126,6 @@ DATA_READY:
 		noteFetchStall(h.path, probe)
 
 		// Update sequential detection state
-		atomic.StoreInt64(&h.lastOff, off)
 		h.mu.Lock()
 		h.lastLen = target
 		h.mu.Unlock()
