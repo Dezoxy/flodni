@@ -81,6 +81,14 @@ class LocalBridgeTest(unittest.TestCase):
         self.addCleanup(report.stop)
         return bridge
 
+    @staticmethod
+    def pending_job(store, info_hash, name, category):
+        """Install one job for tests that exercise the filing worker directly."""
+        job = store.new_job(info_hash, name, category)
+        with store.lock:
+            store.persist(info_hash, job)
+        return job
+
     def serve(self, handler):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.addCleanup(server.server_close)
@@ -364,6 +372,7 @@ class UsenetBridgeChecks(LocalBridgeTest):
         class Flodni(BaseHTTPRequestHandler):
             status = 201
             reasons = ()
+            details = ()
 
             def do_POST(self):
                 requests.append(
@@ -376,6 +385,8 @@ class UsenetBridgeChecks(LocalBridgeTest):
                 self.send_response(self.status, "synthetic-private-upstream-phrase")
                 for code in self.reasons:
                     self.send_header("X-Flodni-NZB-Reason", code)
+                for detail in self.details:
+                    self.send_header("X-Flodni-NZB-Detail", detail)
                 self.end_headers()
                 body = (
                     json.dumps(answer).encode()
@@ -489,6 +500,72 @@ class UsenetBridgeChecks(LocalBridgeTest):
                     "invalid or unsupported NZB",
                 )
         self.assertEqual(self.queue("sonarr-usenet"), [])
+
+    def test_rejection_details_require_one_matching_parent_and_status(self):
+        flodni, _ = self.filing_transport()
+        archive = "archive_header"
+        video = "nzb_no_supported_video"
+        cases = [
+            (422, (parent,), (detail,), parent, detail)
+            for parent, details in (
+                (
+                    archive,
+                    (
+                        "signature",
+                        "truncated",
+                        "checksum",
+                        "unsupported_flags",
+                        "volume_mismatch",
+                    ),
+                ),
+                (
+                    video,
+                    (
+                        "samples_only",
+                        "sidecars_only",
+                        "unknown_suffix",
+                        "opaque_or_ambiguous",
+                    ),
+                ),
+            )
+            for detail in details
+        ]
+        cases.extend(
+            [
+                (422, (video,), ("signature",), video, ""),
+                (422, (archive,), ("sidecars_only",), archive, ""),
+                (422, (archive,), ("checksum", "checksum"), archive, ""),
+                (422, (archive,), ("checksum, truncated",), archive, ""),
+                (422, (archive,), ("synthetic-private-upstream-detail",), archive, ""),
+                (422, ("article_missing",), ("truncated",), "article_missing", ""),
+                (422, (), ("truncated",), "unspecified", ""),
+                (422, (archive, archive), ("truncated",), "unspecified", ""),
+                (400, (archive,), ("truncated",), "unspecified", ""),
+            ]
+        )
+        for i, (status, parents, details, reason, detail) in enumerate(cases):
+            with self.subTest(parents=parents, details=details):
+                flodni.status, flodni.reasons, flodni.details = status, parents, details
+                with patch.object(self.bridge, "log") as report:
+                    uid = self.add(nzb=self.nzb + bytes([i]))["nzo_ids"][0]
+                    failure = self.history()[0]
+                self.assertEqual(failure["nzo_id"], uid)
+                self.assertEqual(failure["status"], "Failed")
+                message = failure["fail_message"]
+                self.assertNotIn("synthetic-private", message)
+                suffix = f", {detail}" if detail else ""
+                self.assertTrue(
+                    message.endswith(f"(Flodni HTTP {status}, {reason}{suffix})"),
+                    message,
+                )
+                log_detail = f" detail={detail}" if detail else ""
+                report.assert_called_once_with(
+                    f"Usenet NZB rejected status={status} reason={reason}{log_detail}"
+                )
+                self.assertEqual(
+                    json.loads(self.state.read_text())[uid]["fail_message"],
+                    "invalid or unsupported NZB",
+                )
 
     def test_rejection_remains_failed_when_log_is_unavailable(self):
         flodni, _ = self.filing_transport()
@@ -893,7 +970,7 @@ class TorrentAndImportChecks(LocalBridgeTest):
             root = Path(tmp)
             (root / "links").mkdir()
             store = bridge.Store(root / "torrents.json")
-            job = store.claim(info_hash, "Synthetic film", "radarr-cloud")
+            job = self.pending_job(store, info_hash, "Synthetic film", "radarr-cloud")
             reply = {"files": [{"fuse_path": "movies/synthetic.mkv", "size": 10}]}
 
             def upstream(url, *_args, **_kwargs):
@@ -1093,12 +1170,12 @@ class TorrentAndImportChecks(LocalBridgeTest):
             store = bridge.Store(path)
             self.assertEqual([t["hash"] for t in store.all()], ["aa"])
             store.remove("aa")
-            job = store.claim("cc", "Synthetic", "radarr-cloud")
+            job = self.pending_job(store, "cc", "Synthetic", "radarr-cloud")
             # Sonarr deleted the grab; the filing thread then times out.
             store.remove("cc")
             store.fail(job, "no metadata after 300s")
             self.assertEqual(store.all(), [])
-            job = store.claim("cc", "Synthetic", "radarr-cloud")
+            job = self.pending_job(store, "cc", "Synthetic", "radarr-cloud")
             store.fail(job, "x")
             self.assertEqual(store.get("cc")["state"], "error")
             self.assertEqual(

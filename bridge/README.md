@@ -139,6 +139,24 @@ grab if the highest reported seeder count is below five. No response
 leaves the count unknown and permits admission. Flodni's own peer
 discovery policy remains separate.
 
+Bridge runs up to four torrent filings at once and holds at most eight
+running and queued jobs combined across both categories. A duplicate
+hash already queued, running or filed needs no new slot. A failed job can
+be submitted again. Removing a queued job frees its slot. A running job
+keeps its slot until the worker finishes, even after removal. A re-grab of
+the same hash waits for the previous call to finish.
+
+Bridge accepts all new jobs in a request together or none of them.
+An accepted add still returns `Ok.` and pending jobs report `metaDL`.
+
+| Response from `POST /api/v2/torrents/add` | Action |
+|---|---|
+| HTTP 503 `busy` with `Retry-After: 5` | Wait at least five seconds and retry when capacity returns. A worker could also be temporarily unavailable. |
+| HTTP 200 `Fails.` with `X-Flodni-Torrent-Hint` | Split the request into batches of at most eight new torrents. Retrying the same oversized batch while idle cannot help. |
+
+Check the [application tests](integration/README.md) for retry behavior.
+Do not assume the applications automatically retry a refused request.
+
 For Sonarr, a combined video in an uploaded v1 torrent can have a
 staging name such as `S01E01E02` even when Flodni's mounted filename
 contains only `S01E01`. The bridge adds consecutive episode markers
@@ -161,7 +179,10 @@ SAB accepts NZB file uploads up to 16 MiB. Flodni checks the layout,
 decoded byte boundaries and selected articles. A terminal refusal
 shows a fixed message and an allowlisted
 [rejection reason](../docs/deploy/usenet.md#rejection-reason-header).
-A missing or unexpected header yields a status-specific fallback.
+A missing or unexpected reason yields a status-specific fallback.
+For HTTP 422, Bridge also shows a single recognized detail matching
+`archive_header` or `nzb_no_supported_video`. Missing, duplicate or
+mismatched details leave the parent message unchanged.
 Only `article_missing` indicates a confirmed provider miss. A gap in
 the NZB declaration alone says nothing about provider availability.
 
@@ -186,7 +207,7 @@ the NZB declaration alone says nothing about provider availability.
   another job references it.
 - Detailed NZB refusal messages live in memory until removal or restart.
   The journal retains the generic failure so an older reader can reopen
-  it. The rejection log includes the status and fixed code.
+  it. The rejection log includes the status, reason and any fixed detail.
 - A temporary failure or interrupted NZB admission leaves a paused job.
   Diagnose the cause before explicitly removing and resubmitting it.
   Retrying the identical upload while held returns its existing job ID.

@@ -63,7 +63,7 @@ class TorrentAliasChecks(LocalBridgeTest):
             files[0].update(response_update)
         if mutate_files:
             mutate_files(files)
-        job = self.store.claim(info_hash, "Fixture season", category)
+        job = self.pending_job(self.store, info_hash, "Fixture season", category)
         with (
             patch.object(
                 bridge, "library_request", return_value={"type": "tv", "season": 1}
