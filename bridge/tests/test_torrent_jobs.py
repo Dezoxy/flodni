@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from test_bridge import LocalBridgeTest
+from test_bridge import LocalBridgeTest, synthetic_torrent
 
 
 class TorrentJobChecks(LocalBridgeTest):
@@ -387,3 +387,161 @@ class TorrentJobChecks(LocalBridgeTest):
         )
         self.synchronous_add(self.first, fit="retry")
         self.assertEqual(self.store.get(self.first)["state"], "stoppedUP")
+
+
+class FilingHistoryChecks(LocalBridgeTest):
+    def setUp(self):
+        super().setUp()
+        self.bridge.LINK_ROOT.mkdir()
+        self.store = self.bridge.Store(self.root / "torrents.json")
+
+    def test_removed_history_waiters_drain_the_queued_grab(self):
+        bridge = self.bridge
+        fillers = [f"{i:040x}" for i in range(bridge.FILING_WORKERS)]
+        new = "a" * 40
+        waiting = threading.Event()
+        wake = threading.Event()
+        late = threading.Event()
+        filed = threading.Event()
+        workers = set()
+        lock = threading.Lock()
+        polls = []
+
+        def pause(_seconds):
+            with lock:
+                workers.add(threading.current_thread())
+                if len(workers) == bridge.FILING_WORKERS:
+                    waiting.set()
+            if not wake.wait(10):
+                raise TimeoutError
+
+        def metadata(_app, path):
+            if path == "/movie/1":
+                return {"title": "Synthetic"}
+            if new.upper() in path:
+                return {"records": [{"movieId": 1}]}
+            polls.append(path)
+            if wake.is_set():
+                # Keep a stale re-poll from freeing a worker by accident.
+                late.wait(10)
+                raise TimeoutError
+            return {}
+
+        def submit(*_args, **_kwargs):
+            filed.set()
+            return {"files": [{"fuse_path": "movies/Sample.mkv", "size": 1}]}
+
+        def claim(hashes):
+            grabs = [(h, "Synthetic", None, "magnet:?xt=urn:btih:" + h) for h in hashes]
+            self.assertTrue(self.store.claim(grabs, "radarr-cloud"))
+
+        with (
+            patch.object(bridge, "app_get", side_effect=metadata),
+            patch.object(bridge.time, "sleep", side_effect=pause),
+            patch.object(bridge, "request", side_effect=submit) as request,
+        ):
+            try:
+                claim(fillers)
+                self.assertTrue(waiting.wait(5))
+                self.assertFalse(self.store.lock.locked())
+                for key in fillers:
+                    self.store.remove(key)
+                claim([new])
+                self.assertIn(new, self.store.pending)
+                wake.set()
+                self.assertTrue(filed.wait(2), "deleted jobs still occupy the workers")
+            finally:
+                wake.set()
+                late.set()
+                for worker in list(workers):
+                    worker.join(5)
+                    self.assertFalse(worker.is_alive())
+        request.assert_called_once()
+        self.assertEqual(len(polls), len(fillers))
+        self.assertEqual(self.store.get(new)["state"], "stoppedUP")
+        self.assertEqual(self.store.workers, 0)
+        self.assertFalse(self.store.running)
+
+    def test_removed_during_sonarr_settle_skips_optional_refresh(self):
+        b = self.bridge
+        key = "a" * 40
+        job = self.pending_job(self.store, key, "Synthetic", "sonarr-cloud")
+        row = {"records": [{"episodeId": 1, "seriesId": 2}]}
+        with (
+            patch.object(b, "app_get", return_value=row) as get,
+            patch.object(b.time, "sleep", side_effect=lambda _: self.store.remove(key)),
+            patch.object(b, "request") as request,
+        ):
+            b.file_torrent(self.store, job, None, "magnet:?xt=fixture")
+        get.assert_called_once()
+        request.assert_not_called()
+        self.assertIsNone(self.store.get(key))
+
+    def test_late_history_does_not_file_or_cancel_a_same_hash_replacement(self):
+        b = self.bridge
+        key = "a" * 40
+        old = self.pending_job(self.store, key, "Synthetic", "radarr-cloud")
+
+        def history(_app, path):
+            if path == "/movie/1":
+                return {"title": "Synthetic"}
+            self.store.remove(key)
+            self.pending_job(self.store, key, "Synthetic", "radarr-cloud")
+            return {"records": [{"movieId": 1}]}
+
+        with (
+            patch.object(b, "app_get", side_effect=history) as get,
+            patch.object(
+                b, "request", return_value=TorrentJobChecks.answer("new")
+            ) as request,
+        ):
+            b.file_torrent(self.store, old, None, "magnet:?xt=fixture")
+            get.assert_called_once()
+            request.assert_not_called()
+            new = self.store.torrents[key]
+            self.assertIsNot(new, old)
+            get.side_effect = [{"records": [{"movieId": 1}]}, {"title": "Synthetic"}]
+            b.file_torrent(self.store, new, None, "magnet:?xt=fixture")
+        request.assert_called_once()
+        self.assertEqual(self.store.get(key)["state"], "stoppedUP")
+
+    def test_removed_before_or_during_large_upload_stops_filing(self):
+        b = self.bridge
+        torrent, key = synthetic_torrent(b"7:privatei1e")
+        for during_upload in (False, True):
+            with self.subTest(during_upload=during_upload):
+                job = self.pending_job(self.store, key, "Synthetic", "radarr-cloud")
+
+                def metadata(_app, path, during_upload=during_upload):
+                    if path == "/movie/1":
+                        if not during_upload:
+                            self.store.remove(key)
+                        return {"title": "Synthetic"}
+                    return {"records": [{"movieId": 1}]}
+
+                def upload(*_args, **_kwargs):
+                    self.store.remove(key)
+                    return {"hash": key}
+
+                with (
+                    patch.object(b, "LIBRARY_BODY_LIMIT", 1),
+                    patch.object(b, "app_get", side_effect=metadata),
+                    patch.object(b, "request", side_effect=upload) as request,
+                ):
+                    b.file_torrent(self.store, job, torrent, None)
+                self.assertEqual(request.call_count, int(during_upload))
+                self.assertIsNone(self.store.get(key))
+
+    def test_current_job_missing_history_still_fails(self):
+        b = self.bridge
+        key = "a" * 40
+        job = self.pending_job(self.store, key, "Synthetic", "radarr-cloud")
+        with (
+            patch.object(b, "HISTORY_WAIT", -1),
+            patch.object(b, "app_get", return_value={}),
+            patch.object(b, "request") as request,
+        ):
+            b.file_torrent(self.store, job, None, "magnet:?xt=fixture")
+        request.assert_not_called()
+        self.assertEqual(self.store.get(key)["message"], "grab history unavailable")
+        self.assertEqual(self.store.get(key)["state"], "error")
