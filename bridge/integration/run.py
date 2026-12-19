@@ -276,6 +276,7 @@ fi"""
         value = wait(
             f"{self.name} API",
             lambda: self.api("system/status", allow_unavailable=True),
+            timeout=180,
         )
         if value["version"] != self.version:
             raise RuntimeError(f"unexpected {self.name} version")
@@ -624,6 +625,50 @@ class Harness:
             (self.staging / category).iterdir()
         )
 
+    def fillers(self, action):
+        # These synthetic hashes have no grab history, keeping workers busy
+        # without sending anything to a tracker or to the Flodni fixture.
+        script = Path(__file__).with_name("filing_load.py").read_text()
+        docker("exec", "-i", f"{self.name}-bridge", "python3", "-", action, body=script)
+
+    def verify_saturation(self, app, fixture, search):
+        def refusals():
+            logs = docker("logs", f"{self.name}-bridge").stdout
+            return logs.count("Torrent filing capacity exhausted")
+
+        before = refusals()
+        try:
+            app.grab(fixture, search)
+        except RuntimeError as err:
+            if not str(err).startswith(f"{app.name} POST /api/v3/release: HTTP "):
+                raise
+            print(f"{app.name}: saturated grab returned {err}", flush=True)
+        else:
+            raise RuntimeError(f"{app.name} accepted a saturated grab")
+        require(refusals() > before, "grab did not reach saturated Bridge")
+        require(
+            all(
+                row.get("sourceTitle") != fixture["title"]
+                for row in app.api("history?pageSize=100")["records"]
+            ),
+            "saturation created release history",
+        )
+        self.check_blocklist(app, fixture)
+        print(
+            f"{app.name}: no grab history or blocklist entry after saturation",
+            flush=True,
+        )
+
+    @staticmethod
+    def check_blocklist(app, fixture):
+        require(
+            all(
+                row["sourceTitle"] != fixture["title"]
+                for row in app.api("blocklist?pageSize=100")["records"]
+            ),
+            "saturation blocklisted the release",
+        )
+
     def verify_import(self, app, fixture, search):
         app.grab(fixture, search)
         expected = {VIRTUAL + "/" + path for path, _ in fixture["files"]}
@@ -639,8 +684,12 @@ class Harness:
             )
 
         files = wait(
-            f"{app.name} completed import of {fixture['key']}", imported, timeout=90
+            f"{app.name} completed import of {fixture['key']}",
+            imported,
+            timeout=180 if fixture["key"] == "season-pack" else 90,
         )
+        if fixture["protocol"] == "torrent":
+            self.check_blocklist(app, fixture)
         for path in files:
             require(path.is_symlink(), "Arr did not install a library symlink")
             target = str(path.readlink()).removeprefix(VIRTUAL + "/")
@@ -688,6 +737,23 @@ class Harness:
         apps = self.setup()
         radarr = apps["radarr"]
         sonarr = apps["sonarr"]
+        multi = self.stage_release(
+            "episode-pair",
+            "sonarr",
+            "nzb",
+            "Synthetic.Series.S01E01E02.720p.WEB-DL-GROUP",
+            ["Synthetic.Series.S01E01E02.720p.WEB-DL-GROUP.mkv"],
+            "blue",
+        )
+        self.verify_import(sonarr, multi, "episodeId=1")
+        episodes = sonarr.api("episode?seriesId=1")
+        files = {
+            episode["episodeNumber"]: episode["episodeFileId"] for episode in episodes
+        }
+        require(
+            files[1] == files[2] != 0 and files[3] == 0,
+            "episodes did not share the multi-episode file",
+        )
         first = self.stage_release(
             "movie-torrent",
             "radarr",
@@ -696,6 +762,50 @@ class Harness:
             ["Synthetic.Film.2020.720p.WEB-DL-GROUP.mkv"],
             "black",
         )
+        self.fillers("add")
+        self.verify_saturation(radarr, first, "movieId=1")
+        pack = self.stage_release(
+            "season-pack",
+            "sonarr",
+            "torrent",
+            "Synthetic.Series.S01.1080p.BluRay-GROUP",
+            [
+                "Synthetic.Series.S01E01E02.1080p.BluRay-GROUP.mkv",
+                "Synthetic.Series.S01E03.1080p.BluRay-GROUP.mkv",
+            ],
+            "white",
+            episodes=(1, 3),
+        )
+        self.verify_saturation(sonarr, pack, "seriesId=1&seasonNumber=1")
+        self.fillers("remove")
+        self.verify_import(sonarr, pack, "seriesId=1&seasonNumber=1")
+        episodes = sonarr.api("episode?seriesId=1")
+        packed_files = {
+            episode["episodeNumber"]: episode["episodeFileId"] for episode in episodes
+        }
+        # Sonarr protects multi-episode files from replacement by subset files.
+        require(
+            packed_files[1] == packed_files[2] != 0
+            and packed_files[3] not in (0, packed_files[1])
+            and packed_files[1] != files[1],
+            "season pack did not replace the pair and fill three episodes",
+        )
+        print(
+            "sonarr: multi-episode import replaced by three season-pack episodes",
+            flush=True,
+        )
+        rejection = self.stage_release(
+            "episode-rejection",
+            "sonarr",
+            "nzb",
+            "Synthetic.Series.S01.2160p.BluRay-GROUP",
+            [],
+            "black",
+            reject=True,
+        )
+        self.verify_rejection(sonarr, rejection, "seriesId=1&seasonNumber=1")
+
+        self.release(first)
         previous = self.verify_import(radarr, first, "movieId=1")
         upgrade = self.stage_release(
             "movie-upgrade",
@@ -724,62 +834,6 @@ class Harness:
             reject=True,
         )
         self.verify_rejection(radarr, rejection, "movieId=1")
-
-        multi = self.stage_release(
-            "episode-pair",
-            "sonarr",
-            "nzb",
-            "Synthetic.Series.S01E01E02.720p.WEB-DL-GROUP",
-            ["Synthetic.Series.S01E01E02.720p.WEB-DL-GROUP.mkv"],
-            "blue",
-        )
-        self.verify_import(sonarr, multi, "episodeId=1")
-        episodes = sonarr.api("episode?seriesId=1")
-        files = {
-            episode["episodeNumber"]: episode["episodeFileId"] for episode in episodes
-        }
-        require(
-            files[1] == files[2] != 0 and files[3] == 0,
-            "episodes did not share the multi-episode file",
-        )
-        pack = self.stage_release(
-            "season-pack",
-            "sonarr",
-            "torrent",
-            "Synthetic.Series.S01.1080p.BluRay-GROUP",
-            [
-                "Synthetic.Series.S01E01E02.1080p.BluRay-GROUP.mkv",
-                "Synthetic.Series.S01E03.1080p.BluRay-GROUP.mkv",
-            ],
-            "white",
-            episodes=(1, 3),
-        )
-        self.verify_import(sonarr, pack, "seriesId=1&seasonNumber=1")
-        episodes = sonarr.api("episode?seriesId=1")
-        packed_files = {
-            episode["episodeNumber"]: episode["episodeFileId"] for episode in episodes
-        }
-        # Sonarr protects multi-episode files from replacement by subset files.
-        require(
-            packed_files[1] == packed_files[2] != 0
-            and packed_files[3] not in (0, packed_files[1])
-            and packed_files[1] != files[1],
-            "season pack did not replace the pair and fill three episodes",
-        )
-        print(
-            "sonarr: multi-episode import replaced by three season-pack episodes",
-            flush=True,
-        )
-        rejection = self.stage_release(
-            "episode-rejection",
-            "sonarr",
-            "nzb",
-            "Synthetic.Series.S01.2160p.BluRay-GROUP",
-            [],
-            "black",
-            reject=True,
-        )
-        self.verify_rejection(sonarr, rejection, "seriesId=1&seasonNumber=1")
 
 
 if __name__ == "__main__":

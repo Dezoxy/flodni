@@ -75,15 +75,13 @@ requests. Each merges only after review and all required checks pass.
     exactly one eviction. Test a short final piece and an already released
     candidate while readers protect another piece. Check that eviction reaches
     capacity when enough eligible bytes exist and stops there.
-13. **Bound concurrent torrent filing jobs.** [PLANNED]
-    [Bridge filing](../bridge/flodni_bridge.py) starts a thread per claimed
-    torrent, including during multi-grab requests. Bound active jobs and test a
-    burst of distinct and duplicate submissions with workers blocked. Check that
-    active jobs stay within the limit and a hash gets one claim while queued or
-    running. Test temporary saturation with Sonarr and Radarr. Check that both
-    can retry after capacity returns and that neither blocklists the release.
-    Force a worker failure and check that resubmission can claim the same
-    hash again.
+13. **Bound concurrent torrent filing jobs.** [IMPLEMENTED]
+    [Bridge filing](../bridge/README.md#privacy-and-admission) runs at most
+    four jobs and holds at most eight including queued work. Admission is
+    atomic per request. A re-grab waits for a running call on the same hash.
+    Synthetic tests cover duplicate submissions, saturation and retries
+    after worker failure. The [application tests](../bridge/integration/README.md)
+    check explicit retries and blocklists in Sonarr and Radarr.
 14. **Report Bridge journal and staging discrepancies.** [PLANNED]
     The [cleanup failure test](../bridge/tests/test_bridge.py) leaves a staging
     link after its journal row is removed. Compare journals and staging

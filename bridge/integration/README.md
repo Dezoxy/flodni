@@ -45,6 +45,19 @@ Flodni mount. Each application reads its imported symlinks and the runner
 verifies the file hashes from inside that application's container. The
 Flodni core's separate end-to-end harness verifies the actual FUSE reads.
 
+After the initial Sonarr NZB import, the runner submits eight synthetic
+magnets without grab history. Four workers wait for history while the
+remaining four jobs fill the queue. Both applications try their torrent
+release during saturation. The runner checks for a refusal, no grab
+history and no blocklist entry. It then removes the synthetic jobs,
+explicitly retries each release and checks the blocklist after import.
+The season pack can wait for the original workers' two-minute history
+timeout.
+
+With Sonarr 4.0.20.3014 and Radarr 7.0.3.10918, a Bridge HTTP 503 surfaced
+as HTTP 500 on the application's release API. The runner tests explicit
+resubmission. It does not establish automatic retry or a retry interval.
+
 - Radarr imports a torrent, replaces the movie with a higher-quality NZB,
   and retains the upgraded link when Flodni rejects a later NZB.
 - Sonarr imports a two-episode NZB and then a higher-quality torrent season
