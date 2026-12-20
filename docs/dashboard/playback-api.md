@@ -18,6 +18,7 @@ session, which multiple handles can share. A media scan can also open one.
 | Field | Meaning |
 |---|---|
 | `title` | Display label up to 160 UTF-8 bytes, or `Hidden title`. |
+| `player_label` | Optional screened Plex player title, up to 64 UTF-8 bytes. See [player labels](#optional-player-labels). |
 | `source` | `torrent` for a known torrent session, otherwise `unknown`. |
 | `size_bytes`, `bytes_served` | File size and cumulative bytes served. Rereads can push the second value past the first. |
 | `first_byte_ms` | Milliseconds from session opening to first data, null until then. |
@@ -49,6 +50,38 @@ unsafe, identifier-like and oversized labels are hidden. The label is
 display text and cannot identify a session across requests.
 
 Only torrent handles currently register these observations. Usenet playback
-has no entry in this registry. Core has no retained client or device label
-that it can reliably associate with a session. The endpoint adds no
-webhook fields, stored history, media reads or network probes.
+has no entry in this registry. The endpoint adds no media reads or network
+probes.
+
+## Optional player labels
+
+Labels are off by default. To enable them, set
+`FLODNI_DASHBOARD_PLAYER_LABELS=1` on Core and restart it. Only the exact
+value `1` enables labels. Remove the variable and restart to disable them.
+A player name can identify a person or room. Enable this only if every
+reader with the Core `read` scope and every connected Dashboard viewer
+may see these names.
+
+Core accepts only `Player.title` from an authenticated Plex `media.play`
+or `media.resume` webhook for an already open torrent session. One media
+part must match one registry entry by exact basename or the existing
+`plex_path_map` resolution. IMDb IDs, linked choices among duplicates,
+fuzzy guesses, manual marks and restored confirmation cannot supply a
+label. A player title is sender-provided display text, never an identity
+or a count of viewers.
+
+The field is absent if the title is missing, malformed, over 64 UTF-8
+bytes, or fails the display rules. These reject dots, path separators,
+URLs, addresses and identifier-like text. The optional player object is
+limited to 4 KiB. Invalid player data does not prevent normal confirmation.
+Webhook debug logging reports payload size instead of a raw preview,
+including for malformed events.
+
+A matched stop, a new matched play or resume without a safe title,
+reopening the path or closing the session clears the label. Core checks
+uniqueness and live playback again when serving the summary. A busy
+playback record suppresses the label. Labels expire 30 minutes after
+the event even during continuous reads. The existing session sweep drops
+expired labels from memory even if nobody requests a summary. Labels
+stay out of logs, the state database, general session records and history.
+Core makes no additional Plex requests.

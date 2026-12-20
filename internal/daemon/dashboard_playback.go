@@ -12,6 +12,7 @@ const dashboardSessionLimit = 64
 // A separate wire type keeps paths, hashes, session IDs and free-form failure
 // reasons out of the viewer, even when sessionView gains more fields.
 type dashboardSession struct {
+	PlayerLabel       string `json:"player_label,omitempty"`
 	Title             string `json:"title"`
 	Source            string `json:"source"`
 	SizeBytes         int64  `json:"size_bytes"`
@@ -84,6 +85,7 @@ func dashboardSessions(visible bool) (int, []sessionView) {
 }
 
 func dashboardPlayback(views []sessionView, sample *swarmSample) []dashboardSession {
+	owners := dashboardPlayerOwners(views)
 	rows := make([]dashboardSession, 0, len(views))
 	for _, v := range views {
 		row := dashboardSession{
@@ -97,6 +99,7 @@ func dashboardPlayback(views []sessionView, sample *swarmSample) []dashboardSess
 		}
 		if dashboardHash.MatchString(v.Hash) {
 			row.Source = "torrent"
+			row.PlayerLabel = dashboardPlayerName(v, owners)
 			if sample != nil {
 				if h, ok := sample.byHash[strings.ToLower(v.Hash)]; ok {
 					row.Peers, row.Seeders, row.RateBps = &h.Peers, h.Seeders, &h.RateBps
