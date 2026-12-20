@@ -132,7 +132,7 @@ requests. Each merges only after review and all required checks pass.
     residue, missing links, unsafe directories and shared legacy folders.
     They check that journals and staging stay unchanged and media links
     are never followed.
-15. **Count Bridge submissions, jobs and client history separately.** [IMPLEMENTED]
+15. **Count Bridge posts, jobs and client history separately.** [IMPLEMENTED]
     [Daily Bridge counts](../bridge/README.md#daily-bridge-counts) cover
     submissions, duplicate items and posts, observed retries, committed jobs,
     filing outcomes and client polls. The read-only `--stats` command shows
