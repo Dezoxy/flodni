@@ -45,7 +45,7 @@ unknown.
 
 ## Refresh
 
-The view requests same-origin `GET /api/core` on entry and every 15 seconds
+The view requests same-origin `GET /api/core` on entry and every two seconds
 while visible. The timeout is eight seconds. Hiding or leaving cancels
 requests and timers. Returning clears old results until the new check
 finishes. Errors use fixed messages. No session identifiers are displayed

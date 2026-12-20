@@ -3,7 +3,8 @@
 **Implemented in source.** Open `/#cache` in the
 [Dashboard](interface.md). The
 [Cache module](../../dashboard/web/cache.mjs) reads `GET /api/core` on
-entry and manual refresh. The request times out after eight seconds. An
+entry, on manual refresh and every two seconds while visible. Hiding or
+leaving the view cancels the request. The timeout is eight seconds. An
 older Core can still supply RAM statistics without the disk section.
 
 ## Reading the gauges

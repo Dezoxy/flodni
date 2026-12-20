@@ -151,8 +151,8 @@ test('only registered views load, with the right refresh policy', async () => {
     assert.deepEqual(findViews(group).map(view => view.id), ids);
     for (const id of ids) {
       const current = resolveView('#' + id);
-      const automatic = ['overview', 'live-network', 'playback'].includes(id);
-      assert.equal(current.refresh, automatic ? 'Every 15 s' : 'Manual refresh');
+      const automatic = ['overview', 'live-network', 'playback', 'cache', 'usenet'].includes(id);
+      assert.equal(current.refresh, automatic ? 'Core every 2 s' : 'Manual refresh');
       assert.equal(current.group, group);
       if (id === 'service-health') continue;
       const { view } = await import('../web/' + id + '.mjs');

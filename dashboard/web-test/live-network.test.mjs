@@ -74,7 +74,7 @@ test('Usenet requires explicit enablement and never contributes a rate', () => {
 });
 
 function clock(t) {
-  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
   const visibility = new EventTarget();
   visibility.hidden = false;
   const controller = new AbortController();
@@ -117,7 +117,7 @@ test('only visible views fetch, stop on cancellation and discard late results', 
   pending.shift()(Response.json(core));
   await flush();
   assert.equal(seen.length, 1);
-  tick(14999);
+  tick(1999);
   assert.equal(requests.length, 2);
   tick(1);
   assert.equal(requests.length, 3);
@@ -151,13 +151,13 @@ test('a failed poll clears measurements and a later success restores them', asyn
     new Response('private', { status: 401 }), Response.json(core)];
   await watchNetwork(controller.signal, data => seen.push(data), visibility, async () => results.shift());
   for (let i = 0; i < 5; i++) {
-    tick(15000);
+    tick(2000);
     await flush();
     assert.equal(seen.at(-1).speed, 0);
     assert.ok(seen.at(-1).error);
     assert.doesNotMatch(JSON.stringify(seen.at(-1)), /private/);
   }
-  tick(15000);
+  tick(2000);
   await flush();
   assert.ok(seen.at(-1).speed > 0);
 });
@@ -183,4 +183,23 @@ test('resuming a hidden tab clears old measurements until the delayed check fini
   release(Response.json(core));
   await flush();
   assert.equal(seen.at(-1).rate, swarm.rate_bps);
+});
+
+test('swarm expiry accounts for time in transit and preserves a measured zero', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
+  const c = new AbortController();
+  t.after(() => c.abort());
+  const seen = [];
+  await watchNetwork(c.signal, data => seen.push(data), new EventTarget(), async () => {
+    t.mock.timers.tick(250);
+    return Response.json({ ...core, swarm: { ...swarm, rate_bps: 0, age_seconds: 45 } });
+  });
+  assert.equal(seen[0].age, 45);
+  assert.equal(seen[0].rate, 0);
+  t.mock.timers.tick(749);
+  assert.equal(seen.at(-1).stale, false);
+  t.mock.timers.tick(1);
+  assert.equal(seen.at(-1).stale, true);
+  assert.equal(seen.at(-1).rate, null);
+  assert.equal(seen.at(-1).sessions, 2);
 });

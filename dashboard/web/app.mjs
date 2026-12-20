@@ -24,12 +24,51 @@ function moduleView(id, title, group, refresh = 'Manual refresh') {
   return { id, title, group, icon: id, refresh, render };
 }
 
+const pollMs = 2000;
+const coreRefresh = 'Core every ' + pollMs / 1000 + ' s';
+
+// The shell awaits the first check. Subsequent checks update the same view.
+// Each source has its own pending request, so slow history cannot block Core.
+export function watchVisible(signal, visibility, { read, receive, pause, once = false }) {
+  let interval, expiry, pending;
+  function expire(callback, delay) {
+    expiry = setTimeout(callback, delay);
+  }
+  async function poll() {
+    if (pending || signal.aborted || visibility.hidden) return;
+    const controller = new AbortController();
+    pending = controller;
+    const data = await read(controller.signal);
+    if (controller.signal.aborted) return;
+    pending = null;
+    clearTimeout(expiry);
+    if (once) visibility.removeEventListener('visibilitychange', resume);
+    return receive(data, expire);
+  }
+  function stop() {
+    clearInterval(interval);
+    clearTimeout(expiry);
+    pending?.abort();
+    pending = null;
+  }
+  function resume() {
+    stop();
+    if (signal.aborted) return;
+    if (visibility.hidden) return pause?.();
+    if (!once) interval = setInterval(poll, pollMs);
+    return poll();
+  }
+  signal.addEventListener('abort', stop, { once: true });
+  visibility.addEventListener('visibilitychange', resume, { signal });
+  return resume();
+}
+
 export const views = [
-  moduleView('overview', 'Overview', 'Monitor', 'Every 15 s'),
-  moduleView('live-network', 'Live network', 'Monitor', 'Every 15 s'),
-  moduleView('playback', 'Playback', 'Monitor', 'Every 15 s'),
-  moduleView('cache', 'Cache', 'Monitor'),
-  moduleView('usenet', 'Usenet', 'Monitor'),
+  moduleView('overview', 'Overview', 'Monitor', coreRefresh),
+  moduleView('live-network', 'Live network', 'Monitor', coreRefresh),
+  moduleView('playback', 'Playback', 'Monitor', coreRefresh),
+  moduleView('cache', 'Cache', 'Monitor', coreRefresh),
+  moduleView('usenet', 'Usenet', 'Monitor', coreRefresh),
   moduleView('trends', 'Import trends', 'Monitor'),
   moduleView('movies-tv', 'Movies and TV', 'Library'),
   moduleView('imports', 'Imports', 'Library'),

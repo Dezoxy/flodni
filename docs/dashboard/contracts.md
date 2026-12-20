@@ -95,11 +95,12 @@ detailed rejection codes.
 
 ## Viewing and privacy
 
-[Overview](overview.md) opens by default. Overview, Live network and
-Playback poll Core every 15 seconds while visible. The other views load
-on demand. A missing source or measurement is distinct from a measured
-zero. Dashboard never falls back to probing a service or scraping its
-operator pages when a version lacks a compatible endpoint.
+[Overview](overview.md) opens by default. Overview, Live network,
+Playback, Cache and Usenet poll Core every two seconds while visible.
+Bridge history and all other views load on demand. A missing source or
+measurement is distinct from a measured zero. Dashboard never falls back
+to probing a service or scraping its operator pages when a version lacks
+a compatible endpoint.
 
 Viewers can see sensitive media titles. The [library](movies-tv.md) uses
 recognized stored labels and episode numbers without looking up richer

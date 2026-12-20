@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { view, cacheSnapshot, fraction, loadCache } from '../web/cache.mjs';
+import { view, cacheSnapshot, fraction, loadCache, watchCache } from '../web/cache.mjs';
 
 const memory = { used_bytes: 4096, active_bytes: 512, budget_bytes: 8192, entries: 4 };
 const volume = { enabled: true, startup_verified: true, used_bytes: null, limit_bytes: 65536,
@@ -78,4 +78,41 @@ test('failures expose a fixed explanation and no raw data', async () => {
     assert.match(result.error, pattern);
     assert.doesNotMatch(result.error, /private/);
   }
+});
+
+test('Cache defers hidden entry, skips busy ticks and drops cancelled replies', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const c = new AbortController();
+  t.after(() => c.abort());
+  const page = new EventTarget();
+  function hide(hidden) {
+    page.hidden = hidden;
+    page.dispatchEvent(new Event('visibilitychange'));
+  }
+  const calls = [], seen = [];
+  const request = (url, opts) => new Promise(resolve => calls.push({ url, opts, resolve }));
+  hide(true);
+  await watchCache(c.signal, data => seen.push(data), page, request);
+  t.mock.timers.tick(10000);
+  assert.equal(calls.length, 0);
+  hide(false);
+  assert.equal(calls[0].url, '/api/core');
+  t.mock.timers.tick(4000);
+  assert.equal(calls.length, 1);
+  calls[0].resolve(Response.json({ memory, cache }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(seen.at(-1), { memory, cache });
+  t.mock.timers.tick(1999);
+  assert.equal(calls.length, 1);
+  t.mock.timers.tick(1);
+  hide(true);
+  assert.ok(calls[1].opts.signal.aborted);
+  calls[1].resolve(Response.json({ memory, cache: { ...cache, heads: 99 } }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(seen.at(-1)?.cache, undefined);
+  hide(false);
+  c.abort();
+  assert.ok(calls[2].opts.signal.aborted);
+  t.mock.timers.tick(10000);
+  assert.equal(calls.length, 3);
 });

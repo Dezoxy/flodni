@@ -1,3 +1,5 @@
+import { watchVisible } from './app.mjs';
+
 export const view = {
   id: 'live-network', title: 'Live network', group: 'Monitor', icon: 'live-network', render,
 };
@@ -27,8 +29,9 @@ function playerLabels(core) {
   return [...labels];
 }
 
-export function snapshot(core) {
-  const age = count(core?.swarm?.age_seconds);
+export function snapshot(core, elapsedMs = 0) {
+  const reported = count(core?.swarm?.age_seconds);
+  const age = reported === null ? null : reported + Math.floor(elapsedMs / 1000);
   const stale = age !== null && age > lastFreshSecond;
   const swarm = age === null || stale ? null : core.swarm;
   const rate = count(swarm?.rate_bps);
@@ -37,6 +40,7 @@ export function snapshot(core) {
   const usenet = news && (news.degraded === true ? 'Degraded' :
     news.ready === true ? 'Ready' : 'Not ready');
   return {
+    expiresInMs: swarm ? (lastFreshSecond + 1 - reported) * 1000 - elapsedMs : 0,
     age, stale, rate, usenet, players: playerLabels(core),
     speed: rate ? Math.min(5, Math.max(1, Math.floor(Math.log10(rate)) - 2)) : 0,
     active: count(swarm?.active), peers: count(swarm?.peers), seeders: count(swarm?.seeders),
@@ -71,6 +75,7 @@ export function peerPaths(peers) {
 }
 
 async function readCore(signal, request) {
+  const started = Date.now();
   try {
     const response = await request('/api/core', {
       mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
@@ -79,7 +84,7 @@ async function readCore(signal, request) {
     if (response.status === 401) return { ...snapshot(), error: 'Sign in again to check Core.' };
     if (!response.ok) return { ...snapshot(), error: 'Core unavailable. Check the connection.' };
     const core = await response.json();
-    const data = snapshot(core);
+    const data = snapshot(core, Math.max(0, Date.now() - started));
     if ([data.used, data.activeBytes, data.budget, data.entries, data.sessions].every(n => n !== null)) {
       return data;
     }
@@ -91,43 +96,24 @@ async function readCore(signal, request) {
 
 // The shell awaits only the first visible check. Later polls update in place.
 export function watchNetwork(signal, receive, visibility = document, request = fetch) {
-  let interval, expiry, pending;
   let hasResult = false;
-  async function poll() {
-    if (pending || signal.aborted || visibility.hidden) return;
-    const controller = new AbortController();
-    pending = controller;
-    const data = await readCore(controller.signal, request);
-    if (controller.signal.aborted) return;
-    pending = null;
-    clearTimeout(expiry);
-    if (data.age !== null && !data.stale) {
-      expiry = setTimeout(() => {
-        receive({ ...data, stale: true, speed: 0, rate: null, peers: null, seeders: null, active: null });
-      }, (lastFreshSecond + 1 - data.age) * 1000);
-    }
-    hasResult = true;
-    return receive(data);
-  }
-  function stop() {
-    clearInterval(interval);
-    clearTimeout(expiry);
-    pending?.abort();
-    pending = null;
-  }
-  function resume() {
-    stop();
-    if (hasResult) {
+  return watchVisible(signal, visibility, {
+    read: child => readCore(child, request),
+    pause() {
+      if (hasResult) receive({ ...snapshot(), checking: true });
       hasResult = false;
-      receive({ ...snapshot(), checking: true });
-    }
-    if (signal.aborted || visibility.hidden) return 'Live network paused while hidden.';
-    interval = setInterval(poll, 15000);
-    return poll();
-  }
-  signal.addEventListener('abort', stop, { once: true });
-  visibility.addEventListener('visibilitychange', resume, { signal });
-  return resume();
+      return 'Live network paused while hidden.';
+    },
+    receive(data, expire) {
+      if (data.age !== null && !data.stale) {
+        expire(() => {
+          receive({ ...data, stale: true, speed: 0, rate: null, peers: null, seeders: null, active: null });
+        }, data.expiresInMs);
+      }
+      hasResult = true;
+      return receive(data);
+    },
+  });
 }
 
 function el(tag, className = '', text = '') {
@@ -251,7 +237,7 @@ function render(container, { signal }) {
       data.rate === null ? 'Swarm unavailable' : '↓ ' + formatRate(data.rate));
     summary.textContent = data.rate === null ? status : [
       status, 'Torrents ' + number(data.active), 'Peers ' + number(data.peers),
-      'Seeders ' + number(data.seeders),
+      'Seeders ' + number(data.seeders), 'Swarm age at refresh · ' + data.age + ' s',
     ].join(' · ');
     summary.classList.toggle('net-warning', Boolean(data.error || data.stale));
     values = readings(data);

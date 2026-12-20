@@ -1,3 +1,5 @@
+import { watchVisible } from './app.mjs';
+
 export const view = { id: 'usenet', title: 'Usenet', group: 'Monitor', icon: 'usenet', render };
 
 const count = n => Number.isSafeInteger(n) && n >= 0;
@@ -87,14 +89,13 @@ export function trend(snapshot, length) {
   return { days, totals };
 }
 
-export async function loadUsenet(signal, request = fetch) {
-  if (signal.aborted) return;
-  async function read(path, name, parse) {
+export async function watchUsenet(signal, receiveCore, receiveBridge, visibility = document, request = fetch) {
+  async function read(child, path, name, parse) {
     const unavailable = { error: name + ' unavailable. Check the connection and refresh.' };
     try {
       const response = await request(path, {
         mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+        signal: AbortSignal.any([child, AbortSignal.timeout(8000)]),
       });
       if (response.status === 401) return { error: 'Reload and sign in as viewer.' };
       if (response.status === 403) return { error: 'Access denied. Check the proxy settings.' };
@@ -107,7 +108,16 @@ export async function loadUsenet(signal, request = fetch) {
     }
   }
   const [core, bridge] = await Promise.all([
-    read('/api/core', 'Core', usenetSnapshot), read('/api/bridge', 'Bridge', historySnapshot),
+    watchVisible(signal, visibility, {
+      read: child => read(child, '/api/core', 'Core', usenetSnapshot),
+      pause: () => receiveCore(null),
+      receive: receiveCore,
+    }),
+    watchVisible(signal, visibility, {
+      read: child => read(child, '/api/bridge', 'Bridge', historySnapshot),
+      receive: receiveBridge,
+      once: true,
+    }),
   ]);
   if (!signal.aborted) return { core, bridge };
 }
@@ -306,26 +316,48 @@ function historyPanel(snapshot) {
   }
   section.firstChild.append(periods);
   section.append(measures, announcement, output, el('p', 'un-note',
-    'Bridge totals include today so far in UTC. Checks can be off and records can have gaps. ' +
+    'Bridge history updates on manual refresh. Totals include the partial UTC day at that check. ' +
+    'Checks can be off and records can have gaps. ' +
     'One job may have several history rows. Rejection reasons are unavailable by day.'));
   update();
   return section;
 }
 
 async function render(container, { signal }) {
-  container.replaceChildren(el('p', 'muted', 'Checking Core and Bridge…'));
-  const result = await loadUsenet(signal);
-  if (signal.aborted) return;
-  const { core, bridge } = result;
-  if (core.error) container.replaceChildren(el('p', 'panel un-note', core.error));
-  else {
-    container.replaceChildren(localPanel(core));
-    if (core.enabled) {
-      container.append(storage(core), el('p', 'un-scope',
-        'Cache and warmup event counts cover the current Core process.'));
+  const local = el('div', 'view');
+  const history = el('p', 'muted', 'Checking Bridge…');
+  local.append(el('p', 'muted', 'Checking Core…'));
+  container.replaceChildren(local, history);
+
+  let expanded = false;
+  function showCore(core) {
+    const details = local.querySelector('.un-extra');
+    if (details) expanded = details.open;
+    const focused = details?.contains(document.activeElement);
+    if (!core) {
+      local.replaceChildren(el('p', 'muted', 'Checking Core…'));
+      return 'Usenet paused while hidden.';
     }
+    if (core.error) {
+      local.replaceChildren(el('p', 'panel un-note', core.error));
+      return core.error;
+    }
+    local.replaceChildren(localPanel(core));
+    if (core.enabled) {
+      local.append(storage(core), el('p', 'un-scope',
+        'Cache and warmup event counts cover the current Core process.'));
+      const next = local.querySelector('.un-extra');
+      if (next) {
+        next.open = expanded;
+        if (focused) next.querySelector('summary').focus({ preventScroll: true });
+      }
+    }
+    return 'Local Usenet status. ' + state(core)[0] + '.';
   }
-  container.append(historyPanel(bridge));
-  return [core.error || 'Local Usenet status. ' + state(core)[0] + '.',
-    bridge.error || 'Bridge history refreshed.'].join(' ');
+  function showBridge(bridge) {
+    history.replaceWith(historyPanel(bridge));
+    return bridge.error || 'Bridge history refreshed.';
+  }
+  const result = await watchUsenet(signal, showCore, showBridge);
+  if (result) return [result.core, result.bridge].filter(Boolean).join(' ');
 }

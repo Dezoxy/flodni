@@ -59,7 +59,7 @@ for (const watch of [watchPlayback, watchNetwork]) {
     const labeled = () => JSON.stringify(latest).includes(session.player_label);
     assert.ok(labeled());
     for (const expected of [false, true, false, true]) {
-      t.mock.timers.tick(15000);
+      t.mock.timers.tick(2000);
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(labeled(), expected);
     }

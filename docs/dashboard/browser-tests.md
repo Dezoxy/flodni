@@ -13,8 +13,14 @@ Each view starts in a fresh browser context. The suite checks the exact
 assets, API calls and upstream requests for each view. Filters, paging,
 theme changes and date selections must use the loaded data.
 
+For views that poll Core, the browser clock pauses before navigation.
+After checking interactions, the suite advances the clock two seconds
+and expects one new Core request and no Bridge request. It also checks
+that Usenet keeps the warmup counters open, keyboard focus in place and
+the selected chart period unchanged.
+
 - `/` opens Overview by default. It counts open and confirmed sessions
-  from a single Core request.
+  from the initial Core response.
 - `#live-network` shows Core peer counts.
 - `#playback` filters confirmed and unconfirmed sessions. It checks stall
   and seek counts, pump position and frontier. Missing offsets have no
