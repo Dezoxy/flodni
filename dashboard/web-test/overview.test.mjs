@@ -112,3 +112,14 @@ test('expiry between polls clears old swarm figures and abort stops the timer', 
   t.mock.timers.tick(30000);
   assert.equal(values.length, 2);
 });
+
+test('unsafe session labels are hidden without losing the observation', () => {
+  const titleOf = title => summary({ ...core, sessions: [{ ...row, title }] }).rows[0].title;
+  for (const value of ['/private/sample.mkv', 'https://example.invalid/', 'Episode DEADBEEF',
+    'Show token', '127 0 0 1', 'é'.repeat(81), '', null]) {
+    assert.equal(titleOf(value), 'Hidden title');
+  }
+  for (const name of ['River’s Edge S02E03', "River's Edge (2024)", 'é'.repeat(80)]) {
+    assert.equal(titleOf(name), name);
+  }
+});

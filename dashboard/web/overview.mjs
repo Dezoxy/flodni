@@ -5,12 +5,21 @@ const optional = n => n === null || count(n);
 const number = n => n == null ? '—' : n.toLocaleString();
 const now = () => Math.floor(Date.now() / 1000);
 
+function safeTitle(value) {
+  if (typeof value !== 'string' || !value.trim() || new TextEncoder().encode(value).length > 160 ||
+      !/^[\p{L}0-9 ()+'’-]+$/u.test(value) ||
+      /[a-z0-9]{24}|[a-f0-9]{8}|\d{1,3}(?:[ -]+\d{1,3}){3}/i.test(value) ||
+      /\b(?:https?|udp|magnet|tracker|announce|password|passkey|secret|token|api[ -]*key|bearer|tmdb|imdb|tvdb|tt\d{7,})\b/i.test(value)) {
+    return 'Hidden title';
+  }
+  return value;
+}
+
 function session(row) {
-  if (typeof row?.title !== 'string' || !row.title.trim() || row.title.length > 160 ||
-      !['torrent', 'usenet', 'unknown'].includes(row.source) || typeof row.confirmed !== 'boolean' ||
+  if (!['torrent', 'usenet', 'unknown'].includes(row?.source) || typeof row.confirmed !== 'boolean' ||
       !count(row.size_bytes) || ![row.first_byte_ms, row.player_offset, row.ahead_bytes].every(optional)) return null;
   const { title, confirmed, source, first_byte_ms, player_offset, ahead_bytes, size_bytes } = row;
-  return { title, confirmed, source, first_byte_ms, player_offset, ahead_bytes, size_bytes };
+  return { title: safeTitle(title), confirmed, source, first_byte_ms, player_offset, ahead_bytes, size_bytes };
 }
 
 export function summary(core, elapsed = 0) {
