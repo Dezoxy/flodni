@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Flodni Dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.mjs"></script>
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <aside id="sidebar" aria-label="Dashboard">
+    <div class="brand">
+      <button id="close" type="button" aria-label="Close navigation">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18M3 12h18M3 20h18"/></svg>
+      </button>
+      <div>flodni<span>Dashboard</span></div>
+    </div>
+    <nav id="views" aria-label="Views"></nav>
+    <footer>
+      <p class="state" id="connection" hidden></p>
+      <fieldset aria-label="Appearance">
+        <label><input type="radio" name="theme" value="light"><span>Light</span></label>
+        <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
+        <label><input type="radio" name="theme" value="auto" checked><span>Auto</span></label>
+      </fieldset>
+    </footer>
+  </aside>
+  <dialog id="drawer" aria-label="Navigation"></dialog>
+  <div id="workspace">
+    <header class="toolbar">
+      <button id="open" type="button" aria-label="Open navigation" aria-controls="sidebar">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18M3 12h18M3 20h18"/></svg>
+      </button>
+      <h1><span id="group"></span><span id="title"></span></h1>
+      <span class="update" id="update">Manual refresh</span>
+      <search>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+        <input type="search" id="find" aria-label="Find a view" placeholder="Find a view…"
+               autocomplete="off" spellcheck="false" aria-controls="results">
+        <nav id="results" aria-label="Matching views" hidden></nav>
+      </search>
+      <button id="refresh" type="button" aria-label="Refresh view" title="Refresh view">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 5a8 8 0 1 0 4 9M12 2l4 3-4 3"/></svg>
+      </button>
+      <span class="viewer" title="Viewer · read-only" aria-label="Viewer, read-only" role="img">V</span>
+    </header>
+    <p id="announcement" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></p>
+    <main id="content" tabindex="-1">
+      <noscript>Enable JavaScript to view service health.</noscript>
+    </main>
+  </div>
+</body>
+</html>
