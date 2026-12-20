@@ -2,10 +2,13 @@
 
 **Implemented in source.** Open `/#usenet` in the
 [Dashboard](interface.md). The
-[Usenet module](../../dashboard/web/usenet.mjs) makes one same-origin
-request each to `GET /api/core` and `GET /api/bridge` on entry and
-manual refresh. Both have eight-second timeouts. Either source can work
-alone. Changing the chart uses the existing response.
+[Usenet module](../../dashboard/web/usenet.mjs) requests `GET /api/core`
+and `GET /api/bridge` on entry and manual refresh. Core alone repeats
+every two seconds while visible. The requests run independently and
+time out after eight seconds. Hiding the tab cancels pending requests.
+Returning checks Core and retries an interrupted Bridge request. A
+completed Bridge response stays until manual refresh or leaving the view.
+Core updates preserve the selected chart and expanded warmup counters.
 
 ## Reading Core
 

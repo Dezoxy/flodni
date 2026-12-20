@@ -183,6 +183,14 @@ async function visit(browser, lab, id) {
       errors.push('browser console error');
     });
 
+    const polling = ['overview', 'live-network', 'playback', 'cache', 'usenet'].includes(id);
+    // Keep timed requests out of the interaction checks, including navigation
+    // from Imports to Live network. Advance the clock explicitly below.
+    if (polling || id === 'imports') {
+      const now = Date.now();
+      await page.clock.install({ time: now });
+      await page.clock.pauseAt(now + 1000);
+    }
     await page.goto(lab.origin + (id === 'overview' ? '/' : '/#' + id));
     await loaded(page, id);
     lab.expect(routes[id].api, [...shell, ...assets(id)]);
@@ -200,6 +208,25 @@ async function visit(browser, lab, id) {
     lab.expect([]);
     await routes[id].check?.(page, lab);
     lab.expect([]);
+    if (polling) {
+      let warmup;
+      if (id === 'usenet') {
+        warmup = await page.locator('.un-extra').elementHandle();
+        await page.locator('.un-extra summary').press('Enter');
+      }
+      await page.clock.runFor(1999);
+      lab.expect([]);
+      await Promise.all([
+        page.waitForResponse(lab.origin + '/api/core'),
+        page.clock.runFor(1),
+      ]);
+      lab.expect(['core']);
+      if (id === 'usenet') {
+        await warmup.waitForElementState('hidden');
+        await page.locator('.un-extra[open] summary:focus').waitFor();
+        assert.equal(await page.locator('.un-measures [value=rejected] strong').innerText(), '2');
+      }
+    }
     assert.ok(lab.safe(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))));
   } finally {
     await context.close();

@@ -33,16 +33,18 @@ continue. The view respects the system preference for reduced motion.
 
 ## Sampling and failure handling
 
-On entry and every 15 seconds while visible the view requests
+On entry and every two seconds while visible the view requests
 `GET /api/core` on the same origin. It refuses redirects and sets an
 eight-second timeout. Hiding the page cancels pending work. Returning
 starts a fresh check. Leaving the view aborts requests and clears timers.
 
-A null swarm or a sample older than 45 whole seconds stops motion and
-clears the swarm figures. Memory and sessions remain available from the
-same Core response. A failed request clears all measurements. The next
-successful check restores them. Raw responses and exception messages
-never appear in the graph.
+Core normally samples the swarm every 15 seconds. The age at refresh
+includes time spent waiting for the response. A null swarm or a sample
+older than 45 whole seconds stops motion and clears the swarm figures.
+Memory and sessions remain available from the same Core response. A
+failed request clears all measurements. The next successful check
+restores them. Raw responses and exception messages never appear in
+the graph.
 
 From the repository root, run
 `node --test dashboard/web-test/live-network.test.mjs`.

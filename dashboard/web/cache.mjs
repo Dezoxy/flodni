@@ -1,3 +1,5 @@
+import { watchVisible } from './app.mjs';
+
 export const view = { id: 'cache', title: 'Cache', group: 'Monitor', icon: 'cache', render };
 
 const count = n => Number.isSafeInteger(n) && n >= 0;
@@ -170,10 +172,24 @@ function volumePanel(v) {
   return volume;
 }
 
-async function render(container, { signal }) {
+export function watchCache(signal, receive, visibility = document, request = fetch) {
+  return watchVisible(signal, visibility, {
+    read: child => loadCache(child, request),
+    pause: () => receive(null),
+    receive,
+  });
+}
+
+function render(container, { signal }) {
   container.replaceChildren(el('p', 'muted', 'Checking Core…'));
-  const data = await loadCache(signal);
-  if (signal.aborted) return;
+  return watchCache(signal, data => display(container, data));
+}
+
+function display(container, data) {
+  if (!data) {
+    container.replaceChildren(el('p', 'muted', 'Checking Core…'));
+    return 'Cache paused while hidden.';
+  }
   if (data.error) {
     container.replaceChildren(el('p', 'panel issue', data.error));
     return data.error;

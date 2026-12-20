@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { view, usenetSnapshot, historySnapshot, trend, loadUsenet } from '../web/usenet.mjs';
+import { view, usenetSnapshot, historySnapshot, trend, watchUsenet } from '../web/usenet.mjs';
 
 const catalog = { usage_known: false, used_bytes: null, limit_bytes: 4096,
   releases: 1, locked: 1, invalid: 0, unloaded: 2, remnants: 0 };
@@ -86,6 +86,13 @@ test('only healthy empty history means no observations', () => {
   }
 });
 
+async function loadUsenet(signal, request) {
+  const c = new AbortController();
+  try {
+    return await watchUsenet(AbortSignal.any([signal, c.signal]), data => data, data => data, new EventTarget(), request);
+  } finally { c.abort(); }
+}
+
 test('one bounded request per source, independent failures and private results', async () => {
   const calls = [];
   const c = new AbortController();
@@ -131,4 +138,87 @@ test('cancellation discards delayed results and skips new requests', async () =>
   assert.equal(await loadUsenet(c.signal, request), undefined);
   assert.equal(await loadUsenet(c.signal, request), undefined);
   assert.equal(calls, 2);
+});
+
+test('a delayed Bridge never blocks Core polls and completed history stays manual', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const c = new AbortController();
+  t.after(() => c.abort());
+  const page = new EventTarget();
+  function hide(hidden) {
+    page.hidden = hidden;
+    page.dispatchEvent(new Event('visibilitychange'));
+  }
+  const calls = [], local = [], reports = [];
+  const request = (url, opts) => new Promise(resolve => calls.push({ url, opts, resolve }));
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  hide(true);
+  await watchUsenet(c.signal, data => local.push(data), data => reports.push(data), page, request);
+  t.mock.timers.tick(10000);
+  assert.equal(calls.length, 0);
+  hide(false);
+  assert.deepEqual(calls.map(c => c.url), ['/api/core', '/api/bridge']);
+  hide(true);
+  assert.ok(calls.every(c => c.opts.signal.aborted));
+  calls[0].resolve(Response.json({ usenet }));
+  calls[1].resolve(Response.json({ history }));
+  await flush();
+  assert.ok(!local.at(-1));
+  assert.equal(reports.length, 0);
+  hide(false);
+  calls[2].resolve(Response.json({ usenet }));
+  await flush();
+  assert.deepEqual(local.at(-1), usenet);
+  t.mock.timers.tick(1999);
+  assert.equal(calls.length, 4);
+  t.mock.timers.tick(1);
+  assert.equal(calls[4].url, '/api/core');
+  calls[3].resolve(Response.json({ history }));
+  await flush();
+  assert.equal(reports.length, 1);
+  t.mock.timers.tick(10000);
+  assert.equal(calls.length, 5);
+  hide(true);
+  assert.ok(calls[4].opts.signal.aborted);
+  hide(false);
+  assert.deepEqual(calls.slice(5).map(c => c.url), ['/api/core']);
+  c.abort();
+  assert.ok(calls[5].opts.signal.aborted);
+  hide(true);
+  hide(false);
+  t.mock.timers.tick(10000);
+  assert.equal(calls.length, 6);
+});
+
+test('the initial announcement uses the latest Core panel when Bridge finishes', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  for (const hide of [false, true]) {
+    const c = new AbortController();
+    t.after(() => c.abort());
+    const page = new EventTarget();
+    const calls = [], displayed = [];
+    const request = (url, opts) => new Promise(resolve => calls.push({ url, opts, resolve }));
+    const result = watchUsenet(c.signal, data => {
+      const message = !data ? 'Paused' : data.error || 'Ready';
+      displayed.push(message);
+      return message;
+    }, () => 'History refreshed', page, request);
+    calls[0].resolve(Response.json({ usenet }));
+    await flush();
+    t.mock.timers.tick(2000);
+    calls[2].resolve(new Response(null, { status: 502 }));
+    await flush();
+    assert.equal(displayed[0], 'Ready');
+    assert.match(displayed[1], /Core unavailable/);
+    if (hide) {
+      page.hidden = true;
+      page.dispatchEvent(new Event('visibilitychange'));
+      assert.ok(calls[1].opts.signal.aborted);
+      assert.equal(displayed.at(-1), 'Paused');
+    }
+    calls[1].resolve(Response.json({ history }));
+    assert.deepEqual(await result, { core: displayed.at(-1), bridge: hide ? undefined : 'History refreshed' });
+    c.abort();
+  }
 });

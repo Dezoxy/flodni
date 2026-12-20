@@ -1,3 +1,5 @@
+import { watchVisible } from './app.mjs';
+
 export const view = { id: 'overview', title: 'Overview', group: 'Monitor', icon: 'overview', render };
 
 const count = n => Number.isSafeInteger(n) && n >= 0;
@@ -42,9 +44,12 @@ export function summary(core, elapsed = 0) {
     if (!core.swarm) return null;
     const { active, peers, seeders, rate_bps: rate, age_seconds } = core.swarm;
     if (![active, peers, rate, age_seconds].every(count) || !optional(seeders)) return null;
-    const age = age_seconds + elapsed;
+    const age = age_seconds + Math.floor(elapsed);
     stale = age > 45;
-    if (!stale) swarm = { active, peers, seeders, rate, age, sampledAt: core.uptime_seconds - age_seconds };
+    if (!stale) {
+      const expiresInMs = (46 - age_seconds) * 1000 - Math.round(elapsed * 1000);
+      swarm = { active, peers, seeders, rate, age, expiresInMs, sampledAt: core.uptime_seconds - age_seconds };
+    }
   }
   return { version: core.version, uptime: core.uptime_seconds, used, active, budget, entries,
     total: core.open_sessions, rows, swarm, stale };
@@ -103,7 +108,7 @@ function duration(seconds) {
 }
 
 async function read(signal, request) {
-  const started = now();
+  const started = Date.now();
   try {
     const response = await request('/api/core', {
       mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
@@ -114,7 +119,7 @@ async function read(signal, request) {
     if (response.status === 403) return [null, 'Access denied. Check the proxy settings.'];
     if (response.ok) {
       const core = await response.json();
-      const data = summary(core, Math.max(0, now() - started));
+      const data = summary(core, Math.max(0, Date.now() - started) / 1000);
       if (data) return [data];
       return [null, 'Invalid Core response. Check the Dashboard version.'];
     }
@@ -125,36 +130,16 @@ async function read(signal, request) {
 }
 
 export function watch(signal, receive, visibility = document, request = fetch) {
-  let interval, expiry, pending;
-  async function poll() {
-    if (pending || signal.aborted || visibility.hidden) return;
-    const controller = new AbortController();
-    pending = controller;
-    const [data, error] = await read(controller.signal, request);
-    if (controller.signal.aborted) return;
-    pending = null;
-    clearTimeout(expiry);
-    if (data?.swarm) {
-      expiry = setTimeout(() => receive({ ...data, stale: true, swarm: null }), (46 - data.swarm.age) * 1000);
-    }
-    return receive(data, error);
-  }
-  function stop() {
-    clearInterval(interval);
-    clearTimeout(expiry);
-    pending?.abort();
-    pending = null;
-  }
-  function resume() {
-    stop();
-    if (signal.aborted) return;
-    if (visibility.hidden) return receive(null, 'Overview paused while hidden.');
-    interval = setInterval(poll, 15000);
-    return poll();
-  }
-  signal.addEventListener('abort', stop, { once: true });
-  visibility.addEventListener('visibilitychange', resume, { signal });
-  return resume();
+  return watchVisible(signal, visibility, {
+    read: child => read(child, request),
+    pause: () => receive(null, 'Overview paused while hidden.'),
+    receive([data, error], expire) {
+      if (data?.swarm) {
+        expire(() => receive({ ...data, stale: true, swarm: null }), data.swarm.expiresInMs);
+      }
+      return receive(data, error);
+    },
+  });
 }
 
 function el(tag, cls = '', text = '') {
@@ -224,7 +209,7 @@ function download(body, data) {
   const [value, unit] = rateLabel(data?.swarm?.rate).split(' ');
   headline.append(el('strong', '', value), el('span', 'muted', unit));
   const note = data?.stale ? 'Stale sample' : !data?.swarm ? 'No sample' :
-    runs.flat().length === 1 ? 'First sample' : 'Every 15 s';
+    'Swarm age at refresh · ' + data.swarm.age + ' s';
   const foot = el('div', 'ov-between');
   foot.append(el('span', 'muted', 'Useful torrent data · This tab'), el('span', data?.stale ? 'ov-alert' : '', note));
   body.replaceChildren(headline, chart(runs, time), foot);

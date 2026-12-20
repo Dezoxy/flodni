@@ -1,3 +1,5 @@
+import { watchVisible } from './app.mjs';
+
 export const view = {
   id: 'playback', title: 'Playback', group: 'Monitor', icon: 'playback', render,
 };
@@ -121,40 +123,23 @@ async function readPlayback(signal, request) {
 }
 
 export function watchPlayback(signal, receive, visibility = document, request = fetch) {
-  let interval, expiry, pending;
-  async function poll() {
-    if (pending || signal.aborted || visibility.hidden) return;
-    const controller = new AbortController();
-    pending = controller;
-    const data = await readPlayback(controller.signal, request);
-    if (controller.signal.aborted) return;
-    pending = null;
-    clearTimeout(expiry);
-    if (data.fresh) {
-      expiry = setTimeout(() => {
-        const rows = data.rows.map(row => ({ ...row, peers: null, seeders: null, rate_bps: null }));
-        receive({ ...data, rows, fresh: false, expiresInMs: 0 });
-      }, data.expiresInMs);
-    }
-    return receive(data);
-  }
-  function stop() {
-    clearInterval(interval);
-    clearTimeout(expiry);
-    pending?.abort();
-    pending = null;
-  }
-  function resume() {
-    stop();
-    if (signal.aborted) return;
-    receive(message('loading'));
-    if (visibility.hidden) return 'Playback paused while hidden.';
-    interval = setInterval(poll, 15000);
-    return poll();
-  }
-  signal.addEventListener('abort', stop, { once: true });
-  visibility.addEventListener('visibilitychange', resume, { signal });
-  return resume();
+  receive(message('loading'));
+  return watchVisible(signal, visibility, {
+    read: child => readPlayback(child, request),
+    pause() {
+      receive(message('loading'));
+      return 'Playback paused while hidden.';
+    },
+    receive(data, expire) {
+      if (data.fresh) {
+        expire(() => {
+          const rows = data.rows.map(row => ({ ...row, peers: null, seeders: null, rate_bps: null }));
+          receive({ ...data, rows, fresh: false, expiresInMs: 0 });
+        }, data.expiresInMs);
+      }
+      return receive(data);
+    },
+  });
 }
 
 function el(tag, className = '', text = '') {

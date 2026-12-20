@@ -108,7 +108,8 @@ token. The other source remains available independently.
 
 The [shell](../docs/dashboard/interface.md) loads view assets on demand.
 Opening `/` selects [Overview](../docs/dashboard/overview.md). Overview,
-Live network and Playback poll Core every 15 seconds while visible.
+Live network, Playback, Cache and Usenet poll Core every two seconds
+while visible. Bridge history in Usenet refreshes on demand.
 Navigation fragments stay in the browser. Serve all asset paths through
 the same authenticated HTTPS origin. There is no fallback page for
 unrecognized paths.

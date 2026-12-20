@@ -121,7 +121,7 @@ test('polling cancels on hide and exit, ignoring late responses and clearing pri
   calls[0].resolve(Response.json(core));
   await flush();
   assert.equal(seen.at(-1).total, 3);
-  tick(14999);
+  tick(1999);
   assert.equal(calls.length, 1);
   tick(1);
   assert.equal(calls.length, 2);
@@ -153,7 +153,7 @@ test('rates expire between polls, request errors expose no provider data and che
   assert.equal(seen.at(-1).rows[0].peers,null);
   assert.equal(seen.at(-1).rows[0].reads,4);
   for (const state of ['unconfigured','login','unavailable','invalid','ready']) {
-    tick(15000);
+    tick(2000);
     await flush();
     assert.equal(seen.at(-1).state,state);
     assert.doesNotMatch(JSON.stringify(seen.at(-1)),/private/);

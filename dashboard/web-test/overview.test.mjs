@@ -155,3 +155,43 @@ test('a missed Core interval leaves a gap even when request delay masks it', () 
   assert.equal(observe(update, 140, 140, 44, 2).flat().length, 2);
   assert.equal(observe(update, 145, 145, 0).length, 3);
 });
+
+test('two-second Core checks skip busy ticks and preserve one point per swarm sample', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
+  const c = new AbortController();
+  t.after(() => c.abort());
+  const calls = [];
+  const update = timeline();
+  let points;
+  const first = watch(c.signal, data => {
+    points = update(Date.now() / 1000, data.swarm, data.uptime).flat();
+  }, new EventTarget(), () => new Promise(resolve => calls.push(resolve)));
+  t.mock.timers.tick(4000);
+  assert.equal(calls.length, 1);
+  calls[0](Response.json({ ...core, swarm: { ...core.swarm, age_seconds: 0 } }));
+  await first;
+  t.mock.timers.tick(1999);
+  assert.equal(calls.length, 1);
+  t.mock.timers.tick(1);
+  assert.equal(calls.length, 2);
+  calls[1](Response.json({ ...core, uptime_seconds: 90006, swarm: { ...core.swarm, age_seconds: 6 } }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(points.length, 1);
+});
+
+test('Overview subtracts partial seconds in transit from the swarm lifetime', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
+  const c = new AbortController();
+  t.after(() => c.abort());
+  const seen = [];
+  await watch(c.signal, data => seen.push(data), new EventTarget(), async () => {
+    t.mock.timers.tick(250);
+    return Response.json({ ...core, swarm: { ...core.swarm, age_seconds: 45 } });
+  });
+  assert.equal(seen[0].swarm.age, 45);
+  t.mock.timers.tick(749);
+  assert.equal(seen.at(-1).stale, false);
+  t.mock.timers.tick(1);
+  assert.equal(seen.at(-1).stale, true);
+  assert.equal(seen.at(-1).swarm, null);
+});

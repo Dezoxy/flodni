@@ -8,19 +8,20 @@ open sessions or [Service health](interface.md#reading-a-failed-check)
 to check each configured service.
 
 Overview requests the [Core summary](core.md) through `GET /api/core` on
-entry, on manual refresh and every 15 seconds while visible. Changing
+entry, on manual refresh and every two seconds while visible. Changing
 views or hiding the tab stops requests. **Reachable** means Dashboard
 returned a valid summary. It says nothing about a particular media file.
 
 - **Download speed** converts useful torrent bytes per second to decimal
   bits per second. The chart keeps up to five minutes of rate observations
   in this tab. Reloading clears them. The first sample appears as a dot.
-  The chart identifies samples by subtracting the reported sample age
-  from Core uptime, allowing one second for rounding. A slower response
-  cannot create another point. Missing observations and a drop in uptime
-  break the line. An age over 45 seconds, including the time spent waiting
-  for the response, clears the current rate and torrent counts. A dash
-  means unavailable.
+  The swarm age at refresh reflects Core's separate sampling cycle,
+  normally 15 seconds. The chart identifies samples by subtracting the
+  reported sample age from Core uptime, allowing one second for rounding.
+  A slower response cannot create another point. Missing observations and
+  a drop in uptime break the line. An age over 45 seconds, including time
+  spent waiting for the response, clears the current rate and torrent
+  counts. A dash means unavailable.
 - **Torrents** counts open torrents and their peer connections. A peer can
   appear on multiple torrents. Core can report an unknown seeder total.
 - **RAM buffer** shows cached payload against the budget. The dark segment
