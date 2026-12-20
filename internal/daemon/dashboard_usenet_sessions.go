@@ -112,7 +112,7 @@ func openUsenetSessions(limit int) (total int, views []usenetSessionView) {
 
 // Keep the existing torrent selection and fill any remaining slots. A
 // catalog filename is untrusted display text even if it looks like a stub.
-func dashboardUsenetPlayback(visible bool, rows []dashboardSession) (int, []dashboardSession) {
+func dashboardUsenetPlayback(visible bool, rows []dashboardSession, plex dashboardPlexMatches) (int, []dashboardSession) {
 	limit := 0
 	if visible {
 		limit = dashboardSessionLimit - len(rows)
@@ -131,6 +131,7 @@ func dashboardUsenetPlayback(visible bool, rows []dashboardSession) (int, []dash
 			LastReadOffset:    v.LastReadOffset,
 			SessionAgeSeconds: max(int64(now.Sub(time.Unix(0, v.OpenedAt))/time.Second), 0),
 		})
+		plex.apply(dashboardPlexRow{usenetID: v.ID}, &rows[len(rows)-1])
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].SessionAgeSeconds > rows[j].SessionAgeSeconds })
 	return total, rows

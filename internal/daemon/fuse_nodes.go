@@ -793,6 +793,8 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 		wake:             wake,
 		size:             n.vMeta.Size,
 		path:             n.vMeta.Path,
+		openID:           plexHandleSeq.Add(1),
+		openHash:         hashStr,
 		openedAt:         now,
 		lastTime:         now,
 		lastOff:          -1,
@@ -852,6 +854,7 @@ func (n *VirtualMkvNode) openCold(ctx context.Context, hash string, index int) (
 	}
 	h := &MkvHandle{
 		url: m.URL, path: m.Path, size: m.Size, magnet: "magnet:?xt=urn:btih:" + hash, wake: wake,
+		openID: plexHandleSeq.Add(1), openHash: hash,
 		openedAt: now, lastTime: now, lastActivityTime: now, lastOff: -1, usesWarmup: true,
 		cold: newColdScan(stub),
 	}

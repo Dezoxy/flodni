@@ -712,6 +712,12 @@ Setting `FLODNI_DASHBOARD_PLAYER_LABELS=1` on Core can expose a room or
 person's name to **every Core reader with the `read` scope** and every
 viewer of a connected Dashboard. Review those permissions before opting in.
 
+[Plex session polling](docs/dashboard/playback-api.md#optional-plex-sessions)
+is a separate opt-in. Set `FLODNI_DASHBOARD_PLEX_SESSIONS=1` and restart
+Core to share matched playback times, client type and screened media
+titles with the same readers. Core reuses its configured Plex URL and
+token. The player name still needs the separate label setting.
+
 #### One token per caller
 
 Give each caller the scopes it needs and nothing more; no caller needs `admin`
