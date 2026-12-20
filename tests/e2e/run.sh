@@ -1809,6 +1809,20 @@ budget_not_failure() {
   echo "ok ($v): not a failure: every failed_reads 0, short-read failed $n (was $fail0), health clean" >&2
 }
 
+# Take both counters from one scrape. A missing baseline must not become zero.
+# Accept only one decimal sample per counter, small enough for signed arithmetic.
+budget_scan_counts() {
+  awk -v b=flodni_unconfirmed_read_bytes_total -v r=flodni_unconfirmed_read_refused_reads_total '
+    $1 == b || $1 == r {
+      if (NF != 2 || $2 !~ /^(0|[1-9][0-9]*)$/ || length($2) > 18 || ($1 in seen)) bad = 1
+      seen[$1] = $2
+    }
+    END {
+      if (bad || !(b in seen) || !(r in seen)) exit 1
+      print seen[b], seen[r]
+    }' <<<"$(prom_body)"
+}
+
 # run_budget_refusal: the opt-in refusal (refuse_unconfirmed_reads, margin 16 MiB,
 # windows 4 MiB head and 4 MiB tail) against the real mount and engine. See the header.
 run_budget_refusal() {
@@ -2085,14 +2099,34 @@ run_budget_refusal() {
     fi
   done
   sleep 2
-  scan_dd "$path" $((64 * mib))
-  echo "SCAN ($v): after a play and a stop, dd from 64 MiB: rc=$sd_rc bytes=$sd_bytes ($((sd_bytes / mib)) MiB) in ${sd_secs}s" >&2
-  if [ "$sd_rc" = 0 ] || [ -z "$sd_bytes" ] || [ "$sd_bytes" -lt "$margin" ] || [ "$sd_bytes" -gt "$want_max" ]; then
-    echo "FAIL ($v): after play and stop a new reader must get the margin ($margin) and then be refused: rc=${sd_rc:-none} bytes=${sd_bytes:-none}: $sd_out" >&2
+  # Bracket only this scan, excluding the control and both webhooks. The byte
+  # counter includes FUSE requests served out of order. Starting at 64 MiB adds
+  # no head window, so only ordered dd gets the same 4 MiB + 1 MiB slack as step 3.
+  local fresh_dd_min=$((want_dd_min - head)) refused0 refused1
+  if ! read -r u0 refused0 < <(budget_scan_counts); then
+    echo "FAIL ($v): missing or malformed budget counters before the fresh scan" >&2
     dump_diagnostics
     return 1
   fi
-  echo "ok ($v): 11 fresh margin after stop: refused at once before the play, $sd_bytes bytes (>= $margin) after it, then refused again" >&2
+  scan_dd "$path" $((64 * mib))
+  if ! read -r u1 refused1 < <(budget_scan_counts); then
+    echo "FAIL ($v): missing or malformed budget counters after the fresh scan" >&2
+    dump_diagnostics
+    return 1
+  fi
+  echo "SCAN ($v): after play and stop, dd from 64 MiB: rc=$sd_rc bytes=$sd_bytes in ${sd_secs}s, counted $((u1 - u0)), refusals $refused0 -> $refused1" >&2
+  if [ "$sd_rc" != 1 ] || ! grep -q 'Input/output error' <<<"$sd_out" || [ "$refused1" -le "$refused0" ]; then
+    echo "FAIL ($v): the fresh scan must fail with EIO and increment the refusal counter: $sd_out" >&2
+    dump_diagnostics
+    return 1
+  fi
+  if [ $((u1 - u0)) -lt "$margin" ] || ! [[ $sd_bytes =~ ^[1-9][0-9]{0,8}$ ]] ||
+    [ "$sd_bytes" -lt "$fresh_dd_min" ] || [ "$sd_bytes" -gt "$want_max" ]; then
+    echo "FAIL ($v): want at least $margin counted bytes and $fresh_dd_min to $want_max ordered bytes after play and stop" >&2
+    dump_diagnostics
+    return 1
+  fi
+  echo "ok ($v): 11 fresh margin after stop: refused at once before play, counted $((u1 - u0)) >= $margin after it, dd got $sd_bytes then EIO" >&2
   budget_not_failure "$v" "$hash" "$fail0" || return 1
 
   # 6. The hold is lifted by a late play. The reader is held 5 s after its start (nothing
