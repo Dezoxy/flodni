@@ -3207,17 +3207,26 @@ DASHBOARD_DETAILS.update(
 )
 
 
-def dashboard_title(name, credentials):
+def dashboard_title(job, credentials):
     """Treat release names as untrusted, even after SAB filename cleanup."""
+    name = job.get("name")
     hidden = "Hidden title"
     if not isinstance(name, str) or not 1 <= len(name) <= 160:
         return hidden
     if not re.fullmatch(r"[\w .()+\[\]'-]+", name) or "_" in name:
         return hidden
+    # The torrent stub and SAB folder use 8 and 12 hex characters. Compare
+    # overlapping fragments so multi-episode tags can still contain long hex runs.
+    identifiers = " ".join(
+        job.get(key, "")[:64] for key in ("hash", "nzo_id", "digest")
+    ).lower()
+    fragments = re.findall(r"(?=([0-9a-f]{8}))", name.lower())
     title = " ".join(name.replace(".", " ").split())
     if (
         not title
         or len(title.encode()) > 160
+        or re.search(r"(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", name)
+        or any(fragment in identifiers for fragment in fragments)
         or re.search(r"[a-zA-Z0-9]{24}|[0-9a-fA-F]{16}|\d{9}", name)
         or re.search(r"\d{1,3}(?:\.\d{1,3}){3}", name)
         or re.search(
@@ -3264,7 +3273,7 @@ def dashboard_job(job, torrent, rejection, history, credentials):
     return {
         "app": app,
         "protocol": "torrent" if torrent else "usenet",
-        "title": dashboard_title(job.get("name"), credentials),
+        "title": dashboard_title(job, credentials),
         "stage": stage,
         "outcome": outcome,
         "reason": reason,

@@ -240,6 +240,39 @@ class DashboardChecks(LocalBridgeTest):
                 self.assertEqual(job["reason"], "unknown")
                 self.assertEqual(job["detail"], "")
 
+    def test_display_names_hide_uuids_and_known_job_fragments(self):
+        uid = "abcdefab1234deadbeefabcdefabcdef"
+        digest = "dabc" * 16
+        info_hash = "efab" * 10
+        torrent = self.store.new_job(info_hash, "", "sonarr-cloud")
+        self.store.torrents[info_hash] = torrent
+        news = {
+            "category": "sonarr-usenet",
+            "status": "Queued",
+            "nzo_id": uid,
+            "digest": digest,
+        }
+        self.news.jobs[uid] = news
+        with self.listener():
+            for row, index, fragment in (
+                (torrent, 0, info_hash[:8].upper()),
+                (news, 1, uid[:12].upper()),
+                (news, 1, uid[-8:]),
+                (news, 1, digest[:8]),
+                (news, 1, "abcdefab-1234-dead-beef-abcdefabcdef"),
+                (torrent, 0, "abcd1234-dead-beef-abcd-deadbeefabcd"),
+            ):
+                with self.subTest(index=index, fragment=fragment):
+                    row["name"] = f"Episode.S01E02.[{fragment}]"
+                    self.assertEqual(
+                        self.read()["jobs"][index]["title"], "Hidden title"
+                    )
+            torrent["name"] = news["name"] = "Épisode.S01E02E03E04.1080p"
+            self.assertEqual(
+                [job["title"] for job in self.read()["jobs"]],
+                ["Épisode S01E02E03E04 1080p"] * 2,
+            )
+
     def test_rejections_require_exact_fixed_messages_and_matching_parent(self):
         b = self.bridge
         row = {
