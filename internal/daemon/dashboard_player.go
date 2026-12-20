@@ -39,8 +39,11 @@ func (s *TTFFSession) setPlayer(at time.Time, owner *PlaybackState, name string)
 	}
 	p.at, p.owner, p.name = at, nil, ""
 	if name != "" && owner != nil && s.hash == owner.Hash && dashboardHash.MatchString(s.hash) &&
-		at.UnixNano() >= s.openedAt.Load() && time.Since(at) < dashboardPlayerTTL {
-		p.owner, p.name = owner, name
+		at.UnixNano() >= s.openedAt.Load() && time.Since(at) < dashboardPlayerTTL && owner.mu.TryRLock() {
+		if !at.Before(owner.OpenedAt) {
+			p.owner, p.name = owner, name
+		}
+		owner.mu.RUnlock()
 	}
 }
 
@@ -48,9 +51,33 @@ func (s *TTFFSession) expirePlayer(now time.Time) {
 	p := &s.player
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	s.refreshPlayerLocked(now)
+}
+
+// A cold Open advances PlaybackState.OpenedAt immediately, while the TTFF
+// session may survive unchanged until the first read. Both the sweep and
+// the viewer discard evidence predating that Open. Caller holds player.mu.
+func (s *TTFFSession) refreshPlayerLocked(now time.Time) bool {
+	p := &s.player
+	owner := p.owner
+	if owner == nil {
+		return false
+	}
 	if s.closed.Load() || now.Sub(p.at) >= dashboardPlayerTTL {
 		p.owner, p.name = nil, ""
+		return false
 	}
+	if !owner.mu.TryRLock() {
+		return false
+	}
+	reopened := p.at.Before(owner.OpenedAt)
+	live := owner.IsHealthy && !owner.IsStopped
+	owner.mu.RUnlock()
+	if reopened {
+		p.owner, p.name = nil, ""
+		return false
+	}
+	return live
 }
 
 var privatePlayer = regexp.MustCompile(`(?i)secret|token|password|passkey|bearer|api[ -]*key|^[^\pL]+$`)
@@ -166,18 +193,11 @@ func dashboardPlayerName(v sessionView, owners map[string]*PlaybackState) string
 	p := &s.player
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if s.closed.Load() || time.Since(p.at) >= dashboardPlayerTTL {
-		p.owner, p.name = nil, ""
+	if !s.refreshPlayerLocked(time.Now()) {
 		return ""
 	}
 	// The snapshot can predate a new owner. Never erase newer evidence.
-	owner := p.owner
-	if owner == nil || owner != owners[filepath.Base(v.Path)] || !owner.mu.TryRLock() {
-		return ""
-	}
-	live := owner.IsHealthy && !owner.IsStopped
-	owner.mu.RUnlock()
-	if current, _ := app.playbackRegistry.Load(v.Path); !live || current != owner {
+	if current, _ := app.playbackRegistry.Load(v.Path); p.owner != owners[filepath.Base(v.Path)] || current != p.owner {
 		return ""
 	}
 	return p.name

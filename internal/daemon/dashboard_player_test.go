@@ -346,3 +346,48 @@ func TestDashboardPlayerCurrentOwner(t *testing.T) {
 	replacement.mu.Unlock()
 	checkPlayer(t, "")
 }
+
+func TestDashboardPlayerColdReopen(t *testing.T) {
+	for _, scenario := range []string{"summary", "sweep", "delayed play"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Setenv(playerEnv, "1")
+			resetSessionState(t)
+			node, engine := useColdScan(t, true, 2)
+			oldStates := fileStates
+			fileStates = newFileStateIndex(nil, 90)
+			t.Cleanup(func() { fileStates = oldStates })
+			h := openColdScan(t, node)
+			readColdScan(t, h, 0, 4096)
+			wakes, demand := engine.wakeCount(), engine.demand.Load()
+			event := func(label string) string {
+				return fmt.Sprintf(`{"event":"media.play","Player":{"title":%q},"Metadata":{"librarySectionType":"show",`+
+					`"parentIndex":1,"index":5228,"Media":[{"Part":[{"file":%q}]}]}}`, label, h.path)
+			}
+			reopen := func() { openColdScan(t, node) } // no read on the second handle
+			if scenario == "delayed play" {
+				postPlayerBody(t, &delayedPlayerBody{Reader: strings.NewReader(event("Old TV")), before: reopen}, true)
+			} else {
+				postPlayer(t, event("Old TV"), true)
+				checkPlayer(t, "Old TV")
+				reopen()
+			}
+			v, _ := sessions.Load(h.path)
+			session := v.(*TTFFSession)
+			switch scenario {
+			case "summary":
+				checkPlayer(t, "")
+			case "sweep":
+				session.expirePlayer(time.Now())
+			}
+			if p := &session.player; p.owner != nil || p.name != "" {
+				t.Fatal("retained a label predating the cold reopen")
+			}
+			checkPlayer(t, "")
+			postPlayer(t, event("New TV"), true)
+			checkPlayer(t, "New TV")
+			if engine.wakeCount() != wakes || engine.demand.Load() != demand {
+				t.Fatal("open-only cold handle touched the engine")
+			}
+		})
+	}
+}
