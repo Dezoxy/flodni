@@ -23,7 +23,8 @@
 # POST /torrents, 200 on /echo); the other variants run with auth off.
 # The late-confirm variant (margin 8 MiB, auth off) reads half the fixture, waits
 # for the over_margin [ReaderBudget] line, posts a play webhook for the file in the
-# middle of the read, finishes the read and waits for the session to close.
+# middle of the read, checks the aggregate Dashboard summary, finishes the read
+# and waits for the session to close.
 # The keep-alive variant (pump off, auth off, the engine's 15 s idle timeout) reads
 # one range and waits for the engine's idle close, posts a play webhook while the
 # torrent is closed, and reads on the same open handle (a reopen). The keep-alive
@@ -1457,6 +1458,36 @@ post_webhook() {
     exec 3<>/dev/tcp/127.0.0.1/9080 && printf "POST /plex/webhook HTTP/1.0\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" "${#body}" "$body" >&3 && cat <&3' _ "$1" 2>/dev/null || true
 }
 
+# One passive Core summary on the auth-off listener. Time the loopback GET inside
+# the container, excluding docker exec startup and validation. Read at most the
+# Dashboard limits (16 KiB headers + 256 KiB body) plus one byte to detect overflow.
+# Only the version may contain text. Never print the response or parser diagnostics.
+measure_dashboard() {
+  docker exec "$flodni" timeout -k 1 5 bash -c '
+    set -e
+    start=${EPOCHREALTIME/./}
+    exec 3<>/dev/tcp/127.0.0.1/9080
+    printf "GET /api/dashboard/v1 HTTP/1.0\r\nHost: x\r\n\r\n" >&3
+    head -c 278529 <&3
+    printf "\n%d" "$(( ${EPOCHREALTIME/./} - start ))"
+  ' 2>/dev/null | jq -Rers '
+    rindex("\n") as $end |
+    (.[$end+1:] | tonumber) as $us |
+    (.[:$end] | split("\r\n\r\n")) |
+    select(length == 2 and (.[0] | utf8bytelength) + 4 <= 16384) |
+    (.[0] | split("\r\n")) as $headers |
+    select(($headers[0] | test("^HTTP/1[.][01] 200 ")) and
+           ($headers | index("Cache-Control: no-store")) and
+           ($headers | index("Content-Type: application/json"))) |
+    (.[1] | utf8bytelength) as $bytes |
+    select($bytes <= 262144) |
+    .[1] | fromjson |
+    select(.open_sessions == 1 and .sessions_visible == false and .sessions == [] and
+           (.version | type) == "string" and all(del(.version) | ..; type != "string")) |
+    "body_bytes=\($bytes) elapsed_us=\($us) open_sessions=\(.open_sessions)"
+  ' 2>/dev/null
+}
+
 # run_late_confirm: the entry condition for the reader budget's phase b. A full read
 # of the fixture is held half way, after the session has crossed the 8 MiB margin
 # (the over_margin [ReaderBudget] line is the proof, polled for). A play webhook for
@@ -1513,6 +1544,10 @@ run_late_confirm() {
     return 1
   fi
   echo "step webhook: $((SECONDS - t0))s since start, $(head -n 1 <<<"$resp" | tr -d '\r')" >&2
+  # The reader cannot finish before late.go. Always release it, even on a failed
+  # snapshot, and retain the independent checksum and confirmed_late assertions.
+  local dashboard
+  dashboard=$(measure_dashboard) || dashboard=""
   docker exec "$flodni" touch /tmp/late.go
 
   if ! wait "$reader"; then
@@ -1571,6 +1606,11 @@ run_late_confirm() {
     return 1
   fi
   echo "ok ($v): $(grep -F '"event":"confirmed_late"' <<<"$lines")" >&2
+  if [ -z "$dashboard" ]; then
+    echo "FAIL ($v): expected a bounded, aggregate-only Dashboard summary with one open session" >&2
+    return 1
+  fi
+  echo "Dashboard ($v): $dashboard" >&2
   echo "PASS ($v): a play webhook in the middle of a read past the margin is confirmed_late and counted, read intact, $((SECONDS - t0))s" >&2
   stop_stack
 }
