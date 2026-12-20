@@ -866,7 +866,10 @@ func (n *VirtualMkvNode) openCold(ctx context.Context, hash string, index int) (
 		if prior.Hash != hash || (prior.coldStub != nil && *prior.coldStub != *stub) {
 			app.playbackRegistry.CompareAndSwap(m.Path, prior, state)
 		} else {
-			prior.OpenedAt = now
+			// Concurrent opens can take this lock in reverse start order.
+			if !now.Before(prior.OpenedAt) {
+				prior.OpenedAt = now
+			}
 			prior.IsStopped = false
 			prior.coldStub = stub
 			prior.coldConfirmed = prior.coldConfirmed || prior.IsHealthy
