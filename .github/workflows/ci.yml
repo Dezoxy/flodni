@@ -1,10 +1,10 @@
-# CI for Flodni: test every change, publish images only from release tags.
+# Flodni Core tests every change and publishes only from annotated core-vYYYY.M.N tags.
 name: CI
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["core-v*"]
   pull_request:
     branches: [main]
 
@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
-  IMAGE: ghcr.io/dezoxy/flodni
+  IMAGE: ghcr.io/dezoxy/flodni-core
 
 jobs:
   # Docs-only pull requests skip the Go build, the image and the end-to-end jobs. A
@@ -134,6 +134,9 @@ jobs:
 
   dependency-scan:
     name: Dependency scan (Trivy)
+    # This job can upload SARIF. Require a validated tag for release runs only.
+    needs: release-check
+    if: ${{ !cancelled() && (github.ref_type != 'tag' || needs.release-check.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -192,7 +195,7 @@ jobs:
     # main is a squash of a pull request whose identical tree already passed them (the
     # merge flow checks the tree), and a release tag runs them again before publishing.
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')) }}
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/core-v')) }}
     # Builds the code under test with no write permission and no secret, beside the checks.
     # The end-to-end matrix starts as soon as the images are saved here; the smoke test and
     # the scan (job "image") run beside it on the same images.
@@ -254,7 +257,7 @@ jobs:
   image:
     name: Image (build, smoke test, scan)
     needs: [changes, image-build]
-    if: ${{ always() && needs.changes.outputs.code != 'false' && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')) }}
+    if: ${{ always() && needs.changes.outputs.code != 'false' && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/core-v')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -352,7 +355,7 @@ jobs:
   e2e-result:
     name: End-to-end
     needs: [changes, e2e]
-    if: ${{ always() && needs.changes.outputs.code != 'false' && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')) }}
+    if: ${{ always() && needs.changes.outputs.code != 'false' && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/core-v')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -364,17 +367,57 @@ jobs:
           echo "end-to-end variants: $RESULT"
           [ "$RESULT" = "success" ]
 
+  release-check:
+    name: Validate Core release
+    if: github.repository == 'dezoxy/flodni' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v') && github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag-object: ${{ steps.version.outputs.tag-object }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release tag and source
+        id: version
+        run: |
+          set -euo pipefail
+          # Dashboard accepts at most ten digits in the monthly sequence.
+          if [[ ! "$GITHUB_REF_NAME" =~ ^core-v[1-9][0-9]{3}\.([1-9]|1[0-2])\.(0|[1-9][0-9]{0,9})$ ]] ||
+            [[ "$GITHUB_REF" != "refs/tags/$GITHUB_REF_NAME" ]]; then
+            echo '::error::Release tag must be core-vYYYY.M.N'
+            exit 1
+          fi
+          # Check the embedded name and direct target, including on a rerun.
+          target=$(git for-each-ref --format='%(objecttype) %(*objecttype) %(*objectname) %(tag)' "$GITHUB_REF")
+          if [[ "$target" != "tag commit $GITHUB_SHA $GITHUB_REF_NAME" ]] ||
+            [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]] ||
+            ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo '::error::Release requires an annotated tag on the event commit reachable from main'
+            exit 1
+          fi
+          body=$(git for-each-ref --format='%(contents)' "$GITHUB_REF" | tail -n +2)
+          if ! grep -Eq '^Breaking:[[:blank:]]*[^[:space:]]' <<< "$body"; then
+            echo '::error::The tag annotation must include a Breaking: line after the title'
+            exit 1
+          fi
+          printf 'version=%s\n' "${GITHUB_REF_NAME#core-}" >> "$GITHUB_OUTPUT"
+          printf 'tag-object=%s\n' "$(git rev-parse "$GITHUB_REF")" >> "$GITHUB_OUTPUT"
+
   publish:
-    name: Publish (release tags only)
+    name: Publish Flodni Core (release tags only)
     # Only a pushed release tag publishes, never a branch.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')
     # Every check, but not dependency-review: it runs only for pull requests, and a skipped
     # dependency skips this job too. main changes only through pull requests, which ran it.
     # The secret scan is docs.yml's job and is required on main by the branch ruleset.
-    needs: [build-test, workflow-lint, dependency-scan, image-build, image, e2e-result]
+    needs: [release-check, build-test, workflow-lint, dependency-scan, image-build, image, e2e-result]
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Protected environment: deployments allowed only from v* tags.
+    # The protected release environment must allow core-v* tags.
     environment: release
     outputs:
       digest: ${{ steps.push.outputs.digest }}
@@ -401,11 +444,10 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
-          tags: |
-            type=ref,event=tag
-            type=sha,format=long
+          flavor: latest=false
+          tags: type=ref,event=tag
           labels: |
-            org.opencontainers.image.title=Flodni
+            org.opencontainers.image.title=Flodni Core
             org.opencontainers.image.licenses=GPL-3.0
 
       # Pushed by digest only until the scan and provenance verification pass.
@@ -417,7 +459,7 @@ jobs:
           file: docker/Dockerfile
           platforms: linux/amd64
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: APP_VERSION=${{ github.ref_name }}
+          build-args: APP_VERSION=${{ needs.release-check.outputs.version }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
           sbom: true
@@ -554,23 +596,35 @@ jobs:
 
       - name: Tag the verified digest
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_OBJECT: ${{ needs.release-check.outputs.tag-object }}
           DIGEST: ${{ steps.push.outputs.digest }}
-          TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
-          args=()
-          while IFS= read -r tag; do [ -n "$tag" ] && args+=(-t "$tag"); done <<< "$TAGS"
-          docker buildx imagetools create --prefer-index=false "${args[@]}" "$IMAGE@$DIGEST"
-          published_digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:$GITHUB_REF_NAME")
-          if [ "$published_digest" != "$DIGEST" ]; then
-            echo "::error::Image tag $GITHUB_REF_NAME points to $published_digest, expected $DIGEST"
+          live_tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq '.object | select(.type == "tag") | .sha')
+          if [[ "$live_tag" != "$TAG_OBJECT" ]]; then
+            echo '::error::The annotated release tag changed during this run'
             exit 1
           fi
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          release_image="$IMAGE:$GITHUB_REF_NAME"
+          if current=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$release_image" 2>&1); then
+            if [ "$current" != "$DIGEST" ]; then
+              echo '::error::The Core release image tag already points to a different digest'
+              exit 1
+            fi
+          elif [[ "$current" == "ERROR: $release_image: not found" ]]; then
+            docker buildx imagetools create --prefer-index=false -t "$release_image" "$IMAGE@$DIGEST"
+          else
+            printf '%s\n' "$current" >&2
+            exit 1
+          fi
+          test "$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$release_image")" = "$DIGEST"
 
       - name: Summary
         run: |
           {
-            echo "### Published"
+            echo "### Published Flodni Core"
             echo '```'
             echo "${IMAGE}:${GITHUB_REF_NAME}@${DIGEST}"
             echo '```'
@@ -579,12 +633,12 @@ jobs:
           DIGEST: ${{ steps.push.outputs.digest }}
 
   github-release:
-    name: GitHub Release (release tags only)
+    name: Flodni Core GitHub Release
     # The release page is built from the annotated tag's message, after the image is published
     # and attested, so a page never points at an image that does not exist. The tag stays the
     # source of truth; this job only presents it. Re-running it updates the page in place.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [publish]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')
+    needs: [release-check, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -595,14 +649,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          TAG_OBJECT: ${{ needs.release-check.outputs.tag-object }}
           DIGEST: ${{ needs.publish.outputs.digest }}
         run: |
-          set -eu
-          sha=$(gh api "repos/${REPO}/git/ref/tags/${TAG}" -q '.object.sha')
-          type=$(gh api "repos/${REPO}/git/ref/tags/${TAG}" -q '.object.type')
-          if [ "$type" != "tag" ]; then echo "::error::${TAG} is not an annotated tag"; exit 1; fi
+          set -euo pipefail
+          sha=$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '.object | select(.type == "tag") | .sha')
+          if [[ "$sha" != "$TAG_OBJECT" ]]; then
+            echo '::error::The annotated release tag changed during this run'
+            exit 1
+          fi
           msg=$(gh api "repos/${REPO}/git/tags/${sha}" -q '.message')
-          title=$(printf '%s\n' "$msg" | head -n1)
+          title=${msg%%$'\n'*}
           {
             printf '%s\n' "$msg" | tail -n +2
             echo
@@ -619,7 +676,7 @@ jobs:
             echo '```'
           } > notes.md
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
-            gh release edit "$TAG" -R "$REPO" --title "$title" --notes-file notes.md
+            gh release edit "$TAG" -R "$REPO" --verify-tag --title "$title" --notes-file notes.md
           else
             gh release create "$TAG" -R "$REPO" --verify-tag --title "$title" --notes-file notes.md --latest
           fi

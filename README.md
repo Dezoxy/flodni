@@ -129,25 +129,83 @@ player buffering.
 
 ## Releases
 
-A core release is a git tag `vYYYY.M.N`: the year and month without padding,
-and the count of releases in that month from 0 (`v2026.11.0`, `v2026.11.1`,
-`v2026.12.0`). A tag publishes the image `ghcr.io/dezoxy/flodni` with the same
-tag. Tags are never moved or deleted.
+Each service has its own release counter. In `YYYY.M.N`, the year and
+month have no leading zeros. The count starts at zero each month. Git
+tags are annotated and immutable.
 
-The bridge has its own `bridge-vYYYY.M.N` tags and image repository,
-`ghcr.io/dezoxy/flodni-bridge`.
-The [Dashboard workflow](docs/dashboard/releasing.md) uses
-`dashboard-vYYYY.M.N` tags and `ghcr.io/dezoxy/flodni-dashboard`.
-All three release counters are independent.
+| Service | Git and image tag | Image repository |
+|---|---|---|
+| [Core](docs/architecture/decisions/0023-core-release-names.md) after `v2026.12.28` | `core-vYYYY.M.N` | `ghcr.io/dezoxy/flodni-core` |
+| [Bridge](bridge/README.md) | `bridge-vYYYY.M.N` | `ghcr.io/dezoxy/flodni-bridge` |
+| [Dashboard](docs/dashboard/releasing.md) | `dashboard-vYYYY.M.N` | `ghcr.io/dezoxy/flodni-dashboard` |
 
-The number says when a build was made, not whether an upgrade breaks. Every
-release's notes carry a `Breaking:` line (`Breaking: none` when nothing
-does), and this README gains an upgrade section when an upgrade needs steps. Do
-not automerge Flodni updates on the strength of a patch or minor bump.
+Core remains the latest release on GitHub. Its new image receives only
+the exact version tag. There is no `latest`, SHA or unprefixed tag and no
+parallel publication to the old repository. The binary and API still
+report `vYYYY.M.N`.
 
-Versions up to `v0.3.12` were semver; `v2026.11.0` is the first calendar
-version and sorts above them. The reasons are in
-[ADR 0006](docs/architecture/decisions/0006-calendar-versioning.md).
+Each release's notes carry a `Breaking:` line (`Breaking: none` when
+nothing breaks). Read it before upgrading. Calendar numbers indicate age
+and sequence and offer no compatibility guarantee. Avoid automerging
+updates based on a minor or patch increment. See
+[ADR 0006](docs/architecture/decisions/0006-calendar-versioning.md) for
+the transition from `v0.3.12` to calendar versioning at `v2026.11.0`.
+
+### Core image migration
+
+**First release planned under the new name.** `Flodni Core 2026.12.29`
+targets Git tag `core-v2026.12.29` and image
+`ghcr.io/dezoxy/flodni-core:core-v2026.12.29`. Wait for the
+[release](https://github.com/Dezoxy/flodni/releases) and its verified
+image before changing a deployment. Upgrade Bridge and Dashboard
+independently. See the
+[planned pairing](docs/dashboard/install.md#planned-release-pairing).
+
+1. Record your current image repository, tag and digest. Keep that image
+   available locally along with the working deployment configuration
+   and a consistent backup of state. For the last historical Core release
+   the rollback reference is `ghcr.io/dezoxy/flodni:v2026.12.28` pinned
+   to its own verified digest.
+2. Set `CORE_DIGEST` to the full `sha256:…` digest from the release notes
+   and `CORE_COMMIT` to the full commit SHA targeted by the annotated tag.
+   Compare the registry digest and verify the signed provenance against
+   that commit, tag and workflow. Stop on any failure. The following
+   prints the Compose image line only if both checks pass.
+
+   ```sh
+   (
+     set -eu
+     image=ghcr.io/dezoxy/flodni-core
+     tag=core-v2026.12.29
+     actual=$(docker buildx imagetools inspect \
+       --format '{{.Manifest.Digest}}' "$image:$tag")
+     test "$actual" = "${CORE_DIGEST:?set CORE_DIGEST}"
+     gh attestation verify "oci://$image@$CORE_DIGEST" --repo Dezoxy/flodni \
+       --source-ref "refs/tags/$tag" \
+       --source-digest "${CORE_COMMIT:?set CORE_COMMIT}" \
+       --signer-workflow Dezoxy/flodni/.github/workflows/ci.yml
+     printf 'image: %s:%s@%s\n' "$image" "$tag" "$CORE_DIGEST"
+   )
+   ```
+
+3. Change only the Core image reference in your deployment. With Compose,
+   keep the service key and replace its `image:` line. Run
+   `docker compose config --quiet` with your usual project options.
+   Keep the same mounts, state, configuration, credentials and ports.
+   The operator panel stays at `/control`.
+4. Stage the verified image. When playback is idle, recreate only Core
+   using your normal deployment procedure. Check for HTTP 200 on
+   `GET /api/health`, confirm `GET /api/startup` reports `v2026.12.29`
+   with your usual read access and check the mount from the media server.
+5. If checks fail, restore the previous image reference and digest,
+   recreate Core and repeat the checks against the previous version.
+   Keep the existing state and mounts in place.
+
+If your deployment uses Renovate, check its package and tag filters.
+A rule for `ghcr.io/dezoxy/flodni` or tags starting with `v` may need a
+new match for `ghcr.io/dezoxy/flodni-core` and `core-v`. Confirm that
+it proposes the intended version and digest. This repository's Renovate
+configuration does not consume the released images.
 
 ## Running
 

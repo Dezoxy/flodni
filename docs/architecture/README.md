@@ -32,7 +32,7 @@ ordinary files and streams their bytes on demand to a media server.
 - [0003 Make the file lifecycle explicit in the library API](decisions/0003-file-lifecycle-api.md) (accepted)
 - [0004 Scope the API tokens and the panel sign-in](decisions/0004-scoped-authentication.md) (accepted)
 - [0005 FUSE timeouts, splice, readahead](decisions/0005-fuse-timeouts-splice-readahead.md) (accepted)
-- [0006 Calendar versioning (vYYYY.M.N)](decisions/0006-calendar-versioning.md) (accepted)
+- [0006 Calendar versioning](decisions/0006-calendar-versioning.md) (accepted)
 - [0007 Stay on Flodni's engine, not Tentacle](decisions/0007-stay-off-tentacle.md) (accepted)
 - [0008 Allow catch-up to evict never-played files](decisions/0008-catch-up-eviction.md) (accepted)
 - [0009 Let the library keep a release cold until read](decisions/0009-cold-releases.md) (accepted)
@@ -49,6 +49,7 @@ ordinary files and streams their bytes on demand to a media server.
 - [0020 Cache verified Usenet ranges](decisions/0020-cache-verified-usenet-ranges.md) (accepted)
 - [0021 Run Flodni Bridge separately](decisions/0021-separate-bridge.md) (accepted)
 - [0022 Run Flodni Dashboard separately](decisions/0022-separate-dashboard.md) (accepted)
+- [0023 Core release names](decisions/0023-core-release-names.md) (accepted)
 
 New ADR: copy [templates/adr.md](templates/adr.md) to
 `decisions/NNNN-short-title.md`. Keep this index up to date; there is

@@ -10,6 +10,10 @@ Accepted on 2026-11-18. It takes effect with the next release, which is
 The owner decided the format and its rules. Nothing in the code changes: the
 release workflow already accepts any `v*` tag.
 
+[23. Name Core releases and images explicitly](0023-core-release-names.md)
+supersedes only the Core tag format after `v2026.12.28`. The calendar and
+release numbering rules below still apply.
+
 ## Context
 
 Flodni ships small releases often, several in a week at times. Each one is a
