@@ -1,0 +1,250 @@
+# Install Flodni Dashboard privately
+
+**Operator example.** Run Dashboard as a separate unprivileged container on
+a Linux Docker host with Compose. The
+[example](../../dashboard/compose.example.yaml) starts only Dashboard. It
+publishes no ports and mounts only the viewer password. Add a separate
+file for each source you want to enable.
+Dashboard needs no media, state directory, Docker socket or FUSE device.
+
+## Prepare the host
+
+1. Choose a [qualified Dashboard release](releasing.md). Verify the
+   provenance and record its version and full image digest. A source
+   version alone does not establish that a release exists. Keep the last
+   working digest, Compose files and credential file references for rollback.
+2. Use an existing user-defined Docker bridge created with `--internal`.
+   Restrict membership to Dashboard, the private HTTPS proxy and any
+   configured sources. An external network in Compose means the operator
+   manages its lifecycle. Check its isolation separately. Do not attach
+   Dashboard to a second network. The example listens on all container
+   interfaces so the proxy can reach port 8091. Restrict inbound traffic
+   to the proxy, including on the host. Internal networks alone do not
+   prevent connections between members.
+3. Copy the example to a private deployment directory outside this
+   repository as `compose.example.yaml`. Run the following commands there.
+   Use an unlogged administrative shell with tracing off. Export only
+   file paths, origins, the network name and the digest.
+
+```sh
+export DASHBOARD_IMAGE_SHA256='<64 lowercase hex digits after sha256:>'
+export DASHBOARD_NETWORK='<existing private network name>'
+export DASHBOARD_PASSWORD_PATH=/etc/flodni-dashboard/viewer-password
+docker network inspect --format '{{.Driver}} {{.Internal}}' "$DASHBOARD_NETWORK"
+```
+
+Continue only if this prints `bridge true` and you have checked membership
+and firewall rules. A shared application network with unrelated containers
+is unsuitable. Attach the proxy and sources through their own deployment
+configuration. Give each a unique private DNS alias on this network.
+
+On a rootful Linux host without user namespace remapping, install each
+secret from a protected file with mode `0400` and owner `65534:65534`.
+Keep the parent directory root-only. Use an independent random viewer
+password, one nonblank printable UTF-8 line. Provision the same password
+in the viewer's password manager. The following commands assume root
+and a private provisioning directory outside the checkout.
+
+```sh
+install -d -m 0700 /etc/flodni-dashboard
+install -m 0400 -o 65534 -g 65534 /secure/input/viewer-password "$DASHBOARD_PASSWORD_PATH"
+```
+
+With remapped users, grant the host identity mapped to container UID
+65534 read access instead. File bind mounts retain host permissions.
+Keep secret values out of Compose, environment variables, command lines,
+logs and the repository.
+
+## Configure the private HTTPS proxy
+
+- Give Dashboard a dedicated private HTTPS origin with a trusted
+  certificate. Point private DNS at the proxy. Reject unexpected hosts
+  and block public access. Resolve `flodni-dashboard` on the internal
+  network and forward to `http://flodni-dashboard:8091`. Re-resolve the
+  service name after a container replacement.
+- Preserve the original HTTP `Host` exactly, including any nondefault
+  HTTPS port. For example, a request to `https://dashboard.example:8443`
+  must arrive with `Host: dashboard.example:8443`. Preserve the single
+  `Authorization` header and any `Origin`, `Referer` and `Sec-Fetch-Site`
+  headers. Dashboard checks the browser origin against `https://` plus
+  that host. Basic credentials are readable on the internal HTTP hop.
+- Forward only exact GET paths without queries. Allow `/api/version` and
+  the configured `/api/core` and `/api/bridge` routes. Restrict `/healthz`
+  to the proxy's private health checker. For a release with a web UI,
+  also allow `/` and its exact local asset paths. Allow `/api/movies` and
+  `/api/tv` only for releases supporting the library. Keep source control
+  ports and `/api/dashboard/v1` outside the browser proxy.
+- Disable access logs, request and response capture, caching, CORS and
+  external scripts, fonts or artwork. Rate-limit logins and bound request
+  times. Keep headers, URLs and media titles out of diagnostics.
+
+## Choose sources
+
+The base file works alone for a health and login check. For each enabled
+source, use an origin without credentials, path, query or fragment.
+The HTTP examples assume isolated hops. Otherwise use HTTPS with a
+certificate trusted by the image. Never use `localhost` to reach a sibling
+container. Tokens are bare values with at most one final LF.
+
+### Core
+
+Use a Core build with the [Dashboard summary](core.md) and scoped
+authentication. The control listener uses `metrics_port` (default 9080).
+Give it the private alias `flodni`. Include that name in Core's
+`allowed_hosts` or the overriding `MKV_PROXY_ALLOWED_HOSTS`, preserving
+other callers' names.
+
+Create a separate read-only caller offline with the Core CLI.
+
+```sh
+(
+  set -eC
+  umask 077
+  flodni auth new-token --name dashboard --scopes read > /secure/input/dashboard-issued
+  sed -n '1p' /secure/input/dashboard-issued > /secure/input/core-token
+)
+```
+
+The commands require new output files. Protect both as credentials.
+Line one of `dashboard-issued` supplies the bare Dashboard token. Add
+the JSON entry on line two to the existing `tokens` array in Core's
+`auth_tokens_file`. Core loads the file at startup. Follow the
+[scoped token migration](../../README.md#scoped-tokens-auth_tokens_file)
+if Core still uses a shared token. Combining the two modes stops startup.
+The `read` scope also grants other Core reads, including library metadata.
+Keep the caller separate from Bridge and administrator credentials.
+
+```sh
+export DASHBOARD_CORE_URL=http://flodni:9080
+export DASHBOARD_CORE_TOKEN_PATH=/etc/flodni-dashboard/core-token
+install -m 0400 -o 65534 -g 65534 /secure/input/core-token "$DASHBOARD_CORE_TOKEN_PATH"
+```
+
+Save this as `compose.core.yaml`.
+
+```yaml
+services:
+  flodni-dashboard:
+    environment:
+      DASHBOARD_CORE_URL: "${DASHBOARD_CORE_URL:?set the private Core control origin}"
+      DASHBOARD_CORE_TOKEN_FILE: /run/secrets/core-token
+    volumes:
+      - type: bind
+        source: "${DASHBOARD_CORE_TOKEN_PATH:?set the absolute Core read token file path}"
+        target: /run/secrets/core-token
+        read_only: true
+        bind:
+          create_host_path: false
+```
+
+### Optional Bridge
+
+Enable the [Bridge dashboard API](../../bridge/README.md#dashboard-api)
+on Bridge's private status listener. Set `BRIDGE_UI_PORT=8081` if distinct
+from its download port, `BRIDGE_UI_BIND` to Bridge's reserved private IPv4
+address on this network and `BRIDGE_DASHBOARD_API=1`. Give Bridge the alias
+`flodni-bridge`. Keep the listener unpublished. Loopback alone cannot serve
+a separate Dashboard container.
+
+Provision a separate status viewer password at
+`KEY_DIR/bridge-ui-password` and a unique random token at
+`KEY_DIR/bridge-dashboard-token` on Bridge. The default `KEY_DIR` is
+`/run/secrets`. Use 32 to 4096 printable ASCII characters without spaces.
+Bridge validates both at startup. Provide Dashboard with a copy of only
+that bearer token. Keep the source configuration changes and restarts in
+their own maintenance windows.
+
+```sh
+export DASHBOARD_BRIDGE_URL=http://flodni-bridge:8081
+export DASHBOARD_BRIDGE_TOKEN_PATH=/etc/flodni-dashboard/bridge-token
+install -m 0400 -o 65534 -g 65534 /secure/input/bridge-dashboard-token "$DASHBOARD_BRIDGE_TOKEN_PATH"
+```
+
+Save this as `compose.bridge.yaml`.
+
+```yaml
+services:
+  flodni-dashboard:
+    environment:
+      DASHBOARD_BRIDGE_URL: "${DASHBOARD_BRIDGE_URL:?set the private Bridge status origin}"
+      DASHBOARD_BRIDGE_TOKEN_FILE: /run/secrets/bridge-token
+    volumes:
+      - type: bind
+        source: "${DASHBOARD_BRIDGE_TOKEN_PATH:?set the absolute Bridge token file path}"
+        target: /run/secrets/bridge-token
+        read_only: true
+        bind:
+          create_host_path: false
+```
+
+## Start and verify
+
+Stage the exact verified image on the host. Compose never pulls it
+implicitly. Confirm the printed version matches the release.
+
+```sh
+image="ghcr.io/dezoxy/flodni-dashboard@sha256:$DASHBOARD_IMAGE_SHA256"
+docker image pull "$image"
+docker run --rm --network none --read-only "$image" --version
+dashboard_compose() {
+  docker compose --env-file /dev/null -p flodni-dashboard -f compose.example.yaml "$@"
+}
+```
+
+Choose one file set. The minimal check uses the base file alone.
+
+```sh
+dashboard_compose config --quiet
+dashboard_compose up -d
+```
+
+For Core, add its file to both commands.
+
+```sh
+dashboard_compose -f compose.core.yaml config --quiet
+dashboard_compose -f compose.core.yaml up -d
+```
+
+For both sources, include both files. Omit the Core file for Bridge alone.
+
+```sh
+dashboard_compose -f compose.core.yaml -f compose.bridge.yaml config --quiet
+dashboard_compose -f compose.core.yaml -f compose.bridge.yaml up -d
+```
+
+Check for `200` and `ok` on the private health check. That confirms only
+the HTTP listener. Startup makes no source requests. From a private client
+check the HTTPS origin with curl. Leave the password prompt interactive.
+Expect `401`, then the installed version, then `200` for each enabled source.
+Run only the source checks you configured. For a build with a web UI,
+open the private origin and sign in as `viewer` using HTTP Basic. Close
+the private browser session after use to clear remembered credentials.
+
+```sh
+origin=https://dashboard.example:8443
+curl -sS -o /dev/null -w '%{http_code}\n' "$origin/api/version"
+curl -fsS --user viewer "$origin/api/version"
+curl -sS --user viewer -o /dev/null -w '%{http_code}\n' "$origin/api/core"
+curl -sS --user viewer -o /dev/null -w '%{http_code}\n' "$origin/api/bridge"
+```
+
+## Diagnose and roll back
+
+- Startup failure usually means an unreadable secret, incomplete source
+  pair, invalid origin or reused credential. Verify host permissions and
+  mount paths without printing file contents. Recreate Dashboard after
+  replacing a mounted file so it reads the new inode.
+- A `403` can indicate a rewritten host or browser origin. A `404` can mean
+  a disabled source, unsupported path or unexpected query. HEAD returns
+  `405`. See the [HTTP contract](../../dashboard/README.md#http-contract).
+- A fixed `502` can indicate private DNS failure, a refused credential,
+  a redirect, an incompatible source or a busy service. Each summary
+  source permits four concurrent requests, a five-second timeout, 16 KiB
+  of headers and a 256 KiB body. Check the source's listener, host
+  allowlist and scope. The other source can remain available.
+- To roll back, restore the previous qualified digest, compatible files
+  and credential references. Stage that digest and repeat the same
+  validation and start commands with `up -d --force-recreate`. Verify
+  health, login and each enabled source again. Dashboard writes no state.
+  To withdraw it, disable its proxy route and replace `up -d` with
+  `stop` in the same command. Leave the network and sources intact.

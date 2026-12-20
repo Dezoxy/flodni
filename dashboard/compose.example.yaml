@@ -1,0 +1,28 @@
+# See docs/dashboard/install.md for the private proxy and optional source files.
+services:
+  flodni-dashboard:
+    image: "ghcr.io/dezoxy/flodni-dashboard@sha256:${DASHBOARD_IMAGE_SHA256:?set the qualified release digest without sha256 prefix}"
+    pull_policy: never
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 25s
+    environment:
+      DASHBOARD_LISTEN: "0.0.0.0:8091"
+      DASHBOARD_PASSWORD_FILE: /run/secrets/dashboard-password
+    volumes:
+      - type: bind
+        source: "${DASHBOARD_PASSWORD_PATH:?set the absolute viewer password file path}"
+        target: /run/secrets/dashboard-password
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [private]
+
+networks:
+  # Verify Internal=true on the existing network before starting Dashboard.
+  private:
+    external: true
+    name: "${DASHBOARD_NETWORK:?set the private internal proxy network name}"
