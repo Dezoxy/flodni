@@ -318,6 +318,7 @@ function render(container, { signal }) {
   const grid = el('div', 'ov-grid-panels');
   const speed = panel('Download speed', el('span', 'ov-range muted', 'Swarm only · 5 min'));
   const traffic = trafficPanel(signal);
+  traffic.node.hidden = true;
   let aggregate = false;
   const activity = panel('Torrents', link('live-network', 'Live network'));
   const files = panel('File sessions', link('playback', 'Playback'));
