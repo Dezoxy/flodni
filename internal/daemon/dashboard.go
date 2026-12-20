@@ -7,6 +7,8 @@ import (
 )
 
 type dashboardSummary struct {
+	Cache         dashboardCache  `json:"cache"`
+	Usenet        dashboardUsenet `json:"usenet"`
 	Version       string          `json:"version"`
 	UptimeSeconds int64           `json:"uptime_seconds"`
 	Swarm         *dashboardSwarm `json:"swarm"`
@@ -63,6 +65,8 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 	used, active, entries := raCache.Stats()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(dashboardSummary{
+		Cache:         summarizeCache(),
+		Usenet:        summarizeUsenet(),
 		Version:       AppVersion,
 		UptimeSeconds: int64(time.Since(startTime) / time.Second),
 		Swarm:         summarizeSwarm(),

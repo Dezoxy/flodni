@@ -519,3 +519,23 @@ func TestAllocationGuardUsenetCloseDoesNotWaitForSample(t *testing.T) {
 		t.Fatal("sample admitted a new write after guard close")
 	}
 }
+
+func TestAllocationCountersNeverSample(t *testing.T) {
+	var disabled *AllocationGuard
+	if disabled.Counters().Enabled {
+		t.Fatal("nil guard reported as enabled")
+	}
+	g := &AllocationGuard{limit: 100 << 30, active: 13, pending: 7, refusals: 9}
+	if got := g.Counters(); !got.Enabled || got.StartupVerified {
+		t.Fatalf("unverified guard: %+v", got)
+	}
+	g.sample = func() (allocationStats, error) {
+		t.Fatal("counter snapshot sampled the filesystem")
+		return allocationStats{}, nil
+	}
+	got := g.Counters()
+	if !got.Enabled || !got.StartupVerified || got.LimitBytes != g.limit ||
+		got.ReservedBytes != 20+allocationCheckpoint+allocationSlack || got.Refusals != 9 {
+		t.Fatalf("guard counters: %+v", got)
+	}
+}
