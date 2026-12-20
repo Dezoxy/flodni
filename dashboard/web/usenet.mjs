@@ -107,11 +107,16 @@ export async function watchUsenet(signal, receiveCore, receiveBridge, visibility
       return error.name === 'SyntaxError' ? invalid(name) : unavailable;
     }
   }
-  const [core, bridge] = await Promise.all([
+  // Core can refresh again while the first Bridge check is still pending.
+  let core;
+  function updateCore(data) {
+    core = receiveCore(data);
+  }
+  const [, bridge] = await Promise.all([
     watchVisible(signal, visibility, {
       read: child => read(child, '/api/core', 'Core', usenetSnapshot),
-      pause: () => receiveCore(null),
-      receive: receiveCore,
+      pause: () => updateCore(null),
+      receive: updateCore,
     }),
     watchVisible(signal, visibility, {
       read: child => read(child, '/api/bridge', 'Bridge', historySnapshot),

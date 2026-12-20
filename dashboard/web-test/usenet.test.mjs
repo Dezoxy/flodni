@@ -189,3 +189,36 @@ test('a delayed Bridge never blocks Core polls and completed history stays manua
   t.mock.timers.tick(10000);
   assert.equal(calls.length, 6);
 });
+
+test('the initial announcement uses the latest Core panel when Bridge finishes', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  for (const hide of [false, true]) {
+    const c = new AbortController();
+    t.after(() => c.abort());
+    const page = new EventTarget();
+    const calls = [], displayed = [];
+    const request = (url, opts) => new Promise(resolve => calls.push({ url, opts, resolve }));
+    const result = watchUsenet(c.signal, data => {
+      const message = !data ? 'Paused' : data.error || 'Ready';
+      displayed.push(message);
+      return message;
+    }, () => 'History refreshed', page, request);
+    calls[0].resolve(Response.json({ usenet }));
+    await flush();
+    t.mock.timers.tick(2000);
+    calls[2].resolve(new Response(null, { status: 502 }));
+    await flush();
+    assert.equal(displayed[0], 'Ready');
+    assert.match(displayed[1], /Core unavailable/);
+    if (hide) {
+      page.hidden = true;
+      page.dispatchEvent(new Event('visibilitychange'));
+      assert.ok(calls[1].opts.signal.aborted);
+      assert.equal(displayed.at(-1), 'Paused');
+    }
+    calls[1].resolve(Response.json({ history }));
+    assert.deepEqual(await result, { core: displayed.at(-1), bridge: hide ? undefined : 'History refreshed' });
+    c.abort();
+  }
+});
