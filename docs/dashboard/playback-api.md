@@ -27,6 +27,7 @@ session, which multiple handles can share. A media scan can also open one.
 | `confirmed` | Core received a matching playback confirmation for this session. |
 | `session_age_seconds` | Whole seconds since the session opened. |
 | `last_read_offset` | Start of the last recorded data read, null before one completes. |
+| `last_read_end` | Optional exclusive end of the last recorded torrent read, in bytes. Core and Dashboard omit it unless both offsets are available and `0 <= last_read_offset <= last_read_end <= size_bytes`. |
 | `player_offset` | Byte position the read-ahead pump follows, null without a pump. |
 | `ahead_bytes` | Contiguous bytes available from the end of the last read in verified pieces or the RAM cache. |
 | `frontier_offset` | Exclusive file offset reached by consecutive verified pieces alone from that same point. |

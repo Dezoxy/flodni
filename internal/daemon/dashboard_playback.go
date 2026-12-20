@@ -29,6 +29,7 @@ type dashboardSession struct {
 	PlayerOffset      *int64 `json:"player_offset"`
 	FrontierOffset    *int64 `json:"frontier_offset"`
 	LastReadOffset    *int64 `json:"last_read_offset"`
+	LastReadEnd       *int64 `json:"last_read_end,omitempty"`
 	Peers             *int   `json:"peers"`
 	Seeders           *int   `json:"seeders"`
 	RateBps           *int64 `json:"rate_bps"`
@@ -100,6 +101,10 @@ func dashboardPlayback(views []sessionView, sample *swarmSample) []dashboardSess
 		if dashboardHash.MatchString(v.Hash) {
 			row.Source = "torrent"
 			row.PlayerLabel = dashboardPlayerName(v, owners)
+			if start, end := v.LastReadOffset, v.LastReadEnd; start != nil && end != nil &&
+				*start >= 0 && *start <= *end && *end <= v.Size {
+				row.LastReadEnd = end
+			}
 			if sample != nil {
 				if h, ok := sample.byHash[strings.ToLower(v.Hash)]; ok {
 					row.Peers, row.Seeders, row.RateBps = &h.Peers, h.Seeders, &h.RateBps
