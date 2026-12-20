@@ -33,9 +33,14 @@ type swarmObservation struct {
 // swarmSource lists the open torrents' signals. It must not wake a closed torrent.
 type swarmSource func() []swarmObservation
 
-// swarmSnapshot is hash -> swarm object, immutable once stored. nil until the first
-// refresh, which reads as "not known": the field serves null and the gauge is omitted.
-var swarmSnapshot atomic.Pointer[map[string]swarmHealth]
+// Publish the observation time with the immutable map so a reader can never
+// see an old swarm with the age of a newer one. Nil until the first refresh.
+type swarmSample struct {
+	observedAt time.Time
+	byHash     map[string]swarmHealth
+}
+
+var swarmSnapshot atomic.Pointer[swarmSample]
 
 // engineSwarmSource walks the in-memory torrents only (ListActiveTorrent never touches
 // the database nor wakes one) and asks each for its signal.
@@ -50,6 +55,7 @@ func engineSwarmSource() []swarmObservation {
 }
 
 func refreshSwarmSnapshot(src swarmSource) {
+	observedAt := time.Now()
 	obs := src()
 	m := make(map[string]swarmHealth, len(obs))
 	for _, o := range obs {
@@ -64,7 +70,7 @@ func refreshSwarmSnapshot(src swarmSource) {
 		}
 		m[o.Hash] = h
 	}
-	swarmSnapshot.Store(&m)
+	swarmSnapshot.Store(&swarmSample{observedAt: observedAt, byHash: m})
 }
 
 // swarmFor serves the swarm object of a hash: nil (JSON null) for a torrent that is not
@@ -74,7 +80,7 @@ func swarmFor(hash string) *swarmHealth {
 	if m == nil {
 		return nil
 	}
-	if h, ok := (*m)[hash]; ok {
+	if h, ok := m.byHash[hash]; ok {
 		return &h
 	}
 	return nil
@@ -111,5 +117,5 @@ func collectSwarmProm(w *promtext.Writer) {
 	}
 	w.Gauge("flodni_swarm_awake_torrents",
 		"Torrents the engine has open, as of the last snapshot (refreshed every 15 s). Experimental.",
-		promSample(int64(len(*m))))
+		promSample(int64(len(m.byHash))))
 }
