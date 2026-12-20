@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"flodni/internal/gostorm/settings"
@@ -56,7 +57,7 @@ func storedPeerExpiryFixture(t *testing.T) (*StoredV1Peer, *Torrent) {
 		Torrent: live, Stat: state.TorrentWorking, cache: cache, bt: server,
 		// The engine identity is enough. An unset wrapper spec keeps the
 		// fixture away from settings persistence during automatic close.
-		expiredTime: time.Now().Add(-time.Second),
+		expiredTime: time.Unix(0, 0), // elapsed on both the real and synctest clocks
 	}
 	server.torrents[hash] = wrapper
 	btsMu.Lock()
@@ -109,13 +110,26 @@ func awaitStoredDemand(t *testing.T, done <-chan storedDemandResult) storedDeman
 	}
 }
 
+// A held tick launches AdjustRA, which reads the fixture's global settings.
+// Join it before cleanup restores those settings. Keep the pending read and
+// its real deadline outside the bubble.
+func tickActiveStoredPiece(t *testing.T, wrapper *Torrent) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		if !wrapper.expiredTime.Before(time.Now()) {
+			t.Fatal("idle timer must have elapsed before the active tick")
+		}
+		wrapper.UpdateStats()
+	})
+}
+
 func TestActiveStoredPieceSurvivesElapsedIdleAndExpiresOnCancel(t *testing.T) {
 	src, wrapper := storedPeerExpiryFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	result := startPendingStoredDemand(t, src, ctx)
 	idle := wrapper.expiredTime
-	wrapper.UpdateStats()
+	tickActiveStoredPiece(t, wrapper)
 	if src.closed() || !src.Current() {
 		t.Fatal("automatic idle expiry closed an actively demanded piece")
 	}
@@ -264,7 +278,7 @@ func TestActiveStoredPieceBecomesVerifiedAfterElapsedIdle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	result := startPendingStoredDemand(t, src, ctx)
-	wrapper.UpdateStats()
+	tickActiveStoredPiece(t, wrapper)
 	if src.closed() {
 		t.Fatal("automatic expiry closed the waiting piece")
 	}
