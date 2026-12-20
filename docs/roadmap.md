@@ -162,7 +162,7 @@ requests. Each merges only after review and all required checks pass.
     each API's version, response time and recent checks in this tab.
 19. **Core overview.** [IMPLEMENTED] [Overview](dashboard/overview.md)
     opens by default. It shows Core reachability, RAM and open sessions,
-    keeps five minutes of rate samples in the tab and flags stale data.
+    flags stale data and supports the older five-minute swarm chart.
 20. **Live streaming and swarm visualization.** [IMPLEMENTED] The
     [Live network](dashboard/live-network.md) diagram shows aggregate
     torrent intake and possible routes through RAM and FUSE to readers.
@@ -170,17 +170,17 @@ requests. Each merges only after review and all required checks pass.
     them from authenticated Plex webhooks and stops returning each label
     30 minutes after its event. The next session sweep or an earlier
     summary read clears the expired label from RAM.
-    No additional Plex requests are needed.
+    Webhook labels alone need no additional Plex requests.
     Peer addresses and individual connection rates stay private.
 21. **Detailed playback diagnostics.** [IMPLEMENTED] The
     [Playback view](dashboard/playback.md) shows first-byte delay, stalls
     including those after seeks, buffer coverage up to 1 GiB ahead and
-    playback confirmation for up to 64 open torrent sessions. Scans can
-    open files too. The registry does not include Usenet playback.
+    playback confirmation for up to 64 torrent sessions and Usenet
+    handles combined. Scans can open files too.
 22. **RAM, disk cache and warmup visualization.** [IMPLEMENTED] The
     [Cache view](dashboard/cache.md) separates RAM use, estimated disk
-    allocation, warm heads and tails, queues and reservations. Current
-    whole-volume usage remains unknown. No refresh samples the disk.
+    allocation, warm heads and tails, queues and reservations. Core can
+    sample a verified filesystem independently of Dashboard refreshes.
 23. **Bridge status and import analytics.** [IMPLEMENTED]
     [Imports](dashboard/imports.md) shows up to 200 current jobs with
     fixed reasons. [Import trends](dashboard/trends.md) separates posts,
@@ -210,6 +210,59 @@ requests. Each merges only after review and all required checks pass.
     [Release gates](dashboard/releasing.md) are implemented. The
     [version pairing](dashboard/install.md#planned-release-pairing)
     remains planned until publication.
+
+## Dashboard measurements
+
+These changes target the Core and Dashboard versions in the
+[planned pairing](dashboard/install.md#planned-release-pairing). The
+status labels describe source code and test fixtures. Publication,
+deployment and live playback verification are separate steps.
+
+1. **Torrent counters.** [IMPLEMENTED] Core counts useful payload received
+   before piece verification across torrents.
+2. **File delivery.** [IMPLEMENTED] Successful FUSE replies count toward
+   torrent and Usenet totals, including scans and rereads.
+3. **Usenet handles.** [IMPLEMENTED] Each open handle has its own
+   [playback row](dashboard/playback-api.md) until release.
+4. **Provider activity.** [IMPLEMENTED] Core counts verified article bytes,
+   successful downloads, connected sockets and outstanding transfers.
+5. **In-memory history.** [IMPLEMENTED] Core retains up to one hour of
+   [traffic](dashboard/traffic.md) in at most 256 rows. Restart clears it.
+6. **Read-only API.** [IMPLEMENTED] The [Core summary](dashboard/core.md)
+   carries optional measurements. Dashboard filters the response.
+7. **Visible polling.** [IMPLEMENTED] Five monitoring views refresh Core
+   every two seconds while visible. Bridge history loads on demand.
+8. **Overview series.** [IMPLEMENTED] [Overview](dashboard/overview.md)
+   charts both download sources and file delivery independently.
+9. **Live network.** [IMPLEMENTED] The [graph](dashboard/live-network.md)
+   distinguishes measured flows from connections without a known rate.
+10. **Session rates.** [IMPLEMENTED] [Activity](dashboard/activity.md)
+    includes delivery and a recent average. Known bytes ahead and positive
+    rates allow an estimate of buffer duration.
+11. **Plex sessions.** [IMPLEMENTED] Optional polling adds playback details
+    for [exact matches](dashboard/playback-api.md#optional-plex-sessions).
+    Player labels require a separate opt-in.
+12. **Playback cards.** [IMPLEMENTED] [Playback](dashboard/playback.md)
+    separates Plex time from file offsets. Measured read boundaries let
+    the ruler distinguish verified pieces and additional available bytes.
+13. **Filesystem space.** [IMPLEMENTED] A background check on a verified
+    cache filesystem measures capacity, free space and available space.
+14. **Cache attribution.** [IMPLEMENTED] Torrent replies have byte counts
+    by source. Usenet reports library read sources and cache hit ratios.
+15. **Cache view.** [IMPLEMENTED] [Cache](dashboard/cache.md) separates
+    RAM budget, managed disk quota, guard reservations and filesystem use.
+16. **Stall diagnostics.** [IMPLEMENTED] Each row can show the eight most
+    recent slow reads, their duration and whether they followed a seek.
+17. **Historical statistics.** [IMPLEMENTED] Five-minute and one-hour
+    charts show peaks and time-weighted averages across observed periods.
+18. **Freshness.** [IMPLEMENTED] The views distinguish missing and stale
+    measurements from an observed idle interval.
+19. **Responsive layout.** [IMPLEMENTED] The [viewer](dashboard/interface.md)
+    adapts monitors, controls and session cards to desktop and phone widths.
+20. **End-to-end accuracy tests.** [SIMULATED] The
+    [browser suite](dashboard/browser-tests.md) checks synthetic data.
+    The [mounted Linux test](dashboard/performance.md#mounted-linux-check)
+    compares a synthetic fixture read with Core delivery and history.
 
 ## Flodni Bridge
 

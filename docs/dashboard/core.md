@@ -67,13 +67,16 @@ individual rows.
 - [Storage summaries](storage-api.md) cover disk cache and warmup in
   `cache` and local catalog and window state in `usenet`. Core omits
   `cache` when the allocation guard is busy and `usenet` when the catalog
-  is busy. An absent section means unavailable. Whole-volume usage and
-  current provider health remain unknown.
+  is busy. An absent section means unavailable. Optional
+  `cache.filesystem` reports capacity, free and available space on a
+  verified filesystem. Connection counts and downloads cannot establish
+  current provider health.
 - `open_sessions` counts torrent file sessions and individual open Usenet
   handles. Scans can contribute to both counts.
 - `sessions_visible` says whether the authenticated reader can see the
   [playback observations](playback-api.md) in `sessions`. The array holds
-  up to 64 rows. It is empty on an open listener.
+  up to 64 rows. It is empty on an open listener. Each visible row can
+  include [delivery rates and recent stalls](activity.md).
 
 These measurements can change independently while Core builds the summary.
 The response contains no paths, hashes, addresses or session IDs.

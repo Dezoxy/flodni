@@ -100,8 +100,8 @@ token. The other source remains available independently.
 | `GET /trends.css`, `GET /trends.mjs` | Viewer | Import trends assets |
 | `GET /movies-tv.css`, `GET /movies-tv.mjs` | Viewer | Movies and TV assets |
 | `GET /imports.css`, `GET /imports.mjs` | Viewer | Imports assets |
-| `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.1"}` |
-| `GET /api/core` | Viewer | Core version, uptime, open session count, swarm, memory and optional session, cache and Usenet details |
+| `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.2"}` |
+| `GET /api/core` | Viewer | Core version, uptime, session count, swarm, memory and optional traffic, playback, cache and Usenet details |
 | `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs and optional daily history |
 | `GET /api/movies` | Viewer | Movie stubs from Core `GET /api/library/list?type=movies` |
 | `GET /api/tv` | Viewer | Episode stubs from Core `GET /api/library/list?type=tv` |
@@ -115,13 +115,23 @@ the same authenticated HTTPS origin. There is no fallback page for
 unrecognized paths.
 
 The [projection](sources_projection.go) emits only known fields. Dashboard
-2026.12.1 accepts Core Git tags such as `core-v2026.12.29` and returns
-the binary version `v2026.12.29` to existing viewers. Core development
+2026.12.2 accepts Core Git tags such as `core-v2026.12.30` and returns
+the binary version `v2026.12.30` to existing viewers. Core development
 builds report `dev` without a revision hash. Unknown swarm samples and
 seeder counts stay null. Optional session data requires both
 `sessions_visible` and `sessions`, with up to 64 rows. A hidden list must
 be empty even when the total is positive. Unsafe titles become
-`Hidden title`. Bridge stages and client outcomes remain separate.
+`Hidden title`.
+
+The [planned pairing](../docs/dashboard/install.md#planned-release-pairing)
+adds [aggregate traffic](../docs/dashboard/traffic.md) and
+[session activity](../docs/dashboard/activity.md). Older Core versions
+can omit these groups. Core retains up to one hour of traffic in memory.
+[Optional Plex matching](../docs/dashboard/playback-api.md#optional-plex-sessions)
+runs on Core. Dashboard needs no Plex credential. Review viewer access
+before enabling playback details or player names.
+
+Bridge stages and client outcomes remain separate.
 [Import trends](../docs/dashboard/trends.md) uses up to 120 daily rows
 grouped by application and protocol across 30 UTC dates including today.
 Missing, busy or degraded history leaves current jobs available.

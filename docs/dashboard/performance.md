@@ -94,6 +94,15 @@ This single observation covers a paused reader. It leaves the impact of
 polling during sustained playback unmeasured. The check did not exercise
 authenticated session details, Dashboard or the browser.
 
+The `warm-on-add` variant checks accuracy with a synthetic torrent on
+a real Linux FUSE mount. It waits for a zero-delivery baseline before
+reading the warmed 8 MiB head and 4 MiB tail with the seeder stopped.
+It checks both hashes, requires at least 12 MiB of successful torrent
+delivery attributed to disk and looks for a matching positive interval
+in [traffic history](traffic.md). Kernel read-ahead can add bytes. The
+latest interval may already be idle by the time the test reads history.
+This test exercises Core directly and makes no live provider requests.
+
 ## Benchmark limits
 
 HTTP allocations include the viewer, Dashboard and synthetic sources in

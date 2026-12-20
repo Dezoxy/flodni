@@ -8,13 +8,27 @@ Unknown object fields stay private. Required snapshot validation and the
 
 ## Core
 
-Dashboard 2026.12.1 accepts a Core Git tag in the source `version` field
+Dashboard 2026.12.2 accepts a Core Git tag in the source `version` field
 and returns the [binary version](core.md) through `GET /api/core`. For
-example, `core-v2026.12.29` becomes `v2026.12.29` before Overview and
+example, `core-v2026.12.30` becomes `v2026.12.30` before Overview and
 Service health read it. Existing `vYYYY.M.N` and `YYYY.M.N` versions pass
 through unchanged. Development builds still appear as `dev`. Malformed
 tags and other product prefixes fail validation. Bridge continues to
 require an unprefixed version.
+
+The [traffic projection](../../dashboard/projection_traffic.go) accepts
+[process counters and connection counts](traffic.md) in `io` independently
+of `traffic`. Rates require a sample no more than six seconds old and a
+matching final history row. Invalid history drops the rate group. A
+baseline can still carry counters before any rate is known.
+
+The [activity projection](../../dashboard/projection_activity.go) checks
+[delivery rates and recent stalls](activity.md) independently for each
+visible row. It accepts [Plex details](playback-api.md#optional-plex-sessions)
+only on confirmed torrent and Usenet rows. A malformed optional group
+leaves the other groups and the rest of the session available. For
+torrents, `last_read_end` requires a known start and both offsets inside
+the file, including its exclusive end.
 
 With opt-in support in Core, a visible, confirmed torrent session can
 include a `player_label` string of up to 64 UTF-8 bytes. Dashboard applies
@@ -31,7 +45,10 @@ data. A missing block cannot establish that a component is disabled.
 
 - `cache` reports disk quota, warm heads and tails, fill outcomes,
   evictions, drops and the volume guard. Tracked bytes require a ready
-  cache. Whole-volume usage remains null.
+  cache. The guard's `volume.used_bytes` remains null. A separate
+  [filesystem sample](storage-api.md) reports capacity, free and available
+  bytes when startup verification succeeded and the sample is no more
+  than 90 seconds old.
 - `usenet` reports local readiness, the configured connection limit,
   catalog, window cache and warmup. A ready library can also be degraded.
   Catalog usage requires `usage_known`. Window usage requires a ready

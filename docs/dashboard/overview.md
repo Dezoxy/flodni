@@ -12,9 +12,10 @@ entry, on manual refresh and every two seconds while visible. Changing
 views or hiding the tab stops requests. **Reachable** means Dashboard
 returned a valid summary. It says nothing about a particular media file.
 
-- **Download speed** converts useful torrent bytes per second to decimal
-  bits per second. The chart keeps up to five minutes of rate observations
-  in this tab. Reloading clears them. The first sample appears as a dot.
+- **Download speed** is the fallback for older Core summaries. It shows
+  useful torrent payload in decimal bits per second. The chart keeps up
+  to five minutes of rate observations in this tab. Reloading clears
+  them. The first sample appears as a dot.
   The swarm age at refresh reflects Core's separate sampling cycle,
   normally 15 seconds. The chart identifies samples by subtracting the
   reported sample age from Core uptime, allowing one second for rounding.
@@ -26,10 +27,11 @@ returned a valid summary. It says nothing about a particular media file.
   appear on multiple torrents. Core can report an unknown seeder total.
 - **RAM buffer** shows cached payload against the budget. The dark segment
   is the portion accessed within 120 seconds. Used includes active bytes.
-- **File sessions** can include media scans. Confirmed means Core matched
-  a playback event. Only displayed rows contribute to the confirmation
-  count. Older or restricted summaries can omit details. Torrent sessions
-  and open Usenet handles share a limit of 64 rows per response.
+- **File sessions** can include media scans. Core can confirm a row
+  through a playback event or an exact [Plex match](playback-api.md).
+  Only displayed rows contribute to the confirmation count. Older or
+  restricted summaries can omit details. Torrent sessions and open
+  Usenet handles share a limit of 64 rows per response.
 - **First byte** measures the delay from opening to receiving data.
   **Plex time** shows reported progress and the duration if available
   for a confirmed session. Otherwise **Byte offset** shows a file

@@ -25,8 +25,8 @@ the selected chart period unchanged.
 - `#playback` filters confirmed and unconfirmed sessions. It checks stall
   and seek counts, pump position and frontier. Missing offsets have no
   position marker. A measured zero remains visible.
-- `#cache` shows separate head and tail counts, tracked bytes and an
-  unobserved volume size.
+- `#cache` shows separate head and tail counts and tracked bytes. Without
+  a filesystem sample it reports volume use as unobserved.
 - `#usenet` combines Core catalog counts and connection limits with Bridge
   rejection totals for today and seven UTC days.
 - `#trends` compares one, seven and thirty UTC days. It selects a source
@@ -40,6 +40,16 @@ the selected chart period unchanged.
   navigate between views.
 - `#service-health` checks all three versions. A Core failure leaves Bridge
   online, and a manual refresh recovers after the fault clears.
+
+A second synthetic Core fixture exercises the optional measurements.
+It keeps file delivery active while both downloads are idle, then starts
+both downloads. The browser checks the three rates, chart ranges, gaps,
+keyboard navigation, stale data and recovery. It also checks Plex time
+separately from file offsets, seek stalls, Usenet delivery, cache source
+shares, filesystem space, article activity and lookup ratios. These
+checks exercise Dashboard's filtering and rendering with known inputs.
+The [mounted Linux test](performance.md#mounted-linux-check) separately
+checks delivery measurements produced by Core.
 
 The suite checks anonymous and cross-site denial, no-store and CSP headers,
 private markers, browser errors, theme switching and page width at 1440,
