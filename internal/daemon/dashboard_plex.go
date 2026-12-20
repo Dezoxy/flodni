@@ -1,0 +1,265 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"flodni/internal/catalog"
+	"flodni/internal/config"
+)
+
+const (
+	dashboardPlexInterval = 5 * time.Second
+	dashboardPlexMaxBody  = 1 << 20
+)
+
+// Path is the absolute virtual file, including the mount prefix. ID is
+// process-local. OpenedAt (Unix nanoseconds) distinguishes a reopen that
+// preserves a session ID. None of these fields belong on the wire.
+type dashboardPlexOpen struct {
+	Path     string
+	ID       uint64
+	OpenedAt int64
+}
+
+type dashboardPlexPlayback struct {
+	PositionMS  *int64 `json:"position_ms"`
+	DurationMS  *int64 `json:"duration_ms"`
+	State       string `json:"state"`
+	PlayerLabel string `json:"player_label,omitempty"`
+	Client      string `json:"client"`
+	Decision    string `json:"decision"`
+	VideoCodec  string `json:"video_codec"`
+	AudioCodec  string `json:"audio_codec"`
+	Resolution  string `json:"resolution"`
+}
+
+type dashboardPlexSample struct {
+	at     time.Time
+	config *config.Config
+	rows   map[dashboardPlexOpen]dashboardPlexPlayback
+}
+
+type dashboardPlexPoller struct {
+	client *http.Client
+	open   func() []dashboardPlexOpen
+	latest atomic.Pointer[dashboardPlexSample]
+}
+
+// open must return an in-memory census, including duplicate paths. Stop at
+// dashboardSessionLimit+1 to signal overflow. Never pass a page of results.
+func newDashboardPlexPoller(open func() []dashboardPlexOpen) *dashboardPlexPoller {
+	client := catalog.NewClient(2 * time.Second)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &dashboardPlexPoller{client: client, open: open}
+}
+
+func dashboardPlexEnabled() bool {
+	return os.Getenv("FLODNI_DASHBOARD_PLEX_SESSIONS") == "1"
+}
+
+// run has a single background caller. A summary request can only read a
+// snapshot, never start a refresh or wait on the network.
+func (p *dashboardPlexPoller) run(ctx context.Context) {
+	if !dashboardPlexEnabled() {
+		return
+	}
+	defer p.client.CloseIdleConnections()
+	defer p.latest.Store(nil)
+	ticker := time.NewTicker(dashboardPlexInterval)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		p.refresh(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (p *dashboardPlexPoller) snapshot() map[dashboardPlexOpen]dashboardPlexPlayback {
+	return p.snapshotAt(time.Now())
+}
+
+func (p *dashboardPlexPoller) snapshotAt(now time.Time) map[dashboardPlexOpen]dashboardPlexPlayback {
+	sample := p.latest.Load()
+	if sample == nil || !dashboardPlexEnabled() || sample.config != gc() || now.Sub(sample.at) >= 2*dashboardPlexInterval {
+		return nil
+	}
+	rows := make(map[dashboardPlexOpen]dashboardPlexPlayback, len(sample.rows))
+	for _, reader := range p.uniqueOpens() {
+		if playback, ok := sample.rows[reader]; ok {
+			if !playerLabelsEnabled() {
+				playback.PlayerLabel = ""
+			}
+			rows[reader] = playback
+		}
+	}
+	return rows
+}
+
+func (p *dashboardPlexPoller) uniqueOpens() map[string]dashboardPlexOpen {
+	open := p.open()
+	if len(open) == 0 || len(open) > dashboardSessionLimit {
+		return nil
+	}
+	single := make(map[string]dashboardPlexOpen, len(open))
+	for _, reader := range open {
+		if _, ok := single[reader.Path]; ok || reader.ID == 0 || reader.OpenedAt <= 0 {
+			single[reader.Path] = dashboardPlexOpen{}
+		} else {
+			single[reader.Path] = reader
+		}
+	}
+	for path, reader := range single {
+		if reader.ID == 0 {
+			delete(single, path)
+		}
+	}
+	return single
+}
+
+func (p *dashboardPlexPoller) refresh(ctx context.Context) {
+	sample := p.poll(ctx)
+	p.latest.Store(sample)
+}
+
+func (p *dashboardPlexPoller) poll(ctx context.Context) *dashboardPlexSample {
+	cfg := gc()
+	if !dashboardPlexEnabled() || cfg == nil || cfg.Plex.Token == "" || cfg.FuseMountPath == "" {
+		return nil
+	}
+	mount, err := filepath.Abs(cfg.FuseMountPath)
+	if err != nil {
+		return nil
+	}
+	base, err := url.Parse(strings.TrimSpace(cfg.Plex.URL))
+	if err != nil || base.Hostname() == "" || (base.Scheme != "http" && base.Scheme != "https") ||
+		base.User != nil || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" {
+		return nil
+	}
+	readers := p.uniqueOpens()
+	if len(readers) == 0 {
+		return nil
+	}
+	at := time.Now()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.JoinPath("status/sessions").String(), nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-Plex-Token", cfg.Plex.Token)
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, dashboardPlexMaxBody+1))
+	if err != nil || len(body) > dashboardPlexMaxBody {
+		return nil
+	}
+	var result struct {
+		MediaContainer struct {
+			Size      *int
+			TotalSize *int
+			Offset    int
+			Metadata  []dashboardPlexVideo
+		}
+	}
+	if json.Unmarshal(body, &result) != nil {
+		return nil
+	}
+	container := result.MediaContainer
+	count := len(container.Metadata)
+	if count == 0 || count > dashboardSessionLimit || container.Offset != 0 ||
+		container.Size == nil || *container.Size != count || container.TotalSize != nil && *container.TotalSize != count {
+		return nil
+	}
+	matcher := subtitlePartMatcher{mount: mount, pathMap: cfg.PlexPathMap}
+	rows := make(map[dashboardPlexOpen]dashboardPlexPlayback)
+	// Consume the path on its first appearance, even if the entry itself
+	// cannot supply playback data. A second occurrence revokes any result.
+	budget := dashboardSessionLimit
+	for _, video := range container.Metadata {
+		for _, media := range video.Media {
+			for _, part := range media.Part {
+				if budget == 0 || ctx.Err() != nil {
+					return nil
+				}
+				budget--
+				path := dashboardPlexPath(&matcher, part.File)
+				reader, ok := readers[path]
+				if !ok || path == "" {
+					continue
+				}
+				if _, seen := rows[reader]; seen || len(video.Media) != 1 || len(media.Part) != 1 {
+					delete(rows, reader)
+					delete(readers, path)
+					continue
+				}
+				playback, valid := video.project()
+				if !valid {
+					delete(readers, path)
+					continue
+				}
+				rows[reader] = playback
+			}
+		}
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	return &dashboardPlexSample{at: at, config: cfg, rows: rows}
+}
+
+// Reuse the subtitle migration's namespace rules without reading the stub
+// or following the link. Only a configured library root permits Readlink.
+func dashboardPlexPath(m *subtitlePartMatcher, path string) string {
+	if len(path) > 4096 || !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.Count(path, "/") > 64 {
+		return ""
+	}
+	local, root, rel := m.translate(path)
+	if _, ok := subtitleRelativePath(m.mount, local); ok {
+		return local
+	}
+	if root == "" || rel == "." {
+		return ""
+	}
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = dir.Close() }()
+	if !subtitlePathParents(dir, rel) {
+		return ""
+	}
+	target, err := dir.Readlink(rel)
+	if err != nil {
+		return ""
+	}
+	if !filepath.IsAbs(target) {
+		if !cleanRelativeSubtitleTarget(target) {
+			return ""
+		}
+		target = filepath.Join(filepath.Dir(path), target)
+	} else if filepath.Clean(target) != target {
+		return ""
+	}
+	resolved, _, _ := m.translate(target)
+	if _, ok := subtitleRelativePath(m.mount, resolved); !ok {
+		return ""
+	}
+	return resolved
+}
