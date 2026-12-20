@@ -12,6 +12,8 @@ LABEL org.opencontainers.image.title="Flodni Dashboard" \
       org.opencontainers.image.source="https://github.com/dezoxy/flodni" \
       org.opencontainers.image.licenses="GPL-3.0-only"
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build /usr/share/common-licenses/GPL-3 /usr/share/common-licenses/GPL-3
+COPY --from=build /usr/local/go/LICENSE /usr/local/go/LICENSE
 COPY --from=build /out/flodni-dashboard /flodni-dashboard
 USER 65534:65534
 EXPOSE 8091

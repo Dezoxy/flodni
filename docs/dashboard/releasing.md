@@ -15,8 +15,8 @@ docker run --rm --network none --read-only flodni-dashboard:ci --version
 
 The [Dockerfile](../../dashboard/Dockerfile) cross-compiles a static Linux
 binary from the [Dashboard module](../../dashboard/go.mod). The runtime
-contains the binary and CA bundle. It runs as UID and GID 65534. Mount
-credentials only at runtime. Follow the
+contains the binary, CA bundle, GPLv3 text and Go license. It runs as UID
+and GID 65534. Mount credentials only at runtime. Follow the
 [private listener guide](../../dashboard/README.md#private-listener-and-login).
 
 The workflow checks Dashboard changes on pull requests and pushes to
@@ -24,6 +24,7 @@ The workflow checks Dashboard changes on pull requests and pushes to
 runners check formatting, vet, race tests and Node tests when present.
 An isolated smoke test starts the read-only container with a synthetic
 password and checks liveness, anonymous denial and the signed-in version.
+It also compares both license files with the builder copies byte for byte.
 
 ## Release gates
 

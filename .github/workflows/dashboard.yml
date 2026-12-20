@@ -65,6 +65,12 @@ jobs:
             --mount "type=bind,source=$password,target=/run/secrets/viewer,readonly" \
             --env DASHBOARD_PASSWORD_FILE=/run/secrets/viewer flodni-dashboard:ci)
           trap 'docker stop "$id" >/dev/null' EXIT
+          for license in /usr/share/common-licenses/GPL-3 /usr/local/go/LICENSE; do
+            copy=$(mktemp)
+            docker cp "$id:$license" "$copy"
+            test -s "$copy"
+            docker run --rm --network none flodni-dashboard-source:ci cat "$license" | cmp "$copy" -
+          done
           docker run --rm -i --network "container:$id" --read-only --cap-drop ALL \
             --security-opt no-new-privileges --env EXPECTED_VERSION="$version" \
             flodni-dashboard-source:ci sh -eu <<'SH'
