@@ -255,7 +255,7 @@ function render(container, { signal }) {
   list.append(toolbar, cards);
   const key = el('details', 'panel pb-key');
   key.append(el('summary', '', 'How to read these measurements'),
-    el('p', '', 'One open file session may have several handles. Scans can open files too. Confirmation means Core received a matching playback event. Only torrent sessions currently appear here.'),
+    el('p', '', 'One torrent session may represent several open handles. Each Usenet handle has its own row when supported by Core. Scans can open files too. Confirmation means Core matched playback.'),
     el('p', '', 'Dots mark byte positions within the file. The pump follows the player offset. The frontier ends the consecutive verified pieces after the last read. Available ahead also includes RAM. Both checks look up to 1 GiB ahead.'),
     el('p', '', 'These offsets do not measure viewing time. Rereads can push served bytes past the file size. After seek counts a subset of stalls. Swarm figures cover the entire torrent and may repeat across open files. A dash means unavailable.'));
   container.replaceChildren(overview, list, key);
