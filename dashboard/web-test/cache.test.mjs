@@ -1,0 +1,81 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { view, cacheSnapshot, fraction, loadCache } from '../web/cache.mjs';
+
+const memory = { used_bytes: 4096, active_bytes: 512, budget_bytes: 8192, entries: 4 };
+const volume = { enabled: true, startup_verified: true, used_bytes: null, limit_bytes: 65536,
+  reserved_bytes: 1024, refusals: 0 };
+const cache = { enabled: true, ready: true, degraded: false, tracked_bytes: 0, limit_bytes: 16384,
+  heads: 4, tails: 2, evicted_heads: 3, evicted_tails: 1, unverified_drops: 7, write_queue_drops: 6,
+  queued: 1, paused: true, warmed: 8, failed: 2, no_room: 5, volume };
+
+test('Cache separates RAM, disk tracking and unobserved volume use', () => {
+  assert.deepEqual([view.id,view.title,view.group,view.icon], ['cache','Cache','Monitor','cache']);
+  const result = cacheSnapshot({ memory, cache: { ...cache, detail: 'private' } });
+  assert.deepEqual(result, { memory, cache });
+  assert.equal(result.cache.volume.used_bytes, null);
+  assert.equal(result.cache.tracked_bytes, 0);
+  assert.deepEqual(cacheSnapshot({ memory }), { memory });
+  const disabled = { ...cache, enabled: false, ready: false, tracked_bytes: null };
+  assert.deepEqual(cacheSnapshot({ memory, cache: disabled }), { memory, cache: disabled });
+});
+
+test('missing or unsafe fields cannot become cache figures', () => {
+  for (const bad of [null, {}, { memory: { ...memory, active_bytes: -1 } },
+    { memory, cache: null }, { memory, cache: { ...cache, heads: 'private' } },
+    { memory, cache: { ...cache, failed: 0.1 } }, { memory, cache: { ...cache, paused: 1 } },
+    { memory, cache: { ...cache, volume: { ...volume, used_bytes: undefined } } },
+    { memory, cache: { ...cache, tracked_bytes: 2 ** 53 } }]) {
+    assert.equal(cacheSnapshot(bad), null);
+  }
+});
+
+test('an unknown size or missing denominator has no ratio, overage remains visible', () => {
+  assert.equal(fraction(null, 10), null);
+  assert.equal(fraction(4, 0), null);
+  assert.equal(fraction(0, 10), 0);
+  assert.equal(fraction(10, 10), 1);
+  assert.equal(fraction(11, 10), 1.1);
+});
+
+test('one bounded same-origin fetch, cancellation discards late results', async () => {
+  const c = new AbortController();
+  const calls = [];
+  const request = async (path, options) => {
+    calls.push({ path, options });
+    return Response.json({ memory, cache });
+  };
+  assert.deepEqual(await loadCache(c.signal, request), { memory, cache });
+  assert.equal(calls.length, 1);
+  const [{path, options}] = calls;
+  assert.equal(path, '/api/core');
+  assert.equal(options.credentials, 'same-origin');
+  assert.equal(options.mode, 'same-origin');
+  assert.equal(options.redirect, 'error');
+  assert.equal(options.cache, 'no-store');
+  assert.equal(await loadCache(c.signal, async () => {
+    c.abort();
+    return Response.json({ memory, cache });
+  }), undefined);
+  assert.ok(options.signal.aborted);
+  assert.equal(await loadCache(c.signal, request), undefined);
+  assert.equal(calls.length, 1);
+});
+
+test('failures expose a fixed explanation and no raw data', async () => {
+  for (const [response, pattern] of [
+    [new Response('private', { status: 401 }), /sign in/i],
+    [new Response('private', { status: 403 }), /access denied/i],
+    [new Response('private', { status: 404 }), /configure/i],
+    [new Response('private', { status: 502 }), /unavailable/i],
+    [Response.json({ memory: 'private' }), /invalid/i], [new Response('private'), /invalid/i],
+    [new Error('private'), /unavailable/i], [new DOMException('private','TimeoutError'), /timed out/i],
+  ]) {
+    const result = await loadCache(new AbortController().signal, async () => {
+      if (response instanceof Error) throw response;
+      return response;
+    });
+    assert.match(result.error, pattern);
+    assert.doesNotMatch(result.error, /private/);
+  }
+});
