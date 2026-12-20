@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import {
-  views, resolveView, findViews, themePreference, checkVersion, rememberCheck, healthAnnouncement,
+  views, resolveView, findViews, search, themePreference, checkVersion, rememberCheck, healthAnnouncement,
 } from '../web/app.mjs';
 
 const sampleViews = [
@@ -110,5 +110,29 @@ test('service health announces the result and fixed guidance on failure', async 
     assert.ok(message.includes(failure.status));
     assert.doesNotMatch(message, /private|online/i);
     assert.ok(message.length > failure.status.length + 'Dashboard. '.length);
+  }
+});
+
+test('search stays open for internal focus and closes on Tab away or a pointer exit', () => {
+  const field = new EventTarget();
+  const input = { closest: () => field, value: 'health' };
+  const link = {};
+  const results = { hidden: false };
+  field.contains = target => target === input || target === link;
+  search(input, results);
+  function leaveFor(relatedTarget) {
+    field.dispatchEvent(Object.assign(new Event('focusout'), { relatedTarget }));
+  }
+  for (const target of [link, input]) {
+    leaveFor(target);
+    assert.equal(results.hidden, false);
+    assert.equal(input.value, 'health');
+  }
+  for (const target of [{}, null]) {
+    results.hidden = false;
+    input.value = 'health';
+    leaveFor(target);
+    assert.equal(results.hidden, true);
+    assert.equal(input.value, '');
   }
 });

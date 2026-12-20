@@ -186,9 +186,7 @@ function navigation() {
   };
 }
 
-function search() {
-  const input = byId('find');
-  const results = byId('results');
+export function search(input = byId('find'), results = byId('results')) {
   const field = input.closest('search');
   function show() {
     const matches = findViews(input.value);
@@ -202,9 +200,9 @@ function search() {
   }
   input.onfocus = input.oninput = show;
   input.onclick = show;
-  field.onfocusout = event => {
+  field.addEventListener('focusout', event => {
     if (!field.contains(event.relatedTarget)) hide();
-  };
+  });
   results.onclick = event => {
     if (!event.target.closest('a')) return;
     hide();
