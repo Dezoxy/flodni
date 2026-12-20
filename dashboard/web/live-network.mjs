@@ -279,7 +279,7 @@ function flowMetrics() {
     ['Engine fetch', f => formatRate(f.rates.fetch)],
     ['Usenet delivery', f => formatRate(f.rates.usenetDelivery), true],
     ['Active transfers', f => number(f.transfers), true],
-    ['Connection limit', (_, d) => number(d.limit), true],
+    ['Connection limit', (_, d) => d.limit > 0 ? number(d.limit) : 'Unknown', true],
   ].map(([label, value, newsOnly]) => {
     const item = el('div');
     const reading = el('dd');
