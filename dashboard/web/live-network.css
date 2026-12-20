@@ -1,0 +1,163 @@
+.net-panel {
+  container-type: inline-size;
+  --intake: var(--focus);
+  --wire: color-mix(in srgb, var(--muted), var(--edge) 60%);
+}
+.net-panel .panel-head { flex-wrap: wrap; }
+.net-summary { font: .9rem/1.5 var(--mono); color: var(--muted); }
+.net-warning { color: var(--bad); }
+.net-graph {
+  position: relative;
+  height: clamp(355px, 36cqw, 480px);
+  margin: 0 var(--gutter);
+}
+.net-routes {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.net-routes path { vector-effect: non-scaling-stroke; }
+.net-guides { stroke: var(--line); stroke-width: 1; }
+.net-route {
+  stroke: var(--wire);
+  stroke-width: 2;
+  stroke-dasharray: 6 6;
+}
+.net-fan { stroke: var(--wire); stroke-width: 1; }
+.net-fan path:not(.net-point) { opacity: .46; }
+.net-point { stroke: var(--muted); stroke-width: 5; }
+.net-inlet { stroke: var(--intake); stroke-width: 5; }
+.net-flow {
+  stroke: var(--surface);
+  stroke-width: 2;
+  stroke-dasharray: 9 39;
+}
+.net-panel[data-speed="0"] .net-inlet { stroke: var(--edge); stroke-width: 1; }
+.net-panel[data-speed="0"] :is(.net-flow, .net-motion) { display: none; }
+.net-panel[data-speed="1"] { --pulse: 3.2s; }
+.net-panel[data-speed="2"] { --pulse: 2s; }
+.net-panel[data-speed="3"] { --pulse: 1.2s; }
+.net-panel[data-speed="4"] { --pulse: .75s; }
+.net-panel[data-speed="5"] { --pulse: .45s; }
+@keyframes net-intake { to { stroke-dashoffset: -48; } }
+@media (prefers-reduced-motion: no-preference) {
+  .net-flow { animation: net-intake var(--pulse) linear infinite; }
+  .net-paused .net-flow { animation-play-state: paused; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .net-panel .net-motion { display: none; }
+}
+
+.net-node {
+  position: absolute;
+  left: var(--x);
+  top: var(--y);
+  transform: translate(-50%, -50%);
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  border: 2px solid var(--ink);
+  color: var(--ink);
+  background: var(--surface);
+  box-shadow: 0 0 0 4px var(--surface), 0 0 0 5px var(--line);
+}
+.net-node[aria-pressed=true] {
+  background: var(--active);
+  color: var(--contrast);
+  box-shadow: 0 0 0 4px var(--surface), 0 0 0 6px var(--intake);
+}
+.net-node:focus-visible { outline-offset: 9px; }
+.net-node:hover .net-caption { text-decoration: underline; text-underline-offset: 3px; }
+.net-peers { --x: 8%; --y: 32%; }
+.net-engine { --x: 39%; --y: 32%; }
+.net-usenet { --x: 39%; --y: 79%; }
+.net-cache { --x: 59%; --y: 56%; }
+.net-fuse { --x: 75%; --y: 56%; }
+.net-readers { --x: 91%; --y: 32%; }
+.net-caption {
+  position: absolute;
+  bottom: calc(100% + 13px);
+  left: 50%;
+  transform: translateX(-50%);
+  text-align: center;
+  font-size: .96rem;
+  font-weight: 500;
+  color: var(--ink);
+  line-height: 1.4;
+  white-space: nowrap;
+  background: var(--surface);
+  padding: 2px 6px;
+  border-radius: 3px;
+}
+.net-value {
+  display: block;
+  font: .85rem/1.5 var(--mono);
+  color: var(--muted);
+}
+.net-engine .net-value { color: var(--intake); }
+.net-fuse .net-caption, .net-usenet .net-caption { bottom: auto; top: calc(100% + 13px); }
+
+.net-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  padding: 14px var(--gutter) 18px;
+  min-height: 68px;
+  font-size: .9rem;
+  color: var(--muted);
+}
+.net-legend span { display: inline-flex; align-items: center; gap: 10px; }
+.net-legend span::before { content: ""; width: 22px; }
+.net-measured::before { border-top: 4px solid var(--intake); }
+.net-logical::before { border-top: 2px dashed var(--wire); }
+.net-legend .net-density::before { width: 7px; height: 7px; background: var(--muted); border-radius: 50%; }
+.net-motion {
+  width: auto;
+  padding: 6px 12px;
+  margin-left: auto;
+  background: var(--input);
+  color: var(--ink);
+  border: 1px solid var(--edge);
+}
+.net-details {
+  border-top: 1px solid var(--line);
+  padding: 20px var(--gutter);
+  display: flex;
+  align-items: baseline;
+  gap: 12px 28px;
+  flex-wrap: wrap;
+}
+.net-details h2 { font-size: .82rem; }
+.net-details p { font-size: .95rem; }
+
+@container (max-width: 740px) {
+  .net-graph { height: 600px; }
+  .net-routes > g { transform: matrix(0, 1, 1, 0, 0, 0); }
+  .net-node { left: var(--y); top: var(--x); width: 46px; height: 46px; }
+  .net-node .net-caption {
+    left: calc(100% + 14px);
+    top: 50%;
+    bottom: auto;
+    transform: translateY(-50%);
+    text-align: left;
+    font-size: .9rem;
+  }
+  .net-engine .net-caption, .net-usenet .net-caption {
+    top: calc(100% + 10px);
+    left: 50%;
+    transform: translateX(-50%);
+    text-align: center;
+  }
+  .net-cache .net-caption { left: auto; right: calc(100% + 14px); text-align: right; }
+  .net-legend { gap: 12px 18px; font-size: .82rem; border-top: 1px solid var(--line); }
+  .net-motion { margin-left: 0; }
+  .net-details { display: grid; }
+}
+@container (max-width: 400px) {
+  .net-summary { font-size: .8rem; }
+  .net-value { font-size: .77rem; }
+  .net-node .net-caption { font-size: .86rem; }
+}
