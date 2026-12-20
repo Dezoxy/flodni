@@ -1,0 +1,270 @@
+export const view = { id: 'imports', title: 'Imports', group: 'Library', icon: 'imports', render };
+
+const apps = { sonarr: 'Sonarr', radarr: 'Radarr' };
+const protocols = { torrent: 'Torrent', usenet: 'Usenet' };
+const stages = {
+  in_progress: 'In progress', staged: 'Staged', on_hold: 'On hold', failed: 'Failed', unknown: 'Unknown',
+};
+const outcomes = {
+  imported: 'Imported', failed: 'Failed', partial: 'Partial', mixed: 'Mixed',
+  unknown: 'Unconfirmed', unavailable: 'Unavailable',
+};
+const labels = { ...outcomes, pending: 'Pending', unstaged: 'Not staged' };
+const filters = [
+  ['app', 'All apps', apps], ['protocol', 'All protocols', protocols],
+  ['stage', 'All stages', stages], ['outcome', 'All outcomes', labels],
+];
+
+// A fallback rejection cannot establish article loss. Match the entire code.
+const rejections = {
+  nzb_body_unreadable: 'Core could not read the NZB upload.',
+  nzb_invalid: 'Check the NZB structure and metadata.',
+  nzb_segment_gap: 'The NZB skips a segment number.',
+  manifest_layout: 'The file layout cannot form a valid manifest.',
+  nzb_too_large: 'The NZB exceeds the upload limit.',
+  nzb_subject_unsupported: 'No supported filename in the NZB subject.',
+  nzb_no_supported_video: 'No supported video or archive set.',
+  'nzb_no_supported_video.samples_only': 'Only sample videos were recognized.',
+  'nzb_no_supported_video.sidecars_only': 'Only sidecar files were recognized.',
+  'nzb_no_supported_video.unknown_suffix': 'Check the file extension.',
+  'nzb_no_supported_video.opaque_or_ambiguous': 'Filenames are opaque or ambiguous.',
+  nzb_password_layout: 'Unsupported password metadata or layout.',
+  nzb_mixed_layout: 'The NZB mixes incompatible file layouts.',
+  nzb_archive_volumes: 'Check archive volume numbering.',
+  boundary_geometry: 'Article boundaries disagree with the file layout.',
+  boundary_video_signature: 'Core could not verify the video signature.',
+  plaintext_video_unverified: 'Core could not verify the plaintext video.',
+  archive_header: 'Core could not verify the archive headers.',
+  'archive_header.signature': 'Unrecognized RAR signature.',
+  'archive_header.truncated': 'Incomplete RAR header.',
+  'archive_header.checksum': 'RAR header checksum failed.',
+  'archive_header.unsupported_flags': 'Unsupported RAR header flags.',
+  'archive_header.volume_mismatch': 'Check the RAR volume order.',
+  archive_member: 'Unsupported video layout in the archive.',
+  archive_compression: 'Unsupported archive compression.',
+  archive_span: 'Core could not verify archive byte ranges.',
+  archive_tail: 'Core could not verify the archive ending.',
+  archive_encryption: 'Unsupported archive encryption.',
+  archive_password_unavailable: 'Check the archive password or recovery key.',
+  archive_password_unverified: 'Core could not verify the archive password.',
+  archive_kdf_limit: 'Key derivation exceeds the resource limit.',
+  article_missing: 'The provider confirmed a required article is missing.',
+};
+const issues = {
+  'Sign-in required': 'Reload the page and sign in as viewer.',
+  'Access denied': 'Check the Dashboard proxy and origin settings.',
+  'Bridge disabled': 'Configure the optional Bridge connection to see import jobs.',
+  'Bridge unavailable': 'Check the Bridge connection, then refresh this view.',
+  'Bridge timed out': 'No response within 8 seconds. Refresh this view to try again.',
+  'Invalid Bridge response': 'Check that Dashboard and Bridge support the same snapshot format.',
+};
+
+function validJob(job) {
+  if (!job || ![job.app, job.protocol, job.stage, job.outcome, job.title, job.detail]
+    .every(value => typeof value === 'string')) return false;
+  if (!Object.hasOwn(apps, job.app) || !Object.hasOwn(protocols, job.protocol) ||
+      !Object.hasOwn(stages, job.stage) || !Object.hasOwn(outcomes, job.outcome)) return false;
+  if (!/^[\p{L}\p{N} ()+\[\]'-]+$/u.test(job.title) || !job.title.trim() ||
+      new TextEncoder().encode(job.title).length > 160 || /[a-f0-9]{16}/i.test(job.title) ||
+      /[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/i.test(job.title)) return false;
+  if (job.stage !== 'staged' && job.outcome !== 'unknown') return false;
+  if (job.reason === 'rejected') {
+    return job.protocol === 'usenet' && job.stage === 'failed' && /^[a-z_.]{0,80}$/.test(job.detail);
+  }
+  if (job.detail !== '') return false;
+  if (job.stage === 'on_hold') {
+    return job.protocol === 'usenet' && ['temporary', 'interrupted', 'unknown'].includes(job.reason);
+  }
+  return job.reason === (['in_progress', 'staged'].includes(job.stage) ? 'none' : 'unknown');
+}
+
+function validSnapshot(data) {
+  return typeof data?.version === 'string' && /^\d{4}\.([1-9]|1[0-2])\.\d{1,10}$/.test(data.version) &&
+    Number.isSafeInteger(data.total_jobs) && Array.isArray(data.jobs) &&
+    data.jobs.length === Math.min(data.total_jobs, 200) && data.truncated === (data.total_jobs > 200) &&
+    data.jobs.every(validJob);
+}
+
+export async function loadImports(signal, request = fetch) {
+  if (signal.aborted) return;
+  try {
+    const response = await request('/api/bridge', {
+      mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+    });
+    if (signal.aborted) return;
+    if (response.status === 401) return { error: 'Sign-in required' };
+    if (response.status === 403) return { error: 'Access denied' };
+    if (response.status === 404) return { error: 'Bridge disabled' };
+    if (!response.ok) return { error: 'Bridge unavailable' };
+    const data = await response.json();
+    if (signal.aborted) return;
+    return validSnapshot(data) ? data : { error: 'Invalid Bridge response' };
+  } catch (error) {
+    if (signal.aborted) return;
+    if (error.name === 'TimeoutError') return { error: 'Bridge timed out' };
+    if (error.name === 'SyntaxError') return { error: 'Invalid Bridge response' };
+    return { error: 'Bridge unavailable' };
+  }
+}
+
+function outcomeKey(job) {
+  if (job.stage === 'in_progress') return 'pending';
+  if (job.stage === 'on_hold' || job.stage === 'failed') return 'unstaged';
+  return job.outcome;
+}
+
+const historyNotes = {
+  imported: 'Client history confirms import.',
+  failed: 'Check the failure in client history.',
+  mixed: 'Some targets imported and others failed.',
+  partial: 'Only some targets have a result.',
+  unavailable: 'Client history could not be checked.',
+  unknown: 'Links ready. No confirmed import yet.',
+};
+
+export function jobStatus(job) {
+  const outcome = labels[outcomeKey(job)];
+  let note = 'No further information.';
+  if (job.stage === 'in_progress') note = 'Bridge is preparing the release.';
+  if (job.stage === 'staged') note = historyNotes[job.outcome];
+  if (job.stage === 'failed') {
+    note = job.reason !== 'rejected' ? 'Check the job in the download client.'
+      : Object.hasOwn(rejections, job.detail) ? rejections[job.detail] : 'NZB rejected. No detail available.';
+  }
+  if (job.stage === 'on_hold') {
+    if (job.reason === 'temporary') note = 'Temporary failure. Check Core and staging.';
+    else if (job.reason === 'interrupted') note = 'Interrupted by a restart. Review the held job.';
+    else note = 'Hold reason unavailable. Check the client queue.';
+  }
+  return { outcome, note };
+}
+
+export function filterJobs(jobs, selected) {
+  const term = (selected.query ?? '').trim().toLowerCase();
+  return jobs.filter(job => job.title.toLowerCase().includes(term) && filters.every(([key]) =>
+    !selected[key] || selected[key] === (key === 'outcome' ? outcomeKey(job) : job[key])));
+}
+
+export function jobCount(snapshot, matches) {
+  const count = snapshot.jobs.length;
+  const total = snapshot.truncated ? count + ' of ' + snapshot.total_jobs + ' jobs loaded'
+    : count + (count === 1 ? ' job' : ' jobs');
+  return matches === count ? total : matches + (matches === 1 ? ' match' : ' matches') + ' · ' + total;
+}
+
+function element(tag, className = '', text = '') {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  return node;
+}
+
+function jobRow(job) {
+  const row = element('tr');
+  const release = element('th');
+  release.scope = 'row';
+  const name = element('div', 'import-name');
+  const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  icon.setAttribute('viewBox', '0 0 24 24');
+  icon.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(icon.namespaceURI, 'path');
+  path.setAttribute('d', job.app === 'sonarr'
+    ? 'M3 4h18v13H3zM8 21h8m-4-4v4'
+    : 'M3 3h18v18H3zM7 3v18M17 3v18M3 9h4M3 15h4M17 9h4M17 15h4M7 12h10');
+  icon.append(path);
+  const title = element('div', '', job.title);
+  title.append(element('span', 'muted', apps[job.app] + ' · ' + protocols[job.protocol]));
+  name.append(icon, title);
+  release.append(name);
+  row.append(release);
+  const { outcome, note } = jobStatus(job);
+  const stage = element('span', 'state', stages[job.stage]);
+  stage.dataset.stage = job.stage;
+  const result = element('span', '', outcome);
+  result.dataset.outcome = outcomeKey(job);
+  for (const [label, value] of [['Bridge stage', stage], ['Client import', result]]) {
+    const caption = element('span', 'import-label muted', label);
+    caption.setAttribute('aria-hidden', 'true');
+    row.insertCell().append(caption, value);
+  }
+  row.insertCell().append(element('span', 'muted', note));
+  return row;
+}
+
+function showJobs(panel, snapshot, count) {
+  const toolbar = element('div', 'import-filters');
+  const search = element('input');
+  search.type = 'search';
+  search.placeholder = 'Search titles…';
+  search.setAttribute('aria-label', 'Search titles');
+  search.autocomplete = 'off';
+  search.spellcheck = false;
+  toolbar.append(search);
+  const controls = { query: search };
+  for (const [key, label, options] of filters) {
+    const menu = element('select');
+    menu.setAttribute('aria-label', 'Filter by ' + key);
+    menu.add(new Option(label, ''));
+    for (const [value, text] of Object.entries(options)) menu.add(new Option(text, value));
+    toolbar.append(menu);
+    controls[key] = menu;
+  }
+  const clear = element('button', 'import-clear', 'Reset');
+  clear.type = 'button';
+  toolbar.append(clear);
+  const table = element('table', 'import-list');
+  table.setAttribute('aria-label', 'Current Bridge jobs');
+  const header = table.createTHead().insertRow();
+  for (const text of ['Release', 'Bridge stage', 'Client import', 'Details']) {
+    header.append(element('th', '', text));
+  }
+  const body = table.createTBody();
+  const empty = element('p', 'import-message muted', 'No matching jobs. Reset the filters to see all loaded jobs.');
+  function update() {
+    const values = Object.fromEntries(Object.entries(controls).map(([key, control]) => [key, control.value]));
+    const jobs = filterJobs(snapshot.jobs, values);
+    clear.disabled = !Object.values(values).some(Boolean);
+    count.textContent = jobCount(snapshot, jobs.length);
+    table.hidden = jobs.length === 0;
+    empty.hidden = !table.hidden;
+    body.replaceChildren(...jobs.map(jobRow));
+  }
+  toolbar.oninput = update;
+  clear.onclick = () => {
+    for (const control of Object.values(controls)) control.value = '';
+    update();
+    search.focus();
+  };
+  panel.append(toolbar, table, empty);
+  update();
+}
+
+async function render(container, { signal }) {
+  if (signal.aborted) return;
+  container.append(element('p', 'panel panel-head muted', 'Reading Bridge jobs…'));
+  const snapshot = await loadImports(signal);
+  if (!snapshot || signal.aborted) return;
+  const panel = element('section', 'panel imports');
+  const top = element('header', 'panel-head');
+  const count = element('span', 'import-count muted');
+  count.setAttribute('role', 'status');
+  top.append(element('h2', '', 'Current jobs'), count);
+  panel.append(top);
+  let message;
+  if (snapshot.error) {
+    const guidance = issues[snapshot.error];
+    message = snapshot.error + '. ' + guidance;
+    panel.append(element('p', 'import-message', message));
+  } else {
+    if (snapshot.jobs.length) showJobs(panel, snapshot, count);
+    else panel.append(element('p', 'import-message muted', 'Bridge has no current jobs.'));
+    const info = element('div', 'import-foot muted');
+    info.append(element('span', '', 'Bridge ' + snapshot.version));
+    if (snapshot.truncated) info.append(element('span', '', 'Filters cover only loaded jobs.'));
+    panel.append(info);
+    message = 'Bridge. ' + jobCount(snapshot, snapshot.jobs.length) + '.';
+  }
+  container.replaceChildren(panel);
+  return message;
+}
