@@ -133,7 +133,15 @@ h2 {
   color: var(--muted);
 }
 .brand svg, #open svg { width: 27px; height: 27px; stroke-width: 2; }
-#views { flex: 1; padding-bottom: 28px; }
+.brand, footer { flex: none; }
+#views {
+  flex: 1;
+  min-height: 88px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 3px 4px 20px;
+  margin-inline: -4px;
+}
 #views h2 { color: var(--muted); margin: 26px 5px 14px; font-weight: 500; }
 .view-link {
   display: flex;
@@ -325,6 +333,11 @@ main:focus { outline: none; }
 .checks :is(th, td):last-child { text-align: right; }
 .checks .state { font: 1rem/1.4 system-ui, sans-serif; margin-left: 4px; }
 
+@media (max-height: 780px) {
+  .brand { padding-block: 12px; }
+  #views h2 { margin-block: 12px 6px; }
+  footer { margin-bottom: 14px; }
+}
 @media (max-width: 1080px) {
   .toolbar { padding-inline: 16px; }
   .update { display: none; }

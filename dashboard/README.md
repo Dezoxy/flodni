@@ -69,13 +69,18 @@ reuse the viewer password or another source token. Missing pairs, invalid
 origins, invalid token formats and reused credentials stop startup. Restart
 Dashboard after rotation. Startup makes no source requests.
 
-Each authenticated source request issues a new bearer-authenticated
-`GET /api/dashboard/v1` to its configured origin. No browser headers,
-environment proxies, redirects or compressed responses are used. Each
-source allows four concurrent requests and four connections to its host.
-Each request has a five-second timeout, including separate two-second
-limits on dialing and the TLS handshake. Responses are limited to 16 KiB
-of headers and a 256 KiB body. Unconfigured routes return `404`.
+Dashboard sends a fresh bearer-authenticated `GET /api/dashboard/v1` for
+each Core or Bridge summary. Each source allows four concurrent summary
+requests and up to four connections to its host. The summary body limit
+is 256 KiB. Movies and TV use a separate shared slot for one Core list
+request at a time. The [library API](../docs/dashboard/library-api.md)
+limits the list body to 32 MiB and each stub to 64 KiB. It validates the
+full list and returns at most 50,000 entries with a truncation flag.
+
+All source requests use a five-second timeout, including separate
+two-second limits on dialing and the TLS handshake. Response headers
+are limited to 16 KiB. No browser headers, environment proxies, redirects
+or compressed responses are used. Unconfigured routes return `404`.
 Busy, incompatible or unavailable sources return a fixed `502` response.
 Check that the configured source supports the endpoint and accepts its
 token. The other source remains available independently.
@@ -88,17 +93,23 @@ token. The other source remains available independently.
 | `GET /` | Viewer | Read-only Dashboard shell |
 | `GET /style.css`, `GET /app.mjs` | Viewer | Shared stylesheet and module |
 | `GET /live-network.css`, `GET /live-network.mjs` | Viewer | Live network assets |
+| `GET /playback.css`, `GET /playback.mjs` | Viewer | Playback assets |
+| `GET /cache.css`, `GET /cache.mjs` | Viewer | Cache assets |
+| `GET /usenet.css`, `GET /usenet.mjs` | Viewer | Usenet assets |
+| `GET /trends.css`, `GET /trends.mjs` | Viewer | Import trends assets |
+| `GET /movies-tv.css`, `GET /movies-tv.mjs` | Viewer | Movies and TV assets |
 | `GET /imports.css`, `GET /imports.mjs` | Viewer | Imports assets |
 | `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.0"}` |
-| `GET /api/core` | Viewer | Core version, uptime, open session count, swarm, memory and optional session details |
-| `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag and up to 200 current jobs |
+| `GET /api/core` | Viewer | Core version, uptime, open session count, swarm, memory and optional session, cache and Usenet details |
+| `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs and optional daily history |
+| `GET /api/movies` | Viewer | Movie stubs from Core `GET /api/library/list?type=movies` |
+| `GET /api/tv` | Viewer | Episode stubs from Core `GET /api/library/list?type=tv` |
 
-The shell loads view assets on demand. Opening `/` selects Live network,
-which reads Core every 15 seconds while visible. Use `/#imports` to read
-Bridge once or `/#service-health` to check all three services independently.
-Navigation fragments stay in the browser. Serve all asset paths through
-the same authenticated HTTPS origin. There is no fallback page for
-unrecognized paths.
+The [shell](../docs/dashboard/interface.md) loads view assets on demand.
+Opening `/` selects Live network. Only Live network and Playback poll
+Core every 15 seconds while visible. Navigation fragments stay in the
+browser. Serve all asset paths through the same authenticated HTTPS
+origin. There is no fallback page for unrecognized paths.
 
 The [projection](sources_projection.go) emits only known fields. Unknown
 swarm samples and seeder counts stay null. Core development builds report
@@ -106,6 +117,9 @@ swarm samples and seeder counts stay null. Core development builds report
 `sessions_visible` and `sessions`, with up to 64 rows. A hidden list must
 be empty even when the total is positive. Unsafe titles become
 `Hidden title`. Bridge stages and client outcomes remain separate.
+[Import trends](../docs/dashboard/trends.md) uses up to 120 daily rows
+grouped by application and protocol across 30 UTC dates including today.
+Missing, busy or degraded history leaves current jobs available.
 
 Other methods return `405`, including HEAD. Browser requests marked
 cross-site or same-site return `403`. When supplied, `Sec-Fetch-Site`

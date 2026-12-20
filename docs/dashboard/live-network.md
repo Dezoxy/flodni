@@ -1,6 +1,7 @@
 # Live network
 
-**Implemented as a standalone view.** The
+**Implemented in source.** Open `/#live-network` in the
+[Dashboard](interface.md). The
 [module](../../dashboard/web/live-network.mjs) and
 [stylesheet](../../dashboard/web/live-network.css) display aggregate Core
 measurements. The graph is read-only. Source tests use synthetic samples.
@@ -39,14 +40,6 @@ clears the swarm figures. Memory and sessions remain available from the
 same Core response. A failed request clears all measurements. The next
 successful check restores them. Raw responses and exception messages
 never appear in the graph.
-
-## Shell integration
-
-Register the named `view` export under **Monitor** with the `live-network`
-icon and fragment. Serve both assets behind Dashboard authentication,
-load `/live-network.css` after the shell stylesheet and show a 15-second
-refresh interval in the toolbar. Pass the shell's cancellation signal
-to `render`. The first check returns a short screen reader announcement.
 
 From the repository root, run
 `node --test dashboard/web-test/live-network.test.mjs`.

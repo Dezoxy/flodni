@@ -8,18 +8,27 @@ management actions.
 
 ## Using the page
 
-- `/` or `/#live-network` opens [Live network](live-network.md). It reads
-  Core on entry and every 15 seconds while visible. Hiding the tab pauses
-  sampling. Returning requests a new sample.
-- `/#imports` opens [Imports](imports.md) and reads Bridge once. Search
-  and filters apply locally.
-- `/#service-health` checks `GET /api/version`, `GET /api/core` and
+Open `/` for Live network. Each fragment selects a view in the browser.
+
+| Group | View | Fragment | Data on entry |
+| --- | --- | --- | --- |
+| Monitor | [Live network](live-network.md) | `/#live-network` | Core summary |
+| Monitor | [Playback](playback.md) | `/#playback` | Core summary |
+| Monitor | [Cache](cache.md) | `/#cache` | Core summary |
+| Monitor | [Usenet](usenet.md) | `/#usenet` | Core and Bridge summaries |
+| Monitor | [Import trends](trends.md) | `/#trends` | Bridge history |
+| Library | [Movies and TV](movies-tv.md) | `/#movies-tv` | Selected Core list only |
+| Library | [Imports](imports.md) | `/#imports` | Current Bridge jobs |
+| System | Service health | `/#service-health` | Dashboard version and both summaries |
+
+- Live network and Playback sample Core every 15 seconds while visible.
+  Hiding the tab pauses sampling. Returning requests a new sample. All
+  other views refresh manually. **Refresh view** repeats the current
+  requests. Leaving a view cancels pending requests and stops sampling.
+- Service health checks `GET /api/version`, `GET /api/core` and
   `GET /api/bridge` concurrently. Each service shows its own status and
   version as soon as its request finishes. Online means the API returned
   a valid version. Provider availability and playback remain untested.
-- **Refresh view** repeats the current view's requests. Imports and
-  Service health have no automatic refresh. Leaving cancels pending
-  checks and stops any active sampling.
 - Read **Response time** as the elapsed time in this browser, including
   the proxy, network and response parsing. **Last checked** uses the
   browser's clock. **Recent checks** shows up to ten individual service

@@ -14,6 +14,11 @@ func TestDashboardAssets(t *testing.T) {
 		"/":        "text/html",
 		"/app.mjs": "text/javascript", "/style.css": "text/css",
 		"/live-network.mjs": "text/javascript", "/live-network.css": "text/css",
+		"/playback.mjs": "text/javascript", "/playback.css": "text/css",
+		"/cache.mjs": "text/javascript", "/cache.css": "text/css",
+		"/usenet.mjs": "text/javascript", "/usenet.css": "text/css",
+		"/trends.mjs": "text/javascript", "/trends.css": "text/css",
+		"/movies-tv.mjs": "text/javascript", "/movies-tv.css": "text/css",
 		"/imports.mjs": "text/javascript", "/imports.css": "text/css",
 	} {
 		t.Run(path, func(t *testing.T) {
@@ -62,6 +67,7 @@ func TestDashboardLiteralRoutes(t *testing.T) {
 	for _, path := range []string{
 		"/index.html", "/web/", "/web/app.mjs", "/app.mjs/", "/app.mjs?", "/app.mjs?x=y", "/%61pp.mjs",
 		"/?query", "/../app.mjs", "/VERSION", "/assets.go", "/unknown", "/api/unknown", "/imports",
+		"/web/cache.mjs", "/playback.css?theme=dark", "/movies-tv/", "/trends.mjs/",
 		"/web-test/shell.test.mjs", "/style.css.map", "/App.mjs",
 	} {
 		req := httptest.NewRequest("GET", path, nil)

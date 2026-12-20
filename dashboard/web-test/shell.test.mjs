@@ -138,20 +138,28 @@ test('search stays open for internal focus and closes on Tab away or a pointer e
 });
 
 test('only registered views load, with the right refresh policy', async () => {
-  const { view: network } = await import('../web/live-network.mjs');
-  const { view: imports } = await import('../web/imports.mjs');
-  for (const view of [network, imports]) {
-    const { id, title, group, icon } = resolveView('#' + view.id);
-    assert.deepEqual({ id, title, group, icon },
-      { id: view.id, title: view.title, group: view.group, icon: view.icon });
-  }
+  const groups = {
+    Monitor: ['live-network', 'playback', 'cache', 'usenet', 'trends'],
+    Library: ['movies-tv', 'imports'],
+    System: ['service-health'],
+  };
+  assert.deepEqual(views.map(view => view.id), Object.values(groups).flat());
   assert.equal(resolveView('').id, 'live-network');
-  assert.equal(resolveView('#live-network').refresh, 'Every 15 s');
-  assert.equal(resolveView('#imports').refresh, 'Manual refresh');
-  assert.equal(resolveView('#service-health').refresh, 'Manual refresh');
-  assert.deepEqual(findViews('library').map(view => view.id), ['imports']);
   const html = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
-  assert.doesNotMatch(html, /live-network\.|imports\./);
+  for (const [group, ids] of Object.entries(groups)) {
+    assert.deepEqual(findViews(group).map(view => view.id), ids);
+    for (const id of ids) {
+      const current = resolveView('#' + id);
+      const automatic = ['live-network', 'playback'].includes(id);
+      assert.equal(current.refresh, automatic ? 'Every 15 s' : 'Manual refresh');
+      assert.equal(current.group, group);
+      if (id === 'service-health') continue;
+      const { view } = await import('../web/' + id + '.mjs');
+      assert.deepEqual([current.id, current.title, current.group, current.icon],
+        [view.id, view.title, view.group, view.icon]);
+      assert.equal(html.includes('/' + id + '.'), false);
+    }
+  }
 });
 
 test('service health reports each successful version and failure independently', async () => {

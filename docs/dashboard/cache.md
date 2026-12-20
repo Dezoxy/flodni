@@ -1,6 +1,7 @@
 # Cache
 
-**Implemented as a standalone view.** The
+**Implemented in source.** Open `/#cache` in the
+[Dashboard](interface.md). The
 [Cache module](../../dashboard/web/cache.mjs) reads `GET /api/core` on
 entry and manual refresh. The request times out after eight seconds. An
 older Core can still supply RAM statistics without the disk section.
@@ -29,11 +30,6 @@ pending work and safety margins. Core does not provide passive volume
 usage, so the view labels it unobserved. Neither the cache quota nor
 the guard limit tells you how much disk space is free.
 
-## Integration
-
-Register the named `view` under **Monitor** with the `cache` fragment and
-icon. Load the [stylesheet](../../dashboard/web/cache.css) after the shell
-stylesheet. Serve both assets behind Dashboard authentication. Keep the
-manual refresh label. From the repository root run
+From the repository root, run
 `node --test dashboard/web-test/cache.test.mjs` to exercise the
 [synthetic tests](../../dashboard/web-test/cache.test.mjs).

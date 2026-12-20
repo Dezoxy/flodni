@@ -1,6 +1,7 @@
 # Usenet
 
-**Implemented as a standalone view.** The
+**Implemented in source.** Open `/#usenet` in the
+[Dashboard](interface.md). The
 [Usenet module](../../dashboard/web/usenet.mjs) makes one same-origin
 request each to `GET /api/core` and `GET /api/bridge` on entry and
 manual refresh. Both have eight-second timeouts. Either source can work
@@ -39,11 +40,6 @@ be disabled and counters can have gaps. Missing, busy or degraded history
 has no totals. Daily records contain no rejection reasons. A rejection
 alone cannot establish that an article is missing.
 
-## Integration
-
-Register the named `view` under **Monitor** with the `usenet` fragment and
-icon. Load the [stylesheet](../../dashboard/web/usenet.css) after the shell
-stylesheet. Serve both assets behind Dashboard authentication. Keep the
-manual refresh label. From the repository root run
+From the repository root, run
 `node --test dashboard/web-test/usenet.test.mjs` to exercise the
 [synthetic tests](../../dashboard/web-test/usenet.test.mjs).

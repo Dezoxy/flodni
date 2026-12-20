@@ -1,9 +1,10 @@
 # Movies and TV
 
-**Implemented as a standalone view.** The
+**Implemented in source.** Open `/#movies-tv` in the
+[Dashboard](interface.md). The
 [library module](../../dashboard/web/movies-tv.mjs) and its
-[stylesheet](../../dashboard/web/movies-tv.css) need registration in the
-Dashboard shell and a compatible read-only library connection.
+[stylesheet](../../dashboard/web/movies-tv.css) use the
+[read-only library API](library-api.md).
 
 Movies opens first. Select **TV** to load episodes instead. Opening the
 view, switching sections and using **Refresh view** request only the
