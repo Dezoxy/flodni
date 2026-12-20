@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"flodni/internal/mkvfilter"
+
+	"github.com/javi11/nntppool/v5"
 )
 
 // All parts except the final one must have the same decoded length.
@@ -131,27 +133,39 @@ func (l *Library) ReadAt(ctx context.Context, file *File, p []byte, off int64) (
 		defer l.HoldWindowWarmup()()
 	}
 	if file.crypt != nil {
-		return l.readEncryptedAt(ctx, file, p, off)
+		n, err := l.readEncryptedAt(ctx, file, p, off)
+		noteServed(sourceUnknown, n)
+		return n, err
 	}
 	n := 0
-	err := l.readFilePayload(ctx, file, off, int64(len(p)), func(data []byte) error {
-		n += copy(p[n:], data)
+	err := l.readFilePayload(ctx, file, off, int64(len(p)), func(data []byte, source payloadSource) error {
+		copied := copy(p[n:], data)
+		n += copied
+		noteServed(source, copied)
 		return nil
 	})
 	return n, err
 }
 
-// readPayload walks the packed member in stream order, supplying each selected
-// article slice once. The slices remain owned by the fetcher and read-only.
-func (l *Library) readPayload(ctx context.Context, spans []span, off, count int64, consume func([]byte) error) error {
-	if count == 0 {
-		return nil
+func (l *Library) playbackArticle(ctx context.Context, id string) (Article, payloadSource, error) {
+	if p, ok := l.source.(*Provider); ok {
+		return p.fetch(ctx, id, nntppool.LanePriority)
 	}
 	fetch := l.source.Fetch
 	if source, ok := l.source.(interface {
 		FetchPlayback(context.Context, string) (Article, error)
 	}); ok {
 		fetch = source.FetchPlayback
+	}
+	a, err := fetch(ctx, id)
+	return a, sourceUnknown, err
+}
+
+// readPayload walks the packed member in stream order, supplying each selected
+// article slice once. The slices remain owned by the fetcher and read-only.
+func (l *Library) readPayload(ctx context.Context, spans []span, off, count int64, consume func([]byte, payloadSource) error) error {
+	if count == 0 {
+		return nil
 	}
 	for _, s := range spans {
 		if off >= s.Length {
@@ -164,7 +178,7 @@ func (l *Library) readPayload(ctx context.Context, spans []span, off, count int6
 				return err
 			}
 			index := int(pos / s.Stride)
-			a, err := fetch(ctx, s.IDs[index])
+			a, source, err := l.playbackArticle(ctx, s.IDs[index])
 			if err != nil {
 				return fmt.Errorf("read article: %w", err)
 			}
@@ -173,7 +187,7 @@ func (l *Library) readPayload(ctx context.Context, spans []span, off, count int6
 			}
 			start := pos - a.Begin
 			next := min(end-pos, int64(len(a.Data))-start, count)
-			if err := consume(a.Data[start : start+next]); err != nil {
+			if err := consume(a.Data[start:start+next], source); err != nil {
 				return err
 			}
 			count -= next

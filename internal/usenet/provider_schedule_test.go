@@ -23,18 +23,18 @@ func TestProviderGatePlaybackOrderAndCancellation(t *testing.T) {
 		results := make(chan result, 5)
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		if _, err := p.acquire(ctx, "import-active@test", nntppool.LaneNormal); err != nil {
+		if _, _, err := p.acquire(ctx, "import-active@test", nntppool.LaneNormal); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := p.acquire(ctx, "play-active@test", nntppool.LanePriority); err != nil {
+		if _, _, err := p.acquire(ctx, "play-active@test", nntppool.LanePriority); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := p.acquire(ctx, "play-other@test", nntppool.LanePriority); err != nil {
+		if _, _, err := p.acquire(ctx, "play-other@test", nntppool.LanePriority); err != nil {
 			t.Fatal(err)
 		}
 		wait := func(ctx context.Context, id string, lane nntppool.Lane) {
 			go func() {
-				_, err := p.acquire(ctx, id, lane)
+				_, _, err := p.acquire(ctx, id, lane)
 				results <- result{id, err}
 			}()
 			synctest.Wait()

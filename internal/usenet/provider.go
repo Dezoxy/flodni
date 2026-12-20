@@ -126,6 +126,10 @@ func newProvider(ctx context.Context, address, username, password string, connec
 		return nil, errors.New("creating NNTP maintenance pool failed")
 	}
 	p.playback, p.maintenance = playback, maintenance
+	traffic.Lock()
+	traffic.pools[playback] = struct{}{}
+	traffic.pools[maintenance] = struct{}{}
+	traffic.Unlock()
 	return p, nil
 }
 
@@ -138,7 +142,12 @@ func (p *Provider) Close() error {
 	}
 	p.mu.Unlock()
 	p.background.Wait()
-	return errors.Join(p.playback.Close(), p.maintenance.Close())
+	err := errors.Join(p.playback.Close(), p.maintenance.Close())
+	traffic.Lock()
+	delete(traffic.pools, p.playback)
+	delete(traffic.pools, p.maintenance)
+	traffic.Unlock()
+	return err
 }
 
 func (p *Provider) playbackSlots() int { return p.connections - p.maintenanceSlots() }
@@ -216,25 +225,31 @@ func (p *Provider) remember(id string, article Article, byteLimit int) {
 
 // Fetch reads an article for admission.
 func (p *Provider) Fetch(ctx context.Context, id string) (Article, error) {
-	return p.fetch(ctx, id, nntppool.LaneNormal)
+	article, _, err := p.fetch(ctx, id, nntppool.LaneNormal)
+	return article, err
 }
 
 // FetchPlayback gives a demand read priority at the slot gate and the wire queue.
 func (p *Provider) FetchPlayback(ctx context.Context, id string) (Article, error) {
-	return p.fetch(ctx, id, nntppool.LanePriority)
+	article, _, err := p.fetch(ctx, id, nntppool.LanePriority)
+	return article, err
 }
 
-func (p *Provider) fetch(ctx context.Context, id string, lane nntppool.Lane) (Article, error) {
+func (p *Provider) fetch(ctx context.Context, id string, lane nntppool.Lane) (Article, payloadSource, error) {
 	if !validMessageID(id) {
-		return Article{}, errors.New("invalid NNTP message ID")
+		return Article{}, sourceUnknown, errors.New("invalid NNTP message ID")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	article, err := p.acquire(ctx, id, lane)
-	if err != nil || article.Data != nil {
-		return article, err
+	article, source, err := p.acquire(ctx, id, lane)
+	if source == sourceRAM {
+		noteArticleHit()
 	}
-	return p.request(ctx, id, lane)
+	if err != nil || article.Data != nil {
+		return article, source, err
+	}
+	article, err = p.request(ctx, id, lane)
+	return article, source, err
 }
 
 func (p *Provider) request(ctx context.Context, id string, lane nntppool.Lane) (Article, error) {
@@ -257,6 +272,7 @@ func (p *Provider) fetchWindow(ctx context.Context, id string, limit int) (Artic
 	}
 	if hit := p.cached(id); hit.Data != nil {
 		p.mu.Unlock()
+		noteArticleHit()
 		return hit, false, nil
 	}
 	if p.hint != nil || p.warming != nil || p.statSweeps != 0 || p.waiting.Len() != 0 ||
@@ -305,7 +321,14 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	if limit < MaxArticleBytes {
 		writer = limitedArticle{data: &data, limit: limit}
 	}
+	traffic.Lock()
+	traffic.stats.RAMMisses++
+	traffic.stats.ActiveTransfers++
+	traffic.Unlock()
 	body, err := client.Fetch(ctx, nntppool.Req{MessageID: id, Writer: writer, Lane: lane})
+	traffic.Lock()
+	traffic.stats.ActiveTransfers--
+	traffic.Unlock()
 	if ctx.Err() != nil {
 		return Article{}, ctx.Err()
 	}
@@ -332,6 +355,10 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 		m.PartBegin > m.FileSize-m.PartSize || (m.Part == 1) != (m.PartBegin == 0) {
 		return Article{}, reject(reasonArticleInvalid, errors.New("inconsistent yEnc span"))
 	}
+	traffic.Lock()
+	traffic.stats.DownloadedBytes += uint64(len(data))
+	traffic.stats.DownloadedArticles++
+	traffic.Unlock()
 	article := Article{Data: data, Size: m.FileSize, Begin: m.PartBegin, Part: int(m.Part), Total: int(m.Total)}
 	p.mu.Lock()
 	p.remember(id, article, tenViewerCacheBytes)
