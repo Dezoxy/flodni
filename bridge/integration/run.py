@@ -60,11 +60,41 @@ SERIES = "Synthetic Series"
 MOVIE = "Synthetic Film"
 ARR_UID = os.getuid() or 1000
 ARR_GID = os.getgid() or 1000
+CLIENT_JOBS = (
+    "client_imported_jobs",
+    "client_failed_jobs",
+    "client_unknown_jobs",
+    "client_partial_jobs",
+    "client_mixed_jobs",
+    "client_unavailable_jobs",
+)
+CLIENT_FIELDS = CLIENT_JOBS + (
+    "client_overflow_jobs",
+    "client_grabbed_rows",
+    "client_imported_rows",
+    "client_failed_rows",
+)
 
 
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def count_differences(expected, observed):
+    # Never include arbitrary snapshot keys or values in a failure report.
+    differences = []
+    for app in DEFAULT_APPS:
+        for suffix in ("cloud", "usenet"):
+            category = f"{app}-{suffix}"
+            for field in CLIENT_FIELDS:
+                want = expected.get(category, {}).get(field, 0)
+                got = observed.get(category, {}).get(field, 0)
+                if type(want) is int and type(got) is int and want != got:
+                    differences.append(
+                        f"{category} {field} expected {want} observed {got}"
+                    )
+    return ", ".join(differences)
 
 
 def wait(description, predicate, timeout=60):
@@ -450,6 +480,19 @@ class Harness:
             "/upstream.py",
             alias="upstream",
         )
+        # Gate the transfer itself so automatic refreshes cannot race staging.
+        # The clients timestamp imports in whole seconds after the helper runs.
+        wrapper = self.root / "fixture-import"
+        wrapper.write_text(
+            f"""#!/bin/sh
+set -e
+case "$1" in
+    {STAGING}/radarr-cloud/*/*|{STAGING}/sonarr-cloud/*/*) sleep 1 ;;
+esac
+exec /usr/local/bin/cloud-import-real "$@"
+"""
+        )
+        wrapper.chmod(0o555)
         apps = {}
         for name in APPS:
             config = self.root / name
@@ -469,7 +512,10 @@ class Harness:
                 *mount(library, "/library"),
                 *mount(self.media, VIRTUAL, True),
                 *mount(self.staging, STAGING),
-                *mount(BRIDGE / "cloud-import", "/usr/local/bin/cloud-import", True),
+                *mount(wrapper, "/usr/local/bin/cloud-import", True),
+                *mount(
+                    BRIDGE / "cloud-import", "/usr/local/bin/cloud-import-real", True
+                ),
                 app.image,
                 alias=name,
             )
@@ -719,23 +765,15 @@ class Harness:
         def settled():
             counts = self.client_counts()
             # Overflow is already included in unavailable. Count each job once.
-            outcomes = (
-                "imported",
-                "failed",
-                "unknown",
-                "partial",
-                "mixed",
-                "unavailable",
-            )
             observed = counts.get(category, Counter())
-            jobs = sum(observed[f"client_{name}_jobs"] for name in outcomes)
+            jobs = sum(observed[field] for field in CLIENT_JOBS)
             expected = self.expected_history[category]
             if jobs < expected["client_imported_jobs"] + expected["client_failed_jobs"]:
                 return False
             # Also catch unexpected outcomes or rows from saturation fillers.
-            require(
-                counts == self.expected_history, f"{category}: incorrect client counts"
-            )
+            if counts != self.expected_history:
+                details = count_differences(self.expected_history, counts)
+                raise RuntimeError(f"{category}: incorrect client counts. {details}")
             return True
 
         wait(f"{category} Bridge client history counts", settled)
