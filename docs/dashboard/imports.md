@@ -1,10 +1,10 @@
 # Dashboard imports
 
-**Implemented as a standalone view.** The
+**Implemented in source.** Open `/#imports` in the
+[Dashboard](interface.md). The
 [Imports module](../../dashboard/web/imports.mjs) and its
-[stylesheet](../../dashboard/web/imports.css) are ready for integration
-under **Library**. The browser checks use a local shell and synthetic jobs.
-This change does not register a route or deploy a service.
+[stylesheet](../../dashboard/web/imports.css) display the current Bridge
+snapshot under **Library**.
 
 ## Reading the snapshot
 

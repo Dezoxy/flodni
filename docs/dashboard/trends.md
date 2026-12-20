@@ -1,10 +1,11 @@
 # Import trends
 
-**Implemented as a standalone view.** The
+**Implemented in source.** Open `/#trends` in the
+[Dashboard](interface.md). The
 [Import trends module](../../dashboard/web/trends.mjs) and its
-[stylesheet](../../dashboard/web/trends.css) need shell registration and
-the optional Bridge `history` field in `GET /api/bridge`. The view reads
-once on entry or refresh. Changing selections uses the same snapshot.
+[stylesheet](../../dashboard/web/trends.css) use the optional Bridge
+`history` field in `GET /api/bridge`. The view reads once on entry or
+refresh. Changing selections uses the same snapshot.
 
 - Choose **Today**, **7 days** or **30 days**. Each window ends with the
   partial UTC date reported by Bridge. Today begins at midnight UTC.

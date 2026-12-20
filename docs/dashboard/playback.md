@@ -1,6 +1,7 @@
 # Playback
 
-**Implemented as a standalone view.** The
+**Implemented in source.** Open `/#playback` in the
+[Dashboard](interface.md). The
 [Playback module](../../dashboard/web/playback.mjs) displays observations
 from Core's open file sessions. Only torrent sessions currently appear.
 No media reads, device lookups or provider requests are needed.
@@ -38,18 +39,13 @@ unknown.
   the sample is missing or more than 45 whole seconds old. Sample age
   includes the time spent fetching and reading the response.
 
-## Refresh and integration
+## Refresh
 
 The view requests same-origin `GET /api/core` on entry and every 15 seconds
 while visible. The timeout is eight seconds. Hiding or leaving cancels
 requests and timers. Returning clears old results until the new check
 finishes. Errors use fixed messages. No session identifiers are displayed
 or used to match rows across checks.
-
-Register the named `view` export under **Monitor** with the `playback` icon
-and fragment. Load the [stylesheet](../../dashboard/web/playback.css)
-after the shell stylesheet and use a 15-second toolbar label. Serve both
-assets behind Dashboard authentication.
 
 From the repository root, run
 `node --test dashboard/web-test/playback.test.mjs`.

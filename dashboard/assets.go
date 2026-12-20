@@ -18,6 +18,26 @@ var (
 	networkCSS []byte
 	//go:embed web/live-network.mjs
 	networkJS []byte
+	//go:embed web/playback.css
+	playbackCSS []byte
+	//go:embed web/playback.mjs
+	playbackJS []byte
+	//go:embed web/cache.css
+	cacheCSS []byte
+	//go:embed web/cache.mjs
+	cacheJS []byte
+	//go:embed web/usenet.css
+	usenetCSS []byte
+	//go:embed web/usenet.mjs
+	usenetJS []byte
+	//go:embed web/trends.css
+	trendsCSS []byte
+	//go:embed web/trends.mjs
+	trendsJS []byte
+	//go:embed web/movies-tv.css
+	moviesTVCSS []byte
+	//go:embed web/movies-tv.mjs
+	moviesTVJS []byte
 	//go:embed web/imports.css
 	importsCSS []byte
 	//go:embed web/imports.mjs
@@ -36,6 +56,16 @@ func registerAssets(mux *http.ServeMux) {
 	asset("/app.mjs", "text/javascript", shellJS)
 	asset("/live-network.css", "text/css", networkCSS)
 	asset("/live-network.mjs", "text/javascript", networkJS)
+	asset("/playback.css", "text/css", playbackCSS)
+	asset("/playback.mjs", "text/javascript", playbackJS)
+	asset("/cache.css", "text/css", cacheCSS)
+	asset("/cache.mjs", "text/javascript", cacheJS)
+	asset("/usenet.css", "text/css", usenetCSS)
+	asset("/usenet.mjs", "text/javascript", usenetJS)
+	asset("/trends.css", "text/css", trendsCSS)
+	asset("/trends.mjs", "text/javascript", trendsJS)
+	asset("/movies-tv.css", "text/css", moviesTVCSS)
+	asset("/movies-tv.mjs", "text/javascript", moviesTVJS)
 	asset("/imports.css", "text/css", importsCSS)
 	asset("/imports.mjs", "text/javascript", importsJS)
 }

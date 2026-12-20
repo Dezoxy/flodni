@@ -26,6 +26,11 @@ function moduleView(id, title, group, refresh = 'Manual refresh') {
 
 export const views = [
   moduleView('live-network', 'Live network', 'Monitor', 'Every 15 s'),
+  moduleView('playback', 'Playback', 'Monitor', 'Every 15 s'),
+  moduleView('cache', 'Cache', 'Monitor'),
+  moduleView('usenet', 'Usenet', 'Monitor'),
+  moduleView('trends', 'Import trends', 'Monitor'),
+  moduleView('movies-tv', 'Movies and TV', 'Library'),
   moduleView('imports', 'Imports', 'Library'),
   { id: 'service-health', title: 'Service health', group: 'System', icon: 'service-health',
     refresh: 'Manual refresh', render: renderHealth },
@@ -33,6 +38,11 @@ export const views = [
 
 const icons = {
   'live-network': 'M7 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M22 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M7 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M7 7l10 4M7 17l10-4M4.5 8.5v7',
+  playback: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M10 8l6 4-6 4Z',
+  cache: 'M21 6a9 3.5 0 1 1-18 0 9 3.5 0 1 1 18 0 M3 6v12a9 3.5 0 0 0 18 0V6 M3 12a9 3.5 0 0 0 18 0',
+  usenet: 'M3 5h14v14a2 2 0 0 0 4 0V9h-4 M3 5v14a2 2 0 0 0 2 2h14 M7 9h6M7 13h6M7 17h3',
+  trends: 'M3 3v17h18M7 15l4-5 4 2 6-7M16 5h5v5',
+  'movies-tv': 'M3 4h18v16H3Z M7 4v16M17 4v16M3 9h4M17 9h4M3 15h4M17 15h4M7 12h10',
   imports: 'M12 3v12m-5-5 5 5 5-5M4 13v6a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6',
   'service-health': 'M2 12h5l3-9 5 18 2-9h5',
 };
@@ -333,8 +343,12 @@ function start() {
     document.title = view.title + ' · Flodni Dashboard';
     byId('group').textContent = view.group;
     byId('title').textContent = view.title;
-    byId('update').textContent = view.refresh;
-    byId('connection').hidden = true;
+    const update = byId('update');
+    update.textContent = view.refresh;
+    const connection = byId('connection');
+    connection.hidden = true;
+    connection.textContent = '';
+    delete connection.dataset.state;
     for (const link of byId('views').querySelectorAll('a')) {
       if (link.hash === '#' + view.id) link.setAttribute('aria-current', 'page');
       else link.removeAttribute('aria-current');
@@ -349,6 +363,7 @@ function start() {
       if (!signal.aborted) announcement.textContent = message || view.title + ' refreshed.';
     } catch {
       if (!signal.aborted) {
+        update.textContent = 'Manual refresh';
         announcement.textContent = view.title + ' unavailable. Refresh to try again.';
         container.replaceChildren(element('p', 'issue', 'Unable to load this view. Refresh to try again.'));
       }
