@@ -44,10 +44,14 @@ Open `/` for Overview. Each fragment selects a view in the browser.
 - The menu button collapses the desktop sidebar. At 760 pixels or less
   it opens a modal drawer. Escape closes the drawer. The search field
   moves below the title on small phones.
-- On wide screens the toolbar and content share a centered column up to
-  100 rem wide. Service health switches from three cards across to stacked
-  cards when space is tight. Recent checks keeps all four columns visible,
-  including the check time.
+- At 1100 pixels and wider with a mouse or trackpad, the sidebar, controls,
+  charts and rows use a compact layout. Body text scales with the browser
+  font setting and defaults to 14 pixels. The toolbar and content share a
+  centered column up to 110 rem wide. Touch-first devices keep the roomier
+  layout and the 100 rem limit.
+- Service health switches from three cards across to stacked cards when
+  space is tight. Recent checks keeps all four columns visible, including
+  the check time.
 - **Auto** follows the system appearance. **Light** and **Dark** override
   it. The only preference saved is `flodni-dashboard-theme` in local
   storage. If storage is disabled the selection lasts for this page.

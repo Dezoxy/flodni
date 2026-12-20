@@ -123,3 +123,18 @@
   .tr-table tr th:first-child { margin-bottom: 4px; }
   .tr-hint { font-size: .8rem; }
 }
+
+@media (min-width: 1100px) and (pointer: fine) {
+  .tr-note:not(.panel) { max-width: 110ch; text-wrap: pretty; }
+  .tr-main { gap: var(--gap); }
+  .tr-choices button { height: 28px; padding-inline: 12px; }
+  .tr-main .panel-head { padding-block: 7px; }
+  .tr-main .tr-body, .tr-note { padding-block: 10px; }
+  .tr-total { margin-bottom: 14px; }
+  .tr-total strong { font-size: 2.2rem; }
+  .tr-days { margin-top: 12px; }
+  .tr-bars svg { min-height: 108px; }
+  .tr-main .panel:last-child .tr-body { padding: 8px; gap: 4px; }
+  .tr-source { padding: 8px; gap: 7px; }
+  .tr-table :is(th, td) { padding-block: 8px; }
+}

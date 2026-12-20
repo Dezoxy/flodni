@@ -404,3 +404,33 @@ main:focus-visible { outline-offset: -3px; }
   .panel-head h2 { font-size: .8rem; }
   .panel-head { font-size: .92rem; }
 }
+
+/* Keep the roomier controls for touch-first devices, including wide tablets. */
+@media (min-width: 1100px) and (pointer: fine) {
+  :root {
+    font-size: 87.5%;
+    --rail: clamp(176px, 13vw, 196px);
+    --gutter: clamp(12px, 1vw, 16px);
+    --gap: 12px;
+    --page-inset: max(var(--gutter), (100% - 110rem) / 2);
+  }
+  #sidebar { padding-inline: 10px; }
+  .brand { padding-block: 9px; gap: 6px; font-size: 1.35rem; }
+  .brand span { font-size: .86rem; }
+  .brand button, #open, #refresh { width: 34px; height: 34px; }
+  .brand svg, #open svg { width: 23px; height: 23px; }
+  #views h2 { margin: 14px 8px 5px; }
+  .view-link { min-height: 36px; gap: 8px; padding: 6px 8px; }
+  .view-link svg, #refresh svg { width: 19px; height: 19px; }
+  footer { margin-bottom: 12px; }
+  fieldset span { padding-block: 5px; }
+  .toolbar { min-height: 48px; padding-block: 6px; gap: 12px; }
+  .viewer { width: 30px; height: 30px; font-size: 1rem; }
+  search { width: clamp(180px, 20vw, 280px); }
+  search > svg { top: 8px; left: 10px; width: 18px; height: 18px; }
+  #find { height: 34px; padding-left: 34px; }
+  .panel-head { min-height: 40px; padding-block: 6px; }
+  .metrics div, .checks :is(th, td) { padding-block: 7px; }
+  .metrics div:first-child, .health-note { padding-block: 10px; }
+  .health-cards .metrics div:first-child dd { font-size: 1.45rem; }
+}

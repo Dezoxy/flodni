@@ -157,3 +157,23 @@
   .un-sources dd { grid-column: 2; }
   .un-sources progress { grid-column: 1 / -1; grid-row: 2; height: 5px; }
 }
+
+@media (min-width: 1100px) and (pointer: fine) {
+  .un-note:not(.panel) { max-width: 110ch; text-wrap: pretty; }
+  .un-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap); }
+  .un-cards > :last-child { grid-column: auto; }
+  .un-usage { min-height: 64px; padding-block: 10px; }
+  .un-usage strong { font-size: 1.4rem; }
+  .un-usage progress { margin-top: 8px; }
+  .un-local, .un-note, .un-extra summary { padding-block: 8px; }
+  .un-stats div { padding-block: 5px; }
+  .un-provider, .un-reads, .un-chart { padding-block: 10px; }
+  .un-lookup + .un-lookup { margin-top: 9px; }
+  .un-sources { gap: 6px; }
+  .un-measures { grid-template-columns: repeat(5, minmax(0, 1fr)); padding-top: 10px; }
+  .un-measures button { padding: 6px 9px; gap: 3px; }
+  .un-measures strong { font-size: 1.25rem; }
+  .un-plot { margin-top: 12px; background-size: auto 24px; }
+  .un-plot, .un-column svg { height: 96px; }
+  .un-axis, .un-column strong, .un-column span { font-size: .86rem; }
+}

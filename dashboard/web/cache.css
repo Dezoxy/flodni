@@ -124,3 +124,18 @@
   .ca-delivery { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .ca-delivery .ca-total { grid-column: 1 / -1; }
 }
+
+@media (min-width: 1100px) and (pointer: fine) {
+  .ca-main, .ca-more { gap: var(--gap); }
+  .ca-measured, .ca-more { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ca-filesystem, .ca-more > :last-child { grid-column: auto; }
+  .ca-gauge, .ca-measured .ca-gauge { padding-block: 11px; gap: var(--gutter); }
+  .ca-dial, .ca-measured .ca-dial { width: min(36%, 110px); }
+  .ca-dial span { font-size: clamp(1rem, 1.2vw, 1.25rem); }
+  .ca-legend strong, .ca-measured .ca-legend strong { font-size: clamp(1.2rem, 1.45vw, 1.55rem); margin-block: 4px; }
+  .ca-main .ca-stats, .ca-note { padding-block: 9px; }
+  .ca-stats div { padding-block: 6px; }
+  .ca-delivery { padding-block: 10px; }
+  .ca-delivery div { gap: 4px; }
+  .ca-delivery progress { margin-top: 2px; }
+}

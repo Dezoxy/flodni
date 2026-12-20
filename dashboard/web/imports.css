@@ -90,3 +90,12 @@
   .import-clear { padding: 0 4px; }
   .import-count, .import-foot { font-size: .81rem; }
 }
+
+@media (min-width: 1100px) and (pointer: fine) {
+  .import-filters, .import-foot { padding-block: 10px; }
+  .import-filters :is(input, select), .import-clear { height: 34px; padding-block: 4px; }
+  .import-list :is(th, td), .import-list thead th { padding-block: 9px; }
+  .import-name { gap: 10px; }
+  .import-name svg { width: 34px; height: 38px; padding: 7px; }
+  .import-name span { margin-top: 2px; }
+}

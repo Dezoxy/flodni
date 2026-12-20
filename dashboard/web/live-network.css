@@ -181,3 +181,16 @@
   .net-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .net-metrics dd { font-size: .86rem; }
 }
+
+@media (min-width: 1100px) and (pointer: fine) {
+  .net-graph { height: clamp(328px, 40vh, 400px); margin-top: 20px; }
+  .net-node { width: 42px; height: 42px; }
+  .net-node svg { width: 19px; height: 19px; }
+  .net-value, .net-freshness { font-size: .88rem; }
+  .net-legend { min-height: 46px; gap: 8px 18px; padding-block: 7px; }
+  .net-motion { height: 32px; padding: 4px 10px; }
+  .net-metrics, .net-details { padding-block: 10px; }
+  .net-details { gap: 6px 18px; }
+  .net-details h2 { font-size: .88rem; }
+  .net-details p { max-width: 92ch; }
+}
