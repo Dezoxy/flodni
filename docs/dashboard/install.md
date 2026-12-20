@@ -7,6 +7,15 @@ publishes no ports and mounts only the viewer password. Add a separate
 file for each source you want to enable.
 Dashboard needs no media, state directory, Docker socket or FUSE device.
 
+## Planned release pairing
+
+The planned combination is Core `v2026.12.28`, Bridge `bridge-v2026.12.2`
+and Dashboard `dashboard-v2026.12.0`. The optional Dashboard image uses
+`ghcr.io/dezoxy/flodni-dashboard`. Each service has a separate release
+process. The [qualification checks](releasing.md) are implemented in
+source. These versions remain targets until each release is published.
+Verify the actual image digests before deployment.
+
 ## Prepare the host
 
 1. Choose a [qualified Dashboard release](releasing.md). Verify the
@@ -70,13 +79,15 @@ logs and the repository.
   that host. Basic credentials are readable on the internal HTTP hop.
 - Forward only exact GET paths without queries. Allow `/api/version` and
   the configured `/api/core` and `/api/bridge` routes. Restrict `/healthz`
-  to the proxy's private health checker. For a release with a web UI,
-  also allow `/` and its exact local asset paths. Allow `/api/movies` and
-  `/api/tv` only for releases supporting the library. Keep source control
-  ports and `/api/dashboard/v1` outside the browser proxy.
+  to the proxy's private health checker. Allow `/` and the exact local
+  [asset paths](../../dashboard/README.md#http-contract) for your version.
+  With Core configured, allow `/api/movies` and `/api/tv` for the
+  [library](library-api.md). Keep Core's `/control` settings panel, both
+  source listeners and `/api/dashboard/v1` outside the viewer proxy.
 - Disable access logs, request and response capture, caching, CORS and
   external scripts, fonts or artwork. Rate-limit logins and bound request
-  times. Keep headers, URLs and media titles out of diagnostics.
+  times. Keep headers, URLs, media titles and player labels out of
+  diagnostics.
 
 ## Choose sources
 
@@ -113,6 +124,13 @@ the JSON entry on line two to the existing `tokens` array in Core's
 if Core still uses a shared token. Combining the two modes stops startup.
 The `read` scope also grants other Core reads, including library metadata.
 Keep the caller separate from Bridge and administrator credentials.
+
+Leave [player labels](playback-api.md) off unless every Core caller with
+`read` access and every Dashboard viewer may see room or person names.
+To opt in, set `FLODNI_DASHBOARD_PLAYER_LABELS=1` on Core and restart
+Core during a maintenance window. Remove it and restart Core to opt out.
+Eligible names come from authenticated Plex webhooks and expire from the
+summary after 30 minutes. Dashboard needs no Plex credentials.
 
 ```sh
 export DASHBOARD_CORE_URL=http://flodni:9080
@@ -216,9 +234,11 @@ Check for `200` and `ok` on the private health check. That confirms only
 the HTTP listener. Startup makes no source requests. From a private client
 check the HTTPS origin with curl. Leave the password prompt interactive.
 Expect `401`, then the installed version, then `200` for each enabled source.
-Run only the source checks you configured. For a build with a web UI,
-open the private origin and sign in as `viewer` using HTTP Basic. Close
-the private browser session after use to clear remembered credentials.
+Run only the source checks you configured. Open the private origin and
+sign in as `viewer` using HTTP Basic. [Overview](overview.md) opens first
+and needs Core for its measurements. Check each configured source in
+[Service health](interface.md). Close the private browser session after
+use to clear remembered credentials.
 
 ```sh
 origin=https://dashboard.example:8443

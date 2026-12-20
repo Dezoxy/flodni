@@ -152,47 +152,62 @@ requests. Each merges only after review and all required checks pass.
     [source review](dashboard/upstream.md) compares Tiramisu v1.14.8 with
     Flodni, inventories asset licences and identifies passive data sources.
     The review added no runtime code or assets.
-17. **Dashboard architecture and data contracts.** [PLANNED] Design
-    Flodni Dashboard as a third service with its own version and release
-    cycle. Keep Core and Bridge independent. Define read-only HTTP Basic
-    viewer access behind a private HTTPS proxy, field allowlists, limits
-    and freshness. Add no background collection or active probes.
-18. **Visual system, navigation and responsive layout.** [PLANNED] Create
-    an original Flodni interface inspired by Tiramisu's visual style.
-    Use local assets, consistent navigation, keyboard access, readable
-    small screens and reduced motion.
-19. **Core overview.** [PLANNED] Show service state, streaming activity and
-    resource use from passive observations. Distinguish stale or missing
-    evidence from a healthy service or an idle one.
-20. **Live streaming and swarm visualization.** [PLANNED] Show how data
-    moves through the cache and FUSE to readers. Use aggregate swarm
-    signals and sanitized client and device names. Exclude peer addresses,
-    public IP lookups and tracker probes.
-21. **Detailed playback diagnostics.** [PLANNED] Relate startup delay,
-    stalls, seeks and resumed reads to available bytes and the download
-    frontier. Distinguish scans from confirmed playback.
-22. **RAM, disk cache and warmup visualization.** [PLANNED] Separate memory
-    use, allocation, quotas and warm window coverage. Label estimates and
-    distinguish cached data from evidence of swarm readability.
-23. **Bridge status and import analytics.** [PLANNED] Show import jobs and
-    fixed reasons. Separate submissions, jobs, staging, client outcomes
-    and episode history rows. Preserve the existing
-    [Bridge status page](../bridge/README.md#read-only-status-page).
-24. **Usenet diagnostics and failure trends.** [PLANNED] Show readiness,
-    catalog and cache pressure, and trends supported by recorded failure
-    categories. Distinguish admission, availability and playback without
-    automatic provider reads.
-25. **Visual media library.** [PLANNED] Show full titles, episode names
-    and locally available artwork. Keep browsing bounded and read-only.
-    Leave dormant media asleep and never fetch remote artwork.
-26. **Modernize the configuration panel.** [PLANNED] Improve navigation,
-    validation and feedback in Core's existing operator panel. Keep all
-    changes behind separate administrator authentication. The Dashboard
-    viewer has no management actions.
-27. **Browser tests, performance and release qualification.** [PLANNED]
-    Test desktop and mobile layouts, accessibility, authorization,
-    redaction and missing data. Measure load during playback, check for
-    unintended requests and qualify Dashboard, Core and Bridge separately.
+17. **Dashboard architecture and data contracts.** [IMPLEMENTED] The
+    [separate viewer](dashboard/contracts.md) has its own release cycle.
+    It uses HTTP Basic behind a [private HTTPS proxy](dashboard/install.md)
+    and optional, independent read-only connections to Core and Bridge.
+18. **Visual system, navigation and responsive layout.** [IMPLEMENTED]
+    The [interface](dashboard/interface.md) uses local assets, keyboard
+    search, a mobile drawer and reduced motion. Service health shows
+    each API's version, response time and recent checks in this tab.
+19. **Core overview.** [IMPLEMENTED] [Overview](dashboard/overview.md)
+    opens by default. It shows Core reachability, RAM and open sessions,
+    keeps five minutes of rate samples in the tab and flags stale data.
+20. **Live streaming and swarm visualization.** [IMPLEMENTED] The
+    [Live network](dashboard/live-network.md) diagram shows aggregate
+    torrent intake and possible routes through RAM and FUSE to readers.
+    [Player labels](dashboard/playback-api.md) are opt-in. Core takes
+    them from authenticated Plex webhooks and keeps them in RAM for up
+    to 30 minutes per event. No additional Plex requests are needed.
+    Peer addresses and individual connection rates stay private.
+21. **Detailed playback diagnostics.** [IMPLEMENTED] The
+    [Playback view](dashboard/playback.md) shows first-byte delay, stalls
+    including those after seeks, buffer coverage up to 1 GiB ahead and
+    playback confirmation for up to 64 open torrent sessions. Scans can
+    open files too. The registry does not include Usenet playback.
+22. **RAM, disk cache and warmup visualization.** [IMPLEMENTED] The
+    [Cache view](dashboard/cache.md) separates RAM use, estimated disk
+    allocation, warm heads and tails, queues and reservations. Current
+    whole-volume usage remains unknown. No refresh samples the disk.
+23. **Bridge status and import analytics.** [IMPLEMENTED]
+    [Imports](dashboard/imports.md) shows up to 200 current jobs with
+    fixed reasons. [Import trends](dashboard/trends.md) separates posts,
+    jobs, staging, client outcomes and history rows over 30 UTC dates.
+    The [Bridge status page](../bridge/README.md#read-only-status-page)
+    still works independently.
+24. **Usenet diagnostics and failure trends.** [IMPLEMENTED]
+    [Usenet](dashboard/usenet.md) shows local readiness, catalog and
+    window pressure, warmup and five categories of daily events. Detailed
+    rejection codes belong to current jobs only. No provider checks run.
+25. **Visual media library.** [IMPLEMENTED] The
+    [Movies and TV view](dashboard/movies-tv.md) lists bounded
+    [stub metadata](dashboard/library-api.md) on demand.
+    Episode labels come from recognized stored names without enrichment.
+    Local illustrations stand in for artwork. Cold policy describes
+    automatic warming and cannot establish current cache usage.
+26. **Modernize the configuration panel.** [IMPLEMENTED] Core's separate
+    [`/control` panel](../internal/daemon/settings.html) has keyboard search,
+    inline validation and independent load and save feedback. Keep it
+    behind administrator authentication. Dashboard has no admin actions.
+27. **Browser tests, performance and release qualification.** [IMPLEMENTED]
+    [Chrome checks in CI](dashboard/browser-tests.md) cover all nine views
+    with synthetic sources at three widths.
+    [Measurements](dashboard/performance.md) cover simulated load and one
+    aggregate Core request with a mounted file held open. Sustained
+    playback impact remains unmeasured.
+    [Release gates](dashboard/releasing.md) are implemented. The
+    [version pairing](dashboard/install.md#planned-release-pairing)
+    remains planned until publication.
 
 ## Flodni Bridge
 

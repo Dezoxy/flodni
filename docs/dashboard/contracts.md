@@ -1,43 +1,59 @@
 # Flodni Dashboard contracts
 
-**Designed.** These contracts describe the target for independently
-released Dashboard, Core and Bridge builds.
+**Implemented in source.** [Flodni Dashboard](../../dashboard/README.md)
+serves a [read-only interface](interface.md) independently of Core and
+Bridge. Either source can be configured alone or both can be omitted.
 [Decision 22](../architecture/decisions/0022-separate-dashboard.md)
 defines the service boundary.
 
 ## Access and requests
 
-Give Dashboard a dedicated private HTTPS origin. Forward HTTP Basic
-credentials only to Dashboard over an isolated hop. Sign in as `viewer`.
-Disable proxy caching and request logging. Keep secret files outside the
-repository and use distinct credentials for each role.
+Give Dashboard a dedicated [private HTTPS origin](install.md). Forward
+HTTP Basic credentials only to Dashboard over an isolated hop. Sign in
+as `viewer`. Disable proxy caching and request logging. Keep secret files
+outside the repository and use distinct credentials for each role. Manage
+settings separately in Core's
+[`/control` panel](../../README.md#finding-a-setting-in-the-control-panel).
 
 | Dashboard setting | Purpose |
 |---|---|
 | `DASHBOARD_LISTEN` | Defaults to `127.0.0.1:8091`. Restrict any other bind to the private proxy network. |
 | `DASHBOARD_PASSWORD_FILE` | Viewer password for Dashboard alone. |
-| `DASHBOARD_CORE_URL`, `DASHBOARD_CORE_TOKEN_FILE` | Core control origin and dedicated bearer token with only the [`read` scope](../../README.md#the-scopes). |
+| `DASHBOARD_CORE_URL`, `DASHBOARD_CORE_TOKEN_FILE` | Optional pair for the Core control origin and dedicated bearer token with only the [`read` scope](../../README.md#the-scopes). |
 | `DASHBOARD_BRIDGE_URL`, `DASHBOARD_BRIDGE_TOKEN_FILE` | Optional pair for the private Bridge status origin and its separate dashboard bearer token. |
 
 | Request to Dashboard | Access | Result |
 |---|---|---|
 | `GET /healthz` | No login | Only `ok` and a newline. Checks Dashboard liveness without contacting either source. |
+| `GET /` and [exact asset paths](../../dashboard/README.md#http-contract) | Viewer | HTML and embedded local styles and modules. |
 | `GET /api/version` | Viewer | JSON object with Dashboard's own `version` string. |
 | `GET /api/core` | Viewer | Core summary from a server-side `GET /api/dashboard/v1`. |
-| `GET /api/bridge` | Viewer | Current jobs from a server-side `GET /api/dashboard/v1` on Bridge when configured. |
+| `GET /api/bridge` | Viewer | Current jobs and optional daily history from Bridge `GET /api/dashboard/v1`. |
+| `GET /api/movies`, `GET /api/tv` | Viewer | [Library entries](library-api.md) from Core's fixed movie or TV list request. |
 
-Only configured origins and fixed paths are eligible. Reject queries and
-writes. Never relay browser credentials, cookies or arbitrary headers.
-Bound request time and response size, refuse redirects and build fresh
-JSON from the allowed fields below. Use `Cache-Control: no-store`. Keep
-raw upstream bodies and errors, credentials, tracker URLs, file paths,
-hashes, job identifiers and IP addresses out of viewer responses and logs.
+Dashboard rejects viewer queries and writes. It requests only fixed paths
+on configured origins and forwards no browser credentials or headers.
+Each source permits four concurrent summaries of up to 256 KiB each.
+The library routes share one separate request slot and a 32 MiB list
+limit. All source requests time out after five seconds. Unconfigured
+routes return `404`. Busy or failed requests return a fixed `502`.
+
+Dashboard refuses redirects, rebuilds JSON from allowed fields and uses
+`Cache-Control: no-store`. Raw responses, upstream errors, credentials,
+tracker URLs, file paths, hashes, job IDs and addresses stay private.
 
 ## Core summary
 
 - `version` identifies the Core build. `uptime_seconds` counts whole seconds
-  since startup. `open_sessions` counts registry entries. Playback needs
-  separate confirmation.
+  since startup. `open_sessions` counts torrent registry entries, including
+  possible scans. Playback needs separate confirmation.
+- [Core](core.md) reports `sessions_visible` and up to 64 individual
+  [playback observations](playback-api.md) in `sessions`. Without Core
+  authentication the array stays empty. Older summaries may omit both
+  fields. Usenet playback has no registry entries.
+- With player labels enabled, a confirmed torrent row can include
+  `player_label`, a screened Plex player title of up to 64 UTF-8 bytes.
+  Missing, malformed and unsafe labels are omitted.
 - `swarm` is null before the first sample. `active` counts open torrents.
   `peers` and `seeders` sum connections across them. Unknown seeder totals
   remain null. `rate_bps` measures useful download **bytes per second**.
@@ -47,6 +63,10 @@ hashes, job identifiers and IP addresses out of viewer responses and logs.
 - `memory` describes RAM read-ahead. `used_bytes` counts cached payload,
   `active_bytes` the payload in chunks accessed in the last 120 seconds
   and `budget_bytes` the effective limit. `entries` counts chunks.
+- Optional [storage fields](storage-api.md) describe disk cache and warmup
+  in `cache` and local catalog and window state in `usenet`. The
+  [projection](projection.md) can omit each block independently. Missing
+  data cannot establish that a component is disabled.
 
 ## Bridge snapshot
 
@@ -67,16 +87,31 @@ Staging prepares links. Only fresh
 staged job can establish an import outcome. Keep job counts separate from
 submission totals and individual episode history rows.
 
+Optional [history](../../bridge/README.md#dashboard-history) includes
+up to 120 daily rows across 30 UTC dates by application and protocol.
+Only `ok` history supports [totals](trends.md). Busy, degraded or missing
+history leaves current jobs usable. Historical counters contain no
+detailed rejection codes.
+
 ## Viewing and privacy
 
-Poll only while the view is visible. Distinguish an unconfigured Bridge,
-an unavailable source, an unknown value and a measured zero. Keep the
-other source usable. Never fall back to probing a service or scraping
-its operator pages when a version lacks a compatible endpoint.
+[Overview](overview.md) opens by default. Overview, Live network and
+Playback poll Core every 15 seconds while visible. The other views load
+on demand. A missing source or measurement is distinct from a measured
+zero. Dashboard never falls back to probing a service or scraping its
+operator pages when a version lacks a compatible endpoint.
 
-Show signed-in viewers full safe media titles, episode names and sanitized
-device names where available. Render names as text. Read bounded library
-metadata only on demand with Core's `read` scope. Use existing local
-artwork or a placeholder. No background collection, media reads, torrent
+Viewers can see sensitive media titles. The [library](movies-tv.md) uses
+recognized stored labels and episode numbers without looking up richer
+episode names. Unsafe names appear as `Hidden title`. Illustrations are
+local placeholders.
+
+[Player labels](playback-api.md) are off by default. Enabling them on Core
+can disclose a person or room to every Core caller with `read` access and
+every connected Dashboard viewer. The labels come from existing webhooks.
+Core keeps them in RAM for at most 30 minutes per event. Dashboard shows
+the current sample in Playback and the Readers detail of Live network.
+
+Dashboard has no admin proxy, background collection, media reads, torrent
 wakes, tracker or provider probes, LAN discovery, public IP lookups,
-remote artwork, analytics or CDNs. Dashboard offers no admin proxy.
+remote artwork, analytics or CDN dependencies.

@@ -3,28 +3,27 @@
 **Finished source review.** This compares the
 [upstream release](https://github.com/MrRobotoGit/tiramisu/tree/v1.14.8)
 with Flodni. No upstream code ran and no code or assets were imported.
-The [dashboard roadmap](../roadmap.md#dashboard) lists the planned work.
+The [dashboard roadmap](../roadmap.md#dashboard) tracks implementation.
 
-**Planned direction** — Flodni Dashboard will be a third service with its
-own version and release cycle. Use Tiramisu's visual style as a reference
-for an original, read-only interface. Show whether data is reaching a
-reader, where progress stopped and how recent the evidence is.
+**Implemented in source.** [Flodni Dashboard](contracts.md) is a third
+service with its own version and release cycle. Its original, read-only
+[interface](interface.md) takes visual cues from Tiramisu.
 
 ## What upstream does
 
 | Feature | Source at v1.14.8 | Implication for Flodni |
 |---|---|---|
 | Speed history, torrent list, active streams, piece strips, services and logs | [Dashboard page][page] and [handlers][handlers] | The page also offers scheduler controls, stream termination and library cleanup. Keep writes and raw logs out of the viewer. |
-| Animated swarm and client view | [Swarm renderer][swarm] and [route wiring][wiring] | Upstream combines peer rates, client data, scans and recent streams. Show aggregate flow and sanitized client and device names. Omit peer addresses. |
+| Animated swarm and client view | [Swarm renderer][swarm] and [route wiring][wiring] | Flodni shows aggregate flow without peer addresses. Optional Plex player labels appear in the Readers detail. |
 | Periodic health and speed collection | [Collector][collector] and [media server discovery][discovery] | The collector starts with the app and ticks every 2.5 seconds. Depending on configuration it can query a public IP service, send LAN broadcasts and fetch Plex sessions. Keep that collector out of Flodni. |
 | Shared navigation, theme and settings | [Navigation][rail], [embedded assets][assets] and [settings][settings] | Reuse the idea of consistent navigation across screen sizes. Preserve separate viewer and operator permissions. |
 | Visual catalog and artwork | [Library routes][library] and [poster cache][posters] | Displaying artwork can cause remote requests and local cache writes. Plan for missing artwork without contacting providers. |
 
-## Existing Flodni evidence
+## Flodni sources considered during the review
 
 The earlier [dashboard removal](../roadmap.md#trim-to-the-streaming-core)
-still applies to the upstream collector. These are possible inputs for a
-new view. An existing [route](../../internal/daemon/routes.go) can do work
+still applies to the upstream collector. These were candidate inputs.
+An existing [route](../../internal/daemon/routes.go) can do work
 or include sensitive fields even when it accepts only a GET.
 
 | Question | Existing source | Limit on interpretation or use |
@@ -51,23 +50,26 @@ branding, screenshots, scripts, fonts, location databases and fetched
 artwork. Keep [Flodni's attribution](../../NOTICE) intact. Review the
 source and terms of any proposed asset before including it.
 
-## Boundaries for the next design
+## Boundaries in Flodni Dashboard
 
 - Use HTTP Basic authentication for the read-only viewer behind a private
   HTTPS proxy. Keep configuration changes in the separately authenticated
-  Core admin panel. Preserve [scoped access](../../README.md#the-scopes).
+  Core `/control` panel. Preserve [scoped access](../../README.md#the-scopes).
   The existing `library` scope also permits writes.
-- Show full titles, episode names, local artwork where available, sanitized
-  client and device names, playback diagnostics, import jobs and fixed
-  reasons. Exclude raw IP addresses, paths, hashes, tracker URLs, secrets
-  and management actions.
+- The [library](movies-tv.md) shows recognized stored labels with local
+  placeholders. [Imports](imports.md) uses fixed reasons. Raw addresses,
+  paths, hashes, tracker URLs, secrets and management actions stay private.
+- [Player labels](playback-api.md) are off by default. When enabled on
+  Core, they come from authenticated Plex webhooks and stay in RAM for
+  at most 30 minutes per event. No extra Plex queries or discovery run.
 - Add no background collectors, active probes, LAN broadcasts, public IP
   lookups, external analytics or CDN dependencies. Viewing the dashboard
   must not wake torrents, scrape trackers, open media, fetch articles or
   retrieve remote artwork.
-- Preserve [independent Core and Bridge releases][separate]. The next
-  design must define how Dashboard obtains bounded read-only data, handles
-  version differences and presents stale or unavailable observations.
+- [Dashboard releases](releasing.md) are separate from the
+  [independent Core and Bridge releases][separate]. The bounded
+  [projection](projection.md) accepts older summaries without optional
+  fields. [Live network](live-network.md) clears stale swarm figures.
 
 [separate]: ../architecture/decisions/0021-separate-bridge.md
 [page]: https://github.com/MrRobotoGit/tiramisu/blob/v1.14.8/internal/monitor/dashboard/dashboard.html
