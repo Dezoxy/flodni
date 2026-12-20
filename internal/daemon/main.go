@@ -476,6 +476,7 @@ func Run() {
 		return nativeBridge.FetchBlock(hash, fileID, off, buf)
 	}
 	go registry.StartRegistryWatchdog(backgroundStopChan)
+	go processTraffic.run(backgroundStopChan)
 
 	masterDataSemaphore = make(chan struct{}, gc().MasterConcurrencyLimit)
 	startHandleGC()

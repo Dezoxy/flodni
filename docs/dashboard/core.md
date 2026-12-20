@@ -16,9 +16,10 @@ port can read the aggregate data.
 
 ## Response
 
-This synthetic excerpt omits the optional storage fields. It shows an
-open control port with two open torrents and one session. Without Core
-authentication, readers see the session count but no individual rows.
+This synthetic excerpt omits storage and [traffic](traffic.md) fields.
+It shows an open control port with two open torrents and one session.
+Without Core authentication, readers see the session count but no
+individual rows.
 
 ```json
 {
@@ -47,6 +48,9 @@ authentication, readers see the session count but no individual rows.
   builds use `vYYYY.M.N`. Dashboard's [projection](projection.md#core)
   also accepts `core-vYYYY.M.N` and removes the `core-` prefix.
 - `uptime_seconds` counts whole seconds since Core started.
+- [Traffic observations](traffic.md) include aggregate process totals and
+  connection gauges in `io`, plus recent rates and history in `traffic`.
+  Both fields are optional.
 - `swarm` is null until the first sample. Core samples open torrents at
   startup and normally every 15 seconds. `age_seconds` counts whole seconds
   since sampling began. A slow or stopped sampler can leave an older

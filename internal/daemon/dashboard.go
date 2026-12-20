@@ -10,6 +10,8 @@ import (
 )
 
 type dashboardSummary struct {
+	dashboardTrafficSummary
+
 	Cache           *dashboardCache    `json:"cache,omitempty"`
 	Usenet          *dashboardUsenet   `json:"usenet,omitempty"`
 	Version         string             `json:"version"`
@@ -80,6 +82,8 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 	usenetTotal, rows := dashboardUsenetPlayback(visible, dashboardPlayback(views, sample))
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(dashboardSummary{
+		dashboardTrafficSummary: processTraffic.snapshot(time.Now()),
+
 		Cache:         summarizeCache(warmup.Started()),
 		Usenet:        summarizeUsenet(),
 		Version:       AppVersion,
