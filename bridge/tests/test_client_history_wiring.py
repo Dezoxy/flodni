@@ -21,6 +21,7 @@ from test_client_history import (
     staged_nzb,
     staged_torrent,
 )
+from test_status_page import free_port
 
 
 class HistoryWiringChecks(LocalBridgeTest):
@@ -98,6 +99,71 @@ class HistoryWiringChecks(LocalBridgeTest):
             self.boot(interrupt)
         self.assertFalse(workers[0].is_alive())
         self.assertIsNone(b.Bridge.history)
+
+    def test_status_and_history_start_together_and_unwind_in_order(self):
+        b = self.bridge
+        os.environ["BRIDGE_CLIENT_HISTORY"] = "1"
+        os.environ["BRIDGE_UI_PORT"] = str(free_port())
+        (self.root / "bridge-ui-password").write_text("synthetic-viewer")
+
+        # A failed status bind must not start a history worker or claim readiness.
+        with (
+            patch.object(b, "BridgeServer") as api,
+            patch.object(b, "StatusServer", side_effect=OSError("Private")),
+            patch.object(
+                b.ClientHistoryObserver,
+                "start",
+                side_effect=AssertionError("premature history startup"),
+            ) as start,
+            self.assertRaisesRegex(SystemExit, "^Bridge status listener unavailable$"),
+        ):
+            b.main([])
+        start.assert_not_called()
+        api.return_value.serve_forever.assert_not_called()
+        api.return_value.server_close.assert_called_once_with()
+        b.log.assert_not_called()
+
+        listeners = []
+        status_server = b.StatusServer
+
+        def bind(*args):
+            listener = status_server(*args)
+            listeners.append(listener)
+            return listener
+
+        def fail_start():
+            b.log.assert_not_called()
+            self.assertGreaterEqual(listeners[-1].fileno(), 0)
+            raise RuntimeError("Private")
+
+        self.enterContext(patch.object(b, "StatusServer", side_effect=bind))
+        with (
+            patch.object(b, "BridgeServer") as api,
+            patch.object(b.ClientHistoryObserver, "start", side_effect=fail_start),
+            self.assertRaisesRegex(SystemExit, "^Bridge client history unavailable$"),
+        ):
+            b.main([])
+        api.return_value.serve_forever.assert_not_called()
+        api.return_value.server_close.assert_called_once_with()
+        self.assertEqual(listeners[-1].fileno(), -1)
+        self.assertIsNone(b.Bridge.history)
+        b.log.assert_not_called()
+
+        workers = []
+
+        def serve():
+            self.assertGreaterEqual(listeners[-1].fileno(), 0)
+            self.assertIs(listeners[-1].store, b.Bridge.store)
+            self.assertIs(listeners[-1].usenet, b.Bridge.usenet)
+            workers.append(b.Bridge.history._worker)
+            self.assertTrue(workers[0].is_alive())
+            b.log.assert_called_once_with(f"Bridge listening on port {b.bridge_port()}")
+
+        self.boot(serve)
+        self.assertFalse(workers[0].is_alive())
+        self.assertEqual(listeners[-1].fileno(), -1)
+        self.assertIsNone(b.Bridge.history)
+        b.log.assert_called_once_with(f"Bridge listening on port {b.bridge_port()}")
 
     def test_shutdown_stops_observer_even_if_listener_cleanup_fails(self):
         b = self.bridge

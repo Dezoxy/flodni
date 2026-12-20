@@ -819,10 +819,6 @@ func (c *NativeClient) FetchAhead(parent context.Context, hash string, fileID in
 	pr, pw := io.Pipe()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), fetchBlockTimeout)
 	ctx, progress := torr.WithStreamReadProgress(ctx)
-	// The FUSE request owns the head wait only. A successful head hands the
-	// same stream to the bounded background fill.
-	stopHeadCancel := context.AfterFunc(parent, cancel)
-	defer stopHeadCancel()
 
 	// Closing the pipe releases the worker's read even if the torrent stream
 	// fails to close it. The caller also selects on ctx in case setup stalls.
@@ -915,21 +911,23 @@ func (c *NativeClient) FetchAhead(parent context.Context, hash string, fileID in
 		finish(total, nil)
 	}()
 
+	var r headResult
 	select {
 	case <-parent.Done():
-		return 0, rangeContextError(parent, ctx, progress)
 	case <-ctx.Done():
-		return 0, rangeContextError(parent, ctx, progress)
-	case r := <-ready:
-		stopHeadCancel()
-		if err := rangeContextError(parent, ctx, progress); err != nil {
-			return 0, err
-		}
-		if r.err == nil && r.n > 0 {
-			copy(dest, buf[:r.n])
-		}
-		return r.n, r.err
+	case r = <-ready:
 	}
+	// The request owns only the head wait. Cancel an abandoned stream
+	// directly, even if the head became ready concurrently with cancellation.
+	// A successful head leaves the bounded background fill running.
+	if err := rangeContextError(parent, ctx, progress); err != nil {
+		cancel()
+		return 0, err
+	}
+	if r.err == nil && r.n > 0 {
+		copy(dest, buf[:r.n])
+	}
+	return r.n, r.err
 }
 
 // FetchBlock performs an atomic, stateless read from the Torrent Core.

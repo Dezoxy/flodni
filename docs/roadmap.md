@@ -37,12 +37,12 @@ requests. Each merges only after review and all required checks pass.
    counter or byte count and a complete yEnc part counter. Synthetic tests
    cover ambiguous and unsafe names before provider access, RAR ordering
    and exact reads across articles and volumes.
-6. **Bridge status page.** [PLANNED] Add an optional, authenticated read-only
-   web UI for job stages, import holds and their reasons. Keep it off by
-   default. Confirm import only from matching Sonarr or Radarr history and
-   show it as unknown when that evidence is missing. Test that staging and
-   confirmed import appear separately, unauthenticated requests are denied,
-   secrets stay out of responses and no management actions are exposed.
+6. **Bridge status page.** [PARTIAL] The optional
+   [read-only page](../bridge/README.md#read-only-status-page) shows current
+   job stages, counts and hold reasons on a separate authenticated listener.
+   It is off by default. Loopback tests cover access controls, privacy and
+   the distinction between staging and import. Import remains unknown.
+   Matching Sonarr or Radarr history to confirm imports is still planned.
 7. **Obfuscated file identification.** [IMPLEMENTED] The
    [opt-in PAR2 check](deploy/usenet.md#identify-an-obfuscated-direct-post)
    matches one extensionless direct post by size and verified prefix. It
@@ -142,8 +142,7 @@ requests. Each merges only after review and all required checks pass.
     [observer tests](../bridge/tests/test_client_history.py) and
     [lifecycle tests](../bridge/tests/test_client_history_wiring.py) cover
     a season pack with multiple episode rows, ambiguous and unavailable
-    evidence, restart and removal during a slow lookup. The status page
-    remains planned under step 6.
+    evidence, restart and removal during a slow lookup.
 
 ## Flodni Bridge
 

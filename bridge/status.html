@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Job status · Flodni Bridge</title>
+<style>
+* { box-sizing: border-box }
+:root { color-scheme: light; --line: #dce5e4; --muted: #56696e; --teal: #06695f }
+body {
+  margin: 0; color: #172f32; background: #f5f8f8;
+  font: 15px/1.5 system-ui, -apple-system, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+header { background: white; border-bottom: 1px solid var(--line) }
+main, nav { width: min(1120px, 92%); margin: auto }
+nav, .brand, .heading, .tools, a, .summary dt, .table-head {
+  display: flex; align-items: center; gap: 10px;
+}
+nav, .heading, .table-head { justify-content: space-between }
+nav { min-height: 72px }
+.brand { font-size: 19px; font-weight: 690; letter-spacing: -.5px }
+.brand svg { width: 35px; height: 35px }
+nav small { font-size: 13px; font-weight: 550; color: var(--muted) }
+.heading { margin: 42px 0 24px; flex-wrap: wrap }
+h1, h2, p, dl, dd { margin: 0 }
+h1 { font-size: clamp(29px, 4vw, 36px); letter-spacing: -1.2px; line-height: 1.2 }
+h2 { font-size: 19px; letter-spacing: -.4px }
+p, time, .summary dt { color: var(--muted); font-size: 14px }
+.tools { gap: 18px; flex-wrap: wrap }
+a {
+  background: white; border: 1px solid #b5cdca; border-radius: 8px;
+  color: var(--teal); font-weight: 610; font-size: 14px; padding: 9px 15px;
+  text-decoration: none; gap: 8px;
+}
+a:hover { background: #e7f4f1 }
+a:focus-visible { outline: 3px solid #16877b; outline-offset: 3px }
+a svg, dt svg { width: 17px; height: 17px; fill: none; stroke: currentColor;
+  stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8 }
+.summary, section {
+  background: white; border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: 0 2px 3px #142f3305;
+}
+.summary { display: grid; grid-template-columns: repeat(5, 1fr); overflow: hidden }
+.summary div { padding: 21px 24px; border-left: 1px solid var(--line) }
+.summary div:first-child { border: 0; background: #e9f5f2; color: var(--teal) }
+.summary dt { gap: 7px; font-weight: 550 }
+.summary dd { margin-top: 6px; font-weight: 640; font-size: clamp(23px, 3vw, 32px); line-height: 1.2; letter-spacing: -.8px }
+.summary div:first-child dt, [data-stage="Staged"], .ready { color: var(--teal) }
+.active { color: #336fa0 }
+.held { color: #9c610a }
+.failed { color: #ad4644 }
+section { margin-top: 26px; overflow: hidden }
+.table-head { padding: 22px 24px }
+.table-head p { margin-top: 3px }
+.pill { color: var(--muted); font-size: 13px; font-weight: 530; border-radius: 6px; background: #f0f4f4; padding: 5px 10px }
+table { width: 100%; border-collapse: collapse; font-size: 14px; text-align: left }
+th, td { padding: 15px 14px; border-top: 1px solid #e6eceb; font-weight: 460 }
+th:first-child { padding-left: 24px }
+th:last-child, td:last-child { padding-right: 24px; text-align: right }
+thead th { background: #f7f9f9; color: var(--muted); font-size: 13px; font-weight: 600 }
+tbody th, tbody td:last-child { font-weight: 630 }
+td:nth-child(4), td:nth-child(5) { color: var(--muted) }
+.badge {
+  display: inline-flex; align-items: center; gap: 7px; font-weight: 560;
+  font-size: 13px; border-radius: 20px; padding: 4px 10px; white-space: nowrap;
+  color: var(--muted); background: #f0f4f4;
+}
+.badge::before { content: ""; width: 6px; height: 6px; background: currentColor; border-radius: 50% }
+[data-stage="In progress"] { color: #245c88; background: #ebf4fc }
+[data-stage="Staged"] { color: var(--teal); background: #e5f5ee }
+[data-stage="On hold"] { color: #8a5708; background: #fff3da }
+[data-stage="Failed"] { color: #a23535; background: #fcecec }
+td.empty:last-child { padding: 50px 16px; text-align: center; color: var(--muted); font-weight: 450 }
+footer { margin: 18px 3px 36px; max-width: 76ch }
+footer strong { color: #314c50; font-weight: 620 }
+@media (max-width: 880px) {
+  .summary div { padding: 17px 12px }
+  .summary dt { font-size: 13px }
+  .summary dt svg { display: none }
+  th, td { padding: 12px 8px }
+}
+@media (max-width: 720px) {
+  nav { min-height: 60px }
+  .heading { margin: 28px 0 18px; gap: 15px }
+  .tools { width: 100%; justify-content: space-between; gap: 8px }
+  time { font-size: 12px }
+  .summary { grid-template-columns: 1fr 1fr }
+  .summary div { padding: 14px 18px; border-top: 1px solid var(--line) }
+  .summary div:first-child { grid-column: span 2; display: flex; justify-content: space-between; align-items: center }
+  .summary div:nth-child(even) { border-left: 0 }
+  .summary dt svg { display: block }
+  .summary div:first-child dd { margin: 0 }
+  .table-head { align-items: start; padding: 17px 18px; flex-wrap: wrap }
+  section { margin-top: 18px }
+  table, tbody, tr { display: block }
+  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+  tr { padding: 13px 18px; border-top: 1px solid var(--line) }
+  tbody th:first-child { display: block; font-size: 16px; padding: 4px 0 8px; border: 0 }
+  td, tbody td:last-child { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; border: 0; gap: 22px; text-align: right }
+  td::before { color: var(--muted); font-weight: 440; white-space: nowrap }
+  td:nth-child(2)::before { content: "Protocol" }
+  td:nth-child(3)::before { content: "Job stage" }
+  td:nth-child(4)::before { content: "Hold reason" }
+  td:nth-child(5)::before { content: "Library import" }
+  td:nth-child(6)::before { content: "Jobs" }
+  td.empty:last-child { display: block; padding: 20px 0 }
+}
+</style>
+</head>
+<body>
+<header>
+  <nav aria-label="Bridge">
+    <div class="brand">
+      <svg viewBox="0 0 36 36" aria-hidden="true">
+        <rect width="36" height="36" rx="10" fill="#087568"/>
+        <path d="M7 25V14a11 11 0 0 1 22 0v11h-4V14a7 7 0 0 0-14 0v11Z" fill="#d2f3e7" transform="translate(0 3)"/>
+        <path d="M5 22h26M16 28v-6m4 6v-6" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/>
+      </svg>
+      Flodni Bridge
+    </div>
+    <small>Read only</small>
+  </nav>
+</header>
+<main>
+  <div class="heading">
+    <h1>Job status</h1>
+    <div class="tools">
+      <time>$snapshot</time>
+      <a href="/"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/></svg>Refresh</a>
+    </div>
+  </div>
+  <dl class="summary" aria-label="Current job totals">
+    <div><dt><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 7 9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4"/></svg>Total jobs</dt><dd>$total</dd></div>
+    <div><dt><svg class="active" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>In progress</dt><dd>$active</dd></div>
+    <div><dt><svg class="ready" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h7l2 2h9v12H3zM9 14l2 2 4-4"/></svg>Staged</dt><dd>$staged</dd></div>
+    <div><dt><svg class="held" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M10 9v6m4-6v6"/></svg>On hold</dt><dd>$held</dd></div>
+    <div><dt><svg class="failed" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/></svg>Failed</dt><dd>$failed</dd></div>
+  </dl>
+  <section aria-labelledby="breakdown">
+    <div class="table-head">
+      <div><h2 id="breakdown">Job breakdown</h2><p>Current jobs grouped by application and stage</p></div>
+      <span class="pill">$usenet</span>
+    </div>
+    <table aria-labelledby="breakdown">
+      <thead><tr><th>Application</th><th>Protocol</th><th>Job stage</th><th>Hold reason</th><th>Library import</th><th>Jobs</th></tr></thead>
+      <tbody>$rows</tbody>
+    </table>
+  </section>
+  <footer><p><strong>Staged</strong> means Bridge prepared a link. Library import is
+    <strong>Unknown</strong> because this view does not read Sonarr or Radarr history.</p></footer>
+</main>
+</body>
+</html>
