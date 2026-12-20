@@ -6,7 +6,7 @@ these applications use. The bridge stages symlinks after admission.
 The media server reads the linked files through Flodni's FUSE mount.
 An existing library link continues to work while the bridge is offline.
 
-**Status** — This source tree builds Bridge `2026.12.2`. See the
+**Status** — This source tree builds Bridge `2026.12.3`. See the
 [compatibility matrix](#versions-and-compatibility) for isolated test
 coverage. The first public release was
 [`2026.12.0`](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.0).
@@ -276,9 +276,9 @@ later. The download API continues serving on its own listener.
 ## Dashboard API
 
 The separate [Flodni Dashboard](../dashboard/README.md) service can read
-a Bridge snapshot. The planned pairing is Bridge `2026.12.2` with
-`dashboard-v2026.12.0`. Both the service and the connection are optional.
-The built-in status page still shows aggregate counts only.
+a Bridge snapshot. Both the service and the connection are optional.
+See the [planned release pairing](#versions-and-compatibility). The
+built-in status page still shows aggregate counts only.
 
 **Dashboard viewers can see release titles.** Give Dashboard its own
 viewer password and private HTTPS origin. Keep the Bridge status listener
@@ -534,21 +534,29 @@ The bridge reports its own [build version](VERSION) with `--version`.
 The versions advertised by its qBittorrent and SABnzbd endpoints
 describe protocol compatibility and stay independent of that build.
 
-The `2026.12.2` candidate uses the Bridge code tested in
+The planned pairing is `bridge-v2026.12.3` with `core-v2026.12.29` and
+optional `dashboard-v2026.12.1`. The Core image repository changes to
+`ghcr.io/dezoxy/flodni-core`. The Core binary and API still report
+`v2026.12.29`. Migrating to the new image repository requires no changes
+to service DNS names, `FLODNI_URL`, `GOSTORM_URL` or API paths.
+
+The following results cover earlier source candidates. They do not
+qualify the planned release images. Verify the pairing by digest before
+deployment.
+
+The `2026.12.2` candidate used the Bridge code tested in
 [PR #414](https://github.com/Dezoxy/flodni/pull/414) at `47e7b79`.
 Bridge tests passed on Linux amd64 and arm64. The `arr`, `mounted-reads`
 and `extended` suites passed with the repository fixtures. The earlier
 `2026.12.1` results come from
-[PR #399](https://github.com/Dezoxy/flodni/pull/399). These checks cover
-source builds. Verify release images and their pairing by digest before
-deployment.
+[PR #399](https://github.com/Dezoxy/flodni/pull/399).
 
 | Bridge | Counterpart | Coverage |
 |---|---|---|
 | 2026.12.2 source candidate | Flodni Core source `47e7b79` | Isolated daemon and FUSE reads with local torrent and news fixtures, including same-build Bridge recovery. |
 | 2026.12.2 source candidate | Sonarr 4.0.20.3014 | Multi-episode NZB import, torrent season upgrade, rejected replacement, cleanup and job and episode history counts. |
 | 2026.12.2 source candidate | Radarr 7.0.3.10918 | Torrent import, NZB upgrade, rejected replacement, cleanup and job and movie history counts. |
-| 2026.12.2 source candidate | [Dashboard API](#dashboard-api) | Synthetic loopback and history tests cover access controls, title filtering, current jobs and bounded UTC counters. The planned Dashboard image pairing remains unqualified. |
+| 2026.12.2 source candidate | [Dashboard API](#dashboard-api) | Synthetic loopback and history tests covered access controls, title filtering, current jobs and bounded UTC counters. They did not qualify a Dashboard image pairing. |
 | 2026.12.1 source candidate | Flodni Core source `749cecb` | Isolated daemon and FUSE reads with local torrent and news fixtures. |
 | 2026.12.1 source candidate | Sonarr 4.0.20.3014 | Multi-episode NZB import, torrent season upgrade, rejected replacement, cleanup and verification of job and episode history counts. |
 | 2026.12.1 source candidate | Radarr 7.0.3.10918 | Torrent import, NZB upgrade, rejected replacement, cleanup and verification of job and movie history counts. |
