@@ -8,10 +8,25 @@ const diskFields = ['limit_bytes', 'heads', 'tails', 'evicted_heads', 'evicted_t
 const volumeFields = ['limit_bytes', 'reserved_bytes', 'refusals'];
 const pick = (obj, keys) => Object.fromEntries(keys.map(key => [key, obj[key]]));
 
-export function cacheSnapshot(core) {
+function readDelivery(result, { io, traffic }, elapsedMs) {
+  const sources = ['torrent_delivery_bytes', 'ram_bytes', 'disk_bytes', 'fetch_bytes', 'unknown_bytes'];
+  if (sources.every(key => count(io?.[key])) &&
+      io.ram_bytes + io.disk_bytes + io.fetch_bytes + io.unknown_bytes === io.torrent_delivery_bytes) {
+    result.io = pick(io, sources);
+  }
+  // Core rounds the rates independently. Never infer a fourth rate by subtraction.
+  const rates = ['age_ms', 'interval_ms', 'torrent_delivery_bps', 'ram_bps', 'disk_bps', 'fetch_bps'];
+  if (rates.every(key => count(traffic?.[key])) && traffic.age_ms + elapsedMs <= 6000 &&
+      traffic.interval_ms > 0 && traffic.interval_ms <= 6000) {
+    result.traffic = pick(traffic, rates);
+  }
+}
+
+export function cacheSnapshot(core, elapsedMs = 0) {
   const memory = core?.memory;
   if (!memoryFields.every(key => count(memory?.[key]))) return null;
   const result = { memory: pick(memory, memoryFields) };
+  readDelivery(result, core, elapsedMs);
   const disk = core.cache;
   if (disk === undefined) return result;
   const volume = disk?.volume;
@@ -23,6 +38,13 @@ export function cacheSnapshot(core) {
     ...pick(disk, [...diskFields, 'enabled', 'ready', 'degraded', 'paused', 'tracked_bytes']),
     volume: pick(volume, [...volumeFields, 'enabled', 'startup_verified', 'used_bytes']),
   };
+  const fs = disk.filesystem;
+  const fields = ['capacity_bytes', 'available_bytes', 'free_bytes', 'age_seconds'];
+  if (volume.enabled && volume.startup_verified && fields.every(key => count(fs?.[key])) &&
+      fs.capacity_bytes > 0 && fs.available_bytes <= fs.free_bytes && fs.free_bytes <= fs.capacity_bytes) {
+    const age_seconds = fs.age_seconds + Math.floor(elapsedMs / 1000);
+    if (age_seconds <= 90) result.cache.filesystem = { ...pick(fs, fields), age_seconds };
+  }
   return result;
 }
 
@@ -31,6 +53,7 @@ const unavailable = 'Core unavailable. Check the connection and refresh.';
 
 export async function loadCache(signal, request = fetch) {
   if (signal.aborted) return;
+  const started = Date.now();
   try {
     const response = await request('/api/core', {
       mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
@@ -42,7 +65,7 @@ export async function loadCache(signal, request = fetch) {
     if (response.status === 404) return { error: 'Configure the Core connection to see cache usage.' };
     if (!response.ok) return { error: unavailable };
     const core = await response.json();
-    if (!signal.aborted) return cacheSnapshot(core) ?? { error: invalid };
+    if (!signal.aborted) return cacheSnapshot(core, Math.max(0, Date.now() - started)) ?? { error: invalid };
   } catch (error) {
     if (signal.aborted) return;
     if (error.name === 'TimeoutError') return { error: 'Core timed out. Refresh to try again.' };
@@ -126,11 +149,11 @@ function dial(used, limit, active) {
   return box;
 }
 
-function gauge(label, used, limit, active) {
+function gauge(label, used, limit, active, unit = active === undefined ? 'quota' : 'budget') {
   const body = el('div', 'ca-gauge');
   const legend = el('div', 'ca-legend');
   legend.append(el('p', 'ca-key', label), el('strong', '', bytes(used)),
-    el('p', 'muted', limit ? 'of ' + bytes(limit) + (active === undefined ? ' quota' : ' budget') : 'No limit reported'));
+    el('p', 'muted', limit ? 'of ' + bytes(limit) + ' ' + unit : 'No limit reported'));
   body.append(dial(used, limit, active), legend);
   return body;
 }
@@ -157,16 +180,57 @@ function diskPanel(c) {
   return disk;
 }
 
-function volumePanel(v) {
+function filesystemPanel(fs) {
+  const panelFS = panel('Filesystem', 'Age at refresh · ' + fs.age_seconds + ' s');
+  panelFS.classList.add('ca-filesystem');
+  panelFS.append(gauge('Available', fs.available_bytes, fs.capacity_bytes, undefined, 'capacity'),
+    stats([['Free', bytes(fs.free_bytes)], ['Volume use', bytes(fs.capacity_bytes - fs.free_bytes)]]),
+    el('p', 'ca-note', 'Free includes reserved blocks. Volume use includes other files.'));
+  return panelFS;
+}
+
+function rate(value) {
+  if (!count(value)) return '—';
+  const bits = value * 8;
+  if (bits < 1000) return bits + ' bps';
+  return bits < 1000000 ? (bits / 1000).toFixed(1) + ' kbps' : (bits / 1000000).toFixed(1) + ' Mbps';
+}
+
+function deliveryPanel(io, traffic) {
+  const section = panel('Torrent delivery', traffic ? 'At refresh · ' + traffic.interval_ms + ' ms sample' : 'Rates unavailable');
+  const list = el('dl', 'ca-delivery');
+  for (const [label, key] of [['FUSE total', 'torrent_delivery'], ['RAM', 'ram'], ['Warm disk', 'disk'],
+    ['Engine fetch', 'fetch'], ['Unattributed', 'unknown']]) {
+    const value = io?.[key + '_bytes'];
+    const pair = el('div', key === 'torrent_delivery' ? 'ca-total' : 'ca-' + key);
+    pair.append(el('dt', '', label), el('dd', '', io ? bytes(value) : '—'));
+    if (key !== 'unknown') pair.append(el('dd', 'muted', rate(traffic?.[key + '_bps'])));
+    if (io?.torrent_delivery_bytes && key !== 'torrent_delivery') {
+      const meter = el('progress', '');
+      meter.max = io.torrent_delivery_bytes;
+      meter.value = value;
+      meter.setAttribute('aria-hidden', 'true');
+      pair.append(meter);
+    }
+    list.append(pair);
+  }
+  section.append(list, el('p', 'ca-note',
+    'Successful file reads since Core started, including scans and rereads. Engine fetch can hit its own cache.'));
+  return section;
+}
+
+function volumePanel(v, filesystem) {
   const volume = panel('Volume guard', !v.enabled ? 'Disabled' : v.startup_verified ? 'Verified' : 'Unverified',
     !v.enabled ? 'off' : v.startup_verified ? 'online' : 'error');
   if (!v.enabled) {
     volume.append(el('p', 'ca-empty', 'The volume guard is disabled. Free space is unknown.'));
     return volume;
   }
-  volume.append(stats([['Volume use', bytes(v.used_bytes)], ['Guard limit', bytes(v.limit_bytes)],
-    ['Reserved', bytes(v.reserved_bytes)], ['Refusals', v.refusals]]),
-    el('p', 'ca-note', 'Verification runs at startup. Free space is unknown.'));
+  const rows = [['Guard limit', bytes(v.limit_bytes)], ['Reserved', bytes(v.reserved_bytes)], ['Refusals', v.refusals]];
+  if (!filesystem) rows.unshift(['Volume use', 'Unobserved']);
+  volume.append(stats(rows), el('p', 'ca-note', filesystem ?
+    'The startup guard reserves space for allocations, pending work and safety margins.' :
+    'Verification runs at startup. No recent filesystem sample.'));
   return volume;
 }
 
@@ -182,14 +246,19 @@ async function render(container, { signal }) {
   const top = el('div', 'ca-main');
   top.append(ramPanel(memory));
   container.replaceChildren(top);
+  if (data.io || data.traffic) container.append(deliveryPanel(data.io, data.traffic));
   if (!cache) {
     const note = 'Core omitted disk statistics. Check the Core version.';
     top.append(el('p', 'panel ca-empty', note));
     return 'RAM refreshed. ' + note;
   }
   top.append(diskPanel(cache));
+  if (cache.filesystem) {
+    top.classList.add('ca-measured');
+    top.append(filesystemPanel(cache.filesystem));
+  }
   if (!cache.ready) {
-    container.append(volumePanel(cache.volume));
+    container.append(volumePanel(cache.volume, cache.filesystem));
     return cache.enabled ? 'RAM refreshed. Disk cache unavailable. Check Core storage settings.' :
       'RAM refreshed. Disk cache disabled.';
   }
@@ -202,7 +271,7 @@ async function render(container, { signal }) {
   losses.append(stats([['Heads evicted', cache.evicted_heads], ['Tails evicted', cache.evicted_tails],
     ['Unverified drops', cache.unverified_drops], ['Write queue drops', cache.write_queue_drops]]),
     el('p', 'ca-note', 'Counts since Core started.'));
-  lower.append(warm, losses, volumePanel(cache.volume));
+  lower.append(warm, losses, volumePanel(cache.volume, cache.filesystem));
   container.append(lower);
   return 'Cache refreshed. RAM in use ' + bytes(memory.used_bytes) + '. Disk tracked ' + bytes(cache.tracked_bytes) + '.';
 }

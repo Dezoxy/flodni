@@ -13,6 +13,25 @@ alone. Changing the chart uses the existing response.
   can leave it degraded while ready. The connection limit is configured.
   Zero means unknown. This view makes no provider requests and cannot
   confirm article availability or successful playback.
+- **Provider download** measures verified, decoded article bytes across
+  all lanes, excluding protocol overhead. **FUSE delivery** counts bytes
+  in successful file replies, including scans and rereads. Rates are in
+  bits per second for the interval at refresh. Byte and article counters
+  accumulate since Core started.
+- **Connected sockets** includes idle authenticated connections across
+  both pools. **Active transfers** counts outstanding article requests,
+  including connection setup. Either value can change independently.
+  Core may report these gauges before the first rate sample.
+- At refresh, rates older than six seconds are unavailable. A dash means
+  missing data. A measured idle rate shows zero. Older Core versions can
+  omit these measurements.
+- **Usenet library reads** includes partial reads that FUSE may discard.
+  Bars show the share of bytes from disk, RAM, network and unattributed
+  reads. Shared transfers and encrypted reads can lack a single source.
+- **Disk windows** counts playback lookups. **Article RAM** counts
+  immediate cache hits and submissions for transfer. Joining an existing
+  download adds no miss. Each hit percentage uses its own hits and
+  misses. With no lookups there is no percentage.
 - **Catalog** compares known manifest and temporary file bytes with the
   configured quota. **Window cache** compares allocations with its own
   limit. Unknown usage has no bar. Counters stay hidden for components
@@ -41,5 +60,5 @@ has no totals. Daily records contain no rejection reasons. A rejection
 alone cannot establish that an article is missing.
 
 From the repository root, run
-`node --test dashboard/web-test/usenet.test.mjs` to exercise the
-[synthetic tests](../../dashboard/web-test/usenet.test.mjs).
+`node --test dashboard/web-test/{usenet,cache-traffic}.test.mjs` to
+exercise the [synthetic tests](../../dashboard/web-test/usenet.test.mjs).

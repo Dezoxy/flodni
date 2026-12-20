@@ -76,3 +76,51 @@
   .ca-dial { width: min(40%, 140px); }
   .ca-legend strong { font-size: clamp(1.2rem, 5vw, 1.85rem); }
 }
+
+.ca-measured { grid-template-columns: repeat(3,minmax(0,1fr)); }
+.ca-measured .ca-gauge { gap: 14px; padding-block: 16px; }
+.ca-measured .ca-dial { width: min(41%, 148px); }
+.ca-measured .ca-legend strong { font-size: clamp(1.15rem, 1.65vw, 1.8rem); }
+.ca-measured .ca-stats dd { font-size: 1.05rem; }
+.ca-filesystem .ca-used { stroke: var(--ca-active); }
+.ca-filesystem .ca-key::before { background: var(--ca-active); }
+.ca-delivery {
+  display: grid;
+  grid-template-columns: repeat(5,minmax(0,1fr));
+  padding: 16px var(--gutter);
+  gap: var(--gutter);
+}
+.ca-delivery div { display: grid; align-content: start; gap: 5px; }
+.ca-delivery dt { color: var(--muted); font-size: .9rem; }
+.ca-delivery dd { font: 500 1.1rem var(--mono); letter-spacing: -.025em; }
+.ca-delivery .muted { font-size: .88rem; }
+.ca-delivery progress {
+  grid-row: 4;
+  width: 100%;
+  height: 7px;
+  margin-top: 5px;
+  appearance: none;
+  border: none;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--line);
+  --fill: var(--focus);
+}
+.ca-delivery .ca-ram progress { --fill: var(--good); }
+.ca-delivery .ca-fetch progress { --fill: var(--ink); }
+.ca-delivery .ca-unknown progress { --fill: var(--muted); }
+.ca-delivery progress::-webkit-progress-bar { background: var(--line); }
+.ca-delivery progress::-webkit-progress-value { background: var(--fill); }
+.ca-delivery progress::-moz-progress-bar { background: var(--fill); }
+.ca-delivery .ca-unknown { grid-template-rows: auto auto 1.05rem auto; }
+@media (max-width: 1230px) {
+  .ca-measured { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .ca-filesystem { grid-column: 1 / -1; }
+  .ca-filesystem .ca-gauge { gap: var(--gutter); }
+  .ca-filesystem .ca-dial { width: 110px; }
+}
+@media (min-width: 761px) and (max-width: 950px), (max-width: 679px) {
+  .ca-measured { grid-template-columns: minmax(0,1fr); }
+  .ca-delivery { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .ca-delivery .ca-total { grid-column: 1 / -1; }
+}
