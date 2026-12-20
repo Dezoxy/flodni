@@ -2,8 +2,9 @@
 
 Core serves `GET /api/dashboard/v1` on its control port. The response is a
 compact JSON summary with `Cache-Control: no-store`. The handler reads
-in-memory counters and an existing swarm snapshot. It never wakes a torrent,
-probes a tracker, contacts a provider or reads a media file.
+in-memory counters, the existing swarm snapshot and, for authenticated
+readers, open session and buffer state. It never wakes a torrent, probes a
+tracker, contacts a provider or reads a media file.
 
 Use a dedicated [`read` token](../../README.md#scoped-tokens-auth_tokens_file)
 on the Dashboard server. Send it as a bearer token over a private connection.
@@ -14,7 +15,8 @@ to the new route, including unauthenticated access if Core auth is off.
 
 ## Response
 
-This synthetic example shows two open torrents and one open session.
+This synthetic example shows an open control port with two open torrents
+and one session. Only the aggregate count is visible without authentication.
 
 ```json
 {
@@ -33,7 +35,9 @@ This synthetic example shows two open torrents and one open session.
     "budget_bytes": 268435456,
     "entries": 2
   },
-  "open_sessions": 1
+  "open_sessions": 1,
+  "sessions_visible": false,
+  "sessions": []
 }
 ```
 
@@ -54,6 +58,9 @@ This synthetic example shows two open torrents and one open session.
   `entries` counts chunks.
 - `open_sessions` counts open entries in the session registry. It does not
   indicate how many players have confirmed playback.
+- `sessions_visible` says whether the authenticated reader can see the
+  [playback observations](playback-api.md) in `sessions`. The array holds
+  up to 64 rows. It is empty on an open listener.
 
 These measurements can change independently while Core builds the summary.
-The response contains no paths, titles, hashes, addresses or session IDs.
+The response contains no paths, hashes, addresses or session IDs.
