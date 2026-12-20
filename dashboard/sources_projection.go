@@ -123,6 +123,12 @@ func coreFields(in fields, out output, secrets []string) bool {
 		}
 		out["swarm"] = data
 	}
+	if cache := cacheProjection(object(in["cache"])); cache != nil {
+		out["cache"] = cache
+	}
+	if usenet := usenetProjection(object(in["usenet"])); usenet != nil {
+		out["usenet"] = usenet
+	}
 	if in["sessions"] == nil && in["sessions_visible"] == nil {
 		return true
 	}
@@ -182,6 +188,9 @@ func bridgeFields(in fields, out output, secrets []string) bool {
 		jobs[i] = job
 	}
 	out["jobs"], out["truncated"] = jobs, truncated
+	if history := historyProjection(object(in["history"])); history != nil {
+		out["history"] = history
+	}
 	return true
 }
 
