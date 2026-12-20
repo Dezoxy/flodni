@@ -30,8 +30,36 @@ returned a valid summary. It says nothing about a particular media file.
   count. Older or restricted summaries can omit details. Core currently
   exposes torrent sessions only, with up to 64 rows per response.
 - **First byte** measures the delay from opening to receiving data.
-  **Player offset** is a byte position. **Ahead** counts contiguous
-  available bytes past the last read, up to 1 GiB. Neither estimates
-  elapsed or remaining playback time.
+  **Plex time** shows reported progress and the duration if available
+  for a confirmed session. Otherwise **Byte offset** shows a file
+  position. **Ahead** counts contiguous available bytes past the last
+  read, up to 1 GiB. Byte counts cannot tell you how long a viewer has
+  watched.
 
-Run `node --test dashboard/web-test/overview.test.mjs` for synthetic checks.
+## Traffic
+
+With aggregate rates from Core, **Traffic** replaces the swarm-only
+**Download speed** chart. Its three lines use decimal bits per second.
+
+- **File delivery** counts successful filesystem replies, including scans
+  and rereads. Cached data can keep this line high with no downloads.
+- **Torrent** counts useful payload received before verification.
+- **Usenet** counts decoded, verified article payload across all lanes.
+
+Choose **5 min** or **1 h** to inspect Core's in-memory history. Older
+intervals can cover roughly a minute. Peaks are the highest interval rates
+in view. Averages weight each interval by its observed time inside the
+range. Gaps contribute neither bytes nor time. Restarting Core clears its
+history.
+
+Hover or tap the chart to see rates at that point. With the chart focused,
+the arrow keys move between intervals. Home and End select the oldest and
+newest readings. Escape returns to current rates. Gaps show dashes.
+
+**Idle** means all three reported rates are zero. Rates expire after six
+seconds including request time. A stale or missing sample clears the
+traffic graph. If the summary includes only process counters, the view
+waits for a rate interval. When neither aggregate field has been seen,
+the fallback chart shows only the torrent swarm.
+
+Run `node --test dashboard/web-test/overview*.test.mjs` for synthetic checks.
