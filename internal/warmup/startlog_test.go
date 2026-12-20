@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"flodni/internal/gostorm/settings"
 )
 
 // The start-up lines an operator greps for, and the facts the daemon's startup report
@@ -44,6 +46,25 @@ func TestPinnedFormats(t *testing.T) {
 	} {
 		if tc.got != tc.want {
 			t.Errorf("got  %q\nwant %q", tc.got, tc.want)
+		}
+	}
+}
+
+func TestStartupRetainsLegacyDiskRequest(t *testing.T) {
+	oldStart, oldSettings, oldQuota := startInfo.Load(), settings.BTsets, diskQuotaGB
+	oldHead, oldTail, oldBoundary, oldPersist := FileSize, TailWarmupSize, headBoundaryChunk, persistTails
+	t.Cleanup(func() {
+		startInfo.Store(oldStart)
+		settings.BTsets, diskQuotaGB = oldSettings, oldQuota
+		FileSize, TailWarmupSize, headBoundaryChunk, persistTails = oldHead, oldTail, oldBoundary, oldPersist
+	})
+	for _, enabled := range []bool{true, false} {
+		// An empty legacy save path fails validation before any disk access.
+		settings.BTsets = &settings.BTSets{UseDisk: enabled}
+		InitDiskWarmup(Options{})
+		settings.BTsets.UseDisk = !enabled
+		if info := Started(); info.LegacyRequested != enabled || info.Active {
+			t.Fatalf("UseDisk=%v at startup, got %+v", enabled, info)
 		}
 	}
 }

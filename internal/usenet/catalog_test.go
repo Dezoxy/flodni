@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestCatalogSkipsAndPreservesCorruptManifestAcrossRestart(t *testing.T) {
@@ -163,5 +164,29 @@ func TestCatalogCountsAndPreservesCrashRemnants(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 3 {
 		t.Fatalf("startup removed a remnant: %v, %v", entries, err)
+	}
+}
+
+func TestCatalogTryStatusSkipsBusyWriter(t *testing.T) {
+	lib := &Library{used: 51, limit: 128, usageKnown: true}
+	// commit holds this lock through manifest publication and sync.
+	lib.mu.Lock()
+	result := make(chan bool, 1)
+	go func() {
+		_, ok := lib.TryStatus()
+		result <- ok
+	}()
+	select {
+	case ok := <-result:
+		lib.mu.Unlock()
+		if ok {
+			t.Fatal("reported catalog status while a writer held the lock")
+		}
+	case <-time.After(time.Second):
+		lib.mu.Unlock()
+		t.Fatal("catalog summary waited for writer")
+	}
+	if got, ok := lib.TryStatus(); !ok || got != lib.Status() {
+		t.Fatalf("idle catalog = %+v, ok = %v", got, ok)
 	}
 }

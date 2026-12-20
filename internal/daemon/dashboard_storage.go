@@ -1,0 +1,166 @@
+package daemon
+
+import (
+	"flodni/internal/usenet"
+	"flodni/internal/warmer"
+	"flodni/internal/warmup"
+)
+
+// Keep the viewer fields explicit. Operator status also carries diagnostics
+// and strings that must never reach this endpoint.
+type dashboardCache struct {
+	Enabled         bool            `json:"enabled"`
+	Ready           bool            `json:"ready"`
+	Degraded        bool            `json:"degraded"`
+	TrackedBytes    *int64          `json:"tracked_bytes"`
+	LimitBytes      int64           `json:"limit_bytes"`
+	Heads           int64           `json:"heads"`
+	Tails           int64           `json:"tails"`
+	EvictedHeads    int64           `json:"evicted_heads"`
+	EvictedTails    int64           `json:"evicted_tails"`
+	UnverifiedDrops int64           `json:"unverified_drops"`
+	WriteQueueDrops int64           `json:"write_queue_drops"`
+	Queued          int             `json:"queued"`
+	Paused          bool            `json:"paused"`
+	Warmed          int64           `json:"warmed"`
+	Failed          int64           `json:"failed"`
+	NoRoom          int64           `json:"no_room"`
+	Volume          dashboardVolume `json:"volume"`
+}
+
+type dashboardVolume struct {
+	Enabled         bool   `json:"enabled"`
+	StartupVerified bool   `json:"startup_verified"`
+	UsedBytes       *int64 `json:"used_bytes"` // No passive whole-volume usage sample.
+	LimitBytes      int64  `json:"limit_bytes"`
+	ReservedBytes   int64  `json:"reserved_bytes"`
+	Refusals        uint64 `json:"refusals"`
+}
+
+func summarizeCache(start warmup.StartInfo) *dashboardCache {
+	v, ok := app.cacheVolume.TryCounters()
+	if !ok {
+		return nil
+	}
+	d := warmup.DiskWarmup
+	enabled := d != nil || start.LegacyRequested || v.Enabled || gc().WarmupDir != ""
+	out := &dashboardCache{
+		Enabled: enabled, Ready: d != nil, Degraded: enabled && d == nil,
+		Volume: dashboardVolume{
+			Enabled: v.Enabled, StartupVerified: v.StartupVerified,
+			LimitBytes: v.LimitBytes, ReservedBytes: v.ReservedBytes, Refusals: v.Refusals,
+		},
+	}
+	if !enabled {
+		return out
+	}
+	st := warmup.CounterStats()
+	out.LimitBytes = st.QuotaBytes
+	if d == nil {
+		return out
+	}
+	tracked := d.TrackedBytes()
+	out.TrackedBytes = &tracked
+	out.Heads, out.Tails = d.WarmCounts()
+	out.EvictedHeads, out.EvictedTails = st.EvictedHeads, st.EvictedTails
+	out.UnverifiedDrops, out.WriteQueueDrops = warmup.UnverifiedDrops(), st.WriteQueueDrops
+	work := addWarmer.Stats()
+	out.Queued, out.Paused = work.QueueFiles, work.Paused
+	out.Warmed = work.Fills[warmer.OutcomeWarmed]
+	out.Failed = work.Fills[warmer.OutcomeFailed]
+	out.NoRoom = work.Fills[warmer.OutcomeNoRoom]
+	return out
+}
+
+type dashboardUsenet struct {
+	Enabled      bool                  `json:"enabled"`
+	Ready        bool                  `json:"ready"`
+	Degraded     bool                  `json:"degraded"`
+	Connections  int                   `json:"connections"` // configured limit
+	Catalog      dashboardCatalog      `json:"catalog"`
+	WindowCache  dashboardWindowCache  `json:"window_cache"`
+	WindowWarmup dashboardWindowWarmup `json:"window_warmup"`
+}
+
+type dashboardCatalog struct {
+	UsageKnown bool   `json:"usage_known"`
+	UsedBytes  *int64 `json:"used_bytes"`
+	LimitBytes int64  `json:"limit_bytes"`
+	Releases   int64  `json:"releases"`
+	Invalid    int64  `json:"invalid"`
+	Locked     int64  `json:"locked"`
+	Unloaded   int64  `json:"unloaded"`
+	Remnants   int64  `json:"remnants"`
+}
+
+type dashboardWindowCache struct {
+	Enabled    bool   `json:"enabled"`
+	Ready      bool   `json:"ready"`
+	UsedBytes  *int64 `json:"used_bytes"`
+	LimitBytes int64  `json:"limit_bytes"`
+	Hits       uint64 `json:"hits"`
+	Misses     uint64 `json:"misses"`
+	Writes     uint64 `json:"writes"`
+	Refusals   uint64 `json:"refusals"`
+	Evictions  uint64 `json:"evictions"`
+	Corrupt    uint64 `json:"corrupt"`
+}
+
+type dashboardWindowWarmup struct {
+	Enabled        bool   `json:"enabled"`
+	Ready          bool   `json:"ready"`
+	Queued         int64  `json:"queued"`
+	Inflight       bool   `json:"inflight"`
+	Paused         bool   `json:"paused"`
+	Enqueued       uint64 `json:"enqueued"`
+	Dropped        uint64 `json:"dropped"`
+	Completed      uint64 `json:"completed"`
+	Skipped        uint64 `json:"skipped"`
+	Failed         uint64 `json:"failed"`
+	Pauses         uint64 `json:"pauses"`
+	Canceled       uint64 `json:"canceled"`
+	FetchStarts    uint64 `json:"fetch_starts"`
+	EstimatedBytes uint64 `json:"estimated_bytes"`
+	FetchedBytes   uint64 `json:"fetched_bytes"`
+}
+
+func summarizeUsenet() *dashboardUsenet {
+	u := app.usenet
+	var catalog usenet.CatalogStatus
+	if u != nil && u.library != nil {
+		var ok bool
+		catalog, ok = u.library.TryStatus()
+		if !ok {
+			return nil
+		}
+	}
+	s := u.statusWithCatalog(catalog)
+	c, w, job := s.Catalog, s.WindowCache, s.WindowWarmup
+	out := &dashboardUsenet{
+		Enabled: s.Enabled, Ready: s.Ready, Degraded: s.Degraded, Connections: s.Connections,
+		Catalog: dashboardCatalog{
+			UsageKnown: c.UsageKnown, LimitBytes: c.LimitBytes,
+			Releases: c.Releases, Invalid: c.Invalid, Locked: c.Locked,
+			Unloaded: c.Unloaded, Remnants: c.Remnants,
+		},
+		WindowCache: dashboardWindowCache{
+			Enabled: w.Enabled, Ready: w.Ready, LimitBytes: w.LimitBytes,
+			Hits: w.Hits, Misses: w.Misses, Writes: w.Writes,
+			Refusals: w.Refusals, Evictions: w.Evictions, Corrupt: w.Corrupt,
+		},
+		WindowWarmup: dashboardWindowWarmup{
+			Enabled: job.Enabled, Ready: job.Ready, Queued: job.Queued,
+			Inflight: job.Inflight, Paused: job.Paused, Enqueued: job.Enqueued,
+			Dropped: job.Dropped, Completed: job.Completed, Skipped: job.Skipped,
+			Failed: job.Failed, Pauses: job.Pauses, Canceled: job.Canceled,
+			FetchStarts: job.FetchStarts, EstimatedBytes: job.EstimatedBytes, FetchedBytes: job.FetchedBytes,
+		},
+	}
+	if c.UsageKnown {
+		out.Catalog.UsedBytes = &c.UsedBytes
+	}
+	if w.Ready {
+		out.WindowCache.UsedBytes = &w.UsedBytes
+	}
+	return out
+}

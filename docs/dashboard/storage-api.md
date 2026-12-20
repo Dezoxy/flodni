@@ -1,0 +1,59 @@
+# Dashboard storage and Usenet summaries
+
+The [Core summary](core.md) at `GET /api/dashboard/v1` has two optional
+top-level objects, `cache` and `usenet`. Core reads existing in-memory state.
+A refresh never samples the filesystem, queues work or contacts a provider.
+The objects contain no paths, identifiers, connection details or error text.
+
+Core omits `cache` if the allocation guard is busy and `usenet` if the catalog
+is busy. Both may be absent from one response. Treat a missing object as
+temporarily unavailable. A disabled component still reports `enabled: false`.
+The next refresh tries each snapshot independently.
+
+All fields below are integers except the named booleans, nested objects and
+nullable byte counts. Limits and sizes use bytes. Unknown usage is `null`.
+Treat activity counts as unavailable when their component is disabled or
+unready. Event counters cover the current process lifetime. Measurements
+can change independently while Core builds the response.
+
+## Disk cache and warmup
+
+- `cache.enabled`, `ready` and `degraded` are booleans. The cache is enabled
+  if running or requested by a warmup directory, an allocation guard or
+  the legacy engine’s `UseDisk` setting at startup.
+  A configured cache without a running instance is degraded. Readiness
+  means the instance exists, without checking current mount health.
+- `tracked_bytes` estimates allocated disk cache bytes against `limit_bytes`.
+  It is null without a running cache. The existing eviction walk reconciles
+  this estimate. `heads` counts files reaching the 1 MiB head floor and
+  `tails` counts complete tails. A file can count in both.
+- `evicted_heads`, `evicted_tails`, `unverified_drops` and
+  `write_queue_drops` count evictions and discarded work.
+- `queued` counts files waiting for the background warmer. `paused` is a
+  boolean. `warmed` is an integer count of successful fill attempts.
+  `failed` and `no_room` count those specific outcomes. Repeated attempts
+  can count more than once for the same file.
+- `volume.enabled` and `volume.startup_verified` are booleans. The latter
+  records only the allocation guard's initial mount check. Current volume
+  availability is unknown and `volume.used_bytes` is always null.
+  `volume.limit_bytes` is the guard's shared ceiling. `volume.reserved_bytes`
+  includes active and pending allocations, checkpoint space and slack.
+  `volume.refusals` counts guard refusals.
+
+## Usenet
+
+- `usenet.enabled`, `ready` and `degraded` are booleans. An open library is
+  ready and can still be degraded by startup or catalog problems. Provider
+  health is unknown. `connections` is the configured connection limit, zero
+  if unknown. Each window component reports its own readiness.
+- `catalog.usage_known` is a boolean. `used_bytes` is null when usage is
+  unknown. `limit_bytes` is the catalog quota. `releases`, `invalid`, `locked`,
+  `unloaded` and `remnants` describe the current catalog.
+- `window_cache.enabled` and `ready` are booleans. `used_bytes` is null
+  unless ready. `limit_bytes` is the window quota. Event counts are `hits`,
+  `misses`, `writes`, `refusals`, `evictions` and `corrupt`.
+- `window_warmup.enabled`, `ready`, `inflight` and `paused` are booleans.
+  `queued` is the current queue length. `enqueued`, `dropped`, `completed`,
+  `skipped`, `failed`, `pauses`, `canceled` and `fetch_starts` count events
+  during warmup of new imports. `estimated_bytes` uses manifest estimates
+  for attempted fetches. `fetched_bytes` counts decoded payload bytes.

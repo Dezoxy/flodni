@@ -6,9 +6,12 @@ import (
 	"time"
 
 	"flodni/internal/apiauth"
+	"flodni/internal/warmup"
 )
 
 type dashboardSummary struct {
+	Cache           *dashboardCache    `json:"cache,omitempty"`
+	Usenet          *dashboardUsenet   `json:"usenet,omitempty"`
 	Version         string             `json:"version"`
 	UptimeSeconds   int64              `json:"uptime_seconds"`
 	Swarm           *dashboardSwarm    `json:"swarm"`
@@ -76,6 +79,8 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(dashboardSummary{
+		Cache:         summarizeCache(warmup.Started()),
+		Usenet:        summarizeUsenet(),
 		Version:       AppVersion,
 		UptimeSeconds: int64(time.Since(startTime) / time.Second),
 		Swarm:         swarm,

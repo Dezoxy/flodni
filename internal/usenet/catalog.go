@@ -39,6 +39,20 @@ type CatalogStatus struct {
 func (l *Library) Status() CatalogStatus {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
+	return l.statusLocked()
+}
+
+// TryStatus skips a busy catalog. A commit can hold the write lock through
+// the manifest sync, which a passive observer must not wait for.
+func (l *Library) TryStatus() (CatalogStatus, bool) {
+	if !l.mu.TryRLock() {
+		return CatalogStatus{}, false
+	}
+	defer l.mu.RUnlock()
+	return l.statusLocked(), true
+}
+
+func (l *Library) statusLocked() CatalogStatus {
 	return CatalogStatus{
 		Releases: int64(len(l.releases)), Invalid: l.invalid, Locked: l.locked, Unloaded: l.unloaded, Remnants: l.remnants,
 		UsedBytes: l.used, LimitBytes: l.limit, UsageKnown: l.usageKnown,

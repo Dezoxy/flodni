@@ -425,6 +425,48 @@ func (g *AllocationGuard) kickSync() {
 	}()
 }
 
+// AllocationCounters contains only in-memory guard state. StartupVerified
+// records the initial mount check, not whether the volume is still available.
+type AllocationCounters struct {
+	Enabled, StartupVerified  bool
+	LimitBytes, ReservedBytes int64
+	Refusals                  uint64
+}
+
+// Counters never samples the filesystem or initiates reconciliation.
+func (g *AllocationGuard) Counters() AllocationCounters {
+	if g == nil {
+		return AllocationCounters{}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.countersLocked()
+}
+
+// TryCounters skips a busy guard. Reservations can hold mu while sampling
+// the filesystem. A disabled guard is a known state, not a busy one.
+func (g *AllocationGuard) TryCounters() (AllocationCounters, bool) {
+	if g == nil {
+		return AllocationCounters{}, true
+	}
+	if !g.mu.TryLock() {
+		return AllocationCounters{}, false
+	}
+	defer g.mu.Unlock()
+	return g.countersLocked(), true
+}
+
+func (g *AllocationGuard) countersLocked() AllocationCounters {
+	return AllocationCounters{
+		Enabled: true, StartupVerified: g.sample != nil, LimitBytes: g.limit,
+		ReservedBytes: g.reservedBytesLocked(), Refusals: g.refusals,
+	}
+}
+
+func (g *AllocationGuard) reservedBytesLocked() int64 {
+	return g.active + g.pending + allocationCheckpoint + allocationSlack
+}
+
 func (g *AllocationGuard) Snapshot() AllocationSnapshot {
 	if g == nil {
 		return AllocationSnapshot{}
@@ -433,7 +475,7 @@ func (g *AllocationGuard) Snapshot() AllocationSnapshot {
 	defer g.mu.Unlock()
 	result := AllocationSnapshot{
 		Enabled: true, LimitBytes: g.limit,
-		ReservedBytes: g.active + g.pending + allocationCheckpoint + allocationSlack,
+		ReservedBytes: g.reservedBytesLocked(),
 		Refusals:      g.refusals,
 	}
 	if !g.closed && g.sample != nil {

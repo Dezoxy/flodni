@@ -67,6 +67,8 @@ func TestDashboardSummary(t *testing.T) {
 	// The entire response is allowlisted, including the absence of paths,
 	// hashes, individual session details on an open listener and last-piece timestamps.
 	want := map[string]any{
+		// Nested storage fields have a separate allowlist in TestDashboardStorageDisabled.
+		"cache": got["cache"], "usenet": got["usenet"],
 		"version": AppVersion, "uptime_seconds": got["uptime_seconds"], "open_sessions": float64(1),
 		"sessions_visible": false, "sessions": []any{},
 		"memory": map[string]any{
