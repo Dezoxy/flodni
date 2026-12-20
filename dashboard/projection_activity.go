@@ -1,0 +1,103 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+)
+
+// Each group is optional. A missing or malformed group leaves the session
+// and other groups intact. Only visible sessions reach this point.
+func projectActivity(row fields, session output, secrets []string) {
+	if row["activity"] != nil {
+		if activity := activityProjection(object(row["activity"]), session); activity != nil {
+			session["activity"] = activity
+		}
+	}
+	if row["recent_stalls"] != nil {
+		if events := stallProjection(row["recent_stalls"]); events != nil {
+			session["recent_stalls"] = events
+		}
+	}
+	// Core matches unique opens before stripping paths and identifiers.
+	if row["plex"] != nil && session["confirmed"] == true &&
+		(session["source"] == "torrent" || session["source"] == "usenet") {
+		if plex := plexProjection(object(row["plex"]), secrets); plex != nil {
+			session["plex"] = plex
+		}
+	}
+}
+
+func activityProjection(in fields, session output) output {
+	out := output{}
+	if !in.counts(out, "age_ms interval_ms delivery_bps average_bps", false) ||
+		!in.counts(out, "buffer_seconds ram_bytes disk_bytes fetch_bytes", true) ||
+		out["age_ms"].(int64) > 6000 || out["interval_ms"].(int64) < 1 || out["interval_ms"].(int64) > 6000 {
+		return nil
+	}
+	if session["source"] != "torrent" && (out["ram_bytes"] != nil || out["disk_bytes"] != nil || out["fetch_bytes"] != nil) {
+		return nil
+	}
+	if out["buffer_seconds"] != nil {
+		ahead, known := session["ahead_bytes"].(int64)
+		average := out["average_bps"].(int64)
+		if !known || average == 0 || out["delivery_bps"] == int64(0) || out["buffer_seconds"] != ahead/average {
+			return nil
+		}
+	}
+	return out
+}
+
+func stallProjection(raw json.RawMessage) []output {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if start, err := dec.Token(); err != nil || start != json.Delim('[') {
+		return nil
+	}
+	events := []output{}
+	var previous int64
+	for dec.More() {
+		var item json.RawMessage
+		if len(events) >= 8 || dec.Decode(&item) != nil {
+			return nil
+		}
+		in, event := object(item), output{}
+		if !in.counts(event, "age_ms duration_ms", false) || !in.flags(event, "after_seek") ||
+			event["age_ms"].(int64) < previous {
+			return nil
+		}
+		previous = event["age_ms"].(int64)
+		events = append(events, event)
+	}
+	return events
+}
+
+// Match Core's dashboard_plex_projection.go. Only the explicit "unknown"
+// fallback can stand in for a value outside the supported choices.
+func plexProjection(in fields, secrets []string) output {
+	out := output{}
+	choice := func(key string, allowed ...string) bool {
+		value, ok := read[string](in[key])
+		if !ok || value != "unknown" && !oneOf(value, allowed...) {
+			return false
+		}
+		out[key] = value
+		return true
+	}
+	if !in.counts(out, "position_ms duration_ms", true) ||
+		!choice("state", "playing", "paused") || !choice("decision", "directplay", "copy", "transcode") ||
+		!choice("client", "Plex Web", "Plex for Android", "Plex for iOS", "Plex for Apple TV", "Plex for Roku",
+			"Plex for Mac", "Plex for Windows", "Plex for Linux", "Plex HTPC", "Plex for Samsung", "Plex for LG", "Plex for Android (TV)") ||
+		!choice("video_codec", "h264", "hevc", "av1", "vp9", "mpeg2video", "mpeg4", "vc1") ||
+		!choice("audio_codec", "aac", "ac3", "eac3", "truehd", "dca", "dts", "flac", "mp3", "opus", "pcm") ||
+		!choice("resolution", "sd", "480", "576", "720", "1080", "2160", "4k", "8k") {
+		return nil
+	}
+	if duration, known := out["duration_ms"].(int64); known {
+		if duration == 0 || out["position_ms"] != nil && out["position_ms"].(int64) > duration {
+			return nil
+		}
+	}
+	if label, ok := read[string](in["player_label"]); ok && displayable(label, 64, secrets) && !privateSession.MatchString(label) {
+		out["player_label"] = label
+	}
+	return out
+}

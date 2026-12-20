@@ -172,6 +172,7 @@ func coreFields(in fields, out output, secrets []string) bool {
 				data["player_label"] = label
 			}
 		}
+		projectActivity(row, data, secrets)
 		sessions[i] = data
 	}
 	out["sessions_visible"], out["sessions"] = visible, sessions
