@@ -97,6 +97,31 @@ func readColdScan(t *testing.T, h *MkvHandle, off int64, size int) {
 	}
 }
 
+func TestColdScanReopenKeepsLatestOpenedAt(t *testing.T) {
+	node, _ := useColdScan(t, true, 2)
+	h := openColdScan(t, node)
+	v, _ := app.playbackRegistry.Load(h.path)
+	prior := v.(*PlaybackState)
+	// Model another Open with a later start time winning the lock first.
+	later := time.Now().Add(time.Minute)
+	prior.mu.Lock()
+	prior.OpenedAt, prior.IsStopped = later, true
+	prior.mu.Unlock()
+
+	openColdScan(t, node)
+	if current, _ := app.playbackRegistry.Load(h.path); current != prior {
+		t.Fatal("same cold stub replaced the playback state")
+	}
+	prior.mu.RLock()
+	defer prior.mu.RUnlock()
+	if !prior.OpenedAt.Equal(later) {
+		t.Fatal("earlier cold open moved the latest open time backwards")
+	}
+	if prior.IsStopped {
+		t.Fatal("cold reopen did not clear the stop flag")
+	}
+}
+
 func TestColdScanOpenOnlyDoesNotResolveOrWake(t *testing.T) {
 	node, engine := useColdScan(t, true, 2)
 	lookups := 0

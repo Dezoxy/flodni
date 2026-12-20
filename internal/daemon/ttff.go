@@ -143,6 +143,7 @@ const (
 // TTFFSession tracks one playback open of a virtual MKV (per-path, shared by
 // primary/secondary handles like playbackRegistry).
 type TTFFSession struct {
+	player          dashboardPlayer
 	path            string
 	size            int64
 	hash            string
@@ -463,6 +464,7 @@ func (s *TTFFSession) reportSwarmVerdict() bool {
 func (s *TTFFSession) closeSession() {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		s.expirePlayer(time.Now())
 		if sessions.CompareAndDelete(s.path, s) {
 			lastClosed.Store(s.path, closedInfo{id: s.id, size: s.size, hash: s.hash,
 				fileIndex: s.fileIndex, headReady: s.warmupHeadReady.Load(), tailReady: s.warmupTailReady.Load(),
@@ -603,6 +605,7 @@ func ttffRegister(path string, size int64, hash string, fileIndex int, headReady
 			sessions.Store(path, ns) // resurrect after close
 			return
 		}
+		s.setPlayer(time.Now(), nil, "")
 		if s.firstDataAt.Load() == 0 {
 			s.openedAt.Store(nowN)
 			s.lastOff.Store(-1)
@@ -795,9 +798,11 @@ func ttffCleanupLoop() {
 	ticker := time.NewTicker(tickEvery)
 	defer ticker.Stop()
 	for range ticker.C {
-		nowN := time.Now().UnixNano()
+		now := time.Now()
+		nowN := now.UnixNano()
 		sessions.Range(func(key, val interface{}) bool {
 			s := val.(*TTFFSession)
+			s.expirePlayer(now)
 			idle := nowN - s.lastReadAt.Load()
 			if idle > int64(idleClose) ||
 				(idle > int64(30*time.Second) && nowN-s.openedAt.Load() > int64(ttffMaxLife)) {

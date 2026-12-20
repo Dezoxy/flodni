@@ -36,6 +36,7 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	logger.Info(fmt.Sprintf("[PLEX] Webhook connection from %s", r.RemoteAddr), "remote_addr", r.RemoteAddr)
 
+	received := time.Now()
 	var payloadStr string
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 		body, err := io.ReadAll(io.LimitReader(r.Body, 10*1024*1024))
@@ -77,15 +78,12 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Logga il payload per debug (limitato ai primi 500 caratteri per non intasare)
-	displayPayload := payloadStr
-	if len(displayPayload) > 500 {
-		displayPayload = displayPayload[:500] + "..."
-	}
-	logger.Debug(fmt.Sprintf("[DEBUG] Webhook received: %s", displayPayload), "display_payload", displayPayload)
+	// The body can contain private player names even when parsing fails.
+	logger.Debug("[DEBUG] Webhook received", "payload_bytes", len(payloadStr))
 
 	var payload struct {
-		Event    string `json:"event"`
+		Event    string        `json:"event"`
+		Player   webhookPlayer `json:"Player"`
 		Metadata struct {
 			Title              string `json:"title"`
 			GrandparentTitle   string `json:"grandparentTitle"` // for TV series
@@ -149,10 +147,11 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		// plex_path_map: library symlinks into the mount, resolved only when no file
 		// name matched; nil with the key empty.
 		mappedNames := lazyPathMapStubNames(files)
+		entries := snapshotPlaybackEntries()
 		exactMatch, exactState, matchRule := findExactMatchRule(
 			exactMatchKeys{imdbID: webhookImdbID, basenames: basenames, mappedBasenames: mappedNames, linked: snap,
 				section: payload.Metadata.LibrarySectionType, season: payload.Metadata.ParentIndex, episode: payload.Metadata.Index},
-			snapshotPlaybackEntries(),
+			entries,
 		)
 
 		// Pass 1c: IMDB bootstrap — if webhookImdbID is available but no state has it yet,
@@ -212,6 +211,15 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 			wasPlaying := exactState.GetStatus()
 			exactState.SetHealthy(true)
 			noteConfirmedLate(exactMatch)
+			var player string
+			if len(files) == 1 && (matchRule == ruleBasename || matchRule == rulePathMap) {
+				player = string(payload.Player)
+			}
+			playerNames := basenames
+			if matchRule == rulePathMap {
+				playerNames = mappedNames() // already resolved by the matcher
+			}
+			observePlayer(r, received, exactMatchEntry{exactMatch, exactState}, entries, playerNames, player)
 			if !wasPlaying {
 				// A confirmed start. What gets marked played is decided separately and
 				// narrowly (played_mark.go); it never changes which file plays.
@@ -283,10 +291,12 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 
 		// Pass 1: Exact matches (filename, plex_path_map stub name, IMDB ID) — never the
 		// shared hash suffix.
+		entries := snapshotPlaybackEntries()
+		mappedNames := lazyPathMapStubNames(files)
 		stopMatch, stopState, stopRule := findExactMatchRule(
-			exactMatchKeys{imdbID: stopImdbID, basenames: basenames, mappedBasenames: lazyPathMapStubNames(files), linked: snap,
+			exactMatchKeys{imdbID: stopImdbID, basenames: basenames, mappedBasenames: mappedNames, linked: snap,
 				section: payload.Metadata.LibrarySectionType, season: payload.Metadata.ParentIndex, episode: payload.Metadata.Index},
-			snapshotPlaybackEntries(),
+			entries,
 		)
 
 		stopMatchFromFuzzy := false
@@ -300,6 +310,13 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 				stopRule = ruleLinked
 			}
 		}
+
+		// Even a stop too weak to terminate the pump invalidates a label.
+		playerNames := basenames
+		if stopRule == rulePathMap {
+			playerNames = mappedNames()
+		}
+		observePlayer(r, received, exactMatchEntry{stopMatch, stopState}, entries, playerNames, "")
 
 		// Only a basename match (pass 1) is the file by construction. An IMDB-only match
 		// is precise on this deployment (episode-level IDs) but only when the registry
@@ -343,6 +360,10 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 			stopState.mu.Lock()
 			stopState.IsStopped = true
 			stopState.mu.Unlock()
+			// A delayed stop may take effect after a newer play was processed.
+			if v, ok := sessions.Load(stopMatch); ok {
+				v.(*TTFFSession).setPlayer(time.Now(), nil, "")
+			}
 			stopState.SetHealthy(false) // persists with IsStopped=true
 			invalidateConfirmed()       // the keep-alive releases the torrent at once
 			logger.Info(fmt.Sprintf("[PLEX] STOP applied for: %s (Event: %s)", filepath.Base(stopMatch), payload.Event), "file", filepath.Base(stopMatch), "event", payload.Event)
