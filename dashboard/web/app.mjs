@@ -1,8 +1,39 @@
+// Only literal registry entries supply asset names. The URL fragment is
+// used solely to select an entry, never to construct a request.
+function moduleView(id, title, group, refresh = 'Manual refresh') {
+  let stylesheet;
+  function loadStyles() {
+    return new Promise((resolve, reject) => {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = '/' + id + '.css';
+      link.onload = resolve;
+      link.onerror = () => {
+        stylesheet = undefined;
+        link.remove();
+        reject(new Error('View stylesheet unavailable'));
+      };
+      document.head.append(link);
+    });
+  }
+  async function render(container, context) {
+    stylesheet ??= loadStyles();
+    const [{ view }] = await Promise.all([import('./' + id + '.mjs'), stylesheet]);
+    if (!context.signal.aborted) return view.render(container, context);
+  }
+  return { id, title, group, icon: id, refresh, render };
+}
+
 export const views = [
-  { id: 'service-health', title: 'Service health', group: 'System', icon: 'service-health', render: renderHealth },
+  moduleView('live-network', 'Live network', 'Monitor', 'Every 15 s'),
+  moduleView('imports', 'Imports', 'Library'),
+  { id: 'service-health', title: 'Service health', group: 'System', icon: 'service-health',
+    refresh: 'Manual refresh', render: renderHealth },
 ];
 
 const icons = {
+  'live-network': 'M7 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M22 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M7 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M7 7l10 4M7 17l10-4M4.5 8.5v7',
+  imports: 'M12 3v12m-5-5 5 5 5-5M4 13v6a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6',
   'service-health': 'M2 12h5l3-9 5 18 2-9h5',
 };
 
@@ -19,17 +50,28 @@ export function themePreference(value) {
   return ['light', 'dark'].includes(value) ? value : 'auto';
 }
 
-export async function checkVersion(signal, request = fetch) {
+const services = [
+  { name: 'Dashboard', path: '/api/version', version: /^\d{4}\.([1-9]|1[0-2])\.\d{1,8}$/ },
+  { name: 'Core', path: '/api/core', version: /^(dev|v?\d{4}\.([1-9]|1[0-2])\.\d{1,10})$/ },
+  { name: 'Bridge', path: '/api/bridge', version: /^\d{4}\.([1-9]|1[0-2])\.\d{1,10}$/ },
+];
+
+export function checkVersion(signal, request = fetch) {
+  return readVersion(services[0], signal, request);
+}
+
+async function readVersion(service, signal, request) {
   try {
-    const response = await request('/api/version', {
+    const response = await request(service.path, {
       mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
     });
     if (response.status === 401) return { status: 'Sign-in required' };
     if (response.status === 403) return { status: 'Access denied' };
+    if (response.status === 404 && service.name !== 'Dashboard') return { status: 'Not configured' };
     if (!response.ok) return { status: 'Unavailable' };
     const data = await response.json();
-    if (typeof data?.version !== 'string' || !/^\d{4}\.([1-9]|1[0-2])\.\d{1,8}$/.test(data.version)) {
+    if (typeof data?.version !== 'string' || !service.version.test(data.version)) {
       return { status: 'Invalid response' };
     }
     return { status: 'Online', version: data.version };
@@ -38,6 +80,20 @@ export async function checkVersion(signal, request = fetch) {
     if (error.name === 'SyntaxError') return { status: 'Invalid response' };
     return { status: 'Unavailable' };
   }
+}
+
+export function checkServices(signal, receive, request = fetch) {
+  return Promise.all(services.map(async service => {
+    const start = performance.now();
+    const result = await readVersion(service, signal, request);
+    const check = {
+      name: service.name, ...result,
+      duration: Math.round(performance.now() - start) + ' ms',
+      time: new Date().toLocaleTimeString([], { hourCycle: 'h23' }),
+    };
+    if (!signal.aborted) receive(check);
+    return check;
+  }));
 }
 
 export function rememberCheck(rows, result) {
@@ -56,59 +112,56 @@ function element(tag, className = '', text = '') {
 const help = {
   'Sign-in required': 'Reload the page and sign in as viewer.',
   'Access denied': 'Check the Dashboard proxy and origin settings.',
-  'Invalid response': 'Check that the proxy routes /api/version to Dashboard.',
+  'Not configured': 'Set the optional source URL and token file to enable checks.',
+  'Invalid response': 'Check that the proxy and service versions support this endpoint.',
   'Timed out': 'No response within 8 seconds. Refresh to try again.',
-  'Unavailable': 'Check the Dashboard connection and refresh to try again.',
+  'Unavailable': 'Check the service connection and refresh to try again.',
 };
 
 export function healthAnnouncement(result) {
-  return result.version ? 'Dashboard online.' : 'Dashboard. ' + result.status + '. ' + help[result.status];
+  const name = result.name || 'Dashboard';
+  return result.version ? name + ' online.' : name + '. ' + result.status + '. ' + help[result.status];
 }
 
 let checks = [];
 
 function state(node, result, text) {
   node.textContent = text;
-  node.dataset.state = result.version ? 'online' : 'error';
+  node.dataset.state = result.version ? 'online' : result.status === 'Not configured' ? 'off' : 'error';
 }
 
-async function renderHealth(container, { signal }) {
-  container.append(element('p', 'panel panel-head muted', 'Checking Dashboard…'));
-  const start = performance.now();
-  const result = await checkVersion(signal);
-  if (signal.aborted) return;
-  const duration = Math.round(performance.now() - start) + ' ms';
-  const time = new Date().toLocaleTimeString([], { hourCycle: 'h23' });
-  checks = rememberCheck(checks, { ...result, duration, time });
-
-  const connection = byId('connection');
-  state(connection, result, 'Dashboard ' + (result.version ? 'online' : 'unavailable'));
-  connection.hidden = false;
+function healthCard(result) {
   const service = element('section', 'panel');
   const top = element('header', 'panel-head');
   const status = element('span', 'state');
   state(status, result, result.status);
-  top.append(element('h2', '', 'Dashboard'), status);
+  top.append(element('h2', '', result.name), status);
   const metrics = element('dl', 'metrics');
   for (const [label, value] of [
     ['Version', result.version ?? '—'],
-    ['Response time', duration],
-    ['Last checked', time],
+    ['Response time', result.duration],
+    ['Last checked', result.time],
   ]) {
     const metric = element('div');
     metric.append(element('dt', '', label), element('dd', '', value));
     metrics.append(metric);
   }
   service.append(top, metrics);
-  if (!result.version) service.append(element('p', 'issue', help[result.status]));
+  if (!result.version) {
+    const cls = result.status === 'Not configured' ? 'health-note muted' : 'health-note issue';
+    service.append(element('p', cls, help[result.status]));
+  }
+  return service;
+}
 
+function healthHistory() {
   const history = element('section', 'panel');
   const heading = element('header', 'panel-head');
   heading.append(element('h2', '', 'Recent checks'), element('span', 'muted', 'This tab'));
   const table = element('table', 'checks');
-  table.setAttribute('aria-label', 'Recent Dashboard checks');
+  table.setAttribute('aria-label', 'Recent service checks');
   const header = table.createTHead().insertRow();
-  for (const title of ['Time', 'Request', 'Result', 'Duration']) {
+  for (const title of ['Service', 'Time', 'Result', 'Duration']) {
     header.append(element('th', '', title));
   }
   const body = table.createTBody();
@@ -116,14 +169,36 @@ async function renderHealth(container, { signal }) {
     const tr = body.insertRow();
     const outcome = element('span', 'state');
     state(outcome, row, row.status);
+    tr.insertCell().textContent = row.name;
     tr.insertCell().textContent = row.time;
-    tr.insertCell().textContent = 'GET /api/version';
     tr.insertCell().append(outcome);
     tr.insertCell().textContent = row.duration;
   }
   history.append(heading, table);
-  container.replaceChildren(service, history);
-  return healthAnnouncement(result);
+  return history;
+}
+
+async function renderHealth(container, { signal }) {
+  const cards = element('div', 'health-cards');
+  const pending = new Map();
+  for (const { name } of services) {
+    const slot = element('p', 'panel panel-head muted', 'Checking ' + name + '…');
+    pending.set(name, slot);
+    cards.append(slot);
+  }
+  container.append(cards);
+  const results = await checkServices(signal, result => {
+    pending.get(result.name).replaceWith(healthCard(result));
+    checks = rememberCheck(checks, result);
+    if (result.name === 'Dashboard') {
+      const connection = byId('connection');
+      state(connection, result, 'Dashboard ' + (result.version ? 'online' : 'unavailable'));
+      connection.hidden = false;
+    }
+  });
+  if (signal.aborted) return;
+  container.append(healthHistory());
+  return results.map(healthAnnouncement).join(' ');
 }
 
 function viewLink(view) {
@@ -258,6 +333,8 @@ function start() {
     document.title = view.title + ' · Flodni Dashboard';
     byId('group').textContent = view.group;
     byId('title').textContent = view.title;
+    byId('update').textContent = view.refresh;
+    byId('connection').hidden = true;
     for (const link of byId('views').querySelectorAll('a')) {
       if (link.hash === '#' + view.id) link.setAttribute('aria-current', 'page');
       else link.removeAttribute('aria-current');

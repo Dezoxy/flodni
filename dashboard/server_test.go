@@ -28,7 +28,7 @@ func TestDashboardRoutes(t *testing.T) {
 		{"wrong password", "GET", "/api/version", "viewer", "wrong", 401},
 		{"valid", "GET", "/api/version", "viewer", sample, 200},
 		{"private unknown", "GET", "/", "", "", 401},
-		{"no UI", "GET", "/", "viewer", sample, 404},
+		{"no fallback", "GET", "/unknown", "viewer", sample, 404},
 		{"no redirect", "GET", "//api/version", "viewer", sample, 404},
 		{"no query", "GET", "/api/version?example", "viewer", sample, 404},
 		{"post", "POST", "/api/version", "viewer", sample, 405},

@@ -138,11 +138,11 @@ h2 {
 .view-link {
   display: flex;
   align-items: center;
-  gap: 22px;
+  gap: 13px;
   min-height: 44px;
-  padding: 8px 20px;
+  padding: 8px 12px;
   margin: 3px 0;
-  font-size: 1.15rem;
+  font-size: 1.05rem;
   letter-spacing: .005em;
   border-radius: 6px;
 }
@@ -286,16 +286,37 @@ main:focus { outline: none; }
   gap: 12px;
   border-bottom: 1px solid var(--line);
 }
-.metrics { display: grid; grid-template-columns: repeat(3, 1fr); padding: 28px 0; }
-.metrics div {
-  padding: 0 var(--gutter);
-  display: flex;
-  flex-direction: column-reverse;
-  gap: 5px;
+.health-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 265px), 1fr));
+  gap: 16px;
 }
-.metrics div + div { border-left: 1px solid var(--line); }
-.metrics dt { color: var(--muted); }
-.metrics dd { overflow-wrap: anywhere; font: clamp(1.35rem, 2.45vw, 2.5rem)/1.2 var(--mono); letter-spacing: -.045em; }
+.health-cards .panel-head { flex-wrap: wrap; }
+.health-cards .state { margin-left: 4px; font-size: .9rem; }
+.health-cards [data-state=off], .checks [data-state=off] { --dot: var(--edge); }
+.metrics { padding: 0 var(--gutter); }
+.metrics div {
+  padding: 12px 0;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.metrics div:first-child {
+  flex-direction: column-reverse;
+  align-items: flex-start;
+  padding: 20px 0;
+}
+.metrics div + div { border-top: 1px solid var(--line); }
+.metrics dt { color: var(--muted); font-size: .9rem; }
+.metrics dd { overflow-wrap: anywhere; font: 1rem var(--mono); letter-spacing: -.025em; }
+.metrics div:first-child dd {
+  max-width: 100%;
+  font-size: clamp(1.45rem, 2vw, 2rem);
+  letter-spacing: -.045em;
+}
+.health-note { padding: 14px var(--gutter); border-top: 1px solid var(--line); font-size: .9rem; }
 .issue { padding: 16px var(--gutter); border-top: 1px solid var(--line); color: var(--bad); }
 .checks { width: 100%; border-collapse: collapse; text-align: left; }
 .checks :is(th, td) { padding: 16px var(--gutter); }
@@ -307,7 +328,6 @@ main:focus { outline: none; }
 @media (max-width: 1080px) {
   .toolbar { padding-inline: 16px; }
   .update { display: none; }
-  .checks :is(th, td):nth-child(2) { display: none; }
 }
 @media (max-width: 760px) {
   :root { --rail: min(284px, 90vw); }
@@ -320,7 +340,6 @@ main:focus { outline: none; }
   main { padding: 16px 12px; }
   .view { gap: 14px; }
   .panel-head { min-height: 52px; }
-  .metrics { padding: 20px 0; }
 }
 @media (max-width: 600px) {
   .toolbar { display: grid; grid-template-columns: auto 1fr auto auto; }
@@ -328,20 +347,12 @@ main:focus { outline: none; }
   .toolbar h1 { font-size: .95rem; color: var(--ink); }
   #group { display: none; }
   #find { font-size: 1rem; }
-  .metrics { grid-template-columns: 1fr 1fr; row-gap: 18px; }
-  .metrics div:first-child {
-    grid-column: 1 / -1;
-    border-bottom: 1px solid var(--line);
-    padding-bottom: 16px;
-  }
-  .metrics div:nth-child(2) { border: 0; }
-  .metrics dt, .checks th { font-size: .875rem; }
-  .metrics dd { font-size: 1.2rem; }
-  .metrics div:first-child dd { font-size: 1.85rem; }
+  .checks :is(th, td):nth-child(2) { display: none; }
+  .checks th { font-size: .875rem; }
   .checks :is(th, td) { padding: 14px 8px; font-size: .82rem; }
   .checks :is(th, td):first-child { padding-left: 12px; }
   .checks :is(th, td):last-child { padding-right: 12px; }
-  .checks .state { font-size: .875rem; }
+  .checks .state { font-size: .85rem; gap: 7px; overflow-wrap: anywhere; }
   .panel-head h2 { font-size: .8rem; }
   .panel-head { font-size: .92rem; }
 }
