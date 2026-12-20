@@ -1,0 +1,125 @@
+.tr-view { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.tr-controls, .tr-total { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
+.tr-controls .muted { margin-left: auto; font-size: .92rem; }
+.tr-choices { display: flex; padding: 3px; border: 1px solid var(--edge); border-radius: var(--radius); background: var(--input); }
+.tr-choices button { width: auto; height: 34px; padding-inline: 16px; font-size: .94rem; border-radius: 4px; }
+.tr-choices button:hover, .tr-source:hover { background: var(--canvas); }
+.tr-choices button[aria-pressed=true] { background: var(--active); color: var(--contrast); }
+.tr-select {
+  color: var(--ink);
+  font: inherit;
+  font-size: .93rem;
+  background: var(--input);
+  border: 1px solid var(--edge);
+  border-radius: 5px;
+  max-width: 100%;
+  padding: 6px 12px;
+}
+.tr-main { display: grid; grid-template-columns: minmax(0, 1.85fr) minmax(300px, 1fr); gap: 18px; }
+.tr-main .panel { display: flex; flex-direction: column; }
+.tr-main .panel-head { padding-block: 12px; flex-wrap: wrap; }
+.tr-main .tr-body { display: flex; flex-direction: column; flex: 1; padding: 18px var(--gutter); }
+.tr-total { align-items: baseline; margin-bottom: 24px; }
+.tr-total strong { font: clamp(2.4rem, 3.8vw, 3.75rem)/1.1 var(--mono); letter-spacing: -.055em; }
+.tr-drawing { flex: 1; display: flex; flex-direction: column; }
+.tr-empty { margin: auto; text-align: center; padding: 30px 0; }
+.tr-bars {
+  display: flex;
+  flex: 1;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  gap: clamp(6px, 1.45vw, 24px);
+  position: relative;
+  font: .85rem var(--mono);
+  text-align: center;
+}
+.tr-bars::after {
+  content: "";
+  position: absolute;
+  inset: 30px 0;
+  z-index: 0;
+  pointer-events: none;
+  border-block: 1px solid var(--line);
+  background: linear-gradient(transparent calc(50% - .5px), var(--line) 50%, transparent calc(50% + .5px));
+}
+.tr-bars li { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 30px 1fr 30px; justify-items: center; }
+.tr-bars svg, .tr-source svg { stroke: none; fill: currentColor; width: 100%; }
+.tr-bars svg { min-height: 135px; height: 100%; max-width: 58px; z-index: 1; }
+.tr-bars li:last-child svg { fill: var(--muted); }
+.tr-value { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: 100%; }
+.tr-date { align-self: end; color: var(--muted); }
+.tr-bars[data-span="30"]::before { content: attr(data-peak); position: absolute; top: 0; color: var(--muted); }
+.tr-bars[data-span="30"] { gap: clamp(2px, .34vw, 7px); }
+.tr-bars[data-span="30"] .tr-value, .tr-bars[data-span="30"] .tr-date { visibility: hidden; overflow: hidden; }
+.tr-bars[data-span="30"] li:first-child .tr-date, .tr-bars[data-span="30"] li:last-child .tr-date {
+  position: absolute;
+  bottom: 0;
+  visibility: visible;
+}
+.tr-bars[data-span="30"] li:first-child .tr-date { left: 0; }
+.tr-bars[data-span="30"] li:last-child .tr-date { right: 0; }
+.tr-days { margin-top: 20px; font-size: .91rem; }
+.tr-days summary { cursor: pointer; color: var(--muted); width: fit-content; }
+.tr-days dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 0 24px; margin-top: 12px; }
+.tr-days dl div { display: flex; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+.tr-days dd, .tr-number { font-family: var(--mono); }
+.tr-main .panel:last-child .tr-body { justify-content: space-between; gap: 6px; padding: 12px; }
+.tr-source {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 10px;
+  justify-items: stretch;
+  text-align: left;
+  width: 100%;
+  height: auto;
+  padding: 13px;
+  border: 1px solid transparent;
+  font-size: .94rem;
+}
+.tr-source[aria-pressed=true] { background: var(--input); border-color: var(--edge); }
+.tr-source[aria-pressed=true] span:first-child { font-weight: 600; }
+.tr-source svg { grid-column: 1/-1; height: 6px; background: var(--line); border-radius: 2px; }
+.tr-number { text-align: right; }
+.tr-note { padding: 15px var(--gutter); line-height: 1.5; }
+.tr-hint, .tr-note { font-size: .9rem; }
+.tr-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: .94rem; }
+.tr-table :is(th, td) { text-align: right; padding: 14px var(--gutter) 14px 0; border-top: 1px solid var(--line); }
+.tr-table th { font-weight: 400; }
+.tr-table tr th:first-child { text-align: left; width: 24%; padding-left: var(--gutter); }
+.tr-table thead { color: var(--muted); }
+.tr-table td { font-family: var(--mono); }
+.tr-label { display: none; }
+.tr-current { background: var(--input); }
+.tr-table .tr-selected, .tr-current th { font-weight: 600; color: var(--ink); }
+@media (max-width: 1090px) {
+  .tr-main { grid-template-columns: minmax(0, 1fr); }
+  .tr-main .panel:last-child .tr-body { display: grid; grid-template-columns: 1fr 1fr; }
+  .tr-source:first-child { grid-column: 1/-1; }
+  .tr-controls { justify-content: space-between; }
+  .tr-controls .muted { margin: 0; order: 1; width: 100%; }
+}
+@media (max-width: 980px) {
+  .tr-table, .tr-table :is(tbody, th) { display: block; }
+  .tr-table thead { display: none; }
+  .tr-table tr { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 24px; padding: 16px var(--gutter); border-top: 1px solid var(--line); }
+  .tr-table tr th:first-child { width: auto; padding: 0; font-weight: 600; }
+  .tr-table :is(th, td) { padding: 0; border: none; }
+  .tr-table td { display: flex; justify-content: space-between; gap: 10px; }
+  .tr-label { display: inline; font: .89rem system-ui, sans-serif; color: var(--muted); text-align: left; }
+}
+@media (max-width: 600px) {
+  .tr-main, .tr-controls { gap: 12px; }
+  .tr-choices { width: 100%; }
+  .tr-choices button { flex: 1; padding-inline: 4px; }
+  .tr-select { width: 100%; font-size: 1rem; }
+  .tr-total { gap: 8px; margin-bottom: 18px; }
+  .tr-total span { font-size: .9rem; }
+  .tr-bars { font-size: .73rem; }
+  .tr-bars svg { min-height: 100px; }
+  .tr-bars[data-span="7"] .tr-date { white-space: pre-line; word-spacing: 20px; }
+  .tr-main .panel:last-child .tr-body, .tr-table tr { grid-template-columns: minmax(0, 1fr); }
+  .tr-source { padding: 8px; gap: 7px; }
+  .tr-table tr th:first-child { margin-bottom: 4px; }
+  .tr-hint { font-size: .8rem; }
+}
