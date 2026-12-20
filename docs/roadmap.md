@@ -146,6 +146,54 @@ requests. Each merges only after review and all required checks pass.
     a season pack with multiple episode rows, ambiguous and unavailable
     evidence, restart and removal during a slow lookup.
 
+## Dashboard
+
+16. **Review the upstream dashboard.** [FINISHED] The
+    [source review](dashboard/upstream.md) compares Tiramisu v1.14.8 with
+    Flodni, inventories asset licences and identifies passive data sources.
+    The review added no runtime code or assets.
+17. **Dashboard architecture and data contracts.** [PLANNED] Design
+    Flodni Dashboard as a third service with its own version and release
+    cycle. Keep Core and Bridge independent. Define read-only HTTP Basic
+    viewer access behind a private HTTPS proxy, field allowlists, limits
+    and freshness. Add no background collection or active probes.
+18. **Visual system, navigation and responsive layout.** [PLANNED] Create
+    an original Flodni interface inspired by Tiramisu's visual style.
+    Use local assets, consistent navigation, keyboard access, readable
+    small screens and reduced motion.
+19. **Core overview.** [PLANNED] Show service state, streaming activity and
+    resource use from passive observations. Distinguish stale or missing
+    evidence from a healthy service or an idle one.
+20. **Live streaming and swarm visualization.** [PLANNED] Show how data
+    moves through the cache and FUSE to readers. Use aggregate swarm
+    signals and sanitized client and device names. Exclude peer addresses,
+    public IP lookups and tracker probes.
+21. **Detailed playback diagnostics.** [PLANNED] Relate startup delay,
+    stalls, seeks and resumed reads to available bytes and the download
+    frontier. Distinguish scans from confirmed playback.
+22. **RAM, disk cache and warmup visualization.** [PLANNED] Separate memory
+    use, allocation, quotas and warm window coverage. Label estimates and
+    distinguish cached data from evidence of swarm readability.
+23. **Bridge status and import analytics.** [PLANNED] Show import jobs and
+    fixed reasons. Separate submissions, jobs, staging, client outcomes
+    and episode history rows. Preserve the existing
+    [Bridge status page](../bridge/README.md#read-only-status-page).
+24. **Usenet diagnostics and failure trends.** [PLANNED] Show readiness,
+    catalog and cache pressure, and trends supported by recorded failure
+    categories. Distinguish admission, availability and playback without
+    automatic provider reads.
+25. **Visual media library.** [PLANNED] Show full titles, episode names
+    and locally available artwork. Keep browsing bounded and read-only.
+    Leave dormant media asleep and never fetch remote artwork.
+26. **Modernize the configuration panel.** [PLANNED] Improve navigation,
+    validation and feedback in Core's existing operator panel. Keep all
+    changes behind separate administrator authentication. The Dashboard
+    viewer has no management actions.
+27. **Browser tests, performance and release qualification.** [PLANNED]
+    Test desktop and mobile layouts, accessibility, authorization,
+    redaction and missing data. Measure load during playback, check for
+    unintended requests and qualify Dashboard, Core and Bridge separately.
+
 ## Flodni Bridge
 
 1. **Optional companion.** [IMPLEMENTED] Keep the Sonarr and Radarr
