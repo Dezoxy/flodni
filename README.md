@@ -15,10 +15,12 @@ without restarting the filesystem.
 
 [Flodni Dashboard](dashboard/README.md) is an optional read-only viewer
 for Core and Bridge. It runs separately behind a private HTTPS proxy.
-[Overview](docs/dashboard/overview.md) opens by default. The other
-[views](docs/dashboard/interface.md) cover playback, cache, the library,
-imports and service health. Manage settings in Core's
-[`/control` panel](#finding-a-setting-in-the-control-panel).
+[Overview](docs/dashboard/overview.md) compares torrent downloads, Usenet
+downloads and successful file reads over the last five minutes or hour.
+[Playback](docs/dashboard/playback.md) shows delivery rates, stalls and
+optional Plex progress. Other [views](docs/dashboard/interface.md) cover
+the network, cache, library, imports and service health. Manage settings
+in Core's [`/control` panel](#finding-a-setting-in-the-control-panel).
 Core and Bridge work without Dashboard.
 
 ## Choose a source
@@ -153,9 +155,9 @@ the transition from `v0.3.12` to calendar versioning at `v2026.11.0`.
 
 ### Core image migration
 
-**First release planned under the new name.** `Flodni Core 2026.12.29`
-targets Git tag `core-v2026.12.29` and image
-`ghcr.io/dezoxy/flodni-core:core-v2026.12.29`. Wait for the
+The first planned tag under the new name was `core-v2026.12.29`.
+The Dashboard measurement changes target `core-v2026.12.30` and image
+`ghcr.io/dezoxy/flodni-core:core-v2026.12.30`. Wait for the
 [release](https://github.com/Dezoxy/flodni/releases) and its verified
 image before changing a deployment. Upgrade Bridge and Dashboard
 independently. See the
@@ -176,7 +178,7 @@ independently. See the
    (
      set -eu
      image=ghcr.io/dezoxy/flodni-core
-     tag=core-v2026.12.29
+     tag=core-v2026.12.30
      actual=$(docker buildx imagetools inspect \
        --format '{{.Manifest.Digest}}' "$image:$tag")
      test "$actual" = "${CORE_DIGEST:?set CORE_DIGEST}"
@@ -195,7 +197,7 @@ independently. See the
    The operator panel stays at `/control`.
 4. Stage the verified image. When playback is idle, recreate only Core
    using your normal deployment procedure. Check for HTTP 200 on
-   `GET /api/health`, confirm `GET /api/startup` reports `v2026.12.29`
+   `GET /api/health`, confirm `GET /api/startup` reports `v2026.12.30`
    with your usual read access and check the mount from the media server.
 5. If checks fail, restore the previous image reference and digest,
    recreate Core and repeat the checks against the previous version.

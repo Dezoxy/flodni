@@ -52,6 +52,11 @@ tracker URLs, file paths, hashes, job IDs and addresses stay private.
   [playback observations](playback-api.md) in `sessions`. Without Core
   authentication the array stays empty. Older summaries may omit both
   fields. By default Usenet rows have hidden titles and stay unconfirmed.
+- [Aggregate traffic](traffic.md) includes process totals and connection
+  counts in `io`, plus rates and up to an hour of in-memory history in
+  `traffic`. Both groups are optional. API rates use bytes per second.
+- Visible sessions can include [delivery and recent stalls](activity.md).
+  Estimated buffer duration requires a known amount of data ahead.
 - With [Plex sessions](playback-api.md#optional-plex-sessions) enabled,
   an exact match adds a `plex` object and confirms the displayed row for
   either source. A screened Plex title can replace `Hidden title`.
@@ -68,9 +73,11 @@ tracker URLs, file paths, hashes, job IDs and addresses stay private.
   `active_bytes` the payload in chunks accessed in the last 120 seconds
   and `budget_bytes` the effective limit. `entries` counts chunks.
 - Optional [storage fields](storage-api.md) describe disk cache and warmup
-  in `cache` and local catalog and window state in `usenet`. The
-  [projection](projection.md) can omit each block independently. Missing
-  data cannot establish that a component is disabled.
+  in `cache` and local catalog and window state in `usenet`. A verified
+  volume can also provide `cache.filesystem` independently of the managed
+  cache quota. The [projection](projection.md) can omit each block
+  independently. Missing data cannot establish that a component is
+  disabled.
 
 ## Bridge snapshot
 
@@ -117,8 +124,8 @@ every connected Dashboard viewer. The optional `plex.player_label` shares
 the short lifetime of its Plex sample. Core stops returning a webhook
 label 30 minutes after its event. It clears the
 expired label from RAM at the next session sweep or sooner if a summary
-reads it. Dashboard shows the current sample in Playback and the Readers
-detail of Live network.
+reads it. Playback prefers a matched Plex label. The Readers detail of
+Live network lists confirmed torrent webhook labels.
 
 Dashboard has no admin proxy, background collection, media reads, torrent
 wakes, tracker or provider probes, LAN discovery, public IP lookups,

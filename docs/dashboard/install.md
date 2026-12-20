@@ -9,15 +9,32 @@ Dashboard needs no media, state directory, Docker socket or FUSE device.
 
 ## Planned release pairing
 
-The planned combination is Core `core-v2026.12.29`, Bridge
-`bridge-v2026.12.3` and Dashboard `dashboard-v2026.12.1`. Follow the
-[Core image migration](../../README.md#core-image-migration) when moving
-from the former package. Core reports `v2026.12.29` to Dashboard.
+The planned measurement update pairs Core `core-v2026.12.30` and
+Dashboard `dashboard-v2026.12.2`. Bridge stays at `bridge-v2026.12.3`.
+Follow the [Core image migration](../../README.md#core-image-migration)
+when moving from the former package. Core reports `v2026.12.30` to
+Dashboard.
 
 The optional Dashboard image uses `ghcr.io/dezoxy/flodni-dashboard`.
 Each service has its own release process. The Dashboard
 [qualification checks](releasing.md) are implemented in source. Verify
 publication and the actual image digests separately before deployment.
+
+### Upgrading an existing installation
+
+Upgrade each service independently. Keep the existing private origins
+and tokens. Dashboard accepts older summaries, but needs the new Core
+measurements for both download sources, delivery and the one-hour chart.
+Older viewers can omit these fields. Core restarts clear sample history.
+Allow two samples for rates to appear. A quiet interval can show zero.
+
+Check [Service health](interface.md) for Dashboard `2026.12.2` and Core
+`v2026.12.30`. A successful version check alone cannot confirm playback.
+With an existing read, check [Playback](playback.md) for delivery and
+[Overview](overview.md) for history. Cache hits can serve data without
+a matching download. Only a verified cache filesystem can report space.
+The faster refresh cadence adds one Core request per visible monitoring
+tab every two seconds when the previous request has finished.
 
 ## Prepare the host
 
@@ -132,8 +149,17 @@ Leave [player labels](playback-api.md) off unless every Core caller with
 `read` access and every Dashboard viewer may see room or person names.
 To opt in, set `FLODNI_DASHBOARD_PLAYER_LABELS=1` on Core and restart
 Core during a maintenance window. Remove it and restart Core to opt out.
-Eligible names come from authenticated Plex webhooks and expire from the
-summary after 30 minutes. Dashboard needs no Plex credentials.
+Webhook names expire from the summary after 30 minutes.
+
+[Plex session polling](playback-api.md#optional-plex-sessions) is another
+opt-in. Review access to playback times, client types and screened titles
+before setting `FLODNI_DASHBOARD_PLEX_SESSIONS=1` on Core. It requires
+control authentication, Core's configured Plex URL and token, and exact
+path matches. Check `plex_path_map` when mount paths differ. During
+eligible opens Core polls Plex every five seconds, even with no viewer
+tab open. Player names still require the label setting. Remove the
+polling variable to disable it. Restart Core after changing either
+setting. Dashboard needs no Plex credentials.
 
 ```sh
 export DASHBOARD_CORE_URL=http://flodni:9080
