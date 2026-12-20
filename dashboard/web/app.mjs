@@ -25,6 +25,7 @@ function moduleView(id, title, group, refresh = 'Manual refresh') {
 }
 
 export const views = [
+  moduleView('overview', 'Overview', 'Monitor', 'Every 15 s'),
   moduleView('live-network', 'Live network', 'Monitor', 'Every 15 s'),
   moduleView('playback', 'Playback', 'Monitor', 'Every 15 s'),
   moduleView('cache', 'Cache', 'Monitor'),
@@ -37,6 +38,7 @@ export const views = [
 ];
 
 const icons = {
+  overview: 'M3 3h7v10H3ZM14 3h7v6h-7ZM3 17h7v4H3ZM14 13h7v8h-7Z',
   'live-network': 'M7 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M22 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M7 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M7 7l10 4M7 17l10-4M4.5 8.5v7',
   playback: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M10 8l6 4-6 4Z',
   cache: 'M21 6a9 3.5 0 1 1-18 0 9 3.5 0 1 1 18 0 M3 6v12a9 3.5 0 0 0 18 0V6 M3 12a9 3.5 0 0 0 18 0',

@@ -11,10 +11,40 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const host = '127.0.0.1';
 const marker = 'nonexportcanary';
+const hash = 'ab1234cd' + '0'.repeat(24) + 'ef4321ba';
+const MiB = 1024 ** 2, GiB = 1024 ** 3;
+const session = {
+  source: 'torrent', confirmed: true, title: 'Winter Atlas S01E02', size_bytes: 8 * GiB,
+  bytes_served: 2 * GiB, reads: 8212, failed_reads: 1, stalls: 4, stalls_after_seek: 1,
+  max_stall_ms: 115, first_byte_ms: 79, session_age_seconds: 974, last_read_offset: 2047 * MiB,
+  player_offset: 2 * GiB, ahead_bytes: GiB, frontier_offset: 3 * GiB,
+  peers: 32, seeders: 6, rate_bps: 7280000, internal: marker,
+};
 const core = {
-  version: 'v2026.12.2', uptime_seconds: 900, open_sessions: 2, private: marker,
-  memory: { used_bytes: 4096, active_bytes: 1024, budget_bytes: 8192, entries: 4 },
-  swarm: { active: 2, peers: 40, seeders: null, rate_bps: 7280000, age_seconds: 3 },
+  version: 'v2026.12.2', uptime_seconds: 8412, open_sessions: 2, sessions_visible: true,
+  sessions: [session, { ...session, confirmed: false, title: '/' + marker, first_byte_ms: null,
+    player_offset: null, frontier_offset: null, ahead_bytes: null, last_read_offset: null,
+    bytes_served: 0, reads: 0, failed_reads: 0, stalls: 0, stalls_after_seek: 0, max_stall_ms: 0,
+    session_age_seconds: 1, peers: 8, rate_bps: 0, seeders: null }],
+  memory: { used_bytes: 1812 * MiB, budget_bytes: 4 * GiB, active_bytes: 920 * MiB, entries: 123 },
+  swarm: { active: 2, peers: 40, seeders: null, rate_bps: session.rate_bps, age_seconds: 3 },
+  cache: {
+    enabled: true, ready: true, degraded: false, tracked_bytes: 172 * GiB, limit_bytes: 256 * GiB,
+    heads: 815, tails: 743, evicted_heads: 42, evicted_tails: 21, unverified_drops: 1,
+    write_queue_drops: 3, queued: 2, paused: true, warmed: 48, failed: 1, no_room: 2,
+    volume: { enabled: true, startup_verified: true, used_bytes: null, limit_bytes: 360 * GiB,
+      reserved_bytes: 128 * MiB, refusals: 0 }, private: marker,
+  },
+  usenet: {
+    enabled: true, ready: true, degraded: false, connections: 8, private: marker,
+    catalog: { usage_known: true, used_bytes: 53 * MiB, limit_bytes: 128 * MiB, releases: 76,
+      invalid: 0, locked: 0, unloaded: 0, remnants: 0 },
+    window_cache: { enabled: true, ready: true, used_bytes: 720 * MiB, limit_bytes: GiB,
+      hits: 4195, misses: 211, writes: 327, refusals: 1, evictions: 99, corrupt: 0 },
+    window_warmup: { enabled: true, ready: true, inflight: true, queued: 2, paused: true,
+      enqueued: 37, dropped: 1, completed: 29, skipped: 3, failed: 1, pauses: 2, canceled: 1,
+      fetch_starts: 181, estimated_bytes: 780 * MiB, fetched_bytes: 743 * MiB },
+  },
 };
 const jobs = [
   { app: 'sonarr', protocol: 'usenet', title: 'Winter Atlas S01E02', stage: 'failed',
@@ -24,7 +54,28 @@ const jobs = [
   { app: 'sonarr', protocol: 'usenet', title: '/' + marker, stage: 'on_hold',
     reason: 'temporary', detail: '', outcome: 'unknown' },
 ];
-const bridge = { version: '2026.12.1', total_jobs: jobs.length, truncated: false, jobs };
+const today = '2027-01-02';
+const bridge = { version: '2026.12.1', total_jobs: jobs.length, truncated: false, jobs,
+  history: { status: 'ok', today, rows: [
+    { day: today, app: 'sonarr', protocol: 'usenet', counts: { jobs: 5, rejected: 2, client_failed_rows: 6 } },
+    { day: today, app: 'radarr', protocol: 'torrent', counts: { jobs: 7 } },
+    { day: '2026-12-27', app: 'sonarr', protocol: 'usenet', counts: { jobs: 5, rejected: 3 } },
+    { day: '2026-12-26', app: 'sonarr', protocol: 'usenet', counts: { jobs: 11 } },
+  ] },
+};
+
+function stub(name, fields) {
+  return { path: '/' + marker + '/' + name, size: 2 * GiB, hash, linked: true, warm_policy: 'normal', ...fields };
+}
+const movies = [
+  stub('Paper_Moons_2025_2160p_DV_5.1_REMUX_ef4321ba.mkv'),
+  ...Array.from({ length: 23 }, (_, i) => stub('Island_' + (i + 1) + '_1080p_ef4321ba.mkv')),
+  stub(marker + '.mkv'),
+];
+const tv = [
+  stub('Winter_Atlas_S01E02_ab1234cd.mkv', { season: 1, episode: 2, warm_policy: 'cold' }),
+  stub('Winter_Atlas_S01E03_ab1234cd.mkv', { season: 1, episode: 3, linked: false }),
+];
 
 async function listen(server) {
   server.listen(0, host);
@@ -32,18 +83,23 @@ async function listen(server) {
   return server.address().port;
 }
 
-function source(name, data, token, lab) {
+const responses = { core, bridge, movies, tv };
+
+function source(name, token, lab) {
   return http.createServer((req, res) => {
-    if (req.method !== 'GET' || req.url !== '/api/dashboard/v1' || req.headers.authorization !== 'Bearer ' + token ||
+    let route = req.url === '/api/dashboard/v1' ? name : null;
+    if (name === 'core' && req.url === '/api/library/list?type=movies') route = 'movies';
+    if (name === 'core' && req.url === '/api/library/list?type=tv') route = 'tv';
+    if (!route || req.method !== 'GET' || req.headers.authorization !== 'Bearer ' + token ||
         ['cookie', 'origin', 'referer', 'x-forwarded-for', 'sec-fetch-site'].some(h => h in req.headers)) {
       lab.errors.push('unexpected upstream request');
       res.writeHead(403).end();
       return;
     }
-    lab.sources.push(name);
+    lab.sources.push(route);
     const failed = name === 'core' && lab.failCore;
     res.writeHead(failed ? 503 : 200, { 'Content-Type': 'application/json', 'Set-Cookie': marker });
-    res.end(JSON.stringify(failed ? { error: marker } : data));
+    res.end(JSON.stringify(failed ? { error: marker } : responses[route]));
   });
 }
 
@@ -79,7 +135,7 @@ async function withDashboard(binary, run) {
   try {
     const password = randomBytes(32).toString('hex');
     const basic = 'Basic ' + Buffer.from('viewer:' + password).toString('base64');
-    const sensitive = [marker, password, basic.slice('Basic '.length)];
+    const sensitive = [marker, hash, hash.slice(0, 8), hash.slice(-8), password, basic.slice('Basic '.length)];
     const lab = {
       errors: [], sources: [], traffic: [], failCore: false,
       safe: text => sensitive.every(value => !text.includes(value)),
@@ -102,10 +158,10 @@ async function withDashboard(binary, run) {
     { cwd: temp, stdio: 'ignore' });
     const tls = { key: fs.readFileSync(path.join(temp, 'key')), cert: fs.readFileSync(path.join(temp, 'cert')) };
     const env = { DASHBOARD_PASSWORD_FILE: file('viewer', password) };
-    for (const [name, data] of Object.entries({ core, bridge })) {
+    for (const name of ['core', 'bridge']) {
       const token = (name === 'core' ? 'fl_' : '') + randomBytes(32).toString('base64url');
       sensitive.push(token);
-      const server = source(name, data, token, lab);
+      const server = source(name, token, lab);
       servers.push(server);
       const prefix = 'DASHBOARD_' + name.toUpperCase();
       env[prefix + '_URL'] = 'http://' + host + ':' + await listen(server);

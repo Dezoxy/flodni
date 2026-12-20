@@ -139,18 +139,19 @@ test('search stays open for internal focus and closes on Tab away or a pointer e
 
 test('only registered views load, with the right refresh policy', async () => {
   const groups = {
-    Monitor: ['live-network', 'playback', 'cache', 'usenet', 'trends'],
+    Monitor: ['overview', 'live-network', 'playback', 'cache', 'usenet', 'trends'],
     Library: ['movies-tv', 'imports'],
     System: ['service-health'],
   };
   assert.deepEqual(views.map(view => view.id), Object.values(groups).flat());
-  assert.equal(resolveView('').id, 'live-network');
+  assert.equal(resolveView('').id, 'overview');
+  assert.equal(resolveView('#unknown').id, 'overview');
   const html = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
   for (const [group, ids] of Object.entries(groups)) {
     assert.deepEqual(findViews(group).map(view => view.id), ids);
     for (const id of ids) {
       const current = resolveView('#' + id);
-      const automatic = ['live-network', 'playback'].includes(id);
+      const automatic = ['overview', 'live-network', 'playback'].includes(id);
       assert.equal(current.refresh, automatic ? 'Every 15 s' : 'Manual refresh');
       assert.equal(current.group, group);
       if (id === 'service-health') continue;

@@ -8,10 +8,11 @@ management actions.
 
 ## Using the page
 
-Open `/` for Live network. Each fragment selects a view in the browser.
+Open `/` for Overview. Each fragment selects a view in the browser.
 
 | Group | View | Fragment | Data on entry |
 | --- | --- | --- | --- |
+| Monitor | [Overview](overview.md) | `/#overview` | Core summary |
 | Monitor | [Live network](live-network.md) | `/#live-network` | Core summary |
 | Monitor | [Playback](playback.md) | `/#playback` | Core summary |
 | Monitor | [Cache](cache.md) | `/#cache` | Core summary |
@@ -21,9 +22,9 @@ Open `/` for Live network. Each fragment selects a view in the browser.
 | Library | [Imports](imports.md) | `/#imports` | Current Bridge jobs |
 | System | Service health | `/#service-health` | Dashboard version and both summaries |
 
-- Live network and Playback sample Core every 15 seconds while visible.
-  Hiding the tab pauses sampling. Returning requests a new sample. All
-  other views refresh manually. **Refresh view** repeats the current
+- Overview, Live network and Playback sample Core every 15 seconds while
+  visible. Hiding the tab pauses sampling. Returning requests a new sample.
+  All other views refresh manually. **Refresh view** repeats the current
   requests. Leaving a view cancels pending requests and stops sampling.
 - Service health checks `GET /api/version`, `GET /api/core` and
   `GET /api/bridge` concurrently. Each service shows its own status and
