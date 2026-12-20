@@ -71,6 +71,7 @@ async function readCore(signal, request) {
 // The shell awaits only the first visible check. Later polls update in place.
 export function watchNetwork(signal, receive, visibility = document, request = fetch) {
   let interval, expiry, pending;
+  let hasResult = false;
   async function poll() {
     if (pending || signal.aborted || visibility.hidden) return;
     const controller = new AbortController();
@@ -84,6 +85,7 @@ export function watchNetwork(signal, receive, visibility = document, request = f
         receive({ ...data, stale: true, speed: 0, rate: null, peers: null, seeders: null, active: null });
       }, (lastFreshSecond + 1 - data.age) * 1000);
     }
+    hasResult = true;
     return receive(data);
   }
   function stop() {
@@ -94,6 +96,10 @@ export function watchNetwork(signal, receive, visibility = document, request = f
   }
   function resume() {
     stop();
+    if (hasResult) {
+      hasResult = false;
+      receive({ ...snapshot(), checking: true });
+    }
     if (signal.aborted || visibility.hidden) return 'Live network paused while hidden.';
     interval = setInterval(poll, 15000);
     return poll();
@@ -217,7 +223,7 @@ function render(container, { signal }) {
 
   function display(data) {
     panel.dataset.speed = data.speed;
-    const status = data.error || (data.stale ? 'Swarm stale' :
+    const status = data.checking ? 'Checking Core…' : data.error || (data.stale ? 'Swarm stale' :
       data.rate === null ? 'Swarm unavailable' : '↓ ' + formatRate(data.rate));
     summary.textContent = data.rate === null ? status : [
       status, 'Torrents ' + number(data.active), 'Peers ' + number(data.peers),
@@ -235,10 +241,6 @@ function render(container, { signal }) {
     update(data);
     return 'Live network. ' + status;
   }
-  display(snapshot());
-  summary.textContent = 'Checking Core…';
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) panel.dataset.speed = 0;
-  }, { signal });
+  display({ ...snapshot(), checking: true });
   return watchNetwork(signal, display);
 }

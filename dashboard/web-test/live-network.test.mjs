@@ -161,3 +161,25 @@ test('a failed poll clears measurements and a later success restores them', asyn
   await flush();
   assert.ok(seen.at(-1).speed > 0);
 });
+
+test('resuming a hidden tab clears old measurements until the delayed check finishes', async t => {
+  const { visibility, controller, hidden, tick } = clock(t);
+  const seen = [];
+  const delayed = Promise.withResolvers();
+  let requests = 0;
+  await watchNetwork(controller.signal, data => seen.push(data), visibility, async () =>
+    ++requests === 1 ? Response.json({ ...core, swarm: { ...swarm, age_seconds: 45 } }) : delayed.promise);
+  assert.equal(seen.at(-1).rate, swarm.rate_bps);
+  hidden(true);
+  tick(60000);
+  assert.equal(requests, 1);
+  hidden(false);
+  assert.equal(requests, 2);
+  assert.equal(seen.at(-1).rate, null);
+  assert.equal(seen.at(-1).peers, null);
+  assert.equal(seen.at(-1).sessions, null);
+  assert.equal(seen.at(-1).speed, 0);
+  delayed.resolve(Response.json(core));
+  await flush();
+  assert.equal(seen.at(-1).rate, swarm.rate_bps);
+});
