@@ -45,6 +45,17 @@ Flodni mount. Each application reads its imported symlinks and the runner
 verifies the file hashes from inside that application's container. The
 Flodni core's separate end-to-end harness verifies the actual FUSE reads.
 
+Both clients mount a disposable read-only wrapper around the original
+`cloud-import` helper. For torrent staging paths only, it waits one second
+before running the helper with the original arguments and environment.
+The pinned clients report whole-second timestamps. If the grab shares
+the admission second, Bridge requires the import to fall strictly after
+the staging second. A fast import within that second can legitimately
+leave the outcome unknown. A controlled Radarr run reproduced this
+timing, though the original failure log lacked enough detail to prove
+its cause. Delaying the transfer also covers automatic client refreshes.
+The production helper and history rules are unchanged.
+
 After the initial Sonarr NZB import, the runner submits eight synthetic
 magnets without grab history. Four workers wait for history while the
 remaining four jobs fill the queue. Both applications try their torrent
