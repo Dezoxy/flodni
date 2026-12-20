@@ -24,6 +24,8 @@ type usenetSessionView struct {
 	Size, BytesServed, Reads, FailedReads int64
 	Stalls, StallsAfterSeek, MaxStallMS   int64
 	FirstByteMS, LastReadOffset           *int64
+	activity                              *dashboardActivity
+	recentStalls                          []dashboardStall
 }
 
 type usenetSession struct {
@@ -32,6 +34,7 @@ type usenetSession struct {
 	opened     time.Time
 	view       usenetSessionView
 	lastOffset int64
+	activity   dashboardActivityHistory
 }
 
 func openUsenetSession(path string, size int64) *usenetSession {
@@ -83,23 +86,38 @@ func (s *usenetSession) record(start time.Time, off, end int64, seek bool, errno
 			v.StallsAfterSeek++
 		}
 		v.MaxStallMS = max(v.MaxStallMS, d.Milliseconds())
+		s.activity.recordStall(now.UnixNano(), d.Milliseconds(), seek)
 	}
 }
 
-// A total larger than the sample signals an incomplete set of candidates.
-// Never infer a unique match from that set.
-func openUsenetSessions(limit int) (total int, views []usenetSessionView) {
+// Copy references in open order. Never wait for a handle or its history
+// while holding the registry lock. A released handle cannot be reused.
+func liveUsenetSessions(limit int) (total int, handles []*usenetSession) {
 	usenetSessions.Lock()
 	defer usenetSessions.Unlock()
 	total = usenetSessions.open.Len()
 	if limit <= 0 || total == 0 {
 		return total, nil
 	}
-	views = make([]usenetSessionView, 0, min(limit, total))
-	for e := usenetSessions.open.Front(); e != nil && len(views) < limit; e = e.Next() {
-		s := e.Value.(*usenetSession)
+	handles = make([]*usenetSession, 0, min(limit, total))
+	for e := usenetSessions.open.Front(); e != nil && len(handles) < limit; e = e.Next() {
+		handles = append(handles, e.Value.(*usenetSession))
+	}
+	return total, handles
+}
+
+// A total larger than the sample signals an incomplete set of candidates.
+// Never infer a unique match from that set.
+func openUsenetSessions(limit int) (total int, views []usenetSessionView) {
+	total, handles := liveUsenetSessions(limit)
+	if len(handles) == 0 {
+		return total, nil
+	}
+	views = make([]usenetSessionView, 0, len(handles))
+	for _, s := range handles {
 		s.mu.Lock()
 		view := s.view
+		view.activity, view.recentStalls = s.activity.snapshot(time.Now(), nil)
 		if view.Reads > 0 {
 			first, off := *view.FirstByteMS, s.lastOffset
 			view.FirstByteMS, view.LastReadOffset = &first, &off
@@ -128,6 +146,7 @@ func dashboardUsenetPlayback(visible bool, rows []dashboardSession) (int, []dash
 			SizeBytes: v.Size, BytesServed: v.BytesServed, FirstByteMS: v.FirstByteMS,
 			Reads: v.Reads, FailedReads: v.FailedReads, Stalls: v.Stalls,
 			StallsAfterSeek: v.StallsAfterSeek, MaxStallMS: v.MaxStallMS,
+			Activity: v.activity, RecentStalls: v.recentStalls,
 			LastReadOffset:    v.LastReadOffset,
 			SessionAgeSeconds: max(int64(now.Sub(time.Unix(0, v.OpenedAt))/time.Second), 0),
 		})
