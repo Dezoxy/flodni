@@ -65,9 +65,12 @@ func TestDashboardSummary(t *testing.T) {
 	checkDashboardSeconds(t, got["uptime_seconds"], startTime, before, after)
 	checkDashboardSeconds(t, swarm["age_seconds"], stale.observedAt, before, after)
 	// The entire response is allowlisted, including the absence of paths,
-	// hashes, individual session details and last-piece timestamps.
+	// hashes, individual session details on an open listener and last-piece timestamps.
 	want := map[string]any{
+		// Nested storage fields have a separate allowlist in TestDashboardStorageDisabled.
+		"cache": got["cache"], "usenet": got["usenet"],
 		"version": AppVersion, "uptime_seconds": got["uptime_seconds"], "open_sessions": float64(1),
+		"sessions_visible": false, "sessions": []any{},
 		"memory": map[string]any{
 			"used_bytes": float64(4096), "active_bytes": float64(4096),
 			"budget_bytes": float64(gc().ReadAheadBudget), "entries": float64(1),

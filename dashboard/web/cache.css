@@ -1,0 +1,78 @@
+.ca-main, .ca-more {
+  display: grid;
+  gap: 18px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  --ca-active: light-dark(#167766, #62c8aa);
+}
+.ca-more { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.ca-panel {
+  display: flex;
+  flex-direction: column;
+  overflow-wrap: anywhere;
+}
+.ca-panel .panel-head { flex-wrap: wrap; font-size: .88rem; }
+.ca-panel .state { margin-left: 3px; }
+.ca-gauge {
+  padding: 22px var(--gutter);
+  display: flex;
+  align-items: center;
+  gap: clamp(16px, 2.4vw, 42px);
+}
+.ca-dial {
+  width: min(41%, 174px);
+  min-width: 0;
+  flex: none;
+  display: grid;
+  place-items: center;
+}
+.ca-dial > * { grid-area: 1 / 1; }
+.ca-dial svg { width: 100%; height: auto; transform: rotate(-90deg); stroke-linecap: butt; }
+.ca-dial span { font: 600 clamp(.9rem, 1.65vw, 1.6rem) var(--mono); letter-spacing: -.05em; }
+.ca-dial circle { stroke-width: 7; }
+.ca-dial .ca-ticks { stroke: var(--edge); stroke-width: 3; }
+.ca-dial .ca-track { stroke: var(--line); }
+.ca-dial .ca-used { stroke: var(--focus); }
+.ca-dial .ca-active { stroke: var(--ca-active); }
+.ca-legend { min-width: 0; font-size: .93rem; }
+.ca-legend strong {
+  display: block;
+  margin: 7px 0 4px;
+  font: 500 clamp(1.35rem, 2.5vw, 2.5rem)/1.15 var(--mono);
+  letter-spacing: -.055em;
+}
+.ca-key, .ca-main > :first-child .ca-stats > :first-child dt { display: flex; align-items: center; gap: 8px; }
+.ca-key::before, .ca-main > :first-child .ca-stats > :first-child dt::before {
+  content: "";
+  background: var(--focus);
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+.ca-main > :first-child .ca-stats > :first-child dt::before { background: var(--ca-active); }
+.ca-stats { padding: 6px var(--gutter); }
+.ca-stats div { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 11px 0; }
+.ca-stats div + div { border-top: 1px solid var(--line); }
+.ca-stats dt { font-size: .92rem; color: var(--muted); }
+.ca-stats dd { font: 1rem var(--mono); text-align: right; letter-spacing: -.025em; }
+.ca-main .ca-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 14px var(--gutter);
+  border-top: 1px solid var(--line);
+}
+.ca-main .ca-stats div { display: grid; padding: 0; gap: 4px; }
+.ca-main .ca-stats div + div { border-top: none; border-left: 1px solid var(--line); padding-left: var(--gutter); }
+.ca-main .ca-stats dd { text-align: left; font-size: 1.2rem; }
+.ca-note, .ca-empty { color: var(--muted); padding: 14px var(--gutter); }
+.ca-empty { margin: auto 0; }
+.ca-note { font-size: .85rem; margin-top: auto; border-top: 1px solid var(--line); }
+@media (min-width: 951px) and (max-width: 1160px), (min-width: 680px) and (max-width: 760px) {
+  .ca-more { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ca-more > :last-child { grid-column: 1 / -1; }
+}
+@media (min-width: 761px) and (max-width: 950px), (max-width: 679px) {
+  .ca-main, .ca-more { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .ca-gauge { padding-block: 16px; }
+  .ca-dial { width: min(40%, 140px); }
+  .ca-legend strong { font-size: clamp(1.2rem, 5vw, 1.85rem); }
+}

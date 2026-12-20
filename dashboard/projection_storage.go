@@ -1,0 +1,57 @@
+package main
+
+import "strings"
+
+func (in fields) flags(out output, keys string) bool {
+	for _, key := range strings.Fields(keys) {
+		value, ok := read[bool](in[key])
+		if !ok {
+			return false
+		}
+		out[key] = value
+	}
+	return true
+}
+
+func (in fields) readiness(out output) bool {
+	return in.flags(out, "enabled ready") && (out["ready"] == false || out["enabled"] == true)
+}
+
+// Require an explicit null when Core has no measurement. A measured zero
+// has different meaning from unavailable storage.
+func (in fields) usage(out output, key string, known bool) bool {
+	return in.counts(out, key, true) && (out[key] != nil) == known
+}
+
+func cacheProjection(in fields) output {
+	cache, volume := output{}, output{}
+	v := object(in["volume"])
+	if !in.readiness(cache) || !in.flags(cache, "degraded paused") ||
+		cache["degraded"] != (cache["enabled"] == true && cache["ready"] == false) ||
+		!in.usage(cache, "tracked_bytes", cache["ready"] == true) ||
+		!in.counts(cache, "limit_bytes heads tails evicted_heads evicted_tails unverified_drops write_queue_drops queued warmed failed no_room", false) ||
+		!v.flags(volume, "enabled startup_verified") ||
+		(volume["startup_verified"] == true && volume["enabled"] == false) ||
+		!v.usage(volume, "used_bytes", false) ||
+		!v.counts(volume, "limit_bytes reserved_bytes refusals", false) {
+		return nil
+	}
+	cache["volume"] = volume
+	return cache
+}
+
+func usenetProjection(in fields) output {
+	local, catalog, cache, warmup := output{}, output{}, output{}, output{}
+	c, w, job := object(in["catalog"]), object(in["window_cache"]), object(in["window_warmup"])
+	if !in.readiness(local) || !in.flags(local, "degraded") || !in.counts(local, "connections", false) ||
+		!c.flags(catalog, "usage_known") || !c.usage(catalog, "used_bytes", catalog["usage_known"] == true) ||
+		!c.counts(catalog, "limit_bytes releases invalid locked unloaded remnants", false) ||
+		!w.readiness(cache) || !w.usage(cache, "used_bytes", cache["ready"] == true) ||
+		!w.counts(cache, "limit_bytes hits misses writes refusals evictions corrupt", false) ||
+		!job.readiness(warmup) || !job.flags(warmup, "inflight paused") ||
+		!job.counts(warmup, "queued enqueued dropped completed skipped failed pauses canceled fetch_starts estimated_bytes fetched_bytes", false) {
+		return nil
+	}
+	local["catalog"], local["window_cache"], local["window_warmup"] = catalog, cache, warmup
+	return local
+}

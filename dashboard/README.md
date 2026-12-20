@@ -1,9 +1,10 @@
 # Flodni Dashboard
 
 **Implemented in source.** Dashboard is an independent Go service with its
-own [module](go.mod), process and [version](VERSION). This first build has
-two endpoints and no UI. It makes no upstream requests and needs no Core
-or Bridge credentials, databases, mounts or services. It writes no state.
+own [module](go.mod), process and [version](VERSION). It can read Core and
+Bridge independently on demand. The [viewer](../docs/dashboard/interface.md)
+and Dashboard health and version endpoints work with both sources unset.
+The service needs no database or media mounts and writes no state.
 The source version alone says nothing about a published image or deployment.
 
 ## Build and check
@@ -14,13 +15,16 @@ the standard library. Run its checks separately from the Core module.
 ```sh
 go test -race ./...
 go vet ./...
+node --test web-test/*.test.mjs
 go run . --version
 build_dir=$(mktemp -d)
 go build -o "$build_dir/flodni-dashboard" .
 ```
 
 `--version` prints the embedded Dashboard version and exits without
-reading credentials or opening a socket. Rebuild after changing `VERSION`.
+reading credentials or opening a socket. Rebuild after changing `VERSION`
+or the embedded [web assets](assets.go). Browser tests use Node.js 20.19
+or later. Running the viewer requires only the Dashboard binary.
 
 ## Private listener and login
 
@@ -43,12 +47,65 @@ reading credentials or opening a socket. Rebuild after changing `VERSION`.
 4. Sign in with HTTP Basic as `viewer`. Dashboard sets no cookies. Browsers
    may remember these credentials. Close the private session after use.
 
+## Optional sources
+
+Configure each source with both settings or leave both unset.
+
+| Origin | Credential file | Required access |
+| --- | --- | --- |
+| `DASHBOARD_CORE_URL` | `DASHBOARD_CORE_TOKEN_FILE` | Dedicated Core bearer token with the `read` scope only |
+| `DASHBOARD_BRIDGE_URL` | `DASHBOARD_BRIDGE_TOKEN_FILE` | Dedicated Bridge dashboard bearer token on its private status listener |
+
+Use a distinct trusted HTTP or HTTPS origin per service, with an optional
+port and no credentials, path, query or fragment. A trailing slash is
+accepted. Use HTTPS unless the network hop is isolated. Disable header
+and body logging on these routes. Titles can reveal viewing habits.
+
+Mount separate, protected files outside the repository. Supply the bare
+token with at most one final LF. Use Core's `flodni auth new-token` format
+(`fl_` and 43 base64url characters). Scope enforcement belongs to Core.
+Bridge expects 32 to 4096 visible ASCII characters with no spaces. Never
+reuse the viewer password or another source token. Missing pairs, invalid
+origins, invalid token formats and reused credentials stop startup. Restart
+Dashboard after rotation. Startup makes no source requests.
+
+Each authenticated source request issues a new bearer-authenticated
+`GET /api/dashboard/v1` to its configured origin. No browser headers,
+environment proxies, redirects or compressed responses are used. Each
+source allows four concurrent requests and four connections to its host.
+Each request has a five-second timeout, including separate two-second
+limits on dialing and the TLS handshake. Responses are limited to 16 KiB
+of headers and a 256 KiB body. Unconfigured routes return `404`.
+Busy, incompatible or unavailable sources return a fixed `502` response.
+Check that the configured source supports the endpoint and accepts its
+token. The other source remains available independently.
+
 ## HTTP contract
 
 | Request | Access | Response |
 | --- | --- | --- |
 | `GET /healthz` | No login | `200` with `ok` and a newline, for process liveness only |
+| `GET /` | Viewer | Read-only Dashboard shell |
+| `GET /style.css`, `GET /app.mjs` | Viewer | Shared stylesheet and module |
+| `GET /live-network.css`, `GET /live-network.mjs` | Viewer | Live network assets |
+| `GET /imports.css`, `GET /imports.mjs` | Viewer | Imports assets |
 | `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.0"}` |
+| `GET /api/core` | Viewer | Core version, uptime, open session count, swarm, memory and optional session details |
+| `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag and up to 200 current jobs |
+
+The shell loads view assets on demand. Opening `/` selects Live network,
+which reads Core every 15 seconds while visible. Use `/#imports` to read
+Bridge once or `/#service-health` to check all three services independently.
+Navigation fragments stay in the browser. Serve all asset paths through
+the same authenticated HTTPS origin. There is no fallback page for
+unrecognized paths.
+
+The [projection](sources_projection.go) emits only known fields. Unknown
+swarm samples and seeder counts stay null. Core development builds report
+`dev` without a revision hash. Optional session data requires both
+`sessions_visible` and `sessions`, with up to 64 rows. A hidden list must
+be empty even when the total is positive. Unsafe titles become
+`Hidden title`. Bridge stages and client outcomes remain separate.
 
 Other methods return `405`, including HEAD. Browser requests marked
 cross-site or same-site return `403`. When supplied, `Sec-Fetch-Site`

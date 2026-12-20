@@ -3,6 +3,7 @@ package torr
 import (
 	"errors"
 	"flodni/internal/gostorm/torrshash"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -642,6 +643,47 @@ func (t *Torrent) Close() bool {
 		}
 	}
 	return true
+}
+
+// ResidentFile resolves a Status file ID for a particular engine generation.
+// Status can sort the engine's file slice in place under muTorrent. Read
+// that slice under the same lock, without calling Status or populating its
+// cache just to observe an open session.
+func (t *Torrent) ResidentFile(live *torrent.Torrent, id int) *torrent.File {
+	if t == nil || id <= 0 || !InfoReady(live) {
+		return nil
+	}
+	t.muTorrent.Lock()
+	if t.Torrent != live || t.Stat == state.TorrentClosed || t.Stat == state.TorrentInDB {
+		t.muTorrent.Unlock()
+		return nil
+	}
+	files := live.Files()
+	if t.cachedFileStats != nil {
+		defer t.muTorrent.Unlock()
+		if id > len(t.cachedFileStats) {
+			return nil
+		}
+		stat := t.cachedFileStats[id-1]
+		if stat == nil || stat.Id != id || stat.Path == "" {
+			return nil
+		}
+		for _, file := range files {
+			if file.Path() == stat.Path {
+				return file
+			}
+		}
+		return nil
+	}
+	files = slices.Clone(files)
+	t.muTorrent.Unlock()
+	if id > len(files) {
+		return nil
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return utils2.CompareStrings(files[i].Path(), files[j].Path())
+	})
+	return files[id-1]
 }
 
 // CachedResidentFileLength checks a canonical 1-based file ID using the

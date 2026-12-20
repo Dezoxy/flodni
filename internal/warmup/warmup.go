@@ -376,6 +376,7 @@ const (
 
 // StartInfo is what InitDiskWarmup found at start, for the daemon's startup report.
 type StartInfo struct {
+	LegacyRequested  bool // UseDisk selected the legacy cache, even if its directory failed
 	Active           bool
 	Dir              string
 	InitialSizeBytes int64
@@ -387,8 +388,7 @@ type StartInfo struct {
 
 var startInfo atomic.Pointer[StartInfo]
 
-// Started returns what InitDiskWarmup found; the zero value (not active) when it did
-// not start a cache.
+// Started returns the last startup decision without consulting live engine settings.
 func Started() StartInfo {
 	if p := startInfo.Load(); p != nil {
 		return *p
@@ -428,6 +428,8 @@ func onParentFilesystem(dir string) bool {
 }
 
 func InitDiskWarmup(opts Options) {
+	var info StartInfo
+	defer func() { startInfo.Store(&info) }()
 	diskQuotaGB = opts.QuotaGB
 	FileSize = 64 * 1024 * 1024
 	TailWarmupSize = 16 * 1024 * 1024
@@ -457,6 +459,7 @@ func InitDiskWarmup(opts Options) {
 		if settings.BTsets == nil || !settings.BTsets.UseDisk {
 			return
 		}
+		info.LegacyRequested = true
 		dir = settings.BTsets.TorrentsSavePath
 	}
 	dir, err := cleanCacheDir(dir)
@@ -491,7 +494,6 @@ func InitDiskWarmup(opts Options) {
 		indexDir = dir
 	}
 
-	var info StartInfo
 	DiskWarmup = &DiskWarmupCache{
 		allocation:  opts.AllocationGuard,
 		dir:         dir,
@@ -540,7 +542,6 @@ func InitDiskWarmup(opts Options) {
 	flog.Printf(logf, activeFmt, dir, opts.QuotaGB, FileSize>>20, TailWarmupSize>>20, persistTails)
 	info.Active, info.Dir = true, dir
 	info.HeadsChecked, info.HeadsHoley = DiskWarmup.headsChecked, DiskWarmup.headsHoley
-	startInfo.Store(&info)
 }
 
 // scanExisting walks the cache at startup. A tail file stays only when persistTails is

@@ -1,0 +1,82 @@
+# Dashboard interface
+
+**Implemented in source.** The [viewer](../../dashboard/web/app.mjs)
+opens at `/` behind Dashboard authentication. The binary serves the shell
+and [embedded assets](../../dashboard/assets.go) on exact paths. Only the
+selected view loads its own assets and requests data. The viewer has no
+management actions.
+
+## Using the page
+
+- `/` or `/#live-network` opens [Live network](live-network.md). It reads
+  Core on entry and every 15 seconds while visible. Hiding the tab pauses
+  sampling. Returning requests a new sample.
+- `/#imports` opens [Imports](imports.md) and reads Bridge once. Search
+  and filters apply locally.
+- `/#service-health` checks `GET /api/version`, `GET /api/core` and
+  `GET /api/bridge` concurrently. Each service shows its own status and
+  version as soon as its request finishes. Online means the API returned
+  a valid version. Provider availability and playback remain untested.
+- **Refresh view** repeats the current view's requests. Imports and
+  Service health have no automatic refresh. Leaving cancels pending
+  checks and stops any active sampling.
+- Read **Response time** as the elapsed time in this browser, including
+  the proxy, network and response parsing. **Last checked** uses the
+  browser's clock. **Recent checks** shows up to ten individual service
+  results in this tab, newest first. Reloading clears them.
+- Use **Find a view** to filter by group or title. Press Enter to open
+  the first match, use the arrow keys to select a result or press Escape
+  to dismiss the list. Filtering happens in the browser.
+- The menu button collapses the desktop sidebar. On narrow screens it
+  opens a modal drawer. Escape closes the drawer.
+- **Auto** follows the system appearance. **Light** and **Dark** override
+  it. The only preference saved is `flodni-dashboard-theme` in local
+  storage. If storage is disabled the selection lasts for this page.
+
+## Reading a failed check
+
+| Result | Meaning |
+| --- | --- |
+| Sign-in required | Dashboard returned HTTP 401. Reload and sign in as viewer. |
+| Access denied | HTTP 403. Check the proxy and origin settings. |
+| Timed out | The check exceeded eight seconds. Retry with Refresh view. |
+| Not configured | The optional Core or Bridge route returned HTTP 404. |
+| Invalid response | Check that the route returns JSON with a supported version. |
+| Unavailable | The request failed or returned another unsuccessful status. |
+
+Failed checks show no current version. The page never prints the response
+body of a failed request, redirects to another endpoint or displays raw
+exception text.
+
+## Extending the shell
+
+**Designed for additional views.** Only registered views appear in the
+sidebar and search results. The first entry in `views` handles an empty or
+unknown fragment. For each new view, add a module with a named `view`
+export. Register `moduleView(id, title, group, refresh)` in display order
+in [app.mjs](../../dashboard/web/app.mjs) and add a matching icon. Embed
+and register both `/<id>.mjs` and `/<id>.css` on authenticated asset
+routes. The loader uses registry constants for both names.
+
+| Field | Contract |
+| --- | --- |
+| `id` | Unique lowercase, hyphenated fragment without the leading `#`. |
+| `title`, `group` | Human-readable navigation and breadcrumb labels. |
+| `icon` | Key in the local `icons` map for a 24 by 24 SVG path. |
+| `refresh` | Toolbar label. Defaults to manual refresh. The view owns any timer. |
+| `render(container, { signal })` | Fill the supplied element. May return a promise. |
+
+Return a short, privacy-safe result string from `render` for the shared
+screen reader status region. Include a reason and a next step for handled
+failures. An empty return announces a generic refresh. The shell reports
+unhandled failures and ignores results from cancelled renders.
+
+The shell gives each render a new container. A refresh or route change
+aborts the previous signal. Pass it to requests, clean up timers and check
+for cancellation before updating shared state. Use DOM text nodes for
+data and the [shared stylesheet](../../dashboard/web/style.css) for layout.
+Keep assets local and avoid inline scripts, inline styles and remote fonts.
+
+From the repository root, run `node --test dashboard/web-test/*.test.mjs`.
+The [tests](../../dashboard/web-test/shell.test.mjs) use synthetic responses
+and exercise routing, filtering, appearance and failure labels.

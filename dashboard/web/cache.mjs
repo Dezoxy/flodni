@@ -1,0 +1,208 @@
+export const view = { id: 'cache', title: 'Cache', group: 'Monitor', icon: 'cache', render };
+
+const count = n => Number.isSafeInteger(n) && n >= 0;
+const flag = b => typeof b === 'boolean';
+const memoryFields = ['used_bytes', 'active_bytes', 'budget_bytes', 'entries'];
+const diskFields = ['limit_bytes', 'heads', 'tails', 'evicted_heads', 'evicted_tails',
+  'unverified_drops', 'write_queue_drops', 'queued', 'warmed', 'failed', 'no_room'];
+const volumeFields = ['limit_bytes', 'reserved_bytes', 'refusals'];
+const pick = (obj, keys) => Object.fromEntries(keys.map(key => [key, obj[key]]));
+
+export function cacheSnapshot(core) {
+  const memory = core?.memory;
+  if (!memoryFields.every(key => count(memory?.[key]))) return null;
+  const result = { memory: pick(memory, memoryFields) };
+  const disk = core.cache;
+  if (disk === undefined) return result;
+  const volume = disk?.volume;
+  if (!disk || !volume || !diskFields.every(key => count(disk[key])) ||
+      !volumeFields.every(key => count(volume[key])) ||
+      ![disk.enabled, disk.ready, disk.degraded, disk.paused, volume.enabled, volume.startup_verified].every(flag) ||
+      ![disk.tracked_bytes, volume.used_bytes].every(n => n === null || count(n))) return null;
+  result.cache = {
+    ...pick(disk, [...diskFields, 'enabled', 'ready', 'degraded', 'paused', 'tracked_bytes']),
+    volume: pick(volume, [...volumeFields, 'enabled', 'startup_verified', 'used_bytes']),
+  };
+  return result;
+}
+
+const invalid = 'Invalid Core response. Check the Dashboard and Core versions.';
+const unavailable = 'Core unavailable. Check the connection and refresh.';
+
+export async function loadCache(signal, request = fetch) {
+  if (signal.aborted) return;
+  try {
+    const response = await request('/api/core', {
+      mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+    });
+    if (signal.aborted) return;
+    if (response.status === 401) return { error: 'Reload and sign in as viewer.' };
+    if (response.status === 403) return { error: 'Access denied. Check the proxy settings.' };
+    if (response.status === 404) return { error: 'Configure the Core connection to see cache usage.' };
+    if (!response.ok) return { error: unavailable };
+    const core = await response.json();
+    if (!signal.aborted) return cacheSnapshot(core) ?? { error: invalid };
+  } catch (error) {
+    if (signal.aborted) return;
+    if (error.name === 'TimeoutError') return { error: 'Core timed out. Refresh to try again.' };
+    return { error: error.name === 'SyntaxError' ? invalid : unavailable };
+  }
+}
+
+export function fraction(used, limit) {
+  return used === null || !limit ? null : used / limit;
+}
+
+function bytes(n) {
+  if (n === null) return 'Unobserved';
+  if (n < 1024) return n + ' B';
+  const unit = Math.floor(Math.log2(n) / 10);
+  return (n / 1024 ** unit).toFixed(1) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'][unit];
+}
+
+function el(tag, cls, text = '') {
+  const node = document.createElement(tag);
+  node.className = cls;
+  node.textContent = text;
+  return node;
+}
+
+function panel(title, label, state) {
+  const section = el('section', 'panel ca-panel');
+  const head = el('div', 'panel-head');
+  head.append(el('h2', '', title));
+  if (label) {
+    const status = el('span', state ? 'state' : 'muted', label);
+    if (state) status.dataset.state = state;
+    head.append(status);
+  }
+  section.append(head);
+  return section;
+}
+
+function stats(rows) {
+  const list = el('dl', 'ca-stats');
+  for (const [label, value] of rows) {
+    const pair = el('div', '');
+    pair.append(el('dt', '', label), el('dd', '', value.toLocaleString()));
+    list.append(pair);
+  }
+  return list;
+}
+
+// Both arcs use the same budget. Active bytes can change while Core samples RAM.
+function dial(used, limit, active) {
+  const ratio = fraction(used, limit);
+  const box = el('div', 'ca-dial');
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 120 120');
+  svg.setAttribute('aria-hidden', 'true');
+  function circle(radius, cls, dash) {
+    const ring = document.createElementNS(ns, 'circle');
+    ring.setAttribute('class', cls);
+    ring.setAttribute('cx', 60);
+    ring.setAttribute('cy', 60);
+    ring.setAttribute('r', radius);
+    ring.setAttribute('pathLength', 100);
+    if (dash) ring.setAttribute('stroke-dasharray', dash);
+    svg.append(ring);
+  }
+  function arc(radius, value, cls) {
+    circle(radius, 'ca-track', value === null ? '1 1' : '');
+    if (value) circle(radius, cls, Math.min(1, value) * 100 + ' 100');
+  }
+  circle(57, 'ca-ticks', '0.32 1.68');
+  arc(49, ratio, 'ca-used');
+  if (active !== undefined) arc(39, fraction(active, limit), 'ca-active');
+  let label = '—';
+  if (ratio !== null) {
+    label = ratio > 9.99 ? '>999%' : Math.round(ratio * 100) + '%';
+    if (ratio > 0 && ratio < 0.01) label = '<1%';
+    if (ratio > 1 && ratio < 1.01) label = '>100%';
+  }
+  box.append(svg, el('span', '', label));
+  return box;
+}
+
+function gauge(label, used, limit, active) {
+  const body = el('div', 'ca-gauge');
+  const legend = el('div', 'ca-legend');
+  legend.append(el('p', 'ca-key', label), el('strong', '', bytes(used)),
+    el('p', 'muted', limit ? 'of ' + bytes(limit) + (active === undefined ? ' quota' : ' budget') : 'No limit reported'));
+  body.append(dial(used, limit, active), legend);
+  return body;
+}
+
+function ramPanel(m) {
+  const ram = panel('Read-ahead RAM');
+  ram.append(gauge('In use', m.used_bytes, m.budget_bytes, m.active_bytes),
+    stats([['Active', bytes(m.active_bytes)], ['Entries', m.entries]]),
+    el('p', 'ca-note', 'Active buffers were accessed in the last two minutes.'));
+  return ram;
+}
+
+function diskPanel(c) {
+  const label = !c.enabled ? 'Disabled' : c.degraded ? 'Degraded' : c.ready ? 'Ready' : 'Unavailable';
+  const disk = panel('Disk cache', label, !c.enabled ? 'off' : label === 'Ready' ? 'online' : 'error');
+  if (!c.ready) {
+    disk.append(el('p', 'ca-empty', c.enabled ?
+      'Disk cache unavailable. Check Core storage settings.' : 'Disk caching is disabled in Core.'));
+    return disk;
+  }
+  disk.append(gauge('Tracked', c.tracked_bytes, c.limit_bytes),
+    stats([['Warm heads', c.heads], ['Warm tails', c.tails]]),
+    el('p', 'ca-note', 'Tracked bytes estimate the space used by cached windows.'));
+  return disk;
+}
+
+function volumePanel(v) {
+  const volume = panel('Volume guard', !v.enabled ? 'Disabled' : v.startup_verified ? 'Verified' : 'Unverified',
+    !v.enabled ? 'off' : v.startup_verified ? 'online' : 'error');
+  if (!v.enabled) {
+    volume.append(el('p', 'ca-empty', 'The volume guard is disabled. Free space is unknown.'));
+    return volume;
+  }
+  volume.append(stats([['Volume use', bytes(v.used_bytes)], ['Guard limit', bytes(v.limit_bytes)],
+    ['Reserved', bytes(v.reserved_bytes)], ['Refusals', v.refusals]]),
+    el('p', 'ca-note', 'Verification runs at startup. Free space is unknown.'));
+  return volume;
+}
+
+async function render(container, { signal }) {
+  container.replaceChildren(el('p', 'muted', 'Checking Core…'));
+  const data = await loadCache(signal);
+  if (signal.aborted) return;
+  if (data.error) {
+    container.replaceChildren(el('p', 'panel issue', data.error));
+    return data.error;
+  }
+  const { memory, cache } = data;
+  const top = el('div', 'ca-main');
+  top.append(ramPanel(memory));
+  container.replaceChildren(top);
+  if (!cache) {
+    const note = 'Core omitted disk statistics. Check the Core version.';
+    top.append(el('p', 'panel ca-empty', note));
+    return 'RAM refreshed. ' + note;
+  }
+  top.append(diskPanel(cache));
+  if (!cache.ready) {
+    container.append(volumePanel(cache.volume));
+    return cache.enabled ? 'RAM refreshed. Disk cache unavailable. Check Core storage settings.' :
+      'RAM refreshed. Disk cache disabled.';
+  }
+  const lower = el('div', 'ca-more');
+  const warm = panel('Disk warmup', cache.paused ? 'Paused' : 'Not paused');
+  warm.append(stats([['Queued now', cache.queued], ['Warmed', cache.warmed],
+    ['Failed', cache.failed], ['No room', cache.no_room]]),
+    el('p', 'ca-note', 'Fill outcomes count attempts since Core started.'));
+  const losses = panel('Evictions & drops');
+  losses.append(stats([['Heads evicted', cache.evicted_heads], ['Tails evicted', cache.evicted_tails],
+    ['Unverified drops', cache.unverified_drops], ['Write queue drops', cache.write_queue_drops]]),
+    el('p', 'ca-note', 'Counts since Core started.'));
+  lower.append(warm, losses, volumePanel(cache.volume));
+  container.append(lower);
+  return 'Cache refreshed. RAM in use ' + bytes(memory.used_bytes) + '. Disk tracked ' + bytes(cache.tracked_bytes) + '.';
+}

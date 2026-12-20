@@ -1,0 +1,134 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { view, usenetSnapshot, historySnapshot, trend, loadUsenet } from '../web/usenet.mjs';
+
+const catalog = { usage_known: false, used_bytes: null, limit_bytes: 4096,
+  releases: 1, locked: 1, invalid: 0, unloaded: 2, remnants: 0 };
+const window_cache = { enabled: true, ready: true, used_bytes: 0, limit_bytes: 32768,
+  hits: 9, misses: 2, writes: 5, refusals: 0, evictions: 1, corrupt: 0 };
+const window_warmup = { enabled: true, ready: true, queued: 1, inflight: true, paused: true,
+  enqueued: 9, dropped: 2, completed: 3, skipped: 2, failed: 1, pauses: 1, canceled: 1,
+  fetch_starts: 5, estimated_bytes: 2048, fetched_bytes: 1900 };
+const usenet = { enabled: true, ready: true, degraded: true, connections: 8,
+  catalog, window_cache, window_warmup };
+const today = '2027-01-02';
+const row = { day: today, app: 'sonarr', protocol: 'usenet', counts: {
+  rejected: 2, held: 1, admission_failed: 3, client_failed_jobs: 1, client_failed_rows: 5,
+  client_mixed_jobs: 6, staged: 4,
+} };
+const history = { status: 'ok', today, rows: [
+  row, { ...row, app: 'radarr', counts: { rejected: 1 } },
+  { ...row, protocol: 'torrent', counts: { client_failed_jobs: 12, failed: 3 } },
+  { ...row, day: '2026-12-27' }, { ...row, day: '2026-12-26' }, { ...row, day: '2026-12-04' },
+] };
+
+test('the Usenet monitor keeps degraded readiness, unknown usage and known zero distinct', () => {
+  assert.deepEqual([view.id,view.title,view.group,view.icon], ['usenet','Usenet','Monitor','usenet']);
+  const data = usenetSnapshot({ usenet: { ...usenet, reason: 'private', catalog: { ...catalog, id: 'private' } } });
+  assert.deepEqual(data, usenet);
+  const local = { ...usenet, enabled: false, ready: false, connections: 0, degraded: false,
+    window_cache: { ...window_cache, enabled: false, ready: false, used_bytes: null },
+    window_warmup: { ...window_warmup, enabled: false, ready: false } };
+  assert.deepEqual(usenetSnapshot({ usenet: local }), local);
+  assert.match(usenetSnapshot({}).error, /version/i);
+});
+
+test('bad fields never become measurements', () => {
+  for (const bad of [null, { ...usenet, connections: -1 }, { ...usenet, ready: 'true' },
+    { ...usenet, catalog: { ...catalog, used_bytes: 0 } },
+    { ...usenet, window_cache: { ...window_cache, used_bytes: null } },
+    { ...usenet, window_warmup: { ...window_warmup, queued: 1.1 } },
+    { ...usenet, window_warmup: { ...window_warmup, paused: 1 } }]) {
+    assert.match(usenetSnapshot({ usenet: bad }).error, /invalid/i);
+  }
+});
+
+test('UTC calendar windows combine both apps and exclude torrent and mixed outcomes', () => {
+  const snapshot = historySnapshot({ jobs: [{ title: 'private' }], history });
+  const result = trend(snapshot, 1);
+  assert.equal(result.days.length, 1);
+  assert.deepEqual(result.totals, { rejected: 3n, held: 1n, admission_failed: 3n,
+    client_failed_jobs: 1n, client_failed_rows: 5n });
+  const week = trend(snapshot, 7);
+  assert.equal(week.days[0].day, '2026-12-27');
+  assert.equal(week.days.at(-1).day, today);
+  assert.equal(week.totals.rejected, 5n);
+  assert.equal(week.days[1].counts.held, 0n);
+  const month = trend(snapshot, 30);
+  assert.equal(month.days[0].day, '2026-12-04');
+  assert.equal(month.totals.rejected, 9n);
+  assert.equal(trend(snapshot, 31), undefined);
+});
+
+test('leap day and large totals remain exact', () => {
+  const large = { ...row, day: '2028-02-29', counts: { held: Number.MAX_SAFE_INTEGER } };
+  const data = historySnapshot({ history: { ...history, today: '2028-03-01',
+    rows: [large, { ...large, app: 'radarr' }] } });
+  const result = trend(data, 7);
+  assert.equal(result.days.at(-2).day, large.day);
+  assert.equal(result.totals.held, 18014398509481982n);
+});
+
+test('only healthy empty history means no observations', () => {
+  assert.equal(trend(historySnapshot({ history: { ...history, rows: [] } }), 7).totals.held, 0n);
+  for (const bad of [undefined, null, { ...history, status: 'busy', rows: [] },
+    { ...history, status: 'degraded', rows: [] }, { ...history, status: 'private' },
+    { ...history, today: '2027-02-29' }, { ...history, rows: [row,row] },
+    { ...history, rows: Array(121).fill(row) }]) {
+    const result = historySnapshot({ history: bad });
+    assert.ok(result.error);
+    assert.doesNotMatch(result.error, /private/);
+  }
+  for (const patch of [{ counts: { rejected: -1 } }, { counts: { held: 0 } },
+    { counts: { held: 2 ** 53 } }, { day: '2026-12-03' }, { day: '2027-01-03' },
+    { day: '2026-12-32' }, { app: 'private' }, { protocol: 'private' }, { counts: [] }]) {
+    assert.match(historySnapshot({ history: { ...history, rows: [{ ...row, ...patch }] } }).error, /invalid/i);
+  }
+});
+
+test('one bounded request per source, independent failures and private results', async () => {
+  const calls = [];
+  const c = new AbortController();
+  const result = await loadUsenet(c.signal, async (path, options) => {
+    calls.push(path);
+    assert.equal(options.credentials, 'same-origin');
+    assert.equal(options.mode, 'same-origin');
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.cache, 'no-store');
+    assert.ok(options.signal instanceof AbortSignal);
+    return path === '/api/core' ? Response.json({ usenet }) : new Response('private', { status: 404 });
+  });
+  assert.deepEqual(calls, ['/api/core','/api/bridge']);
+  assert.deepEqual(result.core, usenet);
+  assert.match(result.bridge.error, /configure/i);
+  for (const [response, pattern] of [
+    [new Response('private', { status: 401 }), /sign in/i],
+    [new Response('private', { status: 403 }), /access denied/i],
+    [new Response('private', { status: 502 }), /unavailable/i],
+    [new Response('private'), /invalid/i], [new Error('private'), /unavailable/i],
+    [new DOMException('private','TimeoutError'), /timed out/i],
+  ]) {
+    const data = await loadUsenet(c.signal, async path => {
+      if (path === '/api/bridge') return Response.json({ history });
+      if (response instanceof Error) throw response;
+      return response;
+    });
+    assert.match(data.core.error, pattern);
+    assert.doesNotMatch(data.core.error, /private/);
+    assert.equal(trend(data.bridge, 1).totals.held, 1n);
+  }
+});
+
+test('cancellation discards delayed results and skips new requests', async () => {
+  const c = new AbortController();
+  let calls = 0;
+  const request = async path => {
+    calls++;
+    await Promise.resolve();
+    c.abort();
+    return Response.json(path === '/api/core' ? { usenet } : { history });
+  };
+  assert.equal(await loadUsenet(c.signal, request), undefined);
+  assert.equal(await loadUsenet(c.signal, request), undefined);
+  assert.equal(calls, 2);
+});

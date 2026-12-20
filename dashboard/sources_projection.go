@@ -1,0 +1,239 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode/utf8"
+)
+
+var (
+	releaseVersion = regexp.MustCompile(`^[0-9]{4}\.(?:[1-9]|1[0-2])\.[0-9]{1,10}$`)
+	devBuild       = regexp.MustCompile(`^dev-[a-f0-9]{40}$`)
+	titleChars     = regexp.MustCompile(`^[\pL\pN ()+\[\]'’-]+$`)
+	privateTitle   = regexp.MustCompile(
+		`(?i)[a-z0-9]{24}|[a-f0-9]{16}|\b[a-f0-9]{8,}\b|\d{9}|\d{1,3}(?:[ -]+\d{1,3}){3}|` +
+			`\b(?:https?|udp|magnet|tracker|announce|password|passkey|secret|token|api[ -]*key|bearer|` +
+			`tmdb|imdb|tvdb|tt[0-9]{7,})\b`)
+	// Core disallows even embedded hash fragments. Bridge permits multi-episode tags.
+	privateSession = regexp.MustCompile(`[^\pL0-9 ()+'’-]|(?i)[a-f0-9]{8}`)
+)
+
+func safeTitle(title string, secrets []string) string {
+	const hidden = "Hidden title"
+	if len(title) > 160 || strings.TrimSpace(title) == "" || !titleChars.MatchString(title) || privateTitle.MatchString(title) {
+		return hidden
+	}
+	for _, secret := range secrets {
+		if strings.Contains(title, secret) {
+			return hidden
+		}
+	}
+	return title
+}
+
+// Decode exact keys once per object. A duplicate cannot replace a required
+// field. Unknown fields are left out of the separately constructed output.
+type fields map[string]json.RawMessage
+type output map[string]any
+
+func object(raw json.RawMessage) fields {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
+		return nil
+	}
+	out := fields{}
+	for dec.More() {
+		key, err := dec.Token()
+		name, ok := key.(string)
+		var value json.RawMessage
+		if err != nil || !ok || out[name] != nil || dec.Decode(&value) != nil {
+			return nil
+		}
+		out[name] = value
+	}
+	return out
+}
+
+func read[T any](raw json.RawMessage) (T, bool) {
+	var value T
+	ok := len(raw) != 0 && string(raw) != "null" && json.Unmarshal(raw, &value) == nil
+	return value, ok
+}
+
+func (in fields) counts(out output, keys string, nullable bool) bool {
+	for _, key := range strings.Fields(keys) {
+		if nullable && string(in[key]) == "null" {
+			out[key] = nil
+			continue
+		}
+		n, ok := read[int64](in[key])
+		if !ok || n < 0 || n > 1<<53-1 {
+			return false
+		}
+		out[key] = n
+	}
+	return true
+}
+
+func project(raw []byte, bridge bool, secrets []string) ([]byte, bool) {
+	if !utf8.Valid(raw) || !json.Valid(raw) {
+		return nil, false
+	}
+	in := object(raw)
+	version, ok := read[string](in["version"])
+	if !ok {
+		return nil, false
+	}
+	if !bridge && devBuild.MatchString(version) {
+		version = "dev"
+	}
+	out := output{"version": version}
+	if bridge {
+		if !releaseVersion.MatchString(version) || !bridgeFields(in, out, secrets) {
+			return nil, false
+		}
+	} else {
+		if version != "dev" && !releaseVersion.MatchString(strings.TrimPrefix(version, "v")) {
+			return nil, false
+		}
+		if !coreFields(in, out, secrets) {
+			return nil, false
+		}
+	}
+	body, err := json.Marshal(out)
+	return body, err == nil
+}
+
+func coreFields(in fields, out output, secrets []string) bool {
+	memory := output{}
+	if !in.counts(out, "uptime_seconds open_sessions", false) ||
+		!object(in["memory"]).counts(memory, "used_bytes active_bytes budget_bytes entries", false) {
+		return false
+	}
+	out["memory"] = memory
+	out["swarm"] = nil
+	if string(in["swarm"]) != "null" {
+		swarm := object(in["swarm"])
+		data := output{}
+		if !swarm.counts(data, "active peers rate_bps age_seconds", false) || !swarm.counts(data, "seeders", true) {
+			return false
+		}
+		out["swarm"] = data
+	}
+	if cache := cacheProjection(object(in["cache"])); cache != nil {
+		out["cache"] = cache
+	}
+	if usenet := usenetProjection(object(in["usenet"])); usenet != nil {
+		out["usenet"] = usenet
+	}
+	if in["sessions"] == nil && in["sessions_visible"] == nil {
+		return true
+	}
+	visible, ok := read[bool](in["sessions_visible"])
+	rows, valid := read[[]json.RawMessage](in["sessions"])
+	if !ok || !valid || len(rows) > 64 || int64(len(rows)) > out["open_sessions"].(int64) || (!visible && len(rows) > 0) {
+		return false
+	}
+	sessions := make([]output, len(rows))
+	for i, raw := range rows {
+		row := object(raw)
+		title, hasTitle := read[string](row["title"])
+		source, _ := read[string](row["source"])
+		confirmed, hasConfirmed := read[bool](row["confirmed"])
+		if privateSession.MatchString(title) {
+			title = "Hidden title"
+		}
+		data := output{"title": safeTitle(title, secrets), "source": source, "confirmed": confirmed}
+		if !hasTitle || !hasConfirmed || !oneOf(source, "torrent", "usenet", "unknown") ||
+			!row.counts(data, "size_bytes bytes_served reads failed_reads stalls stalls_after_seek max_stall_ms session_age_seconds", false) ||
+			!row.counts(data, "first_byte_ms ahead_bytes player_offset frontier_offset last_read_offset peers seeders rate_bps", true) {
+			return false
+		}
+		sessions[i] = data
+	}
+	out["sessions_visible"], out["sessions"] = visible, sessions
+	return true
+}
+
+func oneOf(value string, choices ...string) bool { return slices.Contains(choices, value) }
+
+func bridgeFields(in fields, out output, secrets []string) bool {
+	truncated, ok := read[bool](in["truncated"])
+	rows, valid := read[[]json.RawMessage](in["jobs"])
+	if !ok || !valid || !in.counts(out, "total_jobs", false) {
+		return false
+	}
+	total := out["total_jobs"].(int64)
+	if truncated != (total > 200) || int64(len(rows)) != min(total, 200) {
+		return false
+	}
+	jobs := make([]map[string]string, len(rows))
+	for i, raw := range rows {
+		row := object(raw)
+		job := map[string]string{}
+		for _, key := range []string{"app", "protocol", "title", "stage", "outcome", "reason", "detail"} {
+			value, ok := read[string](row[key])
+			if !ok {
+				return false
+			}
+			job[key] = value
+		}
+		if !validJob(job) {
+			return false
+		}
+		job["title"] = safeTitle(job["title"], secrets)
+		jobs[i] = job
+	}
+	out["jobs"], out["truncated"] = jobs, truncated
+	if history := historyProjection(object(in["history"])); history != nil {
+		out["history"] = history
+	}
+	return true
+}
+
+func validJob(job map[string]string) bool {
+	stage, reason, detail := job["stage"], job["reason"], job["detail"]
+	if !oneOf(job["app"], "sonarr", "radarr") || !oneOf(job["protocol"], "torrent", "usenet") {
+		return false
+	}
+	if stage != "staged" && job["outcome"] != "unknown" {
+		return false
+	}
+	if stage == "failed" && job["protocol"] == "usenet" && reason == "rejected" {
+		return validDetail(detail)
+	}
+	if detail != "" {
+		return false
+	}
+	switch stage {
+	case "in_progress":
+		return reason == "none"
+	case "staged":
+		return reason == "none" && oneOf(job["outcome"], "imported", "failed", "mixed", "partial", "unknown", "unavailable")
+	case "on_hold":
+		return job["protocol"] == "usenet" && oneOf(reason, "temporary", "interrupted", "unknown")
+	case "failed", "unknown":
+		return reason == "unknown"
+	default:
+		return false
+	}
+}
+
+// Keep paired details aligned with Bridge's NZB_REJECTIONS and NZB_DETAILS.
+func validDetail(detail string) bool {
+	switch detail {
+	case "", "nzb_body_unreadable", "nzb_invalid", "nzb_segment_gap", "manifest_layout", "nzb_too_large",
+		"nzb_subject_unsupported", "nzb_no_supported_video", "nzb_password_layout", "nzb_mixed_layout",
+		"nzb_archive_volumes", "boundary_geometry", "boundary_video_signature", "plaintext_video_unverified",
+		"archive_header", "archive_member", "archive_compression", "archive_span", "archive_tail",
+		"archive_encryption", "archive_password_unavailable", "archive_password_unverified", "archive_kdf_limit",
+		"article_missing", "archive_header.signature", "archive_header.truncated", "archive_header.checksum",
+		"archive_header.unsupported_flags", "archive_header.volume_mismatch", "nzb_no_supported_video.samples_only",
+		"nzb_no_supported_video.sidecars_only", "nzb_no_supported_video.unknown_suffix", "nzb_no_supported_video.opaque_or_ambiguous":
+		return true
+	}
+	return false
+}

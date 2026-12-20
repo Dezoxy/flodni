@@ -1,0 +1,97 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { view, historyData, series, readHistory, groups } from '../web/trends.mjs';
+
+const today = '2028-03-01';
+const row = { day: today, app: 'sonarr', protocol: 'usenet', counts: {
+  jobs: 5, retries: 1, staged: 4, client_imported_jobs: 1, client_imported_rows: 12,
+  client_unknown_jobs: 2, client_overflow_jobs: 1, client_unavailable_jobs: 1,
+} };
+const history = { status: 'ok', today, rows: [
+  row, { ...row, app: 'radarr', counts: { jobs: 7 } },
+  { ...row, protocol: 'torrent', day: '2028-02-29', counts: { jobs: 9, failed: 1 } },
+  { ...row, day: '2028-02-24', counts: { jobs: 10 } },
+  { ...row, day: '2028-02-23', counts: { jobs: 20 } },
+  { ...row, day: '2028-02-01', counts: { jobs: 30 } },
+] };
+const data = historyData({ history });
+
+test('Monitor navigation and independent metrics', () => {
+  assert.deepEqual([view.id, view.group, view.title], ['trends', 'Monitor', 'Import trends']);
+  assert.ok(groups.Jobs.client_imported_jobs);
+  assert.ok(groups.Rows.client_imported_rows);
+  assert.ok(groups.Stages.staged);
+  for (const [key, total] of Object.entries({ jobs: 12, retries: 1, staged: 4,
+    client_imported_jobs: 1, client_imported_rows: 12, client_unknown_jobs: 2,
+    client_unavailable_jobs: 1, client_overflow_jobs: 1 })) {
+    assert.equal(series(data, 1, key).total, BigInt(total));
+  }
+});
+
+test('one, seven and thirty UTC days include today and handle leap days', () => {
+  const week = series(data, 7, 'jobs');
+  assert.equal(week.days[0].day, '2028-02-24');
+  assert.equal(week.days.at(-1).day, today);
+  assert.equal(week.days.at(-2).count, 9n);
+  assert.equal(week.days[1].count, null);
+  assert.equal(week.total, 31n);
+  assert.equal(series(data, 30, 'jobs').total, 81n);
+  assert.equal(series(data, 1, 'jobs', 'sonarr-usenet').total, 5n);
+  assert.equal(series(data, 7, 'jobs', 'sonarr-torrent').total, 9n);
+  assert.equal(series(data, 1, 'jobs', 'radarr-torrent').total, null);
+  assert.equal(series(data, 1, 'client_failed_rows').total, null);
+  assert.equal(series(historyData({ history: { ...history, rows: [] } }), 30, 'jobs').total, null);
+});
+
+test('large combined totals preserve exact observations', () => {
+  const rows = history.rows.slice(0, 2).map(r => ({ ...r, counts: { jobs: Number.MAX_SAFE_INTEGER } }));
+  assert.equal(series(historyData({ history: { ...history, rows } }), 1, 'jobs').total, 18014398509481982n);
+});
+
+test('reject bad source, date, duplicate and unsupported counts without exposing payload', () => {
+  for (const invalid of [
+    { ...history, today: '2028-02-30' }, { ...history, rows: [row, row] },
+    { ...history, rows: Array(121).fill(row) }, { ...history, rows: null },
+    ...[{ app: 'private' }, { protocol: 'private' }, { day: '2028-01-31' }, { day: '2028-03-02' },
+      { day: '2028-02-30' }, { counts: { jobs: 0 } }, { counts: { jobs: -1 } },
+      { counts: { jobs: Number.MAX_SAFE_INTEGER + 1 } }, { counts: { failed: 1 } },
+      { protocol: 'torrent', counts: { held: 1 } }, { counts: { private: 1 } },
+    ].map(fields => ({ ...history, rows: [{ ...row, ...fields }] })),
+  ]) {
+    const result = historyData({ history: invalid });
+    assert.match(result.error, /Invalid/);
+    assert.doesNotMatch(JSON.stringify(result), /private/);
+  }
+  const clean = historyData({ jobs: ['private'], history: { ...history, error: 'private',
+    rows: [{ ...row, title: 'private' }] } });
+  assert.equal(clean.error, undefined);
+  assert.doesNotMatch(JSON.stringify([clean, ...clean.rows]), /private/);
+});
+
+test('absent, busy and degraded snapshots remain distinct from readable empty history', () => {
+  assert.match(historyData({ jobs: [] }).error, /not available/);
+  for (const status of ['busy', 'degraded']) {
+    assert.match(historyData({ history: { status, today, rows: [] } }).error, new RegExp(status));
+  }
+  assert.equal(historyData({ history: { status: 'ok', today, rows: [] } }).error, undefined);
+});
+
+test('same-origin request honors cancellation and keeps errors private', async () => {
+  const controller = new AbortController();
+  const result = await readHistory(controller.signal, async (path, opts) => {
+    assert.equal(path, '/api/bridge');
+    assert.equal(opts.redirect, 'error');
+    assert.equal(opts.mode, 'same-origin');
+    assert.equal(opts.cache, 'no-store');
+    return Response.json({ history });
+  });
+  assert.deepEqual(result, data);
+  for (const [status, message] of [[404, /disabled/], [502, /unavailable/], [401, /Sign in/]]) {
+    const failure = await readHistory(controller.signal, async () => new Response('private', { status }));
+    assert.match(failure.error, message);
+    assert.doesNotMatch(failure.error, /private/);
+  }
+  controller.abort();
+  const cancelled = await readHistory(controller.signal, () => assert.fail('Cancelled view requested data'));
+  assert.equal(cancelled, null);
+});

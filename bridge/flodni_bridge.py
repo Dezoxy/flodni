@@ -3281,6 +3281,62 @@ def dashboard_job(job, torrent, rejection, history, credentials):
     }
 
 
+DASHBOARD_EVENTS = SUBMISSIONS | CLIENT_EVENTS | {"failed", "held", "rejected"}
+DASHBOARD_SOURCES = {
+    "sonarr-cloud": ("sonarr", "torrent"),
+    "radarr-cloud": ("radarr", "torrent"),
+    "sonarr-usenet": ("sonarr", "usenet"),
+    "radarr-usenet": ("radarr", "usenet"),
+}
+
+
+def dashboard_history(counts):
+    """Copy only recorded events, without taking a job lock or flushing counters."""
+    if not counts.lock.acquire(timeout=0.1):
+        return {"status": "busy", "today": stats_day().isoformat(), "rows": []}
+    try:
+        today = stats_day()
+        degraded = {"status": "degraded", "today": today.isoformat(), "rows": []}
+        if (
+            counts.degraded
+            or not isinstance(counts.days, dict)
+            or len(counts.days) > 30
+        ):
+            return degraded
+        try:
+            days = retained_days(counts.days, today)
+        except (TypeError, ValueError):
+            return degraded
+        rows = []
+        for day in sorted(days, reverse=True):
+            groups = days[day]
+            if not isinstance(groups, dict) or not groups:
+                return degraded
+            for category, totals in groups.items():
+                if not valid_counts(category, totals):
+                    return degraded
+                selected = {k: n for k, n in totals.items() if k in DASHBOARD_EVENTS}
+                if not selected:
+                    continue
+                # JSON integers must survive a browser's Number conversion.
+                if category not in DASHBOARD_SOURCES or any(
+                    n > (1 << 53) - 1 for n in selected.values()
+                ):
+                    return degraded
+                app, protocol = DASHBOARD_SOURCES[category]
+                rows.append(
+                    {
+                        "day": day,
+                        "app": app,
+                        "protocol": protocol,
+                        "counts": selected,
+                    }
+                )
+        return {"status": "ok", "today": today.isoformat(), "rows": rows}
+    finally:
+        counts.lock.release()
+
+
 def dashboard_snapshot(server, history):
     """Bound work under each lock. Reserve half the result for each busy journal."""
     total = 0
@@ -3376,7 +3432,12 @@ class StatusHandler(BaseHTTPRequestHandler):
                 snapshot = dashboard_snapshot(self.server, history)
                 if snapshot is None:
                     return self.reply(503, "Status unavailable")
-                return self.reply(200, json.dumps(snapshot), dashboard=True)
+                counts = Bridge.counts
+                if counts is not None:
+                    snapshot["history"] = dashboard_history(counts)
+                return self.reply(
+                    200, json.dumps(snapshot, ensure_ascii=False), dashboard=True
+                )
             groups = status_snapshot(self.server.store, self.server.usenet, history)
             if groups is None:
                 return self.reply(503, "Status unavailable")
