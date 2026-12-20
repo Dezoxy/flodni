@@ -3,19 +3,102 @@ const { chromium, webkit } = require('playwright-core');
 const { withDashboard } = require('./server.cjs');
 
 const routes = {
+  overview: { api: ['core'], selector: '.ov-session', evidence: '2 open · 1 confirmed' },
   'live-network': { api: ['core'], selector: '.net-panel', evidence: 'Peers 40' },
-  imports: { api: ['bridge'], selector: '.import-list', evidence: 'Winter Atlas' },
-  'service-health': { api: ['version', 'core', 'bridge'], selector: '.checks', evidence: '2026.12.1' },
+  playback: { api: ['core'], selector: '.pb-session', evidence: 'Winter Atlas', check: playback },
+  cache: { api: ['core'], selector: '.ca-main', evidence: '172.0 GiB', check: cache },
+  usenet: { api: ['core', 'bridge'], selector: '.un-local', evidence: 'Connection limit · 8', check: usenet },
+  trends: { api: ['bridge'], selector: '.tr-total', evidence: 'New jobs', check: trends },
+  'movies-tv': { api: ['movies'], selector: '.mv-card', evidence: 'Paper Moons', check: library },
+  imports: { api: ['bridge'], selector: '.import-list', evidence: 'Winter Atlas', check: navigation },
+  'service-health': { api: ['version', 'core', 'bridge'], selector: '.checks', evidence: '2026.12.1', check: recovery },
 };
 const shell = ['/', '/app.mjs', '/style.css'];
 const assets = id => id === 'service-health' ? [] : ['/' + id + '.css', '/' + id + '.mjs'];
-const paths = [...shell, ...Object.keys(routes).flatMap(assets), '/api/version', '/api/core', '/api/bridge'];
+const paths = [...shell, ...Object.keys(routes).flatMap(assets),
+  '/api/version', '/api/core', '/api/bridge', '/api/movies', '/api/tv'];
 
 async function loaded(page, id) {
   const { selector, evidence } = routes[id];
   await page.waitForSelector('main[aria-busy=false] ' + selector);
   assert.ok((await page.locator('main').textContent()).includes(evidence), 'missing data for ' + id);
   assert.equal(await page.locator('#views a[aria-current=page]').getAttribute('href'), '#' + id);
+}
+
+const click = (page, name) => page.getByRole('button', { name, exact: true }).click();
+
+async function metric(page, label, expected) {
+  const pair = page.locator('dl > div').filter({ has: page.getByText(label, { exact: true }) });
+  const value = pair.locator('dd');
+  assert.ok(await value.isVisible(), 'hidden metric ' + label);
+  assert.equal(await value.innerText(), expected);
+}
+
+async function playback(page) {
+  await click(page, 'Confirmed');
+  await metric(page, 'Stalls', '4');
+  await metric(page, 'After seek', '1');
+  await metric(page, 'Pump position', '2.0 GiB');
+  await metric(page, 'Piece frontier', '3.0 GiB');
+  assert.equal(await page.locator('circle.pb-offset-1').getAttribute('cx'), '25%');
+  await click(page, 'Unconfirmed');
+  await metric(page, 'Stalls', '0');
+  await metric(page, 'First byte', '—');
+  await metric(page, 'Pump position', '—');
+  assert.equal(await page.locator('.pb-scale').count(), 0);
+  assert.equal(await page.locator('.pb-name h3').innerText(), 'Hidden title');
+}
+
+async function cache(page) {
+  await metric(page, 'Warm heads', '815');
+  await metric(page, 'Warm tails', '743');
+  await metric(page, 'Volume use', 'Unobserved');
+}
+
+async function usenet(page) {
+  await metric(page, 'Releases', '76');
+  const rejected = page.locator('.un-measures [value=rejected] strong');
+  assert.equal(await rejected.innerText(), '5');
+  await click(page, 'Today');
+  assert.equal(await rejected.innerText(), '2');
+}
+
+async function trends(page) {
+  const total = page.locator('.tr-total strong');
+  assert.equal(await total.innerText(), '17');
+  await click(page, '30 days');
+  assert.equal(await total.innerText(), '28');
+  await click(page, 'Today');
+  assert.equal(await total.innerText(), '12');
+  await page.getByRole('button', { name: /Sonarr · Usenet/ }).click();
+  assert.equal(await total.innerText(), '5');
+  await click(page, 'Rows');
+  await page.getByLabel('Recorded event').selectOption('client_failed_rows');
+  assert.equal(await total.innerText(), '6');
+  await page.getByRole('button', { name: /Radarr · Usenet/ }).click();
+  assert.ok(await total.isVisible());
+  assert.equal(await total.innerText(), '—');
+}
+
+async function library(page, lab) {
+  const titles = page.locator('.mv-card h3');
+  assert.equal(await titles.count(), 24);
+  await click(page, 'Next page');
+  assert.deepEqual(await titles.allTextContents(), ['Hidden title']);
+  await page.getByRole('searchbox', { name: 'Search titles or episodes' }).fill('Paper');
+  assert.deepEqual(await titles.allTextContents(), ['Paper Moons 2025']);
+  lab.expect([]);
+  await click(page, 'TV');
+  await page.locator('.mv-tag').first().waitFor();
+  lab.expect(['tv']);
+  assert.equal(await titles.count(), 2);
+  await page.getByLabel('Warm policy').selectOption('cold');
+  assert.deepEqual(await titles.allTextContents(), ['Winter Atlas S01E02']);
+  lab.expect([]);
+  await click(page, 'Movies');
+  await loaded(page, 'movies-tv');
+  assert.equal(await titles.count(), 24);
+  lab.expect(['movies']);
 }
 
 async function navigation(page, lab) {
@@ -93,7 +176,7 @@ async function visit(browser, lab, id) {
       errors.push('browser console error');
     });
 
-    await page.goto(lab.origin + '/#' + id);
+    await page.goto(lab.origin + (id === 'overview' ? '/' : '/#' + id));
     await loaded(page, id);
     lab.expect(routes[id].api, [...shell, ...assets(id)]);
     assert.ok(lab.safe(await page.content()), 'private DOM marker');
@@ -108,8 +191,8 @@ async function visit(browser, lab, id) {
     await page.getByText('Light', { exact: true }).click();
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
     lab.expect([]);
-    if (id === 'imports') await navigation(page, lab);
-    if (id === 'service-health') await recovery(page, lab);
+    await routes[id].check?.(page, lab);
+    lab.expect([]);
     assert.ok(lab.safe(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))));
   } finally {
     await context.close();

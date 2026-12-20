@@ -1,10 +1,11 @@
 # Core overview
 
-**Implemented as a standalone view.** The
-[Overview module](../../dashboard/web/overview.mjs) and its
-[stylesheet](../../dashboard/web/overview.css) need registration in the
-Dashboard shell. The view links to Live network, Playback and Service
-health when they appear in navigation.
+**Implemented in source.** [Dashboard](interface.md) opens Overview at
+`/` or `/#overview`. The [module](../../dashboard/web/overview.mjs) and
+[stylesheet](../../dashboard/web/overview.css) load on demand. Follow
+[Live network](live-network.md) for traffic, [Playback](playback.md) for
+open sessions or [Service health](interface.md#reading-a-failed-check)
+to check each configured service.
 
 Overview requests the [Core summary](core.md) through `GET /api/core` on
 entry, on manual refresh and every 15 seconds while visible. Changing

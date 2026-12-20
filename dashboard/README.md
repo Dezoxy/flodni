@@ -92,6 +92,7 @@ token. The other source remains available independently.
 | `GET /healthz` | No login | `200` with `ok` and a newline, for process liveness only |
 | `GET /` | Viewer | Read-only Dashboard shell |
 | `GET /style.css`, `GET /app.mjs` | Viewer | Shared stylesheet and module |
+| `GET /overview.css`, `GET /overview.mjs` | Viewer | Overview assets |
 | `GET /live-network.css`, `GET /live-network.mjs` | Viewer | Live network assets |
 | `GET /playback.css`, `GET /playback.mjs` | Viewer | Playback assets |
 | `GET /cache.css`, `GET /cache.mjs` | Viewer | Cache assets |
@@ -106,10 +107,11 @@ token. The other source remains available independently.
 | `GET /api/tv` | Viewer | Episode stubs from Core `GET /api/library/list?type=tv` |
 
 The [shell](../docs/dashboard/interface.md) loads view assets on demand.
-Opening `/` selects Live network. Only Live network and Playback poll
-Core every 15 seconds while visible. Navigation fragments stay in the
-browser. Serve all asset paths through the same authenticated HTTPS
-origin. There is no fallback page for unrecognized paths.
+Opening `/` selects [Overview](../docs/dashboard/overview.md). Overview,
+Live network and Playback poll Core every 15 seconds while visible.
+Navigation fragments stay in the browser. Serve all asset paths through
+the same authenticated HTTPS origin. There is no fallback page for
+unrecognized paths.
 
 The [projection](sources_projection.go) emits only known fields. Unknown
 swarm samples and seeder counts stay null. Core development builds report

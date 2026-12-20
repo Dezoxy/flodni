@@ -9,11 +9,26 @@ No live sources, operator files or deployment permissions are needed.
 
 ## Coverage
 
-Each test starts in a fresh browser context with an explicit URL fragment.
-Other registered views may coexist. The suite checks which assets and API
-responses load and how many requests reach each source.
+Each view starts in a fresh browser context. The suite checks the exact
+assets, API calls and upstream requests for each view. Filters, paging,
+theme changes and date selections must use the loaded data.
 
+- `/` opens Overview by default. It counts open and confirmed sessions
+  from a single Core request.
 - `#live-network` shows Core peer counts.
+- `#playback` filters confirmed and unconfirmed sessions. It checks stall
+  and seek counts, pump position and frontier. Missing offsets have no
+  position marker. A measured zero remains visible.
+- `#cache` shows separate head and tail counts, tracked bytes and an
+  unobserved volume size.
+- `#usenet` combines Core catalog counts and connection limits with Bridge
+  rejection totals for today and seven UTC days.
+- `#trends` compares one, seven and thirty UTC days. It selects a source
+  and a row counter and checks that missing observations show a dash.
+- `#movies-tv` pages through 25 movies, searches by title, switches to TV,
+  filters episodes by warm policy and switches back. Each switch loads
+  only the selected Core list. Private paths and hash fragments stay out
+  of viewer responses.
 - `#imports` shows Bridge jobs and hides an unsafe title. Local search and
   reset leave both sources idle. Keyboard search and the mobile drawer
   navigate between views.
