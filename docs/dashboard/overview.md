@@ -14,8 +14,12 @@ returned a valid summary. It says nothing about a particular media file.
 - **Download speed** converts useful torrent bytes per second to decimal
   bits per second. The chart keeps up to five minutes of rate observations
   in this tab. Reloading clears them. The first sample appears as a dot.
-  Missing observations leave gaps. A sample older than 45 seconds clears
-  the current rate and torrent counts. A dash means unavailable.
+  The chart identifies samples by subtracting the reported sample age
+  from Core uptime, allowing one second for rounding. A slower response
+  cannot create another point. Missing observations and a drop in uptime
+  break the line. An age over 45 seconds, including the time spent waiting
+  for the response, clears the current rate and torrent counts. A dash
+  means unavailable.
 - **Torrents** counts open torrents and their peer connections. A peer can
   appear on multiple torrents. Core can report an unknown seeder total.
 - **RAM buffer** shows cached payload against the budget. The dark segment

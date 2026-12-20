@@ -44,28 +44,38 @@ export function summary(core, elapsed = 0) {
     if (![active, peers, rate, age_seconds].every(count) || !optional(seeders)) return null;
     const age = age_seconds + elapsed;
     stale = age > 45;
-    if (!stale) swarm = { active, peers, seeders, rate, age };
+    if (!stale) swarm = { active, peers, seeders, rate, age, sampledAt: core.uptime_seconds - age_seconds };
   }
   return { version: core.version, uptime: core.uptime_seconds, used, active, budget, entries,
     total: core.open_sessions, rows, swarm, stale };
 }
 
-// Only numerical observations survive a view change. A repeated sampler
-// timestamp (whole seconds, with polling jitter) must not extend a line.
+// Core reports both clocks in whole seconds. A single observation can
+// round to adjacent uptime seconds. Request delay affects only its position
+// and expiry, never its identity.
 export function timeline() {
-  let runs = [], gap = false;
-  return (time, swarm) => {
+  let runs = [], gap = false, lastUptime, lastSample;
+  return (time, swarm, uptime) => {
     runs = runs.map(run => run.filter(p => p.at >= time - 300 && p.at <= time)).filter(run => run.length);
-    if (!swarm) gap = true;
-    else {
-      const at = time - swarm.age;
-      const previous = runs.at(-1)?.at(-1);
-      if (!previous || at - previous.at > 1) {
-        if (gap || !previous || at - previous.at > 22) runs.push([]);
-        runs.at(-1).push({ at, rate: swarm.rate });
-        gap = false;
+    if (uptime !== undefined) {
+      if (uptime < lastUptime) {
+        gap = true;
+        lastSample = undefined;
       }
+      lastUptime = uptime;
     }
+    if (!swarm) {
+      gap = true;
+      return runs;
+    }
+    const at = time - swarm.age;
+    const previous = runs.at(-1)?.at(-1);
+    const interval = lastSample === undefined ? Infinity : swarm.sampledAt - lastSample;
+    if (previous && (interval <= 1 || at <= previous.at)) return runs;
+    if (gap || !previous || interval > 22 || at - previous.at > 22) runs.push([]);
+    runs.at(-1).push({ at, rate: swarm.rate });
+    lastSample = swarm.sampledAt;
+    gap = false;
     return runs;
   };
 }
@@ -209,7 +219,7 @@ function chart(runs, time) {
 
 function download(body, data) {
   const time = now();
-  const runs = record(time, data?.swarm);
+  const runs = record(time, data?.swarm, data?.uptime);
   const headline = el('div', 'ov-speed');
   const [value, unit] = rateLabel(data?.swarm?.rate).split(' ');
   headline.append(el('strong', '', value), el('span', 'muted', unit));

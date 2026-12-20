@@ -43,7 +43,7 @@ test('swarm expires after 45 seconds independently of memory and sessions', () =
 test('five-minute timeline keeps true zeros, removes duplicates and never joins gaps', () => {
   const update = timeline();
   assert.deepEqual(update(0, null), []);
-  const point = (t, age = 0, rate = 0) => update(t, { age, rate });
+  const point = (t, age = 0, rate = 0) => update(t, { age, rate, sampledAt: t - age }, t);
   point(10);
   point(25, 15);
   assert.deepEqual(point(26, 1), [[{ at: 10, rate: 0 }, { at: 25, rate: 0 }]]);
@@ -122,4 +122,36 @@ test('unsafe session labels are hidden without losing the observation', () => {
   for (const name of ['River’s Edge S02E03', "River's Edge (2024)", 'é'.repeat(80)]) {
     assert.equal(titleOf(name), name);
   }
+});
+
+function observe(update, time, uptime_seconds, age_seconds, delay = 0) {
+  const snapshot = summary({ ...core, uptime_seconds, swarm: { ...core.swarm, age_seconds } }, delay);
+  return update(time, snapshot.swarm, snapshot.uptime);
+}
+
+test('varying delivery time and rounding cannot duplicate a Core observation', () => {
+  const update = timeline();
+  observe(update, 104, 104, 6, 4);
+  const once = [[{ at: 94, rate: 13900000 }]];
+  assert.deepEqual(observe(update, 115, 115, 17), once);
+  assert.deepEqual(observe(update, 119, 119, 20), once);
+  assert.deepEqual(observe(update, 122, 122, 25), once);
+  assert.equal(observe(update, 129, 129, 1).length, 2);
+});
+
+test('restart separates samples even at the same sampler second', () => {
+  const update = timeline();
+  observe(update, 100, 6, 5);
+  const restarted = observe(update, 115, 2, 1);
+  assert.equal(restarted.length, 2);
+  assert.equal(restarted[1].length, 1);
+  assert.equal(observe(update, 130, 17, 1)[1].length, 2);
+});
+
+test('a missed Core interval leaves a gap even when request delay masks it', () => {
+  const update = timeline();
+  observe(update, 100, 100, 0);
+  assert.equal(observe(update, 130, 130, 0, 8).length, 2);
+  assert.equal(observe(update, 140, 140, 44, 2).flat().length, 2);
+  assert.equal(observe(update, 145, 145, 0).length, 3);
 });

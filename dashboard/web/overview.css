@@ -30,8 +30,8 @@
 .ov-plot path { vector-effect: non-scaling-stroke; }
 .ov-grid { stroke: var(--line); stroke-width: 1; }
 .ov-fill { fill: currentColor; fill-opacity: .055; stroke: none; }
-.ov-line { stroke-width: 2.3; }
-.ov-point { stroke-width: 8; }
+.ov-line { stroke: currentColor; stroke-width: 2.3; fill: none; }
+.ov-point { stroke: currentColor; stroke-width: 8; stroke-linecap: round; fill: none; }
 .ov-axis, .ov-ticks { display: flex; justify-content: space-between; }
 .ov-axis { flex-direction: column; text-align: right; margin-block: -.5em; }
 .ov-ticks { grid-column: 1; }
