@@ -599,6 +599,7 @@ func Run() {
 	// Off the webhook's path; idle while plex_path_map is empty.
 	go runLinkedWalker(&app.linked, linkedRoots, backgroundStopChan, linkedWalkInterval, linkedWalkDebounce)
 	startSwarmSnapshot(engineSwarmSource, backgroundStopChan, logger)
+	go runDashboardActivity(backgroundStopChan)
 	if net, err := torr.ScrapeNetwork(); err != nil {
 		// Fail closed: with a proxy that cannot be used, a scrape would leave from the real address.
 		logger.Info(fmt.Sprintf("[Scrape] tracker scrape not started: %v", err), "err", err)

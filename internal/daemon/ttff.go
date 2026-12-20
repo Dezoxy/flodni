@@ -144,6 +144,7 @@ const (
 // primary/secondary handles like playbackRegistry).
 type TTFFSession struct {
 	player          dashboardPlayer
+	activity        dashboardActivityHistory
 	path            string
 	size            int64
 	hash            string
@@ -384,6 +385,7 @@ func (s *TTFFSession) recordRead(src ttffSource, d time.Duration, n int, off int
 			s.seekStalls.Add(1)
 		}
 		ms := d.Milliseconds()
+		s.activity.recordStall(nowN, ms, cause == stallCauseSeek)
 		for {
 			cur := s.maxStallMS.Load()
 			if ms <= cur || s.maxStallMS.CompareAndSwap(cur, ms) {

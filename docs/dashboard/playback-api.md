@@ -85,3 +85,6 @@ the event even during continuous reads. The existing session sweep drops
 expired labels from memory even if nobody requests a summary. Labels
 stay out of logs, the state database, general session records and history.
 Core makes no additional Plex requests.
+
+See [session delivery and recent stalls](activity.md) for the optional
+`activity` and `recent_stalls` fields.
