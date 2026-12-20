@@ -79,7 +79,14 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 	if swarm != nil && swarm.AgeSeconds > 45 {
 		sample = nil // keep the aggregate age, withhold stale per-session data
 	}
-	usenetTotal, rows := dashboardUsenetPlayback(visible, dashboardPlayback(views, sample))
+	rows := dashboardPlayback(views, sample)
+	plex := dashboardPlexRows(visible)
+	for i, v := range views {
+		if rows[i].Source == "torrent" {
+			plex.apply(dashboardPlexRow{path: v.Path, hash: v.Hash}, &rows[i])
+		}
+	}
+	usenetTotal, rows := dashboardUsenetPlayback(visible, rows, plex)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(dashboardSummary{
 		dashboardTrafficSummary: processTraffic.snapshot(time.Now()),

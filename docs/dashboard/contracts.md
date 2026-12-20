@@ -51,7 +51,10 @@ tracker URLs, file paths, hashes, job IDs and addresses stay private.
 - [Core](core.md) reports `sessions_visible` and up to 64 individual
   [playback observations](playback-api.md) in `sessions`. Without Core
   authentication the array stays empty. Older summaries may omit both
-  fields. Usenet rows show hidden titles and remain unconfirmed.
+  fields. By default Usenet rows have hidden titles and stay unconfirmed.
+- With [Plex sessions](playback-api.md#optional-plex-sessions) enabled,
+  an exact match adds a `plex` object and confirms the displayed row for
+  either source. A screened Plex title can replace `Hidden title`.
 - With player labels enabled, a confirmed torrent row can include
   `player_label`, a screened Plex player title of up to 64 UTF-8 bytes.
   Missing, malformed and unsafe labels are omitted.
@@ -110,8 +113,9 @@ local placeholders.
 
 [Player labels](playback-api.md) are off by default. Enabling them on Core
 can disclose a person or room to every Core caller with `read` access and
-every connected Dashboard viewer. The labels come from existing webhooks.
-Core stops returning a label 30 minutes after its event. It clears the
+every connected Dashboard viewer. The optional `plex.player_label` shares
+the short lifetime of its Plex sample. Core stops returning a webhook
+label 30 minutes after its event. It clears the
 expired label from RAM at the next session sweep or sooner if a summary
 reads it. Dashboard shows the current sample in Playback and the Readers
 detail of Live network.

@@ -10,9 +10,12 @@ No media reads, device lookups or provider requests are needed.
 
 **Open sessions** counts registry entries, including media scans. Multiple
 handles can share a torrent session. Core marks torrent playback confirmed
-when it receives a matching play event. Each open Usenet handle has its
-own unconfirmed row with a hidden title. An unconfirmed session can still
-be playing. The API does not provide a distinct viewer or device count.
+when it receives a matching play event. By default each open Usenet
+handle has its own unconfirmed row with a hidden title. With optional
+[Plex sessions](playback-api.md#optional-plex-sessions), a fresh match
+can confirm either source on this screen and supply a screened title
+when the original is hidden. An unconfirmed session can still be playing.
+The API does not provide a distinct viewer or device count.
 
 Core returns up to 64 rows. Confirmed and unconfirmed counts apply to
 those rows. The sample can change between checks. Filtering changes the

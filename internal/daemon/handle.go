@@ -80,6 +80,8 @@ type MkvHandle struct {
 	wakeRefused     atomic.Bool  // the engine refused to wake this handle's torrent: every read answers EIO
 	refDropped      atomic.Bool  // this handle's pump reference and open count are dropped (Release or the sweep); an attach clears it
 	released        atomic.Bool  // Release ran: a second call (kernel and orphan sweep) must change nothing
+	openID          uint64       // unique per FUSE open, independent of the longer-lived TTFF session
+	openHash        string       // immutable stub hash, even while a cold read resolves h.hash
 	openedAt        time.Time    // set once at Open; who opened first decides a takeover (mayTakeOverStreamingPrimary)
 	lastRead        atomic.Int64 // UnixNano of the last read, primary or not; read without a lock by activeStreamingPrimary
 	seqRun          atomic.Int32 // consecutive streaming advances, primary or not (feeds streamedOnce)

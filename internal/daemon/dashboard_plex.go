@@ -30,9 +30,11 @@ type dashboardPlexOpen struct {
 	Path     string
 	ID       uint64
 	OpenedAt int64
+	row      dashboardPlexRow
 }
 
 type dashboardPlexPlayback struct {
+	title       string
 	PositionMS  *int64 `json:"position_ms"`
 	DurationMS  *int64 `json:"duration_ms"`
 	State       string `json:"state"`
@@ -218,6 +220,7 @@ func (p *dashboardPlexPoller) poll(ctx context.Context) *dashboardPlexSample {
 					delete(readers, path)
 					continue
 				}
+				playback.title = dashboardPlexTitle(video.Title, cfg.Plex.Token)
 				rows[reader] = playback
 			}
 		}

@@ -3,8 +3,9 @@ package daemon
 import "encoding/json"
 
 // Only the projection survives a poll. Ignore users, addresses, identifiers,
-// media titles, stream keys and session keys entirely.
+// stream keys and session keys entirely.
 type dashboardPlexVideo struct {
+	Title      string
 	ViewOffset *int64
 	Duration   *int64
 	Player     json.RawMessage

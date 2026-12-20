@@ -1000,6 +1000,9 @@ func Run() {
 
 	flog.Printf(logger, fuseMountedFmt, mount)
 	app.startup.markMounted(mount)
+	if app.auth.Mode() != apiauth.ModeOpen || app.jwt != nil {
+		go runDashboardPlex(source, mount, backgroundStopChan)
+	}
 	startSubtitleMigration(gc(), GetStateDir(), source, mount, rootData.subtitleMount != nil, backgroundStopChan, logger)
 	go observeMountBDI(mount)
 

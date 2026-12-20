@@ -94,5 +94,13 @@ rechecks the match and live playback before returning a label.
 Core stores labels only in RAM. It stops returning a label 30 minutes
 after the event even if playback continues. The next session sweep
 clears the expired label from memory unless a summary read clears it
-first. Core makes no extra Plex requests. See the
-[playback contract](playback-api.md) for matching and privacy limits.
+first. Webhook labels alone need no extra Plex requests.
+
+## Optional Plex sessions
+
+Set `FLODNI_DASHBOARD_PLEX_SESSIONS=1` on Core and restart to enable
+[background Plex observations](playback-api.md#optional-plex-sessions).
+Core uses the configured Plex URL and token. Authenticated readers can
+see matched playback details and screened titles for torrent and Usenet
+rows. Player names still require the separate label setting. Remove the
+variable and restart to return to webhook-only operation.

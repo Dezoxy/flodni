@@ -21,6 +21,7 @@ media scan can contribute to either count.
 |---|---|
 | `title` | Display label up to 160 UTF-8 bytes, or `Hidden title`. |
 | `player_label` | Optional screened Plex player title, up to 64 UTF-8 bytes. See [player labels](#optional-player-labels). |
+| `plex` | Optional [Plex observation](#optional-plex-sessions) for an exact match. |
 | `source` | `torrent`, `usenet` or `unknown`. |
 | `size_bytes`, `bytes_served` | File size and cumulative bytes served. Rereads can push the second value past the first. |
 | `first_byte_ms` | Milliseconds from session opening to first data, null until then. |
@@ -56,8 +57,9 @@ year and episode labels and converts underscores to spaces. Unrecognized,
 unsafe, identifier-like and oversized labels are hidden. The label is
 display text and cannot identify a session across requests.
 
-Usenet rows use `Hidden title` because catalog filenames are untrusted.
-They remain unconfirmed. Player, ahead, frontier and swarm measurements
+By default Usenet rows use `Hidden title` because catalog filenames are
+untrusted. They remain unconfirmed without a Plex match. The top-level
+player offset, ahead, frontier and swarm measurements
 are null. Successful demand reads supply bytes and the last read offset.
 Timeouts and I/O failures count as failed reads. Caller cancellations and
 empty reads leave these counters unchanged. A successful read taking over
@@ -74,8 +76,9 @@ A player name can identify a person or room. Enable this only if every
 reader with the Core `read` scope and every connected Dashboard viewer
 may see these names.
 
-Core accepts only `Player.title` from an authenticated Plex `media.play`
-or `media.resume` webhook for an already open torrent session. One media
+The row's top-level `player_label` comes only from `Player.title` in an
+authenticated Plex `media.play` or `media.resume` webhook for an already
+open torrent session. One media
 part must match one registry entry by exact basename or the existing
 `plex_path_map` resolution. IMDb IDs, linked choices among duplicates,
 fuzzy guesses, manual marks and restored confirmation cannot supply a
@@ -96,7 +99,49 @@ playback record suppresses the label. Labels expire 30 minutes after
 the event even during continuous reads. The existing session sweep drops
 expired labels from memory even if nobody requests a summary. Labels
 stay out of logs, the state database, general session records and history.
-Core makes no additional Plex requests.
+Webhook labels alone make no additional Plex requests.
+
+## Optional Plex sessions
+
+Set `FLODNI_DASHBOARD_PLEX_SESSIONS=1` on Core and restart to enable this
+separate feature. The default is off. Remove the variable and restart to
+disable it. Review which Core readers and Dashboard viewers can see
+playback activity, client types and media titles before enabling it.
+
+With control authentication enabled, Core reuses `plex.url` and
+`plex.token` to poll `GET /status/sessions` every five seconds when an
+open file can be matched. The request has a two-second timeout, refuses
+redirects and accepts at most 1 MiB. A summary request only reads local
+state. No client calls Plex through Dashboard.
+
+Core compares exact virtual paths under the mounted root. For a different
+Plex namespace, configure `plex_path_map`. A mapped library link may
+point to a virtual path. Core reads the link without opening the media.
+A match needs one live handle and one Plex item with one media file and
+one part. Duplicate paths, ambiguous items and basename-only matches
+supply no details. Core rejects incomplete samples, including more than
+64 open handles across both sources or more than 64 Plex items or parts.
+It rechecks the handle generation and uniqueness before displaying a
+match. A failed poll, release, reopen or sample age of ten seconds
+removes the observation from the summary.
+
+A match sets `confirmed` on the displayed row only. Playback controls,
+reader budgets and webhook state are unchanged. Core can replace
+`Hidden title` with a screened Plex media title up to 160 UTF-8 bytes.
+A usable stub title takes precedence. The nested `plex` object includes
+the following fields.
+
+| Field | Meaning |
+|---|---|
+| `position_ms`, `duration_ms` | Plex playback position and duration in milliseconds. Each is null when unavailable. |
+| `state` | `playing`, `paused` or `unknown`. |
+| `client` | Recognized Plex product name or `unknown`. |
+| `decision` | `directplay`, `copy`, `transcode` or `unknown`. |
+| `video_codec`, `audio_codec`, `resolution` | Recognized source media values or `unknown`. |
+| `player_label` | Optional screened player name, only with the separate [label setting](#optional-player-labels). |
+
+Core keeps the sample in memory. Paths, user names, addresses, client
+identifiers and session keys are excluded from the response.
 
 See [session delivery and recent stalls](activity.md) for the optional
 `activity` and `recent_stalls` fields.
