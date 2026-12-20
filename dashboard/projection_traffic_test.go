@@ -1,0 +1,109 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+// Mirrors Core's TestTrafficHistoryWire. Combined delivery is rounded after
+// summing byte deltas, so its value here differs from the sum of the rates.
+const trafficRow = `[125,2500,10,20,10,2,4]`
+const trafficDTO = `"traffic":{"age_ms":125,"interval_ms":2500,"torrent_bps":10,"usenet_bps":20,"delivery_bps":10,"torrent_delivery_bps":8,"usenet_delivery_bps":1,"ram_bps":2,"disk_bps":4,"fetch_bps":2,"history":[` + trafficRow + `]}`
+const ioDTO = `"io":{"torrent_bytes":9007199254740991,"usenet_bytes":0,"torrent_delivery_bytes":7,
+	"usenet_delivery_bytes":2,"ram_bytes":4,"disk_bytes":1,"fetch_bytes":2,"unknown_bytes":0,
+	"downloaded_articles":1,"connected_sockets":2,"active_transfers":1,"usenet_disk_hits":2,
+	"usenet_disk_misses":4,"usenet_ram_hits":5,"usenet_ram_misses":1,"usenet_served_bytes":9,
+	"usenet_disk_bytes":3,"usenet_ram_bytes":2,"usenet_network_bytes":1}`
+const filesystemDTO = `"filesystem":{"capacity_bytes":1024,"available_bytes":0,"free_bytes":2,"age_seconds":90}`
+
+func TestProjectionAggregates(t *testing.T) {
+	full := trafficDTO + "," + ioDTO + `,"cache":` + withFields(cacheDTO, filesystemDTO)
+	for _, extra := range []string{"", trafficDTO, ioDTO, full} {
+		checkProjection(t, coreJSON, extra, extra)
+	}
+	checkProjection(t, coreJSON, strings.ReplaceAll(full, "{", `{"path":"private","extra":123,`), full)
+	checkProjection(t, coreJSON, `"traffic":null,"io":null`, "")
+	checkProjection(t, bridgeJSON, full, "")
+}
+
+func TestProjectionTrafficBounds(t *testing.T) {
+	for _, tc := range []struct {
+		age, interval int
+		valid         bool
+	}{{0, 1, true}, {6000, 6000, true}, {6001, 2000, false}, {0, 6001, false}, {0, 0, false}} {
+		extra := strings.NewReplacer(`"age_ms":125`, fmt.Sprintf(`"age_ms":%d`, tc.age),
+			`"interval_ms":2500`, fmt.Sprintf(`"interval_ms":%d`, tc.interval),
+			`[125,2500,`, fmt.Sprintf(`[%d,%d,`, tc.age, tc.interval)).Replace(trafficDTO)
+		if tc.valid {
+			checkProjection(t, coreJSON, extra, extra)
+		} else {
+			checkProjection(t, coreJSON, extra, "")
+		}
+	}
+	var rows strings.Builder
+	for i := 255; i > 0; i-- {
+		_, _ = fmt.Fprintf(&rows, "[%d,2000,0,0,0,0,0],", 625+i*2000)
+	}
+	full := strings.Replace(trafficDTO, trafficRow, rows.String()+trafficRow, 1)
+	checkProjection(t, coreJSON, full, full)
+	over := strings.Replace(full, `"history":[`, `"history":[[550000,2000,0,0,0,0,0],`, 1)
+	checkProjection(t, coreJSON, over+","+ioDTO, ioDTO)
+	archive := strings.Replace(trafficDTO, trafficRow, `[3599999,65999,9007199254740991,0,0,0,0],`+trafficRow, 1)
+	checkProjection(t, coreJSON, archive, archive)
+}
+
+func TestProjectionIsolatesBadTraffic(t *testing.T) {
+	for _, tc := range []struct{ old, bad string }{
+		{`"fetch_bps":2,`, ""},
+		{`"disk_bps":4`, `"disk_bps":4,"disk_bps":4`},
+		{`"torrent_delivery_bps":8`, `"torrent_delivery_bps":null`},
+		{`"usenet_delivery_bps":1`, `"usenet_delivery_bps":9007199254740992`},
+		{trafficRow, ""}, {trafficRow, "null"}, {trafficRow, `[125,2500,10,20,10,2]`},
+		{trafficRow, `[125,2500,10,20,10,2,4,"private"]`},
+		{trafficRow, `[2625,2000,null,0,0,0,0],` + trafficRow},
+		{trafficRow, `[2625,2000,"0",0,0,0,0],` + trafficRow},
+		{trafficRow, `[2625,2000,-1,0,0,0,0],` + trafficRow},
+		{trafficRow, `[2625,2000,9007199254740992,0,0,0,0],` + trafficRow},
+		{trafficRow, `[3600000,2000,0,0,0,0,0],` + trafficRow},
+		{trafficRow, `[3599999,66000,0,0,0,0,0],` + trafficRow},
+		{trafficRow, `[2625,0,0,0,0,0,0],` + trafficRow},
+		{trafficRow, `[2624,2000,0,0,0,0,0],` + trafficRow},
+		{trafficRow, `[125,2000,0,0,0,0,0],` + trafficRow},
+		{trafficRow, `[124,2000,0,0,0,0,0],` + trafficRow},
+	} {
+		checkProjection(t, coreJSON, strings.Replace(trafficDTO, tc.old, tc.bad, 1)+","+ioDTO, ioDTO)
+	}
+	for i := range 7 {
+		values := strings.Split(strings.Trim(trafficRow, "[]"), ",")
+		values[i] = "3"
+		bad := strings.Replace(trafficDTO, trafficRow, "["+strings.Join(values, ",")+"]", 1)
+		checkProjection(t, coreJSON, bad+","+ioDTO, ioDTO)
+	}
+}
+
+func TestProjectionIsolatesBadIO(t *testing.T) {
+	for _, tc := range []struct{ old, bad string }{
+		{`"unknown_bytes":0,`, ""},
+		{`"active_transfers":1`, `"active_transfers":-1`},
+		{`"usenet_network_bytes":1`, `"usenet_network_bytes":0.5`},
+		{`"connected_sockets":2`, `"connected_sockets":null`},
+		{`"downloaded_articles":1`, `"downloaded_articles":1,"downloaded_articles":1`},
+		{"9007199254740991", "9007199254740992"},
+	} {
+		checkProjection(t, coreJSON, strings.Replace(ioDTO, tc.old, tc.bad, 1)+","+trafficDTO, trafficDTO)
+	}
+}
+
+func TestProjectionIsolatesBadFilesystem(t *testing.T) {
+	for _, tc := range []struct{ old, bad string }{
+		{`"age_seconds":90`, `"age_seconds":91`},
+		{`"capacity_bytes":1024`, `"capacity_bytes":1`},
+		{`"available_bytes":0`, `"available_bytes":3`},
+		{`"free_bytes":2,`, ""},
+		{`"free_bytes":2`, `"free_bytes":null`},
+	} {
+		extra := withFields(cacheDTO, strings.Replace(filesystemDTO, tc.old, tc.bad, 1))
+		checkProjection(t, coreJSON, `"cache":`+extra, `"cache":`+cacheDTO)
+	}
+}

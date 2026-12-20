@@ -138,6 +138,7 @@ func coreFields(in fields, out output, secrets []string) bool {
 		}
 		out["swarm"] = data
 	}
+	projectTraffic(in, out)
 	if cache := cacheProjection(object(in["cache"])); cache != nil {
 		out["cache"] = cache
 	}

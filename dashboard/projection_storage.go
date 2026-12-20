@@ -37,6 +37,13 @@ func cacheProjection(in fields) output {
 		return nil
 	}
 	cache["volume"] = volume
+	// Filesystem availability is sampled independently of the volume guard.
+	fs := output{}
+	if object(in["filesystem"]).counts(fs, "capacity_bytes available_bytes free_bytes age_seconds", false) &&
+		fs["age_seconds"].(int64) <= 90 && fs["available_bytes"].(int64) <= fs["free_bytes"].(int64) &&
+		fs["free_bytes"].(int64) <= fs["capacity_bytes"].(int64) {
+		cache["filesystem"] = fs
+	}
 	return cache
 }
 
