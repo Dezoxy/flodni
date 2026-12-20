@@ -146,15 +146,6 @@
             color: var(--contrast);
             border-color: var(--active);
         }
-        /* Restoring Advanced on load sets .show on sections before a click. */
-        body:has(.form-section.advanced.show) .mode-toggle button:first-of-type {
-            background: transparent;
-            color: var(--ink);
-        }
-        body:has(.form-section.advanced.show) .mode-toggle button:last-of-type {
-            background: var(--active);
-            color: var(--contrast);
-        }
         .theme-btn { justify-content: center; }
         .references {
             display: flex;
@@ -196,6 +187,39 @@
             margin-inline: auto;
             grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
         }
+        #settings-finder { grid-column: 1 / -1; min-width: 0; max-width: 42rem; }
+        .search-bar { display: flex; gap: 8px; }
+        .search-bar input { min-width: 0; }
+        #search-status:not(:empty) { margin-top: 10px; font-size: .9rem; }
+        #search-results:not(:empty) {
+            display: grid;
+            max-height: 36vh;
+            overflow: auto;
+            padding: 6px;
+            margin-top: 6px;
+            background: var(--surface);
+            border: 1px solid var(--line);
+            border-radius: var(--radius);
+        }
+        #search-results button {
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            flex-wrap: wrap;
+            gap: 2px 12px;
+            text-align: left;
+            min-height: 42px;
+            padding: 10px;
+            border: none;
+            scroll-margin: 6px;
+        }
+        #search-results small { color: var(--muted); font-size: .83rem; }
+        #search-results button:focus, .switch-disabled:focus {
+            outline: 2px solid var(--focus);
+            outline-offset: -2px;
+        }
+        .field-error { color: var(--error); }
+        input[aria-invalid="true"] { border-color: var(--error); }
         .card, #signin-dialog {
             min-width: 0;
             background: var(--surface);
@@ -247,6 +271,10 @@
                 grid-row: span 3;
                 grid-template-rows: subgrid;
                 row-gap: 0;
+            }
+            /* Inline validation adds a sibling before the permanent hint. */
+            .form-grid .form-group:has(> input[type="number"] + .field-error + .hint) {
+                grid-row: span 4;
             }
         }
         .form-section > .form-group + .form-group { margin-top: 14px; }
@@ -346,7 +374,7 @@
 
         .btn { display: block; width: 100%; margin-top: 20px; min-height: 42px; }
         .btn-primary:hover { background: var(--active); opacity: .88; }
-        .status-msg { display: none; margin-top: 12px; font-size: .88rem; }
+        .status-msg:not(:empty) { margin-top: 12px; font-size: .88rem; }
         .status-success, .status-error { display: block; color: var(--good); }
         .status-error, .signin-msg { color: var(--error); }
         #signin-dialog { width: min(390px, 94vw); color: var(--ink); }
@@ -406,11 +434,11 @@
             </div>
             <div class="mode-toggle" role="group" aria-label="Settings mode">
                 <p>Settings mode</p>
-                <button class="active" onclick="setMode('simple')">
+                <button data-mode="simple" onclick="setMode('simple')">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h10M4 17h13"/></svg>
                     Simple
                 </button>
-                <button onclick="setMode('advanced')">
+                <button data-mode="advanced" onclick="setMode('advanced')">
                     <svg viewBox="0 0 24 24" aria-hidden="true">
                         <path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/>
                     </svg>
@@ -438,6 +466,19 @@
         </header>
 
         <main>
+            <div id="settings-finder" role="search" aria-label="Settings">
+                <label for="setting-search">Find a setting</label>
+                <div class="search-bar">
+                    <input type="search" id="setting-search" placeholder="Label, section or setting key"
+                        autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="100"
+                        aria-controls="search-results" aria-describedby="search-help">
+                    <button id="clear-search" type="button" hidden>Clear</button>
+                </div>
+                <p id="search-help" class="hint">Use ↑ and ↓ to browse, Enter to jump and Esc to clear.</p>
+                <p id="search-status" role="status"></p>
+                <div id="search-results"></div>
+            </div>
+
             <!-- ENGINE SETTINGS (Flodni config.json) -->
             <div class="card">
                 <h2>
@@ -610,8 +651,8 @@
                         </div>
                     </div>
 
-                    <button type="submit" class="btn btn-primary">Save Config</button>
-                    <div id="flodni-status" class="status-msg"></div>
+                    <button type="submit" class="btn btn-primary" disabled>Save Config</button>
+                    <div id="flodni-status" class="status-msg" role="status"></div>
                 </form>
             </div>
 
@@ -658,7 +699,7 @@
                                             <label class="switch"><input type="checkbox" name="useDisk"><span
                                                     class="slider"></span></label>
                                         </div>
-                                        <input type="text" name="torrentsSavePath">
+                                        <input type="text" name="torrentsSavePath" aria-label="Warmup files path">
                                         <div class="hint">Warmup files path</div>
                                     </div>
                                     <div class="form-group">
@@ -790,8 +831,8 @@
                             </div>
                         </div>
 
-                        <button type="submit" class="btn btn-primary">Apply Settings</button>
-                        <div id="gostorm-status" class="status-msg"></div>
+                        <button type="submit" class="btn btn-primary" disabled>Apply Settings</button>
+                        <div id="gostorm-status" class="status-msg" role="status"></div>
                     </form>
                 </div>
 
@@ -971,15 +1012,123 @@
         })();
 
         // --- Simple / Advanced ---
-        function setMode(mode) {
-            document.querySelectorAll('.mode-toggle button').forEach(b => b.classList.remove('active'));
-            event.target.classList.add('active');
+        function showMode(mode) {
+            document.querySelectorAll('.mode-toggle button').forEach(button => {
+                const active = button.dataset.mode === mode;
+                button.classList.toggle('active', active);
+                button.setAttribute('aria-pressed', String(active));
+            });
             document.querySelectorAll('.advanced').forEach(el => {
                 el.classList.toggle('show', mode === 'advanced');
             });
+        }
+        function setMode(mode) {
+            showMode(mode);
             localStorage.setItem('gs-mode', mode);
         }
-        (function () { const m = localStorage.getItem('gs-mode'); if (m === 'advanced') { document.querySelectorAll('.advanced').forEach(el => el.classList.add('show')); } })();
+        showMode(localStorage.getItem('gs-mode') === 'advanced' ? 'advanced' : 'simple');
+
+        // Collect static labels and headings before loading any values.
+        const search = document.getElementById('setting-search');
+        const results = document.getElementById('search-results');
+        const clearSearch = document.getElementById('clear-search');
+        const searchStatus = document.getElementById('search-status');
+        const settings = [];
+        for (const field of document.querySelectorAll('main form input, main form select')) {
+            if (field.closest('.hidden-permanently')) continue;
+            const group = field.closest('.switch-item, .form-group');
+            const caption = group.querySelector(':scope > label:not(.switch), :scope.switch-item > span, :scope.switch-item > div > span');
+            const label = field.getAttribute('aria-label') || caption?.textContent.trim();
+            if (!label) continue;
+            field.setAttribute('aria-label', label);
+            const section = field.closest('.form-section').querySelector('.form-section-title').textContent;
+            const advanced = field.closest('.form-section.advanced');
+            settings.push({ field, group, label, section, advanced });
+
+            // Preserve native constraints and provide a persistent correction hint.
+            field.addEventListener('invalid', () => {
+                if (advanced) showMode('advanced');
+                if (field.hasAttribute('aria-invalid')) return;
+                const hint = document.createElement('div');
+                hint.id = 'error-' + field.name;
+                hint.className = 'hint field-error';
+                hint.textContent = field.validity.valueMissing ? 'This field is required.'
+                    : field.validity.rangeUnderflow ? 'Enter at least ' + field.min + '.'
+                    : field.validity.rangeOverflow ? 'Enter at most ' + field.max + '.'
+                    : 'Enter a valid number.';
+                field.after(hint);
+                field.setAttribute('aria-invalid', 'true');
+                field.setAttribute('aria-errormessage', hint.id);
+                field.addEventListener('input', () => {
+                    hint.remove();
+                    field.removeAttribute('aria-invalid');
+                    field.removeAttribute('aria-errormessage');
+                }, { once: true });
+            });
+        }
+
+        function matchingSettings(items, query) {
+            if (!query.trim()) return [];
+            const terms = query.trim().toLowerCase().split(/\s+/);
+            return items.filter(({ field, label, section }) => {
+                const keys = [label, section, field.name, field.dataset.nested].join(' ').toLowerCase();
+                return terms.every(term => keys.includes(term));
+            });
+        }
+        function resetSearch() {
+            search.value = '';
+            renderMatches();
+            search.focus();
+        }
+        function renderMatches() {
+            results.replaceChildren();
+            const query = search.value.trim();
+            clearSearch.hidden = !search.value;
+            searchStatus.textContent = '';
+            if (!query) return;
+            for (const item of matchingSettings(settings, query)) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.textContent = item.label;
+                const context = document.createElement('small');
+                context.textContent = item.section + (item.advanced ? ' · Advanced' : '');
+                button.append(context);
+                button.addEventListener('click', () => {
+                    if (item.advanced) showMode('advanced');
+                    search.value = '';
+                    renderMatches();
+                    const target = item.field.disabled ? item.group : item.field;
+                    if (item.field.disabled) {
+                        target.tabIndex = -1;
+                        searchStatus.textContent = item.label + ' is disabled.';
+                    }
+                    target.focus({ preventScroll: true });
+                    target.scrollIntoView({ block: 'center' });
+                });
+                results.append(button);
+            }
+            const n = results.childElementCount;
+            searchStatus.textContent = n ? n + (n === 1 ? ' match' : ' matches') : 'No matches. Try a label or setting key.';
+        }
+        search.addEventListener('input', renderMatches);
+        clearSearch.addEventListener('click', resetSearch);
+        document.getElementById('settings-finder').addEventListener('keydown', event => {
+            if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                resetSearch();
+            } else if (event.key === 'Enter' && event.target === search) {
+                event.preventDefault();
+                results.firstElementChild?.click();
+            } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                event.preventDefault();
+                const down = event.key === 'ArrowDown';
+                const target = results.contains(event.target)
+                    ? (down ? event.target.nextElementSibling : event.target.previousElementSibling)
+                    : (down ? results.firstElementChild : results.lastElementChild);
+                (target || search).focus();
+            }
+        });
 
         // --- Value Warnings ---
         function attachWarnings() {
@@ -1076,6 +1225,44 @@
         let _couplingLoaded = 0;
         function markCouplingLoaded() { if (++_couplingLoaded >= 2) updateReadaheadCoupling(); }
 
+        // A form can save only after its own baseline has loaded successfully.
+        function reportStatus(status, message, ok) {
+            status.className = 'status-msg ' + (ok ? 'status-success' : 'status-error');
+            status.textContent = message;
+        }
+        async function loadSettings(form, populate) {
+            const save = form.querySelector('button[type="submit"]');
+            const status = form.querySelector('.status-msg');
+            save.disabled = true;
+            try {
+                await populate();
+                if (status.classList.contains('status-error')) {
+                    status.textContent = '';
+                    status.className = 'status-msg';
+                }
+                save.disabled = false;
+            } catch {
+                reportStatus(status, 'Settings could not be loaded. Reload before editing.', false);
+            }
+        }
+        for (const form of document.querySelectorAll('main form')) {
+            form.addEventListener('input', event => {
+                if (event.isTrusted && !form.querySelector('button[type="submit"]').disabled) {
+                    form.querySelector('.status-msg').textContent = '';
+                }
+            });
+        }
+        async function submitSettings(status, path, options) {
+            status.className = 'status-msg';
+            status.textContent = 'Saving…';
+            try {
+                return await api(path, options);
+            } catch {
+                reportStatus(status, 'Save could not be confirmed. Reload to check the settings before retrying.', false);
+                return null;
+            }
+        }
+
         // --- Flodni Logic ---
         let originalEngine = {};
 
@@ -1107,15 +1294,20 @@
             const tokenInput = document.querySelector('[data-nested="plex.token"]');
             const changed = plexURLChanged();
             tokenInput.required = changed;
+            if (!changed && tokenInput.hasAttribute('aria-invalid')) {
+                tokenInput.dispatchEvent(new Event('input'));
+            }
             document.getElementById('plex-token-hint').dataset.warn = changed ? '1' : '';
             document.getElementById('plex-token-warn').style.display = changed ? 'block' : 'none';
         }
 
         async function loadEngine() {
-            try {
+            const form = document.getElementById('flodni-form');
+            await loadSettings(form, async () => {
                 const res = await api('/api/config');
+                if (!res.ok) throw new Error();
                 originalEngine = await res.json();
-                const form = document.getElementById('flodni-form');
+                if (!Number.isFinite(originalEngine?.read_ahead_budget_mb)) throw new Error();
                 ENGINE_ROOT_KEYS.forEach(k => {
                     const input = document.querySelector(`[name="${k}"]`);
                     if (input && input.type === 'range') {
@@ -1145,11 +1337,12 @@
                     form.querySelector('[data-nested="plex.tv_library_id"]').value = p.tv_library_id ?? p.TVLibraryID ?? 0;
                 }
                 markCouplingLoaded();
-            } catch (e) { console.error("Engine load error", e); }
+            });
         }
 
         document.getElementById('flodni-form').onsubmit = async (e) => {
             e.preventDefault();
+            if (e.target.querySelector('button[type="submit"]').disabled) return;
             const status = document.getElementById('flodni-status');
             const formData = new FormData(e.target);
             const data = { ...originalEngine };
@@ -1190,14 +1383,14 @@
                 tv_library_id: Number.isNaN(tvSection) ? (oldPlex.tv_library_id ?? oldPlex.TVLibraryID ?? 0) : tvSection
             };
 
-            const res = await api('/api/config', {
+            const res = await submitSettings(status, '/api/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(data)
             });
-            status.textContent = res.ok ? "✓ Config saved — restart flodni to apply" : "✗ Save error";
-            status.className = "status-msg " + (res.ok ? "status-success" : "status-error");
-            setTimeout(() => { status.className = "status-msg"; }, 5000);
+            if (!res) return;
+            reportStatus(status, res.ok ? 'Config saved. Restart Flodni to apply.'
+                : 'Config was refused (HTTP ' + res.status + '). Check your access and settings.', res.ok);
         };
 
         // --- TorrServer Logic ---
@@ -1215,14 +1408,16 @@
         }
 
         async function loadCore() {
-            try {
+            const form = document.getElementById('gostorm-form');
+            await loadSettings(form, async () => {
                 const res = await api('/api/gostorm/settings', {
                     method: 'POST',
                     body: JSON.stringify({ action: 'get' }),
                     headers: { 'Content-Type': 'application/json' }
                 });
+                if (!res.ok) throw new Error();
                 originalCore = await res.json();
-                const form = document.getElementById('gostorm-form');
+                if (!Number.isFinite(originalCore?.CacheSize)) throw new Error();
                 const csVal = Math.round(originalCore.CacheSize / (1024 * 1024));
                 const csSlider = form.querySelector('[name="cacheSize"]');
                 loadRange(csSlider, csVal, ' MB');
@@ -1245,11 +1440,12 @@
                 updateAdaptiveShieldState();
                 // Trigger warnings after load
                 document.querySelectorAll('[data-warn-below], [data-warn-above]').forEach(i => i.dispatchEvent(new Event('input')));
-            } catch (e) { console.error("Core load error", e); }
+            });
         }
 
         document.getElementById('gostorm-form').onsubmit = async (e) => {
             e.preventDefault();
+            if (e.target.querySelector('button[type="submit"]').disabled) return;
             const status = document.getElementById('gostorm-status');
             const formData = new FormData(e.target);
             const sets = { ...originalCore };
@@ -1273,7 +1469,7 @@
                 sets[k] = NEGATIVE_KEYS.includes(k) ? !isUIOn : isUIOn;
             });
             const payload = { action: 'set', sets: sets };
-            const send = () => api('/api/gostorm/settings', {
+            const send = () => submitSettings(status, '/api/gostorm/settings', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
@@ -1285,7 +1481,8 @@
                 payload.force = true; // only after the user confirmed
             }
             let res = await send();
-            let msg = "✗ Apply error";
+            if (!res) return;
+            let msg;
             let restarted = restartKeys.length > 0;
             if (res.status === 409) {
                 // The engine refused a restart under playback (a stale tab, or a field this page
@@ -1297,17 +1494,16 @@
                 if (again) {
                     payload.force = true; // only after the user confirmed
                     res = await send();
+                    if (!res) return;
                     restarted = true;
                 }
             }
             if (res.ok) {
                 msg = restarted ? "✓ Core settings applied (engine restarted)" : "✓ Core settings applied (live)";
             } else if (res.status !== 409) {
-                msg = "✗ Apply error";
+                msg = 'Apply failed (HTTP ' + res.status + '). Check your access and settings.';
             }
-            status.textContent = msg;
-            status.className = "status-msg " + (res.ok ? "status-success" : "status-error");
-            setTimeout(() => { status.className = "status-msg"; }, 5000);
+            reportStatus(status, msg, res.ok);
             if (res.ok) loadCore();
         };
 
