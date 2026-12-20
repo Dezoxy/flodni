@@ -2,6 +2,7 @@ package warmup
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -48,6 +49,7 @@ func TestFilesystemGuardUnavailable(t *testing.T) {
 	if ok {
 		t.Fatal("busy guard reported")
 	}
+	g.indexFDName = indexDescriptorName(int(g.dir.Fd()))
 	g.indexMount++
 	if _, ok := g.ObserveFilesystem(); ok {
 		t.Fatal("different mount accepted")
@@ -80,6 +82,26 @@ func TestFilesystemVerifiedExt4(t *testing.T) {
 	if before != g.Counters() {
 		t.Fatal("observation changed guard counters")
 	}
+	// The ancestor can be a symlink even though the guard opens the mount
+	// and index themselves with O_NOFOLLOW.
+	parent := filepath.Join(t.TempDir(), "parent")
+	if err := os.Symlink(filepath.Dir(mount), parent); err != nil {
+		t.Fatal(err)
+	}
+	alias := OpenAllocationGuard(filepath.Join(parent, filepath.Base(mount), filepath.Base(dir)), 2)
+	defer func() { _ = alias.Close() }()
+	if !alias.Snapshot().Available {
+		t.Fatal("ancestor symlink prevented guard verification")
+	}
+	if sample, ok := alias.ObserveFilesystem(); !ok || sample.CapacityBytes != got.CapacityBytes {
+		t.Error("verified index under a symlinked ancestor lost its filesystem sample")
+	}
+	// An unavailable optional baseline must not change allocation checks.
+	alias.indexFDName = ""
+	if _, ok := alias.ObserveFilesystem(); ok || !alias.Snapshot().Available {
+		t.Fatal("missing descriptor name must disable only the observation")
+	}
+	alias.indexFDName = indexDescriptorName(int(alias.dir.Fd()))
 	if err := os.Rename(dir, dir+".old"); err != nil {
 		t.Fatal(err)
 	}
@@ -89,5 +111,8 @@ func TestFilesystemVerifiedExt4(t *testing.T) {
 	}
 	if _, ok := g.ObserveFilesystem(); ok {
 		t.Fatal("replaced index accepted")
+	}
+	if _, ok := alias.ObserveFilesystem(); ok {
+		t.Fatal("replaced index under a symlinked ancestor accepted")
 	}
 }

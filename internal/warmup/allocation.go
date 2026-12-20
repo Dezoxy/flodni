@@ -70,6 +70,7 @@ type AllocationGuard struct {
 	indexDev     uint64
 	indexInode   uint64
 	indexMount   uint64
+	indexFDName  string // optional baseline for filesystem observations only
 	limit        int64
 	active       int64
 	pending      int64
@@ -158,6 +159,9 @@ func OpenAllocationGuard(indexDir string, quotaGiB int64) *AllocationGuard {
 		}
 		return allocationStats{int64(used * block), int64(fs.Bavail * block), int64(block)}, nil
 	}
+	// Capture the kernel name before the final identity check. A symlinked
+	// ancestor can make it differ from the configured spelling.
+	g.indexFDName = indexDescriptorName(fd)
 	if _, err := sample(fd); err != nil {
 		_ = root.Close()
 		_ = dir.Close()

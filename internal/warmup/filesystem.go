@@ -13,6 +13,14 @@ type FilesystemStats struct {
 	CapacityBytes, AvailableBytes, FreeBytes int64
 }
 
+func indexDescriptorName(fd int) string {
+	name, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd))
+	if err != nil {
+		return ""
+	}
+	return name
+}
+
 // ObserveFilesystem samples only the descriptor pinned by a verified guard.
 // Never resolve the configured path again: it may now point into a FUSE
 // mount. A slow sample holds neither the guard lock nor a writer permit.
@@ -20,12 +28,12 @@ func (g *AllocationGuard) ObserveFilesystem() (FilesystemStats, bool) {
 	if g == nil || !g.mu.TryLock() {
 		return FilesystemStats{}, false
 	}
-	if g.closed || g.sample == nil || g.dir == nil || g.indexMount == 0 {
+	if g.closed || g.sample == nil || g.dir == nil || g.indexMount == 0 || g.indexFDName == "" {
 		g.mu.Unlock()
 		return FilesystemStats{}, false
 	}
 	fd, err := unix.FcntlInt(g.dir.Fd(), unix.F_DUPFD_CLOEXEC, 0)
-	name, mount := g.dir.Name(), g.indexMount
+	name, mount := g.indexFDName, g.indexMount
 	g.mu.Unlock()
 	if err != nil {
 		return FilesystemStats{}, false
@@ -34,8 +42,7 @@ func (g *AllocationGuard) ObserveFilesystem() (FilesystemStats, bool) {
 
 	// Reject renamed or removed directories and detached mounts. readlink
 	// reads the kernel's descriptor name without following it.
-	current, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd))
-	if err != nil || current != name || ext4MountID(fd) != mount {
+	if indexDescriptorName(fd) != name || ext4MountID(fd) != mount {
 		return FilesystemStats{}, false
 	}
 	var fs unix.Statfs_t
