@@ -273,7 +273,30 @@ func TestFetchAheadSurfacesAnErrorResponse(t *testing.T) {
 	}
 }
 
+// delayedHeadCancel exposes Done immediately but holds cancellation callbacks
+// until the test has checked that the abandoned fill released its buffer.
+type delayedHeadCancel struct {
+	context.Context
+	release <-chan struct{}
+}
+
+// Hide the wrapped cancel context so context.AfterFunc uses our scheduler.
+func (delayedHeadCancel) Value(any) any { return nil }
+
+func (c delayedHeadCancel) AfterFunc(f func()) func() bool {
+	return context.AfterFunc(c.Context, func() {
+		<-c.release
+		f()
+	})
+}
+
 func TestFetchAheadCancelledDuringStreamSetupNeverWritesDestination(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { checkCancelledSetup(t, false) })
+	t.Run("delayedCallback", func(t *testing.T) { checkCancelledSetup(t, true) })
+}
+
+func checkCancelledSetup(t *testing.T, delayCallback bool) {
+	t.Helper()
 	previous := streamRangeFn
 	t.Cleanup(func() { streamRangeFn = previous })
 	entered := make(chan struct{})
@@ -289,6 +312,11 @@ func TestFetchAheadCancelledDuringStreamSetupNeverWritesDestination(t *testing.T
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if delayCallback {
+		release := make(chan struct{})
+		defer close(release)
+		ctx = delayedHeadCancel{ctx, release}
+	}
 	dest := make([]byte, 64)
 	result := make(chan error, 1)
 	finished := make(chan struct{})
