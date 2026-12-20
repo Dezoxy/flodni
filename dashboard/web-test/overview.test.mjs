@@ -1,0 +1,114 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { view, summary, timeline, rateLabel, watch } from '../web/overview.mjs';
+
+const row = { title: 'The Window S01E07', confirmed: true, source: 'torrent',
+  first_byte_ms: 0, player_offset: null, ahead_bytes: 0, size_bytes: 5000 };
+const core = { version: 'v2026.12.1', uptime_seconds: 90000, open_sessions: 2,
+  sessions_visible: true, sessions: [row, { ...row, confirmed: false }],
+  memory: { used_bytes: 123, active_bytes: 42, budget_bytes: 0, entries: 2 },
+  swarm: { active: 2, peers: 8, seeders: null, rate_bps: 13900000, age_seconds: 45 } };
+
+test('Overview distinguishes open, confirmed, unavailable and truncated observations', () => {
+  assert.deepEqual([view.id, view.group, view.title], ['overview', 'Monitor', 'Overview']);
+  const data = summary({ ...core, error: 'private', sessions: [{ ...row, token: 'private' }] });
+  assert.equal(JSON.stringify(data).includes('private'), false);
+  assert.equal(data.total, 2);
+  assert.equal(data.rows.length, 1);
+  assert.deepEqual(data.rows[0], row);
+  assert.equal(summary(core).rows[1].confirmed, false);
+  assert.equal(summary({ ...core, sessions_visible: false, sessions: [] }).rows, null);
+  const { sessions, sessions_visible, ...old } = core;
+  assert.equal(summary(old).rows, null);
+  assert.equal(summary({ ...core, open_sessions: 1 }), null);
+  assert.equal(summary({ ...core, sessions: [{ ...row, confirmed: 'false' }] }), null);
+  assert.equal(summary({ ...core, version: 'private' }), null);
+  assert.equal(summary({ ...core, memory: {} }), null);
+});
+
+test('swarm expires after 45 seconds independently of memory and sessions', () => {
+  assert.equal(summary(core).swarm.seeders, null);
+  assert.equal(summary(core, 1).swarm, null);
+  assert.equal(summary(core, 1).stale, true);
+  assert.equal(summary(core, 1).rows.length, 2);
+  assert.equal(summary({ ...core, swarm: null }).stale, false);
+  assert.equal(summary({ ...core, swarm: null }).swarm, null);
+  assert.equal(summary({ ...core, swarm: { ...core.swarm, rate_bps: -1 } }), null);
+  assert.equal(rateLabel(13900000), '111.2 Mbps');
+  assert.equal(rateLabel(1), '8 bps');
+  assert.equal(rateLabel(0), '0 bps');
+  assert.equal(rateLabel(null), '—');
+});
+
+test('five-minute timeline keeps true zeros, removes duplicates and never joins gaps', () => {
+  const update = timeline();
+  assert.deepEqual(update(0, null), []);
+  const point = (t, age = 0, rate = 0) => update(t, { age, rate });
+  point(10);
+  point(25, 15);
+  assert.deepEqual(point(26, 1), [[{ at: 10, rate: 0 }, { at: 25, rate: 0 }]]);
+  update(30, null);
+  point(40);
+  assert.equal(point(70).length, 3);
+  assert.equal(point(310)[0][0].at, 10);
+  assert.deepEqual(update(371, null), [[{ at: 310, rate: 0 }]]);
+  assert.deepEqual(update(611, null), []);
+});
+
+test('visible polling aborts a pending call and ignores late replies', async () => {
+  const visibility = new EventTarget();
+  visibility.hidden = true;
+  const controller = new AbortController();
+  const calls = [], values = [];
+  const request = (url, opts) => new Promise(resolve => calls.push({ url, opts, resolve }));
+  await watch(controller.signal, data => values.push(data), visibility, request);
+  assert.equal(calls.length, 0);
+  visibility.hidden = false;
+  visibility.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(calls[0].url, '/api/core');
+  assert.equal(calls[0].opts.redirect, 'error');
+  assert.equal(calls[0].opts.cache, 'no-store');
+  visibility.hidden = true;
+  visibility.dispatchEvent(new Event('visibilitychange'));
+  assert.ok(calls[0].opts.signal.aborted);
+  visibility.hidden = false;
+  visibility.dispatchEvent(new Event('visibilitychange'));
+  controller.abort();
+  assert.ok(calls[1].opts.signal.aborted);
+  calls.forEach(c => c.resolve(Response.json(core)));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(values.filter(v => v?.rows).length, 0);
+});
+
+test('HTTP errors, invalid responses and exceptions use fixed messages', async () => {
+  for (const [request, expected] of [
+    [async () => new Response('private', { status: 404 }), /disabled/],
+    [async () => new Response('private', { status: 502 }), /unavailable/],
+    [async () => Response.json({ error: 'private' }), /Invalid/],
+    [async () => { throw Error('private'); }, /unavailable/],
+  ]) {
+    const controller = new AbortController();
+    try {
+      const result = await watch(controller.signal, (_, message) => message, new EventTarget(), request);
+      assert.match(result, expected);
+      assert.doesNotMatch(result, /private/);
+    } finally { controller.abort(); }
+  }
+});
+
+test('expiry between polls clears old swarm figures and abort stops the timer', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const controller = new AbortController();
+  const values = [];
+  await watch(controller.signal, data => values.push(data), new EventTarget(), async () => Response.json(core));
+  t.mock.timers.tick(999);
+  assert.equal(values.length, 1);
+  assert.equal(values[0].swarm.peers, 8);
+  t.mock.timers.tick(1);
+  assert.equal(values[1].swarm, null);
+  assert.equal(values[1].stale, true);
+  assert.equal(values[1].rows.length, 2);
+  controller.abort();
+  t.mock.timers.tick(30000);
+  assert.equal(values.length, 2);
+});
