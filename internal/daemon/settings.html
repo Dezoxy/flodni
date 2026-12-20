@@ -272,6 +272,10 @@
                 grid-template-rows: subgrid;
                 row-gap: 0;
             }
+            /* Inline validation adds a sibling before the permanent hint. */
+            .form-grid .form-group:has(> input[type="number"] + .field-error + .hint) {
+                grid-row: span 4;
+            }
         }
         .form-section > .form-group + .form-group { margin-top: 14px; }
         label, .switch-item { display: block; font-size: .9rem; font-weight: 500; }

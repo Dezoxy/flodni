@@ -118,6 +118,16 @@ for (const query of [" ", "private value", ".*", "limits token"]) {
 """
         subprocess.run(["node", "-e", script], check=True, timeout=10)
 
+    def test_invalid_number_keeps_a_subgrid_row_for_existing_help(self):
+        # Subgrid puts overflow items in its final track. A label, input,
+        # validation error and static hint need four separate rows.
+        css = " ".join(" ".join(self.page.styles).split())
+        self.assertRegex(
+            css,
+            r"\.form-grid \.form-group:has\([^)]*\.field-error \+ \.hint\)"
+            r" *\{[^}]*grid-row: *span 4\b",
+        )
+
     def test_only_settings_submissions_start_disabled(self):
         for name in ("flodni-form", "gostorm-form"):
             self.assertIn("disabled", self.page.submit_buttons[name])
