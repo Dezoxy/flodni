@@ -1,0 +1,166 @@
+package main
+
+import (
+	"encoding/base64"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const maxSourceBody = 256 << 10
+
+var (
+	dnsLabel  = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	coreToken = regexp.MustCompile(`^fl_[a-zA-Z0-9_-]{43}$`)
+)
+
+func sourceOrigin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil ||
+		u.Hostname() == "" || strings.ContainsAny(raw, "?#%") || (u.Path != "" && u.Path != "/") ||
+		strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.Unmap().String()
+	} else {
+		if len(host) > 253 || strings.ContainsAny(u.Host, "[]") {
+			return ""
+		}
+		for label := range strings.SplitSeq(host, ".") {
+			if !dnsLabel.MatchString(label) {
+				return ""
+			}
+		}
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return ""
+	}
+	return u.Scheme + "://" + net.JoinHostPort(host, strconv.Itoa(int(n)))
+}
+
+func sourceToken(path string, bridge bool) string {
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(io.LimitReader(file, 4098))
+	if err != nil {
+		return ""
+	}
+	token := strings.TrimSuffix(string(data), "\n")
+	if !bridge && !coreToken.MatchString(token) {
+		return ""
+	}
+	if len(token) < 32 || len(token) > 4096 {
+		return ""
+	}
+	for _, c := range token {
+		if c < '!' || c > '~' {
+			return ""
+		}
+	}
+	return token
+}
+
+func registerSources(mux *http.ServeMux, password string) error {
+	secrets := []string{password, base64.StdEncoding.EncodeToString([]byte("viewer:" + password))}
+	var origins []string
+	var handlers []*source
+	for _, name := range []string{"CORE", "BRIDGE"} {
+		prefix := "DASHBOARD_" + name
+		raw, path := os.Getenv(prefix+"_URL"), os.Getenv(prefix+"_TOKEN_FILE")
+		if raw == "" && path == "" {
+			continue
+		}
+		origin := sourceOrigin(raw)
+		token := sourceToken(path, name == "BRIDGE")
+		if origin == "" || token == "" || slices.Contains(origins, origin) || slices.Contains(secrets, token) {
+			return errors.New("invalid or reused " + prefix + " origin or credential")
+		}
+		origins = append(origins, origin)
+		secrets = append(secrets, token)
+		s := &source{
+			endpoint: origin + "/api/dashboard/v1", token: token, bridge: name == "BRIDGE",
+			slots: make(chan struct{}, 4),
+			client: &http.Client{
+				Timeout:       5 * time.Second,
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+				Transport: &http.Transport{
+					DisableCompression: true, DisableKeepAlives: true, MaxResponseHeaderBytes: 16 << 10,
+				},
+			},
+		}
+		handlers = append(handlers, s)
+		mux.Handle("GET /api/"+strings.ToLower(name), s)
+	}
+	for _, s := range handlers {
+		s.secrets = secrets
+	}
+	return nil
+}
+
+type source struct {
+	endpoint, token string
+	bridge          bool
+	client          *http.Client
+	slots           chan struct{}
+	secrets         []string
+}
+
+func (s *source) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	select {
+	case s.slots <- struct{}{}:
+		defer func() { <-s.slots }()
+		if body, ok := s.load(r); ok {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(body)
+			return
+		}
+	default:
+	}
+	http.Error(w, "Source unavailable", http.StatusBadGateway)
+}
+
+func (s *source) load(r *http.Request) ([]byte, bool) {
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, s.endpoint, nil)
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Authorization", "Bearer "+s.token)
+	res, err := s.client.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = res.Body.Close() }()
+	kind, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
+	if err != nil || kind != "application/json" || res.StatusCode != http.StatusOK ||
+		res.ContentLength > maxSourceBody || res.Header.Get("Content-Encoding") != "" {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, maxSourceBody+1))
+	if err != nil || len(data) > maxSourceBody {
+		return nil, false
+	}
+	return project(data, s.bridge, s.secrets)
+}

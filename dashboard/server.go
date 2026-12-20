@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-func routes() http.Handler {
+func routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/version", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
