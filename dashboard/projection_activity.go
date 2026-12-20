@@ -34,7 +34,10 @@ func activityProjection(in fields, session output) output {
 		out["age_ms"].(int64) > 6000 || out["interval_ms"].(int64) < 1 || out["interval_ms"].(int64) > 6000 {
 		return nil
 	}
-	if session["source"] != "torrent" && (out["ram_bytes"] != nil || out["disk_bytes"] != nil || out["fetch_bytes"] != nil) {
+	// Core samples all three source totals together for torrents only.
+	known := out["ram_bytes"] != nil
+	if (out["disk_bytes"] != nil) != known || (out["fetch_bytes"] != nil) != known ||
+		known && session["source"] != "torrent" {
 		return nil
 	}
 	if out["buffer_seconds"] != nil {
@@ -60,8 +63,9 @@ func stallProjection(raw json.RawMessage) []output {
 			return nil
 		}
 		in, event := object(item), output{}
+		// Core truncates durations just over one second to 1000 ms.
 		if !in.counts(event, "age_ms duration_ms", false) || !in.flags(event, "after_seek") ||
-			event["age_ms"].(int64) < previous {
+			event["duration_ms"].(int64) < 1000 || event["age_ms"].(int64) < previous {
 			return nil
 		}
 		previous = event["age_ms"].(int64)
