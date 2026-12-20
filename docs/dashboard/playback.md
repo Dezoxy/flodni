@@ -35,7 +35,8 @@ unknown.
   can exceed file size. None of these figures measures viewing time.
 - Download speed and peer and seeder counts cover the whole torrent.
   Several rows may share one swarm. The view drops those figures when
-  the sample is missing or more than 45 whole seconds old.
+  the sample is missing or more than 45 whole seconds old. Sample age
+  includes the time spent fetching and reading the response.
 
 ## Refresh and integration
 

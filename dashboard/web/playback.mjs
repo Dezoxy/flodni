@@ -37,7 +37,7 @@ function title(value) {
   return value;
 }
 
-export function playback(core) {
+export function playback(core, elapsedMs = 0) {
   const total = count(core?.open_sessions);
   if (total === null) return message('invalid');
   const { sessions, sessions_visible: visible } = core;
@@ -46,7 +46,8 @@ export function playback(core) {
       sessions.length > Math.min(total, 64) || (!visible && sessions.length)) return message('invalid');
   if (!visible) return message('restricted', total);
 
-  const age = count(core.swarm?.age_seconds);
+  const sampleAge = count(core.swarm?.age_seconds);
+  const age = sampleAge === null ? null : sampleAge + Math.floor(elapsedMs / 1000);
   const fresh = age !== null && age <= 45;
   const rows = [];
   for (const session of sessions) {
@@ -61,6 +62,7 @@ export function playback(core) {
   return {
     state: total ? 'ready' : 'empty', rows, total, confirmed, unconfirmed: rows.length - confirmed,
     partial: total > rows.length, age, fresh,
+    expiresInMs: fresh ? (46 - sampleAge) * 1000 - elapsedMs : 0,
   };
 }
 
@@ -100,6 +102,7 @@ function rate(bytes) {
 }
 
 async function readPlayback(signal, request) {
+  const started = Date.now();
   try {
     const response = await request('/api/core', {
       mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
@@ -108,7 +111,8 @@ async function readPlayback(signal, request) {
     if (response.status === 404) return message('unconfigured');
     if (response.status === 401) return message('login');
     if (!response.ok) return message('unavailable');
-    return playback(await response.json());
+    const core = await response.json();
+    return playback(core, Math.max(0, Date.now() - started));
   } catch (error) {
     return message(error.name === 'SyntaxError' ? 'invalid' : 'unavailable');
   }
@@ -127,8 +131,8 @@ export function watchPlayback(signal, receive, visibility = document, request = 
     if (data.fresh) {
       expiry = setTimeout(() => {
         const rows = data.rows.map(row => ({ ...row, peers: null, seeders: null, rate_bps: null }));
-        receive({ ...data, rows, fresh: false });
-      }, (46 - data.age) * 1000);
+        receive({ ...data, rows, fresh: false, expiresInMs: 0 });
+      }, data.expiresInMs);
     }
     return receive(data);
   }

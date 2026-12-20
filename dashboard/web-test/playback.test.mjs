@@ -90,7 +90,7 @@ test('raw identifiers, unexpected labels and unsafe titles never reach the displ
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function setup(t) {
-  t.mock.timers.enable({ apis: ['setInterval','setTimeout'] });
+  t.mock.timers.enable({ apis: ['Date','setInterval','setTimeout'] });
   const doc = new EventTarget();
   doc.hidden = false;
   const controller = new AbortController();
@@ -158,4 +158,29 @@ test('rates expire between polls, request errors expose no provider data and che
     assert.equal(seen.at(-1).state,state);
     assert.doesNotMatch(JSON.stringify(seen.at(-1)),/private/);
   }
+});
+
+test('a slow response can arrive stale without losing session reads', async t => {
+  const { doc, controller, tick } = setup(t);
+  const seen = [];
+  await watchPlayback(controller.signal, data => seen.push(data), doc, async () => {
+    tick(3000);
+    return Response.json({ ...core, swarm: { age_seconds: 45 } });
+  });
+  assert.equal(seen.at(-1).fresh, false);
+  assert.equal(seen.at(-1).rows[0].rate_bps, null);
+  assert.equal(seen.at(-1).rows[0].reads, 4);
+});
+
+test('expiry subtracts the full response delay including partial seconds', async t => {
+  const { doc, controller, tick } = setup(t);
+  const seen = [];
+  await watchPlayback(controller.signal, data => seen.push(data), doc, async () => {
+    tick(3250);
+    return Response.json({ ...core, swarm: { age_seconds: 42 } });
+  });
+  tick(749);
+  assert.equal(seen.at(-1).rows[0].peers, 8);
+  tick(1);
+  assert.equal(seen.at(-1).rows[0].peers, null);
 });
