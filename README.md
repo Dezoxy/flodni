@@ -783,9 +783,10 @@ form. Use the up and down arrows to browse results, Enter to focus a field
 and Escape to clear the search. Opening an Advanced section this way leaves
 your saved mode unchanged.
 
-Review inline validation hints before saving. **Save Config** and **Apply
-Settings** act on their respective forms. If a save cannot be confirmed,
-reload to check the stored settings before retrying.
+Each form enables its save button only after loading its settings. If a
+load fails, reload the panel before editing that form. Review inline
+validation hints before saving. If a save cannot be confirmed, reload to
+check the stored settings before retrying.
 
 #### Panel sign-in (session cookie)
 

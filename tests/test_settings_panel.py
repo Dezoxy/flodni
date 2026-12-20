@@ -16,6 +16,7 @@ class Panel(HTMLParser):
         self.styles = []
         self.by_id = {}
         self.forms = {}
+        self.submit_buttons = {}
         self.form = None
         self.labels = set()
 
@@ -23,6 +24,8 @@ class Panel(HTMLParser):
         values = dict(attrs)
         if tag == "form":
             self.form = values["id"]
+        if tag == "button" and values.get("type") == "submit":
+            self.submit_buttons[self.form] = values
         if tag == "label":
             self.labels.add(values.get("for"))
         if "id" in values:
@@ -112,5 +115,51 @@ assert.deepEqual(matchingSettings(items, "swarm upload"), [upload]);
 for (const query of [" ", "private value", ".*", "limits token"]) {
     assert.deepEqual(matchingSettings(items, query), []);
 }
+"""
+        subprocess.run(["node", "-e", script], check=True, timeout=10)
+
+    def test_only_settings_submissions_start_disabled(self):
+        for name in ("flodni-form", "gostorm-form"):
+            self.assertIn("disabled", self.page.submit_buttons[name])
+        self.assertNotIn("disabled", self.page.submit_buttons["signin-form"])
+
+    @unittest.skipUnless(shutil.which("node"), "Node is unavailable")
+    def test_failed_load_survives_edits_until_its_own_form_loads(self):
+        start = self.source.index("function reportStatus(")
+        end = self.source.index("async function submitSettings(", start)
+        script = """
+const assert = require("node:assert/strict");
+function fakeForm() {
+    const button = {disabled: true}, status = {textContent: "", className: ""};
+    status.classList = {contains: name => status.className.split(" ").includes(name)};
+    return {
+        button, status,
+        querySelector(key) { return key === ".status-msg" ? status : button; },
+        addEventListener(event, callback) { this[event] = callback; }
+    };
+}
+const left = fakeForm(), right = fakeForm();
+const document = {querySelectorAll: () => [left, right]};
+"""
+        script += self.source[start:end]
+        script += """
+(async () => {
+    const success = async () => {};
+    const failure = async () => { throw Error("untrusted detail"); };
+    await loadSettings(left, failure);
+    await loadSettings(right, success);
+    const message = left.status.textContent;
+    assert(message && !message.includes("untrusted detail"));
+    left.input({isTrusted: true});
+    assert.equal(left.status.textContent, message);
+    assert(left.button.disabled);
+    assert(!right.button.disabled);
+    await loadSettings(left, success);
+    assert.equal(left.status.textContent, "");
+    assert(!left.button.disabled);
+    await loadSettings(right, failure);
+    assert(right.button.disabled);
+    assert(!left.button.disabled);
+})().catch(err => { console.error(err); process.exitCode = 1; });
 """
         subprocess.run(["node", "-e", script], check=True, timeout=10)

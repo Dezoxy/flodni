@@ -647,7 +647,7 @@
                         </div>
                     </div>
 
-                    <button type="submit" class="btn btn-primary">Save Config</button>
+                    <button type="submit" class="btn btn-primary" disabled>Save Config</button>
                     <div id="flodni-status" class="status-msg" role="status"></div>
                 </form>
             </div>
@@ -827,7 +827,7 @@
                             </div>
                         </div>
 
-                        <button type="submit" class="btn btn-primary">Apply Settings</button>
+                        <button type="submit" class="btn btn-primary" disabled>Apply Settings</button>
                         <div id="gostorm-status" class="status-msg" role="status"></div>
                     </form>
                 </div>
@@ -1221,14 +1221,31 @@
         let _couplingLoaded = 0;
         function markCouplingLoaded() { if (++_couplingLoaded >= 2) updateReadaheadCoupling(); }
 
-        // Keep feedback available until the next edit, even after a network error.
+        // A form can save only after its own baseline has loaded successfully.
         function reportStatus(status, message, ok) {
             status.className = 'status-msg ' + (ok ? 'status-success' : 'status-error');
             status.textContent = message;
         }
+        async function loadSettings(form, populate) {
+            const save = form.querySelector('button[type="submit"]');
+            const status = form.querySelector('.status-msg');
+            save.disabled = true;
+            try {
+                await populate();
+                if (status.classList.contains('status-error')) {
+                    status.textContent = '';
+                    status.className = 'status-msg';
+                }
+                save.disabled = false;
+            } catch {
+                reportStatus(status, 'Settings could not be loaded. Reload before editing.', false);
+            }
+        }
         for (const form of document.querySelectorAll('main form')) {
             form.addEventListener('input', event => {
-                if (event.isTrusted) form.querySelector('.status-msg').textContent = '';
+                if (event.isTrusted && !form.querySelector('button[type="submit"]').disabled) {
+                    form.querySelector('.status-msg').textContent = '';
+                }
             });
         }
         async function submitSettings(status, path, options) {
@@ -1281,11 +1298,12 @@
         }
 
         async function loadEngine() {
-            try {
+            const form = document.getElementById('flodni-form');
+            await loadSettings(form, async () => {
                 const res = await api('/api/config');
                 if (!res.ok) throw new Error();
                 originalEngine = await res.json();
-                const form = document.getElementById('flodni-form');
+                if (!Number.isFinite(originalEngine?.read_ahead_budget_mb)) throw new Error();
                 ENGINE_ROOT_KEYS.forEach(k => {
                     const input = document.querySelector(`[name="${k}"]`);
                     if (input && input.type === 'range') {
@@ -1315,13 +1333,12 @@
                     form.querySelector('[data-nested="plex.tv_library_id"]').value = p.tv_library_id ?? p.TVLibraryID ?? 0;
                 }
                 markCouplingLoaded();
-            } catch {
-                reportStatus(document.getElementById('flodni-status'), 'Settings could not be loaded. Reload before editing.', false);
-            }
+            });
         }
 
         document.getElementById('flodni-form').onsubmit = async (e) => {
             e.preventDefault();
+            if (e.target.querySelector('button[type="submit"]').disabled) return;
             const status = document.getElementById('flodni-status');
             const formData = new FormData(e.target);
             const data = { ...originalEngine };
@@ -1387,7 +1404,8 @@
         }
 
         async function loadCore() {
-            try {
+            const form = document.getElementById('gostorm-form');
+            await loadSettings(form, async () => {
                 const res = await api('/api/gostorm/settings', {
                     method: 'POST',
                     body: JSON.stringify({ action: 'get' }),
@@ -1395,7 +1413,7 @@
                 });
                 if (!res.ok) throw new Error();
                 originalCore = await res.json();
-                const form = document.getElementById('gostorm-form');
+                if (!Number.isFinite(originalCore?.CacheSize)) throw new Error();
                 const csVal = Math.round(originalCore.CacheSize / (1024 * 1024));
                 const csSlider = form.querySelector('[name="cacheSize"]');
                 loadRange(csSlider, csVal, ' MB');
@@ -1418,13 +1436,12 @@
                 updateAdaptiveShieldState();
                 // Trigger warnings after load
                 document.querySelectorAll('[data-warn-below], [data-warn-above]').forEach(i => i.dispatchEvent(new Event('input')));
-            } catch {
-                reportStatus(document.getElementById('gostorm-status'), 'Settings could not be loaded. Reload before editing.', false);
-            }
+            });
         }
 
         document.getElementById('gostorm-form').onsubmit = async (e) => {
             e.preventDefault();
+            if (e.target.querySelector('button[type="submit"]').disabled) return;
             const status = document.getElementById('gostorm-status');
             const formData = new FormData(e.target);
             const sets = { ...originalCore };
