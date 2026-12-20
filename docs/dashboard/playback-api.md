@@ -32,7 +32,9 @@ session, which multiple handles can share. A media scan can also open one.
 | `peers`, `seeders`, `rate_bps` | Connected peer and seeder counts and useful download bytes per second for the whole torrent. |
 
 Ahead and frontier reuse the open session calculation, bounded to 1 GiB
-past the read. Both are null when unavailable. The player offset measures
+past the read. Piece lookup uses only the live in-memory torrent. A miss
+never loads a stored record or extends the torrent lifetime. Both fields
+are null when unavailable. The player offset measures
 a file position and does not establish a playback timestamp. Swarm fields
 use the same sample as the summary and are null without a matching torrent
 or when `swarm.age_seconds` exceeds 45. An unknown seeder count remains null.

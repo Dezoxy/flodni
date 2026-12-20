@@ -297,6 +297,21 @@ func parseHash(hashHex string) (metainfo.Hash, bool) {
 	return h, true
 }
 
+// PeekLiveTorrent checks only the in-memory registry, without extending expiry.
+func PeekLiveTorrent(hashHex string) *Torrent {
+	hash, ok := parseHash(hashHex)
+	if !ok {
+		return nil
+	}
+	btsMu.RLock()
+	server := bts
+	btsMu.RUnlock()
+	if server == nil {
+		return nil
+	}
+	return server.GetTorrent(hash)
+}
+
 // PeekTorrent gets a torrent from RAM or DB WITHOUT resetting its expiration timer (V301)
 func PeekTorrent(hashHex string) *Torrent {
 	btsMu.RLock()
