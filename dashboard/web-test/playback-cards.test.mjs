@@ -1,0 +1,107 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { bufferSegments, playback } from '../web/playback.mjs';
+
+const activity = {
+  age_ms: 100, interval_ms: 2000, delivery_bps: 20, average_bps: 10,
+  buffer_seconds: 3, ram_bytes: 0, disk_bytes: 80, fetch_bytes: 20,
+};
+const plex = {
+  position_ms: 0, duration_ms: 3600000, state: 'paused', decision: 'directplay',
+  client: 'Plex for Android (TV)', video_codec: 'hevc', audio_codec: 'eac3', resolution: '4k',
+  player_label: 'Living room TV',
+};
+const event = { age_ms: 0, duration_ms: 1000, after_seek: true };
+const recent_stalls = [event, { ...event, age_ms: 4500, after_seek: false }];
+function row(patch = {}, elapsed = 0) {
+  const session = {
+    title: 'Winter Atlas', source: 'torrent', confirmed: true, size_bytes: 1000, ahead_bytes: 39,
+    activity, plex, recent_stalls, ...patch,
+  };
+  return playback({ open_sessions: 1, sessions_visible: true, sessions: [session] }, elapsed).rows[0];
+}
+
+test('optional delivery, Plex and stall groups are independent and strip unknown properties', () => {
+  const rich = row({
+    activity: { ...activity, url: 'private' }, plex: { ...plex, ip: 'private' },
+    recent_stalls: recent_stalls.map(item => ({ ...item, id: 'private' })),
+  });
+  assert.deepEqual(rich.activity, activity);
+  assert.deepEqual(rich.plex, plex);
+  assert.deepEqual(rich.recent_stalls, recent_stalls);
+  assert.doesNotMatch(JSON.stringify(rich), /private/);
+  const old = row({ activity: undefined, plex: undefined, recent_stalls: undefined });
+  assert.equal(old.title, 'Winter Atlas');
+  for (const key of ['activity', 'plex', 'recent_stalls']) assert.ok(!old[key]);
+});
+
+test('delivery expires with request latency and preserves zero and unknown separately', () => {
+  assert.deepEqual(row({}, 5900).activity, activity);
+  const stale = row({}, 5901);
+  assert.ok(!stale.activity);
+  assert.deepEqual(stale.recent_stalls, recent_stalls);
+  assert.deepEqual(stale.plex, plex);
+  const idle = { ...activity, delivery_bps: 0, average_bps: 0, buffer_seconds: null,
+    ram_bytes: null, disk_bytes: null, fetch_bytes: null };
+  assert.deepEqual(row({ source: 'usenet', activity: idle }).activity, idle);
+  assert.equal(row({ ahead_bytes: 0, activity: { ...activity, buffer_seconds: 0 } }).activity.buffer_seconds, 0);
+  assert.ok(!row({ source: 'usenet' }).activity);
+  assert.ok(!row({ ahead_bytes: null }).activity);
+  for (const bad of [{ age_ms: -1 }, { age_ms: 6001 }, { interval_ms: 0 }, { interval_ms: 6001 },
+    { delivery_bps: 0 }, { average_bps: 0 }, { buffer_seconds: 4 }, { disk_bytes: null },
+    { ram_bytes: '0' }, { fetch_bytes: 2 ** 53 }]) {
+    assert.ok(!row({ activity: { ...activity, ...bad } }).activity);
+  }
+});
+
+test('only confirmed, known sources accept screened Plex details and valid clock readings', () => {
+  assert.deepEqual(row({ source: 'usenet' }).plex, plex);
+  for (const patch of [{ confirmed: false }, { source: 'unknown' }]) assert.ok(!row(patch).plex);
+  for (const key of ['client','state','decision','audio_codec','video_codec','resolution']) {
+    assert.ok(!row({ plex: { ...plex, [key]: 'private' } }).plex);
+  }
+  for (const patch of [{ position_ms: 3600001 }, { duration_ms: 0 }, { position_ms: -1 },
+    { duration_ms: '1000' }, { position_ms: 2 ** 53 }]) {
+    assert.ok(!row({ plex: { ...plex, ...patch } }).plex);
+  }
+  const unknown = { ...plex, position_ms: null, duration_ms: null, decision: 'unknown' };
+  assert.deepEqual(row({ plex: unknown }).plex, unknown);
+  for (const player_label of ['/private/path', 'deadbeef', 'TV\n', 'x'.repeat(65)]) {
+    const screened = row({ plex: { ...plex, player_label } });
+    assert.ok(!screened.plex.player_label);
+    assert.equal(screened.plex.client, plex.client);
+  }
+});
+
+test('recent stalls require bounded newest-first measurements with explicit seek attribution', () => {
+  assert.equal(row({ recent_stalls: Array(8).fill(event) }).recent_stalls.length, 8);
+  for (const bad of [null, [null], Array(9).fill(event), recent_stalls.toReversed(),
+    [{ ...event, duration_ms: 999 }], [{ ...event, age_ms: -1 }], [{ ...event, after_seek: 1 }]]) {
+    const result = row({ recent_stalls: bad });
+    assert.ok(!result.recent_stalls);
+    assert.equal(result.activity.average_bps, 10);
+  }
+});
+
+test('file segments require a measured read end and distinguish verified from additional ahead', () => {
+  const offsets = { last_read_offset: 100, last_read_end: 200, frontier_offset: 220 };
+  const expected = [
+    { kind: 'read', start: 100, end: 200 },
+    { kind: 'verified', start: 200, end: 220 },
+    { kind: 'ahead', start: 220, end: 239 },
+  ];
+  assert.deepEqual(bufferSegments(row(offsets)), expected);
+  for (const last_read_end of [undefined, null, -1, 99, 1001, '200']) {
+    assert.deepEqual(bufferSegments(row({ ...offsets, last_read_end })), []);
+  }
+  assert.deepEqual(bufferSegments(row({ ...offsets, last_read_offset: null })), []);
+  assert.deepEqual(bufferSegments(row({ ...offsets, frontier_offset: null })), [
+    expected[0], { kind: 'ahead', start: 200, end: 239 },
+  ]);
+  assert.deepEqual(bufferSegments(row({ ...offsets, ahead_bytes: null })), expected.slice(0, 2));
+  for (const patch of [{ ahead_bytes: 801 }, { frontier_offset: 199 }, { frontier_offset: 240 }]) {
+    assert.deepEqual(bufferSegments(row({ ...offsets, ...patch })), [expected[0]]);
+  }
+  assert.deepEqual(bufferSegments(row({ ...offsets, last_read_end: 1000, frontier_offset: 1000, ahead_bytes: 0 })),
+    [{ kind: 'read', start: 100, end: 1000 }]);
+});
