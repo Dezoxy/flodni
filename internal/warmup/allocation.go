@@ -440,6 +440,23 @@ func (g *AllocationGuard) Counters() AllocationCounters {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.countersLocked()
+}
+
+// TryCounters skips a busy guard. Reservations can hold mu while sampling
+// the filesystem. A disabled guard is a known state, not a busy one.
+func (g *AllocationGuard) TryCounters() (AllocationCounters, bool) {
+	if g == nil {
+		return AllocationCounters{}, true
+	}
+	if !g.mu.TryLock() {
+		return AllocationCounters{}, false
+	}
+	defer g.mu.Unlock()
+	return g.countersLocked(), true
+}
+
+func (g *AllocationGuard) countersLocked() AllocationCounters {
 	return AllocationCounters{
 		Enabled: true, StartupVerified: g.sample != nil, LimitBytes: g.limit,
 		ReservedBytes: g.reservedBytesLocked(), Refusals: g.refusals,

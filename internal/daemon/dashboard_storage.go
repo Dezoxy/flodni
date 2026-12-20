@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"flodni/internal/usenet"
 	"flodni/internal/warmer"
 	"flodni/internal/warmup"
 )
@@ -36,11 +37,14 @@ type dashboardVolume struct {
 	Refusals        uint64 `json:"refusals"`
 }
 
-func summarizeCache(start warmup.StartInfo) dashboardCache {
-	v := app.cacheVolume.Counters()
+func summarizeCache(start warmup.StartInfo) *dashboardCache {
+	v, ok := app.cacheVolume.TryCounters()
+	if !ok {
+		return nil
+	}
 	d := warmup.DiskWarmup
 	enabled := d != nil || start.LegacyRequested || v.Enabled || gc().WarmupDir != ""
-	out := dashboardCache{
+	out := &dashboardCache{
 		Enabled: enabled, Ready: d != nil, Degraded: enabled && d == nil,
 		Volume: dashboardVolume{
 			Enabled: v.Enabled, StartupVerified: v.StartupVerified,
@@ -120,10 +124,19 @@ type dashboardWindowWarmup struct {
 	FetchedBytes   uint64 `json:"fetched_bytes"`
 }
 
-func summarizeUsenet() dashboardUsenet {
-	s := app.usenet.status()
+func summarizeUsenet() *dashboardUsenet {
+	u := app.usenet
+	var catalog usenet.CatalogStatus
+	if u != nil && u.library != nil {
+		var ok bool
+		catalog, ok = u.library.TryStatus()
+		if !ok {
+			return nil
+		}
+	}
+	s := u.statusWithCatalog(catalog)
 	c, w, job := s.Catalog, s.WindowCache, s.WindowWarmup
-	out := dashboardUsenet{
+	out := &dashboardUsenet{
 		Enabled: s.Enabled, Ready: s.Ready, Degraded: s.Degraded, Connections: s.Connections,
 		Catalog: dashboardCatalog{
 			UsageKnown: c.UsageKnown, LimitBytes: c.LimitBytes,

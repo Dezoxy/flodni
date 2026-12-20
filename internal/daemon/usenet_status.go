@@ -47,6 +47,14 @@ type usenetWindowCacheStatus struct {
 }
 
 func (u *usenetRuntime) status() usenetStatus {
+	var catalog usenet.CatalogStatus
+	if u != nil && u.library != nil {
+		catalog = u.library.Status()
+	}
+	return u.statusWithCatalog(catalog)
+}
+
+func (u *usenetRuntime) statusWithCatalog(catalog usenet.CatalogStatus) usenetStatus {
 	if u == nil {
 		return usenetStatus{}
 	}
@@ -63,7 +71,7 @@ func (u *usenetRuntime) status() usenetStatus {
 		cache.Refusals, cache.Evictions, cache.Corrupt = stats.Refusals, stats.Evictions, stats.Corrupt
 	}
 	if u.library != nil {
-		status.Catalog = u.library.Status()
+		status.Catalog = catalog
 		status.ArchiveKeyReady = u.library.ArchiveKeyReady()
 		switch {
 		case status.Reason != "":

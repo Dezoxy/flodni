@@ -1,9 +1,14 @@
 # Dashboard storage and Usenet summaries
 
-The [Core summary](core.md) at `GET /api/dashboard/v1` includes two more
+The [Core summary](core.md) at `GET /api/dashboard/v1` has two optional
 top-level objects, `cache` and `usenet`. Core reads existing in-memory state.
 A refresh never samples the filesystem, queues work or contacts a provider.
 The objects contain no paths, identifiers, connection details or error text.
+
+Core omits `cache` if the allocation guard is busy and `usenet` if the catalog
+is busy. Both may be absent from one response. Treat a missing object as
+temporarily unavailable. A disabled component still reports `enabled: false`.
+The next refresh tries each snapshot independently.
 
 All fields below are integers except the named booleans, nested objects and
 nullable byte counts. Limits and sizes use bytes. Unknown usage is `null`.

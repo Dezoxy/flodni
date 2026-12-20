@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 
@@ -141,5 +142,31 @@ func TestDashboardStorageLegacyFailure(t *testing.T) {
 	cache := summarizeCache(warmup.StartInfo{LegacyRequested: true})
 	if !cache.Enabled || !cache.Degraded || cache.Ready || cache.TrackedBytes != nil {
 		t.Fatalf("legacy disk failure: %+v", cache)
+	}
+}
+
+func TestDashboardStorageOmitsOnlyBusyBlock(t *testing.T) {
+	setupDashboardStorage(t)
+	for _, busy := range []string{"cache", "usenet"} {
+		var summary dashboardSummary
+		if busy != "cache" {
+			summary.Cache = summarizeCache(warmup.StartInfo{})
+		}
+		if busy != "usenet" {
+			summary.Usenet = summarizeUsenet()
+		}
+		body, err := json.Marshal(summary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(body, &fields); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"cache", "usenet", "memory", "open_sessions"} {
+			if _, present := fields[key]; present == (key == busy) {
+				t.Errorf("busy %s, %s present = %v", busy, key, present)
+			}
+		}
 	}
 }

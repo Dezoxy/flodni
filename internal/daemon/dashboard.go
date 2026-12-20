@@ -10,8 +10,8 @@ import (
 )
 
 type dashboardSummary struct {
-	Cache           dashboardCache     `json:"cache"`
-	Usenet          dashboardUsenet    `json:"usenet"`
+	Cache           *dashboardCache    `json:"cache,omitempty"`
+	Usenet          *dashboardUsenet   `json:"usenet,omitempty"`
 	Version         string             `json:"version"`
 	UptimeSeconds   int64              `json:"uptime_seconds"`
 	Swarm           *dashboardSwarm    `json:"swarm"`
