@@ -1063,40 +1063,30 @@ type FilePieceMap struct {
 	Complete   []bool
 }
 
-// FilePieces snapshots which pieces cover file fileID's bytes [from, limit), or nil when the
-// torrent is not hydrated, has no info yet, or has no such file. It never wakes a torrent
-// (PeekTorrent). The piece bitmap is read in one call under the engine's client read lock.
+// FilePieces snapshots the pieces covering fileID's bytes [from, limit).
+// A RAM miss returns nil without a database lookup, wake or expiry refresh.
 func FilePieces(hash string, fileID int, from, limit int64) *FilePieceMap {
 	if from < 0 || limit <= from {
 		return nil
 	}
-	t := torr.PeekTorrent(hash)
-	if t == nil || t.Torrent == nil {
+	return filePieces(torr.PeekLiveTorrent(hash), fileID, from, limit)
+}
+
+func filePieces(t *torr.Torrent, fileID int, from, limit int64) *FilePieceMap {
+	// Close can clear the wrapper pointer at any time. Keep one generation
+	// for the file offset, piece length and the engine's locked bitmap read.
+	live := t.UnderlyingTorrent()
+	file := t.ResidentFile(live, fileID)
+	if file == nil {
 		return nil
 	}
-	info := t.Torrent.Info()
+	info := live.Info()
 	if info == nil || info.PieceLength <= 0 {
 		return nil
 	}
-	var path string
-	for _, fs := range t.Status().FileStats {
-		if fs != nil && fs.Id == fileID {
-			path = fs.Path
-			break
-		}
-	}
-	if path == "" {
-		return nil
-	}
-	for _, f := range t.Files() {
-		if f.Path() != path {
-			continue
-		}
-		pl := info.PieceLength
-		first := int((f.Offset() + from) / pl)
-		last := int((f.Offset() + limit - 1) / pl)
-		return &FilePieceMap{PieceLen: pl, FileOffset: f.Offset(), First: first,
-			Complete: t.Torrent.CompletePieces(first, last-first+1)}
-	}
-	return nil
+	pl := info.PieceLength
+	first := int((file.Offset() + from) / pl)
+	last := int((file.Offset() + limit - 1) / pl)
+	return &FilePieceMap{PieceLen: pl, FileOffset: file.Offset(), First: first,
+		Complete: live.CompletePieces(first, last-first+1)}
 }

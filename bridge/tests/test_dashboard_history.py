@@ -1,0 +1,200 @@
+"""Private Bridge history, using synthetic counters and a loopback listener."""
+
+import contextlib
+import http.client
+import json
+import os
+from datetime import date, timedelta
+from unittest.mock import patch
+
+from test_bridge import LocalBridgeTest
+from test_dashboard_api import PATH
+from test_status_page import free_port
+
+
+class DashboardHistoryChecks(LocalBridgeTest):
+    def setUp(self):
+        super().setUp()
+        b = self.bridge
+        self.today = date(2027, 1, 1)
+        self.enterContext(patch.object(b, "stats_day", side_effect=lambda: self.today))
+        directory = os.open(self.root, os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+        b.Bridge.counts = self.counts = b.DailyCounts(directory)
+        self.store = b.Store(self.root / "torrents.json")
+        self.news = b.Usenet("a" * 32)
+        self.port = free_port()
+        os.environ.update(BRIDGE_UI_PORT=str(self.port), BRIDGE_DASHBOARD_API="1")
+        self.token = "T" * 32
+        (self.root / "bridge-dashboard-token").write_text(self.token)
+        (self.root / "bridge-ui-password").write_text("synthetic-viewer")
+        self.enterContext(b.status_listener(self.store, self.news, "synthetic-api"))
+
+    def read(self):
+        with contextlib.closing(
+            http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        ) as client:
+            client.request(
+                "GET", PATH, headers={"Authorization": "Bearer " + self.token}
+            )
+            with client.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+                body = response.read()
+                self.assertLessEqual(len(body), 256 << 10)
+                return json.loads(body)
+
+    def test_calendar_window_and_distinct_app_protocol_and_outcome_counts(self):
+        today = self.today.isoformat()
+        last = (self.today - timedelta(days=29)).isoformat()
+        expired = (self.today - timedelta(days=30)).isoformat()
+        cloud = {"posts": 3, "items": 5, "jobs": 2, "retries": 1, "failed": 1}
+        news = {
+            "staged": 1,
+            "held": 2,
+            "rejected": 3,
+            "client_imported_jobs": 1,
+            "client_imported_rows": 6,
+            "client_grabbed_rows": 6,
+            "client_unavailable_jobs": 2,
+            "client_overflow_jobs": 1,
+        }
+        self.counts.days = {
+            expired: {"sonarr-cloud": {"jobs": 999}},
+            last: {"sonarr-cloud": {**cloud, "info_polls": 12}},
+            today: {
+                "radarr-usenet": {**news, "queue_polls": 5, "busy_uploads": 2},
+                "unknown-usenet": {"history_polls": 4},
+                "sonarr-cloud": {"info_polls": 3},
+            },
+        }
+        self.assertIsNone(self.bridge.Bridge.history)
+        with (
+            patch.object(self.counts, "save", side_effect=AssertionError) as save,
+            patch.object(
+                self.bridge, "read_counts", side_effect=AssertionError
+            ) as read,
+            patch.object(
+                self.bridge, "client_history", side_effect=AssertionError
+            ) as client,
+        ):
+            self.assertEqual(
+                self.read()["history"],
+                {
+                    "status": "ok",
+                    "today": today,
+                    "rows": [
+                        {
+                            "day": today,
+                            "app": "radarr",
+                            "protocol": "usenet",
+                            "counts": news,
+                        },
+                        {
+                            "day": last,
+                            "app": "sonarr",
+                            "protocol": "torrent",
+                            "counts": cloud,
+                        },
+                    ],
+                },
+            )
+            self.today += timedelta(days=1)
+            history = self.read()["history"]
+            self.assertEqual(history["today"], "2027-01-02")
+            self.assertEqual([row["day"] for row in history["rows"]], [today])
+            self.assertIn(expired, self.counts.days)
+            for fn in (save, read, client):
+                fn.assert_not_called()
+
+    def test_offline_busy_degraded_and_no_observations_leave_jobs_visible(self):
+        self.store.torrents["row"] = self.store.new_job(
+            "f" * 40, "Film", "radarr-cloud"
+        )
+        with patch.object(self.bridge.Bridge, "counts", None):
+            baseline = self.read()
+            self.assertNotIn("history", baseline)
+        self.assertEqual(baseline["jobs"][0]["title"], "Film")
+
+        def check(status):
+            result = self.read()
+            self.assertEqual(
+                result.pop("history"),
+                {
+                    "status": status,
+                    "today": self.today.isoformat(),
+                    "rows": [],
+                },
+            )
+            self.assertEqual(result, baseline)
+
+        check("ok")
+        self.counts.record("radarr-cloud", posts=1)
+        with self.counts.lock:
+            check("busy")
+        with patch.object(self.counts, "degraded", True):
+            check("degraded")
+        self.assertEqual(self.read()["history"]["status"], "ok")
+
+    def test_bad_rows_cannot_leak_or_publish_a_partial_history(self):
+        today = self.today.isoformat()
+        for bad in (
+            {"private": {"posts": 1}},
+            {"sonarr-cloud": {"private": 2}},
+            {"sonarr-cloud": {"held": 1}},
+            {"radarr-usenet": {"posts": "private"}},
+            {"radarr-usenet": {"posts": 1 << 53}},
+            {"radarr-usenet": {"posts": True}},
+            {"radarr-usenet": {"posts": 0}},
+            {},
+            None,
+        ):
+            self.counts.days = {
+                today: {"sonarr-cloud": {"posts": 1}},
+                "2026-12-31": bad,
+            }
+            with self.subTest(bad=bad):
+                self.assertEqual(
+                    self.read()["history"],
+                    {"status": "degraded", "today": today, "rows": []},
+                )
+                self.assertFalse(self.counts.lock.locked())
+        for key in ("private", "2027-01-02", "20270101"):
+            self.counts.days = {key: {"sonarr-cloud": {"posts": 1}}}
+            self.assertEqual(self.read()["history"]["status"], "degraded")
+
+    def test_full_snapshot_fits_dashboard_body_limit_and_includes_all_categories(self):
+        b = self.bridge
+        largest = (1 << 53) - 1
+        self.counts.days = {
+            (self.today - timedelta(days=i)).isoformat(): {
+                category: {event: largest for event in b.STATS_EVENTS[category]}
+                for category in (*b.CATEGORIES, *b.USENET_CATEGORIES)
+            }
+            for i in range(30)
+        }
+        for i in range(200):
+            self.news.jobs[i] = {
+                "name": "é" * 80,
+                "category": "sonarr-usenet",
+                "status": "Failed",
+                "fail_message": b.USENET_REJECTED,
+            }
+            self.news.rejection_messages[i] = (
+                b.NZB_DETAILS["nzb_no_supported_video"]["opaque_or_ambiguous"]
+                + " (Flodni HTTP 422, nzb_no_supported_video, opaque_or_ambiguous)"
+            )
+        snapshot = self.read()
+        self.assertEqual(len(snapshot["jobs"]), 200)
+        self.assertEqual(
+            snapshot["jobs"][0]["detail"], "nzb_no_supported_video.opaque_or_ambiguous"
+        )
+        rows = snapshot["history"]["rows"]
+        self.assertEqual(len(rows), 120)
+        self.assertEqual(len({(r["day"], r["app"], r["protocol"]) for r in rows}), 120)
+        for row in rows:
+            expected = b.SUBMISSIONS | b.CLIENT_EVENTS
+            expected |= (
+                {"failed"} if row["protocol"] == "torrent" else {"rejected", "held"}
+            )
+            self.assertEqual(row["counts"], dict.fromkeys(expected, largest))

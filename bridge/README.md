@@ -319,6 +319,37 @@ or unknown targets return 404, missing or invalid credentials return 401,
 browser headers return 403 and unsupported methods return 405.
 [Loopback tests](tests/test_dashboard_api.py) use synthetic jobs.
 
+### Dashboard history
+
+The optional `history` object reads existing
+[daily counts](#daily-bridge-counts) in memory. An older Bridge or an
+offline counter store can omit it. Current jobs remain usable independently.
+
+- `today` is the Bridge UTC date in `YYYY-MM-DD` form. The window includes
+  today so far and the previous 29 UTC calendar days. Daily counters
+  cannot establish an exact rolling 24-hour total.
+- `status` is `ok`, `busy` if the lock timed out or `degraded` for unusable
+  counters. Only `ok` allows interpreting an empty `rows` array as no
+  recorded events. Both error states return an empty array.
+- `rows` contains up to 120 entries, newest date first. Each has a UTC
+  `day`, the same `app` and `protocol` labels as current jobs and a `counts`
+  object. Only positive observations appear. An omitted counter records
+  no observations. Checks can be off and restarts can leave gaps.
+
+| Group | Allowed counters |
+|---|---|
+| Submissions | `posts`, `items`, `deduplicated_posts`, `deduplicated_items`, `jobs`, `retries`, `saturated`, `admission_failed` |
+| Saved transitions | `staged`, `interrupted`, torrent `failed`, Usenet `held` and `rejected` |
+| Final client checks | `client_imported_jobs`, `client_failed_jobs`, `client_mixed_jobs`, `client_partial_jobs`, `client_unknown_jobs`, `client_unavailable_jobs`, `client_overflow_jobs` |
+| Matching client history | `client_grabbed_rows`, `client_imported_rows`, `client_failed_rows` |
+
+Retries are a subset of jobs. Overflow is part of unavailable checks.
+One final job can have several matching episode rows. The daily store
+records only a total for rejected NZBs. Detailed reasons are available
+only on current jobs while retained in memory.
+[History tests](tests/test_dashboard_history.py) exercise the UTC boundary,
+counter failures and the combined response limit with synthetic data.
+
 ## Operate and recover
 
 - `GET /health` checks the HTTP listener. Run `--check-usenet` inside

@@ -5,17 +5,20 @@ import (
 	"net/http"
 	"time"
 
+	"flodni/internal/apiauth"
 	"flodni/internal/warmup"
 )
 
 type dashboardSummary struct {
-	Cache         dashboardCache  `json:"cache"`
-	Usenet        dashboardUsenet `json:"usenet"`
-	Version       string          `json:"version"`
-	UptimeSeconds int64           `json:"uptime_seconds"`
-	Swarm         *dashboardSwarm `json:"swarm"`
-	Memory        dashboardMemory `json:"memory"`
-	OpenSessions  int             `json:"open_sessions"`
+	Cache           dashboardCache     `json:"cache"`
+	Usenet          dashboardUsenet    `json:"usenet"`
+	Version         string             `json:"version"`
+	UptimeSeconds   int64              `json:"uptime_seconds"`
+	Swarm           *dashboardSwarm    `json:"swarm"`
+	Memory          dashboardMemory    `json:"memory"`
+	OpenSessions    int                `json:"open_sessions"`
+	SessionsVisible bool               `json:"sessions_visible"`
+	Sessions        []dashboardSession `json:"sessions"`
 }
 
 type dashboardMemory struct {
@@ -35,8 +38,7 @@ type dashboardSwarm struct {
 
 // Only the sampler may walk the engine. A missing seeder count makes the
 // total unknown, even when other torrents have connected seeders.
-func summarizeSwarm() *dashboardSwarm {
-	sample := swarmSnapshot.Load()
+func summarizeSwarm(sample *swarmSample) *dashboardSwarm {
 	if sample == nil {
 		return nil
 	}
@@ -64,18 +66,30 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// Only the gate can establish an identity. An open control port keeps
+	// serving the aggregate count without disclosing individual sessions.
+	id, ok := apiauth.IdentityFrom(r.Context())
+	visible := ok && id.Scopes.Has(apiauth.ScopeRead)
+	total, views := dashboardSessions(visible)
 	used, active, entries := raCache.Stats()
+	sample := swarmSnapshot.Load()
+	swarm := summarizeSwarm(sample)
+	if swarm != nil && swarm.AgeSeconds > 45 {
+		sample = nil // keep the aggregate age, withhold stale per-session data
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(dashboardSummary{
 		Cache:         summarizeCache(warmup.Started()),
 		Usenet:        summarizeUsenet(),
 		Version:       AppVersion,
 		UptimeSeconds: int64(time.Since(startTime) / time.Second),
-		Swarm:         summarizeSwarm(),
+		Swarm:         swarm,
 		Memory: dashboardMemory{
 			UsedBytes: used, ActiveBytes: active,
 			BudgetBytes: gc().ReadAheadBudget, Entries: entries,
 		},
-		OpenSessions: openSessionCount(),
+		OpenSessions:    total,
+		SessionsVisible: visible,
+		Sessions:        dashboardPlayback(views, sample),
 	})
 }
