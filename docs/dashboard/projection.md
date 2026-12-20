@@ -8,6 +8,14 @@ Unknown object fields stay private. Required snapshot validation and the
 
 ## Core
 
+Dashboard 2026.12.1 accepts a Core Git tag in the source `version` field
+and returns the [binary version](core.md) through `GET /api/core`. For
+example, `core-v2026.12.29` becomes `v2026.12.29` before Overview and
+Service health read it. Existing `vYYYY.M.N` and `YYYY.M.N` versions pass
+through unchanged. Development builds still appear as `dev`. Malformed
+tags and other product prefixes fail validation. Bridge continues to
+require an unprefixed version.
+
 With opt-in support in Core, a visible, confirmed torrent session can
 include a `player_label` string of up to 64 UTF-8 bytes. Dashboard applies
 the session title character and privacy rules and rejects configured

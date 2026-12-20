@@ -23,6 +23,13 @@ async function loaded(page, id) {
   await page.waitForSelector('main[aria-busy=false] ' + selector);
   assert.ok((await page.locator('main').textContent()).includes(evidence), 'missing data for ' + id);
   assert.equal(await page.locator('#views a[aria-current=page]').getAttribute('href'), '#' + id);
+  if (id === 'overview') {
+    assert.match(await page.locator('.ov-service p').innerText(), /^v2026\.12\.29 · Uptime /);
+  }
+  if (id === 'service-health') {
+    const core = page.locator('.health-cards section').filter({ has: page.getByRole('heading', { name: 'Core' }) });
+    assert.equal(await core.locator('dd').first().innerText(), 'v2026.12.29');
+  }
 }
 
 const click = (page, name) => page.getByRole('button', { name, exact: true }).click();

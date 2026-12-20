@@ -9,8 +9,11 @@ import (
 	"unicode/utf8"
 )
 
+const releaseMonth = `[0-9]{4}\.(?:[1-9]|1[0-2])\.`
+
 var (
-	releaseVersion = regexp.MustCompile(`^[0-9]{4}\.(?:[1-9]|1[0-2])\.[0-9]{1,10}$`)
+	releaseVersion = regexp.MustCompile(`^` + releaseMonth + `[0-9]{1,10}$`)
+	coreReleaseTag = regexp.MustCompile(`^core-v` + releaseMonth + `(?:0|[1-9][0-9]{0,9})$`)
 	devBuild       = regexp.MustCompile(`^dev-[a-f0-9]{40}$`)
 	titleChars     = regexp.MustCompile(`^[\pL\pN ()+\[\]'’-]+$`)
 	privateTitle   = regexp.MustCompile(
@@ -93,8 +96,14 @@ func project(raw []byte, bridge bool, secrets []string) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	if !bridge && devBuild.MatchString(version) {
-		version = "dev"
+	if !bridge {
+		switch {
+		case devBuild.MatchString(version):
+			version = "dev"
+		case coreReleaseTag.MatchString(version):
+			// Existing viewers expect the Core binary version, even for a Git tag.
+			version = strings.TrimPrefix(version, "core-")
+		}
 	}
 	out := output{"version": version}
 	if bridge {

@@ -43,8 +43,9 @@ authentication, readers see the session count but no individual rows.
 }
 ```
 
-- `version` is the Core build version. Uptime counts whole seconds since
-  process startup.
+- `version` is the Core binary version. For example, the Git tag
+  `core-v2026.12.29` for `ghcr.io/dezoxy/flodni-core` corresponds to
+  `v2026.12.29` in the summary. Uptime counts whole seconds since startup.
 - `swarm` is null until the first sample. Core samples open torrents at
   startup and normally every 15 seconds. `age_seconds` counts whole seconds
   since sampling began. A slow or stopped sampler can leave an older

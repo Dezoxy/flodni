@@ -100,7 +100,7 @@ token. The other source remains available independently.
 | `GET /trends.css`, `GET /trends.mjs` | Viewer | Import trends assets |
 | `GET /movies-tv.css`, `GET /movies-tv.mjs` | Viewer | Movies and TV assets |
 | `GET /imports.css`, `GET /imports.mjs` | Viewer | Imports assets |
-| `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.0"}` |
+| `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.1"}` |
 | `GET /api/core` | Viewer | Core version, uptime, open session count, swarm, memory and optional session, cache and Usenet details |
 | `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs and optional daily history |
 | `GET /api/movies` | Viewer | Movie stubs from Core `GET /api/library/list?type=movies` |
@@ -113,9 +113,11 @@ Navigation fragments stay in the browser. Serve all asset paths through
 the same authenticated HTTPS origin. There is no fallback page for
 unrecognized paths.
 
-The [projection](sources_projection.go) emits only known fields. Unknown
-swarm samples and seeder counts stay null. Core development builds report
-`dev` without a revision hash. Optional session data requires both
+The [projection](sources_projection.go) emits only known fields. Dashboard
+2026.12.1 accepts Core Git tags such as `core-v2026.12.29` and returns
+the binary version `v2026.12.29` to existing viewers. Core development
+builds report `dev` without a revision hash. Unknown swarm samples and
+seeder counts stay null. Optional session data requires both
 `sessions_visible` and `sessions`, with up to 64 rows. A hidden list must
 be empty even when the total is positive. Unsafe titles become
 `Hidden title`. Bridge stages and client outcomes remain separate.
