@@ -36,10 +36,10 @@ type dashboardVolume struct {
 	Refusals        uint64 `json:"refusals"`
 }
 
-func summarizeCache() dashboardCache {
+func summarizeCache(start warmup.StartInfo) dashboardCache {
 	v := app.cacheVolume.Counters()
 	d := warmup.DiskWarmup
-	enabled := d != nil || v.Enabled || gc().WarmupDir != ""
+	enabled := d != nil || start.LegacyRequested || v.Enabled || gc().WarmupDir != ""
 	out := dashboardCache{
 		Enabled: enabled, Ready: d != nil, Degraded: enabled && d == nil,
 		Volume: dashboardVolume{

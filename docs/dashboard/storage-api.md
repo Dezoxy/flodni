@@ -13,8 +13,9 @@ can change independently while Core builds the response.
 
 ## Disk cache and warmup
 
-- `cache.enabled`, `ready` and `degraded` are booleans. A running disk cache,
-  a configured warmup directory or an allocation guard indicates enablement.
+- `cache.enabled`, `ready` and `degraded` are booleans. The cache is enabled
+  if running or requested by a warmup directory, an allocation guard or
+  the legacy engine’s `UseDisk` setting at startup.
   A configured cache without a running instance is degraded. Readiness
   means the instance exists, without checking current mount health.
 - `tracked_bytes` estimates allocated disk cache bytes against `limit_bytes`.

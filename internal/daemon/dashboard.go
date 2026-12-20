@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"time"
+
+	"flodni/internal/warmup"
 )
 
 type dashboardSummary struct {
@@ -65,7 +67,7 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 	used, active, entries := raCache.Stats()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(dashboardSummary{
-		Cache:         summarizeCache(),
+		Cache:         summarizeCache(warmup.Started()),
 		Usenet:        summarizeUsenet(),
 		Version:       AppVersion,
 		UptimeSeconds: int64(time.Since(startTime) / time.Second),

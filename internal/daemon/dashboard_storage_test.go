@@ -135,3 +135,11 @@ func TestDashboardStorageReady(t *testing.T) {
 		t.Fatalf("ready but degraded or stale: %v", u)
 	}
 }
+
+func TestDashboardStorageLegacyFailure(t *testing.T) {
+	setupDashboardStorage(t)
+	cache := summarizeCache(warmup.StartInfo{LegacyRequested: true})
+	if !cache.Enabled || !cache.Degraded || cache.Ready || cache.TrackedBytes != nil {
+		t.Fatalf("legacy disk failure: %+v", cache)
+	}
+}
