@@ -165,11 +165,12 @@ type TTFFSession struct {
 	// only once playback has consumed that much.
 	firstDeepReadAt atomic.Int64 // 0 = unset (CAS-once)
 	lastReadAt      atomic.Int64
-	watchPrevAt     atomic.Int64 // unixNano of the previous served read, 0 = none (creditWatchTime)
+	watchPrevAt     atomic.Int64    // unixNano of the previous served read, 0 = none (creditWatchTime)
+	delivered       torrentDelivery // only bytes in successful FUSE replies
 	bytesRead       atomic.Int64
 	reads           atomic.Int64 // served reads, for /api/sessions
-	// Bytes handed to the caller per serving path, for /api/sessions and the
-	// [Session] line. They name the path that answered, not where the bytes came from.
+	// Bytes from inner reads per serving path, for /api/sessions and the
+	// [Session] line. A later repair or final deadline can discard them.
 	bytesFetchBlock atomic.Int64
 	bytesRACacheHit atomic.Int64
 	bytesWarmupHead atomic.Int64
@@ -543,7 +544,7 @@ type ttffAgg struct {
 	fetchBlock        TTFFHistogram
 	stallCount        atomic.Int64
 	maxStallMS        atomic.Int64
-	// readBytes is what every served read handed to the kernel, per serving path
+	// readBytes counts the inner reads before repair and final FUSE checks, per path
 	// (indexed by ttffSource). Unlike the per-session byte fields it also counts reads
 	// after a session closed and reads with no session, so it can exceed their sum.
 	readBytes [srcFetchBlock + 1]atomic.Int64
@@ -619,10 +620,10 @@ func ttffRegister(path string, size int64, hash string, fileIndex int, headReady
 	}
 }
 
-// ttffRead records one served read: per-source histogram always; session state
-// when a session exists for the path. role is the serving handle's stallRole*, counted
-// with a stall.
-func ttffRead(path string, src ttffSource, d time.Duration, n int, off int64, role int) {
+// ttffRead records one inner read in the source histogram and any matching
+// session. A stall counts against the serving handle's role. The caller stages
+// the returned part until the final FUSE result is known.
+func ttffRead(path string, src ttffSource, d time.Duration, n int, off int64, role int) deliveryPart {
 	if n > 0 && int(src) < len(ttffStats.readBytes) {
 		ttffStats.readBytes[src].Add(int64(n))
 	}
@@ -637,12 +638,14 @@ func ttffRead(path string, src ttffSource, d time.Duration, n int, off int64, ro
 		ttffStats.fetchBlock.Add(d)
 	}
 	cause := stallCausePlayback
-	if s := sessionForRead(path); s != nil {
+	s := sessionForRead(path)
+	if s != nil {
 		cause = s.recordRead(src, d, n, off)
 	}
 	if d > ttffStallDuration {
 		countStall(path, cause, role, off, n, d)
 	}
+	return deliveryPart{session: s, src: src, n: n}
 }
 
 // ttffReadFailed classifies an exhausted read. A FUSE deadline that interrupts

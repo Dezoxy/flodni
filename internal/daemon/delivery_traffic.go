@@ -1,0 +1,92 @@
+package daemon
+
+import (
+	"context"
+	"sync/atomic"
+)
+
+// deliveryStats counts bytes returned by successful FUSE reads, including
+// scans. A torrent's answering path says nothing about network traffic:
+// even FetchBlock can serve data already resident in the engine.
+type deliveryStats struct {
+	TorrentBytes, UsenetBytes                  int64
+	RAMBytes, WarmupHeadBytes, WarmupTailBytes int64
+	FetchBytes, UnknownBytes                   int64
+}
+
+const srcUnknown = srcFetchBlock + 1
+
+type torrentDelivery [srcUnknown + 1]atomic.Int64
+
+var (
+	deliveredTorrent torrentDelivery
+	deliveredUsenet  atomic.Int64
+)
+
+func (d *torrentDelivery) snapshot() deliveryStats {
+	s := deliveryStats{
+		RAMBytes:        d[srcRACacheHit].Load(),
+		WarmupHeadBytes: d[srcWarmupHead].Load(),
+		WarmupTailBytes: d[srcWarmupTail].Load(),
+		FetchBytes:      d[srcFetchBlock].Load(),
+		UnknownBytes:    d[srcUnknown].Load(),
+	}
+	// Sum these same observations so concurrent reads cannot skew the split.
+	s.TorrentBytes = s.RAMBytes + s.WarmupHeadBytes + s.WarmupTailBytes + s.FetchBytes + s.UnknownBytes
+	return s
+}
+
+func deliverySnapshot() deliveryStats {
+	s := deliveredTorrent.snapshot()
+	s.UsenetBytes = deliveredUsenet.Load()
+	return s
+}
+
+func (s *TTFFSession) deliverySnapshot() deliveryStats {
+	return s.delivered.snapshot()
+}
+
+// A read may be repaired by a different path, or discarded after TTFF
+// recorded its parts. Keep the answering session with each part so a close
+// and reopen during repair cannot transfer credit to the newer session.
+type deliveryPart struct {
+	session *TTFFSession
+	src     ttffSource
+	n       int
+}
+
+type deliveryKey struct{}
+
+// The original read and its bounded refills run serially in one request.
+// Concurrent reads of the same handle each have their own request.
+type deliveryRequest struct {
+	parts [1 + shortReadRefillAttempts]deliveryPart
+	count int
+}
+
+func (part deliveryPart) stage(ctx context.Context) {
+	d, _ := ctx.Value(deliveryKey{}).(*deliveryRequest)
+	if d == nil || part.n <= 0 || d.count == len(d.parts) {
+		return
+	}
+	if part.src > srcFetchBlock {
+		part.src = srcUnknown
+	}
+	d.parts[d.count] = part
+	d.count++
+}
+
+func (d *deliveryRequest) commit(size int) {
+	for _, part := range d.parts[:d.count] {
+		n := min(size, part.n)
+		deliveredTorrent[part.src].Add(int64(n))
+		if part.session != nil {
+			part.session.delivered[part.src].Add(int64(n))
+		}
+		size -= n
+	}
+	// A successful return without a matching TTFF observation still counts.
+	if size > 0 {
+		deliveredTorrent[srcUnknown].Add(int64(size))
+	}
+}
