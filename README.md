@@ -625,7 +625,7 @@ also holds `read`).
 | --- | --- |
 | `webhook` | The two play webhooks (`POST`), the only routes that take `?token=`. |
 | `metrics` | `GET /metrics*` on the control port. |
-| `read` | Health detail, the startup report, sessions, the library list, file, audit and file-action previews. |
+| `read` | Health detail, the startup report, sessions, the [Dashboard summary](docs/dashboard/core.md), the library list, file, audit and file-action previews. |
 | `library` | Library add, remove, confirm, inspect, release warm policy and Usenet admission, availability checks and status. |
 | `file_action` | Dispatch one previewed library file action. |
 | `scrape` | `POST /api/torrents/scrape` and its status. |

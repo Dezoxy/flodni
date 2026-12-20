@@ -69,6 +69,9 @@ func TestScopeForUnknownIsAdmin(t *testing.T) {
 		want    Scope
 	}{
 		{"listed", Control, "GET", "/api/sessions", "", ScopeRead},
+		{"dashboard", Control, "GET", "/api/dashboard/v1", "", ScopeRead},
+		{"dashboard POST", Control, "POST", "/api/dashboard/v1", "", ScopeAdmin},
+		{"dashboard HEAD", Control, "HEAD", "/api/dashboard/v1", "", ScopeAdmin},
 		{"open", Control, "GET", "/api/live", "", ScopeOpen},
 		{"unlisted method on a known path", Control, "POST", "/control", "", ScopeAdmin},
 		{"DELETE on health", Control, "DELETE", "/api/health", "", ScopeAdmin},
