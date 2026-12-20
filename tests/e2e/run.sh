@@ -993,7 +993,10 @@ run_warm_on_add() {
   echo "ok ($v): files row $row" >&2
   echo "ok ($v): torrent record ${trow}" >&2
 
+  # Establish the sampler baseline before any mounted read, even on a fast fill.
+  wait_for_dashboard_delivery before || return 1
   check_readback "$v" "$path" "$head_want" "$tail_want" || return 1
+  wait_for_dashboard_delivery after || return 1
   echo "NOTE ($v): pause, wake and removal while queued are the warm-lifecycle variant" >&2
   echo "PASS ($v): windows filled by the warmer, read back with the seeder dead, $((SECONDS - t0))s" >&2
 
@@ -1470,7 +1473,8 @@ measure_dashboard() {
     printf "GET /api/dashboard/v1 HTTP/1.0\r\nHost: x\r\n\r\n" >&3
     head -c 278529 <&3
     printf "\n%d" "$(( ${EPOCHREALTIME/./} - start ))"
-  ' 2>/dev/null | jq -Rers '
+  ' 2>/dev/null | jq -Rers --arg phase "${1:-held}" '
+    def counter: type == "number" and . >= 0 and . <= 9007199254740991 and floor == .;
     rindex("\n") as $end |
     (.[$end+1:] | tonumber) as $us |
     (.[:$end] | split("\r\n\r\n")) |
@@ -1482,10 +1486,50 @@ measure_dashboard() {
     (.[1] | utf8bytelength) as $bytes |
     select($bytes <= 262144) |
     .[1] | fromjson |
-    select(.open_sessions == 1 and .sessions_visible == false and .sessions == [] and
+    select(.sessions_visible == false and .sessions == [] and
            (.version | type) == "string" and all(del(.version) | ..; type != "string")) |
-    "body_bytes=\($bytes) elapsed_us=\($us) open_sessions=\(.open_sessions)"
+    if $phase == "held" then
+      select(.open_sessions == 1) |
+      "body_bytes=\($bytes) elapsed_us=\($us) open_sessions=\(.open_sessions)"
+    else
+      select((.io.torrent_delivery_bytes | counter) and .io.disk_bytes == .io.torrent_delivery_bytes and
+             .io.ram_bytes == 0 and .io.fetch_bytes == 0 and .io.unknown_bytes == 0 and .io.usenet_delivery_bytes == 0) |
+      if $phase == "before" then
+        select(.io.torrent_delivery_bytes == 0)
+      else
+        # The first 4 KiB can overlap the head. Kernel read-ahead can add bytes.
+        # History columns 4, 5 and 6 are delivery, RAM and disk in bytes/s.
+        select($phase == "after" and .io.torrent_delivery_bytes >= 12 * 1048576 and
+               (.traffic.age_ms | counter and . <= 6000) and
+               (.traffic.interval_ms | counter and . > 0 and . <= 6000) and
+               (.traffic.history | type == "array" and length <= 256 and any(.[];
+                 type == "array" and length == 7 and all(.[]; counter) and
+                 .[0] < 3600000 and .[1] > 0 and .[1] < 66000 and
+                 .[4] > 0 and .[4] == .[6] and .[5] == 0)))
+      end |
+      "torrent_delivery_bytes=\(.io.torrent_delivery_bytes) disk_bytes=\(.io.disk_bytes)"
+    end
   ' 2>/dev/null
+}
+
+# Core samples every two seconds. Accept an IO-only baseline and look back
+# through history after the checksums, when the latest rate may already be zero.
+# Neither check depends on the lifetime of a particular file session.
+wait_for_dashboard_delivery() {
+  local phase=$1 deadline=$((SECONDS + 15)) summary
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if summary=$(measure_dashboard "$phase"); then
+      echo "Dashboard (warm-on-add, $phase): $summary" >&2
+      return 0
+    fi
+    sleep 1
+  done
+  if [ "$phase" = before ]; then
+    echo "FAIL (warm-on-add): no zero-delivery Dashboard baseline before readback" >&2
+  else
+    echo "FAIL (warm-on-add): expected at least 12 MiB of disk-only Dashboard delivery and a matching history sample" >&2
+  fi
+  return 1
 }
 
 # run_late_confirm: the entry condition for the reader budget's phase b. A full read
