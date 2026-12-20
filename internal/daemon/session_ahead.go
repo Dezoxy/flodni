@@ -120,13 +120,15 @@ func computeAhead(from, limit int64, pm *native.FilePieceMap, cacheRun func(off,
 // has read nothing yet, whose stub carries no file index, or whose torrent the engine does
 // not hold.
 func (s *TTFFSession) fillAhead(v *sessionView) {
-	off := s.lastOff.Load()
+	// Concurrent handles can seek in opposite directions. Snapshot one
+	// complete read before consulting either the engine or the RAM cache.
+	s.readRangeMu.Lock()
+	off, end := s.lastOff.Load(), s.lastEnd.Load()
+	s.readRangeMu.Unlock()
 	if off < 0 {
 		return
 	}
-	// Written lastEnd first, lastOff second (recordRead), so a torn read sees an end at or
-	// past the one that belongs to off; never an end before off.
-	end := max(s.lastEnd.Load(), off)
+	end = max(end, off)
 	v.LastReadOffset, v.LastReadEnd = &off, &end
 	if s.fileIndex <= 0 || s.size <= 0 {
 		return

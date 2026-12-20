@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"sync"
 	"testing"
 	"time"
 )
@@ -55,4 +56,37 @@ func TestDashboardLastReadEndAbsentOrInconsistent(t *testing.T) {
 			t.Error("invalid end forwarded")
 		}
 	}
+}
+
+func TestDashboardLastReadEndConcurrentSeeks(t *testing.T) {
+	setupDashboardPlayback(t)
+	s := &TTFFSession{size: 100 * mb, hash: dashboardTestHash}
+	s.recordRead(srcWarmupHead, time.Millisecond, 64, 128)
+	// Two handles read disjoint ranges in opposite parts of the file.
+	// Both a mixed pair and a clamped zero-length range are impossible.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, off := range []int64{128, 64 * mb} {
+		wg.Go(func() {
+			<-start
+			for range 10000 {
+				s.recordRead(srcWarmupHead, time.Millisecond, 64, off)
+			}
+		})
+	}
+	close(start)
+	for range 10000 {
+		var view sessionView
+		s.fillAhead(&view)
+		if view.LastReadOffset == nil || view.LastReadEnd == nil {
+			t.Error("lost a completed read")
+			break
+		}
+		off, end := *view.LastReadOffset, *view.LastReadEnd
+		if (off != 128 && off != 64*mb) || end != off+64 {
+			t.Errorf("mixed read range [%d, %d)", off, end)
+			break
+		}
+	}
+	wg.Wait()
 }

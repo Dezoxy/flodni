@@ -176,6 +176,7 @@ type TTFFSession struct {
 	bytesWarmupHead atomic.Int64
 	bytesWarmupTail atomic.Int64
 	failedReads     atomic.Int64 // reads that gave up on the swarm, including live range deadlines
+	readRangeMu     sync.Mutex   // publish and snapshot lastOff and lastEnd together
 	lastOff         atomic.Int64 // start offset of previous read; -1 = none
 	lastEnd         atomic.Int64 // end of that read (offset + bytes returned); meaningful once lastOff >= 0
 	seekCount       atomic.Int64
@@ -361,8 +362,10 @@ func (s *TTFFSession) recordRead(src ttffSource, d time.Duration, n int, off int
 				jumped = true
 			}
 		}
+		s.readRangeMu.Lock()
 		s.lastEnd.Store(off + int64(n))
 		s.lastOff.Store(off)
+		s.readRangeMu.Unlock()
 	}
 	start := nowN - d.Nanoseconds()
 	armed := s.seekArmedAt.Load()
@@ -607,10 +610,12 @@ func ttffRegister(path string, size int64, hash string, fileIndex int, headReady
 			return
 		}
 		s.setPlayer(time.Now(), nil, "")
+		s.readRangeMu.Lock()
 		if s.firstDataAt.Load() == 0 {
 			s.openedAt.Store(nowN)
 			s.lastOff.Store(-1)
 		}
+		s.readRangeMu.Unlock()
 		s.lastReadAt.Store(nowN)
 		s.warmupHeadReady.Store(headReady)
 		s.warmupTailReady.Store(tailReady)

@@ -33,6 +33,10 @@ session, which multiple handles can share. A media scan can also open one.
 | `frontier_offset` | Exclusive file offset reached by consecutive verified pieces alone from that same point. |
 | `peers`, `seeders`, `rate_bps` | Connected peer and seeder counts and useful download bytes per second for the whole torrent. |
 
+For torrents, the two offsets describe one inner read recorded by the
+time-to-first-byte (TTFF) instrumentation. A later repair or timeout can
+discard those bytes before FUSE replies to the reader.
+
 Ahead and frontier reuse the open session calculation, bounded to 1 GiB
 past the read. Piece lookup uses only the live in-memory torrent. A miss
 never loads a stored record or extends the torrent lifetime. Both fields
