@@ -596,7 +596,15 @@ def _history_time(date):
 
 
 def classify_client_history(
-    category, download_id, page, *, added_on=None, completion_on=None, observed_at
+    category,
+    download_id,
+    page,
+    *,
+    added_on=None,
+    completion_on=None,
+    observed_at,
+    final=False,
+    staged=True,
 ):
     """Return only aggregate evidence from one complete history response."""
     app = _history_app(category, download_id, added_on, observed_at)
@@ -610,6 +618,10 @@ def classify_client_history(
     start = added_on * HISTORY_TICKS_PER_SECOND if category in CATEGORIES else None
     numerator, denominator = observed_at.as_integer_ratio()
     cutoff = numerator * HISTORY_TICKS_PER_SECOND // denominator
+    # The final check can accept whole-second rows up to this boundary.
+    # A reusable torrent hash still needs a grab before the exact cutoff.
+    removal_end = (int(observed_at) + 1) * HISTORY_TICKS_PER_SECOND
+    provisional = set()
     uncertain = False
     previous_grab = False
     admission_grabs = []
@@ -640,15 +652,24 @@ def classify_client_history(
                 previous_grab = True
             continue
         if stamp + precision > cutoff:
-            uncertain = True
-            continue
-        if (
-            start is not None
-            and event_type == "downloadFolderImported"
-            and (
-                type(completion_on) is not int
-                or not added_on <= completion_on < observed_at
-                or stamp // HISTORY_TICKS_PER_SECOND < completion_on
+            if (
+                not final
+                or precision != HISTORY_TICKS_PER_SECOND
+                or stamp >= removal_end
+                or (start is not None and event_type == "grabbed")
+            ):
+                uncertain = True
+                continue
+            provisional.add(row["id"])
+        if event_type == "downloadFolderImported" and (
+            not staged
+            or (
+                start is not None
+                and (
+                    type(completion_on) is not int
+                    or not added_on <= completion_on < observed_at
+                    or stamp // HISTORY_TICKS_PER_SECOND < completion_on
+                )
             )
         ):
             uncertain = True
@@ -680,6 +701,9 @@ def classify_client_history(
             events["imported"] = []
             uncertain = True
     outcome = "unknown" if uncertain else _history_outcome(app, events)
+    if outcome == "unknown" and provisional:
+        for name, rows in events.items():
+            events[name] = [event for event in rows if event[1] not in provisional]
     return _history_result(
         outcome, **{name: len(rows) for name, rows in events.items()}
     )
@@ -713,7 +737,14 @@ def _history_body(response, deadline):
 
 
 def client_history(
-    category, download_id, *, added_on=None, completion_on=None, observed_at=None
+    category,
+    download_id,
+    *,
+    added_on=None,
+    completion_on=None,
+    observed_at=None,
+    final=False,
+    staged=True,
 ):
     """Read one bounded page from the mapped client, without retries or redirects."""
     if observed_at is None:
@@ -769,6 +800,8 @@ def client_history(
             added_on=added_on,
             completion_on=completion_on,
             observed_at=observed_at,
+            final=final,
+            staged=staged,
         )
     except urllib.error.HTTPError as error:
         error.close()
@@ -927,20 +960,21 @@ class ClientHistoryObserver:
             return bool(live)
 
     @staticmethod
-    def _read(job, observed_at):
+    def _read(job, observed_at, *, final=False):
         try:
             category = job["category"]
             torrent = category in CATEGORIES
+            staged = _history_eligible(job)
             result = client_history(
                 category,
                 job.get("hash" if torrent else "nzo_id"),
                 added_on=job.get("added_on") if torrent else None,
-                completion_on=job.get("completion_on")
-                if torrent and job.get("state") == "stoppedUP"
-                else None,
+                completion_on=job.get("completion_on") if torrent and staged else None,
                 observed_at=observed_at,
+                final=final,
+                staged=staged,
             )
-            if not _history_eligible(job) and result["imported"]:
+            if not staged and result["imported"]:
                 return {**result, "outcome": "unknown", "imported": 0}
             return result
         except Exception:  # noqa: BLE001 - keep the observer running without logging client data
@@ -977,7 +1011,11 @@ class ClientHistoryObserver:
             log("Client history counts unavailable")
 
     def _finish(self, job, cutoff):
-        self._report(job["category"], self._read(job, cutoff))
+        # The worker holds no locks here. Queue delays never move the cutoff.
+        remaining = int(cutoff) + 1 - time.time()
+        if remaining > 0:
+            time.sleep(min(remaining, 1))
+        self._report(job["category"], self._read(job, cutoff, final=True))
         with self._condition:
             self._retire(job)
             self._finishing = None

@@ -28,6 +28,8 @@ class HistoryWiringChecks(LocalBridgeTest):
     def setUp(self):
         super().setUp()
         self.bridge.STATE_DIR = self.root.resolve()
+        self.clock = self.enterContext(patch.object(self.bridge, "time", wraps=time))
+        self.clock.sleep.return_value = None
         self.path = self.root / "stats.json"
         (self.root / "cloud-bridge-password").write_text("synthetic")
         (self.root / "cloud-bridge-usenet-key").write_text("b" * 32)
@@ -189,9 +191,17 @@ class HistoryWiringChecks(LocalBridgeTest):
         run = server.serve_forever
         started, release = threading.Event(), threading.Event()
         checks = []
+        self.clock.time.return_value = 200.25
 
         def lookup(*args, **kwargs):
-            checks.append((b.Bridge.store.lock.locked(), b.Bridge.usenet.lock.locked()))
+            checks.append(
+                (
+                    b.Bridge.store.lock.locked(),
+                    b.Bridge.usenet.lock.locked(),
+                    kwargs["final"],
+                    kwargs["observed_at"],
+                )
+            )
             started.set()
             release.wait(5)
             return outcome("imported", 1, 1)
@@ -230,7 +240,10 @@ class HistoryWiringChecks(LocalBridgeTest):
                 b.main([])
             finally:
                 os.close(b.Bridge.counts.directory)
-        self.assertEqual(checks, [(False, False), (False, False)])
+        self.assertEqual(
+            checks, [(False, False, False, 200.25), (False, False, True, 200.25)]
+        )
+        self.clock.sleep.assert_called_once_with(0.75)
         self.assertIsNone(b.Bridge.history)
         self.assertEqual(server.fileno(), -1)
         self.assertEqual(

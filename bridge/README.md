@@ -385,7 +385,20 @@ on the UTC day the worker records it. Use `--stats` to inspect the totals.
   one imported job and several episode imports.
 
 Bridge checks the exact download ID, target IDs and UTC timestamps.
-An event whose time could overlap the removal cutoff is uncertain.
+Live polls use the exact start of the lookup as their cutoff. For a final
+check, Bridge records when removal starts. The worker waits up to one
+second for that UTC second to end, skipping the wait if it has passed.
+The final check can include whole-second imports and failures during
+the removal second. Only a unique Usenet ID can also count a whole-second
+grab in that second. Torrent jobs still need a grab before the exact
+cutoff. History row IDs must place the grabs before the results.
+
+The next whole second is excluded, even if the worker runs late.
+Fractional timestamps still have to fall fully before the original
+removal instant. Later matching events or competing grabs make the
+outcome unknown. An unknown outcome excludes rows admitted only by
+the removal-second rule from all three row counters.
+
 Torrent hashes can recur. Bridge excludes earlier history and requires
 a known staging time for imports. A grab in the admission second can
 confirm only a complete import with no competing attempt and every import

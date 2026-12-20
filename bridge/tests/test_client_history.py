@@ -236,6 +236,87 @@ class ClientHistoryChecks(LocalBridgeTest):
                 self.assertEqual(result["outcome"], "unknown")
                 self.assertEqual(result["imported"], 0)
 
+    def test_only_final_whole_second_rows_can_overlap_removal(self):
+        for category, identifier in (("sonarr-usenet", NZB), ("radarr-cloud", TORRENT)):
+            with self.subTest(category=category):
+                self.check_final_second(category, identifier)
+
+    def check_final_second(self, category, identifier):
+        def classify(*events, final=True):
+            return self.bridge.classify_client_history(
+                category,
+                identifier,
+                page(
+                    *(dict(event, downloadId=identifier, movieId=4) for event in events)
+                ),
+                added_on=START,
+                completion_on=START + 3,
+                observed_at=OBSERVED + 0.5,
+                final=final,
+            )
+
+        grab = row(1, GRAB)
+        for event, expected in (
+            (IMPORT, outcome("imported", 1, 1)),
+            (FAIL, outcome("failed", 1, 0, 1)),
+        ):
+            with self.subTest(category=category, event=event):
+                terminal = row(2, event, second=10)
+                self.assertEqual(
+                    classify(grab, terminal, final=False), outcome("unknown", 1)
+                )
+                self.assertEqual(classify(grab, terminal), expected)
+                self.assertEqual(
+                    classify(grab, row(2, event, date="2024-01-01T00:00:10.499Z")),
+                    expected,
+                )
+                for stamp in ("10.500Z", "10.9999999Z", "11Z", "12Z"):
+                    self.assertEqual(
+                        classify(grab, row(2, event, date="2024-01-01T00:00:" + stamp)),
+                        outcome("unknown", 1),
+                    )
+                for second in (10, 11):
+                    self.assertEqual(
+                        classify(grab, terminal, row(3, GRAB, second=second)),
+                        outcome("unknown", 1),
+                    )
+                self.assertEqual(
+                    classify(grab, terminal, row(3, event, second=11)),
+                    outcome("unknown", 1),
+                )
+                self.assertEqual(classify(terminal), outcome("unknown"))
+        with self.subTest(previous_import=True):
+            self.assertEqual(
+                classify(grab, row(2, IMPORT, second=8), row(3, GRAB, second=10)),
+                outcome("unknown", 1, 1),
+            )
+        if category == "sonarr-usenet":
+            self.assertEqual(
+                classify(row(1, GRAB, second=10), row(2, FAIL, second=10)),
+                outcome("failed", 1, 0, 1),
+            )
+            self.assertEqual(
+                classify(row(2, GRAB, second=10), row(1, FAIL, second=10)),
+                outcome("unknown"),
+            )
+        if category == "radarr-cloud":
+            self.assertEqual(
+                classify(row(1, GRAB, second=10), row(2, FAIL, second=10)),
+                outcome("unknown"),
+            )
+            self.assertEqual(
+                classify(row(1, GRAB, second=10), row(2, IMPORT, second=10)),
+                outcome("unknown"),
+            )
+            self.assertEqual(
+                classify(row(1, GRAB, second=0), row(2, IMPORT, second=10)),
+                outcome("imported", 1, 1),
+            )
+            self.assertEqual(
+                classify(row(1, GRAB, second=0), row(2, FAIL, second=10)),
+                outcome("unknown"),
+            )
+
     def test_complete_page_can_fill_the_cap_but_must_never_truncate(self):
         grabs = [row(i, GRAB, i) for i in range(1, 126)]
         imports = [row(i + 125, IMPORT, i) for i in range(1, 126)]
@@ -474,6 +555,8 @@ def staged_torrent(state="stoppedUP"):
 class ClientHistoryObserverChecks(LocalBridgeTest):
     def setUp(self):
         super().setUp()
+        self.clock = self.enterContext(patch.object(self.bridge, "time", wraps=time))
+        self.clock.sleep.return_value = None
         self.rows = []
         self.finals = queue.Queue()
         self.real_lookup = self.bridge.client_history
@@ -500,6 +583,57 @@ class ClientHistoryObserverChecks(LocalBridgeTest):
             time.sleep(0.005)
         self.assertEqual(observer.outcome(job), expected)
 
+    def test_worker_waits_without_holding_lock_and_does_not_extend_late_cutoff(self):
+        b = self.bridge
+        observer = self.observer()
+        waiting, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def pause(seconds):
+            waiting.set()
+            release.wait(3)
+
+        (self.root / "sonarr-key").write_text("synthetic")
+        self.lookup.side_effect = self.real_lookup
+        clock = self.clock
+        late = staged_nzb(2)
+        with patch.object(b.HTTP, "open") as send:
+            clock.time.return_value = OBSERVED + 0.25
+            clock.sleep.side_effect = pause
+            response = send.return_value.__enter__.return_value
+            response.status = 200
+            response.headers = {}
+            response.read1.side_effect = [
+                json.dumps(page(row(1, GRAB), row(2, IMPORT, second=10))).encode(),
+                b"",
+                json.dumps(
+                    page(
+                        row(1, GRAB, downloadId=late["nzo_id"]),
+                        row(2, FAIL, second=11, downloadId=late["nzo_id"]),
+                    )
+                ).encode(),
+                b"",
+            ]
+            observer.start()
+            self.assertTrue(observer.removed(dict(staged_nzb(), nzo_id=NZB)))
+            self.assertTrue(waiting.wait(1))
+            self.lookup.assert_not_called()
+            self.assertTrue(observer.removed(late, observed_at=OBSERVED + 0.75))
+            clock.time.return_value = OBSERVED + 30
+            release.set()
+            self.assertEqual(self.finals.get(timeout=3)[1], outcome("imported", 1, 1))
+            self.assertEqual(self.finals.get(timeout=3)[1], outcome("unknown", 1))
+            clock.sleep.assert_called_once_with(0.75)
+
+    def test_final_wait_is_capped_even_if_the_wall_clock_moves_back(self):
+        self.clock.time.return_value = OBSERVED - 2
+        observer = self.observer()
+        observer.start()
+        self.assertTrue(observer.removed(staged_nzb(), observed_at=OBSERVED))
+        self.assertEqual(self.finals.get(timeout=3)[1], outcome("unknown"))
+        self.clock.sleep.assert_called_once_with(1)
+        self.assertEqual(self.lookup.call_args.kwargs["observed_at"], OBSERVED)
+
     def test_idle_until_started_and_fair_bounded_scans_skip_unstaged(self):
         self.rows = [
             staged_nzb(5, "Queued"),
@@ -513,7 +647,9 @@ class ClientHistoryObserverChecks(LocalBridgeTest):
         ]
         calls = queue.Queue()
 
-        def lookup(category, identifier, *, added_on, completion_on, observed_at):
+        def lookup(
+            category, identifier, *, added_on, completion_on, observed_at, final, staged
+        ):
             calls.put((identifier, added_on))
             return outcome("unavailable")
 
@@ -539,7 +675,9 @@ class ClientHistoryObserverChecks(LocalBridgeTest):
         pages = iter([page(), page(*grabs), page(*grabs, row(3, IMPORT)), complete])
         repeated = threading.Event()
 
-        def lookup(category, identifier, *, added_on, completion_on, observed_at):
+        def lookup(
+            category, identifier, *, added_on, completion_on, observed_at, final, staged
+        ):
             records = next(pages, None)
             if records is None:
                 repeated.set()
@@ -551,6 +689,8 @@ class ClientHistoryObserverChecks(LocalBridgeTest):
                 added_on=added_on,
                 completion_on=completion_on,
                 observed_at=observed_at,
+                final=final,
+                staged=staged,
             )
 
         self.lookup.side_effect = lookup
@@ -583,6 +723,8 @@ class ClientHistoryObserverChecks(LocalBridgeTest):
             added_on=None,
             completion_on=None,
             observed_at=OBSERVED,
+            final=True,
+            staged=True,
         )
 
     def test_failed_or_held_removals_only_use_asynchronous_finals(self):
@@ -625,6 +767,26 @@ class ClientHistoryObserverChecks(LocalBridgeTest):
             ("sonarr-usenet", outcome("unknown", 2, 0, 1), 1, False),
         )
 
+    def test_held_removal_keeps_only_confirmed_whole_second_failure_pairs(self):
+        self.lookup.side_effect = self.real_lookup
+        (self.root / "sonarr-key").write_text("synthetic")
+        observer = self.observer()
+        observer.start()
+        with patch.object(self.bridge.HTTP, "open") as send:
+            response = send.return_value.__enter__.return_value
+            response.status = 200
+            response.headers = {}
+            for terminal, expected in (
+                (IMPORT, outcome("unknown")),
+                (FAIL, outcome("failed", 1, 0, 1)),
+            ):
+                with self.subTest(terminal=terminal):
+                    data = page(row(1, GRAB, second=10), row(2, terminal, second=10))
+                    response.read1.side_effect = [json.dumps(data).encode(), b""]
+                    job = dict(staged_nzb(status="Paused"), nzo_id=NZB)
+                    self.assertTrue(observer.removed(job, observed_at=OBSERVED + 0.5))
+                    self.assertEqual(self.finals.get(timeout=3)[1], expected)
+
     def test_staged_radarr_passes_completion_to_live_and_final_lookup(self):
         self.lookup.side_effect = self.real_lookup
         (self.root / "radarr-key").write_text("synthetic")
@@ -661,7 +823,9 @@ class ClientHistoryObserverChecks(LocalBridgeTest):
             threading.Event(),
         )
 
-        def lookup(category, identifier, *, added_on, completion_on, observed_at):
+        def lookup(
+            category, identifier, *, added_on, completion_on, observed_at, final, staged
+        ):
             if not started.is_set():
                 started.set()
                 release.wait(5)
@@ -696,6 +860,8 @@ class ClientHistoryObserverChecks(LocalBridgeTest):
             added_on=START,
             completion_on=None,
             observed_at=OBSERVED,
+            final=True,
+            staged=True,
         )
 
     def test_final_priority_does_not_starve_pending_live_reads(self):
