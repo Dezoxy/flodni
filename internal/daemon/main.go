@@ -358,6 +358,9 @@ func Run() {
 		_ = app.cacheVolume.Close()
 	}
 	defer closeCacheVolume()
+	if cacheVolume.Available {
+		go cacheFilesystem.run(app.cacheVolume.ObserveFilesystem, backgroundStopChan)
+	}
 	usenetRuntime.startWindowWarmup(gc().UsenetWarmOnAdd)
 	defer usenetRuntime.stopWindowWarmup()
 	if u := gc().UnknownKeys(); len(u) > 0 {

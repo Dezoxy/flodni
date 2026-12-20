@@ -1,6 +1,8 @@
 package daemon
 
 import (
+	"time"
+
 	"flodni/internal/usenet"
 	"flodni/internal/warmer"
 	"flodni/internal/warmup"
@@ -26,12 +28,14 @@ type dashboardCache struct {
 	Failed          int64           `json:"failed"`
 	NoRoom          int64           `json:"no_room"`
 	Volume          dashboardVolume `json:"volume"`
+
+	Filesystem *dashboardFilesystem `json:"filesystem,omitempty"`
 }
 
 type dashboardVolume struct {
 	Enabled         bool   `json:"enabled"`
 	StartupVerified bool   `json:"startup_verified"`
-	UsedBytes       *int64 `json:"used_bytes"` // No passive whole-volume usage sample.
+	UsedBytes       *int64 `json:"used_bytes"` // The guard does not measure managed cache usage.
 	LimitBytes      int64  `json:"limit_bytes"`
 	ReservedBytes   int64  `json:"reserved_bytes"`
 	Refusals        uint64 `json:"refusals"`
@@ -50,6 +54,9 @@ func summarizeCache(start warmup.StartInfo) *dashboardCache {
 			Enabled: v.Enabled, StartupVerified: v.StartupVerified,
 			LimitBytes: v.LimitBytes, ReservedBytes: v.ReservedBytes, Refusals: v.Refusals,
 		},
+	}
+	if v.StartupVerified {
+		out.Filesystem = cacheFilesystem.snapshot(time.Now())
 	}
 	if !enabled {
 		return out

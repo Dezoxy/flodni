@@ -34,11 +34,20 @@ can change independently while Core builds the response.
   `failed` and `no_room` count those specific outcomes. Repeated attempts
   can count more than once for the same file.
 - `volume.enabled` and `volume.startup_verified` are booleans. The latter
-  records only the allocation guard's initial mount check. Current volume
-  availability is unknown and `volume.used_bytes` is always null.
+  records only the allocation guard's initial mount check.
+  `volume.used_bytes` is always null.
   `volume.limit_bytes` is the guard's shared ceiling. `volume.reserved_bytes`
   includes active and pending allocations, checkpoint space and slack.
   `volume.refusals` counts guard refusals.
+- The optional `cache.filesystem` object describes the whole dedicated ext4
+  filesystem, including space used by other files. `capacity_bytes` is its
+  total size. `free_bytes` includes reserved blocks. `available_bytes` is
+  the free space available to an unprivileged user. Cache writes still
+  depend on the guard and cache quotas.
+- `filesystem.age_seconds` measures time since the sample began. Core samples
+  the verified cache directory in the background every 30 seconds. It omits
+  `filesystem` before the first sample, after a failed check, when the
+  sample is over 90 seconds old or without a verified allocation guard.
 
 ## Usenet
 
