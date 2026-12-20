@@ -97,7 +97,7 @@ example file or request log.
 | Filename | Purpose |
 |---|---|
 | `cloud-bridge-password` | Nonempty qBittorrent login password required at startup, even for an NZB-only setup. |
-| `sonarr-key`, `radarr-key` | Respective application API keys for torrent grab history and metadata. |
+| `sonarr-key`, `radarr-key` | Application API keys for torrent grab history, metadata and optional client history checks for both protocols. |
 | `flodni-token` | Dedicated Flodni bearer token. Required for Usenet. |
 | `cloud-bridge-usenet-key` | Separate 32-character hexadecimal API key for the optional SAB listener. |
 | `bridge-ui-password` | Dedicated password for the optional status page. Use a unique printable password on one line. |
@@ -115,6 +115,7 @@ example file or request log.
 | `FLODNI_TOKEN_FILE` | `/run/secrets/flodni-token`, independent of `KEY_DIR` |
 | `LINK_ROOT`, `CLOUD_ROOT` | `/media/cloud-downloads` and `/cloud/virtual`. Set the same values in the importer's environment if you override them. |
 | `BRIDGE_PUBLIC_TRACKERS` | Empty. Optional newline-separated public UDP tracker URLs. |
+| `BRIDGE_CLIENT_HISTORY` | `0` by default. Set to `1` for [client history checks](#client-history-checks). Other values prevent server startup. |
 | `FLODNI_USENET_ENABLED` | Set to `1` to enable SAB file uploads. |
 | `FLODNI_USENET_CONNECTIONS` | When enabled, match the reader's connection count. |
 | `FLODNI_USENET_CATALOG_QUOTA_BYTES` | When enabled, match the reader's catalog limit in bytes. |
@@ -222,13 +223,25 @@ to confirm a mismatch.
 
 ## Read-only status page
 
-The optional page shows current job counts by application, protocol and
-stage. Paused Usenet jobs show a fixed hold reason when available.
-**Staged** means Bridge prepared links. **Library import** remains
-**Unknown** in this version. The page makes no requests to Sonarr, Radarr
-or Flodni. It shows neither job names nor identifiers. Removed jobs leave
-the counts, and each journal is sampled separately. Use **Refresh** for
-a new snapshot.
+The optional page groups current jobs by application, protocol, stage
+and import outcome. Paused Usenet jobs show a fixed hold reason when
+available. **Staged** means Bridge prepared links. **Library import**
+shows the latest cached [client history check](#client-history-checks)
+for that exact staged job. Without a result, when it expires after five
+minutes or while checks are off, import stays **Unknown**. **Unavailable**
+means the worker could not obtain usable history.
+
+The **Client history totals** section covers today and the previous 29 UTC
+days across both applications. Each final check adds one job outcome.
+Matching history rows count separately, so a season pack can contribute
+one imported job and several episode imports. Disabling checks preserves
+previous totals. A busy or degraded counter store makes the totals
+unavailable while the current job table remains usable.
+
+**Refresh** reads in-memory snapshots only. It samples each journal
+separately, makes no requests to Sonarr, Radarr or Flodni and adds no
+counts. The page shows neither job names nor identifiers. Removed jobs
+leave the current table before their final checks finish.
 
 1. Mount a dedicated password at `KEY_DIR/bridge-ui-password`. Use a
    unique random value. Bridge refuses an empty password, the download
@@ -335,6 +348,67 @@ directory and preserve the original file before investigating.
 Exit `0` and `status=ok` describe a readable snapshot. It can be stale
 after a writer failure. A missing, unsafe or invalid snapshot produces
 `status=degraded` and exit `2`.
+
+### Client history checks
+
+Set `BRIDGE_CLIENT_HISTORY=1` to let one background worker check Sonarr
+and Radarr history. Configure the corresponding application URLs and API
+key files above. Each request sends a download ID only to the client
+mapped to that job's category. The worker reads one page of at most 250
+history rows and 1 MiB per check. It follows no redirects and never
+saves history responses. A five-second socket timeout and a five-second
+deadline checked between body reads limit slow responses. A stalled header
+or a read already in progress can delay the worker past the deadline.
+
+The worker scans up to eight journal slots every 30 seconds, checking only
+staged jobs. It retains up to 256 recent outcomes in memory for five
+minutes. Polls do not increment the counters below. After Bridge saves
+a removal, it queues a final check for that staged, failed or held job.
+Removal never waits for the client. A restart can lose pending final
+checks and counts between the journal and statistics writes. Bridge
+does not reconstruct removed jobs or retry a failed statistics write.
+
+Each final observation adds one job outcome to the configured category
+on the UTC day the worker records it. Use `--stats` to inspect the totals.
+
+- `client_imported_jobs` and `client_failed_jobs` require one matching
+  grab and the corresponding import or explicit failure for every episode
+  or movie. An unstaged job cannot confirm import.
+- `client_partial_jobs` means only some targets have results.
+  `client_mixed_jobs` means different targets have imports and failures.
+- `client_unknown_jobs` covers missing or ambiguous evidence.
+  `client_unavailable_jobs` includes inaccessible clients, invalid or
+  incomplete pages and checks dropped when the 256-entry final queue
+  fills. `client_overflow_jobs` counts those drops within that total.
+- `client_grabbed_rows`, `client_imported_rows` and `client_failed_rows`
+  count matching history rows separately. A season pack can contribute
+  one imported job and several episode imports.
+
+Bridge checks the exact download ID, target IDs and UTC timestamps.
+Live polls use the exact start of the lookup as their cutoff. For a final
+check, Bridge records when removal starts. The worker waits up to one
+second for that UTC second to end, skipping the wait if it has passed.
+The final check can include whole-second imports and failures during
+the removal second. Only a unique Usenet ID can also count a whole-second
+grab in that second. Torrent jobs still need a grab before the exact
+cutoff. History row IDs must place the grabs before the results.
+
+The next whole second is excluded, even if the worker runs late.
+Fractional timestamps still have to fall fully before the original
+removal instant. Later matching events or competing grabs make the
+outcome unknown. An unknown outcome excludes rows admitted only by
+the removal-second rule from all three row counters.
+
+Torrent hashes can recur. Bridge excludes earlier history and requires
+a known staging time for imports. A grab in the admission second can
+confirm only a complete import with no competing attempt and every import
+strictly after the staging second. The unique Usenet ID needs no admission
+timestamp.
+
+Before rolling back, preserve `stats.json` privately. Older versions with
+a smaller counter allowlist report degraded statistics when they see the
+new fields. Disabling checks stops new observations but keeps prior totals.
+Filing continues independently of statistics.
 
 ### Check staging
 

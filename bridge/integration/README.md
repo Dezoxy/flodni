@@ -66,3 +66,11 @@ resubmission. It does not establish automatic retry or a retry interval.
   A rejected NZB pack leaves the existing links in place.
 - Both applications remove completed and failed jobs. The runner checks
   their staging folders and bridge journals after cleanup.
+
+The disposable Bridge runs with `BRIDGE_CLIENT_HISTORY=1`. After each
+cleanup, the runner checks the actual client history for one grab and one
+terminal event per target. It polls the Bridge's read-only `--stats`
+command and sums the returned UTC days by category. Each removed fixture
+job contributes one outcome, even when it covers multiple episodes.
+Overflow is a subset of unavailable jobs. The eight pending queue fillers
+must contribute no client outcomes.

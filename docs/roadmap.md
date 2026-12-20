@@ -37,12 +37,14 @@ requests. Each merges only after review and all required checks pass.
    counter or byte count and a complete yEnc part counter. Synthetic tests
    cover ambiguous and unsafe names before provider access, RAR ordering
    and exact reads across articles and volumes.
-6. **Bridge status page.** [PARTIAL] The optional
+6. **Bridge status page.** [IMPLEMENTED] The optional
    [read-only page](../bridge/README.md#read-only-status-page) shows current
-   job stages, counts and hold reasons on a separate authenticated listener.
-   It is off by default. Loopback tests cover access controls, privacy and
-   the distinction between staging and import. Import remains unknown.
-   Matching Sonarr or Radarr history to confirm imports is still planned.
+   jobs, hold reasons and cached client history on a separate authenticated
+   listener. Saved totals cover 30 UTC days, counting final job outcomes
+   and matching history rows separately. The page and history checks are
+   off by default. [Loopback tests](../bridge/tests/test_status_page.py)
+   cover privacy, expiry, disabled checks and the distinction between
+   staging and import.
 7. **Obfuscated file identification.** [IMPLEMENTED] The
    [opt-in PAR2 check](deploy/usenet.md#identify-an-obfuscated-direct-post)
    matches one extensionless direct post by size and verified prefix. It
@@ -130,16 +132,19 @@ requests. Each merges only after review and all required checks pass.
     residue, missing links, unsafe directories and shared legacy folders.
     They check that journals and staging stay unchanged and media links
     are never followed.
-15. **Count Bridge submissions, jobs and client history separately.** [PARTIAL]
-    Implemented [daily Bridge counts](../bridge/README.md#daily-bridge-counts)
-    for submissions, duplicate items and posts, observed retries, committed
-    jobs, filing outcomes and client polls. The read-only `--stats` command
-    shows up to 30 UTC days of local aggregates.
+15. **Count Bridge posts, jobs and client history separately.** [IMPLEMENTED]
+    [Daily Bridge counts](../bridge/README.md#daily-bridge-counts) cover
+    submissions, duplicate items and posts, observed retries, committed jobs,
+    filing outcomes and client polls. The read-only `--stats` command shows
+    up to 30 UTC days of local aggregates. Optional
+    [client history checks](../bridge/README.md#client-history-checks) count
+    final job outcomes and matching history rows separately after removal.
     [Synthetic tests](../bridge/tests/test_counts.py) cover duplicate posts,
-    absent and delayed polling, restart and a season pack.
-    Planned work includes background client history reconciliation and a
-    user interface. Verify that one job can produce several episode rows.
-    Keep missing or unavailable import evidence separate from failures.
+    absent and delayed polling and retries. The
+    [observer tests](../bridge/tests/test_client_history.py) and
+    [lifecycle tests](../bridge/tests/test_client_history_wiring.py) cover
+    a season pack with multiple episode rows, ambiguous and unavailable
+    evidence, restart and removal during a slow lookup.
 
 ## Flodni Bridge
 

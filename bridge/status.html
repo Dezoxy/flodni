@@ -72,8 +72,23 @@ td:nth-child(4), td:nth-child(5) { color: var(--muted) }
 [data-stage="On hold"] { color: #8a5708; background: #fff3da }
 [data-stage="Failed"] { color: #a23535; background: #fcecec }
 td.empty:last-child { padding: 50px 16px; text-align: center; color: var(--muted); font-weight: 450 }
-footer { margin: 18px 3px 36px; max-width: 76ch }
-footer strong { color: #314c50; font-weight: 620 }
+main { padding-bottom: 36px }
+.flags { display: flex; flex-wrap: wrap; gap: 8px }
+.flags .enabled { background: #e9f5f2; color: var(--teal) }
+.history-grid { display: grid; grid-template-columns: 2fr 1fr; border-top: 1px solid var(--line) }
+.history-grid > div, .notice { padding: 18px 24px }
+.history-grid > div + div { border-left: 1px solid var(--line); background: #f9fbfb }
+h3 { margin: 0 0 14px; font-size: 15px; font-weight: 620 }
+.history-grid dl { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px 8px }
+.history-grid > div + div dl { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+.history-grid dt { font-size: 13px; color: var(--muted) }
+.history-grid dd { font-size: 22px; font-weight: 640; letter-spacing: -.5px; overflow-wrap: anywhere }
+.history-grid p { margin-top: 10px; font-size: 13px }
+.notice { border-top: 1px solid var(--line) }
+@media (max-width: 1040px) {
+  .history-grid { grid-template-columns: 1fr 1fr }
+  .history-grid dl { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+}
 @media (max-width: 880px) {
   .summary div { padding: 17px 12px }
   .summary dt { font-size: 13px }
@@ -93,6 +108,10 @@ footer strong { color: #314c50; font-weight: 620 }
   .summary div:first-child dd { margin: 0 }
   .table-head { align-items: start; padding: 17px 18px; flex-wrap: wrap }
   section { margin-top: 18px }
+  .history-grid { grid-template-columns: 1fr }
+  .history-grid > div, .notice { padding: 16px 18px }
+  .history-grid > div + div { border-left: 0; border-top: 1px solid var(--line) }
+  .history-grid dt { font-size: 12px }
   table, tbody, tr { display: block }
   thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
   tr { padding: 13px 18px; border-top: 1px solid var(--line) }
@@ -139,16 +158,21 @@ footer strong { color: #314c50; font-weight: 620 }
   </dl>
   <section aria-labelledby="breakdown">
     <div class="table-head">
-      <div><h2 id="breakdown">Job breakdown</h2><p>Current jobs grouped by application and stage</p></div>
-      <span class="pill">$usenet</span>
+      <div><h2 id="breakdown">Job breakdown</h2><p>Staged means links are ready. $evidence</p></div>
+      <div class="flags"><span class="pill">$usenet</span><span class="pill $check_style">$checks</span></div>
     </div>
     <table aria-labelledby="breakdown">
       <thead><tr><th>Application</th><th>Protocol</th><th>Job stage</th><th>Hold reason</th><th>Library import</th><th>Jobs</th></tr></thead>
       <tbody>$rows</tbody>
     </table>
   </section>
-  <footer><p><strong>Staged</strong> means Bridge prepared a link. Library import is
-    <strong>Unknown</strong> because this view does not read Sonarr or Radarr history.</p></footer>
+  <section aria-labelledby="history">
+    <div class="table-head">
+      <div><h2 id="history">Client history totals</h2><p>Saved results from checks after job removal in Sonarr and Radarr.</p></div>
+      <span class="pill">Last 30 UTC days</span>
+    </div>
+    $history
+  </section>
 </main>
 </body>
 </html>

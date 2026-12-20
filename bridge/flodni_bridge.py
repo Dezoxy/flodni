@@ -40,9 +40,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections import Counter
+from collections import Counter, deque
 from datetime import UTC, date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import islice
 from pathlib import Path
 from string import Template
 from typing import ClassVar
@@ -486,6 +487,587 @@ def app_get(app, path, *, timeout=60):
     )
 
 
+HISTORY_PAGE_SIZE = 250
+HISTORY_TICKS_PER_SECOND = 10_000_000
+HISTORY_BODY_LIMIT = 1024 * 1024
+HISTORY_TIMEOUT = 5
+HISTORY_EVENTS = {
+    "grabbed": "grabbed",
+    "downloadFolderImported": "imported",
+    "downloadFailed": "failed",
+}
+
+
+def _history_result(outcome, grabbed=0, imported=0, failed=0):
+    return {
+        "outcome": outcome,
+        "grabbed": grabbed,
+        "imported": imported,
+        "failed": failed,
+    }
+
+
+def _history_app(category, download_id, added_on, observed_at):
+    if not isinstance(category, str) or not isinstance(download_id, str):
+        return None
+    if type(observed_at) not in (int, float) or not 0 < observed_at < float("inf"):
+        return None
+    if category in USENET_CATEGORIES and re.fullmatch("[0-9A-Fa-f]{32}", download_id):
+        return category.removesuffix("-usenet")
+    if (
+        type(added_on) is int
+        and 0 < added_on < observed_at
+        and re.fullmatch("[0-9A-Fa-f]{40}", download_id)
+    ):
+        return CATEGORIES.get(category)
+    return None
+
+
+def _history_outcome(app, events):
+    grabs, imports, failures = events["grabbed"], events["imported"], events["failed"]
+    targets = {target for _, _, target in grabs}
+    results = imports + failures
+    completed = {target for _, _, target in results}
+    # A second grab, repeated terminal event or interleaved attempts do not
+    # establish which attempt completed. Page order alone proves nothing.
+    if (
+        not grabs
+        or not results
+        or len(grabs) != len(targets)
+        or (app == "radarr" and len(targets) != 1)
+        or len(results) != len(completed)
+        or not completed <= targets
+        or max(stamp for stamp, _, _ in grabs) > min(stamp for stamp, _, _ in results)
+        or max(uid for _, uid, _ in grabs) >= min(uid for _, uid, _ in results)
+    ):
+        return "unknown"
+    if imports and failures:
+        return "mixed"
+    if completed != targets:
+        return "partial"
+    return "imported" if imports else "failed"
+
+
+def _history_records(page):
+    if not isinstance(page, dict) or not isinstance(page.get("records"), list):
+        return None
+    if any(
+        type(page.get(key)) is not int for key in ("page", "pageSize", "totalRecords")
+    ):
+        return None
+    if (
+        page["page"] != 1
+        or not 1 <= page["pageSize"] <= HISTORY_PAGE_SIZE
+        or len(page["records"]) != page["totalRecords"]
+        or page["totalRecords"] > page["pageSize"]
+    ):
+        return None
+    unique = {}
+    for row in page["records"]:
+        if (
+            not isinstance(row, dict)
+            or type(row.get("id")) is not int
+            or row["id"] <= 0
+        ):
+            return None
+        previous = unique.setdefault(row["id"], row)
+        # Equality alone conflates JSON numbers and booleans.
+        if previous is not row and json.dumps(previous, sort_keys=True) != json.dumps(
+            row, sort_keys=True
+        ):
+            return None
+    return unique.values()
+
+
+def _history_time(date):
+    # Preserve all seven possible fractional digits in the client timestamp.
+    # An event with second precision represents that whole second.
+    match = isinstance(date, str) and re.fullmatch(
+        r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,7}))?(?:Z|\+00:00)",
+        date,
+    )
+    if not match:
+        raise ValueError("invalid history date")
+    seconds = int(datetime.fromisoformat(match[1] + "Z").timestamp())
+    digits = match[2] or ""
+    return seconds * HISTORY_TICKS_PER_SECOND + int(digits.ljust(7, "0")), 10 ** (
+        7 - len(digits)
+    )
+
+
+def classify_client_history(
+    category,
+    download_id,
+    page,
+    *,
+    added_on=None,
+    completion_on=None,
+    observed_at,
+    final=False,
+    staged=True,
+):
+    """Return only aggregate evidence from one complete history response."""
+    app = _history_app(category, download_id, added_on, observed_at)
+    if not app:
+        return _history_result("unknown")
+    records = _history_records(page)
+    if records is None:
+        return _history_result("unavailable")
+    target_key = "episodeId" if app == "sonarr" else "movieId"
+    events = {name: [] for name in HISTORY_EVENTS.values()}
+    start = added_on * HISTORY_TICKS_PER_SECOND if category in CATEGORIES else None
+    numerator, denominator = observed_at.as_integer_ratio()
+    cutoff = numerator * HISTORY_TICKS_PER_SECOND // denominator
+    # The final check can accept whole-second rows up to this boundary.
+    # A reusable torrent hash still needs a grab before the exact cutoff.
+    removal_end = (int(observed_at) + 1) * HISTORY_TICKS_PER_SECOND
+    provisional = set()
+    uncertain = False
+    previous_grab = False
+    admission_grabs = []
+    for row in records:
+        identifier, event_type = row.get("downloadId"), row.get("eventType")
+        if (
+            not isinstance(identifier, str)
+            or not re.fullmatch("[0-9A-Fa-f]+", identifier)
+            or len(identifier) != len(download_id)
+            or not isinstance(event_type, str)
+            or not event_type
+        ):
+            return _history_result("unavailable")
+        if (
+            identifier.lower() != download_id.lower()
+            or event_type not in HISTORY_EVENTS
+        ):
+            continue
+        target = row.get(target_key)
+        if type(target) is not int or target < 1:
+            return _history_result("unavailable")
+        try:
+            stamp, precision = _history_time(row.get("date"))
+        except ValueError:
+            return _history_result("unavailable")
+        if start is not None and stamp < start:
+            if event_type == "grabbed":
+                previous_grab = True
+            continue
+        if stamp + precision > cutoff:
+            if (
+                not final
+                or precision != HISTORY_TICKS_PER_SECOND
+                or stamp >= removal_end
+                or (start is not None and event_type == "grabbed")
+            ):
+                uncertain = True
+                continue
+            provisional.add(row["id"])
+        if event_type == "downloadFolderImported" and (
+            not staged
+            or (
+                start is not None
+                and (
+                    type(completion_on) is not int
+                    or not added_on <= completion_on < observed_at
+                    or stamp // HISTORY_TICKS_PER_SECOND < completion_on
+                )
+            )
+        ):
+            uncertain = True
+            continue
+        event = (stamp, row["id"], target)
+        if start is not None and stamp < start + HISTORY_TICKS_PER_SECOND:
+            if event_type == "grabbed":
+                admission_grabs.append(event)
+            else:
+                uncertain = True
+            continue
+        events[HISTORY_EVENTS[event_type]].append(event)
+
+    # A grab timestamped in the admission second may predate this job.
+    # Only a complete, uncontested import strictly after staging can resolve it.
+    if admission_grabs:
+        candidate = {**events, "grabbed": events["grabbed"] + admission_grabs}
+        if (
+            not uncertain
+            and not previous_grab
+            and _history_outcome(app, candidate) == "imported"
+            and all(
+                stamp // HISTORY_TICKS_PER_SECOND > completion_on
+                for stamp, _, _ in events["imported"]
+            )
+        ):
+            events = candidate
+        else:
+            events["imported"] = []
+            uncertain = True
+    outcome = "unknown" if uncertain else _history_outcome(app, events)
+    if outcome == "unknown" and provisional:
+        for name, rows in events.items():
+            events[name] = [event for event in rows if event[1] not in provisional]
+    return _history_result(
+        outcome, **{name: len(rows) for name, rows in events.items()}
+    )
+
+
+def _history_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate history field")
+    return obj
+
+
+def _invalid_history_constant(_value):
+    raise ValueError("invalid JSON constant")
+
+
+def _history_body(response, deadline):
+    # A socket timeout alone allows a slow feed to hold the sole worker.
+    # read1 returns after at most one buffered read of the response body.
+    raw = bytearray()
+    while len(raw) <= HISTORY_BODY_LIMIT:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        chunk = response.read1(min(65536, HISTORY_BODY_LIMIT + 1 - len(raw)))
+        if not chunk:
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            return raw
+        raw.extend(chunk)
+    raise ValueError("history response too large")
+
+
+def client_history(
+    category,
+    download_id,
+    *,
+    added_on=None,
+    completion_on=None,
+    observed_at=None,
+    final=False,
+    staged=True,
+):
+    """Read one bounded page from the mapped client, without retries or redirects."""
+    if observed_at is None:
+        observed_at = time.time()
+    app = _history_app(category, download_id, added_on, observed_at)
+    if not app:
+        return _history_result("unknown")
+    query = urllib.parse.urlencode(
+        {
+            "downloadId": download_id.upper()
+            if category in CATEGORIES
+            else download_id.lower(),
+            "page": 1,
+            "pageSize": HISTORY_PAGE_SIZE,
+        }
+    )
+    try:
+        key = (KEY_DIR / f"{app}-key").read_text().strip()
+        base = urllib.parse.urlsplit(APPS[app])
+        if (
+            not key
+            or base.scheme not in ("http", "https")
+            or not base.hostname
+            or base.query
+            or base.fragment
+        ):
+            return _history_result("unavailable")
+        req = urllib.request.Request(
+            APPS[app].rstrip("/") + "/api/v3/history?" + query,
+            headers={"X-Api-Key": key},
+        )
+        deadline = time.monotonic() + HISTORY_TIMEOUT
+        with HTTP.open(req, timeout=HISTORY_TIMEOUT) as response:
+            if response.status != 200:
+                return _history_result("unavailable")
+            length = response.headers.get("Content-Length")
+            if length is not None and (
+                not re.fullmatch("[0-9]+", length) or int(length) > HISTORY_BODY_LIMIT
+            ):
+                return _history_result("unavailable")
+            raw = _history_body(response, deadline)
+            if length is not None and int(length) != len(raw):
+                return _history_result("unavailable")
+        page = json.loads(
+            raw,
+            object_pairs_hook=_history_object,
+            parse_constant=_invalid_history_constant,
+        )
+        return classify_client_history(
+            category,
+            download_id,
+            page,
+            added_on=added_on,
+            completion_on=completion_on,
+            observed_at=observed_at,
+            final=final,
+            staged=staged,
+        )
+    except urllib.error.HTTPError as error:
+        error.close()
+        return _history_result("unavailable")
+    except (
+        OSError,
+        ValueError,
+        http.client.HTTPException,
+        RecursionError,
+        OverflowError,
+    ):
+        return _history_result("unavailable")
+
+
+def _history_eligible(job, *, final=False):
+    category = job.get("category")
+    if category in USENET_CATEGORIES:
+        return job.get("status") == "Completed" or (
+            final and job.get("status") in ("Failed", "Paused")
+        )
+    if isinstance(category, str) and category in CATEGORIES:
+        return job.get("state") == "stoppedUP" or (
+            final and job.get("state") == "error"
+        )
+    return False
+
+
+class ClientHistoryObserver:
+    """One optional worker. Polls update only the UI, removals alone contribute counts.
+
+    staged_jobs(offset, limit) must return original journal row references after
+    releasing the journal locks. Call removed once outside those locks after a
+    durable deletion. A process exit before delivery can lose that final count.
+    """
+
+    def __init__(
+        self,
+        staged_jobs,
+        on_final,
+        *,
+        interval=30,
+        batch_size=8,
+        capacity=256,
+        max_age=300,
+    ):
+        if any(type(n) is not int or n < 1 for n in (batch_size, capacity)) or any(
+            type(n) not in (int, float) or not 0 < n <= threading.TIMEOUT_MAX
+            for n in (interval, max_age)
+        ):
+            raise ValueError("invalid history observer limits")
+        self._staged_jobs = staged_jobs
+        self._on_final = on_final
+        self._interval = interval
+        self._batch_size = batch_size
+        self._capacity = capacity
+        self._max_age = max_age
+        self._offset = 0
+        self._condition = threading.Condition(threading.Lock())
+        self._closed = False
+        self._cache = {}
+        self._live = {}
+        self._generation = 0
+        self._finals = {}
+        self._overflow = Counter()
+        self._retired = deque(maxlen=capacity)
+        self._finishing = None
+        self._polling = None
+        self._worker = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self._worker.start()
+
+    def close(self, timeout=1):
+        """Stop scans and allow pending finals to drain within the caller's budget."""
+        with self._condition:
+            self._closed = True
+            self._cache.clear()
+            self._live.clear()
+            self._retired.clear()
+            self._polling = None
+            self._condition.notify()
+        if self._worker.is_alive():
+            self._worker.join(timeout)
+        return not self._worker.is_alive()
+
+    def outcome(self, job):
+        """Only the exact current row can use a fresh observation."""
+        with self._condition:
+            cached = self._cache.get(id(job))
+            if cached and cached[0] is job and _history_eligible(job):
+                if time.monotonic() - cached[1] < self._max_age:
+                    return cached[2]
+                del self._cache[id(job)]
+            return "unknown"
+
+    def _retire(self, job):
+        # Keep the original row briefly for duplicate notifications. A bare
+        # object id could otherwise match a different row after reuse.
+        if not self._closed:
+            self._retired.append((time.monotonic() + min(5, self._max_age), job))
+
+    def _removed(self, job):
+        return (
+            id(job) in self._finals
+            or self._finishing is job
+            or any(old is job for _, old in self._retired)
+        )
+
+    def removed(self, job, *, observed_at=None):
+        """Queue a final check without waiting for a client or the counts writer."""
+        if observed_at is None:
+            observed_at = time.time()
+        if not _history_eligible(job, final=True):
+            return False
+        with self._condition:
+            if self._closed or self._removed(job):
+                return False
+            self._generation += 1
+            self._live.pop(id(job), None)
+            self._cache.pop(id(job), None)
+            if self._polling is job:
+                self._polling = None
+            if len(self._finals) < self._capacity:
+                self._finals[id(job)] = (job, observed_at)
+            else:
+                self._overflow[job["category"]] += 1
+                self._retire(job)
+            self._condition.notify()
+            return True
+
+    def _batch(self):
+        with self._condition:
+            generation = self._generation
+        try:
+            rows = self._staged_jobs(self._offset, self._batch_size)
+            if self._offset and not rows:
+                self._offset = 0
+                rows = self._staged_jobs(0, self._batch_size)
+            self._offset = (
+                self._offset + len(rows) if len(rows) == self._batch_size else 0
+            )
+            live = {
+                id(job): job
+                for job in rows
+                if job is not None and _history_eligible(job)
+            }
+        except Exception:  # noqa: BLE001 - a later scan can recover without disclosing rows
+            log("Client history snapshot unavailable")
+            return False
+        with self._condition:
+            # A removal during the unlocked journal snapshot may have
+            # invalidated a row before we could register it for cancellation.
+            if self._closed or generation != self._generation:
+                return False
+            self._live = live
+            return bool(live)
+
+    @staticmethod
+    def _read(job, observed_at, *, final=False):
+        try:
+            category = job["category"]
+            torrent = category in CATEGORIES
+            staged = _history_eligible(job)
+            result = client_history(
+                category,
+                job.get("hash" if torrent else "nzo_id"),
+                added_on=job.get("added_on") if torrent else None,
+                completion_on=job.get("completion_on") if torrent and staged else None,
+                observed_at=observed_at,
+                final=final,
+                staged=staged,
+            )
+            if not staged and result["imported"]:
+                return {**result, "outcome": "unknown", "imported": 0}
+            return result
+        except Exception:  # noqa: BLE001 - keep the observer running without logging client data
+            log("Client history lookup unavailable")
+            return _history_result("unavailable")
+
+    def _poll(self):
+        with self._condition:
+            if self._closed or not self._live:
+                return
+            job = self._live.pop(next(iter(self._live)))
+            if self._removed(job):
+                return
+            self._polling = job
+        started = time.monotonic()
+        result = self._read(job, time.time())
+        with self._condition:
+            # Removal cancels an active lookup even if enough subsequent
+            # removals evict the row from the bounded duplicate guard.
+            if self._closed or self._polling is not job:
+                return
+            self._polling = None
+            # Retain the original object so a recycled Python id or same-second
+            # re-grab of the same hash can never inherit this evidence.
+            self._cache.pop(id(job), None)
+            self._cache[id(job)] = (job, started, result["outcome"])
+            if len(self._cache) > self._capacity:
+                del self._cache[next(iter(self._cache))]
+
+    def _report(self, category, result, *, jobs=1, overflow=False):
+        try:
+            self._on_final(category, result, jobs=jobs, overflow=overflow)
+        except Exception:  # noqa: BLE001 - a retry could double count an already committed write
+            log("Client history counts unavailable")
+
+    def _finish(self, job, cutoff):
+        # The worker holds no locks here. Queue delays never move the cutoff.
+        remaining = int(cutoff) + 1 - time.time()
+        if remaining > 0:
+            time.sleep(min(remaining, 1))
+        self._report(job["category"], self._read(job, cutoff, final=True))
+        with self._condition:
+            self._retire(job)
+            self._finishing = None
+
+    def _run(self):
+        due = 0
+        burst = 0
+        while True:
+            final = None
+            overflow = None
+            with self._condition:
+                pending = self._finals or self._overflow
+                if self._closed and not pending:
+                    return
+                now = time.monotonic()
+                while self._retired and self._retired[0][0] <= now:
+                    self._retired.popleft()
+                delay = due - now
+                live_pending = bool(self._live)
+                live_due = live_pending or delay <= 0
+                if pending and (
+                    self._closed or not live_due or burst < self._batch_size
+                ):
+                    if self._finals:
+                        final = self._finals.pop(next(iter(self._finals)))
+                        self._finishing = final[0]
+                    overflow, self._overflow = self._overflow, Counter()
+                elif not live_due:
+                    if self._retired:
+                        delay = min(delay, self._retired[0][0] - now)
+                    self._condition.wait(delay)
+                    continue
+            if final or overflow:
+                burst += 1
+                if final:
+                    self._finish(*final)
+                for category, count in overflow.items():
+                    self._report(
+                        category,
+                        _history_result("unavailable"),
+                        jobs=count,
+                        overflow=True,
+                    )
+            elif live_pending:
+                burst = 0
+                self._poll()
+            else:
+                if not self._batch():
+                    burst = 0
+                due = time.monotonic() + self._interval
+
+
 def multipart_body(fields, file_name, file_data, boundary):
     """A multipart/form-data body for GoStorm's /torrent/upload."""
     parts = [
@@ -719,11 +1301,25 @@ SUBMISSIONS = frozenset(
 )
 TORRENT_POLLS = frozenset({"info_polls", "files_polls", "properties_polls"})
 SAB_POLLS = frozenset({"queue_polls", "history_polls"})
+CLIENT_OUTCOMES = {
+    code: f"client_{code}_jobs"
+    for code in ("imported", "failed", "mixed", "partial", "unknown", "unavailable")
+}
+CLIENT_ROWS = {
+    name: f"client_{name}_rows" for name in ("grabbed", "imported", "failed")
+}
+CLIENT_EVENTS = frozenset(
+    (*CLIENT_OUTCOMES.values(), *CLIENT_ROWS.values(), "client_overflow_jobs")
+)
 STATS_EVENTS = {
-    **dict.fromkeys(CATEGORIES, SUBMISSIONS | TORRENT_POLLS | {"failed", "oversized"}),
+    **dict.fromkeys(
+        CATEGORIES,
+        SUBMISSIONS | CLIENT_EVENTS | TORRENT_POLLS | {"failed", "oversized"},
+    ),
     **dict.fromkeys(
         USENET_CATEGORIES,
         SUBMISSIONS
+        | CLIENT_EVENTS
         | SAB_POLLS
         | {"held", "rejected", "busy_uploads", "oversized_uploads"},
     ),
@@ -923,6 +1519,17 @@ def count(category, **changes):
     """Add positive stage deltas together, outside the job locks."""
     if Bridge.counts is not None:
         Bridge.counts.record(category, **changes)
+
+
+def count_client_history(category, result, *, jobs, overflow):
+    """Credit only the final observation, on the day the worker records it."""
+    changes = {CLIENT_OUTCOMES[result["outcome"]]: jobs}
+    if overflow:
+        changes["client_overflow_jobs"] = jobs
+    for name, event in CLIENT_ROWS.items():
+        if result[name] > 0:
+            changes[event] = result[name]
+    count(category, **changes)
 
 
 class JournalOutcomes:
@@ -1195,11 +1802,17 @@ class Store:
             return [dict(t) for t in self.torrents.values()]
 
     def remove(self, info_hash, *, delete_files=False):
-        with self.outcomes.updating(self.lock):
+        observer = Bridge.history
+        cutoff = time.time() if observer else None
+        with contextlib.ExitStack() as removed, self.outcomes.updating(self.lock):
             job = self.torrents.get(info_hash)
             if job is None:
                 return
             self.persist(info_hash, None)
+            # Notify only after the lock is released, including early exits
+            # from staging cleanup. A failed journal write never registers.
+            if observer:
+                removed.callback(observer.removed, job, observed_at=cutoff)
             self.pending.pop(info_hash, None)
             if not delete_files or not job.get("content_path"):
                 return
@@ -2014,8 +2627,10 @@ class Usenet:
             }
 
     def remove(self, fields):
+        observer = Bridge.history
+        cutoff = time.time() if observer else None
         uid = fields.get("value")
-        with self.outcomes.updating(self.lock):
+        with contextlib.ExitStack() as removed, self.outcomes.updating(self.lock):
             job = self.jobs.get(uid)
             if not job or fields.get("category", job["category"]) != job["category"]:
                 return
@@ -2029,6 +2644,8 @@ class Usenet:
             except OSError:
                 self.jobs[uid] = job
                 raise
+            if observer:
+                removed.callback(observer.removed, job, observed_at=cutoff)
             self.rejection_messages.pop(uid, None)
             if clean_links:
                 # After the durable removal, a cleanup error can leave staging
@@ -2117,6 +2734,7 @@ class Bridge(BaseHTTPRequestHandler):
     server_version = "flodni-bridge"
     store = None
     counts = None
+    history = None
     password = None
     sessions: ClassVar[set[str]] = set()
     usenet = None
@@ -2440,7 +3058,10 @@ HOLD_REASONS = {
 }
 
 
-def status_snapshot(store, usenet):
+STATUS_OUTCOMES = {name: name.capitalize() for name in CLIENT_OUTCOMES}
+
+
+def status_snapshot(store, usenet, history=None):
     """Count fixed labels only. Never copy titles, paths or arbitrary messages."""
     groups = Counter()
     for source in (store, usenet):
@@ -2468,15 +3089,69 @@ def status_snapshot(store, usenet):
                     reason = HOLD_REASONS.get(
                         job.get("fail_message"), "Reason unavailable"
                     )
-                # Staging alone is never evidence of a library import.
-                groups[app, protocol, stage, reason, "Unknown"] += 1
+                # Only the original staged row can have fresh cached evidence.
+                imported = "Unknown"
+                if history is not None and stage == "Staged" and app != "Unknown":
+                    imported = STATUS_OUTCOMES.get(history.outcome(job), "Unknown")
+                groups[app, protocol, stage, reason, imported] += 1
         finally:
             source.lock.release()
     return groups
 
 
-def render_status(template, groups, usenet_available):
-    """Render the bounded set of aggregate rows after releasing both locks."""
+def status_counts(counts):
+    """Read final checks independently of both journals, without any disk I/O."""
+    if counts is None or not counts.lock.acquire(timeout=0.1):
+        return None
+    try:
+        if counts.degraded:
+            return None
+        totals = Counter()
+        for day in retained_days(counts.days, stats_day()).values():
+            for category, row in day.items():
+                if not valid_counts(category, row):
+                    return None
+                for field in CLIENT_EVENTS:
+                    totals[field] += row.get(field, 0)
+        return totals
+    except STATS_ERRORS:
+        return None
+    finally:
+        counts.lock.release()
+
+
+def render_saved_history(counts):
+    if counts is None:
+        return '<p class="notice">Saved counts unavailable. Refresh to try again.</p>'
+    jobs = sum(counts[field] for field in CLIENT_OUTCOMES.values())
+    if not jobs:
+        return '<p class="notice">No final checks recorded in this period.</p>'
+
+    def metrics(fields):
+        return "".join(
+            f"<div><dt>{label.capitalize()}</dt><dd>{counts[field]:,}</dd></div>"
+            for label, field in fields.items()
+        )
+
+    overflow = counts["client_overflow_jobs"]
+    note = ""
+    if overflow:
+        noun = "check" if overflow == 1 else "checks"
+        note = f"<p>Unavailable includes {overflow:,} dropped {noun}.</p>"
+    return (
+        '<div class="history-grid">'
+        f"<div><h3>{jobs:,} final {'job' if jobs == 1 else 'jobs'}</h3>"
+        f"<dl>{metrics(CLIENT_OUTCOMES)}</dl>{note}</div>"
+        "<div><h3>Matching history rows</h3>"
+        f"<dl>{metrics(CLIENT_ROWS)}</dl>"
+        "<p>A season pack can have several rows per job.</p></div></div>"
+    )
+
+
+def render_status(
+    template, groups, usenet_available, history_enabled=False, counts=None
+):
+    """Render the bounded set of aggregate rows after releasing all locks."""
     totals = Counter()
     rows = []
     for (app, protocol, stage, reason, imported), count in sorted(groups.items()):
@@ -2498,6 +3173,14 @@ def render_status(template, groups, usenet_available):
     return template.substitute(
         snapshot=time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
         usenet=news,
+        checks="History checks on" if history_enabled else "History checks off",
+        check_style="enabled" if history_enabled else "disabled",
+        evidence=(
+            "Import reflects recent client history."
+            if history_enabled
+            else "Import stays unknown while checks are off."
+        ),
+        history=render_saved_history(counts),
         total=f"{totals.total():,}",
         active=f"{totals['In progress']:,}",
         staged=f"{totals['Staged']:,}",
@@ -2556,11 +3239,16 @@ class StatusHandler(BaseHTTPRequestHandler):
         ):
             return self.reply(401, "Authentication required")
         try:
-            groups = status_snapshot(self.server.store, self.server.usenet)
+            history = Bridge.history
+            groups = status_snapshot(self.server.store, self.server.usenet, history)
             if groups is None:
                 return self.reply(503, "Status unavailable")
             text = render_status(
-                self.server.template, groups, self.server.usenet is not None
+                self.server.template,
+                groups,
+                self.server.usenet is not None,
+                history is not None,
+                status_counts(Bridge.counts),
             )
         except (KeyError, TypeError, ValueError):
             return self.reply(503, "Status unavailable")
@@ -2850,6 +3538,27 @@ def check_staging():
     return int(any(counts[key] for key in discrepancies))
 
 
+def staged_jobs(offset, limit):
+    """Page original staged rows under one journal lock at a time.
+
+    Empty slots advance the cursor past unstaged jobs without retaining
+    their mutable rows or scanning ahead to fill a batch.
+    """
+    batch = []
+    for source, field in ((Bridge.store, "torrents"), (Bridge.usenet, "jobs")):
+        if source is None or len(batch) == limit:
+            break
+        with source.lock:
+            rows = getattr(source, field)
+            if offset >= len(rows):
+                offset -= len(rows)
+                continue
+            window = islice(rows.values(), offset, offset + limit - len(batch))
+            batch.extend(job if _history_eligible(job) else None for job in window)
+            offset = 0
+    return batch
+
+
 class BridgeServer(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
         log("Bridge connection failed")
@@ -2876,17 +3585,20 @@ def main(args):
         return
     if args:
         sys.exit(f"Usage: {usage}")
+    history = os.environ.get("BRIDGE_CLIENT_HISTORY", "0")
+    if history not in ("0", "1"):
+        sys.exit("Invalid BRIDGE_CLIENT_HISTORY setting")
     try:
         port = bridge_port()
     except ValueError:
         sys.exit("Bridge listener unavailable")
     # Both journals are atomically replaced. Lock their stable parent for
     # the whole server lifetime, including startup recovery and staging.
-    with contextlib.ExitStack() as listeners, contextlib.ExitStack() as stack:
+    with contextlib.ExitStack() as startup, contextlib.ExitStack() as lifetime:
         try:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
             directory = os.open(STATE_DIR, os.O_DIRECTORY | os.O_NOFOLLOW)
-            stack.callback(os.close, directory)
+            startup.callback(os.close, directory)
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit("Bridge state directory already in use")
@@ -2894,15 +3606,27 @@ def main(args):
             sys.exit("Bridge state lock unavailable")
         Bridge.counts = DailyCounts(directory)
         server = start_server(port)
-        listeners.callback(server.server_close)
-        listeners.enter_context(
+        lifetime.callback(server.server_close)
+        lifetime.enter_context(
             status_listener(Bridge.store, Bridge.usenet, Bridge.password)
         )
+        if history == "1":
+            observer = ClientHistoryObserver(staged_jobs, count_client_history)
+            try:
+                observer.start()
+            except RuntimeError:
+                sys.exit("Bridge client history unavailable")
+            Bridge.history = observer
         # Daemon writers can outlive serve_forever() during exception
         # handling. Only the OS may close this descriptor after startup.
-        stack.pop_all()
-        log(f"Bridge listening on port {port}")
-        server.serve_forever()
+        startup.pop_all()
+        try:
+            log(f"Bridge listening on port {port}")
+            server.serve_forever()
+        finally:
+            observer, Bridge.history = Bridge.history, None
+            if observer and not observer.close():
+                log("Client history worker still draining at shutdown")
 
 
 def start_server(port):
