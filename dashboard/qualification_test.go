@@ -22,7 +22,9 @@ import (
 
 func TestDashboardQualification(t *testing.T) {
 	// Stop all four Core responses after the first chunk. Only viewer
-	// cancellation should free them. No sleeps or latency thresholds.
+	// cancellation should free them before the test ends.
+	release := make(chan struct{})
+	defer close(release)
 	started, canceled := make(chan struct{}, 4), make(chan struct{}, 4)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -32,8 +34,11 @@ func TestDashboardQualification(t *testing.T) {
 		w.(http.Flusher).Flush()
 		if n <= 4 {
 			started <- struct{}{}
-			<-r.Context().Done()
-			canceled <- struct{}{}
+			select {
+			case <-r.Context().Done():
+				canceled <- struct{}{}
+			case <-release: // Unblock cleanup if cancellation did not propagate.
+			}
 			return
 		}
 		// The stream has no Content-Length. Pad a valid response to
@@ -87,14 +92,20 @@ func TestDashboardQualification(t *testing.T) {
 	check("/api/bridge", 200, 200)
 	check("/api/version", 200, 0)
 	lab.expect(t, 4, 1)
+	cutoff := time.After(2 * time.Second)
 	cancel()
 	for range 4 {
-		if result := <-results; !errors.Is(result.err, context.Canceled) {
-			t.Fatal("viewer cancellation did not interrupt the HTTP request")
+		select {
+		case result := <-results:
+			if !errors.Is(result.err, context.Canceled) {
+				t.Fatal("viewer cancellation did not interrupt the HTTP request")
+			}
+		case <-cutoff:
+			t.Fatal("viewer requests did not cancel before the shared deadline")
 		}
 		select {
 		case <-canceled:
-		case <-time.After(10 * time.Second):
+		case <-cutoff:
 			t.Fatal("cancellation failed to reach the blocked source")
 		}
 	}
@@ -193,6 +204,10 @@ func startQualification(t testing.TB, stream func(http.ResponseWriter, *http.Req
 	done := make(chan error, 1)
 	handler := newServer(sample, mux)
 	if stream != nil {
+		// Keep the Core timeout well beyond both the viewer client timeout
+		// and the shared cancellation deadline. Benchmarks use production limits.
+		coreHandler, _ := mux.Handler(httptest.NewRequest("GET", "/api/core", nil))
+		coreHandler.(*source).client.Timeout = 30 * time.Second
 		app := handler
 		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			lab.handlers.Add(1)

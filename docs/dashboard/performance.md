@@ -12,7 +12,10 @@ sends the first byte of each JSON body and waits. With all four slots
 occupied, another Core request returns the fixed 502 error without an
 upstream call. Bridge still serves 200 jobs and Dashboard still reports
 its version. Canceling the four viewer requests closes all four upstream
-streams. The test synchronizes on requests and cancellation events.
+streams. All four viewer requests and upstream cancellations share one
+two-second deadline. Only this test extends the Core request timeout
+to 30 seconds so it cannot mask failed cancellation. The benchmarks
+retain the production timeout of five seconds.
 
 A subsequent chunked Core response padded to 256 KiB succeeds with 64
 session rows. One byte over the limit returns the fixed 502 error. Bridge
