@@ -775,6 +775,18 @@ it; a post may echo either the running value or the file's, and one that matches
 neither is refused. `api_token` must stay unset in scoped mode. Flodni's own calls to its
 engine go in-process, with no credential and no URL.
 
+#### Finding a setting in the control panel
+
+On `/control`, **Find a setting** searches both forms by label, section or
+setting key. Search runs locally, excludes field values and never submits a
+form. Use the up and down arrows to browse results, Enter to focus a field
+and Escape to clear the search. Opening an Advanced section this way leaves
+your saved mode unchanged.
+
+Review inline validation hints before saving. **Save Config** and **Apply
+Settings** act on their respective forms. If a save cannot be confirmed,
+reload to check the stored settings before retrying.
+
 #### Panel sign-in (session cookie)
 
 A person signs in to the panel with an `admin` token, so the browser keeps no
