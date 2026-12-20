@@ -20,6 +20,9 @@ measurements. The graph is read-only. Source tests use synthetic samples.
 - **FUSE** and **Readers** show the logical file path and open session
   count. Sessions can include probes and idle readers. Dashed links show
   possible routes and convey no traffic measurement.
+  Selecting **Readers** also shows distinct [player labels](playback.md)
+  when a compatible Core has them enabled. Only visible, confirmed torrent
+  sessions contribute. Shared or missing labels prevent a device count.
 - **Usenet** appears only when the optional data says it is enabled. Its
   branch shows readiness and the configured connection limit. No Usenet
   rate or active connection count is available here.

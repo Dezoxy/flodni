@@ -131,7 +131,7 @@
   flex-wrap: wrap;
 }
 .net-details h2 { font-size: .82rem; }
-.net-details p { font-size: .95rem; }
+.net-details p { font-size: .95rem; overflow-wrap: anywhere; }
 
 @container (max-width: 740px) {
   .net-graph { height: 600px; }
