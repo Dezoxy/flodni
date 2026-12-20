@@ -120,3 +120,12 @@
   .mv-tools input { grid-column: 1; }
   .mv-tools button { grid-area: 1 / 2; }
 }
+
+@media (min-width: 1100px) and (pointer: fine) {
+  .mv-types button { min-width: 78px; height: 28px; }
+  .mv-results, .mv-grid { gap: var(--gap); }
+  .mv-results :is(input, select, button) { height: 34px; }
+  .mv-grid { grid-template-columns: repeat(auto-fill, minmax(154px, 1fr)); }
+  .mv-caption { padding: 9px; gap: 3px; }
+  .mv-meta span:last-child { font-size: .86rem; }
+}

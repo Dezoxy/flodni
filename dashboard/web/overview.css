@@ -166,3 +166,30 @@
   .ov-flow-stats { text-align: right; }
   .ov-flow-foot { font-size: .8rem; gap: 5px; }
 }
+
+@media (min-width: 1100px) and (pointer: fine) {
+  .ov-grid-panels { grid-template-columns: minmax(0, 1.95fr) minmax(296px, 1fr); gap: var(--gap); }
+  .ov-grid-panels .panel:first-child .ov-body, .ov-traffic .ov-body { padding-block: 12px; gap: 12px; }
+  .ov-periods button { height: 26px; padding-inline: 12px; }
+  .ov-speed strong { font-size: 2.5rem; }
+  .ov-flow-rate { margin: 2px 0 4px; }
+  .ov-flow-rate strong { font-size: clamp(1.5rem, 3.8cqw, 2rem); }
+  .ov-flow-stats { gap: 2px 8px; font-size: .86rem; }
+  .ov-flow-foot { padding-top: 8px; }
+  .ov-plot {
+    gap: 10px;
+    font-size: .86rem;
+    grid-template-rows: clamp(116px, 15vh, 150px) auto;
+  }
+  .ov-history, .ov-plot svg { min-height: 0; }
+  .ov-grid-panels .metrics div { padding-inline: 0; gap: 3px; }
+  .ov-grid-panels .metrics div:first-child dd { font-size: 1.6rem; }
+  .ov-cache, .ov-service { padding-block: 12px; gap: 8px; }
+  .ov-track { height: 10px; }
+  .ov-note { padding-block: 8px; }
+  .ov-session { gap: 12px; padding-block: 12px; }
+  .ov-icon { width: 40px; height: 40px; padding: 9px; }
+  .ov-title, .ov-readings div { gap: 3px; }
+  .ov-title strong { font-size: 1rem; }
+  .ov-state { padding: 4px 8px; font-size: .86rem; }
+}

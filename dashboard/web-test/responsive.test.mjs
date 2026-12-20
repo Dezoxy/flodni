@@ -50,3 +50,16 @@ for (const [index, theme] of ['light', 'dark'].entries()) {
     check('contrast', 'active', 4.5);
   });
 }
+
+test('dense desktop layouts preserve touch targets and scale with the reader’s font preference', async () => {
+  const desktop = '@media (min-width: 1100px) and (pointer: fine)';
+  const shell = css.split(desktop)[1];
+  assert.ok(shell, 'compact sizing needs a wide screen and a fine primary pointer');
+  assert.match(shell, /:root\s*\{[^}]*font-size:\s*87\.5%/);
+  assert.match(shell, /\.toolbar\s*\{[^}]*min-height:\s*48px/);
+  assert.match(shell, /\.view-link\s*\{[^}]*min-height:\s*36px/);
+  for (const view of ['overview', 'live-network', 'playback', 'cache', 'usenet', 'trends', 'imports', 'movies-tv']) {
+    const sheet = await readFile(new URL('../web/' + view + '.css', import.meta.url), 'utf8');
+    assert.ok(sheet.includes(desktop), view + ' compact layout must leave touch screens unchanged');
+  }
+});
