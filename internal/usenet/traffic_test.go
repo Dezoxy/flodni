@@ -15,11 +15,14 @@ func TestTrafficConcurrentReadsAndSockets(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		want := TrafficSnapshot()
+		want.ConnectedSockets = before.ConnectedSockets
+		want.ActiveTransfers = before.ActiveTransfers
 		if err := p.Close(); err != nil {
 			t.Error(err)
 		}
-		if got := TrafficSnapshot(); got.ConnectedSockets != before.ConnectedSockets || got.ActiveTransfers != before.ActiveTransfers {
-			t.Errorf("after close: %+v, before: %+v", got, before)
+		if got := TrafficSnapshot(); got != want {
+			t.Errorf("after close: %+v, want %+v", got, want)
 		}
 	})
 	unblock := sync.OnceFunc(func() { close(release) })
