@@ -2,9 +2,9 @@
 
 **Implemented in source.** Dashboard is an independent Go service with its
 own [module](go.mod), process and [version](VERSION). It can read Core and
-Bridge independently on demand. With both sources unset, only the health
-and version endpoints are available. It needs no databases or mounts and
-writes no state.
+Bridge independently on demand. The [viewer](../docs/dashboard/interface.md)
+and Dashboard health and version endpoints work with both sources unset.
+The service needs no database or media mounts and writes no state.
 The source version alone says nothing about a published image or deployment.
 
 ## Build and check
@@ -15,13 +15,16 @@ the standard library. Run its checks separately from the Core module.
 ```sh
 go test -race ./...
 go vet ./...
+node --test web-test/*.test.mjs
 go run . --version
 build_dir=$(mktemp -d)
 go build -o "$build_dir/flodni-dashboard" .
 ```
 
 `--version` prints the embedded Dashboard version and exits without
-reading credentials or opening a socket. Rebuild after changing `VERSION`.
+reading credentials or opening a socket. Rebuild after changing `VERSION`
+or the embedded [web assets](assets.go). Browser tests use Node.js 20.19
+or later. Running the viewer requires only the Dashboard binary.
 
 ## Private listener and login
 
@@ -82,9 +85,20 @@ token. The other source remains available independently.
 | Request | Access | Response |
 | --- | --- | --- |
 | `GET /healthz` | No login | `200` with `ok` and a newline, for process liveness only |
+| `GET /` | Viewer | Read-only Dashboard shell |
+| `GET /style.css`, `GET /app.mjs` | Viewer | Shared stylesheet and module |
+| `GET /live-network.css`, `GET /live-network.mjs` | Viewer | Live network assets |
+| `GET /imports.css`, `GET /imports.mjs` | Viewer | Imports assets |
 | `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.0"}` |
 | `GET /api/core` | Viewer | Core version, uptime, open session count, swarm, memory and optional session details |
 | `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag and up to 200 current jobs |
+
+The shell loads view assets on demand. Opening `/` selects Live network,
+which reads Core every 15 seconds while visible. Use `/#imports` to read
+Bridge once or `/#service-health` to check all three services independently.
+Navigation fragments stay in the browser. Serve all asset paths through
+the same authenticated HTTPS origin. There is no fallback page for
+unrecognized paths.
 
 The [projection](sources_projection.go) emits only known fields. Unknown
 swarm samples and seeder counts stay null. Core development builds report
