@@ -33,4 +33,4 @@ actions. It shows current jobs only. It cannot establish historical
 import rates or count individual episode imports.
 
 Run `node --test dashboard/web-test/imports.test.mjs` from the repository
-root for the [snapshot and filter tests](../../dashboard/web-test/imports.test.mjs).
+root for the [filter tests](../../dashboard/web-test/imports.test.mjs).
