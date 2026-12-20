@@ -14,7 +14,7 @@ type articleWaiter struct {
 
 // acquire returns a cached article or reserves the slot for one fetch of id.
 // The waiting request owns its queue entry, so cancellation needs no worker.
-func (p *Provider) acquire(ctx context.Context, id string, lane nntppool.Lane) (Article, error) {
+func (p *Provider) acquire(ctx context.Context, id string, lane nntppool.Lane) (Article, payloadSource, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var waiter *list.Element
@@ -31,16 +31,21 @@ func (p *Provider) acquire(ctx context.Context, id string, lane nntppool.Lane) (
 	}()
 	for {
 		if err := ctx.Err(); err != nil {
-			return Article{}, err
+			return Article{}, sourceUnknown, err
 		}
 		if err := p.lifetime.Err(); err != nil {
-			return Article{}, err
+			return Article{}, sourceUnknown, err
 		}
 		if p.warming != nil {
 			p.warming(errWindowPaused)
 		}
 		if hit := p.cached(id); hit.Data != nil {
-			return hit, nil
+			if waiter != nil {
+				// This request waited for a shared download, even though
+				// the result now lives in the cache.
+				return hit, sourceUnknown, nil
+			}
+			return hit, sourceRAM, nil
 		}
 		if waiter == nil {
 			waiter = p.waiting.PushBack(articleWaiter{id, lane})
@@ -62,7 +67,7 @@ func (p *Provider) acquire(ctx context.Context, id string, lane nntppool.Lane) (
 			if lane != nntppool.LanePriority {
 				p.nonPlayback++
 			}
-			return Article{}, nil
+			return Article{}, sourceNetwork, nil
 		}
 		changed := p.changed
 		p.mu.Unlock()

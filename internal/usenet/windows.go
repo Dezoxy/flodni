@@ -126,7 +126,7 @@ func (l *Library) saveWindows(ctx context.Context, files []*File, capture *captu
 	return true
 }
 
-func (l *Library) readFilePayload(ctx context.Context, file *File, off, count int64, consume func([]byte) error) error {
+func (l *Library) readFilePayload(ctx context.Context, file *File, off, count int64, consume func([]byte, payloadSource) error) error {
 	if l.windowStore == nil || count == 0 {
 		return l.readPayload(ctx, file.spans, off, count, consume)
 	}
@@ -155,11 +155,14 @@ func (l *Library) readFilePayload(ctx context.Context, file *File, off, count in
 		}
 		length := int64(len(data))
 		if !ok || !validStoredWindow(file, side, start, length) {
+			noteWindowLookup(false)
 			file.windowCoverage[side].Store(0)
 			continue
 		}
 		file.windowCoverage[side].Store(length)
-		if start >= end || start+length <= off {
+		overlap := start < end && start+length > off
+		noteWindowLookup(overlap)
+		if !overlap {
 			continue
 		}
 		if off < start {
@@ -170,7 +173,7 @@ func (l *Library) readFilePayload(ctx context.Context, file *File, off, count in
 			off = start
 		}
 		stop := min(end, start+length)
-		if err := consume(data[off-start : stop-start]); err != nil {
+		if err := consume(data[off-start:stop-start], sourceDisk); err != nil {
 			return err
 		}
 		count -= stop - off
