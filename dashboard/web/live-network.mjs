@@ -6,6 +6,27 @@ const count = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
 const number = n => n === null ? '—' : n.toLocaleString();
 const lastFreshSecond = 45;
 
+// Both views validate independently to keep each route's asset requests local.
+function safeText(value, limit) {
+  return typeof value === 'string' && value.trim() !== '' && new TextEncoder().encode(value).length <= limit &&
+    /^[\p{L}0-9 ()+'’-]+$/u.test(value) &&
+    !/[a-z0-9]{24}|[a-f0-9]{8}|\d{1,3}(?:[ -]+\d{1,3}){3}/iu.test(value) &&
+    !/\b(?:https?|udp|magnet|tracker|announce|password|passkey|secret|token|api[ -]*key|bearer|tmdb|imdb|tvdb|tt\d{7,})\b/iu.test(value);
+}
+
+function playerLabels(core) {
+  const rows = core?.sessions;
+  if (core?.sessions_visible !== true || !Array.isArray(rows) ||
+      rows.length > Math.min(64, count(core.open_sessions))) return [];
+  const labels = new Set();
+  for (const row of rows) {
+    if (row?.confirmed === true && row.source === 'torrent' && safeText(row.player_label, 64)) {
+      labels.add(row.player_label);
+    }
+  }
+  return [...labels];
+}
+
 export function snapshot(core) {
   const age = count(core?.swarm?.age_seconds);
   const stale = age !== null && age > lastFreshSecond;
@@ -16,7 +37,7 @@ export function snapshot(core) {
   const usenet = news && (news.degraded === true ? 'Degraded' :
     news.ready === true ? 'Ready' : 'Not ready');
   return {
-    age, stale, rate, usenet,
+    age, stale, rate, usenet, players: playerLabels(core),
     speed: rate ? Math.min(5, Math.max(1, Math.floor(Math.log10(rate)) - 2)) : 0,
     active: count(swarm?.active), peers: count(swarm?.peers), seeders: count(swarm?.seeders),
     sessions: count(core?.open_sessions), entries: count(memory?.entries),
@@ -212,12 +233,15 @@ function render(container, { signal }) {
   container.replaceChildren(panel);
 
   let selected = 'engine';
-  let values;
+  let values, players;
   function select(key) {
     selected = key;
     for (const node of nodes) node.button.setAttribute('aria-pressed', node.key === key);
     name.textContent = nodes.find(node => node.key === key).name;
     explanation.textContent = values[key][1];
+    if (key === 'readers' && players.length) {
+      explanation.append(' Confirmed player labels · ' + players.join(' · '));
+    }
   }
   for (const node of nodes) node.button.onclick = () => select(node.key);
 
@@ -231,6 +255,7 @@ function render(container, { signal }) {
     ].join(' · ');
     summary.classList.toggle('net-warning', Boolean(data.error || data.stale));
     values = readings(data);
+    players = data.players;
     for (const node of nodes) {
       node.button.hidden = node.key === 'usenet' && !data.usenet;
       node.value.textContent = values[node.key][0];

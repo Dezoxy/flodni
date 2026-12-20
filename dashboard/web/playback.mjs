@@ -27,14 +27,12 @@ function message(state, total = null) {
   return { state, total, confirmed: null, unconfirmed: null, rows: [] };
 }
 
-function title(value) {
-  if (typeof value !== 'string' || !value.trim() || new TextEncoder().encode(value).length > 160 ||
-      !/^[\p{L}0-9 ()+'’-]+$/u.test(value) ||
-      /[a-z0-9]{24}|[a-f0-9]{8}|\d{1,3}(?:[ -]+\d{1,3}){3}/i.test(value) ||
-      /\b(?:https?|udp|magnet|tracker|announce|password|passkey|secret|token|api[ -]*key|bearer|tmdb|imdb|tvdb|tt\d{7,})\b/i.test(value)) {
-    return 'Hidden title';
-  }
-  return value;
+// Both views validate independently to keep each route's asset requests local.
+function safeText(value, limit) {
+  return typeof value === 'string' && value.trim() !== '' && new TextEncoder().encode(value).length <= limit &&
+    /^[\p{L}0-9 ()+'’-]+$/u.test(value) &&
+    !/[a-z0-9]{24}|[a-f0-9]{8}|\d{1,3}(?:[ -]+\d{1,3}){3}/iu.test(value) &&
+    !/\b(?:https?|udp|magnet|tracker|announce|password|passkey|secret|token|api[ -]*key|bearer|tmdb|imdb|tvdb|tt\d{7,})\b/iu.test(value);
 }
 
 export function playback(core, elapsedMs = 0) {
@@ -53,7 +51,11 @@ export function playback(core, elapsedMs = 0) {
   for (const session of sessions) {
     if (typeof session?.confirmed !== 'boolean') return message('invalid');
     const source = ['torrent', 'usenet'].includes(session.source) ? session.source : 'unknown';
-    const row = { title: title(session.title), confirmed: session.confirmed, source };
+    const title = safeText(session.title, 160) ? session.title : 'Hidden title';
+    const row = { title, confirmed: session.confirmed, source };
+    if (source === 'torrent' && row.confirmed && safeText(session.player_label, 64)) {
+      row.player_label = session.player_label;
+    }
     for (const key of measures) row[key] = count(session[key]);
     for (const key of network) row[key] = fresh && source === 'torrent' ? count(session[key]) : null;
     rows.push(row);
@@ -215,6 +217,7 @@ function sessionCard(row) {
   const source = {torrent:'Torrent', usenet:'Usenet', unknown:'Source unknown'}[row.source];
   info.append(el('h3', '', row.title), el('p', 'muted',
     source + ' · ' + formatBytes(row.size_bytes) + ' · Open ' + duration(row.session_age_seconds)));
+  if (row.player_label) info.append(el('p', 'muted', 'Player · ' + row.player_label));
   const state = el('span', 'pb-status', row.confirmed ? 'Confirmed' : 'Unconfirmed');
   if (row.confirmed) state.classList.add('pb-confirmed');
   header.append(badge, info, state);

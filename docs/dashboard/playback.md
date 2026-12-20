@@ -22,6 +22,10 @@ unknown.
 
 ## Reading each file
 
+- **Player** appears only when a compatible Core has player labels enabled
+  and supplies a safe label for a visible, confirmed torrent session.
+  A label can describe more than one session. Dashboard keeps it only in
+  the current sample and never looks up the device.
 - **First byte** measures time from opening to first data. A dash means
   unavailable. A measured zero stays visible.
 - **Reads** and **Failed reads** show the session counters. **After seek**

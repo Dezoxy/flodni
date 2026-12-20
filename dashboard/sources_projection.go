@@ -21,15 +21,21 @@ var (
 	privateSession = regexp.MustCompile(`[^\pL0-9 ()+'’-]|(?i)[a-f0-9]{8}`)
 )
 
-func safeTitle(title string, secrets []string) string {
-	const hidden = "Hidden title"
-	if len(title) > 160 || strings.TrimSpace(title) == "" || !titleChars.MatchString(title) || privateTitle.MatchString(title) {
-		return hidden
+func displayable(text string, limit int, secrets []string) bool {
+	if len(text) > limit || strings.TrimSpace(text) == "" || !titleChars.MatchString(text) || privateTitle.MatchString(text) {
+		return false
 	}
 	for _, secret := range secrets {
-		if strings.Contains(title, secret) {
-			return hidden
+		if strings.Contains(text, secret) {
+			return false
 		}
+	}
+	return true
+}
+
+func safeTitle(title string, secrets []string) string {
+	if !displayable(title, 160, secrets) {
+		return "Hidden title"
 	}
 	return title
 }
@@ -151,6 +157,11 @@ func coreFields(in fields, out output, secrets []string) bool {
 			!row.counts(data, "size_bytes bytes_served reads failed_reads stalls stalls_after_seek max_stall_ms session_age_seconds", false) ||
 			!row.counts(data, "first_byte_ms ahead_bytes player_offset frontier_offset last_read_offset peers seeders rate_bps", true) {
 			return false
+		}
+		if visible && confirmed && source == "torrent" {
+			if label, ok := read[string](row["player_label"]); ok && displayable(label, 64, secrets) && !privateSession.MatchString(label) {
+				data["player_label"] = label
+			}
 		}
 		sessions[i] = data
 	}
