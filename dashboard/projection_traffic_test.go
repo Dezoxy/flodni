@@ -107,3 +107,13 @@ func TestProjectionIsolatesBadFilesystem(t *testing.T) {
 		checkProjection(t, coreJSON, `"cache":`+extra, `"cache":`+cacheDTO)
 	}
 }
+
+func TestProjectionFilesystemRequiresVerifiedVolumeAndPositiveCapacity(t *testing.T) {
+	unverified := strings.Replace(cacheDTO, `"startup_verified":true`, `"startup_verified":false`, 1)
+	checkProjection(t, coreJSON, `"cache":`+withFields(unverified, filesystemDTO), `"cache":`+unverified)
+
+	const empty = `"filesystem":{"capacity_bytes":0,"available_bytes":0,"free_bytes":0,"age_seconds":0}`
+	checkProjection(t, coreJSON, `"cache":`+withFields(cacheDTO, empty), `"cache":`+cacheDTO)
+	full := `"cache":` + withFields(cacheDTO, strings.Replace(empty, `"capacity_bytes":0`, `"capacity_bytes":1`, 1))
+	checkProjection(t, coreJSON, full, full)
+}
