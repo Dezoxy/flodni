@@ -104,7 +104,7 @@ func registerSources(mux *http.ServeMux, password string) error {
 		origins = append(origins, origin)
 		secrets = append(secrets, token)
 		s := &source{
-			endpoint: origin + "/api/dashboard/v1", token: token, bridge: name == "BRIDGE",
+			origin: origin, token: token, bridge: name == "BRIDGE",
 			slots: make(chan struct{}, sourceConcurrency),
 			client: &http.Client{
 				Timeout:       5 * time.Second,
@@ -125,16 +125,20 @@ func registerSources(mux *http.ServeMux, password string) error {
 	}
 	for _, s := range handlers {
 		s.secrets = secrets
+		if !s.bridge {
+			s.registerLibrary(mux)
+		}
 	}
 	return nil
 }
 
 type source struct {
-	endpoint, token string
-	bridge          bool
-	client          *http.Client
-	slots           chan struct{}
-	secrets         []string
+	origin, token string
+	library       string
+	bridge        bool
+	client        *http.Client
+	slots         chan struct{}
+	secrets       []string
 }
 
 func (s *source) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -152,7 +156,11 @@ func (s *source) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *source) load(r *http.Request) ([]byte, bool) {
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, s.endpoint, nil)
+	path, limit := "/api/dashboard/v1", maxSourceBody
+	if s.library != "" {
+		path, limit = "/api/library/list?type="+s.library, maxLibraryBody
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, s.origin+path, nil)
 	if err != nil {
 		return nil, false
 	}
@@ -164,11 +172,16 @@ func (s *source) load(r *http.Request) ([]byte, bool) {
 	defer func() { _ = res.Body.Close() }()
 	kind, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if err != nil || kind != "application/json" || res.StatusCode != http.StatusOK ||
-		res.ContentLength > maxSourceBody || res.Header.Get("Content-Encoding") != "" {
+		res.ContentLength > int64(limit) || res.Header.Get("Content-Encoding") != "" {
 		return nil, false
 	}
-	data, err := io.ReadAll(io.LimitReader(res.Body, maxSourceBody+1))
-	if err != nil || len(data) > maxSourceBody {
+	body := &io.LimitedReader{R: res.Body, N: int64(limit) + 1}
+	if s.library != "" {
+		data, ok := projectLibrary(r.Context(), body, s.library, s.secrets)
+		return data, ok && body.N > 0
+	}
+	data, err := io.ReadAll(body)
+	if err != nil || body.N == 0 {
 		return nil, false
 	}
 	return project(data, s.bridge, s.secrets)
