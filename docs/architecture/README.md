@@ -48,6 +48,7 @@ ordinary files and streams their bytes on demand to a media server.
 - [0019 Seal Usenet archive keys](decisions/0019-seal-usenet-archive-keys.md) (accepted)
 - [0020 Cache verified Usenet ranges](decisions/0020-cache-verified-usenet-ranges.md) (accepted)
 - [0021 Run Flodni Bridge separately](decisions/0021-separate-bridge.md) (accepted)
+- [0022 Run Flodni Dashboard separately](decisions/0022-separate-dashboard.md) (accepted)
 
 New ADR: copy [templates/adr.md](templates/adr.md) to
 `decisions/NNNN-short-title.md`. Keep this index up to date; there is
