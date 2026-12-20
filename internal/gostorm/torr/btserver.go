@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anacrolix/dht/v2"
@@ -35,7 +36,8 @@ type BTServer struct {
 	torrents   map[metainfo.Hash]*Torrent
 	tickerStop chan struct{}
 
-	mu sync.Mutex
+	mu         sync.Mutex
+	usefulSeen int64 // client payload already counted, protected by mu
 
 	// dropMu serialises "check the client still holds it, then Drop" across wrappers:
 	// two *Torrent for the same hash have different muTorrent, and an unguarded
@@ -170,6 +172,25 @@ func (bt *BTServer) Connect() error {
 	return nil
 }
 
+var usefulDownloadBytes atomic.Uint64
+
+// UsefulDownloadBytes returns useful torrent payload received since process
+// start. The engine counts useful chunks before piece verification.
+func UsefulDownloadBytes() uint64 {
+	return usefulDownloadBytes.Load()
+}
+
+// The client counter survives torrent drops and includes each chunk once,
+// even when two wrappers share a torrent. Hold bt.mu through the sample.
+// Only a client replacement resets the baseline.
+func (bt *BTServer) sampleUsefulDownload(stats torrent.ConnStats) {
+	useful := stats.BytesReadUsefulData.Int64()
+	if useful > bt.usefulSeen {
+		usefulDownloadBytes.Add(uint64(useful - bt.usefulSeen))
+		bt.usefulSeen = useful
+	}
+}
+
 // V143-Audit: StartTicker runs a central heartbeat for all torrents
 // Replaces individual per-torrent tickers to prevent "Thundering Herd"
 func (bt *BTServer) StartTicker() {
@@ -188,6 +209,8 @@ func (bt *BTServer) StartTicker() {
 				bt.mu.Unlock()
 				return
 			}
+
+			bt.sampleUsefulDownload(bt.client.ConnStats())
 
 			// Snapshot list to avoid holding lock during updates
 			list := make([]*Torrent, 0, len(bt.torrents))
@@ -212,6 +235,8 @@ func (bt *BTServer) Disconnect() {
 	defer bt.mu.Unlock()
 	if bt.client != nil {
 		bt.client.Close()
+		bt.sampleUsefulDownload(bt.client.ConnStats())
+		bt.usefulSeen = 0
 		bt.client = nil
 		close(bt.tickerStop)
 		utils.FreeOSMemGC()
