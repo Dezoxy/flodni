@@ -103,6 +103,7 @@ example file or request log.
 | `flodni-token` | Dedicated Flodni bearer token. Required for Usenet. |
 | `cloud-bridge-usenet-key` | Separate 32-character hexadecimal API key for the optional SAB listener. |
 | `bridge-ui-password` | Dedicated password for the optional status page. Use a unique printable password on one line. |
+| `bridge-dashboard-token` | Separate bearer token for the optional [dashboard API](#dashboard-api). |
 
 ### Environment
 
@@ -113,6 +114,7 @@ example file or request log.
 | `PORT` | `8080` |
 | `BRIDGE_UI_PORT` | Unset disables the status listener. Set a decimal port from 1 through 65535 distinct from `PORT`. |
 | `BRIDGE_UI_BIND` | `127.0.0.1` by default. Accepts loopback, private IPv4 addresses or an explicit `0.0.0.0` for an isolated container network. |
+| `BRIDGE_DASHBOARD_API` | `0` by default. Set to `1` to enable the [dashboard API](#dashboard-api) on the private status listener. |
 | `STATE_DIR`, `KEY_DIR` | `/state` and `/run/secrets` |
 | `FLODNI_TOKEN_FILE` | `/run/secrets/flodni-token`, independent of `KEY_DIR` |
 | `LINK_ROOT`, `CLOUD_ROOT` | `/media/cloud-downloads` and `/cloud/virtual`. Set the same values in the importer's environment if you override them. |
@@ -248,7 +250,8 @@ leave the current table before their final checks finish.
 1. Mount a dedicated password at `KEY_DIR/bridge-ui-password`. Use a
    unique random value. Bridge refuses an empty password, the download
    password or the active SAB key. Leave `BRIDGE_UI_PORT` unset to keep
-   the page disabled. No template or additional secret is then required.
+   the page disabled when the dashboard API is off. No template or
+   additional secret is then required.
 2. Set `BRIDGE_UI_PORT` to a separate port, for example `8081`. The
    default loopback bind suits a proxy in the same network namespace.
    For a separate proxy container, bind explicitly to Bridge's private
@@ -268,7 +271,53 @@ leave the current table before their final checks finish.
 An invalid enabled configuration or a failed status bind stops startup.
 The page handles one request at a time with a five-second socket timeout.
 If either journal lock is busy, the page can return HTTP 503. Refresh
-later. The API continues serving on its own listener.
+later. The download API continues serving on its own listener.
+
+## Dashboard API
+
+Bridge implements an optional server-to-server snapshot for Flodni
+Dashboard. **This API exposes release titles.** Keep the status listener
+on a private network. Allow only the dashboard service and the status
+page proxy to connect. Continue forwarding only `GET /` through the proxy.
+Keep the dashboard token and responses out of browsers and logs.
+
+1. Configure the [status listener](#read-only-status-page), including
+   its viewer password. Mount a separate random token at
+   `KEY_DIR/bridge-dashboard-token`. Use 32 to 4096 printable ASCII
+   characters without spaces, optionally followed by a single LF.
+2. Set `BRIDGE_DASHBOARD_API=1`. Bridge checks the token against the
+   viewer credentials, download password, SAB key, mounted application
+   keys and Flodni token at startup. An invalid setting, missing listener,
+   missing token or reused credential stops startup. Leave the setting
+   unset or set it to `0` to disable the route.
+3. Send `GET /api/dashboard/v1` with exactly one
+   `Authorization: Bearer <token>` header and no query. The endpoint
+   rejects requests with `Origin` or `Sec-Fetch-Site`. The viewer login
+   grants access only to the aggregate page. The dashboard token grants
+   access only to this snapshot.
+
+A successful JSON response contains the Bridge build `version`,
+`total_jobs` across the two journals, a boolean `truncated` and a `jobs`
+array of at most 200 current rows. Each protocol gets up to 100 places
+first and can use spare places from the other. Rows follow reverse
+journal order within each protocol. Each row has these string fields.
+
+| Field | Values |
+|---|---|
+| `app` | `sonarr`, `radarr` |
+| `protocol` | `torrent`, `usenet` |
+| `title` | Display text up to 160 UTF-8 bytes. Dots become spaces. Unsafe or ambiguous names can appear as `Hidden title`. Treat titles as untrusted text. |
+| `stage` | `in_progress`, `on_hold`, `staged`, `failed`, `unknown` |
+| `outcome` | `imported`, `failed`, `mixed`, `partial`, `unknown`, `unavailable`. Only staged jobs with fresh cached client evidence can differ from `unknown`. |
+| `reason` | `none`, `temporary`, `interrupted`, `rejected`, `unknown` |
+| `detail` | For rejected NZBs, a fixed reason code such as `article_missing` or a matched pair such as `archive_header.checksum`. Empty otherwise, including after restart. |
+
+The endpoint samples each journal separately in memory. Reads add no
+counts, write no state and contact no upstream service. All responses
+use `Cache-Control: no-store`. A busy journal returns HTTP 503. Disabled
+or unknown targets return 404, missing or invalid credentials return 401,
+browser headers return 403 and unsupported methods return 405.
+[Loopback tests](tests/test_dashboard_api.py) use synthetic jobs.
 
 ## Operate and recover
 

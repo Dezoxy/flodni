@@ -887,14 +887,15 @@ class ClientHistoryObserver:
             self._worker.join(timeout)
         return not self._worker.is_alive()
 
-    def outcome(self, job):
+    def outcome(self, job, *, evict=True):
         """Only the exact current row can use a fresh observation."""
         with self._condition:
             cached = self._cache.get(id(job))
             if cached and cached[0] is job and _history_eligible(job):
                 if time.monotonic() - cached[1] < self._max_age:
                     return cached[2]
-                del self._cache[id(job)]
+                if evict:
+                    del self._cache[id(job)]
             return "unknown"
 
     def _retire(self, job):
@@ -3190,22 +3191,146 @@ def render_status(
     )
 
 
+DASHBOARD_LIMIT = 200
+DASHBOARD_DETAILS = {
+    f"{message} (Flodni HTTP {status}, {code})": code
+    for status, (_, reasons) in NZB_REJECTIONS.items()
+    for code, message in reasons.items()
+}
+DASHBOARD_DETAILS.update(
+    {
+        f"{message} (Flodni HTTP {status}, {code}, {detail})": f"{code}.{detail}"
+        for status, (_, reasons) in NZB_REJECTIONS.items()
+        for code in reasons
+        for detail, message in NZB_DETAILS.get(code, {}).items()
+    }
+)
+
+
+def dashboard_title(job, credentials):
+    """Treat release names as untrusted, even after SAB filename cleanup."""
+    name = job.get("name")
+    hidden = "Hidden title"
+    if not isinstance(name, str) or not 1 <= len(name) <= 160:
+        return hidden
+    if not re.fullmatch(r"[\w .()+\[\]'-]+", name) or "_" in name:
+        return hidden
+    # The torrent stub and SAB folder use 8 and 12 hex characters. Compare
+    # overlapping fragments so multi-episode tags can still contain long hex runs.
+    identifiers = " ".join(
+        job.get(key, "")[:64] for key in ("hash", "nzo_id", "digest")
+    ).lower()
+    fragments = re.findall(r"(?=([0-9a-f]{8}))", name.lower())
+    title = " ".join(name.replace(".", " ").split())
+    if (
+        not title
+        or len(title.encode()) > 160
+        or re.search(r"(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", name)
+        or any(fragment in identifiers for fragment in fragments)
+        or re.search(r"[a-zA-Z0-9]{24}|[0-9a-fA-F]{16}|\d{9}", name)
+        or re.search(r"\d{1,3}(?:\.\d{1,3}){3}", name)
+        or re.search(
+            r"(?i)\b(?:https?|udp|magnet|tracker|announce|password|token|apikey|bearer)\b",
+            name,
+        )
+        or any(secret in name or secret in title for secret in credentials)
+    ):
+        return hidden
+    return title
+
+
+def dashboard_job(job, torrent, rejection, history, credentials):
+    if torrent:
+        app = CATEGORIES[job["category"]]
+        stage = {"metaDL": "in_progress", "stoppedUP": "staged", "error": "failed"}.get(
+            job.get("state"), "unknown"
+        )
+    else:
+        app = {"sonarr-usenet": "sonarr", "radarr-usenet": "radarr"}[job["category"]]
+        stage = {
+            "Queued": "in_progress",
+            "Paused": "on_hold",
+            "Completed": "staged",
+            "Failed": "failed",
+        }.get(job.get("status"), "unknown")
+    outcome = "unknown"
+    if stage == "staged" and history is not None:
+        cached = history.outcome(job, evict=False)
+        if cached in CLIENT_OUTCOMES:
+            outcome = cached
+    reason = "none" if stage in ("in_progress", "staged") else "unknown"
+    detail = ""
+    if stage == "on_hold":
+        reason = {
+            USENET_TEMPORARY: "temporary",
+            USENET_INTERRUPTED: "interrupted",
+        }.get(job.get("fail_message"), "unknown")
+    elif (
+        not torrent and stage == "failed" and job.get("fail_message") == USENET_REJECTED
+    ):
+        reason = "rejected"
+        detail = DASHBOARD_DETAILS.get(rejection, "")
+    return {
+        "app": app,
+        "protocol": "torrent" if torrent else "usenet",
+        "title": dashboard_title(job, credentials),
+        "stage": stage,
+        "outcome": outcome,
+        "reason": reason,
+        "detail": detail,
+    }
+
+
+def dashboard_snapshot(server, history):
+    """Bound work under each lock. Reserve half the result for each busy journal."""
+    total = 0
+    torrents, news = [], []
+    for source, rows in ((server.store, torrents), (server.usenet, news)):
+        if source is None:
+            continue
+        if not source.lock.acquire(timeout=0.25):
+            return None
+        try:
+            torrent = source is server.store
+            jobs = source.torrents if torrent else source.jobs
+            total += len(jobs)
+            for uid, job in islice(reversed(jobs.items()), DASHBOARD_LIMIT):
+                rejection = "" if torrent else source.rejection_messages.get(uid, "")
+                rows.append(
+                    dashboard_job(job, torrent, rejection, history, server.credentials)
+                )
+        finally:
+            source.lock.release()
+    take = min(len(torrents), DASHBOARD_LIMIT - min(len(news), DASHBOARD_LIMIT // 2))
+    return {
+        "version": server.bridge_version,
+        "jobs": torrents[:take] + news[: DASHBOARD_LIMIT - take],
+        "total_jobs": total,
+        "truncated": total > DASHBOARD_LIMIT,
+    }
+
+
 class StatusHandler(BaseHTTPRequestHandler):
     timeout = 5
 
     def log_message(self, fmt, *args):
         pass  # The request line and headers are private.
 
-    def reply(self, status, text):
+    def reply(self, status, text, *, dashboard=False):
         data = text.encode()
         self.send_response_only(status)
         if status == 401:
             self.send_header(
-                "WWW-Authenticate", 'Basic realm="Flodni Bridge", charset="UTF-8"'
+                "WWW-Authenticate",
+                "Bearer"
+                if dashboard
+                else 'Basic realm="Flodni Bridge", charset="UTF-8"',
             )
         if status == 405:
             self.send_header("Allow", "GET")
-        kind = "text/html" if status == 200 else "text/plain"
+        kind = "application/json" if dashboard else "text/html"
+        if status != 200:
+            kind = "text/plain"
         self.send_header("Content-Type", kind + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
@@ -3228,18 +3353,30 @@ class StatusHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         # The base handler normalizes leading double slashes in self.path.
-        if self.requestline.split()[1] != "/":
+        target = self.requestline.split()[1]
+        dashboard = (
+            target == "/api/dashboard/v1" and self.server.dashboard_token is not None
+        )
+        if not dashboard and target != "/":
             return self.reply(404, "Not found")
         headers = self.headers.get_all("Authorization", [])
         scheme, _, token = (
             headers[0].partition(" ") if len(headers) == 1 else ("", "", "")
         )
-        if scheme.lower() != "basic" or not secrets.compare_digest(
-            token.encode(), self.server.credential
-        ):
-            return self.reply(401, "Authentication required")
+        expected = self.server.dashboard_token if dashboard else self.server.credential
+        if scheme.lower() != (
+            "bearer" if dashboard else "basic"
+        ) or not secrets.compare_digest(token.encode(), expected):
+            return self.reply(401, "Authentication required", dashboard=dashboard)
+        if dashboard and ("Origin" in self.headers or "Sec-Fetch-Site" in self.headers):
+            return self.reply(403, "Forbidden")
         try:
             history = Bridge.history
+            if dashboard:
+                snapshot = dashboard_snapshot(self.server, history)
+                if snapshot is None:
+                    return self.reply(503, "Status unavailable")
+                return self.reply(200, json.dumps(snapshot), dashboard=True)
             groups = status_snapshot(self.server.store, self.server.usenet, history)
             if groups is None:
                 return self.reply(503, "Status unavailable")
@@ -3284,8 +3421,44 @@ def status_address():
     return str(host), int(port)
 
 
+def dashboard_config(password, api_password, usenet):
+    token = (KEY_DIR / "bridge-dashboard-token").read_bytes().removesuffix(b"\n")
+    if not re.fullmatch(rb"[!-~]{32,4096}", token):
+        raise ValueError("invalid dashboard token")
+    credentials = {
+        password,
+        api_password,
+        base64.b64encode(("viewer:" + password).encode()).decode(),
+    }
+    if usenet is not None:
+        credentials.add(usenet.key)
+    for path in (
+        KEY_DIR / "cloud-bridge-usenet-key",
+        KEY_DIR / "sonarr-key",
+        KEY_DIR / "radarr-key",
+        FLODNI_TOKEN_FILE,
+    ):
+        with contextlib.suppress(FileNotFoundError):
+            credentials.add(path.read_text().strip())
+    if token.decode() in credentials:
+        raise ValueError("dashboard token reused")
+    credentials.discard("")
+    credentials.add(token.decode())
+    version = Path(__file__).with_name("VERSION").read_text().strip()
+    if not re.fullmatch(r"[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,10}", version):
+        raise ValueError("invalid bridge version")
+    return token, credentials, version
+
+
 @contextlib.contextmanager
 def status_listener(store, usenet, api_password):
+    dashboard = os.environ.get("BRIDGE_DASHBOARD_API", "0")
+    if (
+        dashboard not in ("0", "1")
+        or dashboard == "1"
+        and "BRIDGE_UI_PORT" not in os.environ
+    ):
+        sys.exit("Bridge status configuration unavailable")
     if "BRIDGE_UI_PORT" not in os.environ:
         yield None
         return
@@ -3301,6 +3474,11 @@ def status_listener(store, usenet, api_password):
             and password == usenet.key
         ):
             raise ValueError("invalid status password")
+        config = (
+            dashboard_config(password, api_password, usenet)
+            if dashboard == "1"
+            else None
+        )
         template = Template(Path(__file__).with_name("status.html").read_text())
         if "rows" not in template.get_identifiers():
             raise ValueError("invalid status template")
@@ -3313,6 +3491,9 @@ def status_listener(store, usenet, api_password):
         sys.exit("Bridge status listener unavailable")
     with server:
         server.credential = base64.b64encode(("viewer:" + password).encode())
+        server.dashboard_token = None
+        if config is not None:
+            server.dashboard_token, server.credentials, server.bridge_version = config
         server.store = store
         server.usenet = usenet
         server.template = template
