@@ -223,13 +223,25 @@ to confirm a mismatch.
 
 ## Read-only status page
 
-The optional page shows current job counts by application, protocol and
-stage. Paused Usenet jobs show a fixed hold reason when available.
-**Staged** means Bridge prepared links. **Library import** remains
-**Unknown** in this version. The page makes no requests to Sonarr, Radarr
-or Flodni. It shows neither job names nor identifiers. Removed jobs leave
-the counts, and each journal is sampled separately. Use **Refresh** for
-a new snapshot.
+The optional page groups current jobs by application, protocol, stage
+and import outcome. Paused Usenet jobs show a fixed hold reason when
+available. **Staged** means Bridge prepared links. **Library import**
+shows the latest cached [client history check](#client-history-checks)
+for that exact staged job. Without a result, when it expires after five
+minutes or while checks are off, import stays **Unknown**. **Unavailable**
+means the worker could not obtain usable history.
+
+The **Client history totals** section covers today and the previous 29 UTC
+days across both applications. Each final check adds one job outcome.
+Matching history rows count separately, so a season pack can contribute
+one imported job and several episode imports. Disabling checks preserves
+previous totals. A busy or degraded counter store makes the totals
+unavailable while the current job table remains usable.
+
+**Refresh** reads in-memory snapshots only. It samples each journal
+separately, makes no requests to Sonarr, Radarr or Flodni and adds no
+counts. The page shows neither job names nor identifiers. Removed jobs
+leave the current table before their final checks finish.
 
 1. Mount a dedicated password at `KEY_DIR/bridge-ui-password`. Use a
    unique random value. Bridge refuses an empty password, the download

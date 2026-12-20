@@ -37,12 +37,14 @@ requests. Each merges only after review and all required checks pass.
    counter or byte count and a complete yEnc part counter. Synthetic tests
    cover ambiguous and unsafe names before provider access, RAR ordering
    and exact reads across articles and volumes.
-6. **Bridge status page.** [PARTIAL] The optional
+6. **Bridge status page.** [IMPLEMENTED] The optional
    [read-only page](../bridge/README.md#read-only-status-page) shows current
-   job stages, counts and hold reasons on a separate authenticated listener.
-   It is off by default. Loopback tests cover access controls, privacy and
-   the distinction between staging and import. Import remains unknown.
-   Matching Sonarr or Radarr history to confirm imports is still planned.
+   jobs, hold reasons and cached client history on a separate authenticated
+   listener. Saved totals cover 30 UTC days, counting final job outcomes
+   and matching history rows separately. The page and history checks are
+   off by default. [Loopback tests](../bridge/tests/test_status_page.py)
+   cover privacy, expiry, disabled checks and the distinction between
+   staging and import.
 7. **Obfuscated file identification.** [IMPLEMENTED] The
    [opt-in PAR2 check](deploy/usenet.md#identify-an-obfuscated-direct-post)
    matches one extensionless direct post by size and verified prefix. It

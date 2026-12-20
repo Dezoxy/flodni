@@ -3020,7 +3020,10 @@ HOLD_REASONS = {
 }
 
 
-def status_snapshot(store, usenet):
+STATUS_OUTCOMES = {name: name.capitalize() for name in CLIENT_OUTCOMES}
+
+
+def status_snapshot(store, usenet, history=None):
     """Count fixed labels only. Never copy titles, paths or arbitrary messages."""
     groups = Counter()
     for source in (store, usenet):
@@ -3048,15 +3051,69 @@ def status_snapshot(store, usenet):
                     reason = HOLD_REASONS.get(
                         job.get("fail_message"), "Reason unavailable"
                     )
-                # Staging alone is never evidence of a library import.
-                groups[app, protocol, stage, reason, "Unknown"] += 1
+                # Only the original staged row can have fresh cached evidence.
+                imported = "Unknown"
+                if history is not None and stage == "Staged" and app != "Unknown":
+                    imported = STATUS_OUTCOMES.get(history.outcome(job), "Unknown")
+                groups[app, protocol, stage, reason, imported] += 1
         finally:
             source.lock.release()
     return groups
 
 
-def render_status(template, groups, usenet_available):
-    """Render the bounded set of aggregate rows after releasing both locks."""
+def status_counts(counts):
+    """Read final checks independently of both journals, without any disk I/O."""
+    if counts is None or not counts.lock.acquire(timeout=0.1):
+        return None
+    try:
+        if counts.degraded:
+            return None
+        totals = Counter()
+        for day in retained_days(counts.days, stats_day()).values():
+            for category, row in day.items():
+                if not valid_counts(category, row):
+                    return None
+                for field in CLIENT_EVENTS:
+                    totals[field] += row.get(field, 0)
+        return totals
+    except STATS_ERRORS:
+        return None
+    finally:
+        counts.lock.release()
+
+
+def render_saved_history(counts):
+    if counts is None:
+        return '<p class="notice">Saved counts unavailable. Refresh to try again.</p>'
+    jobs = sum(counts[field] for field in CLIENT_OUTCOMES.values())
+    if not jobs:
+        return '<p class="notice">No final checks recorded in this period.</p>'
+
+    def metrics(fields):
+        return "".join(
+            f"<div><dt>{label.capitalize()}</dt><dd>{counts[field]:,}</dd></div>"
+            for label, field in fields.items()
+        )
+
+    overflow = counts["client_overflow_jobs"]
+    note = ""
+    if overflow:
+        noun = "check" if overflow == 1 else "checks"
+        note = f"<p>Unavailable includes {overflow:,} dropped {noun}.</p>"
+    return (
+        '<div class="history-grid">'
+        f"<div><h3>{jobs:,} final {'job' if jobs == 1 else 'jobs'}</h3>"
+        f"<dl>{metrics(CLIENT_OUTCOMES)}</dl>{note}</div>"
+        "<div><h3>Matching history rows</h3>"
+        f"<dl>{metrics(CLIENT_ROWS)}</dl>"
+        "<p>A season pack can have several rows per job.</p></div></div>"
+    )
+
+
+def render_status(
+    template, groups, usenet_available, history_enabled=False, counts=None
+):
+    """Render the bounded set of aggregate rows after releasing all locks."""
     totals = Counter()
     rows = []
     for (app, protocol, stage, reason, imported), count in sorted(groups.items()):
@@ -3078,6 +3135,14 @@ def render_status(template, groups, usenet_available):
     return template.substitute(
         snapshot=time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
         usenet=news,
+        checks="History checks on" if history_enabled else "History checks off",
+        check_style="enabled" if history_enabled else "disabled",
+        evidence=(
+            "Import reflects recent client history."
+            if history_enabled
+            else "Import stays unknown while checks are off."
+        ),
+        history=render_saved_history(counts),
         total=f"{totals.total():,}",
         active=f"{totals['In progress']:,}",
         staged=f"{totals['Staged']:,}",
@@ -3136,11 +3201,16 @@ class StatusHandler(BaseHTTPRequestHandler):
         ):
             return self.reply(401, "Authentication required")
         try:
-            groups = status_snapshot(self.server.store, self.server.usenet)
+            history = Bridge.history
+            groups = status_snapshot(self.server.store, self.server.usenet, history)
             if groups is None:
                 return self.reply(503, "Status unavailable")
             text = render_status(
-                self.server.template, groups, self.server.usenet is not None
+                self.server.template,
+                groups,
+                self.server.usenet is not None,
+                history is not None,
+                status_counts(Bridge.counts),
             )
         except (KeyError, TypeError, ValueError):
             return self.reply(503, "Status unavailable")

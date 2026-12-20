@@ -7,6 +7,7 @@ import io
 import os
 import socket
 import threading
+from datetime import timedelta
 from unittest.mock import patch
 
 from test_bridge import LocalBridgeTest
@@ -70,6 +71,7 @@ class StatusPageChecks(LocalBridgeTest):
             patch.object(
                 bridge, "status_snapshot", side_effect=AssertionError
             ) as snapshot,
+            patch.object(bridge, "status_counts", side_effect=AssertionError) as counts,
             self.listener(self.news),
         ):
             for credentials in (
@@ -109,6 +111,7 @@ class StatusPageChecks(LocalBridgeTest):
                 self.assertEqual((status, headers["Allow"]), (405, "GET"))
                 self.assertEqual(body, "" if method == "HEAD" else "Method not allowed")
             snapshot.assert_not_called()
+            counts.assert_not_called()
         self.assertEqual(output.getvalue(), "")
         bridge.log.assert_not_called()
 
@@ -266,6 +269,170 @@ class StatusPageChecks(LocalBridgeTest):
                 self.assertEqual(self.read()[0], 503)
             with self.news.lock:
                 self.assertEqual(self.read()[0], 503)
+
+    def daily_counts(self):
+        directory = os.open(self.root, os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+        counts = self.bridge.DailyCounts(directory)
+        self.bridge.Bridge.counts = counts
+        return counts
+
+    def test_cached_season_pack_is_one_current_job_and_never_a_final_check(self):
+        bridge = self.bridge
+        counts = self.daily_counts()
+        job = {
+            "category": "sonarr-cloud",
+            "state": "stoppedUP",
+            "hash": "a" * 40,
+            "name": "<private>",
+        }
+        self.store.torrents.update({"pack": job, "new": dict(job)})
+        observer = bridge.ClientHistoryObserver(
+            lambda offset, limit: [job], bridge.count_client_history
+        )
+        self.addCleanup(observer.close)
+        bridge.Bridge.history = observer
+        with patch.object(
+            bridge,
+            "client_history",
+            return_value=bridge._history_result("imported", grabbed=3, imported=3),
+        ):
+            self.assertTrue(observer._batch())
+            observer._poll()
+        with (
+            patch.object(bridge.HTTP, "open", side_effect=AssertionError) as http,
+            patch.object(
+                bridge, "client_history", side_effect=AssertionError
+            ) as lookup,
+            self.listener(),
+        ):
+            for _ in range(2):
+                status, _, body = self.read()
+                self.assertEqual(status, 200)
+                self.assertIn("History checks on", body)
+                self.assertIn("<td>Imported</td><td>1</td>", body)
+                self.assertIn("<td>Unknown</td><td>1</td>", body)
+                self.assertIn("No final checks recorded", body)
+                self.assertNotIn("<private>", body)
+                self.assertNotIn(job["hash"], body)
+                self.assertEqual(counts.days, {})
+            with patch.object(observer, "_max_age", 0):
+                self.assertIn("<td>Unknown</td><td>2</td>", self.read()[2])
+            http.assert_not_called()
+            lookup.assert_not_called()
+
+    def test_only_staged_jobs_use_allowlisted_outcomes(self):
+        bridge = self.bridge
+        states = ("Completed", "Queued", "Paused", "Failed")
+        for i, state in enumerate(states):
+            self.news.jobs[i] = {"category": "radarr-usenet", "status": state}
+        with (
+            patch.object(bridge.Bridge, "history") as history,
+            self.listener(self.news),
+        ):
+            for value, label in (
+                ("unavailable", "Unavailable"),
+                ("failed", "Failed"),
+                ("mixed", "Mixed"),
+                ("partial", "Partial"),
+                ("<private>", "Unknown"),
+            ):
+                history.outcome.return_value = value
+                body = self.read()[2]
+                history.outcome.assert_called_once()
+                self.assertIs(history.outcome.call_args.args[0], self.news.jobs[0])
+                history.outcome.reset_mock()
+                self.assertIn(f"<td>—</td><td>{label}</td><td>1</td>", body)
+                self.assertNotIn("<private>", body)
+
+    def test_saved_totals_survive_disabled_checks_and_exclude_stale_days(self):
+        bridge = self.bridge
+        counts = self.daily_counts()
+        today = bridge.stats_day()
+        counts.days = {
+            (today - timedelta(days=30)).isoformat(): {
+                "sonarr-cloud": {"client_imported_jobs": 9000},
+            },
+            (today - timedelta(days=29)).isoformat(): {
+                "radarr-usenet": {"client_imported_jobs": 1, "client_imported_rows": 1},
+            },
+            today.isoformat(): {
+                "sonarr-cloud": {
+                    "client_imported_jobs": 1,
+                    "client_failed_jobs": 2,
+                    "client_unknown_jobs": 3,
+                    "client_mixed_jobs": 4,
+                    "client_partial_jobs": 5,
+                    "client_unavailable_jobs": 6,
+                    "client_overflow_jobs": 2,
+                    "client_grabbed_rows": 1234,
+                    "client_imported_rows": 3,
+                    "client_failed_rows": 7,
+                    "staged": 6000,
+                    "jobs": 8000,
+                },
+            },
+        }
+        self.news.jobs[0] = {"category": "sonarr-usenet", "status": "Completed"}
+        original = bridge.status_counts
+
+        def unlocked(*args):
+            self.assertFalse(self.store.lock.locked())
+            self.assertFalse(self.news.lock.locked())
+            return original(*args)
+
+        with (
+            patch.object(bridge, "stats_day", return_value=today),
+            patch.object(bridge, "status_counts", side_effect=unlocked),
+            self.listener(self.news),
+        ):
+            status, _, body = self.read()
+            self.assertEqual(status, 200)
+            self.assertFalse(counts.lock.locked())
+            self.assertIn("History checks off", body)
+            self.assertIn("<td>Unknown</td><td>1</td>", body)
+            self.assertIn("Last 30 UTC days", body)
+            self.assertIn("22 final jobs", body)
+            self.assertIn("2 dropped checks", body)
+            jobs, rows = body.split("Matching history rows")
+            for label, number in (
+                ("Imported", 2),
+                ("Failed", 2),
+                ("Unknown", 3),
+                ("Mixed", 4),
+                ("Partial", 5),
+                ("Unavailable", 6),
+            ):
+                self.assertIn(f"<dt>{label}</dt><dd>{number}</dd>", jobs)
+            for label, number in (("Grabbed", "1,234"), ("Imported", 4), ("Failed", 7)):
+                self.assertIn(f"<dt>{label}</dt><dd>{number}</dd>", rows)
+            for value in ("9,000", "8,000", "6,000"):
+                self.assertNotIn(value, body)
+
+    def test_busy_or_degraded_counts_leave_current_rows_available(self):
+        counts = self.daily_counts()
+        counts.record("sonarr-cloud", client_imported_jobs=1000)
+        self.store.torrents[0] = {"category": "sonarr-cloud", "state": "metaDL"}
+
+        def unavailable():
+            status, _, body = self.read()
+            self.assertEqual(status, 200)
+            self.assertIn("Saved counts unavailable", body)
+            self.assertIn("<td>Unknown</td><td>1</td>", body)
+            self.assertNotIn("1,000", body)
+            self.assertNotIn("No final checks recorded", body)
+            self.assertNotIn("<private>", body)
+
+        with self.listener():
+            with counts.lock:
+                unavailable()
+            with patch.object(counts, "degraded", True):
+                unavailable()
+            day = next(iter(counts.days.values()))
+            day["sonarr-cloud"] = {"client_imported_jobs": "<private>"}
+            unavailable()
+            counts.days = {"invalid": day}
+            unavailable()
 
     def test_unavailable_backend_and_sanitized_render_failure(self):
         with patch.dict(os.environ, {"FLODNI_USENET_ENABLED": "1"}), self.listener():
