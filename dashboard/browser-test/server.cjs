@@ -46,6 +46,56 @@ const core = {
       fetch_starts: 181, estimated_bytes: 780 * MiB, fetched_bytes: 743 * MiB },
   },
 };
+
+// Exercise Core's optional groups through the same authenticated source and
+// Go projection as the older summary. Extra fields must stop at the proxy.
+function telemetryCore({ active, age }) {
+  const torrent = active ? 1500000 : 0, usenet = active ? 750000 : 0;
+  const history = [];
+  for (let i = 54; i >= 0; i--) {
+    history.push([age + 300000 + i * 60000, 60000, 1200000, 500000, 2000000, 1000000, 500000]);
+  }
+  // Two-second detail, with a genuine gap and an interval of cache hits.
+  for (let i = 149; i > 0; i--) {
+    if (i >= 106 && i <= 113) continue;
+    history.push([age + i * 2000, 2000, i < 10 ? 0 : Math.round(1550000 + 1350000 * Math.cos(i / 6)),
+      i < 16 ? 0 : Math.round(500000 + 450000 * Math.sin(i / 9)),
+      Math.round(4000000 + 750000 * Math.sin(i / 7) + 160000 * Math.sin(i / 1.5)), 2000000, 1000000]);
+  }
+  history.push([age, 2000, torrent, usenet, 4000000, 2000000, 1000000]);
+  const activity = { age_ms: age, interval_ms: 2000, delivery_bps: 3000000, average_bps: 4 * MiB,
+    buffer_seconds: 256, ram_bytes: GiB, disk_bytes: 768 * MiB, fetch_bytes: 256 * MiB, private: marker };
+  const plex = { position_ms: 745000, duration_ms: 4425000, state: 'playing', decision: 'directplay',
+    player_label: 'Living room TV', client: 'Plex for Android (TV)', video_codec: 'hevc',
+    audio_codec: 'eac3', resolution: '4k', private: marker };
+  return {
+    ...core,
+    traffic: { age_ms: age, interval_ms: 2000, torrent_bps: torrent, usenet_bps: usenet,
+      delivery_bps: 4000000, torrent_delivery_bps: 3000000, usenet_delivery_bps: 1000000,
+      ram_bps: 2000000, disk_bps: 1000000, fetch_bps: 0, history, private: marker },
+    io: { torrent_bytes: 8 * GiB, usenet_bytes: GiB, torrent_delivery_bytes: 6 * GiB,
+      usenet_delivery_bytes: GiB, ram_bytes: 3 * GiB, disk_bytes: 2 * GiB, fetch_bytes: GiB,
+      unknown_bytes: 0, downloaded_articles: 980, connected_sockets: 5, active_transfers: active ? 2 : 0,
+      usenet_disk_hits: 90, usenet_disk_misses: 10, usenet_ram_hits: 75, usenet_ram_misses: 25,
+      usenet_served_bytes: GiB, usenet_disk_bytes: 512 * MiB, usenet_ram_bytes: 256 * MiB,
+      usenet_network_bytes: 128 * MiB, private: marker },
+    cache: { ...core.cache, filesystem: { capacity_bytes: 512 * GiB, available_bytes: 120 * GiB,
+      free_bytes: 128 * GiB, age_seconds: 8, private: marker } },
+    sessions: [
+      { ...session, last_read_end: 2 * GiB, max_stall_ms: 1825, player_label: plex.player_label,
+        plex, activity, recent_stalls: [
+          { age_ms: 7500, duration_ms: 1825, after_seek: true, private: marker },
+          { age_ms: 36000, duration_ms: 1200, after_seek: false },
+        ] },
+      { ...core.sessions[1], title: 'Paper Moons 2025', source: 'usenet', first_byte_ms: 88,
+        bytes_served: 32 * MiB, reads: 32, peers: null, rate_bps: null,
+        activity: { ...activity, delivery_bps: 1000000, average_bps: 1000000, buffer_seconds: null,
+          ram_bytes: null, disk_bytes: null, fetch_bytes: null },
+        plex: { ...plex, player_label: marker } },
+    ],
+  };
+}
+
 const jobs = [
   { app: 'sonarr', protocol: 'usenet', title: 'Winter Atlas S01E02', stage: 'failed',
     reason: 'rejected', detail: 'archive_header.checksum', outcome: 'unknown', private: marker },
@@ -99,7 +149,8 @@ function source(name, token, lab) {
     lab.sources.push(route);
     const failed = name === 'core' && lab.failCore;
     res.writeHead(failed ? 503 : 200, { 'Content-Type': 'application/json', 'Set-Cookie': marker });
-    res.end(JSON.stringify(failed ? { error: marker } : responses[route]));
+    const data = route === 'core' && lab.telemetry ? telemetryCore(lab.telemetry) : responses[route];
+    res.end(JSON.stringify(failed ? { error: marker } : data));
   });
 }
 
