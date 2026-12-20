@@ -65,8 +65,8 @@ authentication, readers see the session count but no individual rows.
   `cache` when the allocation guard is busy and `usenet` when the catalog
   is busy. An absent section means unavailable. Whole-volume usage and
   current provider health remain unknown.
-- `open_sessions` counts registry entries for torrent files. Scans can
-  open sessions too. Usenet playback is outside this registry.
+- `open_sessions` counts torrent file sessions and individual open Usenet
+  handles. Scans can contribute to both counts.
 - `sessions_visible` says whether the authenticated reader can see the
   [playback observations](playback-api.md) in `sessions`. The array holds
   up to 64 rows. It is empty on an open listener.

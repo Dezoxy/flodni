@@ -27,8 +27,8 @@ returned a valid summary. It says nothing about a particular media file.
   is the portion accessed within 120 seconds. Used includes active bytes.
 - **File sessions** can include media scans. Confirmed means Core matched
   a playback event. Only displayed rows contribute to the confirmation
-  count. Older or restricted summaries can omit details. Core currently
-  exposes torrent sessions only, with up to 64 rows per response.
+  count. Older or restricted summaries can omit details. Torrent sessions
+  and open Usenet handles share a limit of 64 rows per response.
 - **First byte** measures the delay from opening to receiving data.
   **Player offset** is a byte position. **Ahead** counts contiguous
   available bytes past the last read, up to 1 GiB. Neither estimates
