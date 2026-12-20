@@ -9,12 +9,15 @@ Dashboard needs no media, state directory, Docker socket or FUSE device.
 
 ## Planned release pairing
 
-The planned combination is Core `v2026.12.28`, Bridge `bridge-v2026.12.2`
-and Dashboard `dashboard-v2026.12.0`. The optional Dashboard image uses
-`ghcr.io/dezoxy/flodni-dashboard`. Each service has a separate release
-process. The [qualification checks](releasing.md) are implemented in
-source. These versions remain targets until each release is published.
-Verify the actual image digests before deployment.
+The planned combination is Core `core-v2026.12.29`, Bridge
+`bridge-v2026.12.3` and Dashboard `dashboard-v2026.12.1`. Follow the
+[Core image migration](../../README.md#core-image-migration) when moving
+from the former package. Core reports `v2026.12.29` to Dashboard.
+
+The optional Dashboard image uses `ghcr.io/dezoxy/flodni-dashboard`.
+Each service has its own release process. The Dashboard
+[qualification checks](releasing.md) are implemented in source. Verify
+publication and the actual image digests separately before deployment.
 
 ## Prepare the host
 
