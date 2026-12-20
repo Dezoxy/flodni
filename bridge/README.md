@@ -6,11 +6,13 @@ these applications use. The bridge stages symlinks after admission.
 The media server reads the linked files through Flodni's FUSE mount.
 An existing library link continues to work while the bridge is offline.
 
-**Status** — The first public release is `2026.12.0`. See the
-[release page](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.0).
-The `2026.12.0` source candidate was tested with isolated services. Qualify
-production paths, permissions and saved jobs before migration. The bridge
-and import helper use the repository's [GPL-3.0 license](../LICENSE.md).
+**Status** — This source tree builds Bridge `2026.12.1`. See the
+[compatibility matrix](#versions-and-compatibility) for isolated test
+coverage. The first public release was
+[`2026.12.0`](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.0).
+Qualify production paths, permissions and saved jobs before migration.
+The bridge and import helper use the repository's
+[GPL-3.0 license](../LICENSE.md).
 
 ## Build and test
 
@@ -440,8 +442,15 @@ The bridge reports its own [build version](VERSION) with `--version`.
 The versions advertised by its qBittorrent and SABnzbd endpoints
 describe protocol compatibility and stay independent of that build.
 
+The `2026.12.1` candidate uses the same Bridge code tested in
+[PR #399](https://github.com/Dezoxy/flodni/pull/399). The results below
+cover source builds. Verify each release image separately by digest.
+
 | Bridge | Counterpart | Coverage |
 |---|---|---|
+| 2026.12.1 source candidate | Flodni Core source `749cecb` | Isolated daemon and FUSE reads with local torrent and news fixtures. |
+| 2026.12.1 source candidate | Sonarr 4.0.20.3014 | Multi-episode NZB import, torrent season upgrade, rejected replacement, cleanup and verification of job and episode history counts. |
+| 2026.12.1 source candidate | Radarr 7.0.3.10918 | Torrent import, NZB upgrade, rejected replacement, cleanup and verification of job and movie history counts. |
 | 2026.12.0 source candidate | Flodni v2026.12.26 source | Real daemon, private local seeder, TLS news fixture, FUSE reads, rejection codes and restart. |
 | 2026.12.0 source candidate | Sonarr 4.0.20.3014 and 4.0.19.2979 | Multi-episode NZB import, torrent season upgrade, rejected replacement and cleanup. |
 | 2026.12.0 source candidate | Radarr 7.0.3.10918 and 6.1.1.10360 | Torrent import, NZB upgrade, rejected replacement and cleanup. |
