@@ -151,6 +151,105 @@ async function recovery(page, lab) {
   lab.expect(routes['service-health'].api);
 }
 
+async function poll(page, lab) {
+  await page.clock.runFor(1999);
+  lab.expect([]);
+  await Promise.all([page.waitForResponse(lab.origin + '/api/core'), page.clock.runFor(1)]);
+  lab.expect(['core']);
+}
+
+async function telemetry(page, lab) {
+  const values = selector => page.locator(selector).allTextContents();
+  async function navigate(id) {
+    await page.locator('#views a[href="#' + id + '"]').click();
+    await loaded(page, id);
+    lab.expect(routes[id].api, assets(id));
+    assert.ok(lab.safe(await page.content()), 'private DOM marker');
+    await page.setViewportSize({ width: 320, height: 844 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      'mobile overflow in ' + id);
+    await page.setViewportSize({ width: 1440, height: 940 });
+  }
+
+  const plot = page.locator('.ov-history');
+  const rates = '.ov-legend .ov-flow-rate strong';
+  assert.ok(await plot.isVisible());
+  assert.equal(await plot.getAttribute('aria-valuemax'), '300000');
+  assert.deepEqual(await values(rates), ['32.0', '0', '0']);
+  assert.match(await plot.getAttribute('aria-valuetext'), /File delivery 32\.0 Mbps, Torrent 0 bps, Usenet 0 bps/);
+  assert.equal(await plot.locator('.ov-trace').count(), 3);
+  assert.equal((await plot.locator('.ov-series-0').getAttribute('d')).split('M').length, 3);
+  await metric(page, 'Plex time', '12:25 / 1:13:45');
+  await page.setViewportSize({ width: 320, height: 844 });
+  await click(page, '1 h');
+  assert.equal(await plot.getAttribute('aria-valuemax'), '3600000');
+  await plot.press('Home');
+  assert.match(await plot.getAttribute('aria-valuetext'), /File delivery 16\.0 Mbps/);
+  await plot.press('Escape');
+  lab.telemetry = { active: true, age: 5000 };
+  await poll(page, lab);
+  await page.locator('.ov-series-1 .ov-flow-rate strong').filter({ hasText: '12.0' }).waitFor();
+  assert.deepEqual(await values(rates), ['32.0', '12.0', '6.0']);
+  assert.equal(await plot.getAttribute('aria-valuemax'), '3600000');
+  assert.ok(await plot.evaluate(node => node === document.activeElement));
+  await page.clock.runFor(1001);
+  assert.match(await page.locator('.ov-missing').innerText(), /Stale traffic/);
+  assert.ok(await plot.isHidden());
+  lab.expect([]);
+  lab.telemetry = { active: true, age: 0 };
+  await page.clock.runFor(999);
+  await plot.waitFor();
+  lab.expect(['core']);
+  assert.equal(await plot.getAttribute('aria-valuemax'), '3600000');
+
+  await click(page, '5 min');
+  assert.equal(await plot.getAttribute('aria-valuemax'), '300000');
+  await page.setViewportSize({ width: 1440, height: 940 });
+  await navigate('playback');
+  await click(page, 'Confirmed');
+  assert.equal(await page.locator('.pb-player').innerText(), 'Player · Living room TV');
+  assert.match(await page.locator('.pb-plex').innerText(), /Plex for Android [(]TV[)] · Direct Play · 4K · HEVC · EAC3/);
+  assert.equal(await page.locator('.pb-clock').innerText(), '0:12:25 / 1:13:45');
+  assert.ok(await page.locator('.pb-progress .pb-playing').isVisible());
+  await metric(page, 'Delivery', '24.0 Mbps');
+  await metric(page, 'Est. coverage', '≈ 4m 16s');
+  await metric(page, 'RAM', '1.0 GiB');
+  assert.equal(await page.locator('.pb-legend .pb-read').innerText(), 'Last read 1.0 MiB');
+  assert.equal(await page.locator('.pb-scale .pb-verified').getAttribute('width'), '12.5%');
+  assert.match(await page.locator('.pb-events .pb-seek').innerText(), /seek/);
+  await click(page, 'Unconfirmed');
+  await metric(page, 'Delivery', '8.0 Mbps');
+  assert.equal(await page.locator('.pb-plex, .pb-sources').count(), 0);
+
+  await navigate('cache');
+  assert.equal(await page.locator('.ca-filesystem .ca-legend strong').innerText(), '120.0 GiB');
+  await metric(page, 'Volume use', '384.0 GiB');
+  assert.deepEqual(await values('.ca-delivery .ca-ram dd'), ['3.0 GiB', '16.0 Mbps']);
+  assert.deepEqual(await values('.ca-delivery .ca-disk dd'), ['2.0 GiB', '8.0 Mbps']);
+
+  await navigate('usenet');
+  assert.deepEqual(await values('.un-provider dd:not(.muted)'), ['6.0 Mbps', '8.0 Mbps', '5', '2', '980']);
+  assert.deepEqual(await values('.un-lookup .un-caption strong'), ['90.0% hits', '75.0% hits']);
+  await metric(page, 'Unattributed', '128.0 MiB');
+  await poll(page, lab);
+
+  await navigate('live-network');
+  assert.equal(await page.locator('.net-engine .net-value').innerText(), '12.0 Mbps');
+  assert.equal(await page.locator('.net-usenet .net-value').innerText(), '6.0 Mbps');
+  assert.equal(await page.locator('.net-fuse .net-value').innerText(), '32.0 Mbps');
+  await metric(page, 'Active transfers', '2');
+  await page.locator('.net-readers').click();
+  assert.match(await page.locator('#net-details').innerText(), /Living room TV/);
+  lab.telemetry = { active: false, age: 0 };
+  await poll(page, lab);
+  await page.locator('.net-engine .net-value').filter({ hasText: /^0 bps$/ }).waitFor();
+  for (const key of ['torrent', 'usenet']) {
+    assert.equal(await page.locator('[data-route="' + key + '"]').getAttribute('data-speed'), '0');
+  }
+  assert.match(await page.locator('[data-route="delivery"]').getAttribute('data-speed'), /^[1-5]$/);
+  assert.ok(lab.safe(await page.content()), 'private DOM marker');
+}
+
 async function visit(browser, lab, id) {
   const context = await browser.newContext({
     httpCredentials: lab.credentials, ignoreHTTPSErrors: true, serviceWorkers: 'block',
@@ -206,21 +305,16 @@ async function visit(browser, lab, id) {
     await page.getByText('Light', { exact: true }).click();
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
     lab.expect([]);
-    await routes[id].check?.(page, lab);
+    if (lab.telemetry) await telemetry(page, lab);
+    else await routes[id].check?.(page, lab);
     lab.expect([]);
-    if (polling) {
+    if (polling && !lab.telemetry) {
       let warmup;
       if (id === 'usenet') {
         warmup = await page.locator('.un-extra').elementHandle();
         await page.locator('.un-extra summary').press('Enter');
       }
-      await page.clock.runFor(1999);
-      lab.expect([]);
-      await Promise.all([
-        page.waitForResponse(lab.origin + '/api/core'),
-        page.clock.runFor(1),
-      ]);
-      lab.expect(['core']);
+      await poll(page, lab);
       if (id === 'usenet') {
         await warmup.waitForElementState('hidden');
         await page.locator('.un-extra[open] summary:focus').waitFor();
@@ -233,7 +327,7 @@ async function visit(browser, lab, id) {
   }
   assert.deepEqual(errors, []);
   lab.expect([]);
-  console.log(id, 'passed');
+  console.log(lab.telemetry ? 'telemetry' : id, 'passed');
 }
 
 async function qualify() {
@@ -248,6 +342,9 @@ async function qualify() {
       try {
         console.log(engine.name(), browser.version());
         for (const id of Object.keys(routes)) await visit(browser, lab, id);
+        lab.telemetry = { active: false, age: 0 };
+        await visit(browser, lab, 'overview');
+        lab.telemetry = null;
       } finally {
         await browser.close();
       }
