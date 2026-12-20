@@ -37,6 +37,14 @@ func cacheProjection(in fields) output {
 		return nil
 	}
 	cache["volume"] = volume
+	// Core samples only the filesystem verified at startup.
+	fs := output{}
+	if volume["startup_verified"] == true &&
+		object(in["filesystem"]).counts(fs, "capacity_bytes available_bytes free_bytes age_seconds", false) &&
+		fs["age_seconds"].(int64) <= 90 && fs["available_bytes"].(int64) <= fs["free_bytes"].(int64) &&
+		fs["capacity_bytes"].(int64) > 0 && fs["free_bytes"].(int64) <= fs["capacity_bytes"].(int64) {
+		cache["filesystem"] = fs
+	}
 	return cache
 }
 
