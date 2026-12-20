@@ -1,0 +1,199 @@
+package daemon
+
+import (
+	"math/bits"
+	"sync"
+	"time"
+)
+
+const (
+	trafficSampleInterval = 2 * time.Second
+	trafficStaleAfter     = 3 * trafficSampleInterval
+	trafficDetailWindow   = 5 * time.Minute
+	trafficRetention      = time.Hour
+	trafficHistoryLimit   = 256
+	// Normal cadence needs 150 detailed rows and 55 minute rows. Allow
+	// extra slots for tick jitter and for gaps splitting a minute.
+	trafficDetailLimit = 180
+)
+
+// trafficCounters is one observation of cumulative process bytes. RAM,
+// Disk and Fetch are the known answering paths for torrent delivery only.
+type trafficCounters struct {
+	Torrent, Usenet                 uint64
+	TorrentDelivery, UsenetDelivery uint64
+	RAM, Disk, Fetch                uint64
+}
+
+// All rates are bytes per second. Each history row holds end age, duration
+// (both milliseconds), torrent, Usenet, combined delivery, RAM and disk.
+type dashboardTraffic struct {
+	AgeMS              int64      `json:"age_ms"`
+	IntervalMS         int64      `json:"interval_ms"`
+	TorrentBps         int64      `json:"torrent_bps"`
+	UsenetBps          int64      `json:"usenet_bps"`
+	DeliveryBps        int64      `json:"delivery_bps"`
+	TorrentDeliveryBps int64      `json:"torrent_delivery_bps"`
+	UsenetDeliveryBps  int64      `json:"usenet_delivery_bps"`
+	RAMBps             int64      `json:"ram_bps"`
+	DiskBps            int64      `json:"disk_bps"`
+	FetchBps           int64      `json:"fetch_bps"`
+	History            [][7]int64 `json:"history"`
+}
+
+type trafficObservation struct {
+	at       time.Time
+	counters trafficCounters
+}
+
+type trafficWindow struct {
+	from, to trafficObservation
+}
+
+// rates uses the actual interval, even when the ticker runs late. Reject a
+// reset or a rate outside the dashboard's exact integer range as a gap.
+func (w trafficWindow) rates() (dashboardTraffic, bool) {
+	elapsed := w.to.at.Sub(w.from.at)
+	valid := true
+	rate := func(before, after uint64) int64 {
+		if after < before {
+			valid = false
+			return 0
+		}
+		hi, lo := bits.Mul64(after-before, uint64(time.Second))
+		if hi >= uint64(elapsed) {
+			valid = false
+			return 0
+		}
+		perSecond, _ := bits.Div64(hi, lo, uint64(elapsed))
+		if perSecond > 1<<53-1 {
+			valid = false
+			return 0
+		}
+		return int64(perSecond)
+	}
+	a, b := w.from.counters, w.to.counters
+	out := dashboardTraffic{
+		IntervalMS:         elapsed.Milliseconds(),
+		TorrentBps:         rate(a.Torrent, b.Torrent),
+		UsenetBps:          rate(a.Usenet, b.Usenet),
+		TorrentDeliveryBps: rate(a.TorrentDelivery, b.TorrentDelivery),
+		UsenetDeliveryBps:  rate(a.UsenetDelivery, b.UsenetDelivery),
+		RAMBps:             rate(a.RAM, b.RAM),
+		DiskBps:            rate(a.Disk, b.Disk),
+		FetchBps:           rate(a.Fetch, b.Fetch),
+	}
+	// Combine byte deltas before rounding. Cumulative totals can overflow
+	// even when both individual deltas are tiny.
+	total, carry := bits.Add64(b.TorrentDelivery-a.TorrentDelivery, b.UsenetDelivery-a.UsenetDelivery, 0)
+	out.DeliveryBps = rate(0, total)
+	return out, valid && carry == 0
+}
+
+type trafficRing struct {
+	rows     []trafficWindow
+	first, n int
+}
+
+func (r *trafficRing) at(i int) *trafficWindow {
+	return &r.rows[(r.first+i)%len(r.rows)]
+}
+
+func (r *trafficRing) dropFirst() {
+	r.rows[r.first] = trafficWindow{}
+	r.first = (r.first + 1) % len(r.rows)
+	r.n--
+}
+
+func (r *trafficRing) add(w trafficWindow) {
+	if r.n == len(r.rows) {
+		r.dropFirst()
+	}
+	*r.at(r.n) = w
+	r.n++
+}
+
+// A zero-value trafficHistory is ready for one sampler and any number of
+// dashboard readers. Only the sampler advances either ring.
+type trafficHistory struct {
+	mu            sync.Mutex
+	previous      trafficObservation
+	current       bool
+	detail, older trafficRing
+}
+
+func (h *trafficHistory) observe(now time.Time, counters trafficCounters) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	next := trafficObservation{at: now, counters: counters}
+	if h.detail.rows == nil {
+		h.detail.rows = make([]trafficWindow, trafficDetailLimit)
+		h.older.rows = make([]trafficWindow, trafficHistoryLimit-trafficDetailLimit)
+		h.previous = next
+		return
+	}
+	elapsed := now.Sub(h.previous.at)
+	if elapsed < time.Millisecond {
+		return // reordered or too short to represent on the wire
+	}
+	w := trafficWindow{from: h.previous, to: next}
+	h.previous = next
+	h.current = false
+	for _, ring := range []*trafficRing{&h.older, &h.detail} {
+		for ring.n > 0 && now.Sub(ring.at(0).to.at) >= trafficRetention {
+			ring.dropFirst()
+		}
+	}
+	if elapsed > trafficStaleAfter {
+		return
+	}
+	if _, ok := w.rates(); !ok {
+		return
+	}
+	h.current = true
+	for h.detail.n > 0 && (h.detail.n == len(h.detail.rows) || now.Sub(h.detail.at(0).to.at) >= trafficDetailWindow) {
+		h.archive(*h.detail.at(0))
+		h.detail.dropFirst()
+	}
+	h.detail.add(w)
+}
+
+// Merge only adjoining observations. Keeping both counter endpoints gives
+// a time-weighted rate without averaging rounded values or spanning a gap.
+func (h *trafficHistory) archive(w trafficWindow) {
+	if h.older.n > 0 {
+		last := h.older.at(h.older.n - 1)
+		if last.to.at.Equal(w.from.at) && last.to.at.Sub(last.from.at) < time.Minute {
+			last.to = w.to
+			return
+		}
+	}
+	h.older.add(w)
+}
+
+func (h *trafficHistory) snapshot(now time.Time) *dashboardTraffic {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	age := now.Sub(h.previous.at)
+	if !h.current || age < 0 || age > trafficStaleAfter {
+		return nil
+	}
+	out, _ := h.detail.at(h.detail.n - 1).rates()
+	out.AgeMS = age.Milliseconds()
+	out.History = make([][7]int64, 0, h.older.n+h.detail.n)
+	for _, ring := range []*trafficRing{&h.older, &h.detail} {
+		for i := 0; i < ring.n; i++ {
+			w := ring.at(i)
+			age := now.Sub(w.to.at)
+			if age >= trafficRetention {
+				continue
+			}
+			r, ok := w.rates()
+			if ok {
+				out.History = append(out.History, [7]int64{age.Milliseconds(), r.IntervalMS,
+					r.TorrentBps, r.UsenetBps, r.DeliveryBps, r.RAMBps, r.DiskBps})
+			}
+		}
+	}
+	return &out
+}
