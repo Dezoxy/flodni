@@ -88,6 +88,18 @@ jobs:
           echo "Dashboard $EXPECTED_VERSION: health 200, anonymous version 401, viewer version 200"
           SH
 
+      - name: Exercise authenticated Dashboard views in Chrome
+        if: matrix.runner == 'ubuntu-24.04'
+        working-directory: dashboard/browser-test
+        run: |
+          set -euo pipefail
+          npm ci --include=dev --ignore-scripts --no-audit --no-fund
+          work=$(mktemp -d)
+          id=$(docker create --network none flodni-dashboard:ci)
+          trap 'docker rm "$id" >/dev/null; rm -f "$work/flodni-dashboard"; rmdir "$work"' EXIT
+          docker cp "$id:/flodni-dashboard" "$work/flodni-dashboard"
+          node qualify.cjs "$work/flodni-dashboard"
+
   release-check:
     name: Validate Dashboard release
     if: github.repository == 'dezoxy/flodni' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/dashboard-v')

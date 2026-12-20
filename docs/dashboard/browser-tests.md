@@ -1,0 +1,52 @@
+# Dashboard browser qualification
+
+Implemented with synthetic data. The AMD64 Dashboard test job copies the
+executable from the image it just smoke-tested and runs it against two
+loopback HTTP sources. A temporary HTTPS proxy preserves browser headers.
+The harness generates a certificate, viewer password and separate bearer
+tokens for each run. The service receives only the test configuration.
+No live sources, operator files or deployment permissions are needed.
+
+## Coverage
+
+Each test starts in a fresh browser context with an explicit URL fragment.
+Other registered views may coexist. The suite checks which assets and API
+responses load and how many requests reach each source.
+
+- `#live-network` shows Core peer counts.
+- `#imports` shows Bridge jobs and hides an unsafe title. Local search and
+  reset leave both sources idle. Keyboard search and the mobile drawer
+  navigate between views.
+- `#service-health` checks all three versions. A Core failure leaves Bridge
+  online, and a manual refresh recovers after the fault clears.
+
+The suite checks anonymous and cross-site denial, no-store and CSP headers,
+private markers, browser errors, theme switching and page width at 1440,
+390 and 320 pixels. It blocks unexpected page requests and WebSockets.
+Browser certificate verification is disabled only in these disposable
+contexts. The separate HTTP checks trust the generated certificate.
+
+## Run locally
+
+Use Go matching `dashboard/go.mod`, Node.js 20 or newer, npm, OpenSSL with
+`req -addext` support and an installed Google Chrome. From the repository
+root, build the native service and run the test.
+
+```sh
+out=$(mktemp -d)
+cd dashboard
+go build -buildvcs=false -o "$out/flodni-dashboard" .
+cd browser-test
+npm ci --include=dev --ignore-scripts --no-audit --no-fund
+node qualify.cjs "$out/flodni-dashboard"
+```
+
+Append the path to a compatible Playwright WebKit executable as the second
+argument to test both engines. The harness cleans up its own credentials
+and servers. The local binary remains in `$out`.
+
+The test-only npm manifest pins `playwright-core` with a lockfile integrity
+hash. Renovate can update the pair under the repository's existing npm
+policy. The image excludes the test directory. CI uses the runner's Chrome
+and downloads no browsers. This covers browser integration with simulated
+sources and leaves live proxy configuration and real data untested.
