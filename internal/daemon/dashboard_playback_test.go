@@ -89,7 +89,8 @@ func TestDashboardPlayback(t *testing.T) {
 		"stalls_after_seek": float64(1), "max_stall_ms": float64(78),
 		"confirmed": true, "session_age_seconds": got["session_age_seconds"],
 		"ahead_bytes": float64(170), "player_offset": float64(30), "frontier_offset": float64(150),
-		"last_read_offset": float64(20), "peers": float64(7), "seeders": float64(3), "rate_bps": float64(10),
+		"last_read_offset": float64(20), "last_read_end": float64(30),
+		"peers": float64(7), "seeders": float64(3), "rate_bps": float64(10),
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("playback fields = %v, want %v", got, want)

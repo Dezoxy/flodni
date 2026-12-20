@@ -29,10 +29,15 @@ media scan can contribute to either count.
 | `confirmed` | Core received a matching playback confirmation for this session. |
 | `session_age_seconds` | Whole seconds since the session opened. |
 | `last_read_offset` | Start of the last recorded data read, null before one completes. |
+| `last_read_end` | Optional exclusive end of the last recorded torrent read, in bytes. Core and Dashboard omit it unless both offsets are available and `0 <= last_read_offset <= last_read_end <= size_bytes`. |
 | `player_offset` | Byte position the read-ahead pump follows, null without a pump. |
 | `ahead_bytes` | Contiguous bytes available from the end of the last read in verified pieces or the RAM cache. |
 | `frontier_offset` | Exclusive file offset reached by consecutive verified pieces alone from that same point. |
 | `peers`, `seeders`, `rate_bps` | Connected peer and seeder counts and useful download bytes per second for the whole torrent. |
+
+For torrents, the two offsets describe one inner read recorded by the
+time-to-first-byte (TTFF) instrumentation. A later repair or timeout can
+discard those bytes before FUSE replies to the reader.
 
 Ahead and frontier reuse the open session calculation, bounded to 1 GiB
 past the read. Piece lookup uses only the live in-memory torrent. A miss

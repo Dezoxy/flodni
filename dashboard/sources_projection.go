@@ -168,6 +168,11 @@ func coreFields(in fields, out output, secrets []string) bool {
 			!row.counts(data, "first_byte_ms ahead_bytes player_offset frontier_offset last_read_offset peers seeders rate_bps", true) {
 			return false
 		}
+		if start, ok := data["last_read_offset"].(int64); visible && source == "torrent" && ok {
+			if end, valid := read[int64](row["last_read_end"]); valid && start <= end && end <= data["size_bytes"].(int64) {
+				data["last_read_end"] = end
+			}
+		}
 		if visible && confirmed && source == "torrent" {
 			if label, ok := read[string](row["player_label"]); ok && displayable(label, 64, secrets) && !privateSession.MatchString(label) {
 				data["player_label"] = label
