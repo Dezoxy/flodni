@@ -1,0 +1,137 @@
+package daemon
+
+import (
+	"container/list"
+	"sort"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// One entry per live FUSE handle. The list preserves open order without
+// walking all entries to return a bounded sample or count duplicates.
+var usenetSessions struct {
+	sync.Mutex
+	open list.List
+}
+
+// Private matching and measurement data. Path is relative to the virtual
+// mount. Identical paths on separate handles retain distinct identities.
+type usenetSessionView struct {
+	ID                                    uint64 `json:"-"`
+	OpenedAt                              int64  `json:"-"` // Unix nanoseconds
+	Path                                  string `json:"-"`
+	Size, BytesServed, Reads, FailedReads int64
+	Stalls, StallsAfterSeek, MaxStallMS   int64
+	FirstByteMS, LastReadOffset           *int64
+}
+
+type usenetSession struct {
+	entry      *list.Element
+	mu         sync.Mutex
+	opened     time.Time
+	view       usenetSessionView
+	lastOffset int64
+}
+
+func openUsenetSession(path string, size int64) *usenetSession {
+	usenetSessions.Lock()
+	defer usenetSessions.Unlock()
+	now := time.Now()
+	s := &usenetSession{opened: now, view: usenetSessionView{
+		ID: sessionSeq.Add(1), OpenedAt: now.UnixNano(), Path: path, Size: size,
+	}}
+	s.entry = usenetSessions.open.PushBack(s)
+	return s
+}
+
+func (s *usenetSession) release() {
+	if s == nil {
+		return
+	}
+	usenetSessions.Lock()
+	usenetSessions.open.Remove(s.entry)
+	usenetSessions.Unlock()
+}
+
+// Record only completed demand reads. A caller interruption, an empty
+// result or a provider prefetch says nothing about delivery or failures.
+func (s *usenetSession) record(start time.Time, off, end int64, seek bool, errno syscall.Errno) {
+	if s == nil {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := &s.view
+	if errno == syscall.EIO || errno == syscall.ETIMEDOUT {
+		v.FailedReads++
+	}
+	if errno != 0 || end <= off {
+		return
+	}
+	if v.Reads == 0 {
+		ms := now.Sub(s.opened).Milliseconds()
+		v.FirstByteMS = &ms
+	}
+	s.lastOffset = off
+	v.Reads++
+	v.BytesServed += end - off
+	if d := now.Sub(start); d > ttffStallDuration {
+		v.Stalls++
+		if seek {
+			v.StallsAfterSeek++
+		}
+		v.MaxStallMS = max(v.MaxStallMS, d.Milliseconds())
+	}
+}
+
+// A total larger than the sample signals an incomplete set of candidates.
+// Never infer a unique match from that set.
+func openUsenetSessions(limit int) (total int, views []usenetSessionView) {
+	usenetSessions.Lock()
+	defer usenetSessions.Unlock()
+	total = usenetSessions.open.Len()
+	if limit <= 0 || total == 0 {
+		return total, nil
+	}
+	views = make([]usenetSessionView, 0, min(limit, total))
+	for e := usenetSessions.open.Front(); e != nil && len(views) < limit; e = e.Next() {
+		s := e.Value.(*usenetSession)
+		s.mu.Lock()
+		view := s.view
+		if view.Reads > 0 {
+			first, off := *view.FirstByteMS, s.lastOffset
+			view.FirstByteMS, view.LastReadOffset = &first, &off
+		}
+		s.mu.Unlock()
+		views = append(views, view)
+	}
+	return total, views
+}
+
+// Keep the existing torrent selection and fill any remaining slots. A
+// catalog filename is untrusted display text even if it looks like a stub.
+func dashboardUsenetPlayback(visible bool, rows []dashboardSession) (int, []dashboardSession) {
+	limit := 0
+	if visible {
+		limit = dashboardSessionLimit - len(rows)
+	}
+	total, views := openUsenetSessions(limit)
+	if len(views) == 0 {
+		return total, rows
+	}
+	now := time.Now()
+	for _, v := range views {
+		rows = append(rows, dashboardSession{
+			Title: "Hidden title", Source: "usenet",
+			SizeBytes: v.Size, BytesServed: v.BytesServed, FirstByteMS: v.FirstByteMS,
+			Reads: v.Reads, FailedReads: v.FailedReads, Stalls: v.Stalls,
+			StallsAfterSeek: v.StallsAfterSeek, MaxStallMS: v.MaxStallMS,
+			LastReadOffset:    v.LastReadOffset,
+			SessionAgeSeconds: max(int64(now.Sub(time.Unix(0, v.OpenedAt))/time.Second), 0),
+		})
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].SessionAgeSeconds > rows[j].SessionAgeSeconds })
+	return total, rows
+}

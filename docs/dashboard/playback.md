@@ -3,15 +3,16 @@
 **Implemented in source.** Open `/#playback` in the
 [Dashboard](interface.md). The
 [Playback module](../../dashboard/web/playback.mjs) displays observations
-from Core's open file sessions. Only torrent sessions currently appear.
+from Core's open torrent sessions and Usenet file handles.
 No media reads, device lookups or provider requests are needed.
 
 ## Reading the sample
 
-**Open sessions** counts registry entries. Multiple handles can share a
-session and a media scan can open one. Core marks playback confirmed when
-it receives a matching play event. An unconfirmed session can still be
-playing. The API does not provide a distinct viewer or device count.
+**Open sessions** counts registry entries, including media scans. Multiple
+handles can share a torrent session. Core marks torrent playback confirmed
+when it receives a matching play event. Each open Usenet handle has its
+own unconfirmed row with a hidden title. An unconfirmed session can still
+be playing. The API does not provide a distinct viewer or device count.
 
 Core returns up to 64 rows. Confirmed and unconfirmed counts apply to
 those rows. The sample can change between checks. Filtering changes the

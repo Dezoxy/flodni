@@ -45,12 +45,13 @@ tracker URLs, file paths, hashes, job IDs and addresses stay private.
 ## Core summary
 
 - `version` identifies the Core build. `uptime_seconds` counts whole seconds
-  since startup. `open_sessions` counts torrent registry entries, including
-  possible scans. Playback needs separate confirmation.
+  since startup. `open_sessions` counts torrent sessions and individual
+  Usenet handles, including possible scans. Playback needs separate
+  confirmation.
 - [Core](core.md) reports `sessions_visible` and up to 64 individual
   [playback observations](playback-api.md) in `sessions`. Without Core
   authentication the array stays empty. Older summaries may omit both
-  fields. Usenet playback has no registry entries.
+  fields. Usenet rows show hidden titles and remain unconfirmed.
 - With player labels enabled, a confirmed torrent row can include
   `player_label`, a screened Plex player title of up to 64 UTF-8 bytes.
   Missing, malformed and unsafe labels are omitted.

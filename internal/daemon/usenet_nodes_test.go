@@ -196,6 +196,7 @@ func TestUsenetReadOnlyMount(t *testing.T) {
 	if errno != 0 || source.calls != probes {
 		t.Fatalf("open: %v calls=%d want %d", errno, source.calls, probes)
 	}
+	t.Cleanup(func() { _ = handle.(fs.FileReleaser).Release(context.Background()) })
 	reader := file.(fs.NodeReader)
 	for _, tc := range []struct {
 		off  int64
@@ -248,6 +249,7 @@ func TestUsenetPrefetchRequiresContiguousReadsPerOpen(t *testing.T) {
 		if errno != 0 {
 			t.Fatal(errno)
 		}
+		t.Cleanup(func() { _ = h.(fs.FileReleaser).Release(context.Background()) })
 		return h
 	}
 	read := func(h fs.FileHandle, off int64, want bool) {

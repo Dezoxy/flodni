@@ -8,10 +8,12 @@ array, even when the caller supplies a bearer header. Older builds can omit
 both fields.
 
 `open_sessions` counts all open registry entries. When rows are visible,
-Core takes up to 64 entries from the same registry walk and orders those
-rows oldest first. If the total exceeds the array length, the selection is
-incomplete and can vary between requests. A row represents an open file
-session, which multiple handles can share. A media scan can also open one.
+Core selects torrent sessions first, fills remaining slots with Usenet
+handles and sorts the selected rows by age, oldest first. The shared limit
+is 64 rows. If the total exceeds the array length, the selection is
+incomplete and can vary between requests. Multiple handles may share one
+torrent session. Each Usenet handle counts separately until release. A
+media scan can contribute to either count.
 
 ## Reading a row
 
@@ -19,7 +21,7 @@ session, which multiple handles can share. A media scan can also open one.
 |---|---|
 | `title` | Display label up to 160 UTF-8 bytes, or `Hidden title`. |
 | `player_label` | Optional screened Plex player title, up to 64 UTF-8 bytes. See [player labels](#optional-player-labels). |
-| `source` | `torrent` for a known torrent session, otherwise `unknown`. |
+| `source` | `torrent`, `usenet` or `unknown`. |
 | `size_bytes`, `bytes_served` | File size and cumulative bytes served. Rereads can push the second value past the first. |
 | `first_byte_ms` | Milliseconds from session opening to first data, null until then. |
 | `reads`, `failed_reads` | Read and failure counters from the open session. |
@@ -49,9 +51,14 @@ year and episode labels and converts underscores to spaces. Unrecognized,
 unsafe, identifier-like and oversized labels are hidden. The label is
 display text and cannot identify a session across requests.
 
-Only torrent handles currently register these observations. Usenet playback
-has no entry in this registry. The endpoint adds no media reads or network
-probes.
+Usenet rows use `Hidden title` because catalog filenames are untrusted.
+They remain unconfirmed. Player, ahead, frontier and swarm measurements
+are null. Successful demand reads supply bytes and the last read offset.
+Timeouts and I/O failures count as failed reads. Caller cancellations and
+empty reads leave these counters unchanged. A successful read taking over
+one second counts as a stall. It counts as a seek stall if it starts away
+from the previous known end with no read in flight. An error or EOF resets
+that reference. The endpoint adds no media reads or network probes.
 
 ## Optional player labels
 

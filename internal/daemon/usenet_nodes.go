@@ -63,7 +63,8 @@ func (d *usenetDir) Lookup(ctx context.Context, name string, out *fuse.EntryOut)
 	}
 	for _, file := range d.release.Files {
 		if file.Name == name {
-			child := &usenetVideo{lib: d.lib, file: file, ino: usenetFileIno(d.release.ID, name)}
+			child := &usenetVideo{lib: d.lib, file: file, ino: usenetFileIno(d.release.ID, name),
+				path: usenetRootName + "/" + d.release.ID + "/" + name}
 			out.Attr = child.attr()
 			return d.NewInode(ctx, child, fs.StableAttr{Mode: syscall.S_IFREG, Ino: out.Ino, Gen: 1}), 0
 		}
@@ -105,6 +106,7 @@ type usenetVideo struct {
 	lib  *usenet.Library
 	file *usenet.File
 	ino  uint64
+	path string // private path relative to the virtual mount
 }
 
 func (v *usenetVideo) attr() fuse.Attr {
@@ -142,11 +144,13 @@ type usenetHandle struct {
 	hintCtx       context.Context
 	cancelHint    context.CancelFunc
 	releaseWarmup func()
+	session       *usenetSession
 }
 
 type usenetReadSequence struct {
 	id         uint64
 	contiguous bool
+	afterSeek  bool
 }
 
 var _ fs.FileReleaser = (*usenetHandle)(nil)
@@ -178,6 +182,7 @@ func (h *usenetHandle) Release(context.Context) syscall.Errno {
 	releaseWarmup := h.releaseWarmup
 	h.releaseWarmup = nil
 	h.mu.Unlock()
+	h.session.release()
 	if releaseWarmup != nil {
 		releaseWarmup()
 	}
@@ -190,7 +195,8 @@ func (v *usenetVideo) beginRead(ctx context.Context, h *usenetHandle, off int64,
 	if h.closed {
 		return usenetReadSequence{}, nil
 	}
-	contiguous := h.inFlight == 0 && h.lastEnd != 0 && h.lastEnd == off
+	previous := h.inFlight == 0 && h.lastEnd != 0
+	contiguous := previous && h.lastEnd == off
 	var release func()
 	if !contiguous {
 		if h.cancelHint != nil {
@@ -202,7 +208,7 @@ func (v *usenetVideo) beginRead(ctx context.Context, h *usenetHandle, off int64,
 	}
 	h.inFlight++
 	h.sequence++
-	return usenetReadSequence{id: h.sequence, contiguous: contiguous}, release
+	return usenetReadSequence{id: h.sequence, contiguous: contiguous, afterSeek: previous && !contiguous}, release
 }
 
 func (v *usenetVideo) finishRead(h *usenetHandle, read usenetReadSequence, end int64) {
@@ -235,10 +241,10 @@ func (v *usenetVideo) Open(ctx context.Context, flags uint32) (fs.FileHandle, ui
 	if ctx.Err() != nil {
 		return nil, 0, syscall.EINTR
 	}
-	return &usenetHandle{releaseWarmup: v.lib.HoldWindowWarmup()}, 0, 0
+	return &usenetHandle{releaseWarmup: v.lib.HoldWindowWarmup(), session: openUsenetSession(v.path, v.file.Size)}, 0, 0
 }
 
-func (v *usenetVideo) Read(ctx context.Context, handle fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+func (v *usenetVideo) Read(ctx context.Context, handle fs.FileHandle, dest []byte, off int64) (result fuse.ReadResult, errno syscall.Errno) {
 	h, _ := handle.(*usenetHandle)
 	if off < 0 || off >= v.file.Size {
 		if h != nil {
@@ -262,7 +268,10 @@ func (v *usenetVideo) Read(ctx context.Context, handle fs.FileHandle, dest []byt
 	if h != nil {
 		read, release := v.beginRead(ctx, h, off, len(dest))
 		if read.id != 0 {
-			defer func() { v.finishRead(h, read, end) }()
+			defer func() {
+				h.session.record(started, off, end, read.afterSeek, errno)
+				v.finishRead(h, read, end)
+			}()
 		}
 		if release != nil {
 			defer release()

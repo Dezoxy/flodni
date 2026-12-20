@@ -77,6 +77,7 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 	if swarm != nil && swarm.AgeSeconds > 45 {
 		sample = nil // keep the aggregate age, withhold stale per-session data
 	}
+	usenetTotal, rows := dashboardUsenetPlayback(visible, dashboardPlayback(views, sample))
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(dashboardSummary{
 		Cache:         summarizeCache(warmup.Started()),
@@ -88,8 +89,8 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 			UsedBytes: used, ActiveBytes: active,
 			BudgetBytes: gc().ReadAheadBudget, Entries: entries,
 		},
-		OpenSessions:    total,
+		OpenSessions:    total + usenetTotal,
 		SessionsVisible: visible,
-		Sessions:        dashboardPlayback(views, sample),
+		Sessions:        rows,
 	})
 }
