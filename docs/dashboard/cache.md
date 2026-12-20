@@ -16,8 +16,26 @@ older Core can still supply RAM statistics without the disk section.
 - The disk ring shows approximate tracked bytes against the cache quota.
   A warm head has reached the ready threshold. A warm tail has full
   coverage. One file can count in both groups.
+- The **Filesystem** ring shows space available to an unprivileged user
+  as a share of the entire filesystem capacity. **Free** includes reserved
+  blocks. **Volume use** is capacity minus free space, including other
+  files on the same filesystem.
 - A dash means no ratio is available. The rings stop at a full circle.
   The percentage and byte totals can still show overages.
+
+## Torrent delivery
+
+**FUSE total** counts successful torrent file reads since Core started,
+including scans and rereads. Each bar shows a share of that byte total.
+RAM covers read-ahead buffers. Warm disk covers cached head and tail
+windows. Engine fetch can include hits in the engine cache. Unattributed
+bytes have no known answering path.
+
+Rates describe the interval at refresh. Core reports bytes per second
+and the view converts to bits per second. A zero is a measured idle
+interval. A dash means the rate is unavailable. The view drops rates
+over six seconds old at refresh and keeps any available byte totals.
+Core does not supply an unattributed rate.
 
 ## Disk activity
 
@@ -27,10 +45,12 @@ since Core started. The same file can have several attempts. Unavailable
 or disabled disk caching hides its activity counters.
 
 The volume guard verifies storage at startup. Its reservation includes
-pending work and safety margins. Core does not provide passive volume
-usage, so the view labels it unobserved. Neither the cache quota nor
-the guard limit tells you how much disk space is free.
+pending work and safety margins. Cache writes still depend on both the
+managed quota and the guard limit. The filesystem gauge requires a
+separate verified sample no more than 90 seconds old at refresh. Without
+one the guard panel labels volume use unobserved. Older Core versions
+can omit both delivery and filesystem measurements.
 
 From the repository root, run
-`node --test dashboard/web-test/cache.test.mjs` to exercise the
+`node --test dashboard/web-test/cache*.test.mjs` to exercise the
 [synthetic tests](../../dashboard/web-test/cache.test.mjs).

@@ -20,7 +20,35 @@ function project(source, flags, counts, known) {
   return Object.fromEntries(fields.map(key => [key, source[key]]));
 }
 
-export function usenetSnapshot(core) {
+export function hitRatio(hits, misses) {
+  return hits || misses ? hits / (hits + misses) : null;
+}
+
+function readTraffic(local, { io, traffic }, elapsedMs) {
+  const rates = project(traffic, [], ['age_ms', 'interval_ms', 'usenet_bps', 'usenet_delivery_bps']);
+  if (rates && rates.interval_ms > 0 && rates.interval_ms <= 6000 && rates.age_ms + elapsedMs <= 6000) {
+    local.traffic = rates;
+  }
+  if (local.traffic || (traffic === undefined && io && elapsedMs <= 6000)) {
+    local.sampleUntil = Date.now() + 6001 - (rates?.age_ms ?? 0) - elapsedMs;
+  }
+  const totals = project(io, [], ['usenet_bytes', 'downloaded_articles', 'usenet_delivery_bytes',
+    'usenet_disk_hits', 'usenet_disk_misses', 'usenet_ram_hits', 'usenet_ram_misses',
+    'usenet_served_bytes', 'usenet_disk_bytes', 'usenet_ram_bytes', 'usenet_network_bytes']);
+  if (!totals) return;
+  // Shared and encrypted reads may have no single known answering path.
+  const attributed = totals.usenet_disk_bytes + totals.usenet_ram_bytes + totals.usenet_network_bytes;
+  if (attributed > totals.usenet_served_bytes) return;
+  totals.unknown_bytes = totals.usenet_served_bytes - attributed;
+  // The baseline can include socket gauges before Core has two rate samples.
+  if (local.sampleUntil !== undefined && count(io.connected_sockets) && count(io.active_transfers)) {
+    totals.connected_sockets = io.connected_sockets;
+    totals.active_transfers = io.active_transfers;
+  }
+  local.io = totals;
+}
+
+export function usenetSnapshot(core, elapsedMs = 0) {
   if (core?.usenet === undefined) return { error: 'Core omitted Usenet statistics. Check the Core version.' };
   const u = core.usenet;
   const local = project(u, ['enabled', 'ready', 'degraded'], ['connections']);
@@ -33,6 +61,7 @@ export function usenetSnapshot(core) {
     ['queued', 'enqueued', 'dropped', 'completed', 'skipped', 'failed', 'pauses', 'canceled',
       'fetch_starts', 'estimated_bytes', 'fetched_bytes']);
   if (!catalog || !window_cache || !window_warmup) return invalid('Core');
+  if (local.enabled && local.ready) readTraffic(local, core, elapsedMs);
   return { ...local, catalog, window_cache, window_warmup };
 }
 
@@ -93,6 +122,7 @@ export async function watchUsenet(signal, receiveCore, receiveBridge, visibility
   async function read(child, path, name, parse) {
     const unavailable = { error: name + ' unavailable. Check the connection and refresh.' };
     try {
+      const started = Date.now();
       const response = await request(path, {
         mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
         signal: AbortSignal.any([child, AbortSignal.timeout(8000)]),
@@ -101,7 +131,8 @@ export async function watchUsenet(signal, receiveCore, receiveBridge, visibility
       if (response.status === 403) return { error: 'Access denied. Check the proxy settings.' };
       if (response.status === 404) return { error: 'Configure the optional ' + name + ' connection.' };
       if (!response.ok) return unavailable;
-      return parse(await response.json());
+      const body = await response.json();
+      return parse(body, Math.max(0, Date.now() - started));
     } catch (error) {
       if (error.name === 'TimeoutError') return { error: name + ' timed out. Refresh to try again.' };
       return error.name === 'SyntaxError' ? invalid(name) : unavailable;
@@ -169,12 +200,9 @@ function usage(data) {
   const line = el('div', 'un-usage');
   line.append(el('strong', '', bytes(used)), el('span', '', limit ? ' of ' + bytes(limit) : ' · Unknown limit'));
   if (used !== null && limit) {
-    const meter = el('progress', '');
-    meter.max = limit;
-    meter.value = Math.min(used, limit);
-    meter.setAttribute('aria-hidden', 'true');
-    if (used >= limit) meter.className = 'un-full';
-    line.append(meter);
+    const bar = meter(Math.min(used, limit), limit);
+    if (used >= limit) bar.className = 'un-full';
+    line.append(bar);
   }
   return line;
 }
@@ -185,13 +213,92 @@ function state(data) {
   return data.ready ? ['Ready', 'online'] : ['Unavailable', 'error'];
 }
 
+function rate(value) {
+  if (!count(value)) return '—';
+  const bits = value * 8;
+  if (bits < 1000) return bits + ' bps';
+  return bits < 1000000 ? (bits / 1000).toFixed(1) + ' kbps' : (bits / 1000000).toFixed(1) + ' Mbps';
+}
+
+function meter(value, limit) {
+  const bar = el('progress', '');
+  bar.max = limit;
+  bar.value = value;
+  bar.setAttribute('aria-hidden', 'true');
+  return bar;
+}
+
+function provider(io, traffic, fresh) {
+  const list = el('dl', 'un-provider');
+  for (const [label, value, note] of [
+    ['Provider download', rate(traffic?.usenet_bps), io && bytes(io.usenet_bytes) + ' downloaded'],
+    ['FUSE delivery', rate(traffic?.usenet_delivery_bps), io && bytes(io.usenet_delivery_bytes) + ' delivered'],
+    ['Connected sockets', fresh ? io?.connected_sockets ?? '—' : '—', 'Includes idle sockets'],
+    ['Active transfers', fresh ? io?.active_transfers ?? '—' : '—', 'Includes setup'],
+    ['Articles downloaded', io?.downloaded_articles ?? '—', 'Verified payloads'],
+  ]) {
+    const pair = el('div', '');
+    pair.append(el('dt', '', label), el('dd', '', value.toLocaleString()));
+    if (note) pair.append(el('dd', 'muted', note));
+    list.append(pair);
+  }
+  return list;
+}
+
+function lookup(label, hits, misses) {
+  const box = el('div', 'un-lookup');
+  const ratio = hitRatio(hits, misses);
+  const caption = el('div', 'un-caption');
+  let share = 'No lookups';
+  if (ratio !== null) {
+    share = (ratio * 100).toFixed(1) + '% hits';
+    if (hits && ratio < .001) share = '<0.1% hits';
+    if (misses && ratio > .999) share = '>99.9% hits';
+  }
+  caption.append(el('span', '', label), el('strong', '', share));
+  box.append(caption);
+  if (ratio !== null) box.append(meter(ratio, 1));
+  box.append(el('p', 'muted', hits.toLocaleString() + ' hits · ' + misses.toLocaleString() + ' misses'));
+  return box;
+}
+
+function libraryReads(u) {
+  const { io, window_cache: disk } = u;
+  const section = panel('Usenet library reads');
+  const body = el('div', 'un-reads');
+  const hits = el('div', 'un-hits');
+  if (disk.enabled && disk.ready) hits.append(lookup('Disk windows', io.usenet_disk_hits, io.usenet_disk_misses));
+  hits.append(lookup('Article RAM', io.usenet_ram_hits, io.usenet_ram_misses));
+  const sources = el('dl', 'un-sources');
+  for (const [label, value] of [['Library total', io.usenet_served_bytes], ['Disk', io.usenet_disk_bytes],
+    ['RAM', io.usenet_ram_bytes], ['Network', io.usenet_network_bytes], ['Unattributed', io.unknown_bytes]]) {
+    const pair = el('div', '');
+    pair.append(el('dt', '', label), el('dd', '', bytes(value)));
+    if (io.usenet_served_bytes && label !== 'Library total') pair.append(meter(value, io.usenet_served_bytes));
+    sources.append(pair);
+  }
+  body.append(hits, sources);
+  section.append(body, el('p', 'un-note',
+    'Library bytes include partial reads. Shared or encrypted reads can lack a single source. FUSE counts only successful replies.'));
+  return section;
+}
+
 function localPanel(u) {
   const section = panel('Local readiness', ...state(u));
   const content = el('div', 'un-local');
-  content.append(el('p', '', 'This check does not test the provider or playback.'),
+  // A slow Bridge response can delay the first paint after Core responds.
+  const fresh = Date.now() < u.sampleUntil;
+  const traffic = fresh ? u.traffic : undefined;
+  const sampled = u.io || traffic;
+  const label = traffic ? 'At refresh · ' + traffic.interval_ms + ' ms sample' : 'At refresh · rates unavailable';
+  content.append(el('p', '', sampled ? label + ' · Totals since Core started' : 'This check does not test the provider or playback.'),
     el('p', '', 'Connection limit · ' + (u.connections || 'Unknown')));
   section.append(content);
-  return section;
+  if (sampled) section.append(provider(u.io, traffic, fresh));
+  if (!u.io) return section;
+  const group = el('div', 'view');
+  group.append(section, libraryReads(u));
+  return group;
 }
 
 function storage(u) {
