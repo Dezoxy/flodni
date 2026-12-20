@@ -26,7 +26,14 @@ func TestDropRangeCutsTheHeadAtTheFailedRange(t *testing.T) {
 	const fileSize = 10 << 20
 	d.WriteChunk("h", 11, bytes.Repeat([]byte{5}, 1<<20), 0)
 	waitFor(t, "head write", func() bool { return d.GetAvailableRange("h", 11) == 1<<20 })
-	before := totalSize(d)
+	// GetAvailableRange can stat the written head before the worker credits it.
+	// Take the baseline under the lock that covers both the write and the credit.
+	d.tailMu.Lock()
+	before, credited := totalSize(d), d.ledger[d.filePath("h", 11)]
+	d.tailMu.Unlock()
+	if before < 1<<20 || before != credited {
+		t.Fatalf("before DropRange: totalSize %d, ledger %d, want both at least %d and equal", before, credited, 1<<20)
+	}
 
 	// The failed piece covers [512K, 768K): the head is dense, so everything from 512K goes.
 	headCut, tailDropped := d.DropRange("h", 11, 512<<10, 768<<10, fileSize)
