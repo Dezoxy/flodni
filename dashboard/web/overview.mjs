@@ -21,7 +21,13 @@ function session(row) {
   if (!['torrent', 'usenet', 'unknown'].includes(row?.source) || typeof row.confirmed !== 'boolean' ||
       !count(row.size_bytes) || ![row.first_byte_ms, row.player_offset, row.ahead_bytes].every(optional)) return null;
   const { title, confirmed, source, first_byte_ms, player_offset, ahead_bytes, size_bytes } = row;
-  return { title: safeTitle(title), confirmed, source, first_byte_ms, player_offset, ahead_bytes, size_bytes };
+  const result = { title: safeTitle(title), confirmed, source, first_byte_ms, player_offset, ahead_bytes, size_bytes };
+  const { position_ms, duration_ms } = row.plex ?? {};
+  if (confirmed && source !== 'unknown' && count(position_ms) && optional(duration_ms) &&
+      (duration_ms === null || (duration_ms > 0 && position_ms <= duration_ms))) {
+    result.plex = { position_ms, duration_ms };
+  }
+  return result;
 }
 
 export function summary(core, elapsed = 0) {
@@ -52,7 +58,7 @@ export function summary(core, elapsed = 0) {
     }
   }
   return { version: core.version, uptime: core.uptime_seconds, used, active, budget, entries,
-    total: core.open_sessions, rows, swarm, stale };
+    total: core.open_sessions, rows, swarm, stale, traffic: trafficSnapshot(core, Math.round(elapsed * 1000)) };
 }
 
 // Core reports both clocks in whole seconds. A single observation can
@@ -241,6 +247,19 @@ function resources(body, data) {
   body.replaceChildren(counts, cache, service);
 }
 
+function mediaTime(ms) {
+  const seconds = Math.floor(ms / 1000);
+  const two = n => String(n).padStart(2, '0');
+  const minutes = Math.floor(seconds / 60);
+  return (minutes >= 60 ? Math.floor(minutes / 60) + ':' + two(minutes % 60) : minutes) + ':' + two(seconds % 60);
+}
+
+export function positionMetric(row) {
+  if (!row.plex) return ['Byte offset', size(row.player_offset)];
+  const { position_ms, duration_ms } = row.plex;
+  return ['Plex time', mediaTime(position_ms) + (duration_ms === null ? '' : ' / ' + mediaTime(duration_ms))];
+}
+
 function sessionRow(row) {
   const item = el('li', 'ov-session');
   const icon = svg('svg', { class: 'ov-icon', viewBox: '0 0 24 24', 'aria-hidden': 'true' });
@@ -252,7 +271,7 @@ function sessionRow(row) {
   if (row.confirmed) status.classList.add('ov-confirmed');
   const metrics = el('dl', 'ov-readings');
   const latency = row.first_byte_ms === null ? 'Pending' : number(row.first_byte_ms) + ' ms';
-  for (const [key, value] of [['First byte', latency], ['Player offset', size(row.player_offset)], ['Ahead', size(row.ahead_bytes)]]) {
+  for (const [key, value] of [['First byte', latency], positionMetric(row), ['Ahead', size(row.ahead_bytes)]]) {
     const metric = el('div');
     metric.append(el('dt', 'muted', key), el('dd', '', value));
     metrics.append(metric);
@@ -282,23 +301,267 @@ function render(container, { signal }) {
   warning.hidden = true;
   warning.setAttribute('role', 'status');
   const grid = el('div', 'ov-grid-panels');
-  const speed = panel('Download speed', el('span', 'ov-range muted', 'Last 5 min'));
+  const speed = panel('Download speed', el('span', 'ov-range muted', 'Swarm only · 5 min'));
+  const traffic = trafficPanel(signal);
+  traffic.node.hidden = true;
+  let aggregate = false;
   const activity = panel('Torrents', link('live-network', 'Live network'));
   const files = panel('File sessions', link('playback', 'Playback'));
   const footer = el('div', 'ov-between ov-footer muted');
   footer.append(el('span', '', 'Open files can include scans. Offsets measure file position in bytes.'),
     link('service-health', 'Service health'));
-  grid.append(speed.node, activity.node);
+  grid.append(speed.node, traffic.node, activity.node);
   container.replaceChildren(warning, grid, files.node, footer);
 
   function display(data, error) {
     warning.hidden = !error;
     warning.textContent = error || '';
-    download(speed.body, data);
+    // A missing sample after an aggregate response is a gap. Never
+    // silently switch a delivery graph to the older swarm measurement.
+    if (data?.traffic) aggregate = true;
+    speed.node.hidden = aggregate;
+    traffic.node.hidden = !aggregate;
+    if (aggregate) traffic.update(data?.traffic);
+    else download(speed.body, data);
     resources(activity.body, data);
     sessions(files.body, data);
     return error || 'Overview refreshed. ' + number(data.total) + ' open file sessions.' +
       (data.stale ? ' Swarm sample stale.' : '');
   }
   return watch(signal, display);
+}
+
+const series = ['File delivery', 'Torrent', 'Usenet'];
+const fiveMinutes = 300000;
+const oneHour = 3600000;
+
+// Keep the Core intervals intact. Repeated polls replace the observation
+// window and never contribute extra samples.
+function trafficSnapshot(core, elapsed) {
+  if (!('traffic' in core) && !('io' in core)) return;
+  const unavailable = { state: 'unavailable' };
+  const t = core.traffic;
+  const fields = ['age_ms', 'interval_ms', 'torrent_bps', 'usenet_bps', 'delivery_bps', 'ram_bps', 'disk_bps'];
+  if (!t || ![...fields, 'torrent_delivery_bps', 'usenet_delivery_bps', 'fetch_bps'].every(key => count(t[key])) ||
+      t.age_ms > 6000 || t.interval_ms < 1 || t.interval_ms > 6000 ||
+      !Array.isArray(t.history) || !t.history.length || t.history.length > 256) return unavailable;
+  const rows = [];
+  for (const row of t.history) {
+    if (!Array.isArray(row) || row.length !== 7 || !row.every(count)) return unavailable;
+    const [age, interval, torrent, usenet, delivery] = row;
+    const end = age + elapsed;
+    const start = end + interval;
+    if (age >= oneHour || !interval || interval >= 66000 || (rows.length && start > rows.at(-1).end)) return unavailable;
+    rows.push({ start, end, rates: [delivery, torrent, usenet] });
+  }
+  if (fields.some((key, i) => t[key] !== t.history.at(-1)[i])) return unavailable;
+  const { end, rates } = rows.at(-1);
+  if (end > 6000) return { state: 'stale' };
+  return { state: rates.some(Boolean) ? 'live' : 'idle', rows, expiresAt: Date.now() + 6001 - end };
+}
+
+export function trafficWindow(snapshot, span) {
+  const rows = [];
+  const peak = [0, 0, 0], total = [0, 0, 0];
+  let measured = 0;
+  for (const { start, end, rates } of snapshot.rows) {
+    if (end >= span) continue;
+    const clipped = Math.min(start, span);
+    const interval = clipped - end;
+    measured += interval;
+    rows.push({ start: clipped, end, rates });
+    for (const [i, rate] of rates.entries()) {
+      peak[i] = Math.max(peak[i], rate);
+      total[i] += rate * interval;
+    }
+  }
+  const maximum = Math.max(...peak);
+  const step = 10 ** Math.floor(Math.log10(Math.max(1, maximum * 8 / 4)));
+  const ceiling = Math.max(1, Math.ceil(maximum * 8 / 4 / step)) * step * 4 / 8;
+  return { rows, span, peak, measured, ceiling, average: total.map(value => value / measured) };
+}
+
+export function trafficReading(rows, age) {
+  return rows.find(row => row.start >= age && row.end <= age);
+}
+
+// Horizontal segments show actual interval rates. Start a new path after
+// every gap instead of drawing a ramp or assuming zero between windows.
+export function trafficPath({ rows, span, ceiling }, index, fill = false) {
+  const x = age => (1000 * (1 - age / span)).toFixed(3);
+  let path = '', previous;
+  for (const { start, end, rates } of rows) {
+    const y = (200 * (1 - rates[index] / ceiling)).toFixed(2);
+    if (previous !== start) {
+      if (fill && path) path += 'V200Z';
+      path += 'M' + x(start) + ' ' + (fill ? '200V' : '') + y;
+    } else path += 'V' + y;
+    path += 'H' + x(end);
+    previous = end;
+  }
+  return fill ? path + 'V200Z' : path;
+}
+
+function flowRate(bytes) {
+  if (bytes > 0 && bytes * 8 < 1) return '<1 bps';
+  if (bytes * 8 < 1000) return Math.round(bytes * 8) + ' bps';
+  if (bytes * 8 >= 1e9) return (bytes * 8 / 1e9).toFixed(1) + ' Gbps';
+  return rateLabel(bytes);
+}
+
+function intervalLabel(ms) {
+  if (ms < 1000) return ms + ' ms';
+  if (ms < 60000) return (ms / 1000).toFixed(1) + ' s';
+  return Math.floor(ms / 60000) + ' min ' + Math.floor(ms / 1000) % 60 + ' s';
+}
+
+function drawTraffic(plot, axis, ticks, window) {
+  const { span, ceiling } = window;
+  plot.replaceChildren();
+  axis.replaceChildren();
+  for (let i = 0; i <= 4; i++) {
+    plot.append(svg('path', { class: 'ov-grid', d: 'M0 ' + i * 50 + 'h1000' }));
+    axis.append(el('span', '', flowRate(ceiling * (4 - i) / 4)));
+  }
+  const labels = span === fiveMinutes ? [5, 4, 3, 2, 1, 0] : [60, 45, 30, 15, 0];
+  ticks.replaceChildren(...labels.map(m => el('span', '', m ? '−' + m + 'm' : 'Now')));
+  plot.append(svg('path', { class: 'ov-fill', d: trafficPath(window, 0, true) }));
+  for (const i of series.keys()) {
+    plot.append(svg('path', { class: 'ov-trace ov-series-' + i, d: trafficPath(window, i) }));
+  }
+}
+
+function trafficPanel(signal) {
+  const controls = el('div', 'ov-periods');
+  controls.setAttribute('role', 'group');
+  controls.setAttribute('aria-label', 'Traffic history range');
+  const { node, body } = panel('Traffic', controls);
+  node.classList.add('ov-traffic');
+  const notice = el('p', 'ov-missing muted');
+  const legend = el('dl', 'ov-legend');
+  const metrics = series.map((name, i) => {
+    const item = el('div', 'ov-series-' + i);
+    const value = el('dd', 'ov-flow-rate');
+    const amount = el('strong');
+    const unit = el('span', 'muted');
+    const stats = el('dd', 'ov-flow-stats muted');
+    value.append(amount, unit);
+    item.append(el('dt', '', name), value, stats);
+    legend.append(item);
+    return { amount, unit, stats };
+  });
+  const chart = el('div', 'ov-plot');
+  const area = el('div', 'ov-history');
+  area.tabIndex = 0;
+  area.setAttribute('role', 'slider');
+  area.setAttribute('aria-label', 'Traffic history. Use arrow keys to inspect intervals.');
+  area.setAttribute('aria-valuemin', '0');
+  const plot = svg('svg', { viewBox: '0 0 1000 200', preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+  const cursor = svg('path', { class: 'ov-cursor' });
+  const axis = el('div', 'ov-axis');
+  const ticks = el('div', 'ov-ticks');
+  area.append(plot);
+  chart.append(area, axis, ticks);
+  const footer = el('div', 'ov-between ov-flow-foot');
+  const state = el('span');
+  const detail = el('span', 'muted');
+  footer.append(state, detail);
+  body.append(notice, legend, chart, footer);
+
+  let span = fiveMinutes, sample, view, expiry, selection;
+  for (const [label, period] of [['5 min', fiveMinutes], ['1 h', oneHour]]) {
+    const button = el('button', '', label);
+    button.type = 'button';
+    button.value = period;
+    button.onclick = () => {
+      span = period;
+      selection = undefined;
+      update(sample);
+    };
+    controls.append(button);
+  }
+
+  function inspect(age) {
+    if (!view) return;
+    selection = age;
+    const inspecting = age !== undefined;
+    const row = inspecting ? trafficReading(view.rows, age) : view.rows.at(-1);
+    const at = age ?? row.end;
+    const position = span - at;
+    const time = intervalLabel(at) + ' ago';
+    const rates = row ? series.map((name, i) => name + ' ' + flowRate(row.rates[i])).join(', ') : 'No observation';
+    area.setAttribute('aria-valuenow', position);
+    area.setAttribute('aria-valuetext', time + '. ' + rates);
+    if (inspecting) {
+      cursor.setAttribute('d', 'M' + (1000 * position / span) + ' 0v200');
+      plot.append(cursor);
+      state.textContent = time;
+      detail.textContent = row ? intervalLabel(row.start - row.end) + ' interval' : 'No observation';
+    } else {
+      cursor.remove();
+      const status = sample.state === 'live' ? 'Live' : 'Idle';
+      state.textContent = status + ' · ' + intervalLabel(row.end) + ' old at refresh';
+      detail.textContent = intervalLabel(view.measured) + ' observed · Tap or use arrows';
+    }
+    for (const [i, metric] of metrics.entries()) {
+      const [amount, unit] = row ? flowRate(row.rates[i]).split(' ') : ['—', ''];
+      metric.amount.textContent = amount;
+      metric.unit.textContent = unit;
+    }
+  }
+
+  function point(event) {
+    const bounds = area.getBoundingClientRect();
+    const fraction = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
+    inspect(Math.round(span * (1 - fraction)));
+  }
+  area.onpointerdown = area.onpointermove = point;
+  area.onpointerleave = event => {
+    if (event.pointerType === 'mouse') inspect();
+  };
+  area.onblur = () => inspect();
+  area.onkeydown = event => {
+    if (!view) return;
+    const { rows } = view;
+    const age = selection ?? rows.at(-1).end;
+    let row;
+    switch (event.key) {
+      case 'ArrowLeft': case 'ArrowDown': row = rows.findLast(r => r.end > age) ?? rows[0]; break;
+      case 'ArrowRight': case 'ArrowUp': row = rows.find(r => r.end < age) ?? rows.at(-1); break;
+      case 'Home': row = rows[0]; break;
+      case 'End': row = rows.at(-1); break;
+      case 'Escape': inspect(); return;
+      default: return;
+    }
+    event.preventDefault();
+    inspect(row.end);
+  };
+
+  function update(next) {
+    clearTimeout(expiry);
+    sample = next;
+    const remaining = next?.expiresAt - Date.now();
+    const fresh = remaining > 0;
+    for (const button of controls.children) button.setAttribute('aria-pressed', Number(button.value) === span);
+    notice.hidden = fresh;
+    legend.hidden = chart.hidden = footer.hidden = !fresh;
+    if (!fresh) {
+      selection = view = undefined;
+      plot.replaceChildren();
+      notice.textContent = next?.state === 'stale' || next?.rows ? 'Stale traffic sample. Waiting for Core.' :
+        'Traffic unavailable. Waiting for a measured interval.';
+      return;
+    }
+    view = trafficWindow(next, span);
+    for (const [i, metric] of metrics.entries()) {
+      metric.stats.replaceChildren(el('span', '', 'Avg ' + flowRate(view.average[i])),
+        el('span', '', 'Peak ' + flowRate(view.peak[i])));
+    }
+    area.setAttribute('aria-valuemax', span);
+    drawTraffic(plot, axis, ticks, view);
+    inspect(selection);
+    expiry = setTimeout(() => update({ state: 'stale' }), remaining);
+  }
+  signal.addEventListener('abort', () => clearTimeout(expiry), { once: true });
+  return { node, update };
 }
