@@ -256,3 +256,47 @@ func TestDashboardPlexLimitsAndDecision(t *testing.T) {
 		t.Fatal("copy decision lost")
 	}
 }
+
+func TestDashboardPlexDuplicateMembers(t *testing.T) {
+	var body atomic.Value
+	_, p, _ := plexPollSetup(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body.Load().(string)) })
+	valid := plexPollBody(strings.Replace(plexPollVideo, `"viewOffset":`, `"guid":"private","Guid":[{"id":"private"}],"viewOffset":`, 1))
+	for _, tc := range []struct{ name, key, earlier string }{
+		{"container", `"MediaContainer":`, `"MediaContainer":{"size":2},`},
+		{"metadata", `"Metadata":`, `"METADATA":[{},{}],`},
+		{"media", `"Media":`, `"media":[{"Part":[{"file":"/media/a/movie.mkv"}]}],`},
+		{"part", `"Part":`, `"Part":[{"file":"/media/a/movie.mkv"}],`},
+		{"file", `"file":`, `"file":"/other/file.mkv",`},
+		{"file case", `"file":`, `"FiLE":"/other/file.mkv",`},
+		{"file escape", `"file":`, `"f\u0069le":"/other/file.mkv",`},
+		{"player", `"Player":`, `"player":{"title":"Other TV"},`},
+		{"state unicode fold", `"state":`, `"\u017ftate":"stopped",`},
+		{"unrelated exact", `"guid":`, `"guid":"other",`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body.Store(valid)
+			p.refresh(t.Context())
+			if len(p.snapshot()) != 1 {
+				t.Fatal("valid Plex keys rejected")
+			}
+			body.Store(strings.Replace(valid, tc.key, tc.earlier+tc.key, 1))
+			p.refresh(t.Context())
+			if len(p.snapshot()) != 0 {
+				t.Fatal("duplicate key allowed a projection")
+			}
+		})
+	}
+}
+
+func TestDashboardPlexJSONDepth(t *testing.T) {
+	var body atomic.Value
+	_, p, _ := plexPollSetup(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body.Load().(string)) })
+	for _, depth := range []int{32, 33} {
+		extra := strings.Repeat("[", depth-1) + "0" + strings.Repeat("]", depth-1)
+		body.Store(`{"extra":` + extra + "," + plexPollBody(plexPollVideo)[1:])
+		p.refresh(t.Context())
+		if (len(p.snapshot()) == 1) != (depth == 32) {
+			t.Fatalf("incorrect limit at depth %d", depth)
+		}
+	}
+}

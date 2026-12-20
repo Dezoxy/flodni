@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -19,6 +20,7 @@ import (
 const (
 	dashboardPlexInterval = 5 * time.Second
 	dashboardPlexMaxBody  = 1 << 20
+	dashboardPlexMaxDepth = 32
 )
 
 // Path is the absolute virtual file, including the mount prefix. ID is
@@ -178,7 +180,9 @@ func (p *dashboardPlexPoller) poll(ctx context.Context) *dashboardPlexSample {
 			Metadata  []dashboardPlexVideo
 		}
 	}
-	if json.Unmarshal(body, &result) != nil {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if !dashboardPlexUniqueKeys(dec, dashboardPlexMaxDepth) || json.Unmarshal(body, &result) != nil {
 		return nil
 	}
 	container := result.MediaContainer
@@ -262,4 +266,56 @@ func dashboardPlexPath(m *subtitlePartMatcher, path string) string {
 		return ""
 	}
 	return resolved
+}
+
+// Inspect the size-limited response before Unmarshal can silently replace
+// candidates. Each object owns its own keys. Unmarshal checks trailing data.
+func dashboardPlexUniqueKeys(dec *json.Decoder, depth int) bool {
+	token, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return true
+	}
+	if depth == 0 {
+		return false
+	}
+	seen := make(map[string]bool)
+	for dec.More() {
+		if delim == '{' {
+			token, err := dec.Token()
+			key, ok := token.(string)
+			if err != nil || !ok {
+				return false
+			}
+			key = dashboardPlexKey(key)
+			if seen[key] {
+				return false
+			}
+			seen[key] = true
+		}
+		if !dashboardPlexUniqueKeys(dec, depth-1) {
+			return false
+		}
+	}
+	_, err = dec.Token()
+	return err == nil
+}
+
+// Match encoding/json's Unicode case folding for all decoded fields.
+// Plex also sends distinct ignored fields such as guid and Guid together.
+func dashboardPlexKey(key string) string {
+	for _, field := range [...]string{
+		"MediaContainer", "size", "totalSize", "offset", "Metadata",
+		"viewOffset", "duration", "Player", "state", "product", "title",
+		"Media", "videoCodec", "audioCodec", "videoResolution", "Part", "file", "decision",
+		"TranscodeSession", "videoDecision", "audioDecision",
+	} {
+		if strings.EqualFold(key, field) {
+			return field
+		}
+	}
+	return key
 }
