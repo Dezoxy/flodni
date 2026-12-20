@@ -167,8 +167,10 @@ requests. Each merges only after review and all required checks pass.
     [Live network](dashboard/live-network.md) diagram shows aggregate
     torrent intake and possible routes through RAM and FUSE to readers.
     [Player labels](dashboard/playback-api.md) are opt-in. Core takes
-    them from authenticated Plex webhooks and keeps them in RAM for up
-    to 30 minutes per event. No additional Plex requests are needed.
+    them from authenticated Plex webhooks and stops returning each label
+    30 minutes after its event. The next session sweep or an earlier
+    summary read clears the expired label from RAM.
+    No additional Plex requests are needed.
     Peer addresses and individual connection rates stay private.
 21. **Detailed playback diagnostics.** [IMPLEMENTED] The
     [Playback view](dashboard/playback.md) shows first-byte delay, stalls

@@ -85,6 +85,8 @@ Only a visible, confirmed session can show a label. A stop, a close, a
 reopen or a new matching event without a safe title clears it. Core
 rechecks the match and live playback before returning a label.
 
-Labels stay in RAM and expire 30 minutes after the event even if reads
-continue. Core makes no extra Plex requests. See the
+Core stores labels only in RAM. It stops returning a label 30 minutes
+after the event even if playback continues. The next session sweep
+clears the expired label from memory unless a summary read clears it
+first. Core makes no extra Plex requests. See the
 [playback contract](playback-api.md) for matching and privacy limits.

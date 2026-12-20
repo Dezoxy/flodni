@@ -109,8 +109,10 @@ local placeholders.
 [Player labels](playback-api.md) are off by default. Enabling them on Core
 can disclose a person or room to every Core caller with `read` access and
 every connected Dashboard viewer. The labels come from existing webhooks.
-Core keeps them in RAM for at most 30 minutes per event. Dashboard shows
-the current sample in Playback and the Readers detail of Live network.
+Core stops returning a label 30 minutes after its event. It clears the
+expired label from RAM at the next session sweep or sooner if a summary
+reads it. Dashboard shows the current sample in Playback and the Readers
+detail of Live network.
 
 Dashboard has no admin proxy, background collection, media reads, torrent
 wakes, tracker or provider probes, LAN discovery, public IP lookups,

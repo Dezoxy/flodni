@@ -60,8 +60,10 @@ source and terms of any proposed asset before including it.
   placeholders. [Imports](imports.md) uses fixed reasons. Raw addresses,
   paths, hashes, tracker URLs, secrets and management actions stay private.
 - [Player labels](playback-api.md) are off by default. When enabled on
-  Core, they come from authenticated Plex webhooks and stay in RAM for
-  at most 30 minutes per event. No extra Plex queries or discovery run.
+  Core, they come from authenticated Plex webhooks. Core stops returning
+  each label 30 minutes after its event. The next session sweep clears
+  the expired label from RAM unless a summary read clears it first.
+  No extra Plex queries or discovery run.
 - Add no background collectors, active probes, LAN broadcasts, public IP
   lookups, external analytics or CDN dependencies. Viewing the dashboard
   must not wake torrents, scrape trackers, open media, fetch articles or
