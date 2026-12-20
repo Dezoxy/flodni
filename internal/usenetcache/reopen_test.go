@@ -36,22 +36,23 @@ func (p *reopenProvider) CheckAvailable(_ context.Context, ids []string) error {
 	return nil
 }
 
-type reopenKey struct {
+type reopenEdge struct {
 	key    [32]byte
 	offset int64
+	data   []byte
 }
 
-// Capture keys from real admission so the full records can be staged within the
-// Store's own save budget, independently of admission's optional save budget.
-type reopenKeyRecorder chan reopenKey
+// Capture the admitted records so they can be staged within the Store's
+// own save budget, independently of admission's optional save budget.
+type reopenRecorder chan reopenEdge
 
-func (reopenKeyRecorder) Load(context.Context, [32]byte) (int64, []byte, bool) {
+func (reopenRecorder) Load(context.Context, [32]byte) (int64, []byte, bool) {
 	return 0, nil, false
 }
 
-func (r reopenKeyRecorder) Save(ctx context.Context, key [32]byte, offset int64, _ []byte) bool {
+func (r reopenRecorder) Save(ctx context.Context, key [32]byte, offset int64, data []byte) bool {
 	select {
-	case r <- reopenKey{key, offset}:
+	case r <- reopenEdge{key, offset, data}:
 		return true
 	case <-ctx.Done():
 		return false
@@ -63,14 +64,15 @@ func TestFirstEdgeReadsAfterStoreAndCatalogReopen(t *testing.T) {
 		stride = 1 << 20
 		parts  = 9
 		size   = parts * stride
-		window = 4 << 20
+		middle = 4 << 20
 		probe  = 4 << 10
 		quota  = 16 << 20
 	)
 	catalog, index := t.TempDir(), t.TempDir()
-	head := bytes.Repeat([]byte("head"), window/4)
-	tail := bytes.Repeat([]byte("tail"), window/4)
+	head := bytes.Repeat([]byte("head"), stride/4)
+	tail := bytes.Repeat([]byte("tail"), stride/4)
 	copy(head, []byte{0x1a, 0x45, 0xdf, 0xa3})
+	copy(tail[stride-4:], "last")
 
 	var nzb strings.Builder
 	nzb.WriteString(`<nzb><file subject="fixture.mkv"><segments>`)
@@ -81,30 +83,36 @@ func TestFirstEdgeReadsAfterStoreAndCatalogReopen(t *testing.T) {
 	}
 	nzb.WriteString(`</segments></file></nzb>`)
 	admission := &reopenProvider{ids: ids, articles: map[string]usenet.Article{
-		ids[0]:       {Data: head[:stride], Size: size, Part: 1, Total: parts},
-		ids[parts-1]: {Data: tail[window-stride:], Size: size, Begin: size - stride, Part: parts, Total: parts},
+		ids[0]:       {Data: head, Size: size, Part: 1, Total: parts},
+		ids[parts-1]: {Data: tail, Size: size, Begin: size - stride, Part: parts, Total: parts},
 	}}
 	library, err := usenet.Open(catalog, admission)
 	if err != nil {
 		t.Fatal(err)
 	}
-	keys := make(reopenKeyRecorder, 2)
-	library.SetWindowStore(keys)
+	edges := make(reopenRecorder, 2)
+	library.SetWindowStore(edges)
 	release, err := library.Add(t.Context(), []byte(nzb.String()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(keys) != 2 || admission.bodies != 2 {
-		t.Fatalf("admission recorded %d keys and fetched %d articles", len(keys), admission.bodies)
+	if len(edges) != 2 || admission.bodies != 2 {
+		t.Fatalf("admission recorded %d edges and fetched %d articles", len(edges), admission.bodies)
 	}
-	headKey, tailKey := <-keys, <-keys
-	if headKey.offset != 0 || tailKey.offset != size-stride || headKey.key == tailKey.key {
-		t.Fatalf("unexpected edge keys or offsets: head %d, tail %d", headKey.offset, tailKey.offset)
+	first, last := <-edges, <-edges
+	if first.offset != 0 || last.offset != size-stride || first.key == last.key {
+		t.Fatalf("unexpected edge keys or offsets: head %d, tail %d", first.offset, last.offset)
 	}
 
+	if !bytes.Equal(first.data, head) || !bytes.Equal(last.data, tail) {
+		t.Fatal("admission did not retain both complete boundary articles")
+	}
+
+	// The production lookup budget includes checksumming a whole cold
+	// record. Exercise it with exactly the two admitted 1 MiB articles.
 	store := openTestStore(t, index, quota, testGuard{})
-	requireSave(t, store, headKey.key, 0, head)
-	requireSave(t, store, tailKey.key, size-window, tail)
+	requireSave(t, store, first.key, first.offset, first.data)
+	requireSave(t, store, last.key, last.offset, last.data)
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -133,10 +141,56 @@ func TestFirstEdgeReadsAfterStoreAndCatalogReopen(t *testing.T) {
 		t.Logf("first cold record read at %d took %v", off, time.Since(start))
 	}
 	readEdge(0, head[:probe], 1)
-	readEdge(size-probe, tail[window-probe:], 2)
+	readEdge(size-probe, tail[stride-probe:], 2)
 
-	n, err := library.ReadAt(t.Context(), file, buf, window)
+	// Check the reopened inventory only after both cold reads.
+	for _, edge := range []reopenEdge{first, last} {
+		saved, ok := store.disk.entries[edge.key]
+		if !ok || saved.offset != edge.offset || saved.length != stride {
+			t.Fatalf("admission record at %d: stored offset=%d length=%d", edge.offset, saved.offset, saved.length)
+		}
+	}
+
+	n, err := library.ReadAt(t.Context(), file, buf, middle)
 	if n != 0 || !errors.Is(err, errReopenArticle) || reject.bodies != 1 {
 		t.Fatalf("uncached middle: n=%d err=%v BODY attempts=%d", n, err, reject.bodies)
+	}
+}
+
+// A full cold window can legitimately exceed the playback lookup budget.
+// Check its persisted contents and geometry directly, below Store.Load.
+func TestFullEdgeRecordsAfterStoreReopen(t *testing.T) {
+	const (
+		window = 4 << 20
+		size   = 9 << 20
+		quota  = 16 << 20
+	)
+	edges := []reopenEdge{
+		{cacheKey(1), 0, bytes.Repeat([]byte("head"), window/4)},
+		{cacheKey(2), size - window, bytes.Repeat([]byte("tail"), window/4)},
+	}
+	index := t.TempDir()
+	store := openTestStore(t, index, quota, testGuard{})
+	for _, edge := range edges {
+		requireSave(t, store, edge.key, edge.offset, edge.data)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	disk, err := openDisk(index, quota, testGuard{}, &Store{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := disk.close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	for _, edge := range edges {
+		got, ok := disk.load(edge.key)
+		if !ok || got.offset != edge.offset || !bytes.Equal(got.data, edge.data) {
+			t.Fatalf("full record at %d: loaded=%v offset=%d length=%d", edge.offset, ok, got.offset, len(got.data))
+		}
 	}
 }
