@@ -16,13 +16,13 @@ require (
 	github.com/anacrolix/publicip v0.3.1
 	github.com/anacrolix/torrent v1.61.0
 	github.com/cespare/xxhash/v2 v2.3.0
-	github.com/gin-contrib/location/v2 v2.0.5
+	github.com/gin-contrib/location/v2 v2.0.6
 	github.com/gin-gonic/gin v1.12.0
 	github.com/javi11/nntppool/v5 v5.0.2
 	github.com/pkg/errors v0.9.1
 	github.com/wlynxg/anet v0.0.5
 	go.etcd.io/bbolt v1.5.1
-	golang.org/x/exp v0.0.0-20261217223541-e6460879a3b2
+	golang.org/x/exp v0.0.0-20261218190411-d2ce13eaf1d9
 	golang.org/x/sys v0.51.0
 	golang.org/x/time v0.16.0
 	modernc.org/sqlite v1.64.0
@@ -109,8 +109,8 @@ require (
 	go.opentelemetry.io/otel/metric v1.47.0 // indirect
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	golang.org/x/arch v0.29.0 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
