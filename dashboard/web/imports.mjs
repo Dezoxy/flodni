@@ -99,7 +99,11 @@ export async function loadImports(signal, request = fetch) {
     if (!response.ok) return { error: 'Bridge unavailable' };
     const data = await response.json();
     if (signal.aborted) return;
-    return validSnapshot(data) ? data : { error: 'Invalid Bridge response' };
+    if (!validSnapshot(data)) return { error: 'Invalid Bridge response' };
+    const { version, total_jobs, truncated } = data;
+    const jobs = data.jobs.map(({ title, app, protocol, stage, outcome, reason, detail }) =>
+      ({ title, app, protocol, stage, outcome, reason, detail }));
+    return { version, total_jobs, truncated, jobs };
   } catch (error) {
     if (signal.aborted) return;
     if (error.name === 'TimeoutError') return { error: 'Bridge timed out' };

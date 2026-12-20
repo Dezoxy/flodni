@@ -37,6 +37,14 @@ test('Imports registers under Library and requests one private snapshot per rend
   assert.deepEqual(result, snapshot);
 });
 
+test('unexpected success fields cannot supply an error label or private job text', async () => {
+  const result = await load({
+    ...snapshot, error: 'private upstream error', jobs: [{ ...show, message: 'private details' }, film],
+  });
+  assert.deepEqual(result, snapshot);
+  assert.equal(result.error, undefined);
+});
+
 test('navigation cancels the request and a late success cannot replace the next view', async () => {
   const controller = new AbortController();
   const result = await loadImports(controller.signal, async (_, { signal }) => {
