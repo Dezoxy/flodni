@@ -61,6 +61,10 @@ const help = {
   'Unavailable': 'Check the Dashboard connection and refresh to try again.',
 };
 
+export function healthAnnouncement(result) {
+  return result.version ? 'Dashboard online.' : 'Dashboard. ' + result.status + '. ' + help[result.status];
+}
+
 let checks = [];
 
 function state(node, result, text) {
@@ -84,7 +88,6 @@ async function renderHealth(container, { signal }) {
   const top = element('header', 'panel-head');
   const status = element('span', 'state');
   state(status, result, result.status);
-  status.setAttribute('role', 'status');
   top.append(element('h2', '', 'Dashboard'), status);
   const metrics = element('dl', 'metrics');
   for (const [label, value] of [
@@ -120,6 +123,7 @@ async function renderHealth(container, { signal }) {
   }
   history.append(heading, table);
   container.replaceChildren(service, history);
+  return healthAnnouncement(result);
 }
 
 function viewLink(view) {
@@ -246,7 +250,7 @@ function start() {
   search();
   const content = byId('content');
   const refresh = byId('refresh');
-  const update = byId('update');
+  const announcement = byId('announcement');
   let active;
   async function render() {
     const view = resolveView(location.hash);
@@ -262,15 +266,15 @@ function start() {
     }
     refresh.setAttribute('aria-disabled', 'true');
     content.setAttribute('aria-busy', 'true');
-    update.textContent = 'Checking…';
+    announcement.textContent = 'Refreshing ' + view.title + '…';
     const container = element('div', 'view');
     content.replaceChildren(container);
     try {
-      await view.render(container, { signal });
-      if (!signal.aborted) update.textContent = 'Manual refresh';
+      const message = await view.render(container, { signal });
+      if (!signal.aborted) announcement.textContent = message || view.title + ' refreshed.';
     } catch {
       if (!signal.aborted) {
-        update.textContent = 'Unavailable';
+        announcement.textContent = view.title + ' unavailable. Refresh to try again.';
         container.replaceChildren(element('p', 'issue', 'Unable to load this view. Refresh to try again.'));
       }
     } finally {

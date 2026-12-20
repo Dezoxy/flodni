@@ -76,6 +76,14 @@ a { text-decoration: none; color: inherit; }
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 .skip {
   position: fixed;
   top: 10px;

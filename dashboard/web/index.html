@@ -34,7 +34,7 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18M3 12h18M3 20h18"/></svg>
       </button>
       <h1><span id="group"></span><span id="title"></span></h1>
-      <span class="update" id="update" role="status"></span>
+      <span class="update" id="update">Manual refresh</span>
       <search>
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
         <input type="search" id="find" aria-label="Find a view" placeholder="Find a view…"
@@ -46,6 +46,7 @@
       </button>
       <span class="viewer" title="Viewer · read-only" aria-label="Viewer, read-only" role="img">V</span>
     </header>
+    <p id="announcement" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></p>
     <main id="content" tabindex="-1">
       <noscript>Enable JavaScript to view service health.</noscript>
     </main>

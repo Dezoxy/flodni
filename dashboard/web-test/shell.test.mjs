@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import {
-  views, resolveView, findViews, themePreference, checkVersion, rememberCheck,
+  views, resolveView, findViews, themePreference, checkVersion, rememberCheck, healthAnnouncement,
 } from '../web/app.mjs';
 
 const sampleViews = [
@@ -85,4 +85,30 @@ test('the shell loads only local assets and works with the restricted CSP', asyn
   assert.match(html, /href="\/style.css"/);
   assert.match(html, /src="\/app.mjs"/);
   assert.doesNotMatch(html, /<style\b|\s(?:style|on\w+)\s*=|https?:\/\/|<script(?![^>]+src=)/i);
+});
+
+test('one live region survives view replacement and stays separate from the toolbar', async () => {
+  const html = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
+  assert.equal(html.match(/role="status"/g)?.length, 1);
+  const region = html.match(/<p id="announcement"[^>]+>/)?.[0] ?? '';
+  assert.match(region, /class="visually-hidden"/);
+  assert.match(region, /role="status"/);
+  assert.match(region, /aria-live="polite"/);
+  assert.match(region, /aria-atomic="true"/);
+  assert.ok(html.indexOf(region) > html.indexOf('</header>'));
+  assert.ok(html.indexOf(region) < html.indexOf('<main'));
+  assert.match(html, /id="update">Manual refresh</);
+});
+
+test('service health announces the result and fixed guidance on failure', async () => {
+  const signal = new AbortController().signal;
+  const online = await checkVersion(signal, async () => Response.json({ version: '2026.12.0' }));
+  assert.equal(healthAnnouncement(online), 'Dashboard online.');
+  for (const status of [401, 403, 503]) {
+    const failure = await checkVersion(signal, async () => new Response('private', { status }));
+    const message = healthAnnouncement(failure);
+    assert.ok(message.includes(failure.status));
+    assert.doesNotMatch(message, /private|online/i);
+    assert.ok(message.length > failure.status.length + 'Dashboard. '.length);
+  }
 });

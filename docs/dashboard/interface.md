@@ -52,6 +52,11 @@ Serve the module through the authenticated asset routes.
 | `icon` | Key in the local `icons` map for a 24 by 24 SVG path. |
 | `render(container, { signal })` | Fill the supplied element. May return a promise. |
 
+Return a short, privacy-safe result string from `render` for the shared
+screen reader status region. Include a reason and a next step for handled
+failures. An empty return announces a generic refresh. The shell reports
+unhandled failures and ignores results from cancelled renders.
+
 The shell gives each render a new container. A refresh or route change
 aborts the previous signal. Pass it to requests, clean up timers and check
 for cancellation before updating shared state. Use DOM text nodes for
