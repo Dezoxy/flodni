@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -76,6 +77,11 @@ func TestDashboardUsenetSessions(t *testing.T) {
 			t.Errorf("unexpected private field %s", k)
 		}
 	}
+	now := time.Now()
+	sampleDashboardActivity(now.Add(-2 * time.Second))
+	if _, ok := dashboardRows(t, 2, true)[0].(map[string]any)["activity"]; ok {
+		t.Fatal("baseline produced Usenet rates")
+	}
 	readSequentialUsenet(t, node, first, 2, 4, 4)
 	readSequentialUsenet(t, node, first, 6, 4, 2)
 	readSequentialUsenet(t, node, first, 8, 4, 0)
@@ -92,8 +98,20 @@ func TestDashboardUsenetSessions(t *testing.T) {
 	if result, errno := node.Read(t.Context(), first, buf, 0); errno != syscall.EIO || result != nil || buf[0] != 0x1a {
 		t.Fatal("expected a discarded partial read")
 	}
+	sampleDashboardActivity(now)
 	rows = dashboardRows(t, 2, true)
 	firstRow := rows[0].(map[string]any)
+	for i, want := range []float64{3, 0} {
+		a, ok := rows[i].(map[string]any)["activity"].(map[string]any)
+		if !ok || a["delivery_bps"] != want || a["average_bps"] != want || a["interval_ms"] != float64(2000) {
+			t.Fatalf("handle %d: unexpected successful delivery %v", i, a)
+		}
+		for _, k := range []string{"buffer_seconds", "ram_bytes", "disk_bytes", "fetch_bytes"} {
+			if v, ok := a[k]; !ok || v != nil {
+				t.Errorf("Usenet activity %s should be null", k)
+			}
+		}
+	}
 	if firstRow["bytes_served"] != float64(6) || firstRow["reads"] != float64(2) || firstRow["failed_reads"] != float64(2) ||
 		firstRow["first_byte_ms"] == nil || firstRow["last_read_offset"] != float64(6) || rows[1].(map[string]any)["reads"] != float64(0) {
 		t.Fatalf("cross-handle or failed-read accounting: %v", rows)
@@ -122,8 +140,13 @@ func TestDashboardUsenetMixedLimit(t *testing.T) {
 		openSequentialUsenet(t, video)
 	}
 	openAheadSession("/private/opaque.mkv", 2000, 0, -1, time.Minute)
+	now := time.Now()
+	sampleDashboardActivity(now.Add(-2 * time.Second))
+	sampleDashboardActivity(now)
 	if total, got := openUsenetSessions(65); total != 70 || len(got) != 65 {
 		t.Fatalf("private overflow count: %d / %d", len(got), total)
+	} else if got[64].activity == nil {
+		t.Fatal("sampling stopped at the dashboard row cap")
 	}
 	rows := dashboardRows(t, 71, true)
 	if len(rows) != 64 || rows[0].(map[string]any)["source"] == "usenet" || rows[63].(map[string]any)["source"] != "usenet" {
@@ -151,6 +174,10 @@ func TestDashboardUsenetStallAndConcurrentRelease(t *testing.T) {
 		if len(rows) != 1 || rows[0].Stalls != 1 || rows[0].StallsAfterSeek != 1 || rows[0].MaxStallMS != 1001 {
 			t.Fatalf("unexpected stall timing: %+v", rows)
 		}
+		if rows[0].activity != nil || len(rows[0].recentStalls) != 1 ||
+			rows[0].recentStalls[0] != (dashboardStall{AgeMS: 1000, DurationMS: 1001, AfterSeek: true}) {
+			t.Fatal("expected one completed seek stall without a rate sample")
+		}
 		finish, _, done = blockSequentialUsenetRead(t, video, h, 10, errors.New("unavailable"), "c@example.invalid")
 		if errno := h.Release(t.Context()); errno != 0 {
 			t.Fatal(errno)
@@ -161,4 +188,68 @@ func TestDashboardUsenetStallAndConcurrentRelease(t *testing.T) {
 			t.Fatal("late completion restored released handle")
 		}
 	})
+}
+
+func TestDashboardUsenetActivityLifecycle(t *testing.T) {
+	setupDashboardPlayback(t)
+	synctest.Test(t, func(t *testing.T) {
+		s := openUsenetSession("same", 128)
+		defer s.release()
+		sampleDashboardActivity(time.Now())
+		time.Sleep(2 * time.Second)
+		s.record(time.Now().Add(-1500*time.Millisecond), 0, 40, false, 0)
+		s.record(time.Now().Add(-1500*time.Millisecond), 40, 100, true, syscall.EIO)
+		sampleDashboardActivity(time.Now())
+		time.Sleep(2 * time.Second)
+		sampleDashboardActivity(time.Now())
+		_, rows := openUsenetSessions(1)
+		if len(rows) != 1 || rows[0].activity == nil || rows[0].activity.DeliveryBps != 0 ||
+			rows[0].activity.AverageBps != 10 || len(rows[0].recentStalls) != 1 || rows[0].recentStalls[0].AfterSeek {
+			t.Fatal("idle average or completed stall attributed incorrectly")
+		}
+		time.Sleep(dashboardActivityFresh + time.Millisecond)
+		_, rows = openUsenetSessions(1)
+		if rows[0].activity != nil || len(rows[0].recentStalls) != 1 {
+			t.Fatal("stale rates must expire independently of stalls")
+		}
+		s.release()
+		replacement := openUsenetSession("same", 128)
+		defer replacement.release()
+		s.record(time.Now().Add(-2*time.Second), 0, 100, true, 0)
+		sampleDashboardActivity(time.Now())
+		_, rows = openUsenetSessions(1)
+		if len(rows) != 1 || rows[0].activity != nil || len(rows[0].recentStalls) != 0 || rows[0].BytesServed != 0 {
+			t.Fatal("released handle restored activity or affected a later open")
+		}
+	})
+}
+
+func TestDashboardUsenetActivityConcurrent(t *testing.T) {
+	setupDashboardPlayback(t)
+	s := openUsenetSession("same", 100)
+	defer s.release()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 100 {
+			s.record(time.Now().Add(-2*time.Second), 0, 1, false, 0)
+		}
+	})
+	wg.Go(func() {
+		for range 100 {
+			sampleDashboardActivity(time.Now())
+		}
+	})
+	wg.Go(func() {
+		for range 100 {
+			other := openUsenetSession("same", 100)
+			openUsenetSessions(1)
+			other.release()
+		}
+	})
+	wg.Wait()
+	row := dashboardRows(t, 1, true)[0].(map[string]any)
+	stalls, ok := row["recent_stalls"].([]any)
+	if row["stalls"] != float64(100) || !ok || len(stalls) != 8 {
+		t.Fatal("concurrent samples lost reads or unbounded stall history")
+	}
 }

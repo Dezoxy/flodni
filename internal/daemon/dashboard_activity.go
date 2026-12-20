@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"math"
 	"sync"
 	"time"
 )
@@ -139,6 +140,15 @@ func sampleDashboardActivity(now time.Time) {
 		}
 		return true
 	})
+	// Each Usenet handle counts only successful FUSE replies. Sample all
+	// live handles, including those outside the current dashboard row cap.
+	_, handles := liveUsenetSessions(math.MaxInt)
+	for _, s := range handles {
+		s.mu.Lock()
+		total := s.view.BytesServed
+		s.mu.Unlock()
+		s.activity.sample(now, total, nil)
+	}
 }
 
 func runDashboardActivity(stop <-chan struct{}) {

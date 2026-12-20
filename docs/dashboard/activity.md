@@ -3,13 +3,16 @@
 Core implements two optional fields on each authenticated
 [playback row](playback-api.md) in `GET /api/dashboard/v1`. Both describe
 the current open file session. Closing the session ends its history.
-Multiple handles can share a row, and scanners can cause reads too.
+Torrent handles can share a row. Each open Usenet handle has separate
+measurements until release, even for the same file. Scanners can cause
+reads on either source.
 
 ## Delivery
 
 Every two seconds Core samples in-memory counters for bytes returned by
-successful FUSE reads. This includes rereads. A discarded read can count
-toward the older `bytes_served` counter without contributing to delivery.
+successful FUSE reads. This includes rereads. A discarded torrent read
+can count toward the older `bytes_served` counter without contributing to
+delivery. Usenet counts only successful replies in both measurements.
 A summary request never starts the sampler or contacts a provider.
 
 Core omits `activity` until it has two measurements. A counter reset or
@@ -32,7 +35,9 @@ to keep zero reserved for intervals with no delivery.
 
 Source totals cover the session through the latest sample. All three are
 null when the source breakdown is unavailable or incomplete. They cannot
-establish how many bytes crossed the network.
+establish how many bytes crossed the network. Usenet rows leave all three
+source totals and `buffer_seconds` null. Core has no per-handle source
+breakdown or measured bytes ahead for Usenet.
 
 Core estimates `buffer_seconds` by dividing the current `ahead_bytes` by
 `average_bps`. It returns null when coverage is unknown or either rate
