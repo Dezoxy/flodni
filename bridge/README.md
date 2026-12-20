@@ -34,8 +34,9 @@ application imports, mounted reads and recovery checks.
 ## Connect the services
 
 Use a private network shared with Flodni and the media applications.
-The bridge listens on HTTP port 8080. Keep it off the public internet.
-Use it for service-to-service traffic only. Keep browser access disabled.
+The download API listens on HTTP port 8080. Keep it off the public
+internet and restrict it to service clients. For browser access, use the
+separate [read-only status page](#read-only-status-page).
 It needs no FUSE device, privileged container or news credentials.
 Run with a read-only root filesystem, all Linux capabilities dropped
 and `no-new-privileges` enabled. Set container memory and process
@@ -99,6 +100,7 @@ example file or request log.
 | `sonarr-key`, `radarr-key` | Respective application API keys for torrent grab history and metadata. |
 | `flodni-token` | Dedicated Flodni bearer token. Required for Usenet. |
 | `cloud-bridge-usenet-key` | Separate 32-character hexadecimal API key for the optional SAB listener. |
+| `bridge-ui-password` | Dedicated password for the optional status page. Use a unique printable password on one line. |
 
 ### Environment
 
@@ -107,6 +109,8 @@ example file or request log.
 | `FLODNI_URL`, `GOSTORM_URL` | `http://flodni:9080` and `http://flodni:8090` |
 | `SONARR_URL`, `RADARR_URL` | `http://sonarr:8989` and `http://radarr:7878` |
 | `PORT` | `8080` |
+| `BRIDGE_UI_PORT` | Unset disables the status listener. Set a decimal port from 1 through 65535 distinct from `PORT`. |
+| `BRIDGE_UI_BIND` | `127.0.0.1` by default. Accepts loopback, private IPv4 addresses or an explicit `0.0.0.0` for an isolated container network. |
 | `STATE_DIR`, `KEY_DIR` | `/state` and `/run/secrets` |
 | `FLODNI_TOKEN_FILE` | `/run/secrets/flodni-token`, independent of `KEY_DIR` |
 | `LINK_ROOT`, `CLOUD_ROOT` | `/media/cloud-downloads` and `/cloud/virtual`. Set the same values in the importer's environment if you override them. |
@@ -215,6 +219,41 @@ original title and an alternate title list. It skips uncertain evidence
 such as numeric titles, common sequel markers and unrecognized scripts.
 Missing aliases can still cause false warnings. Check the grab in Radarr
 to confirm a mismatch.
+
+## Read-only status page
+
+The optional page shows current job counts by application, protocol and
+stage. Paused Usenet jobs show a fixed hold reason when available.
+**Staged** means Bridge prepared links. **Library import** remains
+**Unknown** in this version. The page makes no requests to Sonarr, Radarr
+or Flodni. It shows neither job names nor identifiers. Removed jobs leave
+the counts, and each journal is sampled separately. Use **Refresh** for
+a new snapshot.
+
+1. Mount a dedicated password at `KEY_DIR/bridge-ui-password`. Use a
+   unique random value. Bridge refuses an empty password, the download
+   password or the active SAB key. Leave `BRIDGE_UI_PORT` unset to keep
+   the page disabled. No template or additional secret is then required.
+2. Set `BRIDGE_UI_PORT` to a separate port, for example `8081`. The
+   default loopback bind suits a proxy in the same network namespace.
+   For a separate proxy container, bind explicitly to Bridge's private
+   address on the proxy network. Use `BRIDGE_UI_BIND=0.0.0.0` only if all
+   container interfaces are isolated from untrusted clients. Do not
+   publish the port. Restrict access to the trusted proxy.
+3. Serve a dedicated HTTPS origin through that proxy. Forward only
+   `GET /` without a query and pass the `Authorization` header unchanged
+   to the status port. Keep the download API on its private listener.
+   Disable proxy caching and credential logging. Configure request time
+   limits and login rate limits there. HTTP Basic credentials travel in
+   cleartext between proxy and Bridge, so keep that hop private.
+4. Sign in as `viewer` with the dedicated password. The page sets no
+   cookie and offers no management actions. Browsers can remember Basic
+   credentials. Close the private browser session after use.
+
+An invalid enabled configuration or a failed status bind stops startup.
+The page handles one request at a time with a five-second socket timeout.
+If either journal lock is busy, the page can return HTTP 503. Refresh
+later. The API continues serving on its own listener.
 
 ## Operate and recover
 
