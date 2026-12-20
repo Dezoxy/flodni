@@ -5,6 +5,7 @@ export const view = {
 const count = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
 const number = n => n === null ? '—' : n.toLocaleString();
 const lastFreshSecond = 45;
+const rateBand = rate => rate ? Math.min(5, Math.max(1, Math.floor(Math.log10(rate)) - 2)) : 0;
 
 // Both views validate independently to keep each route's asset requests local.
 function safeText(value, limit) {
@@ -38,11 +39,47 @@ export function snapshot(core) {
     news.ready === true ? 'Ready' : 'Not ready');
   return {
     age, stale, rate, usenet, players: playerLabels(core),
-    speed: rate ? Math.min(5, Math.max(1, Math.floor(Math.log10(rate)) - 2)) : 0,
+    speed: rateBand(rate),
     active: count(swarm?.active), peers: count(swarm?.peers), seeders: count(swarm?.seeders),
     sessions: count(core?.open_sessions), entries: count(memory?.entries),
     used: count(memory?.used_bytes), activeBytes: count(memory?.active_bytes),
     budget: count(memory?.budget_bytes), limit: count(news?.connections),
+    sample: trafficSample(core), requestedAt: Date.now(),
+  };
+}
+
+const rateFields = {
+  torrent: 'torrent_bps', usenet: 'usenet_bps', delivery: 'delivery_bps',
+  torrentDelivery: 'torrent_delivery_bps', usenetDelivery: 'usenet_delivery_bps',
+  ram: 'ram_bps', disk: 'disk_bps', fetch: 'fetch_bps',
+};
+
+function trafficSample(core) {
+  const t = core?.traffic;
+  return {
+    legacy: t === undefined && core?.io === undefined,
+    enabled: core?.usenet?.enabled !== false,
+    age: count(t?.age_ms), interval: count(t?.interval_ms),
+    rates: Object.fromEntries(Object.entries(rateFields).map(([key, field]) => [key, count(t?.[field])])),
+    sockets: count(core?.io?.connected_sockets), transfers: count(core?.io?.active_transfers),
+  };
+}
+
+// A traffic gap must not silently switch to a different measurement.
+// Legacy Core can still supply an independently aged swarm rate.
+export function liveFlow(data, elapsed = Math.max(0, Date.now() - data.requestedAt), seenTraffic = false) {
+  const s = data.sample;
+  const age = (s.age ?? 0) + elapsed;
+  const legacy = s.legacy && !seenTraffic;
+  const stale = !s.legacy && age > 6000;
+  const fresh = !stale && s.age !== null && s.interval > 0 && s.interval <= 6000;
+  const rates = Object.fromEntries(Object.keys(rateFields).map(key => [key, fresh ? s.rates[key] : null]));
+  if (legacy) rates.torrent = data.rate;
+  return {
+    rates, state: legacy ? 'legacy' : stale ? 'stale' : fresh ? 'fresh' : 'unavailable',
+    expires: s.legacy || stale ? null : 6001 - age,
+    sockets: stale ? null : s.sockets, transfers: stale ? null : s.transfers,
+    news: Boolean(data.usenet || (s.enabled && (fresh || s.sockets !== null || s.transfers !== null))),
   };
 }
 
@@ -51,7 +88,10 @@ export function formatRate(bytes) {
   const bits = bytes * 8;
   if (bits < 1000) return bits + ' bps';
   if (bits < 1000000) return (bits / 1000).toFixed(1) + ' kbps';
-  return (bits / 1000000).toFixed(1) + ' Mbps';
+  if (bits < 1e9) return (bits / 1e6).toFixed(1) + ' Mbps';
+  if (bits < 1e12) return (bits / 1e9).toFixed(1) + ' Gbps';
+  if (bits < 1e15) return (bits / 1e12).toFixed(1) + ' Tbps';
+  return (bits / 1e15).toFixed(1) + ' Pbps';
 }
 
 function size(bytes) {
@@ -64,14 +104,15 @@ function size(bytes) {
 // Stable, bounded marks encode the total only. No per-peer samples are available.
 export function peerPaths(peers) {
   return Array.from({ length: Math.min(peers, 64) }, (_, i) => {
-    const x = 145 + (i * 73 + 31) % 167;
-    const y = 130 + (i * 467 + 91) % 760;
-    return { x, y, d: 'M' + x + ' ' + y + ' C300 ' + y + ' 277 320 390 320' };
+    const x = 136 + (i * 73 + 31) % 110;
+    const y = 170 + (i * 467 + 91) % 330;
+    return { x, y, d: 'M' + x + ' ' + y + ' C260 ' + y + ' 255 340 300 340' };
   });
 }
 
 async function readCore(signal, request) {
   try {
+    const requestedAt = Date.now();
     const response = await request('/api/core', {
       mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
@@ -81,7 +122,7 @@ async function readCore(signal, request) {
     const core = await response.json();
     const data = snapshot(core);
     if ([data.used, data.activeBytes, data.budget, data.entries, data.sessions].every(n => n !== null)) {
-      return data;
+      return { ...data, requestedAt };
     }
   } catch (error) {
     if (error.name !== 'SyntaxError') return { ...snapshot(), error: 'Core unavailable. Check the connection.' };
@@ -146,10 +187,24 @@ function svg(tag, attrs) {
 const stages = [
   ['peers', 'Peers', 'M4 8a3 3 0 1 0 6 0 3 3 0 1 0-6 0M2 19v-2a5 5 0 0 1 10 0v2M14 5a3 3 0 0 1 0 6M16 13q5 0 5 6'],
   ['engine', 'Torrent engine', 'M12 2v13m-5-5 5 5 5-5M3 15v5h18v-5'],
+  ['nntp', 'NNTP', 'M4 3h16v7H4zM4 14h16v7H4zM8 6h1M8 17h1'],
   ['usenet', 'Usenet', 'M5 4v9a7 7 0 1 0 14 0V4'],
   ['cache', 'RAM cache', 'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5'],
+  ['disk', 'Warmup disk', 'M3 16l3-12h12l3 12v4H3zM3 14h18M7 17h1M12 17h1'],
   ['fuse', 'FUSE', 'M3 6h7l2 3h9v10H3z'],
   ['readers', 'Readers', 'M2 4h20v13H2zM12 17v4M7 21h10'],
+];
+
+// Keep each path mounted for the lifetime of the view. A poll changes
+// only its speed band. Branches feeding the caches have no rate of their own.
+const wires = [
+  ['torrent', 'M80 340H300'],
+  ['usenet', 'M80 810H300'],
+  ['ram', 'M520 190C650 190 610 360 740 360'],
+  ['disk', 'M520 540C650 540 610 360 740 360'],
+  ['fetch', 'M300 340C450 340 550 360 740 360'],
+  ['usenetDelivery', 'M300 810H530C740 810 625 360 740 360'],
+  ['delivery', 'M740 360H920'],
 ];
 
 function routes() {
@@ -158,18 +213,26 @@ function routes() {
   });
   const group = svg('g', {});
   const fan = svg('g', { class: 'net-fan' });
-  const inlet = 'M80 320H390';
-  const news = svg('path', { class: 'net-route', d: 'M390 790C550 790 610 560 750 560' });
-  group.append(
-    svg('path', { class: 'net-guides', d: 'M390 65V940M590 65V940M750 65V940M910 65V940' }),
-    fan, news,
-    svg('path', { class: 'net-route', d: 'M390 320C490 320 490 560 590 560H750C835 560 825 320 910 320' }),
-    svg('path', { class: 'net-inlet', d: inlet }),
-    svg('path', { class: 'net-flow', d: inlet }),
-  );
+  group.append(fan, svg('path', { class: 'net-route', d:
+    'M300 340C410 340 410 190 520 190M300 340C410 340 410 540 520 540' }));
+  const edges = wires.map(([key, d]) => {
+    const edge = svg('g', { class: 'net-edge', 'data-route': key });
+    edge.append(svg('path', { class: 'net-track', d }), svg('path', { class: 'net-flow', d }));
+    group.append(edge);
+    return { key, edge };
+  });
   drawing.append(group);
-  return { drawing, update(data) {
-    news.setAttribute('visibility', data.usenet ? 'visible' : 'hidden');
+  let previous;
+  return { drawing, update(data, flow) {
+    for (const { key, edge } of edges) {
+      const rate = flow.rates[key];
+      const hidden = key.startsWith('usenet') && !flow.news;
+      edge.setAttribute('visibility', hidden ? 'hidden' : 'visible');
+      const band = hidden || rate === null ? 'unknown' : String(rateBand(rate));
+      if (edge.dataset.speed !== band) edge.dataset.speed = band;
+    }
+    if (previous === data.peers) return;
+    previous = data.peers;
     const paths = peerPaths(data.peers);
     fan.replaceChildren(...paths.map(p => svg('path', { d: p.d })),
       ...paths.map(p => svg('path', { class: 'net-point', d: 'M' + p.x + ' ' + p.y + 'h.1' })));
@@ -189,19 +252,45 @@ function stage([key, name, path]) {
   return { key, name, button, value };
 }
 
-function readings(data) {
+function readings(data, flow) {
+  const r = flow.rates;
   return {
-    peers: [number(data.peers), 'Connected peers across open torrents. Seeders: ' + number(data.seeders) + '.'],
-    engine: [formatRate(data.rate), data.rate === null ?
-      'Waiting for a fresh swarm sample. The intake line is paused.' :
-      'Combined torrent download rate. Core samples the swarm every 15 seconds.'],
-    cache: [size(data.used), 'Active: ' + size(data.activeBytes) + ' · Budget: ' + size(data.budget) +
-      ' · Entries: ' + number(data.entries) + '. Memory use describes occupancy.'],
-    fuse: ['File system', 'FUSE exposes media files to readers. This route has no throughput measurement.'],
+    peers: [number(data.peers), 'Connected peers across open torrents. Seeders · ' + number(data.seeders)],
+    engine: [formatRate(r.torrent), flow.state === 'legacy' ?
+      'Useful torrent download rate from the swarm sample. Separate delivery measurements are unavailable.' :
+      'Useful torrent payload before piece verification. Engine fetches can also use cached data.'],
+    cache: [flow.state === 'legacy' ? size(data.used) : formatRate(r.ram),
+      'Torrent reads served from RAM. Used · ' + size(data.used) +
+      ' · Active · ' + size(data.activeBytes) + ' · Budget · ' + size(data.budget) +
+      ' · Entries · ' + number(data.entries)],
+    disk: [formatRate(r.disk), 'Torrent reads served from warmup head and tail windows.'],
+    fuse: [formatRate(r.delivery), 'Successful FUSE replies to all readers, including scans and rereads.'],
     readers: [number(data.sessions) + ' open', 'Open file sessions can include probes and idle readers.'],
-    usenet: [data.usenet, 'Configured connection limit: ' + number(data.limit) +
-      '. Readiness is independent of torrent intake. Usenet throughput is unavailable.'],
+    nntp: [number(flow.sockets) + ' sockets', 'Connected sockets include idle connections. Active transfers include connection setup.'],
+    usenet: [flow.state === 'legacy' ? data.usenet : formatRate(r.usenet),
+      'Verified article payload across all lanes. Local status · ' + (data.usenet ?? 'Unknown')],
   };
+}
+
+function flowMetrics() {
+  const list = el('dl', 'net-metrics');
+  const metrics = [
+    ['Torrent delivery', f => formatRate(f.rates.torrentDelivery)],
+    ['Engine fetch', f => formatRate(f.rates.fetch)],
+    ['Usenet delivery', f => formatRate(f.rates.usenetDelivery), true],
+    ['Active transfers', f => number(f.transfers), true],
+    ['Connection limit', (_, d) => number(d.limit), true],
+  ].map(([label, value, newsOnly]) => {
+    const item = el('div');
+    const reading = el('dd');
+    item.append(el('dt', '', label), reading);
+    list.append(item);
+    return (flow, data) => {
+      item.hidden = Boolean(newsOnly && !flow.news);
+      reading.textContent = value(flow, data);
+    };
+  });
+  return { list, update: (flow, data) => metrics.forEach(set => set(flow, data)) };
 }
 
 function render(container, { signal }) {
@@ -215,6 +304,8 @@ function render(container, { signal }) {
   const { drawing, update } = routes();
   const nodes = stages.map(stage);
   graph.append(drawing, ...nodes.map(node => node.button));
+  const metrics = flowMetrics();
+  const freshness = el('span', 'net-freshness');
   const legend = el('div', 'net-legend');
   const motion = el('button', 'net-motion', 'Pause motion');
   motion.type = 'button';
@@ -223,13 +314,13 @@ function render(container, { signal }) {
     motion.textContent = paused ? 'Resume motion' : 'Pause motion';
   };
   legend.append(el('span', 'net-density', 'Peers · up to 64 dots'),
-    el('span', 'net-measured', 'Measured intake'), el('span', 'net-logical', 'Logical route'), motion);
+    el('span', 'net-measured', 'Measured rate'), el('span', 'net-logical', 'Logical route'), freshness, motion);
   const details = el('div', 'net-details');
   details.id = 'net-details';
   const name = el('h2');
   const explanation = el('p', 'muted');
   details.append(name, explanation);
-  panel.append(heading, graph, legend, details);
+  panel.append(heading, graph, legend, metrics.list, details);
   container.replaceChildren(panel);
 
   let selected = 'engine';
@@ -245,25 +336,36 @@ function render(container, { signal }) {
   }
   for (const node of nodes) node.button.onclick = () => select(node.key);
 
+  let expiry, seenTraffic = false;
+  signal.addEventListener('abort', () => clearTimeout(expiry), { once: true });
   function display(data) {
-    panel.dataset.speed = data.speed;
+    clearTimeout(expiry);
+    if (!data.sample.legacy) seenTraffic = true;
+    const flow = liveFlow(data, undefined, seenTraffic);
+    if (flow.expires !== null) expiry = setTimeout(() => display(data), flow.expires);
+    freshness.textContent = flow.state === 'fresh' ? 'Traffic · ' + data.sample.interval + ' ms sample' :
+      flow.state === 'stale' ? 'Traffic stale' : flow.state === 'legacy' && data.rate !== null ?
+        'Swarm rate only' : 'Traffic unavailable';
+    freshness.classList.toggle('net-warning', flow.state === 'stale');
+    motion.hidden = !wires.some(([key]) => (flow.news || !key.startsWith('usenet')) && flow.rates[key] > 0);
+    metrics.update(flow, data);
     const status = data.checking ? 'Checking Core…' : data.error || (data.stale ? 'Swarm stale' :
-      data.rate === null ? 'Swarm unavailable' : '↓ ' + formatRate(data.rate));
+      data.rate === null ? 'Swarm unavailable' : flow.state === 'legacy' ? 'Swarm ↓ ' + formatRate(data.rate) : 'Swarm');
     summary.textContent = data.rate === null ? status : [
       status, 'Torrents ' + number(data.active), 'Peers ' + number(data.peers),
       'Seeders ' + number(data.seeders),
     ].join(' · ');
     summary.classList.toggle('net-warning', Boolean(data.error || data.stale));
-    values = readings(data);
+    values = readings(data, flow);
     players = data.players;
     for (const node of nodes) {
-      node.button.hidden = node.key === 'usenet' && !data.usenet;
+      node.button.hidden = ['nntp', 'usenet'].includes(node.key) && !flow.news;
       node.value.textContent = values[node.key][0];
       node.button.setAttribute('aria-description', values[node.key][1]);
     }
-    if (!data.usenet && selected === 'usenet') selected = 'engine';
+    if (!flow.news && ['nntp', 'usenet'].includes(selected)) selected = 'engine';
     select(selected);
-    update(data);
+    update(data, flow);
     return 'Live network. ' + status;
   }
   display({ ...snapshot(), checking: true });
