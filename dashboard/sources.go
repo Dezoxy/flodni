@@ -17,7 +17,10 @@ import (
 	"time"
 )
 
-const maxSourceBody = 256 << 10
+const (
+	maxSourceBody     = 256 << 10
+	sourceConcurrency = 4
+)
 
 var (
 	dnsLabel  = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -102,12 +105,18 @@ func registerSources(mux *http.ServeMux, password string) error {
 		secrets = append(secrets, token)
 		s := &source{
 			endpoint: origin + "/api/dashboard/v1", token: token, bridge: name == "BRIDGE",
-			slots: make(chan struct{}, 4),
+			slots: make(chan struct{}, sourceConcurrency),
 			client: &http.Client{
 				Timeout:       5 * time.Second,
 				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 				Transport: &http.Transport{
-					DisableCompression: true, DisableKeepAlives: true, MaxResponseHeaderBytes: 16 << 10,
+					// A dial can outlive the request that started it.
+					DialContext:            (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+					TLSHandshakeTimeout:    2 * time.Second,
+					MaxConnsPerHost:        sourceConcurrency,
+					DisableCompression:     true,
+					DisableKeepAlives:      true,
+					MaxResponseHeaderBytes: 16 << 10,
 				},
 			},
 		}

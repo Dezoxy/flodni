@@ -69,8 +69,10 @@ Dashboard after rotation. Startup makes no source requests.
 Each authenticated source request issues a new bearer-authenticated
 `GET /api/dashboard/v1` to its configured origin. No browser headers,
 environment proxies, redirects or compressed responses are used. Each
-source allows four concurrent requests with a five-second timeout, 16 KiB
-of response headers and a 256 KiB body. Unconfigured routes return `404`.
+source allows four concurrent requests and four connections to its host.
+Each request has a five-second timeout, including separate two-second
+limits on dialing and the TLS handshake. Responses are limited to 16 KiB
+of headers and a 256 KiB body. Unconfigured routes return `404`.
 Busy, incompatible or unavailable sources return a fixed `502` response.
 Check that the configured source supports the endpoint and accepts its
 token. The other source remains available independently.

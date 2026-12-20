@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -307,6 +309,14 @@ func TestCoreSessions(t *testing.T) {
 			t.Errorf("unexpected sessions projection, valid=%v", tc.valid)
 		}
 	}
+	for _, title := range []string{"Film prefixdeadbeefsuffix", "Episode [test]"} {
+		row := strings.Replace(session, "Test S01E02", title, 1)
+		body := strings.Replace(coreJSON, `"open_sessions":0`, `"open_sessions":1,"sessions_visible":true,"sessions":[`+row+`]`, 1)
+		got, ok := project([]byte(body), false, nil)
+		if !ok || !strings.Contains(string(got), `"title":"Hidden title"`) {
+			t.Error("unsafe Core session title was not hidden")
+		}
+	}
 	out, ok := project([]byte(coreJSON), false, nil)
 	if !ok || strings.Contains(string(out), `"sessions":`) {
 		t.Error("absent sessions should stay absent")
@@ -372,6 +382,71 @@ func TestBridgeJobOutcomes(t *testing.T) {
 		job := map[string]string{"app": "radarr", "protocol": tc.protocol, "stage": tc.stage, "outcome": tc.outcome, "reason": tc.reason, "detail": tc.detail}
 		if validJob(job) != tc.ok {
 			t.Errorf("unexpected result for %q and %q", tc.stage, tc.reason)
+		}
+	}
+}
+
+func TestStalledTLSSocketClosesAfterViewerCancels(t *testing.T) {
+	resetSources(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	deadline := time.Now().Add(4 * time.Second)
+	if err := listener.(*net.TCPListener).SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	configure(t, "CORE", "https://"+listener.Addr().String(), "fl_"+strings.Repeat("a", 43))
+	mux := routes()
+	if err := registerSources(mux, sample); err != nil {
+		t.Fatal(err)
+	}
+	handler, _ := mux.Handler(httptest.NewRequest("GET", "/api/core", nil))
+	transport := handler.(*source).client.Transport.(*http.Transport)
+	if transport.DialContext == nil || transport.MaxConnsPerHost != 4 ||
+		transport.TLSHandshakeTimeout <= 0 || transport.TLSHandshakeTimeout > 3*time.Second {
+		t.Error("transport must bound dial, handshake and connection count")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan int, 1)
+	go func() { done <- viewer(ctx, newServer(sample, mux), "/api/core").Code }()
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	// Consume the first byte of ClientHello, then leave the handshake stalled.
+	if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case code := <-done:
+		if code != 502 {
+			t.Fatalf("status %d", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not release viewer")
+	}
+	if _, err := io.Copy(io.Discard, conn); err != nil {
+		t.Fatalf("waiting for transport to close the stalled TLS socket: %v", err)
+	}
+}
+
+func TestCorePlaybackTitles(t *testing.T) {
+	for _, title := range []string{"L’été S01E05", "Director's cut", "Film (2026)"} {
+		if safeTitle(title, nil) != title {
+			t.Errorf("valid title hidden: %q", title)
+		}
+	}
+	for _, marker := range []string{"Passkey", "secret", "API key", "api-key", "TMDB", "IMDb", "TVDB", "tt1234567", "10-12-34-56"} {
+		if safeTitle("Film "+marker, nil) != "Hidden title" {
+			t.Errorf("private marker accepted: %q", marker)
 		}
 	}
 }

@@ -12,8 +12,13 @@ import (
 var (
 	releaseVersion = regexp.MustCompile(`^[0-9]{4}\.(?:[1-9]|1[0-2])\.[0-9]{1,10}$`)
 	devBuild       = regexp.MustCompile(`^dev-[a-f0-9]{40}$`)
-	titleChars     = regexp.MustCompile(`^[\pL\pN ()+\[\]'-]+$`)
-	privateTitle   = regexp.MustCompile(`(?i)[a-z0-9]{24}|[a-f0-9]{16}|\b[a-f0-9]{8,}\b|\d{9}|\b\d{1,3}(?: +\d{1,3}){3}\b|\b(?:https?|udp|magnet|tracker|announce|password|token|apikey|bearer)\b`)
+	titleChars     = regexp.MustCompile(`^[\pL\pN ()+\[\]'’-]+$`)
+	privateTitle   = regexp.MustCompile(
+		`(?i)[a-z0-9]{24}|[a-f0-9]{16}|\b[a-f0-9]{8,}\b|\d{9}|\d{1,3}(?:[ -]+\d{1,3}){3}|` +
+			`\b(?:https?|udp|magnet|tracker|announce|password|passkey|secret|token|api[ -]*key|bearer|` +
+			`tmdb|imdb|tvdb|tt[0-9]{7,})\b`)
+	// Core disallows even embedded hash fragments. Bridge permits multi-episode tags.
+	privateSession = regexp.MustCompile(`[^\pL0-9 ()+'’-]|(?i)[a-f0-9]{8}`)
 )
 
 func safeTitle(title string, secrets []string) string {
@@ -132,6 +137,9 @@ func coreFields(in fields, out output, secrets []string) bool {
 		title, hasTitle := read[string](row["title"])
 		source, _ := read[string](row["source"])
 		confirmed, hasConfirmed := read[bool](row["confirmed"])
+		if privateSession.MatchString(title) {
+			title = "Hidden title"
+		}
 		data := output{"title": safeTitle(title, secrets), "source": source, "confirmed": confirmed}
 		if !hasTitle || !hasConfirmed || !oneOf(source, "torrent", "usenet", "unknown") ||
 			!row.counts(data, "size_bytes bytes_served reads failed_reads stalls stalls_after_seek max_stall_ms session_age_seconds", false) ||
