@@ -41,11 +41,15 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	mux := routes()
+	if err := registerSources(mux, password); err != nil {
+		return err
+	}
 	listener, err := net.Listen("tcp", address())
 	if err != nil {
 		return errors.New("cannot bind DASHBOARD_LISTEN")
 	}
-	return serve(ctx, listener, newServer(password, routes()))
+	return serve(ctx, listener, newServer(password, mux))
 }
 
 func address() string {

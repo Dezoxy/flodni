@@ -29,6 +29,7 @@ func TestVersionWithoutConfiguration(t *testing.T) {
 }
 
 func TestStartup(t *testing.T) {
+	resetSources(t)
 	t.Setenv("DASHBOARD_LISTEN", "")
 	if address() != "127.0.0.1:8091" {
 		t.Error("expected default loopback address")
