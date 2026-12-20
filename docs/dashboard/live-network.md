@@ -12,20 +12,28 @@ measurements. The graph is read-only. Source tests use synthetic samples.
   up to 64 dots. The count above the graph remains exact. Positions convey
   no identity, location or individual speed. A dash means unknown, including
   when any seeder count is missing.
-- **Torrent engine** shows useful download bytes per second converted to
-  decimal bits per second. Only the aggregate intake line moves. Five speed
-  bands indicate increasing rates. The number gives the measured rate.
-- **RAM cache** shows read-ahead memory in binary units. Select it for the
-  active bytes, budget and entry count.
-- **FUSE** and **Readers** show the logical file path and open session
-  count. Sessions can include probes and idle readers. Dashed links show
-  possible routes and convey no traffic measurement.
-  Selecting **Readers** also shows distinct [player labels](playback.md)
-  when a compatible Core has them enabled. Only visible, confirmed torrent
-  sessions contribute. Shared or missing labels prevent a device count.
-- **Usenet** appears only when the optional data says it is enabled. Its
-  branch shows readiness and the configured connection limit. No Usenet
-  rate or active connection count is available here.
+- **Torrent engine** and **Usenet** show incoming payload in decimal
+  bits per second. Core counts useful torrent bytes before verification
+  and verified Usenet article payloads. Download and delivery can differ.
+- **RAM cache** and **Warmup disk** show torrent bytes delivered through
+  read-ahead and warmup windows. Select RAM for occupancy, budget and
+  entry count. **Engine fetch** can include data cached by the engine.
+- **FUSE** shows the combined rate of successful replies. The row below
+  the graph separates torrent and Usenet delivery. Scans and rereads count.
+  No rate is inferred from memory use, open sessions or download speed.
+- **NNTP** shows connected sockets, including idle connections. **Active
+  transfers** counts outstanding article requests, including connection
+  setup. **Connection limit** is the configured maximum. The branch is
+  hidden when Core reports Usenet disabled.
+- **Readers** counts open sessions, including probes and idle readers.
+  Selecting it shows distinct [player labels](playback.md) from visible,
+  confirmed torrent sessions when enabled. Shared or missing labels
+  prevent a device count.
+
+Blue lines represent positive measurements. Five speed bands indicate
+increasing rates. A solid grey line means zero. Dashed lines represent
+logical connections without a measured rate, including paths into the
+caches. A dash in a value means unavailable.
 
 Select a stage with a pointer or focus it with Tab and press Enter or
 Space to read its details. **Pause motion** stops animation while checks
@@ -46,7 +54,18 @@ failed request clears all measurements. The next successful check
 restores them. Raw responses and exception messages never appear in
 the graph.
 
+The swarm expiry rule applies only to motion based on the swarm rate.
+The [Core](core.md) traffic sample expires after six seconds, including
+request time. When it expires, the view marks traffic stale, stops the
+affected routes and clears the socket and transfer counts. A gap can
+leave fresh connection counts without rates. An older Core supplying
+only the swarm rate can still animate torrent intake. Its RAM figure
+shows occupancy and its Usenet figure shows local readiness. Once the
+view has received traffic telemetry, it keeps gaps visible.
+
 From the repository root, run
-`node --test dashboard/web-test/live-network.test.mjs`.
+`node --test dashboard/web-test/live-network*.test.mjs`.
 The [tests](../../dashboard/web-test/live-network.test.mjs) exercise rate
 conversion, freshness, cancellation, recovery and the optional branch.
+[Traffic tests](../../dashboard/web-test/live-network-traffic.test.mjs)
+cover independent routes, gaps, legacy data and delayed responses.

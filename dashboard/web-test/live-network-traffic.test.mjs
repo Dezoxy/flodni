@@ -1,0 +1,88 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { snapshot, liveFlow, watchNetwork } from '../web/live-network.mjs';
+
+const traffic = {
+  age_ms: 100, interval_ms: 2000, torrent_bps: 0, usenet_bps: 41,
+  delivery_bps: 42, torrent_delivery_bps: 12, usenet_delivery_bps: 30,
+  ram_bps: 5, disk_bps: 7, fetch_bps: 0, history: [['private']],
+};
+const io = { connected_sockets: 5, active_transfers: 0, private: 'private' };
+const legacy = {
+  swarm: { rate_bps: 1024, age_seconds: 4, peers: 8 },
+  open_sessions: 2, memory: { used_bytes: 4096, active_bytes: 256, budget_bytes: 8192, entries: 4 },
+  usenet: { enabled: true, ready: true, connections: 8 },
+};
+const core = { ...legacy, traffic, io };
+
+test('individual paths use only their own measured bytes and preserve real zeros', () => {
+  const data = snapshot(core);
+  const flow = liveFlow(data, 0);
+  assert.deepEqual(flow.rates, {
+    torrent: 0, usenet: 41, delivery: 42, torrentDelivery: 12, usenetDelivery: 30,
+    ram: 5, disk: 7, fetch: 0,
+  });
+  assert.equal(flow.sockets, 5);
+  assert.equal(flow.transfers, 0);
+  assert.equal(data.limit, 8);
+  assert.doesNotMatch(JSON.stringify(data), /private/);
+  const noSwarm = liveFlow(snapshot({ ...core, swarm: null }), 0);
+  assert.deepEqual(noSwarm.rates, flow.rates);
+});
+
+test('legacy swarm fallback never credits FUSE, cache occupancy, sockets or a configured limit', () => {
+  const flow = liveFlow(snapshot(legacy), 0);
+  assert.equal(flow.state, 'legacy');
+  assert.equal(flow.rates.torrent, 1024);
+  for (const key of ['ram', 'disk', 'fetch', 'usenet', 'delivery']) assert.equal(flow.rates[key], null);
+  assert.equal(flow.sockets, null);
+  assert.equal(flow.transfers, null);
+  const missing = liveFlow(snapshot(legacy), 0, true);
+  assert.equal(missing.state, 'unavailable');
+  assert.equal(missing.rates.torrent, null);
+  const gap = liveFlow(snapshot({ ...legacy, io }), 0);
+  assert.equal(gap.state, 'unavailable');
+  assert.equal(gap.rates.torrent, null);
+  assert.equal(gap.sockets, 5);
+});
+
+test('traffic and socket freshness expire independently of swarm refresh', () => {
+  const data = snapshot(core);
+  assert.equal(liveFlow(data, 5900).state, 'fresh');
+  const stale = liveFlow(data, 5901);
+  assert.equal(stale.state, 'stale');
+  assert.ok(Object.values(stale.rates).every(n => n === null));
+  assert.equal(stale.sockets, null);
+  assert.equal(stale.transfers, null);
+  assert.equal(liveFlow(snapshot({ ...legacy, io }), 6001).sockets, null);
+  assert.equal(liveFlow(snapshot({ ...core, traffic: { ...traffic, age_ms: 6001 } }), 0).state, 'stale');
+});
+
+test('malformed telemetry and unrecognized fields cannot add animated routes or text', () => {
+  for (const value of [-1, 0.1, 'private', NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    const data = snapshot({ ...core, io: { connected_sockets: value, active_transfers: value },
+      traffic: { ...traffic, fetch_bps: value } });
+    const flow = liveFlow(data, 0);
+    assert.equal(flow.rates.fetch, null);
+    assert.equal(flow.sockets, null);
+    assert.equal(flow.transfers, null);
+    assert.doesNotMatch(JSON.stringify(data), /private/);
+  }
+  for (const patch of [{ interval_ms: 0 }, { interval_ms: 6001 }, { age_ms: -1 }, { age_ms: null }]) {
+    const flow = liveFlow(snapshot({ ...core, traffic: { ...traffic, ...patch } }), 0);
+    assert.equal(flow.state, 'unavailable');
+    assert.ok(Object.values(flow.rates).every(n => n === null));
+  }
+});
+
+test('a delayed response spends its freshness budget in transit', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  let result;
+  await watchNetwork(controller.signal, data => { result = data; }, new EventTarget(), async () => {
+    t.mock.timers.tick(5901);
+    return Response.json(core);
+  });
+  assert.equal(liveFlow(result).state, 'stale');
+});
