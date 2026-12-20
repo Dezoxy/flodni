@@ -10,13 +10,15 @@ Use a dedicated [`read` token](../../README.md#scoped-tokens-auth_tokens_file)
 on the Dashboard server. Send it as a bearer token over a private connection.
 The scope also allows other Core reads, including individual sessions and
 library data. Keep the token and the Core control port out of the browser.
-The viewer login is separate. Core's existing authentication settings apply
-to the new route, including unauthenticated access if Core auth is off.
+The viewer login is separate. Core's authentication settings apply to the
+summary. If Core authentication is off, anyone who can reach the control
+port can read the aggregate data.
 
 ## Response
 
-This synthetic example shows an open control port with two open torrents
-and one session. Only the aggregate count is visible without authentication.
+This synthetic excerpt omits the optional storage fields. It shows an
+open control port with two open torrents and one session. Without Core
+authentication, readers see the session count but no individual rows.
 
 ```json
 {
@@ -56,11 +58,35 @@ and one session. Only the aggregate count is visible without authentication.
   payload. `active_bytes` counts payload bytes in chunks accessed within
   the last 120 seconds. `budget_bytes` is the effective cache limit and
   `entries` counts chunks.
-- `open_sessions` counts open entries in the session registry. It does not
-  indicate how many players have confirmed playback.
+- [Storage summaries](storage-api.md) cover disk cache and warmup in
+  `cache` and local catalog and window state in `usenet`. Core omits
+  `cache` when the allocation guard is busy and `usenet` when the catalog
+  is busy. An absent section means unavailable. Whole-volume usage and
+  current provider health remain unknown.
+- `open_sessions` counts registry entries for torrent files. Scans can
+  open sessions too. Usenet playback is outside this registry.
 - `sessions_visible` says whether the authenticated reader can see the
   [playback observations](playback-api.md) in `sessions`. The array holds
   up to 64 rows. It is empty on an open listener.
 
 These measurements can change independently while Core builds the summary.
 The response contains no paths, hashes, addresses or session IDs.
+
+## Optional player labels
+
+Only `FLODNI_DASHBOARD_PLAYER_LABELS=1` on Core enables `player_label`.
+The default is off. All Core callers with `read` access and all connected
+Dashboard viewers can see these names. A player title can identify a room
+or person.
+
+Core takes a screened `Player.title` from an authenticated Plex play or
+resume webhook that uniquely matches an already open torrent session.
+Only a visible, confirmed session can show a label. A stop, a close, a
+reopen or a new matching event without a safe title clears it. Core
+rechecks the match and live playback before returning a label.
+
+Core stores labels only in RAM. It stops returning a label 30 minutes
+after the event even if playback continues. The next session sweep
+clears the expired label from memory unless a summary read clears it
+first. Core makes no extra Plex requests. See the
+[playback contract](playback-api.md) for matching and privacy limits.

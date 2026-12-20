@@ -13,6 +13,14 @@ and Radarr. It accepts their download jobs and stages links into the
 mount. Playback goes directly through Flodni. You can upgrade the bridge
 without restarting the filesystem.
 
+[Flodni Dashboard](dashboard/README.md) is an optional read-only viewer
+for Core and Bridge. It runs separately behind a private HTTPS proxy.
+[Overview](docs/dashboard/overview.md) opens by default. The other
+[views](docs/dashboard/interface.md) cover playback, cache, the library,
+imports and service health. Manage settings in Core's
+[`/control` panel](#finding-a-setting-in-the-control-panel).
+Core and Bridge work without Dashboard.
+
 ## Choose a source
 
 | Source | What appears on the mount | Where to start |
@@ -64,6 +72,7 @@ and no support.
 |---|---|
 | [docs/roadmap.md](docs/roadmap.md) | What is planned, in order, and what is done. |
 | [Flodni Bridge](bridge/README.md) | Client setup, shared paths, tests and independent releases. |
+| [Flodni Dashboard](docs/dashboard/install.md) | Private installation, source access, planned release pairing and rollback. |
 | [docs/deploy/usenet.md](docs/deploy/usenet.md) | Usenet configuration, scoped routes, status and recovery. |
 | [docs/ideas.md](docs/ideas.md) | What could be improved, not yet planned. |
 | [docs/architecture/README.md](docs/architecture/README.md) | The C4 model, its views and the decisions. |
@@ -126,7 +135,10 @@ and the count of releases in that month from 0 (`v2026.11.0`, `v2026.11.1`,
 tag. Tags are never moved or deleted.
 
 The bridge has its own `bridge-vYYYY.M.N` tags and image repository,
-`ghcr.io/dezoxy/flodni-bridge`. The two release counters are independent.
+`ghcr.io/dezoxy/flodni-bridge`.
+The [Dashboard workflow](docs/dashboard/releasing.md) uses
+`dashboard-vYYYY.M.N` tags and `ghcr.io/dezoxy/flodni-dashboard`.
+All three release counters are independent.
 
 The number says when a build was made, not whether an upgrade breaks. Every
 release's notes carry a `Breaking:` line (`Breaking: none` when nothing
@@ -636,6 +648,11 @@ also holds `read`).
 `GET /api/live`, `GET /api/health`, `GET /control` and the engine's `GET /echo`
 need no credential. A route, method or engine action the table does not list
 needs `admin`.
+
+[Plex player labels](docs/dashboard/playback-api.md) are off by default.
+Setting `FLODNI_DASHBOARD_PLAYER_LABELS=1` on Core can expose a room or
+person's name to **every Core reader with the `read` scope** and every
+viewer of a connected Dashboard. Review those permissions before opting in.
 
 #### One token per caller
 

@@ -76,7 +76,25 @@ parallel `ns/op` instead divides wall time by total completed requests.
 | 2 | 794.7 | 3.977 | 6.175 | 1,011,848 | 12,642 |
 | 3 | 801.2 | 3.980 | 6.087 | 1,012,163 | 12,643 |
 
-## Limits
+## Mounted Linux check
+
+The separate [`late-confirm` test](../../tests/e2e/run.sh) pauses a FUSE
+read after 24 MiB with one file open. After a synthetic play webhook, it
+makes one loopback `GET /api/dashboard/v1` directly to Core. Authentication
+is off on this test listener. The response must report one open session,
+`sessions_visible: false` and an empty array of session details.
+
+In one Linux run the aggregate response body was **1,263 bytes** and the
+request took **968 microseconds**. Timing covers opening the connection
+through reading the response inside the container. It excludes Docker
+command startup and JSON validation. The read resumed and the completed
+file's SHA-256 matched the expected checksum.
+
+This single observation covers a paused reader. It leaves the impact of
+polling during sustained playback unmeasured. The check did not exercise
+authenticated session details, Dashboard or the browser.
+
+## Benchmark limits
 
 HTTP allocations include the viewer, Dashboard and synthetic sources in
 one Go process. They measure cumulative allocations per operation. They
@@ -84,7 +102,7 @@ cannot establish retained memory, peak resident size or a deployment
 budget. The fixtures exercise the row limits with repeated labels and
 fixed counters. They omit optional storage and daily history data.
 
-The sources return prepared responses. No real playback, Core sampling,
+The benchmark sources return prepared responses. No Core sampling,
 Bridge processing, TLS proxy, browser rendering or external network is
 involved. These results provide a local regression baseline. Production
 capacity and the cost of checking Dashboard during playback remain
