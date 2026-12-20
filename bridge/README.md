@@ -6,7 +6,7 @@ these applications use. The bridge stages symlinks after admission.
 The media server reads the linked files through Flodni's FUSE mount.
 An existing library link continues to work while the bridge is offline.
 
-**Status** — This source tree builds Bridge `2026.12.1`. See the
+**Status** — This source tree builds Bridge `2026.12.2`. See the
 [compatibility matrix](#versions-and-compatibility) for isolated test
 coverage. The first public release was
 [`2026.12.0`](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.0).
@@ -275,11 +275,16 @@ later. The download API continues serving on its own listener.
 
 ## Dashboard API
 
-Bridge implements an optional server-to-server snapshot for Flodni
-Dashboard. **This API exposes release titles.** Keep the status listener
-on a private network. Allow only the dashboard service and the status
-page proxy to connect. Continue forwarding only `GET /` through the proxy.
-Keep the dashboard token and responses out of browsers and logs.
+The separate [Flodni Dashboard](../dashboard/README.md) service can read
+a Bridge snapshot. The planned pairing is Bridge `2026.12.2` with
+`dashboard-v2026.12.0`. Both the service and the connection are optional.
+The built-in status page still shows aggregate counts only.
+
+**Dashboard viewers can see release titles.** Give Dashboard its own
+viewer password and private HTTPS origin. Keep the Bridge status listener
+private to Dashboard and the status page proxy. Continue forwarding only
+`GET /` through that proxy. Keep the raw Bridge response and bearer token
+out of browsers and logs.
 
 1. Configure the [status listener](#read-only-status-page), including
    its viewer password. Mount a separate random token at
@@ -290,7 +295,10 @@ Keep the dashboard token and responses out of browsers and logs.
    keys and Flodni token at startup. An invalid setting, missing listener,
    missing token or reused credential stops startup. Leave the setting
    unset or set it to `0` to disable the route.
-3. Send `GET /api/dashboard/v1` with exactly one
+3. In Dashboard, set `DASHBOARD_BRIDGE_URL` to the private Bridge status
+   origin, including the port. Point `DASHBOARD_BRIDGE_TOKEN_FILE` at a
+   read-only mount of the token. Leave both unset to omit Bridge.
+4. Dashboard sends `GET /api/dashboard/v1` with exactly one
    `Authorization: Bearer <token>` header and no query. The endpoint
    rejects requests with `Origin` or `Sec-Fetch-Site`. The viewer login
    grants access only to the aggregate page. The dashboard token grants
@@ -311,6 +319,10 @@ journal order within each protocol. Each row has these string fields.
 | `outcome` | `imported`, `failed`, `mixed`, `partial`, `unknown`, `unavailable`. Only staged jobs with fresh cached client evidence can differ from `unknown`. |
 | `reason` | `none`, `temporary`, `interrupted`, `rejected`, `unknown` |
 | `detail` | For rejected NZBs, a fixed reason code such as `article_missing` or a matched pair such as `archive_header.checksum`. Empty otherwise, including after restart. |
+
+Enabling the snapshot leaves [client history checks](#client-history-checks)
+off by default. Set `BRIDGE_CLIENT_HISTORY=1` separately to collect import
+evidence. Staging alone cannot confirm a library import.
 
 The endpoint samples each journal separately in memory. Reads add no
 counts, write no state and contact no upstream service. All responses
@@ -522,12 +534,21 @@ The bridge reports its own [build version](VERSION) with `--version`.
 The versions advertised by its qBittorrent and SABnzbd endpoints
 describe protocol compatibility and stay independent of that build.
 
-The `2026.12.1` candidate uses the same Bridge code tested in
-[PR #399](https://github.com/Dezoxy/flodni/pull/399). The results below
-cover source builds. Verify each release image separately by digest.
+The `2026.12.2` candidate uses the Bridge code tested in
+[PR #414](https://github.com/Dezoxy/flodni/pull/414) at `47e7b79`.
+Bridge tests passed on Linux amd64 and arm64. The `arr`, `mounted-reads`
+and `extended` suites passed with the repository fixtures. The earlier
+`2026.12.1` results come from
+[PR #399](https://github.com/Dezoxy/flodni/pull/399). These checks cover
+source builds. Verify release images and their pairing by digest before
+deployment.
 
 | Bridge | Counterpart | Coverage |
 |---|---|---|
+| 2026.12.2 source candidate | Flodni Core source `47e7b79` | Isolated daemon and FUSE reads with local torrent and news fixtures, including same-build Bridge recovery. |
+| 2026.12.2 source candidate | Sonarr 4.0.20.3014 | Multi-episode NZB import, torrent season upgrade, rejected replacement, cleanup and job and episode history counts. |
+| 2026.12.2 source candidate | Radarr 7.0.3.10918 | Torrent import, NZB upgrade, rejected replacement, cleanup and job and movie history counts. |
+| 2026.12.2 source candidate | [Dashboard API](#dashboard-api) | Synthetic loopback and history tests cover access controls, title filtering, current jobs and bounded UTC counters. The planned Dashboard image pairing remains unqualified. |
 | 2026.12.1 source candidate | Flodni Core source `749cecb` | Isolated daemon and FUSE reads with local torrent and news fixtures. |
 | 2026.12.1 source candidate | Sonarr 4.0.20.3014 | Multi-episode NZB import, torrent season upgrade, rejected replacement, cleanup and verification of job and episode history counts. |
 | 2026.12.1 source candidate | Radarr 7.0.3.10918 | Torrent import, NZB upgrade, rejected replacement, cleanup and verification of job and movie history counts. |
