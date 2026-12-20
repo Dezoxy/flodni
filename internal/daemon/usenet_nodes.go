@@ -279,5 +279,6 @@ func (v *usenetVideo) Read(ctx context.Context, handle fs.FileHandle, dest []byt
 		return nil, syscall.EIO
 	}
 	end = off + int64(n)
+	deliveredUsenet.Add(int64(n))
 	return fuse.ReadResultData(dest[:n]), 0
 }
