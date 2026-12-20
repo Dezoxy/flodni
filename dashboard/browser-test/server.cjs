@@ -21,7 +21,7 @@ const session = {
   peers: 32, seeders: 6, rate_bps: 7280000, internal: marker,
 };
 const core = {
-  version: 'v2026.12.2', uptime_seconds: 8412, open_sessions: 2, sessions_visible: true,
+  version: 'core-v2026.12.29', uptime_seconds: 8412, open_sessions: 2, sessions_visible: true,
   sessions: [session, { ...session, confirmed: false, title: '/' + marker, first_byte_ms: null,
     player_offset: null, frontier_offset: null, ahead_bytes: null, last_read_offset: null,
     bytes_served: 0, reads: 0, failed_reads: 0, stalls: 0, stalls_after_seek: 0, max_stall_ms: 0,

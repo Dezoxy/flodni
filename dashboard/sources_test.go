@@ -247,6 +247,42 @@ func TestTitlePrivacy(t *testing.T) {
 	}
 }
 
+func TestSourceVersions(t *testing.T) {
+	for _, tc := range []struct {
+		input, core, bridge string // Empty expected output means rejection.
+	}{
+		{"core-v2026.12.29", "v2026.12.29", ""},
+		{"core-v2027.1.0", "v2027.1.0", ""},
+		{"core-v2027.1.1234567890", "v2027.1.1234567890", ""},
+		{"v2026.12.29", "v2026.12.29", ""},
+		{"2026.12.29", "2026.12.29", "2026.12.29"},
+		{"dev", "dev", ""},
+		{"dev-" + strings.Repeat("a", 40), "dev", ""},
+		{"bridge-v2026.12.29", "", ""},
+		{"dashboard-v2026.12.29", "", ""},
+		{"core-2026.12.29", "", ""},
+		{"core-dev", "", ""},
+		{"core-dev-" + strings.Repeat("a", 40), "", ""},
+		{"core-vv2026.12.29", "", ""},
+		{"core-v2026.01.29", "", ""},
+		{"core-v2026.13.29", "", ""},
+		{"core-v2026.12.01", "", ""},
+		{"core-v2026.12.12345678901", "", ""},
+		{"core-v2026.12.29-extra", "", ""},
+	} {
+		for _, bridge := range []bool{false, true} {
+			body, old, want := coreJSON, "v2026.12.0", tc.core
+			if bridge {
+				body, old, want = bridgeJSON, "2026.12.1", tc.bridge
+			}
+			got, ok := project([]byte(strings.Replace(body, old, tc.input, 1)), bridge, nil)
+			if ok != (want != "") || ok && string(object(got)["version"]) != `"`+want+`"` {
+				t.Errorf("unexpected projection for %q, bridge=%t", tc.input, bridge)
+			}
+		}
+	}
+}
+
 func TestSourceShape(t *testing.T) {
 	for _, tc := range []struct{ body, old, new string }{
 		{coreJSON, `"seeders":null,`, ""}, {coreJSON, `"active":1`, `"active":null`},
