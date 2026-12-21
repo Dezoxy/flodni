@@ -15,9 +15,26 @@ import (
 
 func setMatrix(t *testing.T, viewers, layout, mbps string) {
 	t.Helper()
+	t.Setenv("CAPACITY_POLL", "") // Restore the inherited value at cleanup.
+	if err := os.Unsetenv("CAPACITY_POLL"); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("CAPACITY_VIEWERS", viewers)
 	t.Setenv("CAPACITY_LAYOUT", layout)
 	t.Setenv("CAPACITY_MBPS", mbps)
+}
+
+func TestMatrixIsolatesPolling(t *testing.T) {
+	t.Setenv("CAPACITY_POLL", "1")
+	t.Run("ordinary readers", func(t *testing.T) {
+		setMatrix(t, "4", "separate", "25")
+		if _, set := os.LookupEnv("CAPACITY_POLL"); set {
+			t.Fatal("ordinary matrix reader inherited polling")
+		}
+	})
+	if os.Getenv("CAPACITY_POLL") != "1" {
+		t.Fatal("inherited polling flag was not restored")
+	}
 }
 
 func TestMatrixConfig(t *testing.T) {

@@ -85,6 +85,37 @@ demand and current waiters can change after the snapshot. Require a zero
 exit and a final `complete` event. This short matrix cannot establish safe
 sustained load or memory use after an idle period.
 
+## Background polling
+
+With the two local images from `make e2e-matrix` built from this revision,
+run five paired repeats (ten fresh stacks). Append `--repeats 1` for one
+smoke pair.
+
+```bash
+python3 tests/e2e/capacity.py flodni:capacity flodni-e2e-seeder:capacity --poll
+```
+
+Each repeat runs the `4-25-separate` matrix workload twice. The `baseline`
+phase has no background polling. In the `polling` phase only the reader gets
+`CAPACITY_POLL=1`. It requests Core's local `/api/dashboard/v1` and
+`/metrics/prometheus` twice each while all four viewers are active. Both
+phases retain the usual post-read measurements.
+
+The polling case adds a `poll` object. It records two request `pairs` and
+four `open_sessions`. The time from the first pair finishing to the second
+starting (`gap_ms`) must be at least 2,000 ms. Each viewer must start and
+finish at least two verified reads strictly inside that gap. `min_reads`
+records the lowest count among the four viewers. `dashboard_bytes` and
+`prometheus_bytes` total response bytes per endpoint across both pairs.
+The report omits response bodies.
+
+The comparison reports each viewer's steady read p95 in milliseconds
+(`baseline_ms` and `poll_ms`) and their ratio (`p95_ratio`, null for a
+zero baseline). These timings have no pass threshold. Missing evidence
+or a failed request stops the run. This profile exercises local Core
+HTTP requests only. It runs no dashboard UI, media server or cache
+warm-up job.
+
 ## Mixed four-viewer workload
 
 Run `make e2e-mixed` for five repeats of three cases (15 fresh stacks).

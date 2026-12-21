@@ -89,8 +89,14 @@ are in engineering days. See the
    each batch. These are test harnesses. A smoke run cannot establish
    sustained capacity.
 
-   [DESIGNED] Include other background jobs and extend soak testing up to
-   24 hours. Evaluate the measurements on the intended hardware.
+   [IMPLEMENTED] The
+   [background polling check](../tests/e2e/capacity.md#background-polling)
+   compares four viewers at 25 Mbps with and without local requests to
+   Core's dashboard and Prometheus endpoints. It requires verified reads
+   between two request pairs and compares each viewer's steady p95.
+
+   [DESIGNED] Extend soak testing up to 24 hours and evaluate the
+   measurements on the intended hardware.
 
    Aim for first-byte p95 below 250 ms warm and 3 s cold, and steady read
    p99 below 500 ms. During an unrelated outage, aim for less than a 20%

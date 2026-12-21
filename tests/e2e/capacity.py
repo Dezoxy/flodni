@@ -78,6 +78,10 @@ def docker(stage, *args, timeout=20):
         # replay the log, an arbitrary viewer ID or an unbounded read number.
         reason = (exc.stderr or "").strip().rpartition("FAIL: ")[2]
         matrix = "CAPACITY_CASE=matrix" in args
+        if stage == "read" and matrix and "CAPACITY_POLL=1" in args and reason in (
+            "invalid CAPACITY_POLL", "dashboard poll failed", "prometheus poll failed", "insufficient poll overlap",
+        ):
+            raise Failure("read " + reason) from None
         if stage == "read" and matrix and reason == "insufficient matrix overlap":
             raise Failure("read insufficient matrix overlap") from None
         if stage == "read" and any("CAPACITY_CASE=" + case in args for case in MIXED) and re.fullmatch(
@@ -198,14 +202,36 @@ def source_rate(before, after, duration):
             "source_sample_seconds": duration, "sampled_source_mbps": (after - before) * 8 / duration / 1e6}
 
 
-def validate(data, case, matrix=None):
+def poll_evidence(proof):
+    # The first and last reads bracket the polls. Each endpoint must supply
+    # two bodies satisfying the minimum aggregate checks in seeder/polling.go.
+    dashboard = b'{"open_sessions":4,"sessions_visible":false,"sessions":[]}'
+    metric = b"flodni_sessions_open 4\n"
+    bounds = {"pairs": (2, 2), "open_sessions": (4, 4), "min_reads": (2, 94),
+              "dashboard_bytes": (2 * len(dashboard), 524288),
+              "prometheus_bytes": (2 * len(metric), 4194304)}
+    require(isinstance(proof, dict) and proof.keys() == bounds.keys() | {"gap_ms"}, "poll fields")
+    for field, (low, high) in bounds.items():
+        require(type(proof[field]) is int and low <= proof[field] <= high, "poll " + field)
+    gap = proof["gap_ms"]
+    require(type(gap) in (int, float) and math.isfinite(gap) and gap >= 2000, "poll gap")
+    return proof
+
+
+def validate(data, case, matrix=None, *, poll=False):
     require(isinstance(data, dict) and data.get("case") == case, "reader case")
     result = {"case": case}
     mixed = case in MIXED
     interrupted = case in ("outage", "mixed-slow", "mixed-cut")
+    if poll:
+        require(case == "matrix" and matrix == MATRIX["4-25-separate"], "poll workload")
+        result["poll"] = poll_evidence(data.get("poll"))
     if matrix:
         count, rate, layout = matrix
-        require(data.keys() == {"case", "layout", "mbps", "viewers"}, "matrix fields")
+        fields = {"case", "layout", "mbps", "viewers"}
+        if poll:
+            fields.add("poll")
+        require(data.keys() == fields, "matrix fields")
         require(type(data.get("mbps")) is int and data["mbps"] == rate
                 and data.get("layout") == layout, "matrix workload")
         result.update(viewer_count=count, mbps=rate, layout=layout)
@@ -264,15 +290,18 @@ def validate(data, case, matrix=None):
     return result
 
 
-def compare(base, outage):
+def compare(base, other, *, poll=False):
     comparisons = []
-    for left, right in zip(base["viewers"][:3], outage["viewers"][:3]):
+    count = 4 if poll else 3  # D is healthy during polling, interrupted in outage cases.
+    for left, right in zip(base["viewers"][:count], other["viewers"][:count]):
         b, o = left["p95_ms"], right["p95_ms"]
         ratio = o / b if b else None
-        comparisons.append({
-            "id": left["id"], "baseline_ms": b, "outage_ms": o, "p95_ratio": ratio,
-            "target_ratio": 1.2, "below_target": ratio < 1.2 if b else None,
-        })
+        row = {"id": left["id"], "baseline_ms": b, "p95_ratio": ratio}
+        if poll:
+            row["poll_ms"] = o
+        else:
+            row.update(outage_ms=o, target_ratio=1.2, below_target=ratio < 1.2 if b else None)
+        comparisons.append(row)
     return comparisons
 
 
@@ -377,12 +406,14 @@ def stack(core_image, source_image, case, matrix=None, *, redial=False, soak=Fal
         cleanup(label)
 
 
-def run_case(core_image, source_image, case, matrix=None, *, redial=False):
+def run_case(core_image, source_image, case, matrix=None, *, redial=False, poll=False):
     with stack(core_image, source_image, case, matrix, redial=redial) as resources:
-        return read_batch(*resources, case, matrix, redial=redial)
+        return read_batch(*resources, case, matrix, redial=redial, poll=poll)
 
 
-def read_batch(core, source, env, case, matrix, *, redial=False):
+def read_batch(core, source, env, case, matrix, *, redial=False, poll=False):
+    if poll:
+        env += ("-e", "CAPACITY_POLL=1")
     if matrix:
         before = source_bytes(core)
         start = time.monotonic()
@@ -418,7 +449,7 @@ def read_batch(core, source, env, case, matrix, *, redial=False):
         docker("proof", "exec", core, "sh", "-ec",
                'test "$(cat /e2e/source.held)" = 1 && test "$(cat /e2e/source.resumed)" = 1')
     try:
-        result = validate(json.loads(raw, object_pairs_hook=unique_fields), case, matrix)
+        result = validate(json.loads(raw, object_pairs_hook=unique_fields), case, matrix, poll=poll)
     except (ValueError, RecursionError, OverflowError):
         raise Failure("reader JSON") from None
     if matrix in OVERLOAD.values():
@@ -575,6 +606,21 @@ def run_soak(core, source, mode):
     emit("complete", profile=profile, cycles=cycle, elapsed_seconds=elapsed)
 
 
+def run_poll(core, source, repeats):
+    environment(core, source, profile="poll", target_mbps=25, cases=2, repeats=repeats)
+    for repeat in range(1, repeats + 1):
+        outcomes = []
+        for phase in ("baseline", "polling"):
+            try:
+                result = run_case(core, source, "matrix", MATRIX["4-25-separate"], poll=phase == "polling")
+            except Failure as exc:
+                raise Failure(f"poll repeat {repeat} {phase} {exc}") from None
+            emit("case", profile="poll", repeat=repeat, phase=phase, **result)
+            outcomes.append(result)
+        emit("comparison", profile="poll", repeat=repeat, viewers=compare(*outcomes, poll=True))
+    emit("complete", profile="poll", cases=2, repeats=repeats)
+
+
 def run_mixed(core, source, repeats, *, redial):
     profile = "mixed" if redial else "mixed-default"
     environment(core, source, profile=profile, redial_dropped_peer=redial,
@@ -616,6 +662,7 @@ def main(argv=None):
     mode.add_argument("--pairs", type=int, choices=(1, 5), default=5)
     mode.add_argument("--matrix", action="store_true")
     mode.add_argument("--overload", action="store_true")
+    mode.add_argument("--poll", action="store_true", help="compare four viewers with and without Core polling")
     mode.add_argument("--soak", choices=("smoke", "6h"), nargs="?", const="6h")
     mode.add_argument("--mixed", action="store_true", help="mixed workload with dropped-peer redial enabled")
     mode.add_argument("--mixed-default", action="store_true", help="diagnose the same workload with redial off")
@@ -626,11 +673,13 @@ def main(argv=None):
         parser.error("--case requires --matrix or --overload")
     if args.case and args.case != "all" and args.case not in (OVERLOAD if args.overload else MATRIX):
         parser.error("--case does not match the selected workload")
-    if args.repeats and not (args.matrix or args.overload or args.mixed or args.mixed_default):
-        parser.error("--repeats requires --matrix, --overload, --mixed or --mixed-default")
+    if args.repeats and not (args.matrix or args.overload or args.poll or args.mixed or args.mixed_default):
+        parser.error("--repeats requires --matrix, --overload, --poll, --mixed or --mixed-default")
     try:
         if args.matrix or args.overload:
             run_matrix(args.core, args.seeder, args.case or "all", args.repeats or 5, overload=args.overload)
+        elif args.poll:
+            run_poll(args.core, args.seeder, args.repeats or 5)
         elif args.soak:
             if hasattr(signal, "SIGHUP"):
                 previous = signal.signal(signal.SIGHUP, signal.default_int_handler)

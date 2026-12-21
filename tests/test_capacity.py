@@ -43,6 +43,11 @@ def matrix_sample(count=4, rate=25, layout="shared"):
     }
 
 
+def poll_sample():
+    return {"pairs": 2, "open_sessions": 4, "gap_ms": 2000, "min_reads": 2,
+            "dashboard_bytes": 116, "prometheus_bytes": 46}
+
+
 def matrix_metrics(*, idle=False):
     lines = [
         "flodni_readahead_cache_bytes 500", "flodni_fetch_dedup_total 13",
@@ -109,6 +114,30 @@ class Results(unittest.TestCase):
             change(result)
             with self.assertRaises(cap.Failure):
                 cap.validate(result, "matrix", (4, 25, "shared"))
+
+    def test_poll_requires_exact_workload_and_bounded_aggregate_evidence(self):
+        workload = (4, 25, "separate")
+        data = matrix_sample(*workload)
+        with self.assertRaises(cap.Failure):
+            cap.validate(data, "matrix", workload, poll=True)
+        for proof in (poll_sample(), dict(poll_sample(), gap_ms=2000.5, min_reads=94,
+                                          dashboard_bytes=524288, prometheus_bytes=4194304)):
+            data["poll"] = proof
+            self.assertEqual(cap.validate(data, "matrix", workload, poll=True)["poll"], proof)
+        with self.assertRaises(cap.Failure):
+            cap.validate(data, "matrix", workload)
+        with self.assertRaises(cap.Failure):
+            cap.validate(dict(matrix_sample(), poll=proof), "matrix", (4, 25, "shared"), poll=True)
+        for field, invalid in (
+            ("pairs", (1, 3, 2.0)), ("open_sessions", (3, 5, 4.0)),
+            ("gap_ms", (1999.9, "2000", float("inf"), float("nan"))),
+            ("min_reads", (1, 95, 2.0)), ("dashboard_bytes", (False, 1, 115, 524289)),
+            ("prometheus_bytes", (True, 1, 45, 4194305)), ("extra", ("private-fixture",)),
+        ):
+            for value in invalid:
+                with self.subTest(field=field, value=value), self.assertRaises(cap.Failure):
+                    data["poll"] = {**poll_sample(), field: value}
+                    cap.validate(data, "matrix", workload, poll=True)
 
     def test_matrix_requires_fixed_aggregate_metrics(self):
         text = matrix_metrics()
@@ -187,6 +216,8 @@ class Runner(unittest.TestCase):
         self.redials = {}
         self.mixed_case = None
         self.read_error = None
+        self.poll = poll_sample()
+        self.p95 = None
         self.oom_flags = {}
         self.exited = False
         self.cg_change = None
@@ -225,8 +256,12 @@ class Runner(unittest.TestCase):
             raise cap.Failure(reason)
         if stage == "read" and "CAPACITY_CASE=matrix" in args:
             env = dict(item.split("=", 1) for item in args if item.startswith("CAPACITY_"))
-            return json.dumps(matrix_sample(int(env["CAPACITY_VIEWERS"]),
-                                            int(env["CAPACITY_MBPS"]), env["CAPACITY_LAYOUT"]))
+            data = matrix_sample(int(env["CAPACITY_VIEWERS"]), int(env["CAPACITY_MBPS"]), env["CAPACITY_LAYOUT"])
+            if self.p95 is not None:
+                data["viewers"][-1]["p95_ms"] = next(self.p95)
+            if env.get("CAPACITY_POLL") == "1":
+                data["poll"] = self.poll
+            return json.dumps(data)
         if stage == "read":
             case = next(v for v in args if v.startswith("CAPACITY_CASE=")).split("=")[1]
             if case.startswith("mixed-"):
@@ -652,6 +687,56 @@ class Runner(unittest.TestCase):
             with patch.object(cap.subprocess, "run", side_effect=error), self.assertRaises(cap.Failure) as raised:
                 cap.docker("read", "exec", "-e", "CAPACITY_CASE=matrix", "-e", f"CAPACITY_VIEWERS={count}")
             self.assertEqual(str(raised.exception), "read " + reason if known else "read exited 1")
+
+    def test_poll_pairs_fresh_four_viewer_stacks_and_only_flags_the_reader(self):
+        self.p95 = iter(range(10))
+        events = self.matrix_run(mode="--poll")
+        self.assertEqual(events[-1], {"event": "complete", "profile": "poll", "cases": 2, "repeats": 5})
+        self.assertTrue(all(e["profile"] == "poll" for e in events))
+        self.assertEqual(len(events), 17)
+        for repeat in range(1, 6):
+            baseline, polling, comparison = events[3 * repeat - 2:3 * repeat + 1]
+            self.assertEqual([r["repeat"] for r in (baseline, polling, comparison)], [repeat] * 3)
+            self.assertEqual([baseline["phase"], polling["phase"]], ["baseline", "polling"])
+            self.assertNotIn("poll", baseline)
+            self.assertEqual(polling["poll"], poll_sample())
+            self.assertEqual(comparison["event"], "comparison")
+            self.assertEqual([row["id"] for row in comparison["viewers"]], list("ABCD"))
+            d = comparison["viewers"][-1]
+            base = 2 * (repeat - 1)
+            self.assertEqual(d, {"id": "D", "baseline_ms": base, "poll_ms": base + 1,
+                                 "p95_ratio": (base + 1) / base if base else None})
+        nets = [a[-1] for a in self.commands if a[:2] == ("network", "create")]
+        self.assertEqual(len(set(nets)), 10)
+        workloads = [cmd for cmd in self.commands if "CAPACITY_CASE=matrix" in cmd]
+        self.assertEqual(["CAPACITY_POLL=1" in cmd for cmd in workloads], [False, False, False, True] * 5)
+        for cmd in workloads:
+            for field in ("CAPACITY_VIEWERS=4", "CAPACITY_LAYOUT=separate", "CAPACITY_MBPS=25"):
+                self.assertIn(field, cmd)
+            if "CAPACITY_POLL=1" in cmd:
+                self.assertEqual(cmd[0], "exec")
+        self.assertEqual(self.configs, [cap.CONFIG] * 10)
+
+    def test_poll_smoke_and_incomplete_pair(self):
+        self.assertEqual(len(self.matrix_run("--repeats", "1", mode="--poll")), 5)
+        for proof in (None, {}, dict(poll_sample(), extra="private-fixture")):
+            self.poll = proof
+            lines = self.matrix_run("--repeats", "1", mode="--poll", expected=1)
+            self.assertEqual([row["event"] for row in lines], ["environment", "case"])
+            self.assertIn("poll repeat 1 polling", self.diagnostic)
+        self.assertEqual(sum(cmd[:2] == ("network", "rm") for cmd in self.commands), 8)
+        with self.assertRaises(SystemExit):
+            self.matrix_run("--case", "4-25-separate", mode="--poll")
+
+    def test_poll_errors_are_fixed_and_scoped(self):
+        for reason in ("invalid CAPACITY_POLL", "dashboard poll failed", "prometheus poll failed",
+                       "insufficient poll overlap", "dashboard poll failed private-fixture"):
+            for flag in ("CAPACITY_POLL=1", "CAPACITY_POLL=0"):
+                error = subprocess.CalledProcessError(1, "private-fixture", stderr=f"FAIL: {reason}")
+                with patch.object(cap.subprocess, "run", side_effect=error), self.assertRaises(cap.Failure) as raised:
+                    cap.docker("read", "exec", "-e", "CAPACITY_CASE=matrix", "-e", flag)
+                known = flag == "CAPACITY_POLL=1" and "private-fixture" not in reason
+                self.assertEqual(str(raised.exception), "read " + reason if known else "read exited 1")
 
     def test_matrix_default_and_controls(self):
         events = self.matrix_run()
