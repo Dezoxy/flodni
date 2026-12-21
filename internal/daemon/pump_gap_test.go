@@ -497,7 +497,7 @@ func TestSpeculativeFillCannotSurvivePathReplacement(t *testing.T) {
 				if !ok {
 					t.Fatal("missing reservation")
 				}
-				defer app.inFlightPrefetches.Delete(r.key)
+				defer r.release()
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				beforeCommit = func() {
@@ -559,7 +559,7 @@ func TestSpeculativeFillNormalReopen(t *testing.T) {
 			if !ok {
 				t.Fatal("missing reservation")
 			}
-			defer app.inFlightPrefetches.Delete(r.key)
+			defer r.release()
 			reopened := openColdScan(t, node)
 			if reopened.fileID != 2 || reopened.hash != h.hash {
 				t.Fatalf("unexpected reopen target %d", reopened.fileID)

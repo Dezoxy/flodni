@@ -17,7 +17,7 @@ type speculativeChunk struct {
 	hash, key    string
 	fileID       int
 	start, limit int64
-	fill         readahead.Fill
+	fill         *readahead.Fill
 	afterMiss    bool
 }
 
@@ -40,10 +40,6 @@ func (h *MkvHandle) reserveChunk(start, chunk int64, afterMiss bool) (speculativ
 	if budgetBlocksFetch(h.path, start, limit-start, h.size) {
 		return r, false
 	}
-	fill, ok := raCache.PrepareFill(h.path, start, limit)
-	if !ok {
-		return r, false
-	}
 	h.mu.Lock()
 	hash, fileID := h.hash, h.fileID
 	h.mu.Unlock()
@@ -57,7 +53,17 @@ func (h *MkvHandle) reserveChunk(start, chunk int64, afterMiss bool) (speculativ
 	if _, busy := app.inFlightPrefetches.LoadOrStore(key, true); busy {
 		return r, false
 	}
+	fill, ok := raCache.PrepareFill(h.path, start, limit)
+	if !ok {
+		app.inFlightPrefetches.Delete(key)
+		return r, false
+	}
 	return speculativeChunk{h, hash, key, fileID, start, limit, fill, afterMiss}, true
+}
+
+func (r speculativeChunk) release() {
+	r.fill.Release()
+	app.inFlightPrefetches.Delete(r.key)
 }
 
 func (r speculativeChunk) current() bool {
@@ -116,12 +122,12 @@ func (h *MkvHandle) predictChunk(start, chunk int64, afterMiss bool) {
 	}
 	h.mu.Unlock()
 	if recent || !trySpeculativeSlot() {
-		app.inFlightPrefetches.Delete(r.key)
+		r.release()
 		return
 	}
 	if afterMiss && !globalRateLimiter.TryAcquire() {
 		<-masterDataSemaphore
-		app.inFlightPrefetches.Delete(r.key)
+		r.release()
 		return
 	}
 	h.mu.Lock()
@@ -129,7 +135,7 @@ func (h *MkvHandle) predictChunk(start, chunk int64, afterMiss bool) {
 	h.predictions[0] = prediction{start, now.Add(2 * time.Second)}
 	h.mu.Unlock()
 	safeGo(func() {
-		defer app.inFlightPrefetches.Delete(r.key)
+		defer r.release()
 		defer func() { <-masterDataSemaphore }()
 		r.fetch(context.Background(), func() bool {
 			off := atomic.LoadInt64(&h.lastOff)
@@ -244,7 +250,7 @@ func (g *pumpGap) repair(ctx context.Context, h *MkvHandle, ps *NativePumpState,
 	if !ok {
 		return false
 	}
-	defer app.inFlightPrefetches.Delete(r.key)
+	defer r.release()
 	if !trySpeculativeSlot() {
 		return false
 	}

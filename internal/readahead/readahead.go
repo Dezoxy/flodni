@@ -138,7 +138,7 @@ type raShard struct {
 	mu      sync.RWMutex
 	buffers map[string]*raBuffer
 	total   int64
-	drops   uint64 // fences speculative reads across invalidation, even for an empty key
+	fills   map[*Fill]struct{} // only outstanding speculative reads
 }
 
 func New(cfg Config) *Cache {
@@ -157,6 +157,7 @@ func New(cfg Config) *Cache {
 	for i := range c.shards {
 		c.shards[i] = &raShard{
 			buffers: make(map[string]*raBuffer),
+			fills:   make(map[*Fill]struct{}),
 		}
 	}
 	return c
@@ -389,34 +390,50 @@ type Fill struct {
 	cache                    *Cache
 	path                     string
 	start, limit, chunk, seq int64
-	drops                    uint64
 }
 
 // PrepareFill accepts an aligned, incomplete chunk [start, limit). A demand
 // window can extend beyond the chunk. Never truncate it for speculative data.
-func (c *Cache) PrepareFill(path string, start, limit int64) (Fill, bool) {
+// On success, defer Release in case the read ends before Publish.
+func (c *Cache) PrepareFill(path string, start, limit int64) (*Fill, bool) {
 	chunk := c.ChunkSize(path)
 	if chunk <= 0 || start < 0 || start%chunk != 0 || limit <= start || limit-start > chunk {
-		return Fill{}, false
+		return nil, false
 	}
 	s := c.getShard(path)
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	f := Fill{cache: c, path: path, start: start, limit: limit, chunk: chunk, drops: s.drops}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var seq int64
 	if old := s.buffers[c.chunkKey(path, start)]; old != nil {
 		if old.start < start || old.end >= limit || old.start == start && old.end == limit-1 {
-			return Fill{}, false
+			return nil, false
 		}
-		f.seq = old.seq
+		seq = old.seq
 	}
+	f := &Fill{cache: c, path: path, start: start, limit: limit, chunk: chunk, seq: seq}
+	s.fills[f] = struct{}{}
 	return f, true
 }
 
-// Publish installs the whole requested range only if the key still matches
-// and the read is still wanted after copying the bytes.
-func (f Fill) Publish(ctx context.Context, data []byte) bool {
-	return f.cache != nil && int64(len(data)) == f.limit-f.start &&
-		f.cache.put(f.path, f.start, f.limit-1, data, &f, ctx.Done())
+// Release abandons an outstanding fill. Safe after Publish or Drop.
+func (f *Fill) Release() {
+	s := f.cache.getShard(f.path)
+	s.mu.Lock()
+	delete(s.fills, f)
+	s.mu.Unlock()
+}
+
+// Publish consumes the fill and installs the whole requested range only if
+// the key still matches and the read is still wanted after copying the bytes.
+func (f *Fill) Publish(ctx context.Context, data []byte) bool {
+	if f == nil || f.cache == nil {
+		return false
+	}
+	if int64(len(data)) != f.limit-f.start {
+		f.Release()
+		return false
+	}
+	return f.cache.put(f.path, f.start, f.limit-1, data, f, ctx.Done())
 }
 
 func (c *Cache) Put(p string, start, end int64, d []byte) {
@@ -461,6 +478,8 @@ func (c *Cache) put(p string, start, end int64, d []byte, fill *Fill, done <-cha
 
 	shard.mu.Lock()
 	if fill != nil {
+		_, active := shard.fills[fill]
+		delete(shard.fills, fill)
 		old := shard.buffers[key]
 		canceled := false
 		select {
@@ -468,7 +487,7 @@ func (c *Cache) put(p string, start, end int64, d []byte, fill *Fill, done <-cha
 			canceled = true
 		default:
 		}
-		if canceled || shard.drops != fill.drops || c.ChunkSize(p) != fill.chunk ||
+		if canceled || !active || c.ChunkSize(p) != fill.chunk ||
 			(old == nil && fill.seq != 0) || (old != nil && old.seq != fill.seq) {
 			shard.mu.Unlock()
 			c.recycle(dataCopy)
@@ -601,7 +620,14 @@ func (c *Cache) Drop(path string, off, end int64) (chunks int, bytes int64) {
 	s := c.getShard(path)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.drops++
+	// Even an empty key can have a read in flight. Forget tickets only
+	// for this path, so an unrelated open on the same shard cannot
+	// cancel a player's repair. Later reads receive distinct tickets.
+	for f := range s.fills {
+		if f.path == path {
+			delete(s.fills, f)
+		}
+	}
 	for key, b := range s.buffers {
 		if b.path != path || b.end < off || b.start >= end {
 			continue
