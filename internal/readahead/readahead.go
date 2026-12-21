@@ -68,7 +68,8 @@ type Cache struct {
 	shards    [32]*raShard
 	shardMask uint64
 	used      int64
-	pool      chan []byte // recycled 16MB chunks
+	pool      chan []byte  // recycled 16MB chunks
+	copyBytes atomic.Int64 // backing arrays being copied before publication
 	seq       atomic.Int64
 
 	muContext  sync.Mutex
@@ -680,6 +681,8 @@ func (c *Cache) put(p string, start, end int64, d []byte, fill *Fill, done <-cha
 			dataCopy = allocChunk(dataSize, poolCap)
 		}
 	}
+	capacity := int64(cap(dataCopy))
+	c.copyBytes.Add(capacity)
 	copy(dataCopy, d)
 
 	globalLimit := c.cfg.Budget()
@@ -689,6 +692,7 @@ func (c *Cache) put(p string, start, end int64, d []byte, fill *Fill, done <-cha
 	responsiveOnly := torrstor.IsResponsive()
 
 	shard.mu.Lock()
+	c.copyBytes.Add(-capacity)
 	if fill != nil {
 		_, active := shard.fills[fill]
 		old := shard.buffers[key]
@@ -932,25 +936,43 @@ func (c *Cache) evictOverBudget(fresh *raBuffer, limit int64) {
 	}
 }
 
-// Stats returns read-ahead cache statistics for metrics endpoint
-func (c *Cache) Stats() (totalBytes int64, activeBytes int64, entries int) {
-	totalBytes = atomic.LoadInt64(&c.used)
+// Stats returns the original payload-only counters.
+func (c *Cache) Stats() (int64, int64, int) {
+	m := c.MemoryStats()
+	return m.PayloadBytes, m.ActiveBytes, m.Entries
+}
 
+type MemoryStats struct {
+	PayloadBytes, ActiveBytes, BufferBytes, PoolBytes, CopyBytes int64
+	Entries                                                      int
+}
+
+// MemoryStats samples capacities while visiting entries for the active bytes gauge.
+func (c *Cache) MemoryStats() (m MemoryStats) {
+	m.PayloadBytes = atomic.LoadInt64(&c.used)
+	m.CopyBytes = c.copyBytes.Load()
+	// recycle admits only base-capacity buffers. The base is fixed at startup.
+	if n := len(c.pool); n > 0 {
+		base := c.cfg.Base()
+		if base <= 0 {
+			base = 16 << 20
+		}
+		m.PoolBytes = int64(n) * base
+	}
 	now := time.Now().UnixNano()
 	staleThreshold := staleWindow.Nanoseconds()
-
 	for _, shard := range c.shards {
 		shard.mu.RLock()
-		entries += len(shard.buffers)
+		m.Entries += len(shard.buffers)
 		for _, buf := range shard.buffers {
+			m.BufferBytes += int64(cap(buf.data))
 			if now-atomic.LoadInt64(&buf.lastAccess) < staleThreshold {
-				activeBytes += int64(len(buf.data))
+				m.ActiveBytes += int64(len(buf.data))
 			}
 		}
 		shard.mu.RUnlock()
 	}
-
-	return totalBytes, activeBytes, entries
+	return m
 }
 
 // sweepIdle drops every chunk of a path with no access within staleWindow. A path that is

@@ -386,6 +386,7 @@ func TestReadInnerWindowSizeFollowsFirstBlockAndEOF(t *testing.T) {
 
 func TestReadInnerRetriesFetchAheadThenSucceeds(t *testing.T) {
 	fe := useEngineReadPath(t)
+	checkFetchAttempts(t, 1, 2)
 	failures := []error{errors.New("no peers"), nil} // an error, then a silent empty fetch
 	fe.aheadFn = func(i int, off int64, buf, dest []byte, onFill func(int, bool, error)) (int, error) {
 		if i < len(failures) {
@@ -411,6 +412,7 @@ func TestReadInnerRetriesFetchAheadThenSucceeds(t *testing.T) {
 
 func TestReadInnerGivesUpWithEIOAfterThreeFetchAheadAttempts(t *testing.T) {
 	fe := useEngineReadPath(t)
+	checkFetchAttempts(t, 1, 2)
 	fe.aheadFn = func(_ int, _ int64, _, _ []byte, onFill func(int, bool, error)) (int, error) {
 		err := errors.New("stalled")
 		onFill(0, true, err)
@@ -433,6 +435,7 @@ func TestReadInnerGivesUpWithEIOAfterThreeFetchAheadAttempts(t *testing.T) {
 
 func TestReadInnerStopsRetryingWhenTheContextEnds(t *testing.T) {
 	fe := useEngineReadPath(t)
+	checkFetchAttempts(t, 1, 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	fe.aheadFn = func(_ int, _ int64, _, _ []byte, onFill func(int, bool, error)) (int, error) {
 		cancel() // the kernel gave up during the fetch
@@ -482,6 +485,7 @@ func TestReadInnerLateHashRecoveryFailureFailsTheRead(t *testing.T) {
 
 func TestSecondReadOfTheSameChunkJoinsTheLeadersFetch(t *testing.T) {
 	fe := useEngineReadPath(t)
+	checkFetchAttempts(t, 1, 0)
 	entered, release := make(chan struct{}), make(chan struct{})
 	fe.aheadFn = func(_ int, off int64, buf, dest []byte, onFill func(int, bool, error)) (int, error) {
 		close(entered)
@@ -850,8 +854,64 @@ func TestReadInnerFillsTheHeadWarmupFromAFetch(t *testing.T) {
 	}
 }
 
+func TestReadInnerTailFetchMetrics(t *testing.T) {
+	for _, interrupted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%t", interrupted), func(t *testing.T) {
+			fe := useEngineReadPath(t)
+			checkFetchAttempts(t, 1, 0)
+			const size = 100 * mb
+			h := engineHandle("/test/ssd-tail-flight.mkv", size)
+			h.hash, h.usesWarmup = useDiskWarmup(t), true
+			h.lastOff = size - 16*mb
+			off := h.lastOff + 4096
+			entered, release := make(chan struct{}), make(chan struct{})
+			fe.blockContextFn = func(ctx context.Context, _ string, _ int, off int64, p []byte) (int, error) {
+				close(entered)
+				select {
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				case <-release:
+					fillPattern(p, off)
+					return len(p), nil
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan syscall.Errno, 1)
+			dest := make([]byte, 4096)
+			go func() {
+				_, errno := h.Read(ctx, dest, off)
+				done <- errno
+			}()
+			select {
+			case <-entered:
+			case errno := <-done:
+				t.Fatalf("read returned %v before tail fetch", errno)
+			}
+			body := scrape(t).Body.Bytes()
+			if !bytes.Contains(body, []byte("flodni_demand_fetches_in_flight{kind=\"direct\"} 1\n")) ||
+				!bytes.Contains(body, []byte("flodni_cache_buffer_bytes{holder=\"demand\"} 0\n")) {
+				t.Error("blocked tail fetch should count one direct flight without a pooled buffer")
+			}
+			if interrupted {
+				cancel()
+			} else {
+				close(release)
+			}
+			errno := <-done
+			if interrupted && errno != syscall.EINTR || !interrupted && (errno != 0 || !bytes.Equal(dest, wantPattern(len(dest), off))) {
+				t.Fatalf("tail read errno %v or unexpected bytes", errno)
+			}
+			if len(fe.aheadCalls()) != 0 {
+				t.Error("unexpected fallback")
+			}
+		})
+	}
+}
+
 func TestReadInnerTailMissFetchesBlockThenServesFromTheSSD(t *testing.T) {
 	fe := useEngineReadPath(t)
+	checkFetchAttempts(t, 1, 0) // only the first read misses the SSD
 	hash := useDiskWarmup(t)
 	const size = 100 * mb
 	h := engineHandle("/test/ssd-tail.mkv", size)
@@ -887,6 +947,7 @@ func TestReadInnerTailFetchBlockErrorFallsBackToFetchAhead(t *testing.T) {
 	for i, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			fe := useEngineReadPath(t)
+			checkFetchAttempts(t, 1, 1)
 			hash := useDiskWarmup(t)
 			fe.blockFn = func(int, int64, []byte) (int, error) { return 0, errors.New("no peers") }
 			const size = 100 * mb

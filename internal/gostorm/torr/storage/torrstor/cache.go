@@ -115,9 +115,10 @@ type Cache struct {
 	// a recycled buffer lived ~3s, and make() still ran 34,883 times for 96GB, 42% of every
 	// byte the process allocated. Bounded by freeCap: one eviction is followed by one
 	// allocation, so a few spare buffers absorb the handoff without holding the cache twice.
-	free    [][]byte
-	freeCap int
-	muFree  sync.Mutex
+	free      [][]byte
+	freeCap   int
+	freeBytes atomic.Int64
+	muFree    sync.Mutex
 	// wakePending is set while a coalesced wake is scheduled (scheduleWake).
 	wakeMu      sync.Mutex
 	wakePending bool
@@ -155,6 +156,7 @@ func (c *Cache) getBuffer() []byte {
 	b := c.free[len(c.free)-1]
 	c.free[len(c.free)-1] = nil
 	c.free = c.free[:len(c.free)-1]
+	c.freeBytes.Add(-int64(cap(b)))
 	return b
 }
 
@@ -170,6 +172,7 @@ func (c *Cache) putBuffer(b []byte) {
 		return
 	}
 	c.free = append(c.free, b)
+	c.freeBytes.Add(int64(cap(b)))
 }
 
 func NewCache(capacity int64, storage *Storage) *Cache {
@@ -355,6 +358,7 @@ func (c *Cache) closeNoWait() error {
 
 	c.muFree.Lock()
 	c.free = nil
+	c.freeBytes.Store(0)
 	c.muFree.Unlock()
 
 	c.readers = nil

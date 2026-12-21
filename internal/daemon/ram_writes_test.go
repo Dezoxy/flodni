@@ -42,8 +42,18 @@ func TestRAMLateWriters(t *testing.T) {
 		for _, seed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/replacement=%t", kind, seed), func(t *testing.T) {
 				fe := useEngineReadPath(t)
+				source := loanPrefetch
+				if kind == "demand" {
+					source = loanDemand
+				} else if kind == "pump" {
+					source = loanPump
+				}
+				before := fetchMetrics.discarded[source].Load()
 				h := ramHandle(t, "/test/replaced.mkv", testHash)
 				replace := func() {
+					if got := fetchMetrics.buffers[source].Load(); got != 8*mb {
+						t.Errorf("%s holds %d bytes, want full loan", kind, got)
+					}
 					ramHandle(t, h.path, ramOther)
 					if seed {
 						raCache.Put(h.path, ramAt, ramAt, []byte{'B'})
@@ -88,17 +98,29 @@ func TestRAMLateWriters(t *testing.T) {
 					fe.aheadFn = func(_ int, _ int64, buf, dest []byte, fill func(int, bool, error)) (int, error) {
 						buf[0], dest[0] = 'A', 'A'
 						fill(len(dest), false, nil)
-						finish = func() { fill(len(buf), true, nil) }
+						finish = func() {
+							fill(len(buf)/2, false, nil)
+							fill(len(buf), true, nil)
+						}
 						return len(dest), nil
 					}
 					if readBytes(t, h, 128<<10, ramAt)[0] != 'A' || !bytes.Equal(raCache.Get(h.path, ramAt, ramAt), []byte{'A'}) {
 						t.Fatal("lost initial demand")
+					}
+					if got := fetchMetrics.inFlight[demandAhead].Load(); got != 1 {
+						t.Fatalf("detached demand = %d, want 1", got)
 					}
 					replace()
 					finish()
 				case "pump":
 					r := &fakeReader{readFn: func(_ int, p []byte, _ int64) (int, error) { replace(); p[0] = 'A'; return len(p), nil }}
 					h.nativePumpChunk(r, ramAt, 4*mb, ramAt)
+				}
+				if delta := fetchMetrics.discarded[source].Load() - before; delta != 1 {
+					t.Errorf("discarded fills = %d, want 1", delta)
+				}
+				if fetchMetrics.buffers[source].Load() != 0 || fetchMetrics.inFlight[demandAhead].Load() != 0 {
+					t.Error("completed fill still owns buffer or demand flight")
 				}
 				var want []byte
 				if seed {

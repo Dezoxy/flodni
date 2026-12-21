@@ -582,16 +582,21 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 							if fetchEnd <= goOff {
 								return
 							}
-							bufPtr := readBufferPool.Get().(*[]byte)
-							defer readBufferPool.Put(bufPtr)
+							bufPtr := borrowReadBuffer(loanPrefetch)
+							defer returnReadBuffer(loanPrefetch, bufPtr)
 							limit := int64(len(*bufPtr))
 							if fetchEnd-goOff+1 < limit {
 								limit = fetchEnd - goOff + 1
 							}
 							n, err := nativeBridge.FetchBlock(goHash, goFileID, goOff, (*bufPtr)[:limit])
-							if err == nil && n > 0 && write.Store((*bufPtr)[:n]) {
+							if err != nil || n <= 0 {
+								return
+							}
+							if write.Store((*bufPtr)[:n]) {
 								noteFillAttributed(h.path, goOff, int64(n), goSize)
 								logger.Info(fmt.Sprintf("[WarmLanding] Pre-fetched chunk at %dMB for new handle", goOff/(1024*1024)))
+							} else {
+								fetchMetrics.discarded[loanPrefetch].Add(1)
 							}
 						})
 					default:
@@ -667,16 +672,21 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 							if fetchEnd <= goOff {
 								return
 							}
-							bufPtr := readBufferPool.Get().(*[]byte)
-							defer readBufferPool.Put(bufPtr)
+							bufPtr := borrowReadBuffer(loanPrefetch)
+							defer returnReadBuffer(loanPrefetch, bufPtr)
 							limit := int64(len(*bufPtr))
 							if fetchEnd-goOff+1 < limit {
 								limit = fetchEnd - goOff + 1
 							}
 							n, err := nativeBridge.FetchBlock(goHash, goFileID, goOff, (*bufPtr)[:limit])
-							if err == nil && n > 0 && write.Store((*bufPtr)[:n]) {
+							if err != nil || n <= 0 {
+								return
+							}
+							if write.Store((*bufPtr)[:n]) {
 								noteFillAttributed(h.path, goOff, int64(n), goSize)
 								logger.Info(fmt.Sprintf("[WarmLanding] Pre-fetched chunk at %dMB for seek target", goOff/(1024*1024)))
+							} else {
+								fetchMetrics.discarded[loanPrefetch].Add(1)
 							}
 						})
 					default:
@@ -713,6 +723,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 
 	// Serve the SSD tail even after streaming starts. ReadTail returns (0, nil)
 	// when the tail file's coverage doesn't include the offset.
+	priorAttempts := 0
 	if tailWarmup {
 		source := h.subtitleTarget()
 		n, _ := warmup.DiskWarmup.ReadTail(source.hash, source.fileID, dest, off, source.size)
@@ -732,7 +743,8 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			if activity := beginSubtitlePassForeground(); activity != nil {
 				defer activity.leave()
 			}
-			nFetch, err := nativeBridge.FetchBlockContext(fuseCtx, source.hash, source.fileID, off, dest)
+			nFetch, err := fetchTailDemand(fuseCtx, source, off, dest)
+			priorAttempts = 1 // Only for metrics. The fallback keeps its full retry allowance.
 			if fuseCtx.Err() != nil {
 				h.noteLiveReadTimeout(fuseCtx, nFetch, err)
 				return nil, syscall.EINTR
@@ -922,15 +934,13 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 pumpSlotResolved:
 	// If still no slot (scan or reserve full), acquire a temporary slot for this read
 	if !h.hasSlot.Load() {
-		select {
-		case masterDataSemaphore <- struct{}{}:
-			defer func() { <-masterDataSemaphore }()
-		case <-fuseCtx.Done():
-			return nil, syscall.EINTR
-		case <-time.After(30 * time.Second):
-			logger.Info(fmt.Sprintf("[MasterSemaphore] Timeout waiting for slot: %s", filepath.Base(h.path)), "file", filepath.Base(h.path))
-			return nil, syscall.ETIMEDOUT
+		if errno := acquireDataSlot(fuseCtx, time.After(30*time.Second)); errno != 0 {
+			if errno == syscall.ETIMEDOUT {
+				logger.Info(fmt.Sprintf("[MasterSemaphore] Timeout waiting for slot: %s", filepath.Base(h.path)), "file", filepath.Base(h.path))
+			}
+			return nil, errno
 		}
+		defer func() { <-masterDataSemaphore }()
 	}
 
 	// Rate limiting for non-streaming (metadata) requests only; streaming bypasses to preserve playback priority.
@@ -1071,7 +1081,7 @@ pumpSlotResolved:
 
 		for attempt := 0; attempt < 3; attempt++ {
 			fetchSource := h.subtitleTarget()
-			bufPtr := readBufferPool.Get().(*[]byte)
+			bufPtr := borrowReadBuffer(loanDemand)
 
 			limit := fetchSize
 			if limit > int64(len(*bufPtr)) {
@@ -1086,15 +1096,19 @@ pumpSlotResolved:
 			if !probe {
 				write = raCache.BeginWrite(h.path, off, off+limit, h.ram)
 			}
+			discarded := false
+			startDemand(demandAhead, priorAttempts+attempt)
 			nFetch, err := nativeBridge.FetchAhead(fuseCtx, fetchSource.hash, fetchSource.fileID, off, buf, dest[:target],
 				func(total int, done bool, _ error) {
 					if done {
+						defer fetchMetrics.inFlight[demandAhead].Add(-1)
 						defer releaseFlight()
 						defer write.Release()
-						defer readBufferPool.Put(bufPtr)
+						defer returnReadBuffer(loanDemand, bufPtr)
 					}
-					if total > 0 && !probe {
-						write.Store(buf[:total])
+					if total > 0 && !probe && !write.Store(buf[:total]) && !discarded {
+						discarded = true
+						fetchMetrics.discarded[loanDemand].Add(1)
 					}
 					if !done {
 						return

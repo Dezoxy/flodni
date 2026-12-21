@@ -116,7 +116,10 @@ type Piece struct {
 	// (Dezoxy fork), 0 if it never did: the moment an evicted piece came a second time.
 	refetchedAt atomic.Int64 `json:"-"`
 
-	mPiece *MemPiece `json:"-"`
+	// Full backing capacity even for a short or partly written piece. Mirrored
+	// at assignment and release so a scrape never acquires the piece lock.
+	bufferCap atomic.Int64
+	mPiece    *MemPiece `json:"-"`
 
 	cache *Cache `json:"-"`
 }

@@ -170,3 +170,64 @@ func TestStrandedPartialBytesSkipsClosedCache(t *testing.T) {
 		t.Errorf("stranded after Close = %d, want 0", got)
 	}
 }
+
+func TestCacheMemoryTracksAllocatedPiecesAndFreelist(t *testing.T) {
+	const size = 1024
+	prev := settings.BTsets
+	settings.BTsets = &settings.BTSets{}
+	t.Cleanup(func() { settings.BTsets = prev })
+	c := NewCache(4*size, nil)
+	c.Init(&metainfo.Info{PieceLength: size, Length: 2*size + 3, Pieces: make([]byte, 60)}, metainfo.Hash{})
+	t.Cleanup(func() { _ = c.Close() })
+	check := func(complete, partial, free, completePayload, partialPayload int64) {
+		t.Helper()
+		m := CacheMemory()
+		if m.CompleteCapacity != complete || m.PartialCapacity != partial || m.FreeBytes != free ||
+			m.CompleteBytes != completePayload || m.PartialBytes != partialPayload {
+			t.Fatalf("snapshot %+v, want capacity %d/%d/%d and payload %d/%d", m, complete, partial, free, completePayload, partialPayload)
+		}
+	}
+	check(0, 0, 0, 0, 0)
+	fetch(t, c, 0, 0, time.Now().Unix())
+	check(0, size, 0, 0, 0)
+	fetch(t, c, 1, 1, time.Now().Unix())
+	fetch(t, c, 2, 3, time.Now().Unix())
+	fetch(t, c, 2, 3, time.Now().Unix()) // an overlap cannot exceed the short final piece
+	check(0, 3*size, 0, 0, 4)
+	if err := c.pieces[2].MarkComplete(); err != nil {
+		t.Fatal(err)
+	}
+	check(size, 2*size, 0, 3, 1)
+	if err := c.pieces[2].MarkNotComplete(); err != nil {
+		t.Fatal(err)
+	}
+	check(0, 3*size, 0, 0, 4)
+	for _, p := range c.pieces {
+		p.mPiece.Release()
+	}
+	check(0, 0, 2*size, 0, 0)
+	fetch(t, c, 0, 1, time.Now().Unix())
+	check(0, size, size, 0, 1)
+
+	// Scraping during release and reuse must not read the buffer itself.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 200 {
+			c.pieces[0].mPiece.Release()
+			_, _ = c.pieces[0].WriteAt([]byte{1}, 0)
+		}
+	}()
+	for range 200 {
+		m := CacheMemory()
+		if m.PartialBytes > m.PartialCapacity || m.FreeBytes < 0 {
+			t.Errorf("inconsistent piece sample %+v", m)
+		}
+	}
+	<-done
+	check(0, size, size, 0, 1)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check(0, 0, 0, 0, 0)
+}

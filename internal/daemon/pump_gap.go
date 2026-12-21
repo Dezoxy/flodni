@@ -85,14 +85,18 @@ func (r speculativeChunk) current() bool {
 
 func (r speculativeChunk) fetch(ctx context.Context, valid func() bool) bool {
 	n := r.limit - r.start
-	buf := readBufferPool.Get().(*[]byte)
-	defer readBufferPool.Put(buf)
+	buf := borrowReadBuffer(loanPrefetch)
+	defer returnReadBuffer(loanPrefetch, buf)
 	if n > int64(len(*buf)) || ctx.Err() != nil || !r.current() || !valid() {
 		return false
 	}
 	data := (*buf)[:n]
 	got, err := nativeBridge.FetchBlockContext(ctx, r.hash, r.fileID, r.start, data)
-	if err != nil || got != len(data) || ctx.Err() != nil || !r.current() || !valid() || !r.fill.Publish(ctx, data) {
+	if err != nil || got <= 0 {
+		return false
+	}
+	if got != len(data) || ctx.Err() != nil || !r.current() || !valid() || !r.fill.Publish(ctx, data) {
+		fetchMetrics.discarded[loanPrefetch].Add(1)
 		return false
 	}
 	noteFillAttributed(r.h.path, r.start, n, r.h.size)

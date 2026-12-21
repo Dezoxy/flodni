@@ -186,6 +186,17 @@ var warmupWritePool = sync.Pool{
 	},
 }
 
+var writeBufferBytes atomic.Int64
+
+// WriteBufferBytes includes loans while filling, queued and being written.
+// Idle sync.Pool entries are invisible and may be dropped by the collector.
+func WriteBufferBytes() int64 { return writeBufferBytes.Load() }
+
+func releaseWriteBuffer(buf *[]byte) {
+	writeBufferBytes.Add(-int64(cap(*buf)))
+	warmupWritePool.Put(buf)
+}
+
 type warmupWrite struct {
 	hash   string
 	fileID int
@@ -812,7 +823,7 @@ func (d *DiskWarmupCache) closeHandle(path string) {
 func (d *DiskWarmupCache) writeWorker() {
 	for w := range d.writeCh {
 		d.processWrite(w.hash, w.fileID, (*w.buf)[:w.len], w.off)
-		warmupWritePool.Put(w.buf)
+		releaseWriteBuffer(w.buf)
 	}
 }
 
@@ -852,8 +863,9 @@ func (d *DiskWarmupCache) queueHead(hash string, fileID int, off int64, n int, f
 		buf := make([]byte, n)
 		bufPtr = &buf
 	}
+	writeBufferBytes.Add(int64(cap(*bufPtr)))
 	if !fill((*bufPtr)[:n]) {
-		warmupWritePool.Put(bufPtr)
+		releaseWriteBuffer(bufPtr)
 		return
 	}
 
@@ -861,7 +873,7 @@ func (d *DiskWarmupCache) queueHead(hash string, fileID int, off int64, n int, f
 	case d.writeCh <- warmupWrite{hash, fileID, bufPtr, n, off}:
 	default:
 		writeQueueDrops.Add(1)
-		warmupWritePool.Put(bufPtr)
+		releaseWriteBuffer(bufPtr)
 	}
 }
 

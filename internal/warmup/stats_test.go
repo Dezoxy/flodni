@@ -137,3 +137,29 @@ func TestTrackedBytesNilReceiver(t *testing.T) {
 		t.Fatal("nil cache must report 0")
 	}
 }
+
+func TestCacheBufferCapacityIncludesQueuedWrites(t *testing.T) {
+	d := &DiskWarmupCache{writeCh: make(chan warmupWrite, 1)}
+	before := WriteBufferBytes()
+	// Beyond FileSize the worker releases the loan without filesystem I/O.
+	d.queueHead("fixture", 1, FileSize+1, 7, func([]byte) bool {
+		if got := WriteBufferBytes() - before; got < warmupWriteBuf {
+			t.Fatalf("7-byte write holds %d bytes", got)
+		}
+		return false
+	})
+	if WriteBufferBytes() != before {
+		t.Fatal("rejected verification retained its buffer")
+	}
+	const large = warmupWriteBuf + 1
+	d.queueHead("fixture", 1, FileSize+1, large, func([]byte) bool { return true })
+	d.queueHead("fixture", 1, FileSize+1, 1, func([]byte) bool { return true })
+	if got := WriteBufferBytes() - before; got != large {
+		t.Fatalf("queued + refused = %d, want %d", got, large)
+	}
+	close(d.writeCh)
+	d.writeWorker()
+	if WriteBufferBytes() != before {
+		t.Fatal("worker retained a loan")
+	}
+}

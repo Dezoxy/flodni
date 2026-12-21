@@ -233,6 +233,7 @@ func TestPumpGapDiscardsStaleOrPartialAndBoundsRepeats(t *testing.T) {
 				}
 				return len(p), nil
 			}
+			before := fetchMetrics.discarded[loanPrefetch].Load()
 			var g pumpGap
 			g.repair(ctx, h, ps, gapStart+32*mb, 4*mb, h.lastOff, gapShare(h, 4*mb))
 			if name == "evicted" {
@@ -243,6 +244,13 @@ func TestPumpGapDiscardsStaleOrPartialAndBoundsRepeats(t *testing.T) {
 			}
 			g.next = time.Time{}
 			g.repair(ctx, h, ps, gapStart+32*mb, 4*mb, h.lastOff, gapShare(h, 4*mb))
+			wantDiscard := int64(1)
+			if name == "error" || name == "evicted" {
+				wantDiscard = 0
+			}
+			if got := fetchMetrics.discarded[loanPrefetch].Load() - before; got != wantDiscard {
+				t.Errorf("discarded fills = %d, want %d", got, wantDiscard)
+			}
 			if calls != 1 || !flightFree(h.path, gapStart)() || len(masterDataSemaphore) != 1 {
 				t.Fatalf("calls=%d or leaked flight/slot", calls)
 			}
