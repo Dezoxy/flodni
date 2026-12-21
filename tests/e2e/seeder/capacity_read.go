@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -45,6 +46,7 @@ type capacityReport struct {
 	ScanBytes int              `json:"scan_bytes,omitempty"`
 	Layout    string           `json:"layout,omitempty"`
 	Mbps      int              `json:"mbps,omitempty"`
+	Poll      *pollSummary     `json:"poll,omitempty"`
 	Viewers   []capacityViewer `json:"viewers"`
 }
 
@@ -444,6 +446,10 @@ func waitOverload(parent context.Context, cancel context.CancelCauseFunc, p capa
 }
 
 func readCapacity(ctx context.Context, mode, out, mount string) (capacityReport, error) {
+	return readCapacityWithPoll(ctx, mode, out, mount, nil)
+}
+
+func readCapacityWithPoll(ctx context.Context, mode, out, mount string, client *http.Client) (capacityReport, error) {
 	report := capacityReport{Case: mode}
 	viewers := 4
 	if mode == "matrix" {
@@ -452,6 +458,10 @@ func readCapacity(ctx context.Context, mode, out, mount string) (capacityReport,
 		if err != nil {
 			return report, err
 		}
+	}
+	flag, poll := os.LookupEnv("CAPACITY_POLL")
+	if poll && (flag != "1" || mode != "matrix" || viewers != 4 || report.Layout != "separate" || report.Mbps != 25) {
+		return report, errors.New("invalid CAPACITY_POLL")
 	}
 	report.Viewers = make([]capacityViewer, viewers)
 	if err := waitForFile(ctx, filepath.Join(out, "source.ready")); err != nil {
@@ -510,6 +520,19 @@ func readCapacity(ctx context.Context, mode, out, mount string) (capacityReport,
 		}
 		close(phases.proceed)
 	}
+	var evidence pollEvidence
+	if poll {
+		if client == nil {
+			client = newPollClient()
+		}
+		evidence, err = pollCore(ctx, client)
+		if ctx.Err() != nil {
+			return report, context.Cause(ctx)
+		}
+		if err != nil {
+			return report, err
+		}
+	}
 	var hold capacitySpan
 	if !phases.matrix {
 		select {
@@ -549,7 +572,13 @@ func readCapacity(ctx context.Context, mode, out, mount string) (capacityReport,
 		report.Viewers[i] = readers[i].measure(hold)
 	}
 	if phases.matrix {
-		return report, checkMatrixOverlap(readers)
+		if err := checkMatrixOverlap(readers); err != nil {
+			return report, err
+		}
+		if poll {
+			report.Poll, err = evidence.report(readers)
+		}
+		return report, err
 	}
 	if scanDone != nil {
 		select {
