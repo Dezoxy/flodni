@@ -7,6 +7,7 @@ import (
 	"flodni/internal/gostorm/torr"
 	torrstor "flodni/internal/gostorm/torr/storage/torrstor"
 	"flodni/internal/gostorm/web"
+	"flodni/internal/readahead"
 	"flodni/internal/vfs"
 	"flodni/internal/warmup"
 	"fmt"
@@ -48,6 +49,7 @@ func stateName(s uint32) string {
 }
 
 type MkvHandle struct {
+	ram              *readahead.Source // captured at Open, before resolving the torrent
 	url, path        string
 	size             int64
 	lastOff          int64
@@ -202,6 +204,7 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 	readCtx, cancelRead := context.WithDeadlineCause(fuseCtx, started.Add(budget), errFuseReadTimeout)
 	defer cancelRead()
 	var delivery deliveryRequest
+	var unresolvedProjection bool
 	defer func() {
 		if context.Cause(readCtx) == errFuseReadTimeout {
 			fuseReadTimeouts.Add(1)
@@ -213,6 +216,11 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 		} else if readCtx.Err() != nil {
 			result, errno = nil, syscall.EINTR
 		} else if errno == 0 && result != nil && result.Size() > 0 {
+			// A replacement can retire the sample during subtitle preparation.
+			if unresolvedProjection && h.ram.Stale() {
+				result, errno = nil, syscall.EIO
+				return
+			}
 			delivery.commit(result.Size())
 		}
 	}()
@@ -236,6 +244,8 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 	}
 	if h.subtitleView != nil {
 		isSubtitleRead = true
+		// Only a resolved target can have a settled plan.
+		unresolvedProjection = h.subtitleView.settled.Load() == nil && h.subtitleTarget().hash == ""
 		errno, metadataTimeout = h.presentSubtitleView(fuseCtx, dest[:res.Size()], off)
 		if errno != 0 {
 			return nil, errno
@@ -393,6 +403,10 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	// Late hash recovery: if Open() failed to resolve (metadata lag), retry now.
 	if h.cold == nil && h.hash == "" && h.url != "" {
 		if hash, fileID, err := resolveTargetFile(h.url, h.size, h.path); err == nil {
+			if h.ram != nil && !rememberOpenTarget(h.ram, h.path, hash, fileID, h.size, false) {
+				h.mu.Unlock()
+				return nil, syscall.EIO
+			}
 			h.hash = hash
 			h.fileID = fileID
 			h.holdFile(hash, fileID)
@@ -400,6 +414,9 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			if h.claimPumpStart() {
 				go h.startNativePump(hash, fileID)
 			}
+		} else if h.ram.Stale() {
+			h.mu.Unlock()
+			return nil, syscall.EIO
 		}
 	}
 
@@ -538,9 +555,14 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 					select {
 					case masterDataSemaphore <- struct{}{}:
 						goOff, goKey, goHash, goFileID, goSize := warmStart, warmKey, h.hash, h.fileID, h.size
+						write := raCache.BeginWrite(h.path, warmStart, warmStart+min(warmChunk, h.size-warmStart), h.ram)
 						safeGo(func() {
 							defer app.inFlightPrefetches.Delete(goKey)
+							defer write.Release()
 							defer func() { <-masterDataSemaphore }()
+							if write == nil {
+								return
+							}
 							fetchEnd := goOff + warmChunk - 1
 							if fetchEnd >= goSize {
 								fetchEnd = goSize - 1
@@ -555,8 +577,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 								limit = fetchEnd - goOff + 1
 							}
 							n, err := nativeBridge.FetchBlock(goHash, goFileID, goOff, (*bufPtr)[:limit])
-							if err == nil && n > 0 {
-								raCache.Put(h.path, goOff, goOff+int64(n)-1, (*bufPtr)[:n])
+							if err == nil && n > 0 && write.Store((*bufPtr)[:n]) {
 								noteFillAttributed(h.path, goOff, int64(n), goSize)
 								logger.Info(fmt.Sprintf("[WarmLanding] Pre-fetched chunk at %dMB for new handle", goOff/(1024*1024)))
 							}
@@ -619,9 +640,14 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 					select {
 					case masterDataSemaphore <- struct{}{}:
 						goOff, goKey, goHash, goFileID, goSize := warmStart, warmKey, h.hash, h.fileID, h.size
+						write := raCache.BeginWrite(h.path, warmStart, warmStart+min(warmChunk, h.size-warmStart), h.ram)
 						safeGo(func() {
 							defer app.inFlightPrefetches.Delete(goKey)
+							defer write.Release()
 							defer func() { <-masterDataSemaphore }()
+							if write == nil {
+								return
+							}
 							fetchEnd := goOff + warmChunk - 1
 							if fetchEnd >= goSize {
 								fetchEnd = goSize - 1
@@ -636,8 +662,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 								limit = fetchEnd - goOff + 1
 							}
 							n, err := nativeBridge.FetchBlock(goHash, goFileID, goOff, (*bufPtr)[:limit])
-							if err == nil && n > 0 {
-								raCache.Put(h.path, goOff, goOff+int64(n)-1, (*bufPtr)[:n])
+							if err == nil && n > 0 && write.Store((*bufPtr)[:n]) {
 								noteFillAttributed(h.path, goOff, int64(n), goSize)
 								logger.Info(fmt.Sprintf("[WarmLanding] Pre-fetched chunk at %dMB for seek target", goOff/(1024*1024)))
 							}
@@ -723,7 +748,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	end := off + int64(len(dest)) - 1
 
 	cacheStart := time.Now()
-	if n := raCache.CopyTo(h.path, off, end, dest); n > 0 {
+	if n := raCache.CopySourceTo(h.path, off, end, dest, h.ram); n > 0 {
 		timing.CacheHitTime = time.Since(cacheStart)
 		timing.UsedCache = true
 		timing.BytesRead = n
@@ -819,8 +844,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			goto pumpSlotResolved
 		}
 		// Attach to existing pump if one is already running for this path.
-		if val, ok := app.activePumps.Load(h.path); ok {
-			ps := val.(*NativePumpState)
+		if ps := pumpForAttach(h.path); ps != nil {
 			if !h.attachToExistingPump(ps) {
 				// A stale handle must not upgrade over the current pump.
 				pumpCreationMu.Unlock()
@@ -834,7 +858,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		} else {
 			// On-the-fly pump upgrade for confirmed playback with available slot.
 			// A read held in the tail zone (an index probe) leaves the pump to the player's own reads.
-			if (isStreaming || h.cold != nil) && h.hash != "" && !probe && h.tailHold.Load() == 0 {
+			if (isStreaming || h.cold != nil) && h.hash != "" && !probe && h.tailHold.Load() == 0 && !h.ram.Stale() {
 				if val, ok := app.playbackRegistry.Load(h.path); ok {
 					if ps, ok := val.(*PlaybackState); ok && (ps.GetStatus() || ps.IsInferredPlayback()) {
 						select {
@@ -912,7 +936,7 @@ pumpSlotResolved:
 
 	// Queueing (semaphore/rate-limiter) is not cache service time — re-stamp.
 	cacheStart = time.Now()
-	if n := raCache.CopyTo(h.path, off, end, dest); n > 0 {
+	if n := raCache.CopySourceTo(h.path, off, end, dest, h.ram); n > 0 {
 		h.mu.Lock()
 		h.lastLen = n
 		h.lastTime = now
@@ -947,7 +971,7 @@ pumpSlotResolved:
 			// fill step, not after the remaining 15MB.
 			leaderDone := false
 			for {
-				if nCopy := raCache.CopyTo(h.path, off, end, dest); nCopy > 0 {
+				if nCopy := raCache.CopySourceTo(h.path, off, end, dest, h.ram); nCopy > 0 {
 					fetchFlightDedupCount.Add(1)
 					timing.UsedCache = true
 					timing.BytesRead = nCopy
@@ -1043,14 +1067,19 @@ pumpSlotResolved:
 			// The window keeps filling after this read returns. Re-cache on every step so the
 			// reads queued behind this one find their bytes as they land instead of waiting for
 			// the whole window; the buffer goes back to the pool only once the fill is done.
+			var write *readahead.Fill
+			if !probe {
+				write = raCache.BeginWrite(h.path, off, off+limit, h.ram)
+			}
 			nFetch, err := nativeBridge.FetchAhead(fuseCtx, fetchSource.hash, fetchSource.fileID, off, buf, dest[:target],
 				func(total int, done bool, _ error) {
 					if done {
 						defer releaseFlight()
+						defer write.Release()
 						defer readBufferPool.Put(bufPtr)
 					}
 					if total > 0 && !probe {
-						raCache.Put(h.path, off, off+int64(total)-1, buf[:total])
+						write.Store(buf[:total])
 					}
 					if !done {
 						return
@@ -1091,7 +1120,7 @@ DATA_READY:
 
 	if n > 0 {
 		// The bytes are already in dest and the read-ahead window behind them is still
-		// filling; raCache.Put and the SSD warmup writes happen in FetchAhead's callback.
+		// filling; the RAM and SSD warmup writes happen in FetchAhead's callback.
 		ttffRead(h.path, srcFetchBlock, timing.HTTPFetchTime, n, off, stallRoleOf(h, probe)).stage(fuseCtx)
 		noteFetchStall(h.path, probe)
 
@@ -1156,8 +1185,11 @@ func (h *MkvHandle) Release(fuseCtx context.Context) syscall.Errno {
 	if !h.released.CompareAndSwap(false, true) {
 		return 0
 	}
-	// Fence a delayed notification before closing a session it might claim.
-	app.earlyPlex.invalidate(h.path, time.Now())
+	defer h.ram.Release()
+	// A replacement at this path owns its own notifications and session.
+	if !h.ram.Stale() {
+		app.earlyPlex.invalidate(h.path, time.Now())
+	}
 	if h.cold != nil {
 		h.cold.cancel()
 		// A resolver already publishing the target finishes before the session closes.
@@ -1165,7 +1197,9 @@ func (h *MkvHandle) Release(fuseCtx context.Context) syscall.Errno {
 		h.mu.Unlock()
 	}
 	h.cancelSubtitleView()
-	ttffReleaseClose(h.path)
+	if !h.ram.Stale() {
+		ttffReleaseClose(h.path)
+	}
 	logger.Info(fmt.Sprintf("=== RELEASE VIRTUAL === path=%s", h.path), "path", h.path)
 	return h.releaseResources()
 }
@@ -1175,7 +1209,9 @@ func (h *MkvHandle) Release(fuseCtx context.Context) syscall.Errno {
 // exited lets it re-attach and take a new reference) and the kernel's own Release must then
 // drop that reference, once.
 func (h *MkvHandle) sweepOrphan() {
-	ttffReleaseClose(h.path)
+	if !h.ram.Stale() {
+		ttffReleaseClose(h.path)
+	}
 	_ = h.releaseResources()
 }
 
@@ -1203,6 +1239,12 @@ func (h *MkvHandle) releaseResources() syscall.Errno {
 		if !h.cold.resolved.Load() {
 			return 0
 		}
+	}
+
+	if h.ram.Stale() {
+		// Never update another source's pump position or schedule timers for it.
+		h.uncountOpen()
+		return 0
 	}
 
 	// A handle that counted itself open when it took a pump reference and has lost the pump

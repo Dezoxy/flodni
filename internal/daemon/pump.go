@@ -4,6 +4,7 @@ import (
 	"context"
 	"flodni/internal/gostorm/torr"
 	torrstor "flodni/internal/gostorm/torr/storage/torrstor"
+	"flodni/internal/readahead"
 	"flodni/internal/warmup"
 	"fmt"
 	"path/filepath"
@@ -24,6 +25,7 @@ const unknownResumeTarget int64 = -1
 
 // NativePumpState tracks a shared pump across multiple handles for the same file.
 type NativePumpState struct {
+	ram              *readahead.Source // independent of the lifetime of the creating handle
 	cancel           context.CancelFunc
 	reader           streamReader
 	path             string
@@ -43,6 +45,19 @@ type NativePumpState struct {
 	pacedUntil atomic.Int64 // the pacer parked this pump until about this time (pacer clock, ns)
 }
 
+// Called under pumpCreationMu. A retired reader cannot serve the new
+// file. Remove only that exact entry and let the caller start its own.
+func pumpForAttach(path string) *NativePumpState {
+	ps := pumpStateFor(path)
+	if ps != nil && ps.ram.Stale() {
+		if app.activePumps.CompareAndDelete(path, ps) && ps.cancel != nil {
+			ps.cancel()
+		}
+		return nil
+	}
+	return ps
+}
+
 // attachToExistingPump links the handle to a running pump exactly once. The caller holds
 // pumpCreationMu, which serializes attaches on this path, and the hasSlot re-check under
 // h.mu keeps the state assignment and the refCount increment together: two reads racing on
@@ -57,7 +72,10 @@ func (h *MkvHandle) attachToExistingPump(ps *NativePumpState) bool {
 // handle that has taken its slot already, or was released, attaches to nothing.
 func (h *MkvHandle) attachRef(ps *NativePumpState) (int32, bool) {
 	h.mu.Lock()
-	if h.hasSlot.Load() || h.released.Load() || h.forceClosed {
+	// A pending open can still resolve to a different file. Its hash
+	// must be fixed before taking a reader reference and an open count.
+	if h.hasSlot.Load() || h.released.Load() || h.forceClosed ||
+		(h.ram != nil && h.hash == "") || h.ram.Stale() || ps.ram.Stale() {
 		h.mu.Unlock()
 		return 0, false
 	}
@@ -184,8 +202,7 @@ func (h *MkvHandle) startPumpWithResume(finalHash string, fileIdx int, useDB boo
 
 	pumpCreationMu.Lock()
 
-	if val, ok := app.activePumps.Load(h.path); ok {
-		ps := val.(*NativePumpState)
+	if ps := pumpForAttach(h.path); ps != nil {
 		if newRefs, attached := h.attachRef(ps); attached {
 			// Primary reconnect (refCount 0→1): inherit player position.
 			// Secondary handles (Plex probes at arbitrary offsets): no inheritance.
@@ -208,9 +225,8 @@ func (h *MkvHandle) startPumpWithResume(finalHash string, fileIdx int, useDB boo
 	case masterDataSemaphore <- struct{}{}:
 		// Double-check activePumps after acquiring semaphore (another goroutine may have created it).
 		pumpCreationMu.Lock()
-		if val, ok := app.activePumps.Load(h.path); ok {
+		if ps := pumpForAttach(h.path); ps != nil {
 			<-masterDataSemaphore
-			ps := val.(*NativePumpState)
 			if newRefs, attached := h.attachRef(ps); attached && newRefs == 1 && !h.shadowsActivePlayer() {
 				becomePrimary(h, promoteAttachFirstRefLate, atomic.LoadInt64(&ps.playerOff), h.seqAdvances.Load())
 				if curPos := atomic.LoadInt64(&ps.playerOff); curPos > 0 {
@@ -393,7 +409,15 @@ func (h *MkvHandle) publishPump(sharedState *NativePumpState, recovered bool, pi
 			sharedState.resumeTarget.Store(unknownResumeTarget)
 		}
 	}
+	// Both Open and read upgrades publish here. A shared pump may outlive
+	// its creator, so retain its source before another handle can attach.
+	sharedState.ram = h.ram.Retain()
+	if sharedState.ram.Stale() {
+		sharedState.ram.Release()
+		return false
+	}
 	if _, loaded := app.activePumps.LoadOrStore(h.path, sharedState); loaded {
+		sharedState.ram.Release()
 		return false
 	}
 	notePathFile(h.path, h.hash, h.fileID)
@@ -412,6 +436,7 @@ func (h *MkvHandle) publishPump(sharedState *NativePumpState, recovered bool, pi
 // sharedState guards against orphan-delete in defer. pumpReader is captured by the caller
 // so a concurrent Release cannot nil it out from under the goroutine.
 func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, startOffset int64, sharedState *NativePumpState) {
+	defer sharedState.ram.Release()
 	// The master slot must be returned on every exit, including the early return below.
 	// It used to be released only by the teardown defer, which the nil-reader return path
 	// never reached, leaking one slot per event.
@@ -429,9 +454,7 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 		logger.Info(fmt.Sprintf("[Pump] reader is nil at startup for %s", filepath.Base(h.path)), "file", filepath.Base(h.path))
 		// The pump never ran: do not leave its entry registered (it would count as a stream and
 		// stay a zombie). Only our own entry; a replacement pump keeps its place.
-		if val, ok := app.activePumps.Load(h.path); ok && val == sharedState {
-			app.activePumps.Delete(h.path)
-		}
+		app.activePumps.CompareAndDelete(h.path, sharedState)
 		return
 	}
 
@@ -441,19 +464,6 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 	stopInterruptOnCancel := context.AfterFunc(ctx, pumpReader.Interrupt)
 	defer stopInterruptOnCancel()
 
-	if h.hash == "" {
-		// Late hash resolution for handles where Open() didn't complete it.
-		if hash, fileID, err := resolveTargetFile(h.url, h.size, h.path); err == nil {
-			h.mu.Lock()
-			h.hash = hash
-			h.fileID = fileID
-			h.holdFile(hash, fileID)
-			h.mu.Unlock()
-			logger.Info(fmt.Sprintf("[Pump] Late resolution success: %s", hash[:8]), "hash", hash[:8])
-		} else {
-			logger.Warn(fmt.Sprintf("[Pump] Warning: hash empty for %s, warmup disabled", filepath.Base(h.path)), "file", filepath.Base(h.path))
-		}
-	}
 	// reachedEOF is set where the loop sees the end of the file, to tell that normal end from an
 	// early exit: V306 used to warn on both. Adapted from upstream Tiramisu c32cd25.
 	reachedEOF := false
@@ -472,8 +482,7 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 
 		h.mu.Lock()
 		// Only delete if our sharedState is still the registered one (prevents pump A's defer from deleting pump B).
-		if val, ok := app.activePumps.Load(h.path); ok && val == sharedState {
-			app.activePumps.Delete(h.path)
+		if app.activePumps.CompareAndDelete(h.path, sharedState) {
 			// Purge the adaptive chunk size set at this pump's start (SetPieceLen, main.go:1075):
 			// otherwise pieceLens keeps growing with entries for paths no pump is streaming
 			// anymore, and a future pump for the same path with a different piece length would
@@ -497,6 +506,24 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 		logger.Info(fmt.Sprintf("[V239] Native Pump Goroutine Ended: %s", filepath.Base(h.path)), "file", filepath.Base(h.path))
 	}()
 
+	if h.hash == "" {
+		// Late hash resolution for handles where Open() didn't complete it.
+		if hash, fileID, err := resolveTargetFile(h.url, h.size, h.path); err == nil {
+			h.mu.Lock()
+			if h.ram != nil && !h.ram.Bind(hash, fileID, h.size) {
+				h.mu.Unlock()
+				return
+			}
+			h.hash = hash
+			h.fileID = fileID
+			h.holdFile(hash, fileID)
+			h.mu.Unlock()
+			logger.Info(fmt.Sprintf("[Pump] Late resolution success: %s", hash[:8]), "hash", hash[:8])
+		} else {
+			logger.Warn(fmt.Sprintf("[Pump] Warning: hash empty for %s, warmup disabled", filepath.Base(h.path)), "file", filepath.Base(h.path))
+		}
+	}
+
 	// V752: starvation watchdog state — sliding 10s window + last revival time.
 	var watchSamples []watchSample
 	lastRevival := time.Now().Add(-time.Hour)
@@ -516,6 +543,10 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 		case <-ctx.Done():
 			return
 		default:
+		}
+
+		if sharedState.ram.Stale() {
+			return
 		}
 
 		// Re-read chunkSize each iteration for consistency with raCache's own lookups - not
@@ -667,7 +698,7 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 		if playbackConfirmedOrInferred && gaps.repair(ctx, h, sharedState, offset, chunkSize, playerOff, share) {
 			continue
 		}
-		stop, nextOffset := h.pumpChunkWithBudget(pumpReader, offset, chunkSize, playerOff, playing, share)
+		stop, nextOffset := h.pumpChunkWithBudget(pumpReader, offset, chunkSize, playerOff, playing, share, sharedState.ram)
 		if stop {
 			// Transient errors (seek interrupt, reconnect, piece timeout): retry until genuine EOF.
 			if offset < h.size {
@@ -993,7 +1024,7 @@ func pumpUnderPressure(diff, share int64) bool {
 }
 
 // pumpChunkWithBudget reads one chunk using the loop's snapshot of playing pumps and RAM.
-func (h *MkvHandle) pumpChunkWithBudget(r streamReader, offset, chunkSize, playerOff, playing, share int64) (stop bool, nextOffset int64) {
+func (h *MkvHandle) pumpChunkWithBudget(r streamReader, offset, chunkSize, playerOff, playing, share int64, source *readahead.Source) (stop bool, nextOffset int64) {
 	// Don't pump beyond file size
 	if offset >= h.size {
 		return true, offset
@@ -1044,7 +1075,7 @@ func (h *MkvHandle) pumpChunkWithBudget(r streamReader, offset, chunkSize, playe
 	// needs the bytes.
 	if raCache.Covered(h.path, offset, end-1) {
 		if h.usesWarmup && warmup.DiskWarmup != nil && h.hash != "" && offset <= warmup.FileSize {
-			if data := raCache.Get(h.path, offset, end-1); data != nil {
+			if data := raCache.GetSource(h.path, offset, end-1, source); data != nil {
 				warmup.DiskWarmup.WriteChunk(h.hash, h.fileID, data, offset)
 			}
 		}
@@ -1080,10 +1111,13 @@ func (h *MkvHandle) pumpChunkWithBudget(r streamReader, offset, chunkSize, playe
 	bufPtr := readBufferPool.Get().(*[]byte)
 	defer readBufferPool.Put(bufPtr)
 
+	write := raCache.BeginWrite(h.path, offset, end, source)
+	defer write.Release()
 	n, err := r.ReadAt((*bufPtr)[:end-offset], offset)
 	if n > 0 {
-		raCache.Put(h.path, offset, offset+int64(n)-1, (*bufPtr)[:n])
-		noteFillAttributed(h.path, offset, int64(n), h.size)
+		if write.Store((*bufPtr)[:n]) {
+			noteFillAttributed(h.path, offset, int64(n), h.size)
+		}
 		h.paceAfterRead(ps, playing, offset, int64(n), chunkSize, playerOff, leadLimit)
 		if h.usesWarmup && warmup.DiskWarmup != nil && h.hash != "" && offset <= warmup.FileSize {
 			warmup.DiskWarmup.WriteChunk(h.hash, h.fileID, (*bufPtr)[:n], offset)

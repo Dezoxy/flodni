@@ -7,23 +7,20 @@ requests. Each merges only after review and all required checks pass.
 ## Engine reliability and capacity qualification
 
 PRs #482–#486 merged, including pump budgeting, gap detection and repair,
-and [early play recovery](../internal/daemon/plex_early_test.go). Build on
-those changes in the suggested order below. Each item is one proposed PR.
-Effort estimates are in engineering days. See the
+and [early play recovery](../internal/daemon/plex_early_test.go). Each
+remaining item is one proposed PR, in suggested order. Effort estimates
+are in engineering days. See the
 [longer-term options](ideas.md#engine-reliability-options).
 
-1. **Guard delayed RAM writes after replacement.** [DESIGNED] 2–4 days.
-   An old read might populate the new file's cache at the same path.
-   Corruption has not been demonstrated. Check file identity under the
-   cache shard lock on every publication from both `WarmLanding` sites,
-   progressive `FetchAhead` callbacks in
-   [handle.go](../internal/daemon/handle.go) and the
-   [pump](../internal/daemon/pump.go). PR #485's
-   [single-use Fill](../internal/readahead/fill_test.go) covers an aligned
-   chunk. Preserve partial and repeated writes for the current file.
-   Delay each writer across a same-size replacement with different bytes.
-   Require only new bytes on reread and uninterrupted fills on unrelated
-   paths sharing the shard.
+1. **Guard delayed RAM writes after replacement.** [IMPLEMENTED]
+   [Synthetic tests](../internal/daemon/ram_writes_test.go) reproduced old
+   bytes entering the RAM cache after a same-size replacement at the same
+   path. Core now rejects late writes from the old file. If a replacement
+   overtakes an unresolved request, the open or first read returns `EIO`
+   unless Core can confirm the same file.
+   [Cache tests](../internal/readahead/source_test.go) cover progressive
+   fills across same-file reopens and verify that an unrelated fill on the
+   same shard continues through replacement.
 
 2. **Distinguish stored record failures.** [DESIGNED] 2–3 days.
    A failed lookup can look like a missing torrent. Carry missing, transient

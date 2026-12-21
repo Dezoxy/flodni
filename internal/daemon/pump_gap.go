@@ -53,7 +53,7 @@ func (h *MkvHandle) reserveChunk(start, chunk int64, afterMiss bool) (speculativ
 	if _, busy := app.inFlightPrefetches.LoadOrStore(key, true); busy {
 		return r, false
 	}
-	fill, ok := raCache.PrepareFill(h.path, start, limit)
+	fill, ok := raCache.PrepareSourceFill(h.path, start, limit, h.ram)
 	if !ok {
 		app.inFlightPrefetches.Delete(key)
 		return r, false

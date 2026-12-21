@@ -3,7 +3,6 @@ package daemon
 import (
 	"context"
 	"errors"
-	"math"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -162,6 +161,9 @@ func (h *MkvHandle) prepareColdRead(ctx context.Context, off int64, size int) sy
 	if h.released.Load() || s.ctx.Err() != nil {
 		return syscall.EINTR
 	}
+	if !rememberOpenTarget(h.ram, h.path, target.Hash, target.FileIndex, h.size, true) {
+		return syscall.EIO
+	}
 	h.hash, h.fileID = target.Hash, target.FileIndex
 	h.holdFile(h.hash, h.fileID)
 	headReady, tailReady := false, false
@@ -171,16 +173,6 @@ func (h *MkvHandle) prepareColdRead(ctx context.Context, off int64, size int) sy
 	}
 	ttffRegister(h.path, h.size, h.hash, h.fileID, headReady, tailReady)
 	noteReaderCaller(h.path, s.pid, s.uid)
-	// RAM chunks are keyed by mount path, rather than by torrent and file ID.
-	// Reuse them only when their registered target agrees. Serialize this check
-	// with concurrent first reads of the same cold stub.
-	t := tailFillTarget{hash: h.hash, fileID: h.fileID, size: h.size}
-	coldOpens.mu.Lock()
-	if old, ok := tailFillTargets.Load(h.path); !ok || old.(tailFillTarget) != t {
-		raCache.Drop(h.path, 0, math.MaxInt64)
-		tailFillTargets.Store(h.path, t)
-	}
-	coldOpens.mu.Unlock()
 	markColdOpen(h.path, warmup.FileKey{Hash: h.hash, FileIdx: h.fileID}, headReady)
 	raCache.SwitchContext(h.path)
 	s.resolved.Store(true)

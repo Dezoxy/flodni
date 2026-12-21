@@ -7,6 +7,7 @@ import (
 	torrstor "flodni/internal/gostorm/torr/storage/torrstor"
 	"fmt"
 	"github.com/cespare/xxhash/v2"
+	"math"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -138,7 +139,9 @@ type raShard struct {
 	mu      sync.RWMutex
 	buffers map[string]*raBuffer
 	total   int64
-	fills   map[*Fill]struct{} // only outstanding speculative reads
+	fills   map[*Fill]struct{} // outstanding reads only
+	sources map[string]*sourceState
+	opens   uint64
 }
 
 func New(cfg Config) *Cache {
@@ -158,6 +161,7 @@ func New(cfg Config) *Cache {
 		c.shards[i] = &raShard{
 			buffers: make(map[string]*raBuffer),
 			fills:   make(map[*Fill]struct{}),
+			sources: make(map[string]*sourceState),
 		}
 	}
 	return c
@@ -325,9 +329,17 @@ func (c *Cache) Covered(p string, off, end int64) bool {
 }
 
 func (c *Cache) Get(p string, off, end int64) []byte {
+	return c.GetSource(p, off, end, nil)
+}
+
+// GetSource validates ownership under the same lock as the defensive copy.
+func (c *Cache) GetSource(p string, off, end int64, source *Source) []byte {
 	s := c.getShard(p)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if source != nil && (source.cache != c || !source.current(s, p)) {
+		return nil
+	}
 	key := c.chunkKey(p, off)
 	if b, ok := s.buffers[key]; ok && off >= b.start && off <= b.end {
 		atomic.StoreInt64(&b.lastAccess, time.Now().UnixNano())
@@ -362,9 +374,17 @@ func (c *Cache) Exists(p string, off int64) bool {
 
 // CopyTo copies data directly into dest, avoiding an intermediate allocation in the FUSE Read hot path.
 func (c *Cache) CopyTo(p string, off, end int64, dest []byte) int {
+	return c.CopySourceTo(p, off, end, dest, nil)
+}
+
+// CopySourceTo never serves a different file's bytes to a delayed reader.
+func (c *Cache) CopySourceTo(p string, off, end int64, dest []byte, source *Source) int {
 	s := c.getShard(p)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if source != nil && (source.cache != c || source.path != p || !source.valid(s) || !source.matches()) {
+		return 0
+	}
 	key := c.chunkKey(p, off)
 	if b, ok := s.buffers[key]; ok && off >= b.start && off <= b.end {
 		atomic.StoreInt64(&b.lastAccess, time.Now().UnixNano())
@@ -384,18 +404,159 @@ func (c *Cache) CopyTo(p string, off, end int64, dest []byte) int {
 	return 0
 }
 
-// Fill guards one speculative chunk read against a newer write or an invalidation.
+// A path retains its resolved identity only while referenced by an open,
+// pump, fill or resident chunk. All fields are protected by its shard lock.
+type sourceState struct {
+	refs          int
+	first, latest uint64
+	file          sourceFile
+}
+
+type sourceFile struct {
+	hash   string
+	fileID int
+	size   int64
+}
+
+func (s *raShard) hold(path string) *sourceState {
+	v := s.sources[path]
+	if v == nil {
+		v = &sourceState{}
+		s.sources[path] = v
+	}
+	v.refs++
+	return v
+}
+
+func (s *raShard) dropRef(path string) {
+	v := s.sources[path]
+	v.refs--
+	if v.refs == 0 {
+		delete(s.sources, path)
+	}
+}
+
+// Source captures open order before resolution or other blocking work.
+// A later conflicting resolution fences every older writer, including
+// handles that have not yet started a fetch.
+type Source struct {
+	cache *Cache
+	path  string
+	hint  sourceFile // stub identity while the actual file is unresolved
+	state *sourceState
+	order uint64
+	bound bool
+}
+
+func (c *Cache) OpenSource(path, hash string, fileID int, size int64) *Source {
+	s := c.getShard(path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.opens++
+	return &Source{cache: c, path: path, hint: sourceFile{hash, fileID, size}, state: s.hold(path), order: s.opens}
+}
+
+// Bind installs the resolved file identity. Concurrent same-file opens
+// share cached bytes. A delayed older open cannot undo a replacement.
+func (o *Source) Bind(hash string, fileID int, size int64) bool {
+	s := o.cache.getShard(o.path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := o.state
+	if !o.valid(s) {
+		return false
+	}
+	file := sourceFile{hash, fileID, size}
+	if v.latest != 0 && v.file != file {
+		if o.bound || o.order < v.latest {
+			s.dropRef(o.path)
+			o.state = nil
+			return false
+		}
+		o.cache.dropLocked(s, o.path, 0, math.MaxInt64)
+		// Pending opens for the same replacement may resolve in either order.
+		v.first = v.latest + 1
+	}
+	v.latest = max(v.latest, o.order)
+	v.file = file
+	o.bound = true
+	return true
+}
+
+func (o *Source) valid(s *raShard) bool {
+	return o.state != nil && s.sources[o.path] == o.state && o.order >= o.state.first
+}
+
+func (o *Source) current(s *raShard, path string) bool {
+	return o.path == path && o.bound && o.valid(s)
+}
+
+// A pending handle can use an identified file's RAM only when every
+// field of its stub agrees. A torrent alone cannot distinguish siblings.
+func (o *Source) matches() bool {
+	return o.bound || o.state.latest == 0 ||
+		o.hint.hash != "" && o.hint.fileID > 0 && o.hint.size > 0 && o.hint == o.state.file
+}
+
+// Stale reports retirement, including an Open still waiting on metadata.
+// Writers always verify the source again under the shard lock.
+func (o *Source) Stale() bool {
+	if o == nil {
+		return false
+	}
+	s := o.cache.getShard(o.path)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return !o.valid(s) || o.order < o.state.latest && !o.matches()
+}
+
+// Retain lets a shared pump outlive its creating handle.
+func (o *Source) Retain() *Source {
+	if o == nil {
+		return nil
+	}
+	s := o.cache.getShard(o.path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	copy := *o
+	if o.current(s, o.path) {
+		o.state.refs++
+	} else {
+		copy.state = nil
+	}
+	return &copy
+}
+
+func (o *Source) Release() {
+	if o == nil {
+		return
+	}
+	s := o.cache.getShard(o.path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if o.state != nil && s.sources[o.path] == o.state {
+		s.dropRef(o.path)
+	}
+	o.state = nil
+}
+
+// Fill guards an in-flight RAM write across invalidation.
 // It holds no lock or reference to a pooled buffer during the read.
 type Fill struct {
 	cache                    *Cache
 	path                     string
 	start, limit, chunk, seq int64
+	progressive              bool
 }
 
 // PrepareFill accepts an aligned, incomplete chunk [start, limit). A demand
 // window can extend beyond the chunk. Never truncate it for speculative data.
 // On success, defer Release in case the read ends before Publish.
 func (c *Cache) PrepareFill(path string, start, limit int64) (*Fill, bool) {
+	return c.PrepareSourceFill(path, start, limit, nil)
+}
+
+func (c *Cache) PrepareSourceFill(path string, start, limit int64, source *Source) (*Fill, bool) {
 	chunk := c.ChunkSize(path)
 	if chunk <= 0 || start < 0 || start%chunk != 0 || limit <= start || limit-start > chunk {
 		return nil, false
@@ -403,6 +564,9 @@ func (c *Cache) PrepareFill(path string, start, limit int64) (*Fill, bool) {
 	s := c.getShard(path)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if source != nil && (source.cache != c || !source.current(s, path)) {
+		return nil, false
+	}
 	var seq int64
 	if old := s.buffers[c.chunkKey(path, start)]; old != nil {
 		if old.start < start || old.end >= limit || old.start == start && old.end == limit-1 {
@@ -411,22 +575,54 @@ func (c *Cache) PrepareFill(path string, start, limit int64) (*Fill, bool) {
 		seq = old.seq
 	}
 	f := &Fill{cache: c, path: path, start: start, limit: limit, chunk: chunk, seq: seq}
+	s.hold(path)
 	s.fills[f] = struct{}{}
 	return f, true
 }
 
+// BeginWrite reserves the whole requested window before I/O, including
+// unaligned progressive demand reads. Release after the last callback.
+func (c *Cache) BeginWrite(path string, start, limit int64, source *Source) *Fill {
+	s := c.getShard(path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if start < 0 || limit <= start || source != nil && (source.cache != c || !source.current(s, path)) {
+		return nil
+	}
+	f := &Fill{cache: c, path: path, start: start, limit: limit, progressive: true}
+	s.hold(path)
+	s.fills[f] = struct{}{}
+	return f
+}
+
+// Store publishes a growing prefix without consuming the reservation.
+func (f *Fill) Store(data []byte) bool {
+	return f != nil && f.progressive && len(data) > 0 && int64(len(data)) <= f.limit-f.start &&
+		f.cache.put(f.path, f.start, f.start+int64(len(data))-1, data, f, nil)
+}
+
+func (s *raShard) forget(f *Fill) {
+	if _, ok := s.fills[f]; ok {
+		delete(s.fills, f)
+		s.dropRef(f.path)
+	}
+}
+
 // Release abandons an outstanding fill. Safe after Publish or Drop.
 func (f *Fill) Release() {
+	if f == nil {
+		return
+	}
 	s := f.cache.getShard(f.path)
 	s.mu.Lock()
-	delete(s.fills, f)
+	s.forget(f)
 	s.mu.Unlock()
 }
 
 // Publish consumes the fill and installs the whole requested range only if
 // the key still matches and the read is still wanted after copying the bytes.
 func (f *Fill) Publish(ctx context.Context, data []byte) bool {
-	if f == nil || f.cache == nil {
+	if f == nil || f.cache == nil || f.progressive {
 		return false
 	}
 	if int64(len(data)) != f.limit-f.start {
@@ -479,7 +675,6 @@ func (c *Cache) put(p string, start, end int64, d []byte, fill *Fill, done <-cha
 	shard.mu.Lock()
 	if fill != nil {
 		_, active := shard.fills[fill]
-		delete(shard.fills, fill)
 		old := shard.buffers[key]
 		canceled := false
 		select {
@@ -487,8 +682,10 @@ func (c *Cache) put(p string, start, end int64, d []byte, fill *Fill, done <-cha
 			canceled = true
 		default:
 		}
-		if canceled || !active || c.ChunkSize(p) != fill.chunk ||
-			(old == nil && fill.seq != 0) || (old != nil && old.seq != fill.seq) {
+		changed := !fill.progressive && (c.ChunkSize(p) != fill.chunk ||
+			(old == nil && fill.seq != 0) || (old != nil && old.seq != fill.seq))
+		if canceled || !active || changed {
+			shard.forget(fill)
 			shard.mu.Unlock()
 			c.recycle(dataCopy)
 			return false
@@ -499,6 +696,11 @@ func (c *Cache) put(p string, start, end int64, d []byte, fill *Fill, done <-cha
 		shard.total -= int64(len(old.data))
 		atomic.AddInt64(&c.used, -int64(len(old.data)))
 		c.recycle(old.data)
+	} else {
+		shard.hold(p)
+	}
+	if fill != nil && !fill.progressive {
+		shard.forget(fill)
 	}
 	fresh := &raBuffer{p, start, end, dataCopy, time.Now().UnixNano(), c.seq.Add(1), responsiveOnly}
 	shard.buffers[key] = fresh
@@ -603,6 +805,7 @@ func (c *Cache) removeLocked(s *raShard, key string, b *raBuffer) {
 	size := int64(len(b.data))
 	s.total -= size
 	delete(s.buffers, key)
+	s.dropRef(b.path)
 	atomic.AddInt64(&c.used, -size)
 	c.recycle(b.data)
 }
@@ -620,12 +823,23 @@ func (c *Cache) Drop(path string, off, end int64) (chunks int, bytes int64) {
 	s := c.getShard(path)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Even an empty key can have a read in flight. Forget tickets only
-	// for this path, so an unrelated open on the same shard cannot
-	// cancel a player's repair. Later reads receive distinct tickets.
+	return c.dropLocked(s, path, off, end)
+}
+
+// Retire invalidates an entire mount identity, including opens waiting
+// for metadata. Drop only invalidates overlapping reads and chunks.
+func (c *Cache) Retire(path string) {
+	s := c.getShard(path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c.dropLocked(s, path, 0, math.MaxInt64)
+	delete(s.sources, path)
+}
+
+func (c *Cache) dropLocked(s *raShard, path string, off, end int64) (chunks int, bytes int64) {
 	for f := range s.fills {
-		if f.path == path {
-			delete(s.fills, f)
+		if f.path == path && f.start < end && off < f.limit {
+			s.forget(f)
 		}
 	}
 	for key, b := range s.buffers {
