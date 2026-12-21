@@ -3977,6 +3977,7 @@ scraper on the same host or Docker network.
 | `flodni_engine_gradient2_backoff_samples_total` | counter | none | Gradient2 limiter samples whose latency gradient was below 1, the loop reacting to rising latency. Stays 0 while the limiter is off, which is the default. Process counter. |
 | `flodni_sessions_open` | gauge | none | Sessions open now, the length of the `open` list of `/api/sessions`. |
 | `flodni_sessions_min_ahead_bytes` | gauge | none | The smallest `ahead_bytes` over open sessions that a play webhook confirmed and that opened more than 60 seconds ago (the first 60 seconds are left out, so a cold start does not flap it). No sample while no session qualifies: absent, not 0. Worked out at scrape. The alert to use: under 16 MiB for 60 s while a session is playing. |
+| `flodni_sessions_with_pump_gap` | gauge | none | Open torrent sessions confirmed by a play webhook where the first byte missing from both RAM and verified engine pieces falls before `pump_offset`, before EOF and less than 1 GiB from `last_read_end`. Counts from the first completed read. Zero when no gap is known. A gap alone does not establish a stall. |
 | `flodni_session_ahead_bytes` | histogram | none | `ahead_bytes` of every open session that has one, sampled at scrape. Buckets 1, 4, 16, 32, 64, 128, 256, 512, 768 and 1024 MiB. Capped at 1 GiB, so the top bucket and `+Inf` hold sessions with 1 GiB or more ahead. |
 | `go_goroutines` | gauge | none | Goroutines that currently exist. |
 | `go_memstats_heap_inuse_bytes` | gauge | none | Bytes in in-use heap spans. |
