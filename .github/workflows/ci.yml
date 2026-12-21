@@ -276,8 +276,8 @@ jobs:
       - name: Load the images
         run: gunzip -c "$RUNNER_TEMP/e2e-images.tar.gz" | docker load
 
-      # The FUSE mount needs the same privileges as on the host; the Control Panel answering
-      # proves the engine, the FUSE layer and the HTTP server all started.
+      # /api/live only confirms the HTTP server is up. Check the FUSE mount
+      # and run the health check for the engine and state database as well.
       - name: Smoke test
         run: |
           echo '{"telemetry": false, "telemetry_url": "", "scheduler": {"enabled": false}}' > config.json
@@ -285,7 +285,7 @@ jobs:
             --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:unconfined \
             -v "$PWD/config.json:/config.json" flodni:ci
           for _ in $(seq 1 60); do
-            if curl -fsS -o /dev/null http://127.0.0.1:9080/control; then
+            if curl -fsS -o /dev/null http://127.0.0.1:9080/api/live; then
               if docker exec flodni-smoke mountpoint -q /mnt/flodni-virtual; then
                 # The engine may lag the mount: retry the health check briefly.
                 for _ in $(seq 1 15); do

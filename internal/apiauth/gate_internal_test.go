@@ -156,15 +156,11 @@ func TestClosedGateIsLoggedAndCountedOnce(t *testing.T) {
 	}
 }
 
-// In legacy mode a wrong bearer falls through to the query token only on a webhook route
-// that carries one; it never reaches the session cookie. Each clause of that rule is
-// pinned: a wrong bearer with no query token, and one off the webhook routes.
-func TestLegacyWrongBearerNeverReachesTheCookie(t *testing.T) {
-	cookieAsked := false
-	cookie := func(*http.Request) (string, bool, error) { cookieAsked = true; return "someone", true, nil }
+// A wrong legacy bearer can only fall through to a webhook query token.
+func TestLegacyWrongBearerWithoutValidWebhookQuery(t *testing.T) {
 	h := Middleware("legacy-secret", nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
-	}), WithCookie(cookie))
+	}))
 	for name, target := range map[string]string{
 		"webhook, no query token":    "/webhook",
 		"webhook, empty query token": "/webhook?token=",
@@ -172,13 +168,12 @@ func TestLegacyWrongBearerNeverReachesTheCookie(t *testing.T) {
 		"not a webhook, no query":    "/api/sessions",
 		"other webhook, bad token":   "/plex/webhook?token=nope",
 	} {
-		cookieAsked = false
 		req := httptest.NewRequest("POST", target, nil)
 		req.Header.Set("Authorization", "Bearer wrong")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusUnauthorized || cookieAsked {
-			t.Errorf("%s: status %d, cookie asked %v; want 401 and no cookie", name, rec.Code, cookieAsked)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s: status %d, want 401", name, rec.Code)
 		}
 	}
 }

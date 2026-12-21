@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -61,7 +62,7 @@ func TestDashboardAdmin(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newScopedFixture(t, `,"auth_jwt":`+string(block)+`,"plex":{"token":"`+secret+`"}`)
-	// Neither an admin bearer nor a session named "jwt" is a proxy assertion.
+	// An admin bearer named "jwt" is still not a proxy assertion.
 	entries := strings.Replace(readCfgFile(t, s.fx.Path), `"name":"admin"`, `"name":"jwt"`, 1)
 	if err := os.WriteFile(s.fx.Path, []byte(entries), 0600); err != nil {
 		t.Fatal(err)
@@ -104,10 +105,7 @@ func TestDashboardAdmin(t *testing.T) {
 		torr.SetPlaybackProbe(func() int { return 0 })
 	})
 	registerControlRoutes(routes, h)
-	cookie := apiauth.WithCookie(func(r *http.Request) (string, bool, error) {
-		return "jwt", r.Header.Get("Cookie") != "", nil
-	})
-	gate := newControlGate(routes, tokens, verified, gc(), cookie)
+	gate := newControlGate(routes, tokens, verified, gc())
 	noList := newControlGate(routes, tokens, unrestricted, gc())
 	valid, other := mint("admin@example.test"), mint("other@example.test")
 	do := func(g http.Handler, method, path, body, assertion string, want int, headers ...string) string {
@@ -142,7 +140,7 @@ func TestDashboardAdmin(t *testing.T) {
 		do(gate, m, path, "{}", other, 401)
 		do(noList, m, path, "{}", valid, 403)
 		do(gate, m, path, "{}", valid, 403, "Authorization", "Bearer "+s.fx.Token["admin"])
-		do(gate, m, path, "{}", valid, 403, "Cookie", "synthetic=1")
+		do(gate, m, path, "{}", "", 401, "Cookie", "flodni_session=stale")
 		do(gate, m, path, "{}", valid, 403, "Sec-Fetch-Site", "cross-site")
 		if m == "POST" {
 			do(gate, m, path, "{}", valid, 403, "Origin", "https://localhost:9081")
@@ -169,6 +167,7 @@ func TestDashboardAdmin(t *testing.T) {
 		t.Fatal("refusal reached a mutating handler")
 	}
 	do(gate, "GET", "access", "", valid, 204)
+	do(gate, "GET", "access", "", valid, 204, "Cookie", "flodni_session=stale")
 	do(gate, "GET", "access", "", valid+".", 401)
 	settings := do(gate, "GET", "config", "", valid, 200)
 	if !json.Valid([]byte(settings)) || strings.Contains(settings, "auth_jwt") {
@@ -257,5 +256,31 @@ func TestDashboardAdmin(t *testing.T) {
 	do(gate, "GET", "access", "", valid, 503)
 	if restarts != 1 {
 		t.Fatal("authorized changes did not reach the existing handlers")
+	}
+}
+
+// Dashboard must warn before applying any editable change that rebuilds
+// the torrent client. Settings absent from the editor cannot change there.
+func TestDashboardAdminEngineClientKeys(t *testing.T) {
+	source, err := os.ReadFile("../../dashboard/web/settings.mjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tail, found := strings.Cut(string(source), "const clientKeys = [")
+	list, _, closed := strings.Cut(tail, "]")
+	if !found || !closed {
+		t.Fatal("missing Dashboard clientKeys list")
+	}
+	got := strings.FieldsFunc(list, func(r rune) bool { return strings.ContainsRune(" \t\n\r,'\"", r) })
+	slices.Sort(got)
+	editable := dashboardEngineFields(&sets.BTSets{})
+	var want []string
+	for _, key := range sets.ClientFields() {
+		if _, ok := editable[key]; ok {
+			want = append(want, key)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("Dashboard clientKeys = %v, want %v", got, want)
 	}
 }

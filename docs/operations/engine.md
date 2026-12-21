@@ -113,9 +113,10 @@ the places they were first seen (the stale cache priorities, now dropped).
 
 ## Engine settings: what applies live
 
-`POST /settings` (`action: set`, or `def` for the defaults; the panel's Apply uses
-`set`) stores the settings, then applies what changed. How it applies depends on how
-the engine reads the field:
+The engine's `POST /settings` accepts `action: set` or `def` for defaults.
+[Dashboard Settings](../dashboard/administration.md) uses `set` for the
+editable fields. The engine stores the settings, then applies changes
+according to how it reads each field.
 
 | Applied | Fields |
 | --- | --- |
@@ -150,6 +151,7 @@ a handle on the file is open) answers `409` and stores nothing:
  "fields": ["DisableDHT", "PeersListenPort"], "sessions": 1}
 ```
 
-Add `"force": true` to the request to restart anyway. A change to in-place fields is
-never refused. The panel asks for confirmation before it applies a change to a restart
-field, and sends `force` only after you confirm. A plain Apply sends none.
+Add `"force": true` to the request to restart anyway. Playback does not
+block changes to in-place fields. Dashboard asks for confirmation before
+applying a change that restarts the engine or retrying after a 409.
+It sends `force` only after you confirm.

@@ -1,6 +1,6 @@
 // Package apiauth is the optional gate on the control server and on the engine's
 // (GoStorm) server: a bearer token, scoped tokens from a file (ADR 0004), and on the
-// control port a proxy-signed assertion and a session cookie.
+// control port a proxy-signed assertion.
 package apiauth
 
 import (
@@ -16,18 +16,10 @@ import (
 	"flodni/internal/apiauth/jwt"
 )
 
-// Control profile: everything needs the token except the static panel page,
-// which holds no data, GET /api/health, which reports status words only, and
-// GET /api/live, which answers "ok" and checks nothing. The Plex webhook cannot send headers, so only
-// those two routes also take the token as ?token=; a query token elsewhere
-// would leak into logs and browser history.
-// POST /control/login is open too: its credential is the body, which the handler
-// checks (and which answers 404 outside scoped mode).
+// Only the two GET probes bypass authentication. A token in the URL is
+// accepted only for the two webhook routes because Plex cannot send headers.
 func controlOpen(r *http.Request) bool {
-	if r.Method == http.MethodPost {
-		return r.URL.Path == "/control/login"
-	}
-	return r.Method == http.MethodGet && (r.URL.Path == "/control" || r.URL.Path == "/api/health" || r.URL.Path == "/api/live")
+	return r.Method == http.MethodGet && (r.URL.Path == "/api/health" || r.URL.Path == "/api/live")
 }
 
 func controlWebhook(r *http.Request) bool {
@@ -58,7 +50,7 @@ func Middleware(token string, logger *slog.Logger, next http.Handler, opts ...Op
 // open and no query token anywhere. In scoped mode it authenticates the bearer and
 // puts the identity in the request context; the scope check needs the route
 // pattern, which only the router knows, and is made there (internal/gostorm/web).
-// The engine never reads a cookie or the proxy's header. A nil logger logs nothing.
+// The engine never reads the proxy's header. A nil logger logs nothing.
 func GoStorm(token string, logger *slog.Logger, next http.Handler, opts ...Option) http.Handler {
 	return gate(gostormProfile, token, logger, next, opts)
 }
@@ -69,7 +61,7 @@ type profile struct {
 	server  Server
 	open    func(*http.Request) bool
 	webhook func(*http.Request) bool
-	// ambient: the server reads a cookie and the proxy's assertion (control only).
+	// ambient: the server reads the proxy's assertion (control only).
 	ambient bool
 }
 
@@ -86,7 +78,6 @@ type options struct {
 	tokens     *Tokens
 	pattern    func(*http.Request) string
 	jwt        JWTVerifier
-	cookie     CookieCredential
 	observer   Observer
 	panelHTTPS bool
 	// tokensSet: WithTokens was given, even with nil. A nil store is a wiring mistake and
@@ -98,11 +89,6 @@ type options struct {
 type JWTVerifier interface {
 	Verify(r *http.Request) (jwt.Identity, error)
 }
-
-// CookieCredential reads the session cookie of ADR 0004 step 6. present false: no
-// cookie, try the next credential. present with an error: refused with reason session,
-// no fall-through. present with nil: authenticated as name, with admin scope.
-type CookieCredential func(r *http.Request) (name string, present bool, err error)
 
 // WithTokens sets the credential store, replacing the token argument. An open store
 // leaves the port open; a nil one is a wiring mistake and answers 503 on every route.
@@ -119,14 +105,10 @@ func WithPattern(f func(*http.Request) string) Option { return func(o *options) 
 // WithJWT turns on the proxy's assertion as a credential on the control port.
 func WithJWT(v JWTVerifier) Option { return func(o *options) { o.jwt = v } }
 
-// WithCookie plugs in the session cookie as a credential on the control port, tried
-// after the bearer and before the assertion. The engine gate ignores it.
-func WithCookie(c CookieCredential) Option { return func(o *options) { o.cookie = c } }
-
 // WithObserver reports every refusal (see Observer).
 func WithObserver(f Observer) Option { return func(o *options) { o.observer = f } }
 
-// WithPanelHTTPS says the panel is served over https behind a TLS tunnel
+// WithPanelHTTPS marks the control port as HTTPS behind a TLS tunnel
 // (auth_panel_https): the Origin of an ambient-credential post must then be https.
 func WithPanelHTTPS(on bool) Option { return func(o *options) { o.panelHTTPS = on } }
 
@@ -223,7 +205,7 @@ func newGate(p profile, token string, logger *slog.Logger, next http.Handler, op
 	}
 	g := &gater{p: p, o: o, tokens: tokens, logger: logger, next: next}
 	if !p.ambient {
-		g.o.cookie, g.o.jwt = nil, nil // the engine port never reads either
+		g.o.jwt = nil // the engine port never reads the proxy assertion
 	}
 	var h http.Handler = http.HandlerFunc(g.serve)
 	if o.hosts == nil {
@@ -345,9 +327,6 @@ func (g *gater) deny(w http.ResponseWriter, r *http.Request, d *denial) {
 	}
 	if d.status == http.StatusUnauthorized {
 		w.Header().Set("WWW-Authenticate", "Bearer")
-		if g.tokens.Mode() == ModeScoped && g.p.server == Control {
-			w.Header().Set("Flodni-Auth", "login") // the panel shows its sign-in form on it; the engine has none
-		}
 	}
 	http.Error(w, d.body, d.status)
 }
@@ -359,7 +338,7 @@ func unauthorized(reason string) *denial {
 // authenticate finds the credential, in this order, the first one present deciding
 // and a wrong one refused without falling through: the bearer header (an empty
 // bearer is no credential), a token in the query (the two webhook routes only), the
-// session cookie, the proxy's assertion. It returns the request the handler gets,
+// proxy's assertion. It returns the request the handler gets,
 // with the token parameter stripped from what it can see.
 func (g *gater) authenticate(r *http.Request) (Identity, *http.Request, *denial) {
 	scoped := g.tokens.Mode() == ModeScoped
@@ -398,14 +377,6 @@ func (g *gater) authenticate(r *http.Request) (Identity, *http.Request, *denial)
 				return Identity{}, r, unauthorized(ReasonQueryNotAllowed)
 			}
 			return pass(name, scopes)
-		}
-	}
-	if g.o.cookie != nil {
-		if name, present, err := g.o.cookie(r); present {
-			if err != nil {
-				return Identity{}, r, unauthorized(ReasonSession)
-			}
-			return Identity{Name: name, Scopes: scopeSetOf(ScopeAdmin), Ambient: true}, g.stripped(r, onWebhook && hasParam), nil
 		}
 	}
 	if g.o.jwt != nil {
@@ -497,7 +468,7 @@ func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 // it: a page in the owner's browser could otherwise POST text/plain JSON here
 // with no preflight. A request with no Origin (Plex, curl, scripts, and the
 // GET navigations, <img> and <script> loads a browser sends without one) passes.
-// The panel's same-origin fetch POSTs do carry Origin and pass because the
+// Same-origin browser POSTs do carry Origin and pass because the
 // hostnames match, so a reverse proxy in front must keep the Host header. Scheme and port are ignored on purpose: a TLS-terminating tunnel
 // delivers plain http with the original Host, so the browser's https Origin
 // would never match scheme://host:port. "null", an empty value and anything
@@ -527,7 +498,7 @@ func crossOrigin(r *http.Request) bool {
 // the header itself and a page cannot forge it, but only over https or on
 // localhost (a "potentially trustworthy" origin): a page fetching a plain-http
 // LAN address sends none, and then only the Origin check applies. same-origin,
-// same-site, none and a missing header pass; the panel's own fetches are
+// same-site, none and a missing header pass; the browser's own fetches are
 // same-origin, also behind a TLS tunnel. A second signal, not a replacement
 // for the Host allowlist.
 func crossSite(r *http.Request) bool {

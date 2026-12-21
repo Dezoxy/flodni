@@ -71,9 +71,9 @@ type Config struct {
 	GoStormBaseURL string `json:"gostorm_url"`
 	MetricsPort    int    `json:"metrics_port"`
 
-	// APIToken, when set, is required as a bearer token on every control route
-	// except the static panel page (see internal/apiauth). Empty: no auth.
-	// FLODNI_API_TOKEN overrides it. GET /api/config never returns it.
+	// APIToken enables legacy bearer authentication (see internal/apiauth).
+	// GET /api/health and /api/live stay open. Dashboard administration
+	// requires scoped proxy authentication. FLODNI_API_TOKEN overrides this value.
 	APIToken string `json:"api_token"`
 	// AuthTokensFile is the path of the scoped-token file (ADR 0004, see
 	// internal/apiauth). Set, both servers enforce the scopes in it; api_token must
@@ -84,8 +84,8 @@ type Config struct {
 	// Validate refusals (incomplete block, a non-https jwks_url, header Authorization)
 	// stop the start: jwt.New applies them when the daemon builds the verifier.
 	AuthJWT *AuthJWT `json:"auth_jwt,omitempty"`
-	// AuthPanelHTTPS says the panel is served over https behind a TLS tunnel: the
-	// CSRF check then needs an https Origin (ADR 0004). Startup-only.
+	// AuthPanelHTTPS marks the control port as HTTPS behind a TLS tunnel.
+	// Proxy-authenticated writes then require an HTTPS Origin (ADR 0004).
 	AuthPanelHTTPS bool `json:"auth_panel_https,omitempty"`
 	// AllowedHosts, when non-empty, makes both servers refuse (403) a request whose
 	// Host hostname is not listed: the defence against DNS rebinding (see
@@ -101,19 +101,19 @@ type Config struct {
 	// value with no entry. The check then stays on with only the always-allowed hosts.
 	hostsForce bool
 	// fileAllowedHosts is the list as config.json holds it, before the environment
-	// override and normalisation, so a panel save never writes the environment's list.
+	// override and normalisation, so an API save never writes the environment's list.
 	fileAllowedHosts []string
 	// fileAPIToken is APIToken as read from config.json, before the environment
-	// override, so a panel save never writes the environment's token to disk.
+	// override, so an API save never writes the environment's token to disk.
 	fileAPIToken string
 	// fileAuthTokensFile is AuthTokensFile as config.json holds it, before the
-	// environment override: a panel save writes this, never the environment's path.
+	// environment override: an API save writes this, never the environment's path.
 	fileAuthTokensFile string
 	// unknownKeys are the top-level keys of config.json no setting names exactly.
 	unknownKeys []string
 
 	// filePlexToken is Plex.Token as read from config.json, and plexTokenFromEnv says
-	// the environment supplied the one in use. A panel save writes the file's token,
+	// the environment supplied the one in use. An API save writes the file's token,
 	// never the environment's. GET /api/config never returns the token either.
 	filePlexToken    string
 	plexTokenFromEnv bool
@@ -398,8 +398,8 @@ func (c *Config) OptInSwitches() map[string]bool {
 // Names only, never a value. Run logs them once at start; they do not stop it.
 func (c *Config) UnknownKeys() []string { return append([]string(nil), c.unknownKeys...) }
 
-// Redacted returns a copy that is safe to send to the control panel: the API
-// token and the Plex token are blanked.
+// Redacted blanks the API and Plex tokens for config responses. The Dashboard
+// route also removes the JWT policy and blanks the token file path.
 func (c Config) Redacted() Config {
 	c.APIToken = ""
 	c.Plex.Token = ""
@@ -407,7 +407,7 @@ func (c Config) Redacted() Config {
 }
 
 // PlexTokenSource says where the Plex token in use comes from: "env", "file" or ""
-// (none). The panel shows it instead of the token.
+// (none). Dashboard shows the source instead of the token.
 func (c Config) PlexTokenSource() string {
 	switch {
 	case c.plexTokenFromEnv:
@@ -418,9 +418,8 @@ func (c Config) PlexTokenSource() string {
 	return ""
 }
 
-// ResolvePlexToken returns the Plex token to persist when the panel posts a config.
-// The panel never sees the token, so an empty value keeps the one in config.json
-// (never the environment's); anything else is taken as given.
+// ResolvePlexToken keeps the token from config.json when a client posts
+// the blank value returned by GET. A nonempty value replaces it.
 func (c *Config) ResolvePlexToken(posted string) string {
 	if posted == "" {
 		return c.filePlexToken
@@ -432,9 +431,8 @@ func (c *Config) ResolvePlexToken(posted string) string {
 // environment's override. It is startup-only: a save writes this value.
 func (c *Config) FileAuthTokensFile() string { return c.fileAuthTokensFile }
 
-// ResolveAPIToken returns the token to persist when the panel posts a config.
-// The panel never sees the token, so an empty value (what GET returns) keeps
-// the one in config.json; anything else is taken as given.
+// ResolveAPIToken keeps the token from config.json when a client posts
+// the blank value returned by GET. A nonempty value replaces it.
 func (c *Config) ResolveAPIToken(posted string) string {
 	if posted == "" {
 		return c.fileAPIToken

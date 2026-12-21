@@ -34,7 +34,7 @@ or include sensitive fields even when it accepts only a GET.
 | How much is cached? | [Warmup gauges](../../internal/daemon/metrics_prom.go) and [file health](../../internal/daemon/torrents_health.go) | Separate RAM, tracked disk bytes, reserved space and window readiness. Disk usage is approximate. Eviction changes cached coverage independently of swarm readability. |
 | Did the client import it? | [Bridge job status](../bridge/dashboard.md#current-journal-status) and [daily counts](../bridge/history.md#daily-bridge-counts) | Staging only prepares links. One final job can have several history rows. The existing 30 UTC days of counts cannot explain an individual release. |
 | Is Usenet ready? | [Usenet status](../../internal/daemon/usenet_status.go) and [catalog totals](../../internal/usenet/catalog.go) | Local state describes readiness and pressure. It cannot prove article availability. Show trends only for recorded observations and never initiate article checks or downloads. |
-| What is in the library? | [Library list](../../internal/library/manager.go) and [operator panel](../../internal/daemon/settings.html) | Listing walks disk stubs and returns paths and identifiers. Keep enumeration out of live refresh. Full titles and episode names need a view that excludes raw paths and hashes. |
+| What is in the library? | [Library list](../../internal/library/manager.go) and [Dashboard Settings](administration.md) | Listing walks disk stubs and returns paths and identifiers. Keep enumeration out of live refresh. Full titles and episode names need a view that excludes raw paths and hashes. |
 
 ## Asset provenance
 
@@ -53,8 +53,8 @@ source and terms of any proposed asset before including it.
 ## Boundaries in Flodni Dashboard
 
 - Use HTTP Basic authentication for the read-only viewer behind a private
-  HTTPS proxy. Keep configuration changes in the separately authenticated
-  Core `/control` panel. Preserve
+  HTTPS proxy. Require a verified, allowlisted proxy identity for
+  [administration](administration.md). Preserve
   [scoped access](../deploy/authentication.md#the-scopes).
   The existing `library` scope also permits writes.
 - The [library](movies-tv.md) shows recognized stored labels with local

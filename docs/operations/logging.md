@@ -116,7 +116,7 @@ structured fields appends the ones its message does not already show, as
 line's fields. `msg` is the same text the default format prints, so a
 documented line keeps its wording and payload in both formats. An unknown
 `log_format` falls back to `text` with a warning. Both keys apply at start
-and on a save from the Control Panel.
+and on a configuration save through the Core API.
 
 `log_level` `DEBUG` shows the debug lines; any other value shows Info and
 above. `WARN` and `ERROR` are accepted but reserved: they behave like `INFO`,

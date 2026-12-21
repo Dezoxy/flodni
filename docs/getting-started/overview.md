@@ -18,16 +18,16 @@ can delay completion until Core samples every selected video header.
 Playback goes directly through Flodni. You can upgrade the bridge without
 restarting the filesystem.
 
-[Flodni Dashboard](../../dashboard/README.md) is an optional read-only viewer
-for Core and Bridge. It runs separately behind a private HTTPS proxy.
+[Flodni Dashboard](../../dashboard/README.md) monitors Core and Bridge.
+It runs separately behind a private HTTPS proxy.
 [Overview](../dashboard/overview.md) compares torrent downloads, Usenet
 downloads and successful file reads over the last five minutes or hour.
 [Playback](../dashboard/playback.md) shows delivery rates, stalls and
 optional Plex progress. Other [views](../dashboard/interface.md) cover
-the network, cache, library, imports and service health. Manage settings
-in Core's
-[`/control` panel](../deploy/authentication.md#finding-a-setting-in-the-control-panel).
-Core and Bridge work without Dashboard.
+the network, cache, library, imports and service health. Administrators
+can enable [Dashboard Settings](../dashboard/administration.md) with a
+verified proxy identity. Core and Bridge work without Dashboard.
+[Private service APIs](../deploy/authentication.md) remain available.
 
 ## Choose a source
 

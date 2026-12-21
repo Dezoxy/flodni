@@ -231,7 +231,7 @@ func buildStartupReport(f startupFacts) startupReport {
 }
 
 // handler serves GET /api/startup: 503 until the report exists. The control server's
-// token gate covers it like every route but the panel page and /api/health.
+// token gate exempts only GET /api/health and GET /api/live.
 func (r *startupReporter) handler(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

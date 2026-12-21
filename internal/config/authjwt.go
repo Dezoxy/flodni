@@ -7,8 +7,8 @@ import (
 )
 
 // AuthJWT is the optional proxy-signed identity (ADR 0004). The mode is off
-// when the config.json block is absent. Read at start; a panel save never
-// changes it.
+// when the config.json block is absent. It is read at startup and cannot
+// be changed through the API.
 type AuthJWT struct {
 	Issuer   string `json:"issuer"`
 	Audience string `json:"audience"`

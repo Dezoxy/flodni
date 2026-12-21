@@ -142,7 +142,7 @@ class History(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path)
-        if path.path in {"/echo", "/control"}:
+        if path.path in {"/echo", "/api/live"}:
             return self.reply({})
         if self.headers.get("X-Api-Key") != credential("radarr-key"):
             return self.reply({}, 403)

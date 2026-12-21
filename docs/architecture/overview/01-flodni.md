@@ -119,15 +119,17 @@ One auth gate wraps both HTTP servers, the control API and the engine's
 server on port 8090. Every request is checked against one route-to-scope
 table, and a route with no registered scope is refused. Callers hold named
 tokens, kept as hashes in a token file that is read at start. A token carries
-only the scopes its caller needs, and `admin` implies all of them. The panel
-signs in with a login cookie, which is CSRF-checked on writes, or, optionally,
-through an identity-aware proxy that signs a JWT assertion for each panel
-user. The static panel page and the health and liveness probes are open, and
-only the two webhook routes accept `?token=`. With no token configured the
-gate is open and applies only the open-port refusals, which is meant for a
-trusted network; a single legacy `api_token` still works as one token with
-every scope. The details are in
-[ADR 0004](../decisions/0004-scoped-authentication.md).
+only the scopes its caller needs, and `admin` implies all of them. Only the
+health and liveness probes are open on the authenticated control port.
+Only the two webhook routes accept `?token=`. A legacy `api_token` holds
+all scopes. Without credentials, open-port refusals still apply.
+
+Dashboard hosts the browser interface. It uses a dedicated read token for
+monitoring. Administration requires the viewer login and a signed proxy
+assertion. Core checks that assertion against a nonempty admin email list
+on each operation. Open and legacy modes cannot serve these requests.
+See [ADR 0004](../decisions/0004-scoped-authentication.md) and
+[ADR 0026](../decisions/0026-dashboard-administration.md).
 
 ![Component view: the auth gate, the token file and who calls the control API](embed:Authentication)
 

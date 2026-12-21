@@ -16,19 +16,18 @@ anything that could leak a secret. Issues in the vendored
 
 ## Known limits
 
-Authentication on the control server (`metrics_port`, default 9080) is
-opt-in. Set `api_token` in `config.json` or `FLODNI_API_TOKEN` and every
-route except the static panel page (`GET /control`) and `GET /api/health`
-(status words only, no paths or values; its `warnings` array tells an
-unauthenticated caller whether play webhooks are arriving) needs
-`Authorization: Bearer <token>`; the two webhook routes also accept
-`?token=<token>`, because Plex cannot send headers. Unset, the
-API is open: bind it to loopback or a private network, never to an address
-other people can reach. Even then, `POST /api/config` refuses to set or change
-`api_token` and `POST /api/restart` is refused (403), so a client cannot pick
-or erase the next start's token; set it through the environment or
-`config.json`. GoStorm's `POST /shutdown` still stops the process without a
-token.
+Core's control server (`metrics_port`, default 9080) supports bearer
+authentication. With `api_token` or `FLODNI_API_TOKEN` set, service APIs
+require `Authorization: Bearer <token>`. Only the two webhook routes also
+accept `?token=<token>` for senders such as Plex. The open probes are
+`GET /api/live` and `GET /api/health`. Health reports status words
+and can reveal whether playback webhooks are arriving.
+
+Without authentication, ordinary service APIs are open. Keep both Core
+ports private. Core refuses to set or change `api_token` through the open
+API and refuses `POST /api/restart` (403). Set the token through the
+environment or `config.json`. GoStorm's `POST /shutdown` can still stop
+the process on an open engine port.
 
 Scoped tokens (`auth_tokens_file`, `FLODNI_AUTH_TOKENS_FILE`) replace the one
 shared token with named tokens that each hold a few scopes. See
@@ -68,19 +67,27 @@ refusal, so a run of guesses shows. A `library` token reaches the engine's add
 through Flodni, which accepts only an anchored `magnet:` hash for it; the
 in-process identity Flodni uses for its own engine calls is `admin` on the engine.
 
-The control panel can sit behind an identity-aware proxy (`auth_jwt`): a verified
-assertion is `admin` on the control port, checked for algorithm (RS256 or ES256,
-chosen by the key), issuer, audience and expiry, and an assertion can be replayed
-until it expires; a revoked key stays trusted until the next fetch, up to 24
-hours. The audience must be the application's own. A request authenticated by a
-cookie or the proxy's header, not by a bearer token, needs an `Origin` of the
-same host and port, `Sec-Fetch-Site: same-origin` when present and a JSON content
-type, and the engine port never reads either. The panel's session cookie
-(`flodni_session`) is `HttpOnly`, `SameSite=Strict`, host-only and good for 12 hours; a logout or a restart revokes every session (logout clears the cookie with the same `Secure` rule as login), but cookies ignore ports:
-the browser sends it to every port of the hostname, so run no other service you do
-not trust on the panel's hostname. `GET /control` answers
-`Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`, so
-another site cannot frame the panel.
+In scoped mode, Core accepts a
+[proxy-signed identity](docs/deploy/authentication.md#proxy-signed-identity-idp-mode)
+on the control port. A verified assertion grants `admin`
+on the service API. Core checks the algorithm (RS256 or ES256, chosen
+by the key), issuer, audience and expiry. An assertion can be replayed
+until expiry. A revoked key can stay trusted until the next fetch, up to
+24 hours. Use the application's own audience. Proxy-authenticated writes
+require a matching `Origin` host and port, JSON content type and
+`Sec-Fetch-Site: same-origin` when present. Keep `auth_panel_https` for
+HTTPS origin enforcement and transport security headers behind TLS
+termination. The engine port never accepts the proxy assertion.
+
+Core no longer provides a browser login or accepts a session cookie.
+[Dashboard Settings](docs/dashboard/administration.md) requires the
+Dashboard viewer login and a signed proxy assertion for an explicitly
+allowed administrator. The routes under `/api/dashboard/admin/` refuse
+bearer-only requests, including `admin` tokens. An empty
+`auth_jwt.allowed_emails` list denies Dashboard administration. Keep
+the Core API private and configure the proxy to overwrite any incoming
+assertion header. See the
+[migration guide](docs/deploy/authentication.md#move-browser-access-to-dashboard).
 
 With `api_token` alone, the same token also covers GoStorm's own server on port 8090 (torrent
 control, settings, `/stream`, shutdown): every route except `GET /echo`, the
@@ -116,11 +123,10 @@ host. IP literals, `localhost` and the machine's own hostname are always
 allowed, and the engine port also admits the `gostorm_url` host (a change there
 needs a restart). Scripts and containers that call by name, such as
 `http://flodni:9080`, must be listed; behind a gateway that rewrites `Host`,
-list the name the gateway sends. Without a token, a cross-site navigation to a
-data route is refused; `/control`, `/api/health` and `/echo` are exempt. A
-reverse proxy in front of the control port must keep the `Host` header, or the
-panel's saves get 403. The engine sends no CORS headers; `/shutdown` and the
-Plex webhook take POST only. GoStorm's server
+list the name the gateway sends. Without a token, a cross-site navigation
+to a data route is refused. The exemptions are `GET /api/health`,
+`GET /api/live` and the engine's `GET /echo`. The engine sends no CORS
+headers. `/shutdown` and the Plex webhook take POST only. GoStorm's server
 bounds header reads (10 s) and idle connections (120 s); it sets no read or
 write timeout, because streams and uploads are long-lived.
 
@@ -224,6 +230,16 @@ elsewhere from a raw URL is not masked), a JSON `"token":"..."` value, a bare to
 with no `token=` or `Authorization` around it, and the proxy JWT header. What a
 reverse proxy in front logs is outside Flodni.
 
-The repository holds no secrets; `config.json` is ignored by git and
-`config.json.example` carries placeholders. `config.json` holds `api_token` and the Plex token in clear text (with `auth_tokens_file` the credentials are hashes in that file instead): a save from the panel keeps the file's existing permission bits (a new file is created 0600), so keep it unreadable to other users. `GET /api/config` returns neither secret; the panel shows only whether a Plex token is set and where it comes from, and a save with the field empty keeps the stored one (the environment's is never written to the file). Changing `plex.url` needs the token typed again, and on an open port neither `plex.url` nor `plex.token` can be changed through the API, because the stored token is sent to whatever host the URL names. Or pass the secrets as `FLODNI_API_TOKEN` and `FLODNI_PLEX_TOKEN` instead. CI runs gitleaks on the full
-history, and GitHub secret scanning with push protection is enabled.
+The repository holds no secrets. Git ignores `config.json` and
+`config.json.example` carries placeholders. The file can hold `api_token`
+and the Plex token in clear text. API saves preserve existing permission
+bits and create new files with mode 0600. Keep it private.
+`GET /api/config` returns neither secret. Dashboard Settings shows only
+whether a Plex token is set and its source. An empty token field keeps
+the stored value. Changing the server origin requires re-entering the
+stored token or supplying a replacement. An open control port refuses
+changes to `plex.url` or `plex.token`. The environment variables
+`FLODNI_API_TOKEN` and `FLODNI_PLEX_TOKEN` can supply the respective
+credentials. The environment's Plex token is never written to the file.
+CI runs gitleaks on the full history, and GitHub secret scanning with push
+protection is enabled.

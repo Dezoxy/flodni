@@ -40,9 +40,9 @@ Uncached ranges still need an available source.
 | [Bridge](bridge/README.md) | Accept Sonarr and Radarr jobs and stage links to files on the mount. | No |
 | [Dashboard](dashboard/README.md) | Monitor Core and Bridge in [nine views](dashboard/README.md#views) and manage [settings](docs/dashboard/administration.md) with proxy authorization. | No |
 
-Playback goes directly through Core. Manage settings in its
-[panel](docs/deploy/authentication.md#finding-a-setting-in-the-control-panel)
-independently of Dashboard.
+Playback goes directly through Core. Manage it through the
+[private service APIs](docs/deploy/authentication.md) or enable
+[Dashboard Settings](docs/dashboard/administration.md) for administrators.
 
 ## Quick start
 
@@ -73,7 +73,7 @@ Older bookmarks lead to the corresponding group below.
 | Choose a source | <a name="choose-a-source"></a><a name="playback-and-caching"></a>[BitTorrent and Usenet](docs/getting-started/overview.md), [Usenet setup and recovery](docs/deploy/usenet.md) |
 | Connect Sonarr and Radarr | [Bridge setup](docs/bridge/setup.md), [torrent readiness](docs/bridge/readiness.md), [import troubleshooting](docs/bridge/troubleshooting.md) |
 | Deploy Core | <a name="running"></a>[Docker](docs/deploy/docker.md), <a name="fuse-mount-options"></a>[FUSE options](docs/reference/fuse.md), <a name="core-image-migration"></a>[upgrades](docs/deploy/upgrades.md) |
-| Control access | <a name="scoped-tokens-auth_tokens_file"></a><a name="the-scopes"></a><a name="one-token-per-caller"></a><a name="finding-a-setting-in-the-control-panel"></a><a name="panel-sign-in-session-cookie"></a><a name="upgrading-from-v02x-to-v030"></a><a name="proxy-signed-identity-idp-mode"></a>[Tokens, sign-in and proxy settings](docs/deploy/authentication.md) |
+| Control access | <a name="scoped-tokens-auth_tokens_file"></a><a name="the-scopes"></a><a name="one-token-per-caller"></a><a name="finding-a-setting-in-the-control-panel"></a><a name="panel-sign-in-session-cookie"></a><a name="upgrading-from-v02x-to-v030"></a><a name="proxy-signed-identity-idp-mode"></a>[Tokens, proxy identity and browser migration](docs/deploy/authentication.md) |
 | Manage a library | <a name="filing-and-naming"></a><a name="engine-add-semantics"></a>[Filing](docs/library/filing.md), <a name="stub-contents-and-the-stub-scrub"></a><a name="listing-stubs"></a><a name="auditing-stubs-against-the-engines-file-list"></a><a name="a-stub-the-engine-does-not-store"></a><a name="a-stub-whose-file-index-is-stale"></a>[stubs](docs/library/stubs.md), <a name="removing-a-title"></a><a name="replacing-a-release"></a>[replacement and removal](docs/library/replacement.md), <a name="cold-releases"></a><a name="file-a-large-tv-pack"></a><a name="change-policy-without-filing-again"></a><a name="what-a-scan-can-still-read"></a><a name="migration-and-rollback"></a>[cold releases](docs/library/cold-releases.md) |
 | Tune playback | <a name="foreground-read-deadlines"></a><a name="page-cache-on-a-second-open"></a>[Read deadlines](docs/playback/playback.md), <a name="reader-budget-counting-always-refusal-opt-in-off-by-default"></a>[reader budget](docs/playback/reader-budget.md), <a name="play-webhook"></a><a name="keep-alive"></a>[Play webhook](docs/playback/plex.md#play-webhook), <a name="hide-embedded-subtitles"></a><a name="prepare-an-existing-library-once"></a><a name="playback-priority-during-preparation"></a><a name="recover-a-job-before-downgrading"></a>[subtitles](docs/playback/subtitles.md) |
 | Manage caches | <a name="read-ahead-cache"></a><a name="fill-pacing"></a>[Read-ahead and pacing](docs/playback/read-ahead.md), <a name="warmup-cache-eviction"></a><a name="cache-disk"></a><a name="warm-on-add"></a><a name="warm-the-next-episode-built-off-by-default"></a>[warmup, catch-up and eviction](docs/playback/warmup.md) |

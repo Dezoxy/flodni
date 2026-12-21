@@ -43,8 +43,8 @@ Once the FUSE mount is up and the startup walk with its prunes has finished, the
 daemon logs one line, `[Startup] report {json}`, and serves the same object at
 `GET /api/startup` on the control port; in the `json` log format the line's
 `msg` carries that object byte for byte, as in the text format. The endpoint
-needs the token like every route but the panel page and `/api/health`, and
-answers 503 until the report exists.
+requires `read` in scoped mode and answers 503 until the report exists.
+The health and liveness probes remain open.
 It is built once and does not change afterwards. A pre-upgrade rehearsal can
 read it instead of grepping the startup lines; those lines keep their text for
 now (a test pins them), and the report is the interface that will stay stable

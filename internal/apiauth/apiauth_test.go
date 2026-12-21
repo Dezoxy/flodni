@@ -36,7 +36,7 @@ func TestMiddleware(t *testing.T) {
 		{"wrong header", tok, "GET", "/api/config", "Bearer wrong", 401},
 		{"wrong length header", tok, "GET", "/api/config", "Bearer " + tok + "x", 401},
 		{"basic scheme", tok, "GET", "/api/config", "Basic " + tok, 401},
-		{"control page open", tok, "GET", "/control", "", 200},
+		{"retired page requires auth", tok, "GET", "/control", "", 401},
 		{"control POST not open", tok, "POST", "/control", "", 401},
 		{"health open", tok, "GET", "/api/health", "", 200},
 		{"health POST not open", tok, "POST", "/api/health", "", 401},

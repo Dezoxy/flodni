@@ -42,5 +42,6 @@ component flodni.daemon "Authentication" "Who may call the control API and the e
     include operator
     include automation
     include idProxy
+    include dashboard
     autoLayout tb 300 150
 }

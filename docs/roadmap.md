@@ -300,7 +300,8 @@ are in engineering days. See the
 17. **Dashboard architecture and data contracts.** [IMPLEMENTED] The
     [separate viewer](dashboard/contracts.md) has its own release cycle.
     It uses HTTP Basic behind a [private HTTPS proxy](dashboard/install.md)
-    and optional, independent read-only connections to Core and Bridge.
+    and optional read connections to Core and Bridge. Administration
+    requires a verified proxy identity in addition to the viewer login.
 18. **Visual system, navigation and responsive layout.** [IMPLEMENTED]
     The [interface](dashboard/interface.md) uses local assets, keyboard
     search, a mobile drawer and reduced motion. Service health shows
@@ -341,12 +342,13 @@ are in engineering days. See the
     Episode labels come from recognized stored names without enrichment.
     Local illustrations stand in for artwork. Cold policy describes
     automatic warming and cannot establish current cache usage.
-26. **Modernize the configuration panel.** [IMPLEMENTED] Core's separate
-    [`/control` panel](../internal/daemon/settings.html) has keyboard search,
-    inline validation and independent load and save feedback. Keep it
-    behind administrator authentication. Dashboard has no admin actions.
+26. **Unify browser access.** [IMPLEMENTED] [Dashboard Settings](dashboard/administration.md)
+    provides Core and engine settings, keyboard search, validation and
+    separate save controls. Core verifies the signed identity against a
+    nonempty admin email list. Core no longer serves a panel or accepts
+    a login cookie. Health checks use `/api/live`.
 27. **Browser tests, performance and release qualification.** [IMPLEMENTED]
-    [Chrome checks in CI](dashboard/browser-tests.md) cover all nine views
+    [Chrome checks in CI](dashboard/browser-tests.md) cover the nine viewer pages and Settings
     with synthetic sources at three widths.
     [Measurements](dashboard/performance.md) cover simulated load and one
     aggregate Core request with a mounted file held open. Sustained
@@ -561,8 +563,8 @@ Releases and deployment are scheduled separately.
 
 1. **Opt-in token on the control API.** [FINISHED] `api_token` or
    `FLODNI_API_TOKEN` enables bearer-token auth on every control route except
-   the static panel page; webhooks may pass the token as a query parameter.
-   Unset keeps today's open API.
+   health and liveness probes. Webhooks can take a token in the URL.
+   Dashboard administration requires scoped mode and proxy identity.
 2. **Unit tests on the read path.** [FINISHED] Cover the read decision tree in
    `internal/daemon/handle.go` and the pump's decision helpers, the
    prerequisite for the `App` struct.
@@ -1257,6 +1259,9 @@ designed, not built.
     torrent answers 400 instead of panicking (#295).
 
 ## Authentication (v0.3.0)
+
+This section records the original rollout. [ADR 0026](architecture/decisions/0026-dashboard-administration.md)
+supersedes the panel login and browser access described below.
 
 Scoped tokens, a hashed token file and a panel sign-in that needs no token in
 the browser. Design: [ADR 0004](architecture/decisions/0004-scoped-authentication.md).

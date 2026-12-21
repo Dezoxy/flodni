@@ -136,8 +136,9 @@ logs and the repository.
   to the proxy's private health checker. Allow `/` and the exact local
   [asset paths](contracts.md#http-contract) for your version.
   With Core configured, allow `/api/movies` and `/api/tv` for the
-  [library](library-api.md). Keep Core's `/control` settings panel, both
-  source listeners and `/api/dashboard/v1` outside the viewer proxy.
+  [library](library-api.md). Keep both source listeners and
+  `/api/dashboard/v1` outside the viewer proxy. Point health checks at
+  the correct service. Core uses `/api/live`, Dashboard uses `/healthz`.
 - Disable access logs, request and response capture, caching, CORS and
   external scripts, fonts or artwork. Rate-limit logins and set connection
   and request timeouts. Keep headers, queries, URLs, media titles and player

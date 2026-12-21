@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"flodni/internal/apiauth"
 	"flodni/internal/apiauth/authtest"
 )
 
@@ -53,7 +52,7 @@ func TestControlResponsesCarryNosniffAndReferrerPolicy(t *testing.T) {
 
 // HSTS only where the panel is known to be https: a request over TLS, the first
 // X-Forwarded-Proto element, or auth_panel_https. Never over plain http.
-func TestHSTSOnlyWhenThePanelIsKnownHTTPS(t *testing.T) {
+func TestHSTSOnlyWhenTheControlPortIsKnownHTTPS(t *testing.T) {
 	plain := newScopedFixture(t, "")
 	cfgHTTPS := newScopedFixture(t, `,"auth_panel_https":true`)
 	for _, tc := range []struct {
@@ -70,7 +69,7 @@ func TestHSTSOnlyWhenThePanelIsKnownHTTPS(t *testing.T) {
 		{"TLS", plain, func(r *http.Request) { r.TLS = &tls.ConnectionState{} }, true},
 		{"auth_panel_https", cfgHTTPS, func(*http.Request) {}, true},
 	} {
-		for _, path := range []string{"/control", "/api/live", "/nope"} {
+		for _, path := range []string{"/api/config", "/api/live", "/nope"} {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
 			req.Host = "panel.example:9080"
 			tc.mod(req)
@@ -84,25 +83,5 @@ func TestHSTSOnlyWhenThePanelIsKnownHTTPS(t *testing.T) {
 				t.Errorf("%s %s: HSTS = %q over plain http", tc.name, path, got)
 			}
 		}
-	}
-}
-
-// The panel keeps its frame refusal next to the new headers, through the real gate.
-func TestPanelKeepsFrameHeadersThroughTheGate(t *testing.T) {
-	s := newScopedFixture(t, "")
-	stub := func(http.ResponseWriter, *http.Request) {}
-	h := fillStubs(controlHandlers{}, stub)
-	h.Panel = handlePanel
-	routes := apiauth.NewRegistrar()
-	registerControlRoutes(routes, h)
-	gate := newControlGate(routes, s.fx.Tokens, nil, gc())
-	req := httptest.NewRequest(http.MethodGet, "/control", nil)
-	req.Host = "panel.example:9080"
-	rec := httptest.NewRecorder()
-	gate.ServeHTTP(rec, req)
-	hd := rec.Header()
-	if hd.Get("Content-Security-Policy") != "frame-ancestors 'none'" || hd.Get("X-Frame-Options") != "DENY" ||
-		hd.Get("X-Content-Type-Options") != "nosniff" || hd.Get("Referrer-Policy") != "same-origin" {
-		t.Errorf("panel headers: %v", hd)
 	}
 }

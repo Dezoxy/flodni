@@ -10,14 +10,10 @@ import (
 // route). It is the outermost layer of the control gate, so no route can miss it.
 //
 //   - X-Content-Type-Options: nosniff, so a JSON or text body is never read as HTML.
-//   - Referrer-Policy: same-origin, so a link out of the panel leaks nothing; the
-//     panel's own same-origin requests keep their Referer.
+//   - Referrer-Policy: same-origin, so cross-origin requests omit the Referer.
 //   - Strict-Transport-Security, only when the request is known to be https (TLS,
 //     the first X-Forwarded-Proto element, or auth_panel_https). Over plain http the
 //     browser ignores it, and it would pin a host that has no https.
-//
-// The panel's frame refusal stays in the panel handler. No Content-Security-Policy is
-// added here: the panel page runs an inline script, which a script-src would break.
 func withSecurityHeaders(panelHTTPS bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()

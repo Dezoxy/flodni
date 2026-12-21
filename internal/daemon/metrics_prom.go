@@ -26,7 +26,7 @@ import (
 // handlePrometheus serves GET /metrics/prometheus: the text exposition of the
 // counters and histograms the daemon already keeps. It reads counters the daemon
 // keeps in memory and never calls the engine, so a scrape takes no engine lock. It sits behind the
-// control token like every route but /control and /api/health.
+// control gate, which exempts only GET /api/health and GET /api/live.
 func handlePrometheus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)

@@ -9,9 +9,9 @@ flodni = softwareSystem "Flodni" "Presents torrents and optional Usenet posts as
         usenet = component "Usenet Reader" "Maps direct videos and stored RAR ranges, checks availability and verifies yEnc articles. Decrypts supported archive ranges when enabled. internal/usenet." "Go" "Layer Runtime"
         engine = component "Torrent Engine" "GoStorm on a vendored anacrolix/torrent: sessions, piece priority, read-ahead and the piece cache. Its HTTP server on port 8090 is gated by the API auth gate, with the bearer header only. internal/gostorm." "Go" "Layer Runtime"
         library = component "Library Manager" "Files, replaces and removes stubs. Owns each release's warm policy. internal/library." "Go" "Layer Runtime"
-        control = component "Control API and Panel" "HTTP API and control panel for configuration, library operations and metrics. Every route but the panel page and the health and liveness probes sits behind the API auth gate. internal/daemon, internal/library." "Go net/http" "Layer Runtime,Web UI"
+        control = component "Control API" "Serves configuration, library operations, monitoring and proxy-authorized administration. Core serves no browser interface. internal/daemon, internal/library." "Go net/http" "Layer Runtime"
         warmup = component "Index Cache" "Keeps each file's head and index bytes on disk so a scan or a seek answers before the swarm does. internal/warmup." "Go" "Layer Runtime"
-        authGate = component "API Auth Gate" "Wraps both HTTP servers and checks every request against one route-to-scope table: a route with no registered scope is refused. A named token holds scopes (webhook, metrics, read, library, file_action, scrape, engine, upload, admin, which implies all); a verified proxy assertion or a panel login cookie is admin on the control port only, and a cookie write is CSRF-checked. With no token configured it is open, for a trusted network, and applies only the open-port refusals; a single legacy api_token counts as one token with every scope. Counts refusals in flodni_auth_refusals_total. internal/apiauth, ADR 0004." "Go net/http" "Layer Runtime"
+        authGate = component "API Auth Gate" "Enforces route scopes on both servers. Core verifies signed proxy assertions and checks write origins. Dashboard administration also requires an allowlisted email. internal/apiauth, ADRs 0004 and 0026." "Go net/http" "Layer Runtime"
         warmer = component "Warm on Add and Catch-up" "Fills head and tail windows for eligible releases. Skips cold releases. Catch-up can evict never-played files. Off by default. internal/warmer." "Go" "Layer Runtime"
         preparation = component "Library Preparation" "Checks filed video identities and prepares verified subtitle plans. One explicit run at a time. internal/daemon." "Go" "Layer Runtime"
     }
@@ -57,7 +57,7 @@ flodni = softwareSystem "Flodni" "Presents torrents and optional Usenet posts as
 }
 
 mediaServer -> flodni.daemon.vfs "Scans and reads media files from" "FUSE mount"
-operator -> flodni.daemon.control "Configures and monitors through" "HTTP"
+operator -> flodni.daemon.control "Calls service APIs with a scoped token on" "HTTP/JSON"
 operator -> flodni.daemon.preparation "Runs the local subtitle-plans command" "Unix socket"
-idProxy -> flodni.daemon.control "Forwards panel requests with a signed assertion to" "HTTP, signed JWT"
+dashboard -> flodni.daemon.control "Reads summaries and sends fixed admin actions to" "HTTP/JSON, read token or signed JWT"
 automation -> flodni.daemon.control "Adds, replaces and removes titles through" "HTTP/JSON"

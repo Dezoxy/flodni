@@ -232,8 +232,8 @@ closed torrent and reports the engine's state for it before the pass).
   (about 190 files at the default 15 GB at a time; room freed by evictions is
   filled again), so it can cost a private tracker one download per not-warm
   title.
-- **Switch.** `warm_on_add` is read at each add, so a change saved in the
-  control panel applies to the next add. Switching it off drops the queue and
+- **Switch.** `warm_on_add` is read at each add, so a change saved through
+  the Core API applies to the next add. Switching it off drops the queue and
   stops a running fill at its next check. It works only with `warmup_dir` set
   (index mode, where nothing reaches the SSD before its pieces pass their
   checksum). With `warm_on_add` set and `warmup_dir` empty, Flodni logs one
@@ -317,8 +317,8 @@ closed torrent and reports the engine's state for it before the pass).
   - **Pace.** `warm_catchup_per_hour` (default 20) paces feeds by file count.
     A pack can start many files together and delay the next title by that
     many intervals. Consider this before switching a large pack to normal.
-    Each feed reads the setting again, so a control panel change applies to
-    a running pass. `0` turns catch-up and day-scale retries off. A negative
+    Each feed reads the setting again, so a configuration save applies
+    to a running pass. `0` turns catch-up and day-scale retries off. A negative
     value is logged and replaced by 20. A pace raised from 0, or `warm_on_add`
     switched on, takes effect at the next pass: up to 6 hours later, or at a
     restart. A pass feeds one title at a time while the warmer is idle.
@@ -394,8 +394,9 @@ closed torrent and reports the engine's state for it before the pass).
     for room), and the `pass_start` line carries `"rewarm"`, how many of the
     pending files are re-warms. Files left evicted stay `evicted`.
   - **Quota.** Catch-up fills only free space by default. Set
-    `warm_catchup_evict_never_played` to `true` in config.json or the control
-    panel to let it evict cached windows of files without a confirmed play.
+    `warm_catchup_evict_never_played` to `true` in `config.json` or
+    [Dashboard Settings](../dashboard/administration.md) to allow eviction
+    of cached windows for files without a confirmed play.
     It needs the state database and at least one confirmed play in the
     library to evict. Plays confirmed by the playback webhook or the
     library confirm API protect their files from catch-up eviction, including

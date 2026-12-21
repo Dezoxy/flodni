@@ -10,8 +10,7 @@ type Identity struct {
 	// verified proxy assertion, "internal" for Flodni's own in-process calls.
 	Name   string
 	Scopes ScopeSet
-	// Ambient is true when a browser attaches the credential by itself (a cookie or
-	// the proxy's assertion), so the CSRF rules applied to it.
+	// Ambient marks proxy authentication, which requires CSRF checks.
 	Ambient bool
 	// ProxyEmailAllowed is set only for a scoped proxy assertion that the
 	// verifier matched against a nonempty allowlist. No email is retained.

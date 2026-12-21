@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	_ "embed"
 	"errors"
 	"flag"
 	"flodni/internal/apiauth"
@@ -119,9 +118,8 @@ var virtualMountPath string
 var backgroundStopChan = make(chan struct{})
 var backgroundStopOnce sync.Once
 
-// restartExitCode tells a supervisor that this exit was a restart request from
-// the Control Panel, not a crash. The Docker entrypoint restarts only on this
-// code; systemd restarts on any. Keep in sync with docker-entrypoint.sh.
+// restartExitCode signals an API restart request. The Docker entrypoint
+// restarts only on this code. Keep in sync with docker-entrypoint.sh.
 const restartExitCode = 75
 
 var restartRequested atomic.Bool
@@ -180,9 +178,6 @@ func safeGo(fn func()) {
 		fn()
 	}()
 }
-
-//go:embed settings.html
-var settingsHTML []byte
 
 // checkHardwareSupport warns when the CPU sits below the Raspberry Pi 4's effective floor.
 // On amd64 that means AVX2: any x86_64 CPU without it (everything before ~2013, Haswell/
@@ -753,19 +748,8 @@ func Run() {
 	ctl.Startup = app.startup.handler
 	ctl.WarmupEvict = newWarmupEvictHandler(evictWarmupTo)
 
-	ctl.Panel = handlePanel
-
-	// The panel's login cookie (scoped mode only; 404 elsewhere). The gate reads the
-	// cookie through controlSession.Verify.
-	controlSession := newControlSession(app.auth, logger, gc().AuthPanelHTTPS)
-	ctl.Login, ctl.Logout = controlSession.Login, controlSession.Logout
-
 	ctl.Config = handleConfig
 
-	// Same-origin proxy to the GoStorm settings API. The Control Panel must not
-	// build an absolute URL of its own: behind a reverse proxy the GoStorm port is
-	// not exposed, and an http:// call from an https:// page is blocked as mixed
-	// content, which left the whole GoStorm section empty and unsaveable.
 	ctl.GostormSettings = gostormSettingsProxy
 
 	ctl.Restart = handleRestart
@@ -904,7 +888,7 @@ func Run() {
 	registerControlRoutes(routes, ctl)
 	controlSrv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", gc().MetricsPort),
-		Handler:           newControlGate(routes, app.auth, app.jwt, gc(), apiauth.WithCookie(controlSession.Verify)),
+		Handler:           newControlGate(routes, app.auth, app.jwt, gc()),
 		ErrorLog:          redact.ErrorLog(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,

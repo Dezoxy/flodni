@@ -14,12 +14,11 @@ import (
 	"time"
 )
 
-// handleConfig serves GET and POST /api/config.
+// handleConfig serves the service and Dashboard admin configuration routes.
 func handleConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
 		w.Header().Set("Content-Type", "application/json")
-		// The tokens are never returned; plex_token_source tells the panel whether a
-		// Plex token is in use and where it comes from ("env", "file" or "").
+		// Both routes report the Plex token source without returning either token.
 		cfg := gc().Redacted()
 		if r.Pattern == dashboardAdminConfig {
 			// The Dashboard never edits the proxy policy or token store.
@@ -102,7 +101,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			newCfg.PrepareSubtitlePlansOnAdd = *posted.PrepareSubtitlePlansOnAdd
 		}
 		// Only the owner editing the file can opt in to maintenance. Keep
-		// an edit pending restart even when the panel echoes its old value.
+		// an edit pending restart even when a client posts the running value.
 		if v := posted.SubtitlePlanMaintenance; v != nil && *v != onDisk.SubtitlePlanMaintenance && *v != gc().SubtitlePlanMaintenance {
 			http.Error(w, "subtitle_plan_maintenance is startup-only; edit config.json", configValidationStatus(r))
 			return
@@ -141,21 +140,15 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else {
-			// auth_jwt names who counts as an admin at the next start: startup-only in every
-			// mode. A post that carries a block is refused unless it equals the file's or the
-			// running one (the panel echoes the running block, which a hand edit not yet
-			// picked up makes differ from the file's). Either way the file's block is kept
-			// as it is, so a post without one must not drop it and a hand edit survives.
+			// A service client may post the running auth_jwt block after an
+			// owner edits the file. Preserve the file's policy for the next start.
 			if newCfg.AuthJWT != nil && !newCfg.AuthJWT.Same(onDisk.AuthJWT) && !newCfg.AuthJWT.Same(gc().AuthJWT) {
 				refuseOpenPort(w, r, http.StatusForbidden, "auth_jwt is startup-only; edit config.json")
 				return
 			}
 			newCfg.AuthJWT = onDisk.AuthJWT
-			// auth_tokens_file is read at start and never changed through the API, in every
-			// mode. A post that names another path is refused; an absent or equal one (the
-			// file's, or the running one the panel echoes, which may come from the
-			// environment) saves as before. Either way the file's own value is written back,
-			// never a posted one and never the environment's.
+			// A service client can also return the running token path, which
+			// may come from the environment. Always keep the path on disk.
 			if p := newCfg.AuthTokensFile; p != "" && p != onDisk.FileAuthTokensFile() && p != gc().AuthTokensFile {
 				refuseOpenPort(w, r, http.StatusForbidden, "auth_tokens_file is startup-only; edit config.json, then restart flodni")
 				return
@@ -181,26 +174,24 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else if !scoped {
-			// The panel never sees the token; an empty post keeps the one in the file.
+			// GET redacts the token. An empty value preserves the file token.
 			newCfg.APIToken = gc().ResolveAPIToken(newCfg.APIToken)
 		}
-		// A panel save keeps the list as the file holds it, never the environment's. On the
-		// open path HostsSaveChanged has already done this; here it covers the token path.
+		// Preserve the file's host list when the environment overrides it.
+		// The open path has already called HostsSaveChanged.
 		if app.authOn() {
 			onDisk.HostsSaveChanged(&newCfg, gc())
 		}
-		// The stored token goes wherever plex.url points, and the panel cannot read it
-		// back, so a changed URL without a typed token would let a caller aim the token
-		// at a host of their choosing.
+		// Require the token again when changing the Plex origin so a client
+		// cannot redirect the stored credential to a host of its choosing.
 		if newCfg.Plex.Token == "" && onDisk.Plex.Token != "" && plexURLChanged(newCfg.Plex.URL, onDisk.Plex.URL) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusConflict)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "re-enter the Plex token when changing plex.url"})
 			return
 		}
-		// The panel never sees the Plex token either. An empty post keeps the one the
-		// file holds now (read fresh, like the api_token hand edit); a typed one is
-		// taken as given. An environment token is never written to the file.
+		// An empty Plex token keeps the file's current value, including any
+		// hand edit. Never copy an environment token into the file.
 		newCfg.Plex.Token = onDisk.ResolvePlexToken(newCfg.Plex.Token)
 		// Paths that came from the command line are not written to the
 		// file: keep what the file had.
@@ -233,8 +224,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		// RootPath comes from -path at startup, not from the file; without it
 		// GetStateDir falls back to /home/pi/STATE after every save.
 		cfg.RootPath = gc().RootPath
-		// Keep the running startup value so a panel can keep echoing it while
-		// an on-disk change waits for restart.
+		// Keep reporting the running values while file edits await restart.
 		cfg.UsenetCacheQuotaMiB = gc().UsenetCacheQuotaMiB
 		cfg.DynamicCacheQuota = gc().DynamicCacheQuota
 		cfg.UsenetWarmOnAdd = gc().UsenetWarmOnAdd
@@ -255,17 +245,12 @@ func configValidationStatus(r *http.Request) int {
 	return http.StatusForbidden
 }
 
-// refuseScopedSave holds the startup-only settings in scoped mode (ADR 0004): api_token,
-// auth_tokens_file, auth_jwt and auth_panel_https are read at start and never changed
-// through the API, so a leaked admin token, a session or an admitted proxy user cannot
-// plant a credential, or their own issuer, that outlives the owner's rotation and a
-// restart. A post that names one is refused (nothing written) unless it equals the
-// running value or the file's current one (the panel echoes the running one, which a hand
-// edit not yet picked up makes differ from the file's). Either way the file's current
-// value (onDisk, the read the 409 check already made) is written back, as in the other
-// modes, so a hand edit made since the start survives a save. api_token must stay unset.
-// A live gostorm_url that is not loopback is refused too: the next start would
-// refuse it. It reports whether it answered.
+// refuseScopedSave protects startup-only authentication settings (ADR 0004).
+// Neither a bearer admin nor a proxy user can install credentials or an issuer.
+// Service clients may post running values. Dashboard omits the JWT policy
+// and leaves the token path blank. Both saves preserve pending edits on disk.
+// Scoped mode also requires an unset api_token and a loopback gostorm_url.
+// It reports whether it answered.
 func refuseScopedSave(w http.ResponseWriter, r *http.Request, newCfg *config.Config, onDisk *config.Config) bool {
 	run := gc()
 	switch {

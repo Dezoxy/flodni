@@ -124,7 +124,7 @@ fi
 flodni_pid=""
 stopping=""
 
-# Exit code flodni uses to ask for a restart (Control Panel button). Any other
+# Exit code Core uses for a restart requested through the API. Any other
 # code ends the container, so a real crash still hands control to Docker's
 # restart policy. Keep in sync with restartExitCode in internal/daemon/main.go.
 RESTART_EXIT_CODE=75
@@ -143,10 +143,8 @@ shutdown() {
 
 trap shutdown INT TERM EXIT
 
-# Flodni logs to stdout only; under systemd the unit appends that to a file, but a
-# container has nothing doing so, which left the Control Panel's log viewer empty while
-# "docker logs" worked. A FIFO feeds tee, which writes both destinations - and keeps $!
-# pointing at flodni, which a plain pipeline would not.
+# Core logs to stdout. The FIFO lets tee append to the log file while keeping
+# output in "docker logs" and $! pointing at Core for signal handling.
 LOG_FILE="${FLODNI_LOG_FILE:-${TIRAMISU_LOG_FILE:-$LOG_DIR/tiramisu.log}}"
 LOG_FIFO="$(mktemp -u /tmp/flodni-log.XXXXXX)"
 if mkfifo "$LOG_FIFO" 2>/dev/null; then
@@ -160,8 +158,7 @@ else
   LOG_FIFO=""
 fi
 
-# Supervision loop: without it a Control Panel restart would stop the container,
-# since the entrypoint is PID 1's only child and nothing restarts it.
+# Supervise Core so an API restart keeps the container running.
 while :; do
   echo "Starting flodni" >&2
   if [ -n "$LOG_FIFO" ]; then
@@ -181,7 +178,7 @@ while :; do
   if [ -n "$stopping" ] || [ "$exit_code" -ne "$RESTART_EXIT_CODE" ]; then
     break
   fi
-  echo "Restart requested from the Control Panel" >&2
+  echo "Restart requested through the Core API" >&2
 done
 
 if [ -n "$LOG_FIFO" ]; then

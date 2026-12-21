@@ -218,7 +218,7 @@ priority. Try the following in disposable profiles before rollout.
 #### Make capacity and provider health visible
 
 - Show source, last check, reason for failure, active reads and a manual
-  recheck in the control panel. Export aggregate metrics for Grafana by
+  recheck in an administrator view. Export aggregate metrics for Grafana by
   source and outcome. Include connection utilization, throughput, RAM,
   cache hits, admission time, start and seek latency, stale checks,
   failed reads and replacement outcomes. Keep credentials, queries,

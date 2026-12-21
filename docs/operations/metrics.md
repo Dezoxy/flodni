@@ -3,7 +3,7 @@
 [Documentation](../README.md)
 
 `GET /metrics/prometheus` on the control port serves the Prometheus text
-format 0.0.4, next to the JSON at `/metrics` that the control panel reads.
+format 0.0.4 alongside the JSON endpoint at `/metrics`.
 It follows the token rule of the other control routes: open when no token is
 set, the bearer header only when one is (no `?token=`). It answers `GET`
 only, with 405 and `Allow: GET` otherwise. A scrape reads in-memory counters

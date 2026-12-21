@@ -5,9 +5,10 @@
 ## Hide embedded subtitles
 
 Set `"hide_embedded_subtitles": true` in `config.json` or enable **Hide embedded
-subtitles** in the control panel. Save and restart Flodni. The default is
-`false`. The restart gives every reader and the kernel page cache the same
-view for the lifetime of the mount.
+subtitles** in [Dashboard Settings](../dashboard/administration.md).
+Save and restart Flodni. The default is `false`. The restart gives every
+reader and the kernel page cache the same view for the lifetime of the
+mount.
 
 Flodni presents Matroska text and bitmap subtitle tracks as opaque
 metadata. In conventional self-contained, nonfragmented MP4, it hides
@@ -98,7 +99,7 @@ logs the start and result of an extended scan.
 
 To reuse completed plans after a restart, set `persist_subtitle_plans`
 to `true` in `config.json` or enable **Keep subtitle plans across restarts**
-in the control panel, then restart. The default is `false`. This setting
+in Dashboard Settings, then restart. The default is `false`. This setting
 requires subtitle hiding and an existing `warmup_dir`. Flodni keeps the
 plans under `warmup_dir/subtitle-plans` in a private directory. New
 records live at `subtitle-plans/v2/<prefix>/<full-digest>`, using the
@@ -194,7 +195,7 @@ submissions, and failures. For an item the pass missed or could not verify,
 use Plex's per-item **Analyze** after Flodni has mounted with the desired
 setting.
 
-Save any pending control panel edits before changing `config.json`.
+Save pending Dashboard settings before changing `config.json`.
 To pause the automatic Analyze pass in either direction, set
 `"pause_plex_subtitle_migration": true` in `config.json` and restart Flodni
 when idle. Flodni continues to serve the configured subtitle view, refresh
@@ -221,7 +222,7 @@ requests. Check Plex's subtitle menu for an individual result.
 Set `subtitle_plan_maintenance` in the configuration file and restart
 Flodni to enable explicit preparation. It defaults to `false`. This
 requires subtitle hiding, persistent plans and a writable index cache.
-The panel preserves the file setting. Neither startup nor a schedule
+Core preserves this setting on API saves. Neither startup nor a schedule
 launches work. This operation never asks Plex to analyze an item.
 
 Run `flodni subtitle-plans` as the daemon's user on the same host. In a
