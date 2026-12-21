@@ -73,8 +73,10 @@ APPS = {
 KEY_DIR = Path(os.environ.get("KEY_DIR", "/run/secrets"))
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
 # Where the symlink folders live, as Radarr and Sonarr see the path too.
-LINK_ROOT = Path(os.environ.get("LINK_ROOT", "/media/cloud-downloads"))
-CLOUD_ROOT = os.environ.get("CLOUD_ROOT", "/cloud/virtual").rstrip("/")
+LINK_ROOT_RAW = os.environ.get("LINK_ROOT", "/media/cloud-downloads")
+CLOUD_ROOT_RAW = os.environ.get("CLOUD_ROOT", "/cloud/virtual")
+LINK_ROOT = Path(LINK_ROOT_RAW)
+CLOUD_ROOT = CLOUD_ROOT_RAW.rstrip("/")
 PORT = os.environ.get("PORT", "8080")
 TORRENT_READINESS = os.environ.get("BRIDGE_TORRENT_READINESS", "0")
 # Category -> the application that grabs into it.
@@ -586,7 +588,9 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
-def request(url, data=None, headers=None, timeout=60, method=None):
+def request(
+    url, data=None, headers=None, timeout=60, method=None, *, strict_json=False
+):
     body = json.dumps(data).encode() if isinstance(data, (dict, list)) else data
     hdrs = (
         {"Content-Type": "application/json"} if isinstance(data, (dict, list)) else {}
@@ -596,6 +600,8 @@ def request(url, data=None, headers=None, timeout=60, method=None):
     )
     with HTTP.open(req, timeout=timeout) as response:
         raw = response.read()
+    if strict_json:
+        return json.loads(raw, object_pairs_hook=unique_fields)
     try:
         return json.loads(raw) if raw else None
     except ValueError:
@@ -1698,7 +1704,7 @@ def submission(category, items):
 # --- torrent state --------------------------------------------------------------------
 
 
-def save_journal(path, rows, *, indent=None):
+def save_journal(path, rows, *, indent=None, guard=None):
     with tempfile.NamedTemporaryFile(
         mode="w", dir=path.parent, prefix=f".{path.stem}-journal-", delete=False
     ) as stream:
@@ -1706,6 +1712,8 @@ def save_journal(path, rows, *, indent=None):
         try:
             json.dump(rows, stream, indent=indent)
             stream.close()
+            if guard is not None and not guard():
+                raise FilingCancelled
             temporary.replace(path)
         finally:
             temporary.unlink(missing_ok=True)
@@ -1792,9 +1800,10 @@ def report_mounted(_job, outcome):
 class MountedChecks:
     """Two workers share eight job slots. Requeue a pack after each file."""
 
-    def __init__(self, require_current, on_result):
+    def __init__(self, require_current, on_result, on_done=None):
         self.require_current = require_current
         self.on_result = on_result
+        self.on_done = on_done
         self.queue = queue.Queue(maxsize=MOUNTED_CAPACITY)
         self.slots = threading.BoundedSemaphore(MOUNTED_CAPACITY)
         self.workers = [
@@ -1860,7 +1869,193 @@ class MountedChecks:
             finally:
                 if not requeued:
                     self.slots.release()
+                    if self.on_done:
+                        self.on_done(job)
                 self.queue.task_done()
+
+
+READINESS_WINDOW = 1800
+READINESS_PASS = 120
+READINESS_DELAYS = (15, 30, 60, 120, 240, 480, 480, 315, READINESS_WINDOW)
+READINESS_FIELDS = {"file_index", "size", "fuse_path", "season", "episode"}
+
+
+def valid_readiness(job, now):
+    """Revalidate the complete pending row before trusting saved paths or timers."""
+    plan = job.get("readiness")
+    if (
+        job.keys()
+        != {
+            "hash",
+            "name",
+            "category",
+            "state",
+            "progress",
+            "size",
+            "added_on",
+            "message",
+            "readiness",
+        }
+        or job["state"] != "checkingDL"
+        or not isinstance(job["name"], str)
+        or job["message"] != ""
+        or type(job["added_on"]) is not int
+        or type(job["progress"]) is not int
+        or job["progress"] != 0
+        or type(job["size"]) is not int
+        or not 0 < job["size"] < 2**63
+        or not isinstance(plan, dict)
+        or plan.keys()
+        != {
+            "hash",
+            "type",
+            "files",
+            "season",
+            "episode",
+            "aliases",
+            "attempt",
+            "started",
+            "due",
+            "expires",
+        }
+        or any(
+            type(plan[k]) is not int for k in ("attempt", "started", "due", "expires")
+        )
+        or not isinstance(plan["aliases"], dict)
+    ):
+        return False
+    attempt, started, expires = plan["attempt"], plan["started"], plan["expires"]
+    origin = expires - READINESS_WINDOW
+    if (
+        not 0 <= job["added_on"] <= origin <= now < expires
+        or not 0 <= attempt <= len(READINESS_DELAYS)
+        or (not attempt and (started != 0 or plan["due"] != origin))
+        or (
+            attempt
+            and (
+                not origin <= started <= now
+                or plan["due"] != min(expires, started + READINESS_DELAYS[attempt - 1])
+            )
+        )
+        or (
+            plan["type"] == "movie"
+            and (plan["season"] is not None or plan["episode"] is not None)
+        )
+        or torrent_readiness(job, plan, season=plan["season"], episode=plan["episode"])
+        != "mapped_unread"
+        or job["size"] != sum(f["size"] for f in plan["files"])
+    ):
+        return False
+    originals = {Path(f["fuse_path"]).name: f for f in plan["files"]}
+    if any(f.keys() - READINESS_FIELDS for f in plan["files"]):
+        return False
+    episodes = {(f.get("season", 0), f.get("episode")) for f in plan["files"]}
+    for name, alias in plan["aliases"].items():
+        file = originals.get(name)
+        if (
+            not file
+            or not isinstance(alias, str)
+            or alias in originals
+            or len(alias) > 255
+            or not matches_torrent_link(job, alias, file["fuse_path"])
+            or len(alias.encode()) > 255
+        ):
+            return False
+        numbers = source_episode_numbers(alias)
+        if not numbers or any((numbers[0], e) in episodes for e in numbers[2]):
+            return False
+        episodes.update((numbers[0], e) for e in numbers[2])
+    return True
+
+
+class ReadinessGate:
+    """The journal owns retry timing. Only one live pass per hash may publish."""
+
+    def __init__(self, store):
+        self.store = store
+        self.active = {}
+        self.checks = MountedChecks(self.require_current, self.result, self.finished)
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def run(self):
+        while not self.stopping.is_set():
+            self.tick()
+            self.stopping.wait(1)
+
+    def close(self):
+        self.stopping.set()
+        self.thread.join(1)
+
+    def tick(self):
+        # Expire even if both readers are still blocked. Admission, cancellation
+        # and a new durable attempt all serialize on the same row identity.
+        with self.store.outcomes.updating(self.store.lock):
+            now = int(time.time())
+            for key, job in self.store.torrents.items():
+                plan = job.get("readiness")
+                if job["state"] != "checkingDL" or not plan:
+                    continue
+                if now >= plan["expires"]:
+                    self.store.hold_locked(job)
+                    continue
+                if (
+                    key in self.active
+                    or now < plan["due"]
+                    or plan["attempt"] >= len(READINESS_DELAYS)
+                    or len(self.active) >= MOUNTED_CAPACITY
+                ):
+                    continue
+                delay = READINESS_DELAYS[plan["attempt"]]
+                plan = {
+                    **plan,
+                    "started": now,
+                    "attempt": plan["attempt"] + 1,
+                    "due": min(now + delay, plan["expires"]),
+                }
+                row = {**job, "readiness": plan}
+                try:
+                    self.store.persist(key, row)
+                except OSError:
+                    log("Torrent readiness attempt could not be saved")
+                    continue
+                self.active[key] = row, time.monotonic() + READINESS_PASS
+                if not self.checks.submit(row, plan["files"]):
+                    del self.active[key]
+
+    def fresh(self, job):
+        # Caller holds the store lock. A retry or a re-grab invalidates the
+        # entire pass, including successful samples of individual pack members.
+        key = job["hash"]
+        row, deadline = self.active.get(key, (None, 0))
+        plan = job["readiness"]
+        return (
+            not self.stopping.is_set()
+            and self.store.torrents.get(key) is row is job
+            and time.monotonic() < deadline
+            and plan["started"]
+            <= time.time()
+            < min(plan["expires"], plan["started"] + READINESS_PASS)
+        )
+
+    def require_current(self, job):
+        with self.store.lock:
+            if not self.fresh(job):
+                raise FilingCancelled
+
+    def finished(self, job):
+        with self.store.lock:
+            del self.active[job["hash"]]
+
+    def result(self, job, outcome):
+        if outcome != "sampled":
+            log("Torrent readiness inconclusive")
+            return
+        plan = job["readiness"]
+        try:
+            self.store.complete(job, plan["files"], plan["aliases"], verified=True)
+        except (OSError, ValueError):
+            log("Torrent readiness publication unavailable")
 
 
 class Store:
@@ -1875,8 +2070,11 @@ class Store:
         self.running = set()
         self.workers = 0
         self.readiness = None
+        self.gate = ReadinessGate(self) if TORRENT_READINESS == "enforce" else None
         if path.exists():
-            self.torrents = json.loads(path.read_text())
+            self.torrents = json.loads(
+                path.read_text(), object_pairs_hook=unique_fields if self.gate else None
+            )
         # An update that once landed after its torrent was deleted left an entry
         # with no hash or category, which broke every torrents/info call.
         self.torrents = {
@@ -1885,7 +2083,17 @@ class Store:
             if t.get("hash") == h and t.get("category") in CATEGORIES
         }
         interrupted = Counter()
-        for t in self.torrents.values():
+        pending = 0
+        for key, t in self.torrents.items():
+            if t["state"] in ("checkingDL", "stoppedDL"):
+                if (
+                    self.gate
+                    and pending < MOUNTED_CAPACITY
+                    and valid_readiness(t, int(time.time()))
+                ):
+                    pending += 1
+                else:
+                    self.torrents[key] = self.held(t)
             if t["state"] == "metaDL":  # a filing cut short by a restart
                 interrupted[t["category"]] += 1
                 t["state"], t["message"] = (
@@ -1896,9 +2104,11 @@ class Store:
         for category, n in interrupted.items():
             count(category, interrupted=n)
 
-    def save(self):
-        save_journal(self.path, self.torrents, indent=1)
-        self.outcomes.committed(self.torrents)
+    def save(self, rows=None, *, guard=None):
+        if rows is None:
+            rows = self.torrents
+        save_journal(self.path, rows, indent=1, guard=guard)
+        self.outcomes.committed(rows)
 
     def commit(self, rows):
         """Replace the journal under the lock, restoring the old rows on failure."""
@@ -1924,7 +2134,7 @@ class Store:
             "hash": info_hash,
             "name": name,
             "category": category,
-            "state": "metaDL",
+            "state": "checkingDL" if TORRENT_READINESS == "enforce" else "metaDL",
             "progress": 0,
             "size": 0,
             "added_on": int(time.time()),
@@ -1960,6 +2170,15 @@ class Store:
             if not batch:
                 delta.update(deduplicated_posts=1, deduplicated_items=len(grabs))
                 return True
+            if (
+                self.gate
+                and sum(t["state"] == "checkingDL" for t in self.torrents.values())
+                + len(batch)
+                > MOUNTED_CAPACITY
+            ):
+                delta["saturated"] += 1
+                log("Torrent readiness capacity exhausted")
+                return False
             if outstanding + len(batch) > FILING_CAPACITY:
                 delta["saturated"] += 1
                 log("Torrent filing capacity exhausted")
@@ -2006,7 +2225,62 @@ class Store:
                 with self.lock:
                     self.running.remove(info_hash)
 
-    def complete(self, job, files, aliases=None):
+    @classmethod
+    def held(cls, job):
+        held = cls.new_job(job["hash"], job["name"], job["category"])
+        size = job.get("size")
+        if type(size) is int and 0 < size < 2**63:
+            held["size"] = size
+        held.update(
+            state="stoppedDL",
+            added_on=job["added_on"],
+            message="Torrent readiness unconfirmed. Review manually.",
+        )
+        return held
+
+    def hold_locked(self, job):
+        key = job["hash"]
+        if self.torrents.get(key) is not job:
+            return
+        held = self.held(job)
+        try:
+            self.persist(key, held)
+        except OSError:
+            self.torrents[key] = held
+            log("Torrent readiness hold could not be saved")
+        log("Torrent readiness held")
+
+    def defer(self, job, answer, payload, aliases):
+        season, episode = payload.get("season"), payload.get("episode")
+        if (
+            torrent_readiness(job, answer, season=season, episode=episode)
+            != "mapped_unread"
+        ):
+            raise ValueError("unconfirmed torrent mapping")
+        now = int(time.time())
+        plan = {
+            "hash": answer["hash"],
+            "type": answer["type"],
+            "season": season,
+            "episode": episode,
+            "files": [
+                {k: v for k, v in f.items() if k in READINESS_FIELDS}
+                for f in answer["files"]
+            ],
+            "aliases": aliases or {},
+            "attempt": 0,
+            "started": 0,
+            "due": now,
+            "expires": now + READINESS_WINDOW,
+        }
+        row = {**job, "readiness": plan, "size": sum(f["size"] for f in plan["files"])}
+        if not valid_readiness(row, now):
+            raise ValueError("invalid torrent readiness")
+        with self.outcomes.updating(self.lock):
+            if self.torrents.get(job["hash"]) is job:
+                self.persist(job["hash"], row)
+
+    def complete(self, job, files, aliases=None, *, verified=False):
         info_hash = job["hash"]
         paths = [f["fuse_path"] for f in files]
         aliases = aliases or {}
@@ -2020,6 +2294,10 @@ class Store:
             # Row identity distinguishes a re-grab of the same hash.
             if self.torrents.get(info_hash) is not job:
                 return False
+            if job["state"] in ("checkingDL", "stoppedDL") and (
+                not verified or not self.gate or not self.gate.fresh(job)
+            ):
+                return False
             with stage_torrent(job, paths, aliases=aliases) as folder:
                 completed = {
                     **job,
@@ -2031,7 +2309,17 @@ class Store:
                     "files": entries,
                     "message": "",
                 }
-                self.persist(info_hash, completed)
+                if verified:
+                    completed.pop("readiness")
+                    # Keep the original row current through serialization so
+                    # the last check before the atomic rename sees its identity.
+                    rows = self.torrents | {info_hash: completed}
+                    self.save(rows, guard=lambda: self.gate.fresh(job))
+                    self.torrents = rows
+                else:
+                    self.persist(info_hash, completed)
+        if verified:
+            log("Torrent readiness verified")
         count(job["category"], staged=1)
         return completed
 
@@ -2241,7 +2529,7 @@ def file_torrent(store, job, torrent, magnet):
             if seeders is not None and seeders < MIN_PUBLIC_SEEDERS:
                 # Reported as an error, the app blocklists the release and takes its next.
                 message = f"only {seeders} seeders on the open trackers (need {MIN_PUBLIC_SEEDERS})"
-                fail_torrent(store, job, message)
+                fail_torrent(store, job, message, rejected=True)
                 return
         payload = {
             "hash": info_hash,
@@ -2290,8 +2578,13 @@ def file_torrent(store, job, torrent, magnet):
         else:
             payload["magnet"] = magnet
         store.require_current(job)
+        options = {"strict_json": True} if job["state"] == "checkingDL" else {}
         answer = request(
-            FLODNI_URL + "/api/library/add", payload, flodni_auth(), timeout=330
+            FLODNI_URL + "/api/library/add",
+            payload,
+            flodni_auth(),
+            timeout=330,
+            **options,
         )
         files = [f for f in (answer or {}).get("files", []) if f.get("fuse_path")]
         if not files:
@@ -2301,6 +2594,9 @@ def file_torrent(store, job, torrent, magnet):
             if app == "sonarr" and info is not None
             else None
         )
+        if job["state"] == "checkingDL":
+            store.defer(job, answer, payload, aliases)
+            return
         completed = store.complete(job, files, aliases)
     except FilingCancelled:
         return
@@ -2344,7 +2640,11 @@ def observe_torrent(store, completed, answer, payload):
             log(f"Torrent mounted observation: {verdict}")
 
 
-def fail_torrent(store, job, reason):
+def fail_torrent(store, job, reason, *, rejected=False):
+    if job["state"] == "checkingDL" and not rejected:
+        with store.outcomes.updating(store.lock):
+            store.hold_locked(job)
+        return
     try:
         if store.fail(job, reason):
             log(f"Torrent failed: {reason}")
@@ -2996,6 +3296,7 @@ def http_authority(value):
 
 def torrent_info(t):
     folder = LINK_ROOT / t["category"]
+    hidden = t["state"] in ("checkingDL", "stoppedDL")
     return {
         "hash": t["hash"],
         "name": t["name"],
@@ -3006,8 +3307,10 @@ def torrent_info(t):
         "state": t["state"],
         "category": t["category"],
         "tags": "",
-        "save_path": str(folder),
-        "content_path": t.get("content_path") or str(folder / safe_name(t["name"])),
+        "save_path": "" if hidden else str(folder),
+        "content_path": ""
+        if hidden
+        else t.get("content_path") or str(folder / safe_name(t["name"])),
         "added_on": t["added_on"],
         "completion_on": t.get("completion_on", -1),
         "ratio": 0,
@@ -3339,7 +3642,13 @@ class Bridge(BaseHTTPRequestHandler):
 
 # --- optional read-only status listener ------------------------------------------------
 
-TORRENT_STAGES = {"metaDL": "In progress", "stoppedUP": "Staged", "error": "Failed"}
+TORRENT_STAGES = {
+    "metaDL": "In progress",
+    "checkingDL": "In progress",
+    "stoppedDL": "On hold",
+    "stoppedUP": "Staged",
+    "error": "Failed",
+}
 USENET_STAGES = {
     "Queued": "In progress",
     "Paused": "On hold",
@@ -3380,8 +3689,12 @@ def status_snapshot(store, usenet, history=None):
                     protocol = "Usenet"
                 reason = "—"
                 if stage == "On hold":
-                    reason = HOLD_REASONS.get(
-                        job.get("fail_message"), "Reason unavailable"
+                    reason = (
+                        "Readiness unconfirmed"
+                        if torrent
+                        else HOLD_REASONS.get(
+                            job.get("fail_message"), "Reason unavailable"
+                        )
                     )
                 # Only the original staged row can have fresh cached evidence.
                 imported = "Unknown"
@@ -3535,9 +3848,12 @@ def dashboard_title(job, credentials):
 def dashboard_job(job, torrent, rejection, history, credentials):
     if torrent:
         app = CATEGORIES[job["category"]]
-        stage = {"metaDL": "in_progress", "stoppedUP": "staged", "error": "failed"}.get(
-            job.get("state"), "unknown"
-        )
+        stage = {
+            "metaDL": "in_progress",
+            "checkingDL": "in_progress",
+            "stoppedUP": "staged",
+            "error": "failed",
+        }.get(job.get("state"), "unknown")
     else:
         app = {"sonarr-usenet": "sonarr", "radarr-usenet": "radarr"}[job["category"]]
         stage = {
@@ -3915,7 +4231,7 @@ def audit_references(state, journal, categories):
         ):
             raise ValueError("invalid torrent")
         if (
-            job["state"] in ("error", "metaDL")
+            job["state"] in ("error", "metaDL", "checkingDL", "stoppedDL")
             and "content_path" not in job
             and "files" not in job
         ):
@@ -4123,8 +4439,15 @@ def main(args):
     history = os.environ.get("BRIDGE_CLIENT_HISTORY", "0")
     if history not in ("0", "1"):
         sys.exit("Invalid BRIDGE_CLIENT_HISTORY setting")
-    if TORRENT_READINESS not in ("0", "observe", "mounted"):
+    if TORRENT_READINESS not in ("0", "observe", "mounted", "enforce"):
         sys.exit("Invalid BRIDGE_TORRENT_READINESS setting")
+    if TORRENT_READINESS == "enforce":
+        # Match cloud-import before Path discards literal dot components.
+        for root in (LINK_ROOT_RAW, CLOUD_ROOT_RAW):
+            if not root.rstrip("/").startswith("/") or {".", ".."} & set(
+                root.split("/")
+            ):
+                sys.exit("Invalid torrent readiness roots")
     try:
         port = bridge_port()
     except ValueError:
@@ -4154,6 +4477,14 @@ def main(args):
                 )
             except RuntimeError:
                 log("Torrent mounted observer unavailable")
+        elif TORRENT_READINESS == "enforce":
+            gate = Bridge.store.gate
+            try:
+                lifetime.enter_context(gate.checks)
+                gate.thread.start()
+                lifetime.callback(gate.close)
+            except RuntimeError:
+                sys.exit("Bridge torrent readiness unavailable")
         if history == "1":
             observer = ClientHistoryObserver(staged_jobs, count_client_history)
             try:
