@@ -115,14 +115,19 @@ are in engineering days. See the
    independent progress at other offsets, prompt cancellation, no leaked
    waiters and lower contention on the same workload.
 
-7. **Trace bad pieces through repair and restart.** [DESIGNED] 3–5 days.
-   The [repair test](../internal/daemon/warmup_repair_test.go) simulates
-   the engine. Feed a real engine a bad piece followed by a good copy.
-   Observe hash failure and repair, restart with the seeder offline and
-   compare the full repaired SSD window through FUSE with known bytes.
-   Responsive reads may serve bytes before verification. Separately change
-   cached bytes without changing file size and record what the next restart
-   detects, rejects or serves. Leave the disk format unchanged.
+7. **Trace bad pieces through repair and restart.** [IMPLEMENTED]
+   The manual [repair experiment](../tests/e2e/repair.md) uses a synthetic
+   private torrent and real Linux FUSE. In three full runs, Core rejected the
+   first piece on a hash failure and a second seeder supplied a healthy
+   copy. After Core restarted with both seeders offline, all 4 MiB read
+   from the repaired SSD head matched the reference. The separate
+   `--repair-only` run stopped here and passed.
+
+   **All three full runs failed the safety check.** After a separate one-bit
+   change that preserved the cached file's size, Core indexed the head
+   on the next offline restart and served the exact modified bytes through
+   FUSE. The experiment leaves the disk format unchanged. It gives no
+   assurance for live responsive reads, which may serve unverified bytes.
 
 8. **Rehearse restore and restart in isolation.** [DESIGNED] 2–3 days.
    Restoring one store alone can leave unmatched files and jobs. Use only
