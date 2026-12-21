@@ -15,9 +15,8 @@ import (
 type App struct {
 	activeHandles      sync.Map // key: *MkvHandle, value: bool
 	inFlightPrefetches sync.Map // key: "path:offset", value: bool
-	// inFlightFetches dedups the sync FetchBlock fallback: concurrent misses in the same chunk
-	// share one fetch instead of each running FetchBlock independently.
-	inFlightFetches  sync.Map // key: "path:chunkAlignedOffset", value: *fetchFlight
+	// Concurrent misses in one source generation and chunk share a FetchAhead.
+	inFlightFetches  sync.Map // key: demandKey, value: *fetchFlight
 	activePumps      sync.Map // Map[string]*NativePumpState: one pump per file path
 	pumpTimers       sync.Map // key: path, value: *time.Timer
 	priorityTimers   sync.Map // key: path, value: *time.Timer

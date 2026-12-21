@@ -7,6 +7,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"flodni/internal/warmup"
@@ -17,8 +18,13 @@ const ramOther = "abcdef0123456789abcdef0123456789abcdef01"
 
 func ramHandle(t *testing.T, path, hash string) *MkvHandle {
 	t.Helper()
+	return ramFileHandle(t, path, hash, 3)
+}
+
+func ramFileHandle(t *testing.T, path, hash string, index int) *MkvHandle {
+	t.Helper()
 	h := engineHandle(path, gb)
-	h.hash = hash
+	h.hash, h.fileID = hash, index
 	h.openID = plexHandleSeq.Add(1)
 	h.ram = raCache.OpenSource(path, hash, h.fileID, h.size)
 	if !rememberOpenTarget(h.ram, h.path, h.hash, h.fileID, h.size, false) {
@@ -451,5 +457,79 @@ func TestRAMUnresolvedMissCannotAttachToExistingPump(t *testing.T) {
 	if h.Release(t.Context()) != 0 || globalOpenTracker.CountByHash(testHash) != before ||
 		globalOpenTracker.IsPathOpen(path) || ps.refCount != 1 {
 		t.Fatal("late target resolution changed an unrelated open count")
+	}
+}
+
+// Hold both progressive completions. A late callback must neither block
+// the replacement nor free its flight for a duplicate fetch or gap repair.
+func TestRAMReplacementDemandFlight(t *testing.T) {
+	for _, tc := range []struct {
+		name, hash string
+		index      int
+	}{
+		{"new torrent", ramOther, 3},
+		{"new index", testHash, 4},
+		{"retire and reopen", testHash, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fe := useEngineReadPath(t)
+			synctest.Test(t, func(t *testing.T) {
+				const path = "/test/flight.mkv"
+				const block = 128 << 10
+				var finish [2]func()
+				fe.aheadFn = func(i int, _ int64, buf, dest []byte, fill func(int, bool, error)) (int, error) {
+					if i >= len(finish) {
+						fill(0, true, nil)
+						return 0, context.Canceled
+					}
+					copy(buf, bytes.Repeat([]byte{byte('A' + i)}, 2*block))
+					copy(dest, buf)
+					fill(block, false, nil)
+					finish[i] = sync.OnceFunc(func() { fill(2*block, true, nil) })
+					return len(dest), nil
+				}
+				a := ramHandle(t, path, testHash)
+				a.state.Store(stateStreaming)
+				readBytes(t, a, block, ramAt)
+				defer finish[0]()
+				if tc.name == "retire and reopen" {
+					raCache.Retire(path)
+				}
+				b := ramFileHandle(t, path, tc.hash, tc.index)
+				b.state.Store(stateStreaming)
+				repair, ok := b.reserveChunk(ramAt, raCache.ChunkSize(path), false)
+				if !ok {
+					t.Fatal("obsolete demand blocked the replacement's gap repair")
+				}
+				start := time.Now()
+				got := readBytes(t, b, block, ramAt)
+				want := bytes.Repeat([]byte{'B'}, block)
+				if time.Since(start) != 0 || !bytes.Equal(got, want) || finish[1] == nil {
+					t.Fatal("replacement waited for the old flight or read old bytes")
+				}
+				defer finish[1]()
+				if repair.current() {
+					t.Fatal("existing gap repair did not yield to replacement demand")
+				}
+				repair.release()
+				finish[0]()
+				if r, ok := b.reserveChunk(ramAt, raCache.ChunkSize(path), false); ok {
+					r.release()
+					t.Fatal("gap repair displaced the replacement demand")
+				}
+				follower := ramFileHandle(t, path, tc.hash, tc.index)
+				follower.state.Store(stateStreaming)
+				dedup := fetchFlightDedupCount.Load()
+				go func() {
+					synctest.Wait()
+					finish[1]()
+				}()
+				got = readBytes(t, follower, block, ramAt+block)
+				if !bytes.Equal(got, want) || len(fe.aheadCalls()) != 2 || fetchFlightDedupCount.Load() != dedup+1 {
+					t.Fatal("same-file follower lost the replacement flight")
+				}
+				app.inFlightFetches.Range(func(_, _ any) bool { t.Error("completed flight retained"); return false })
+			})
+		})
 	}
 }

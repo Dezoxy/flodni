@@ -48,6 +48,18 @@ func stateName(s uint32) string {
 	}
 }
 
+// An old FetchAhead can still be completing after replacement, but it
+// can no longer fill the new file. Only wait for a compatible leader.
+func (h *MkvHandle) demandKey(chunk string) any {
+	if h.ram == nil {
+		return chunk
+	}
+	return struct {
+		chunk      string
+		generation uint64
+	}{chunk, h.ram.Generation()}
+}
+
 type MkvHandle struct {
 	ram              *readahead.Source // captured at Open, before resolving the torrent
 	url, path        string
@@ -961,7 +973,7 @@ pumpSlotResolved:
 	// chunk waiting behind it would wait for nothing. It fetches on its own.
 	if h.hash != "" && !probe {
 		flightChunk := raCache.ChunkSize(h.path)
-		flightKey := fmt.Sprintf("%s:%d", h.path, (off/flightChunk)*flightChunk)
+		flightKey := h.demandKey(fmt.Sprintf("%s:%d", h.path, (off/flightChunk)*flightChunk))
 		newFlight := &fetchFlight{done: make(chan struct{})}
 		if val, loaded := app.inFlightFetches.LoadOrStore(flightKey, newFlight); loaded {
 			fl := val.(*fetchFlight)
@@ -998,7 +1010,7 @@ pumpSlotResolved:
 			var once sync.Once
 			releaseFlight = func() {
 				once.Do(func() {
-					app.inFlightFetches.Delete(flightKey)
+					app.inFlightFetches.CompareAndDelete(flightKey, newFlight)
 					close(newFlight.done)
 				})
 			}

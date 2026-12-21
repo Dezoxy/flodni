@@ -409,6 +409,7 @@ func (c *Cache) CopySourceTo(p string, off, end int64, dest []byte, source *Sour
 type sourceState struct {
 	refs          int
 	first, latest uint64
+	generation    uint64 // order of the open that installed this file
 	file          sourceFile
 }
 
@@ -477,6 +478,9 @@ func (o *Source) Bind(hash string, fileID int, size int64) bool {
 		// Pending opens for the same replacement may resolve in either order.
 		v.first = v.latest + 1
 	}
+	if v.latest == 0 || v.file != file {
+		v.generation = o.order
+	}
 	v.latest = max(v.latest, o.order)
 	v.file = file
 	o.bound = true
@@ -508,6 +512,18 @@ func (o *Source) Stale() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return !o.valid(s) || o.order < o.state.latest && !o.matches()
+}
+
+// Generation distinguishes successive files on one path. Reopens of
+// the same file share it until retirement, even across a range drop.
+func (o *Source) Generation() uint64 {
+	s := o.cache.getShard(o.path)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !o.current(s, o.path) {
+		return 0
+	}
+	return o.state.generation
 }
 
 // Retain lets a shared pump outlive its creating handle.
