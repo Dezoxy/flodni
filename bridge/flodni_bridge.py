@@ -25,6 +25,7 @@ import http.client
 import ipaddress
 import json
 import os
+import queue
 import re
 import secrets
 import socket
@@ -841,20 +842,20 @@ def _invalid_history_constant(_value):
     raise ValueError("invalid JSON constant")
 
 
-def _history_body(response, deadline):
-    # A socket timeout alone allows a slow feed to hold the sole worker.
+def _bounded_body(response, deadline, limit):
+    # A socket timeout alone allows a slow feed to hold a worker.
     # read1 returns after at most one buffered read of the response body.
     raw = bytearray()
-    while len(raw) <= HISTORY_BODY_LIMIT:
+    while len(raw) <= limit:
         if time.monotonic() >= deadline:
             raise TimeoutError
-        chunk = response.read1(min(65536, HISTORY_BODY_LIMIT + 1 - len(raw)))
+        chunk = response.read1(min(65536, limit + 1 - len(raw)))
         if not chunk:
             if time.monotonic() >= deadline:
                 raise TimeoutError
             return raw
         raw.extend(chunk)
-    raise ValueError("history response too large")
+    raise ValueError("response too large")
 
 
 def client_history(
@@ -906,7 +907,7 @@ def client_history(
                 not re.fullmatch("[0-9]+", length) or int(length) > HISTORY_BODY_LIMIT
             ):
                 return _history_result("unavailable")
-            raw = _history_body(response, deadline)
+            raw = _bounded_body(response, deadline, HISTORY_BODY_LIMIT)
             if length is not None and int(length) != len(raw):
                 return _history_result("unavailable")
         page = json.loads(
@@ -1718,6 +1719,150 @@ class TorrentBatchTooLarge(ValueError):
     """The new hashes cannot fit even when all workers are idle."""
 
 
+MOUNTED_TIMEOUT = 7
+MOUNTED_BODY_LIMIT = 1024
+MOUNTED_CAPACITY = 8
+MOUNTED_OUTCOMES = ("sampled", "busy", "unavailable", "timeout", "mismatch")
+
+
+def mounted_header(target):
+    """Ask Core for one mounted sample. Only a fixed outcome may leave here."""
+    try:
+        headers = flodni_auth()
+        base = urllib.parse.urlsplit(FLODNI_URL)
+        if (
+            not headers
+            or base.scheme not in ("http", "https")
+            or not base.hostname
+            or base.username is not None
+            or base.query
+            or base.fragment
+        ):
+            return "unavailable"
+        req = urllib.request.Request(
+            FLODNI_URL.rstrip("/") + "/api/library/readiness",
+            data=json.dumps(target, ensure_ascii=False).encode(),
+            headers={"Content-Type": "application/json", **headers},
+        )
+        deadline = time.monotonic() + MOUNTED_TIMEOUT
+        with HTTP.open(req, timeout=MOUNTED_TIMEOUT) as response:
+            if response.status != 200:
+                return "unavailable"
+            lengths = response.headers.get_all("Content-Length", [])
+            if lengths and (
+                len(lengths) != 1
+                or not re.fullmatch("[0-9]+", lengths[0])
+                or int(lengths[0]) > MOUNTED_BODY_LIMIT
+                or "Transfer-Encoding" in response.headers
+            ):
+                return "unavailable"
+            raw = _bounded_body(response, deadline, MOUNTED_BODY_LIMIT)
+            if lengths and len(raw) != int(lengths[0]):
+                return "unavailable"
+        result = json.loads(raw.decode(), object_pairs_hook=unique_fields)
+        if (
+            isinstance(result, dict)
+            and len(result) == 1
+            and result.get("outcome") in MOUNTED_OUTCOMES
+        ):
+            return result["outcome"]
+    except urllib.error.HTTPError as error:
+        error.close()
+    except urllib.error.URLError as error:
+        if isinstance(error.reason, TimeoutError):
+            return "timeout"
+    except TimeoutError:
+        return "timeout"
+    except (
+        OSError,
+        ValueError,
+        http.client.HTTPException,
+        RecursionError,
+        OverflowError,
+    ):
+        return "unavailable"
+    return "unavailable"
+
+
+def report_mounted(_job, outcome):
+    verdict = "sampled" if outcome == "sampled" else "inconclusive_" + outcome
+    log(f"Torrent mounted observation: {verdict}")
+
+
+class MountedChecks:
+    """Two workers share eight job slots. Requeue a pack after each file."""
+
+    def __init__(self, require_current, on_result):
+        self.require_current = require_current
+        self.on_result = on_result
+        self.queue = queue.Queue(maxsize=MOUNTED_CAPACITY)
+        self.slots = threading.BoundedSemaphore(MOUNTED_CAPACITY)
+        self.workers = [
+            threading.Thread(target=self._run, daemon=True) for _ in range(2)
+        ]
+
+    def __enter__(self):
+        try:
+            for worker in self.workers:
+                worker.start()
+        except RuntimeError:
+            self.queue.shutdown(immediate=True)
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.queue.shutdown(immediate=True)
+        for worker in self.workers:
+            worker.join(0.5)
+
+    def submit(self, job, files):
+        if not self.slots.acquire(blocking=False):
+            return False
+        try:
+            # Keep only the validated physical mapping, never a staging alias
+            # or unrelated fields from the upstream add response.
+            targets = deque(
+                {
+                    "hash": job["hash"],
+                    "file_index": file["file_index"],
+                    "size": file["size"],
+                    "fuse_path": file["fuse_path"],
+                }
+                for file in files
+            )
+            self.queue.put_nowait((job, targets))
+        except Exception:
+            self.slots.release()
+            raise
+        return True
+
+    def _run(self):
+        while True:
+            try:
+                job, targets = self.queue.get()
+            except queue.ShutDown:
+                return
+            requeued = False
+            try:
+                self.require_current(job)
+                try:
+                    outcome = mounted_header(targets.popleft())
+                except Exception:  # noqa: BLE001 - never expose input or lose a worker
+                    outcome = "unavailable"
+                self.require_current(job)
+                if outcome == "sampled" and targets:
+                    self.queue.put_nowait((job, targets))
+                    requeued = True
+                else:
+                    self.on_result(job, outcome)
+            except (FilingCancelled, queue.ShutDown):
+                continue
+            finally:
+                if not requeued:
+                    self.slots.release()
+                self.queue.task_done()
+
+
 class Store:
     """The bridge's torrents, persisted as JSON; every access holds the lock."""
 
@@ -1729,6 +1874,7 @@ class Store:
         self.pending = {}
         self.running = set()
         self.workers = 0
+        self.readiness = None
         if path.exists():
             self.torrents = json.loads(path.read_text())
         # An update that once landed after its torrent was deleted left an entry
@@ -1875,21 +2021,19 @@ class Store:
             if self.torrents.get(info_hash) is not job:
                 return False
             with stage_torrent(job, paths, aliases=aliases) as folder:
-                self.persist(
-                    info_hash,
-                    {
-                        **job,
-                        "state": "stoppedUP",
-                        "progress": 1,
-                        "size": sum(entry["size"] for entry in entries),
-                        "content_path": str(folder),
-                        "completion_on": int(time.time()),
-                        "files": entries,
-                        "message": "",
-                    },
-                )
+                completed = {
+                    **job,
+                    "state": "stoppedUP",
+                    "progress": 1,
+                    "size": sum(entry["size"] for entry in entries),
+                    "content_path": str(folder),
+                    "completion_on": int(time.time()),
+                    "files": entries,
+                    "message": "",
+                }
+                self.persist(info_hash, completed)
         count(job["category"], staged=1)
-        return True
+        return completed
 
     def fail(self, job, reason):
         info_hash = job["hash"]
@@ -2170,18 +2314,34 @@ def file_torrent(store, job, torrent, magnet):
     else:
         if completed:
             log(f"Torrent filed ({len(files)} files)")
-            if TORRENT_READINESS == "observe":
-                # Only inspect the add response, after the current row committed.
-                try:
-                    verdict = torrent_readiness(
-                        job,
-                        answer,
-                        season=payload.get("season"),
-                        episode=payload.get("episode"),
-                    )
-                except Exception:  # noqa: BLE001 - never expose input or fail a staged job
-                    verdict = "inconclusive_unavailable"
-                log(f"Torrent mapping observation: {verdict}")
+            if TORRENT_READINESS in ("observe", "mounted"):
+                observe_torrent(store, completed, answer, payload)
+
+
+def observe_torrent(store, completed, answer, payload):
+    """Validate the original response after commit. Never wait for a sample."""
+    try:
+        verdict = torrent_readiness(
+            completed,
+            answer,
+            season=payload.get("season"),
+            episode=payload.get("episode"),
+        )
+        if TORRENT_READINESS == "mounted" and verdict == "mapped_unread":
+            if store.readiness is None:
+                verdict = "inconclusive_unavailable"
+            elif store.readiness.submit(completed, answer["files"]):
+                return
+            else:
+                verdict = "inconclusive_busy"
+    except Exception:  # noqa: BLE001 - never expose input or fail a staged job
+        verdict = "inconclusive_unavailable"
+    if TORRENT_READINESS == "observe":
+        log(f"Torrent mapping observation: {verdict}")
+    else:
+        with contextlib.suppress(FilingCancelled):
+            store.require_current(completed)
+            log(f"Torrent mounted observation: {verdict}")
 
 
 def fail_torrent(store, job, reason):
@@ -3963,7 +4123,7 @@ def main(args):
     history = os.environ.get("BRIDGE_CLIENT_HISTORY", "0")
     if history not in ("0", "1"):
         sys.exit("Invalid BRIDGE_CLIENT_HISTORY setting")
-    if TORRENT_READINESS not in ("0", "observe"):
+    if TORRENT_READINESS not in ("0", "observe", "mounted"):
         sys.exit("Invalid BRIDGE_TORRENT_READINESS setting")
     try:
         port = bridge_port()
@@ -3987,6 +4147,13 @@ def main(args):
         lifetime.enter_context(
             status_listener(Bridge.store, Bridge.usenet, Bridge.password)
         )
+        if TORRENT_READINESS == "mounted":
+            try:
+                Bridge.store.readiness = lifetime.enter_context(
+                    MountedChecks(Bridge.store.require_current, report_mounted)
+                )
+            except RuntimeError:
+                log("Torrent mounted observer unavailable")
         if history == "1":
             observer = ClientHistoryObserver(staged_jobs, count_client_history)
             try:
