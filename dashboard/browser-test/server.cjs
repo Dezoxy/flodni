@@ -49,8 +49,10 @@ const core = {
 
 // Exercise Core's optional groups through the same authenticated source and
 // Go projection as the older summary. Extra fields must stop at the proxy.
-function telemetryCore({ active, age }) {
+function telemetryCore({ active, age, delivering = true }) {
   const torrent = active ? 1500000 : 0, usenet = active ? 750000 : 0;
+  const ram = delivering ? 2000000 : 0, disk = delivering ? 1000000 : 0;
+  const usenetDelivery = delivering ? 1000000 : 0, delivery = ram + disk + usenetDelivery;
   const history = [];
   for (let i = 54; i >= 0; i--) {
     history.push([age + 300000 + i * 60000, 60000, 1200000, 500000, 2000000, 1000000, 500000]);
@@ -62,7 +64,7 @@ function telemetryCore({ active, age }) {
       i < 16 ? 0 : Math.round(500000 + 450000 * Math.sin(i / 9)),
       Math.round(4000000 + 750000 * Math.sin(i / 7) + 160000 * Math.sin(i / 1.5)), 2000000, 1000000]);
   }
-  history.push([age, 2000, torrent, usenet, 4000000, 2000000, 1000000]);
+  history.push([age, 2000, torrent, usenet, delivery, ram, disk]);
   const activity = { age_ms: age, interval_ms: 2000, delivery_bps: 3000000, average_bps: 4 * MiB,
     buffer_seconds: 256, ram_bytes: GiB, disk_bytes: 768 * MiB, fetch_bytes: 256 * MiB, private: marker };
   const plex = { position_ms: 745000, duration_ms: 4425000, state: 'playing', decision: 'directplay',
@@ -71,8 +73,8 @@ function telemetryCore({ active, age }) {
   return {
     ...core,
     traffic: { age_ms: age, interval_ms: 2000, torrent_bps: torrent, usenet_bps: usenet,
-      delivery_bps: 4000000, torrent_delivery_bps: 3000000, usenet_delivery_bps: 1000000,
-      ram_bps: 2000000, disk_bps: 1000000, fetch_bps: 0, history, private: marker },
+      delivery_bps: delivery, torrent_delivery_bps: ram + disk, usenet_delivery_bps: usenetDelivery,
+      ram_bps: ram, disk_bps: disk, fetch_bps: 0, history, private: marker },
     io: { torrent_bytes: 8 * GiB, usenet_bytes: GiB, torrent_delivery_bytes: 6 * GiB,
       usenet_delivery_bytes: GiB, ram_bytes: 3 * GiB, disk_bytes: 2 * GiB, fetch_bytes: GiB,
       unknown_bytes: 0, downloaded_articles: 980, connected_sockets: 5, active_transfers: active ? 2 : 0,

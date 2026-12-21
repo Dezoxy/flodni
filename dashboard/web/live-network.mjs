@@ -181,8 +181,8 @@ const stages = [
   ['readers', 'Readers', 'M2 4h20v13H2zM12 17v4M7 21h10'],
 ];
 
-// Keep each path mounted for the lifetime of the view. A poll changes
-// only its speed band. Branches feeding the caches have no rate of their own.
+// Keep paths mounted across polls so width changes can transition in place.
+// Branches feeding the caches have no rate of their own.
 const wires = [
   ['torrent', 'M80 340H300'],
   ['usenet', 'M80 810H300'],
@@ -192,6 +192,22 @@ const wires = [
   ['usenetDelivery', 'M300 810H530C740 810 625 360 740 360'],
   ['delivery', 'M740 360H920'],
 ];
+
+export function routeReading({ rates, news }, key) {
+  const rate = rates[key];
+  let total = rates.delivery;
+  if (key === 'torrent' || key === 'usenet') {
+    const usenet = news ? rates.usenet : 0;
+    total = rates.torrent === null || usenet === null ? null : rates.torrent + usenet;
+  }
+  // Never redistribute unmeasured bytes across the known paths.
+  const share = total > 0 && rate !== null && rate <= total ? rate / total : null;
+  const width = rate > 0 ? 3 + 9 * (share ?? 0) : 1.8;
+  let percent = share === null ? '—' : Math.round(share * 100) + '%';
+  if (share > 0 && share < .01) percent = '<1%';
+  if (share > .99 && share < 1) percent = '>99%';
+  return { width, rate: formatRate(rate), percent };
+}
 
 function routes() {
   const drawing = svg('svg', {
@@ -203,19 +219,21 @@ function routes() {
     'M300 340C410 340 410 190 520 190M300 340C410 340 410 540 520 540' }));
   const edges = wires.map(([key, d]) => {
     const edge = svg('g', { class: 'net-edge', 'data-route': key });
-    edge.append(svg('path', { class: 'net-track', d }), svg('path', { class: 'net-flow', d }));
+    const track = svg('path', { class: 'net-track', d });
+    edge.append(track, svg('path', { class: 'net-flow', d }));
     group.append(edge);
-    return { key, edge };
+    return { key, edge, track };
   });
   drawing.append(group);
   let previous;
   return { drawing, update(data, flow) {
-    for (const { key, edge } of edges) {
+    for (const { key, edge, track } of edges) {
       const rate = flow.rates[key];
       const hidden = key.startsWith('usenet') && !flow.news;
       edge.setAttribute('visibility', hidden ? 'hidden' : 'visible');
       const band = hidden || rate === null ? 'unknown' : String(rateBand(rate));
       if (edge.dataset.speed !== band) edge.dataset.speed = band;
+      track.setAttribute('stroke-width', routeReading(flow, key).width);
     }
     if (previous === data.peers) return;
     previous = data.peers;
@@ -267,12 +285,47 @@ export function keyRates(flow) {
   return rates;
 }
 
+function contributions(graph) {
+  const list = el('dl', 'net-contributions');
+  list.setAttribute('aria-label', 'Share of file delivery');
+  const sources = [
+    ['ram', 'RAM cache'], ['disk', 'Warmup disk'], ['fetch', 'Engine fetch'], ['usenetDelivery', 'Usenet delivery'],
+  ].map(([key, label]) => {
+    const item = el('div');
+    item.dataset.source = key;
+    const value = el('dd');
+    const rate = el('span', 'net-rate');
+    const share = el('span', 'net-share');
+    value.append(rate, share);
+    item.append(el('dt', '', label), value);
+    list.append(item);
+    // These two paths have no stage of their own. At narrow widths only
+    // the breakdown has enough room for their labels.
+    let caption;
+    if (key === 'fetch' || key === 'usenetDelivery') {
+      caption = el('span', 'net-route-label');
+      caption.dataset.source = key;
+      caption.setAttribute('aria-hidden', 'true');
+      graph.append(caption);
+    }
+    return flow => {
+      const reading = routeReading(flow, key);
+      item.hidden = key === 'usenetDelivery' && !flow.news;
+      rate.textContent = reading.rate;
+      share.textContent = reading.percent;
+      if (caption) {
+        caption.hidden = item.hidden;
+        caption.textContent = label + ' · ' + reading.rate;
+      }
+    };
+  });
+  return { list, update: flow => sources.forEach(set => set(flow)) };
+}
+
 function flowMetrics() {
   const list = el('dl', 'net-metrics');
   const metrics = [
     ['Torrent delivery', f => formatRate(f.rates.torrentDelivery)],
-    ['Engine fetch', f => formatRate(f.rates.fetch)],
-    ['Usenet delivery', f => formatRate(f.rates.usenetDelivery), true],
     ['Active transfers', f => number(f.transfers), true],
     ['Connection limit', (_, d) => d.limit > 0 ? number(d.limit) : 'Unknown', true],
   ].map(([label, value, newsOnly]) => {
@@ -300,6 +353,7 @@ function render(container, { signal }) {
   const { drawing, update } = routes();
   const nodes = stages.map(stage);
   graph.append(drawing, ...nodes.map(node => node.button));
+  const breakdown = contributions(graph);
   const metrics = flowMetrics();
   const freshness = el('span', 'net-freshness');
   const legend = el('div', 'net-legend');
@@ -310,13 +364,15 @@ function render(container, { signal }) {
     motion.textContent = paused ? 'Resume motion' : 'Pause motion';
   };
   legend.append(el('span', 'net-density', 'Peers · up to 64 dots'),
-    el('span', 'net-measured', 'Measured rate'), el('span', 'net-logical', 'Logical route'), freshness, motion);
+    el('span', 'net-measured', 'Active'), el('span', 'net-idle', 'Zero'),
+    el('span', 'net-unknown', 'Unknown rate'), el('span', 'net-logical', 'Logical route'), freshness, motion);
+  const scale = el('p', 'net-scale', 'Widths compare downloads and deliveries separately. Percentages show each path’s share of file delivery.');
   const details = el('details', 'net-details');
   details.id = 'net-details';
   const name = el('summary');
   const explanation = el('p', 'muted');
   details.append(name, explanation);
-  panel.append(heading, rates, graph, legend, details, metrics.list);
+  panel.append(heading, rates, graph, legend, scale, breakdown.list, details, metrics.list);
   container.replaceChildren(panel);
 
   let selected = 'engine';
@@ -354,6 +410,7 @@ function render(container, { signal }) {
       item.append(el('dt', '', label), el('dd', '', value));
       return item;
     }));
+    breakdown.update(flow);
     metrics.update(flow, data);
     const status = data.checking ? 'Checking Core…' : data.error || (data.stale ? 'Swarm stale' :
       data.rate === null ? 'Swarm unavailable' : flow.state === 'legacy' ? 'Swarm ↓ ' + formatRate(data.rate) : 'Swarm');
