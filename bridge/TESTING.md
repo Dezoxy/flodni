@@ -72,19 +72,35 @@ The Python fixture can return bytes, report a different size or raise
 a timeout. These tests check how Bridge interprets the evidence. They
 cannot measure the lifetime of a blocked kernel read.
 
-For the mounted helper test, use a disposable Docker engine with
-`/dev/fuse` and build from the commit under test. The test mounts real
-Core nodes and uses the real helper subprocess. Its resident data source
-is simulated so one callback can deliberately outlive the five-second
-deadline. The test checks that the same torrent stays busy, another
-torrent can progress and the original can recover after cleanup.
+For the mounted helper tests, use a disposable Linux Docker engine with
+`/dev/fuse` and build from the commit under test. Both tests mount real
+Core nodes and run the real helper with simulated resident bytes.
 
-```sh
-set -o pipefail
+- `TestReadinessMountedHelper` holds a callback past the five-second
+  deadline. The same torrent stays busy, another torrent makes progress
+  and the original recovers after cleanup.
+- [`TestReadinessShutdown`](../internal/daemon/readiness_shutdown_test.go)
+  holds a read until the shutdown coordinator reaches unmount. It checks
+  the active helper's lease, releases the read and verifies that Core
+  reaps the helper and frees its slot. A fresh supervisor samples the
+  same file after remount with the other lease still occupied. This
+  covers a mount and supervisor restart. The test simulates session,
+  state and engine steps and leaves full daemon restart untested.
+
+Run this opt-in check in Bash. Both tests must report `PASS`. A skipped
+test or a failed command fails the check.
+
+```bash
+set -euo pipefail
 git archive HEAD | docker build -f docker/Dockerfile --target src -t flodni-readiness:ci -
 docker run --rm --network none --device /dev/fuse --cap-add SYS_ADMIN \
   --security-opt apparmor=unconfined -e FLODNI_TEST_READINESS_FUSE=1 \
-  flodni-readiness:ci go test ./internal/daemon -run '^TestReadinessMountedHelper$' -count=1 -v
+  flodni-readiness:ci go test ./internal/daemon \
+    -run '^TestReadiness(MountedHelper|Shutdown)$' -count=1 -v | awk '
+      /^--- PASS: TestReadinessMountedHelper / { mounted = 1; print }
+      /^--- PASS: TestReadinessShutdown / { shutdown = 1; print }
+      END { exit !(mounted && shutdown) }
+    '
 ```
 
 ## Application imports and mounted reads

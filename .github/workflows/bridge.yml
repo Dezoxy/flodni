@@ -250,7 +250,12 @@ jobs:
           git archive HEAD | docker build -f docker/Dockerfile --target src -t flodni-readiness:ci -
           docker run --rm --network none --device /dev/fuse --cap-add SYS_ADMIN \
             --security-opt apparmor=unconfined -e FLODNI_TEST_READINESS_FUSE=1 \
-            flodni-readiness:ci go test ./internal/daemon -run '^TestReadinessMountedHelper$' -count=1 -v | grep -E '^--- PASS: TestReadinessMountedHelper '
+            flodni-readiness:ci go test ./internal/daemon \
+              -run '^TestReadiness(MountedHelper|Shutdown)$' -count=1 -v | awk '
+                /^--- PASS: TestReadinessMountedHelper / { mounted = 1; print }
+                /^--- PASS: TestReadinessShutdown / { shutdown = 1; print }
+                END { exit !(mounted && shutdown) }
+              '
 
       - name: Run crash recovery, load and parser qualification
         if: matrix.suite == 'extended'

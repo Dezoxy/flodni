@@ -129,18 +129,27 @@ are in engineering days. See the
    FUSE. The experiment leaves the disk format unchanged. It gives no
    assurance for live responsive reads, which may serve unverified bytes.
 
-8. **Rehearse restore and restart in isolation.** [DESIGNED] 2–3 days.
-   Restoring one store alone can leave unmatched files and jobs. Use only
-   synthetic data and local test services. Restore a consistent cold copy of
+8. **Rehearse restore and restart in isolation.** [IMPLEMENTED]
+   The manual [cold restore](../bridge/e2e/restore.md#cold-restore) stops
+   Core and Bridge and copies synthetic data into fresh volumes. It restores
    [engine state](operations/backup-and-recovery.md#engine-state-and-backup),
-   application state, stubs, Bridge journals and staging, plus optional
-   Usenet state. Exercise
-   a full disk and shut down with an active
-   [readiness helper](../internal/daemon/readiness_helper_test.go). Time
-   recovery to the first correct read. Check committed records, job
-   reconciliation, visible write failures and helper cleanup. Check that
-   no traffic leaves the test network and no sensitive data reaches logs
-   or reports.
+   application and Usenet data, stubs, Bridge journals and staging.
+   It checks committed records, requires each job exactly once and times
+   recovery through the first correct torrent read on a real Linux FUSE
+   mount. Local sources remain available.
+
+   The [full journal test](../bridge/e2e/restore.md#full-bridge-journal)
+   fills only Bridge's disposable 1 MiB tmpfs. It requires HTTP 500 for
+   the failed SAB submission, an unchanged journal and a successful retry
+   after freeing space. The tests cover neither a full filesystem for
+   Core's bbolt database nor power loss.
+
+   The opt-in [shutdown test](../internal/daemon/readiness_shutdown_test.go)
+   exercises the shutdown coordinator with a real helper process active
+   at unmount. It checks helper cleanup and slot reuse after remounting
+   a disposable Linux FUSE filesystem. [SIMULATED] The test supplies
+   resident bytes and simulates session closure, state persistence,
+   background shutdown and engine closure.
 
 ## Playback, imports and Bridge
 
