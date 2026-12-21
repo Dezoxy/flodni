@@ -6,7 +6,7 @@ these applications use. The bridge stages symlinks after admission.
 The media server reads the linked files through Flodni's FUSE mount.
 An existing library link continues to work while the bridge is offline.
 
-**Status** — This source tree builds Bridge `2026.12.3`. See the
+**Status** — This source tree builds Bridge `2026.12.4`. See the
 [compatibility matrix](#versions-and-compatibility) for isolated test
 coverage. The first public release was
 [`2026.12.0`](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.0).
@@ -44,7 +44,7 @@ Run with a read-only root filesystem, all Linux capabilities dropped
 and `no-new-privileges` enabled. Set container memory and process
 limits after measuring peak usage with the intended upload sizes.
 
-1. Run Flodni with a dedicated [scoped token](../README.md) granting
+1. Run Flodni with a dedicated [scoped token](../README.md#the-scopes) granting
    `library` and `upload`. The latter handles large torrent uploads.
 2. Give the bridge a private, persistent `/state` directory and a separate
    writable staging directory at `/media/cloud-downloads`. The image
@@ -200,6 +200,28 @@ mismatched details leave the parent message unchanged.
 Only `article_missing` indicates a confirmed provider miss. A gap in
 the NZB declaration alone says nothing about provider availability.
 
+#### Enabling torrent readiness
+
+Both services leave these checks off by default. Follow
+[ADR 0025](../docs/architecture/decisions/0025-torrent-import-readiness.md)
+and verify the [planned pairing](#versions-and-compatibility) by digest.
+Drain active filings before changing modes and restart Bridge each time.
+
+1. Back up state and staging together. Start with
+   `BRIDGE_TORRENT_READINESS=observe` and check for `mapped_unread`
+   on representative movies, episodes and packs.
+2. Review who has the `library` scope. Enable Core's
+   [mounted header check](../README.md#mounted-torrent-header-check)
+   with `"torrent_import_readiness": true` in `config.json` and restart
+   Core. Set `BRIDGE_TORRENT_READINESS=mounted` and check how often
+   Core can sample every file under your existing warming policy.
+3. Keep observing if cold files regularly return `inconclusive_unavailable`.
+   The check uses verified local data only. It never starts a download or
+   warms the cache, so a cold job can exhaust every retry and stay paused.
+4. Verify importer paths, recovery and rollback on an isolated setup.
+   Only then consider `BRIDGE_TORRENT_READINESS=enforce`. Monitor the
+   client queues and Bridge status page for holds.
+
 #### Torrent mapping observations
 
 With `BRIDGE_TORRENT_READINESS=observe`, Bridge logs one result after
@@ -310,12 +332,15 @@ cause, manually remove the queue item in the app without blocklisting,
 deleting media or requesting a replacement search, then explicitly grab
 the release again if needed.
 
-**Rollback.** Unset `BRIDGE_TORRENT_READINESS` or set it to `0` **before**
+**Rollback.** Drain pending checks where possible. Unset
+`BRIDGE_TORRENT_READINESS` or set it to `0` **before**
 switching to any earlier Bridge binary. Older versions can reject even
 `mounted` at startup. Restarting this version without enforcement converts
 pending checks to manual holds. Earlier versions leave `checkingDL` and
 `stoppedDL` rows incomplete and cannot resume checks. They may synthesize
 paths from titles, but there are no staged links for those pending rows.
+After disabling Bridge checks, set `torrent_import_readiness` to `false`
+and restart Core to close the endpoint.
 
 #### Radarr movie title warnings
 
@@ -653,15 +678,28 @@ The bridge reports its own [build version](VERSION) with `--version`.
 The versions advertised by its qBittorrent and SABnzbd endpoints
 describe protocol compatibility and stay independent of that build.
 
-The planned pairing is `bridge-v2026.12.3` with `core-v2026.12.29` and
-optional `dashboard-v2026.12.1`. The Core image repository changes to
-`ghcr.io/dezoxy/flodni-core`. The Core binary and API still report
-`v2026.12.29`. Migrating to the new image repository requires no changes
+The planned torrent readiness pairing is `bridge-v2026.12.4` with
+`core-v2026.12.32`. Dashboard needs no change. Wait for the releases
+and verify the images by digest before deployment.
+
+The previous plan paired `bridge-v2026.12.3` with `core-v2026.12.29` and
+optional `dashboard-v2026.12.1`. That Core version moved to
+`ghcr.io/dezoxy/flodni-core`. Its binary and API reported `v2026.12.29`.
+Migrating to the new image repository requires no changes
 to service DNS names, `FLODNI_URL`, `GOSTORM_URL` or API paths.
 
-The following results cover earlier source candidates. They do not
-qualify the planned release images. Verify the pairing by digest before
-deployment.
+The [isolated tests](TESTING.md#torrent-readiness) below cover source
+candidates. They do not qualify release images or a deployment. The
+mounted and application tests ran separately. The automated application
+runs cover recovery before expiry.
+
+In an additional local run outside CI, simulated Core kept one header
+unavailable for the full 30 minutes. After nine attempts the pinned
+Sonarr and Radarr versions both showed a paused job with its full size
+remaining. Over the next 90 seconds neither requested a replacement,
+blocklisted, imported or removed the job. Bridge made no more checks
+and created no staging links. This run used the Bridge code from
+[PR #475](https://github.com/Dezoxy/flodni/pull/475).
 
 The `2026.12.2` candidate used the Bridge code tested in
 [PR #414](https://github.com/Dezoxy/flodni/pull/414) at `47e7b79`.
@@ -672,6 +710,9 @@ and `extended` suites passed with the repository fixtures. The earlier
 
 | Bridge | Counterpart | Coverage |
 |---|---|---|
+| 2026.12.4 source candidate | Linux Core and FUSE | Enforced completion passed with a private local seeder and warm-on-add. The harness checked the scoped sample, rejected two changed identities, compared staged headers and verified imported byte ranges. Application requests were simulated. |
+| 2026.12.4 source candidate | Sonarr 4.0.20.3014 and Radarr 7.0.3.10918 | A simulated Core withheld one header. Three Sonarr queue rows shared one two-file pack. Radarr queued one movie. Both applications showed the full size remaining and imported the same grabs after fresh samples succeeded. The generated media stayed readable. |
+| 2026.12.4 pending journal | Bridge rebuilt from `bridge-v2026.12.3` | The older binary retained `checkingDL` and showed fallback paths without staging links. |
 | 2026.12.2 source candidate | Flodni Core source `47e7b79` | Isolated daemon and FUSE reads with local torrent and news fixtures, including same-build Bridge recovery. |
 | 2026.12.2 source candidate | Sonarr 4.0.20.3014 | Multi-episode NZB import, torrent season upgrade, rejected replacement, cleanup and job and episode history counts. |
 | 2026.12.2 source candidate | Radarr 7.0.3.10918 | Torrent import, NZB upgrade, rejected replacement, cleanup and job and movie history counts. |
