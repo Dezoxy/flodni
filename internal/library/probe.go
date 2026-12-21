@@ -87,7 +87,7 @@ func (m *Manager) suspendProbes(path string) func() {
 
 func (m *Manager) writeStub(path, streamURL string, size int64, hash, imdbID string) error {
 	defer m.suspendProbes(path)()
-	return WriteStub(path, streamURL, size, hash, imdbID)
+	return writeStubUnder(m.cfg.MoviesDir, path, streamURL, size, hash, imdbID)
 }
 
 // Accept exactly one hash and one mount-relative path. The probe cannot

@@ -126,11 +126,11 @@ func TestCatchupQuotaWalkRejectsIncompleteAccounting(t *testing.T) {
 
 	original := quotaEntryInfo
 	t.Cleanup(func() { quotaEntryInfo = original })
-	quotaEntryInfo = func(e os.DirEntry) (os.FileInfo, error) {
-		if strings.HasSuffix(e.Name(), tailSuffix) {
+	quotaEntryInfo = func(root *os.Root, name string) (os.FileInfo, error) {
+		if strings.HasSuffix(name, tailSuffix) {
 			return nil, os.ErrPermission
 		}
-		return e.Info()
+		return original(root, name)
 	}
 	for _, checkOnly := range []bool{true, false} {
 		d.mu.Lock()

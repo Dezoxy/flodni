@@ -113,6 +113,9 @@ func TestRootedCacheReadAtRejectsSymlinkWindow(t *testing.T) {
 	if err := os.Symlink(target, d.filePath("f", 1)); err != nil {
 		t.Fatal(err)
 	}
+	if got := d.GetAvailableRange("f", 1); got != 0 {
+		t.Errorf("a symlink advertised %d bytes of coverage", got)
+	}
 	buf := make([]byte, 4096)
 	if n, err := d.ReadAt("f", 1, buf, 0); n != 0 || err != nil {
 		t.Fatalf("a symlink should be a cache miss: n=%d err=%v", n, err)
@@ -120,5 +123,111 @@ func TestRootedCacheReadAtRejectsSymlinkWindow(t *testing.T) {
 	denseFile(t, d.filePath("local", 1), 2<<20)
 	if n, err := d.ReadAt("local", 1, buf, 0); n != len(buf) || err != nil || buf[0] != 7 {
 		t.Fatalf("a regular warmup file should be readable: n=%d err=%v", n, err)
+	}
+}
+
+func TestRootedCacheMetadataUsesPinnedDirectory(t *testing.T) {
+	d := fillEnv(t, newSwarm(fillFile).allArrive())
+	d.allocation = testAllocationGuard(t, d.dir, 128*mb)
+	head := d.filePath(fillKey.Hash, fillKey.FileIdx)
+	tail := d.tailPath(fillKey.Hash, fillKey.FileIdx)
+	denseFile(t, head, int(FileSize))
+	moved := filepath.Join(t.TempDir(), "index")
+	if err := os.Rename(d.dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.headSize(head); got != FileSize {
+		t.Errorf("head size = %d, want %d", got, FileSize)
+	}
+	if got := d.GetAvailableRange(fillKey.Hash, fillKey.FileIdx); got != FileSize {
+		t.Errorf("head coverage = %d, want %d", got, FileSize)
+	}
+
+	req := fillReq()
+	req.Trigger = TriggerCatchup
+	res, err := d.FillWindows(req)
+	if err != nil || res.HeadBytes != 0 || res.TailBytes != TailWarmupSize {
+		t.Fatalf("fill missing tail in pinned directory: %+v, %v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(moved, filepath.Base(tail)+coverSuffix)); err != nil {
+		t.Fatalf("tail coverage missing after staged rename: %v", err)
+	}
+	d.removeHashFiles(fillKey.Hash)
+	for _, path := range []string{head, tail, tail + coverSuffix} {
+		if _, err := os.Stat(filepath.Join(moved, filepath.Base(path))); !os.IsNotExist(err) {
+			t.Errorf("expected removal of %s, got %v", filepath.Base(path), err)
+		}
+	}
+}
+
+func TestRootedCacheCandidateAndEvictionUsePinnedDirectory(t *testing.T) {
+	d := evictEnv(t)
+	d.allocation = testAllocationGuard(t, d.dir, mb)
+	key := FileKey{Hash: candidateHash, FileIdx: 1}
+	head := d.filePath(key.Hash, key.FileIdx)
+	const size = 4096
+	denseFile(t, head, size)
+	moved := filepath.Join(t.TempDir(), "index")
+	if err := os.Rename(d.dir, moved); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := make([]byte, size)
+	if n, err := d.ReadStoredCandidate(t.Context(), key.Hash, key.FileIdx, size, 0, buf); err != nil || n != size || buf[0] != 7 {
+		t.Errorf("stored candidate: n=%d err=%v first=%d", n, err, buf[0])
+	}
+	if got := d.EvictTo(size); got.TotalAfter != size || got.Files != 0 {
+		t.Errorf("quota walk of pinned directory: %+v", got)
+	}
+	oldOpen := IsOpen
+	t.Cleanup(func() { IsOpen = oldOpen })
+	IsOpen = func(FileKey) bool { return false }
+	IsPlayed = func(FileKey) bool { return false }
+	if n, reason := d.EvictFile(key, nil); n != size || reason != "" || d.TrackedBytes() != 0 {
+		t.Errorf("eviction: bytes=%d reason=%q tracked=%d", n, reason, d.TrackedBytes())
+	}
+	if _, err := os.Stat(filepath.Join(moved, filepath.Base(head))); !os.IsNotExist(err) {
+		t.Errorf("expected removal of pinned head, got %v", err)
+	}
+}
+
+func TestRootedCacheEvictionKeepsWalkDirectory(t *testing.T) {
+	d := evictEnv(t)
+	tail := d.tailPath(candidateHash, 1)
+	paths := []string{tail, tail + coverSuffix}
+	for _, path := range paths {
+		denseFile(t, path, 4096)
+	}
+	moved := filepath.Join(t.TempDir(), "index")
+	original := quotaEntryInfo
+	t.Cleanup(func() { quotaEntryInfo = original })
+	quotaEntryInfo = func(root *os.Root, name string) (os.FileInfo, error) {
+		info, err := original(root, name)
+		if err != nil {
+			return nil, err
+		}
+		// The walk has seen one window. Give the configured path a new
+		// directory before that window and its coverage are unlinked.
+		if err := os.Rename(d.dir, moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(d.dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range paths {
+			denseFile(t, path, 1)
+		}
+		return info, nil
+	}
+	if got := d.EvictTo(0); got.Files != 1 || got.Bytes != 4096 || got.TotalAfter != 0 {
+		t.Fatalf("eviction result: %+v", got)
+	}
+	for _, path := range paths {
+		if _, err := os.Stat(filepath.Join(moved, filepath.Base(path))); !os.IsNotExist(err) {
+			t.Errorf("expected removal of original %s, got %v", filepath.Base(path), err)
+		}
+		if info, err := os.Stat(path); err != nil || info.Size() != 1 {
+			t.Errorf("replacement %s changed: %v, %v", filepath.Base(path), info, err)
+		}
 	}
 }
