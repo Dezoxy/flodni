@@ -422,7 +422,20 @@ func (d *DiskWarmupCache) removeFile(path string) {
 // removed unlinks path and reports whether it is gone: a file already missing is gone,
 // a failed unlink (read-only directory, a stuck entry) is not, and is logged.
 func (d *DiskWarmupCache) removed(path string) bool {
-	err := d.removeCacheFile(path)
+	return removalSucceeded(path, d.removeCacheFile(path))
+}
+
+// Keep a directory walk and all its unlinks on the same root, even when
+// the cache has no allocation guard to pin the directory across operations.
+func (d *DiskWarmupCache) removedAt(root *os.Root, path string) bool {
+	name, err := cacheLeaf(d.dir, path)
+	if err == nil {
+		err = root.Remove(name)
+	}
+	return removalSucceeded(path, err)
+}
+
+func removalSucceeded(path string, err error) bool {
 	if err != nil && !os.IsNotExist(err) {
 		logf.Info(fmt.Sprintf("[DiskWarmup] remove %s failed: %v", filepath.Base(path), err), "file", filepath.Base(path), "err", err)
 		return false
@@ -1454,11 +1467,15 @@ func (d *DiskWarmupCache) removeHashFiles(hash string) {
 	defer d.tailMu.Unlock()
 	d.removals.Add(1)
 	root, release, err := d.cacheRoot()
+	var entries []os.DirEntry
+	if err == nil {
+		defer release()
+		entries, err = readCacheDir(root)
+	}
 	if err != nil {
+		logf.Warn(fmt.Sprintf("[DiskWarmup] removal walk of %s failed: %v: nothing removed", d.dir, err), "dir", d.dir, "err", err)
 		return
 	}
-	defer release()
-	entries, _ := readCacheDir(root)
 	prefix := hash + "-"
 	for _, e := range entries {
 		name := e.Name()
@@ -1468,10 +1485,10 @@ func (d *DiskWarmupCache) removeHashFiles(hash string) {
 			d.closeHandle(fullPath)
 			d.sizeCache.Delete(fullPath)
 			d.tailCoverage.Delete(fullPath)
-			if d.removed(fullPath) {
+			if d.removedAt(root, fullPath) {
 				d.debit(fullPath)
 			}
-			d.removeFile(fullPath + coverSuffix)
+			_ = d.removedAt(root, fullPath+coverSuffix)
 			d.lastRead.Delete(splitCacheName(strings.TrimSuffix(strings.TrimSuffix(name, tailSuffix), warmupSuffix)))
 		}
 	}

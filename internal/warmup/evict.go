@@ -448,11 +448,11 @@ func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (
 				continue
 			}
 			d.closeHandle(p)
-			if !d.removed(p) {
+			if !d.removedAt(root, p) {
 				allGone = false
 				continue
 			}
-			d.removeFile(p + coverSuffix)
+			_ = d.removedAt(root, p+coverSuffix)
 			d.sizeCache.Delete(p)
 			d.tailCoverage.Delete(p)
 			delete(d.ledger, p)
