@@ -47,23 +47,26 @@ type dashboardPlexMetadata struct {
 
 // Only fill the missing file in this poll's private session response. Keep
 // raw Plex paths for at most one session census and recheck mappings, links
-// and live handles on every poll. Count complete IDs even for direct paths
-// so a failed lookup cannot hide a second session for the same part.
+// and live handles on every poll. Even an ambiguous session can identify
+// a duplicate part, so count complete IDs before checking lookup eligibility.
 func (p *dashboardPlexPoller) resolveMissingFiles(ctx context.Context, base *url.URL, cfg *config.Config, videos []dashboardPlexVideo) map[dashboardPlexIDs]int {
 	now := time.Now()
 	counts := make(map[dashboardPlexIDs]int)
 	paths := make(map[dashboardPlexIDs]dashboardPlexCachedPath)
 	pending := make(map[dashboardPlexID][]dashboardPlexIDs)
 	for _, v := range videos {
+		for _, media := range v.Media {
+			for _, part := range media.Part {
+				if v.RatingKey != "" && media.ID != "" && part.ID != "" {
+					counts[dashboardPlexIDs{v.RatingKey, media.ID, part.ID}]++
+				}
+			}
+		}
 		if len(v.Media) != 1 || len(v.Media[0].Part) != 1 {
 			continue
 		}
 		ids := dashboardPlexIDs{v.RatingKey, v.Media[0].ID, v.Media[0].Part[0].ID}
-		if ids.ratingKey == "" || ids.media == "" || ids.part == "" {
-			continue
-		}
-		counts[ids]++
-		if v.Media[0].Part[0].File != "" {
+		if counts[ids] == 0 || v.Media[0].Part[0].File != "" {
 			continue
 		}
 		if cached := p.metadata.paths[ids]; p.metadata.config == cfg && now.Before(cached.expires) {

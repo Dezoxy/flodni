@@ -77,6 +77,8 @@ func TestDashboardPlexMetadataGuards(t *testing.T) {
 	}
 	valid := plexPollBody(plexLibraryItem)
 	missing := plexPollBody(plexMissingFile)
+	multiMedia := strings.Replace(plexMissingFile, `"Media":[`, `"Media":[{"id":10,"Part":[{"id":21}]},`, 1)
+	multiPart := strings.Replace(plexMissingFile, `"Part":[`, `"Part":[{"id":21},`, 1)
 	for _, tc := range []struct {
 		name, sessions, metadata string
 	}{
@@ -97,6 +99,8 @@ func TestDashboardPlexMetadataGuards(t *testing.T) {
 		{"basename only", missing, item("/media/a/movie.mkv", "movie.mkv")},
 		{"unclean path", missing, item("/media/a/", "/media/b/../a/")},
 		{"duplicate fallback", plexPollBody(plexMissingFile, plexMissingFile), valid},
+		{"duplicate in multiple media", plexPollBody(plexMissingFile, multiMedia), valid},
+		{"duplicate in multiple parts", plexPollBody(multiPart, plexMissingFile), valid},
 		{"direct first", plexPollBody(plexPollVideo, plexMissingFile), valid},
 		{"fallback first", plexPollBody(plexMissingFile, plexPollVideo), valid},
 	} {
