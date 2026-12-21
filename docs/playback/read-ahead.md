@@ -1,0 +1,151 @@
+# Read-ahead and pacing
+
+[Documentation](../README.md)
+
+## Read-ahead cache
+
+One in-memory cache, sized by `read_ahead_budget_mb`, holds the chunks the pump
+reads ahead of every player. All streams share it. It does not belong to the
+file opened last.
+
+- **Reopening the same file** at the same path can reuse RAM chunks when the
+  torrent hash, file index and size agree. If a replacement takes that path,
+  Flodni drops the old chunks and rejects late RAM writes from the old file.
+  A delayed open or first read that resolves to the superseded file fails
+  with `EIO`. If this interrupts startup, retry Play to reopen the file.
+  Flodni checks file identity when reading RAM, including subtitle probes
+  and copies into the SSD warmup window. The SSD cache policy and reads
+  from other sources on already resolved handles remain unchanged.
+  [Synthetic tests](../../internal/daemon/ram_writes_test.go) delay pump,
+  demand,
+  resume, seek and predictive fills across a replacement and check that
+  the new file's cache stays empty or keeps its own bytes.
+- **Opening another path** sweeps only idle files. A file stays active for
+  120 s after any of its chunks was read or written.
+- **A pump can finish before its viewer.** For each playing file without a
+  pump, the other pumps leave room for cached chunks at and beyond the
+  earliest open primary reader's position. This counts each chunk once,
+  including the whole partly consumed chunk and any chunks beyond a gap.
+  It counts only cached payload, so a short last chunk costs its actual
+  length. As the reader passes chunks, the other pumps can use that space.
+  The reservation changes the lead limit and gives no eviction protection.
+  Playing means confirmed or inferred by Core. A pause that leaves that
+  state unchanged still counts while the primary handle stays open.
+- **A file with a player is never idle.** Its viewer may be paused, so its
+  chunks survive opens of other paths and any eviction of the idle class.
+- **Over budget**, one chunk goes at a time, in this order:
+  1. a chunk of an idle file;
+  2. a chunk entirely behind its player (already consumed), the least recently
+     touched first;
+  3. the chunk farthest ahead of its player, taken first from a file with no
+     player (a scan), then from the file that holds the most bytes. The chunk
+     just written is never the one dropped.
+- **The player offset** is the offset the pump follows for the file. A file with
+  no known player gives up its oldest-written chunk instead, as a lone stream
+  always did.
+- **One stream** behaves as before: what the player has passed goes first, what
+  is ahead stays.
+- **Gaps behind the pump.** During confirmed or inferred torrent playback,
+  the pump checks the unread part of the current chunk and the next two
+  chunks up to twice a second. It needs a recently streaming primary
+  handle and a live piece map. When RAM and verified pieces both miss,
+  the pump can fetch the first affected chunk before continuing forward,
+  even while its lead limit would otherwise keep it parked. The forward
+  cursor stays in place. The gap check skips cold files, SSD windows,
+  refused reads and chunks beyond the stream's must-serve margin or lead.
+- **Repair limits.** The pump tries each target once per player chunk.
+  It allows one second when less than a quarter chunk remains before the
+  gap and four seconds otherwise. A primary handoff, seek, release or
+  request reaching the gap cancels the repair. Demand reads proceed
+  independently. Playback predictions check the entire next chunk,
+  including for resolved cold files with playback evidence. With
+  `pump_on_open` off, an ordinary unconfirmed reader without a pump can
+  still predict an absent next chunk after a streaming miss in the final
+  quarter of a chunk. A cache hit or a partial next chunk skips this
+  prediction. Each handle remembers its last four predictive targets and
+  skips retries of those targets for two seconds. Both paths skip busy
+  slots and discard incomplete, invalidated or superseded fills.
+  [Synthetic tests](../../internal/daemon/pump_gap_test.go) cover these limits.
+  A pump cursor far ahead still does not guarantee contiguous coverage.
+- **A piece that fails its hash.** With `ResponsiveMode` on (the default), reads
+  hand out bytes before their piece is checked, so the cache can hold bytes that
+  turn out bad. When a piece that held data fails its hash, its chunks are
+  dropped for every path of the file, a pump read in flight over it ends with
+  nothing and retries, and a pump stream positioned on it restarts. The drop
+  runs again after the fetch timeout (8 s) plus 500 ms, for a fetch that started
+  before the failure. Legacy mode (`warmup_dir` empty) also cuts the SSD head at
+  the failed range and drops an overlapping tail, since nothing verified those
+  bytes. The head then refills only from the start. Index mode keeps its
+  verified disk windows. It copies new bytes directly from completed pieces
+  under the engine's RAM locks, even when a read started before the failure
+  and finished after the repair. If a piece has changed or left RAM, the
+  cache skips that write and preserves existing coverage. This protects
+  future cache reads. A responsive read can still return bytes before their
+  checksum is known. Each drop logs one `[HashFail]` line.
+- **Metrics.** `flodni_readahead_evictions_total` is split by `reason` (`idle`,
+  `behind`, `ahead`). `flodni_readahead_evictions_near_player_total` counts the
+  harmful drops (a chunk within the player's fair share of the budget) and
+  should stay near 0; the first one per file in 30 s is also logged at INFO.
+
+## Fill pacing
+
+When several streams start together, each pump fills its whole lead as fast as the
+swarm allows. That is a burst of bulk traffic and work that no player needs yet, and it
+can crowd out the bytes a player is about to read. Fill pacing meters only that bulk.
+It is on by default and does nothing for one viewer.
+
+- **What is paced.** A pump's lead is how far it reads ahead of its player. Up to the
+  must-serve margin **M** the pump is never gated. Only the chunks beyond M draw tokens
+  from one global bucket, and a pump that is denied parks for 100 ms (the park of the
+  hard limit) and tries again, so its jump, re-anchor and watchdog logic keeps running.
+  `M = min(fill_pace_margin_mb, lead limit / 2)`, never below one chunk.
+- **Order.** The pump nearest its player is served first: a draw succeeds only
+  when the bucket holds a chunk and no other waiting pump (seen in the last
+  300 ms) has a smaller lead. A stream that starts late gets its tokens before
+  the older ones, and the leads of the streams converge to within one chunk.
+  The burst is two chunks of `read_ahead_base`; it does not change with the chunk
+  size of the pump asking.
+- **Where the lead is measured from.** The player's offset, or, when no primary handle
+  reports one (it reads 0 until a handle has read, and 0 also when the player is at the
+  start of the file), the offset the pump started at. That fallback matters only for an
+  offset within the lead limit of 0, where it can only shrink the lead.
+- **When it is engaged.** Only with two or more playing pumps, for a pump with a live
+  playback, whose lead is above M, and while at least one playing pump is still
+  filling: below 70% of its lead limit (the soft limit) and younger than 300 s. Once
+  every playing pump is at its soft limit or older than 300 s, pacing disengages. A scan
+  or a probe is never gated and never draws. With fewer than two playing pumps the gate
+  is not entered at all, so a single viewer is served exactly as before.
+- **A seek** moves the pump to the player: its lead falls to M or less and needs no
+  tokens. Only a chunk that will be read draws: a chunk already cached is skipped
+  before the gate, and a read that comes up short gives its unread tokens back.
+- **Where it has an effect.** Pacing needs a lead limit above M plus a
+  chunk. Each pump gets a share of the budget left after reservations,
+  minus up to three chunks of slack. A small budget with big chunks leaves
+  nothing to meter. The table shows chunks beyond M per pump with no
+  reservations, the default 16 MiB chunk and `fill_pace_margin_mb` 128.
+
+  | `read_ahead_budget_mb` | 2 streams | 4 streams | 8 streams | 16 streams |
+  | --- | --- | --- | --- | --- |
+  | 256 (default) | 3 | 1 | 0 | 0 |
+  | 1024 | 21 | 7 | 3 | 1 |
+  | 2048 | 53 | 21 | 7 | 3 |
+
+  At the default budget five or more streams leave pacing with nothing to do; the
+  fairness it adds is for budgets of 1 GiB and up.
+- **The default is a fairness setting.** At 500 Mbit/s the bucket seldom runs dry on a
+  fast link; it mostly enforces the order above. To take load off a host (a small
+  passively cooled box that must not run flat out while several streams fill), lower
+  `fill_pace_mbit`. Only the bulk beyond M is limited, so playback itself is not.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `fill_pace_enabled` | `true` | Switch for the whole feature. |
+| `fill_pace_mbit` | `500` | Bulk fill rate for all pumps together, in megabits per second (1 to 1000000; a value outside is logged and replaced by 500). |
+| `fill_pace_margin_mb` | `128` | The must-serve margin, in MiB (0 to 1048576; outside is replaced by 128). |
+
+All three are read live: a config save applies to the next chunk. The log carries
+`[Pace] engaged streams=N filling=K` and, rate-limited,
+`[Pace] disengaged after Xs bulk=Y MiB peak=Z Mbit/s`. A session's `[Session]` line and
+`/api/sessions` record carry `paced_ms`, the time its pump was parked. The series are
+in the metrics table (`flodni_pump_fill_bytes_total` and the other `flodni_pump_*`
+pacing rows); `flodni_pump_paced_stalls_total` should stay near 0.

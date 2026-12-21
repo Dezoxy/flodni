@@ -124,6 +124,11 @@ A change that violates one is wrong even if it works.
   security fixes.
 - Prose in Markdown wraps at 80 columns; tables, fences and single long
   tokens are exempt. Do not use a Markdown formatter to enforce it.
+- Keep the root README short. Put setup, operations and reference details
+  in the appropriate guide under `docs/`. Link new guides from
+  [the documentation index](docs/README.md) and link each guide back to it.
+  Update incoming links when moving a page or changing a heading. Run
+  `make docs` to check paths, Markdown fragments and index coverage.
 
 ## Architecture authoring
 

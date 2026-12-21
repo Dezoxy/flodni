@@ -114,5 +114,5 @@ cause a miss and leave the old slot available for replacement.
 ## Related
 
 - [FUSE read behavior](0005-fuse-timeouts-splice-readahead.md)
-- [Operator guide](../../../README.md#hide-embedded-subtitles)
+- [Operator guide](../../playback/subtitles.md#hide-embedded-subtitles)
 - [Daemon component view](../README.md#important-views)

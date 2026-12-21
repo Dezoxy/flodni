@@ -86,5 +86,5 @@ separate them.
 
 The policy depends on the state database. A binary that predates this
 decision ignores the overrides and can warm the pack. See the
-[operator guide](../../../README.md#cold-releases) for migration, scanner
-settings, retries and rollback.
+[operator guide](../../library/cold-releases.md#cold-releases) for migration,
+scanner settings, retries and rollback.

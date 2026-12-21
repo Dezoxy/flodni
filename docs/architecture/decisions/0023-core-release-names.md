@@ -55,7 +55,7 @@ requires no runtime configuration, mount or state migration.
 ## Risks
 
 A consumer watching only the former package will miss new releases.
-Follow the [Core image migration](../../../README.md#core-image-migration)
+Follow the [Core image migration](../../deploy/upgrades.md#core-image-migration)
 to verify the new digest, adjust update rules and retain a rollback pin.
 The first release under this convention still needs publication and
 verification before deployment.

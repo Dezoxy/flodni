@@ -1,0 +1,80 @@
+# Flodni documentation
+
+[Project home](../README.md) · [Quick start](getting-started/quick-start.md) ·
+[Troubleshooting](operations/troubleshooting.md) ·
+[Report a vulnerability](../SECURITY.md)
+
+Start with [how Flodni works](getting-started/overview.md) to choose between
+BitTorrent and Usenet. Core runs the filesystem. Bridge and Dashboard are
+optional and can be upgraded independently.
+
+## Install and configure Core
+
+| Task | Guide |
+|---|---|
+| Try Core without a media library | [Run a verified release or read a generated file](getting-started/quick-start.md) |
+| Configure the container | [Paths and shutdown](deploy/docker.md), [configuration example](../config.json.example), [FUSE options](reference/fuse.md) |
+| Secure the control and engine ports | [Scoped tokens, panel sign-in and proxy identity](deploy/authentication.md), [security policy](../SECURITY.md) |
+| Review container privileges | [Narrower AppArmor profile](deploy/least-privilege.md), designed and awaiting host verification |
+| Enable Usenet | [Configuration, scoped routes, import formats, status and recovery](deploy/usenet.md) |
+| Upgrade or roll back | [Image verification and migration](deploy/upgrades.md), [engine state and backup](operations/backup-and-recovery.md) |
+
+## Manage a library
+
+| Task | Guide |
+|---|---|
+| Add a torrent | [Filing, naming and engine behaviour](library/filing.md) |
+| Inspect library entries | [List, audit and scrub stubs](library/stubs.md) |
+| Change a release | [Replacement and removal](library/replacement.md) |
+| Keep large packs out of automatic warmup | [Cold releases and policy changes](library/cold-releases.md) |
+| Integrate with Core | [File lifecycle API](reference/file-lifecycle.md), [readability records](reference/readability.md) |
+| Connect Sonarr and Radarr | [Bridge setup, shared paths, tests and releases](../bridge/README.md) |
+
+## Tune playback
+
+| Task | Guide |
+|---|---|
+| Understand the first and subsequent opens | [Read deadlines and page cache](playback/playback.md) |
+| Identify a viewer and keep a torrent awake | [Plex webhooks and keep-alive](playback/plex.md) |
+| Limit unconfirmed reads | [Reader budget and opt-in refusal](playback/reader-budget.md) |
+| Buffer sequential reads | [Read-ahead and fill pacing](playback/read-ahead.md) |
+| Prepare new files and manage disk use | [Warmup, next episodes and eviction](playback/warmup.md) |
+| Change which subtitle tracks appear | [Embedded subtitles and preparation jobs](playback/subtitles.md) |
+
+## Operate and diagnose Core
+
+Start with the [symptom guide](operations/troubleshooting.md) if something
+has stopped working.
+
+- Check [health and startup alarms](operations/health.md).
+- Read [session records and logs](operations/logging.md) or look up a
+  [Prometheus metric](operations/metrics.md).
+- Investigate [engine stalls and live settings](operations/engine.md) or
+  [tracker records, re-announces and TLS](operations/trackers.md).
+
+## Use Dashboard
+
+[Dashboard](../dashboard/README.md) reads Core and Bridge data. Follow the
+[private installation guide](dashboard/install.md) for source access,
+planned release pairing and rollback.
+
+| Area | Pages |
+|---|---|
+| Navigate | [Interface and service health](dashboard/interface.md), [overview](dashboard/overview.md) |
+| Inspect playback | [Playback](dashboard/playback.md), [session delivery and stalls](dashboard/activity.md), [live network](dashboard/live-network.md) |
+| Inspect storage | [Cache](dashboard/cache.md), [movies and TV](dashboard/movies-tv.md), [Usenet](dashboard/usenet.md) |
+| Follow imports | [Imports](dashboard/imports.md), [trends](dashboard/trends.md) |
+| Understand the data | [Contracts](dashboard/contracts.md), [Core summary](dashboard/core.md), [optional fields](dashboard/projection.md) |
+| Read API details | [Playback](dashboard/playback-api.md), [traffic](dashboard/traffic.md), [library](dashboard/library-api.md), [storage and Usenet](dashboard/storage-api.md) |
+| Test and release | [Browser tests](dashboard/browser-tests.md), [performance](dashboard/performance.md), [releases](dashboard/releasing.md), [upstream review](dashboard/upstream.md) |
+
+## Develop and plan
+
+- [Build and test Core](development/building.md) or review the
+  [release conventions](development/releases.md).
+- Explore the [C4 model, views and decisions](architecture/README.md).
+- Check the [roadmap](roadmap.md) for completed and planned work.
+  [Ideas](ideas.md) are possibilities outside the plan.
+- Read [Tiramisu's inherited user guide](../README.upstream.md) for the
+  original installation, configuration and API documentation.
+- See [how to contribute](../CONTRIBUTING.md).

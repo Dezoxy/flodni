@@ -1,0 +1,85 @@
+# Troubleshooting Flodni
+
+[Documentation](../README.md) ·
+[Quick start](../getting-started/quick-start.md)
+
+Start with the symptom below. For an existing installation, use the
+configured control port (default `9080`) and a token with the appropriate
+[scopes](../deploy/authentication.md#the-scopes). Keep tokens, tracker
+URLs, private titles and library paths out of public reports.
+
+## Core will not start or reports unhealthy
+
+For Docker, set `CORE` to the container name or ID. Inspect the startup
+messages first. Run the second command while the container is running.
+
+```sh
+docker logs --tail 100 "$CORE"
+docker exec "$CORE" flodni healthcheck
+```
+
+- A missing `/config.json` stops the Docker entrypoint. Check the bind
+  source is a readable file. If Core rejects the configuration or tokens
+  file, correct the reported error before restarting.
+- A [health check](health.md#health-and-liveness) with `status: down`
+  points to the mount. Check `/dev/fuse` and the container's
+  [mount permissions](../deploy/least-privilege.md#the-default-and-why).
+  For `degraded`, look at the engine and state database checks.
+- Once startup finishes, inspect the [startup report](health.md#startup-report)
+  for path mismatches and persistence alarms. If you see
+  `state_not_on_mounted_volume`, preserve [the database](backup-and-recovery.md)
+  before replacing the container.
+
+## The panel loads but an API call fails
+
+The panel page can load without credentials. A 401 calls for checking the
+credential. For a 403, check the
+[required scope](../deploy/authentication.md#the-scopes),
+[allowed hosts](../deploy/authentication.md#host-allowlist) and, for browser
+requests, the
+[origin checks](../deploy/authentication.md#panel-sign-in-session-cookie).
+Check which host name a reverse proxy forwards.
+
+## The media server sees an empty directory
+
+Check `fuse.mount_path` in the startup report against the path visible
+inside the media server. The server needs the
+[virtual mount](../deploy/docker.md).
+For separate containers, check
+[mount propagation](../deploy/least-privilege.md#the-narrower-option).
+Compare the [stub list](../library/stubs.md#listing-stubs) with what the
+player sees. For Sonarr or Radarr, also check
+[Bridge staging](../../bridge/README.md#check-staging).
+
+## A torrent file opens slowly or playback stalls
+
+1. Match the file and time in [`GET /api/sessions`](logging.md#session-log).
+   Compare `first_byte_ms`, `stalls`, `max_stall_ms` and `failed_reads`.
+   [Dashboard Playback](../dashboard/playback.md) shows active reads.
+2. Check [`GET /api/torrents/health`](../reference/readability.md) for the
+   same hash. A cached read can succeed without fresh peer delivery.
+   `not_stored` points to a
+   [missing record](../library/stubs.md#a-stub-the-engine-does-not-store).
+   A missing record alone says nothing about available peers.
+3. For timeouts, check [read deadlines](../playback/playback.md) and
+   [engine stalls](engine.md#engine-stall-gaps). If a read is refused,
+   check the opt-in [reader budget](../playback/reader-budget.md) and
+   [Plex webhook matching](../playback/plex.md) before changing limits.
+
+## An import fails or a file is missing
+
+- For torrents, review [filing rules](../library/filing.md) for size,
+  sample and episode selection. If the file exists but points to the
+  wrong index, start with the
+  [audit](../library/stubs.md#auditing-stubs-against-the-engines-file-list).
+- For Usenet, compare the
+  [rejection reason](../deploy/usenet.md#rejection-reason-header)
+  with the [supported formats](../deploy/usenet.md#what-will-play).
+  If an imported video later stalls, check
+  [availability](../deploy/usenet.md#availability-before-and-after-import).
+
+## Dashboard shows a failed check
+
+Follow [the health guide](../dashboard/interface.md#reading-a-failed-check)
+to identify the failing source. A reachable Core summary only confirms
+that Dashboard could read the summary. Check the file's session separately.

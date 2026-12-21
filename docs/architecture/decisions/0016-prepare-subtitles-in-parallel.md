@@ -53,4 +53,4 @@ restore allowance already spent.
 
 ## Related
 
-- [Operator guide](../../../README.md#recover-a-job-before-downgrading)
+- [Operator guide](../../playback/subtitles.md#recover-a-job-before-downgrading)

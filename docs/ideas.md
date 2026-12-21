@@ -37,7 +37,7 @@ decide which problems remain after the fixes.
   play stalls. Replay a subtitle scan and two genuine players seeking apart.
   Compare each reader's longest wait and throughput. A blanket delay can
   starve the second player and tie up FUSE workers.
-- **Pause speculative reads.** [Fill pacing](../README.md#fill-pacing)
+- **Pause speculative reads.** [Fill pacing](playback/read-ahead.md#fill-pacing)
   already meters bulk pump traffic. If stalls coincide with background
   fills, trial [upstream's pause][pause] on other torrents when contiguous
   playable bytes run low. Resume at a higher threshold. Keep demand reads

@@ -132,7 +132,7 @@ Ordered by what to fix first. None is scheduled here; see
 4. No rate limiting or lockout (T-08).
 5. With `api_token` alone the webhook caller, the panel and automation share
    one credential (T-14). A tokens file gives each its own, scoped; moving to it
-   is one restart (README, "Scoped tokens").
+   is one restart (see "Scoped tokens" in `docs/deploy/authentication.md`).
 6. The open-port Origin refusal compares hostnames only (T-15): a page on
    the same hostname but another port, DNS rebinding unless `allowed_hosts` is
    set, any client that sends no `Origin`, and the GET routes `/play/:hash/:id`
