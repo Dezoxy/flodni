@@ -1,4 +1,4 @@
-"""Fill or release the isolated Bridge's torrent slots with synthetic magnets."""
+"""Inspect a held download or exercise the isolated Bridge's filing limits."""
 
 import http.client
 import json
@@ -22,6 +22,28 @@ def post(path, **fields):
 password = Path("/run/secrets/cloud-bridge-password").read_text().strip()
 response, _ = post("auth/login", password=password)
 headers["Cookie"] = response.getheader("Set-Cookie").split(";")[0]
+if sys.argv[1] == "held":
+    _, body = post("torrents/info")
+    rows = json.loads(body)
+    if len(rows) != 1 or rows[0]["hash"] != sys.argv[2]:
+        raise RuntimeError("expected one held torrent")
+    job = rows[0]
+    expected_size = int(sys.argv[3])
+    _, files = post("torrents/files", hash=job["hash"])
+    if (
+        job["state"] != "checkingDL"
+        or job["progress"] != 0
+        or expected_size <= 0
+        or job["size"] != expected_size
+        or job["total_size"] != expected_size
+        or job["completion_on"] >= 0
+        or job["content_path"] != ""
+        or job["save_path"] != ""
+        or json.loads(files) != []
+    ):
+        raise RuntimeError("incorrect state, size or import paths while held")
+    sys.exit(0)
+
 hashes = [f"{i:040x}" for i in range(1, 9)]
 if sys.argv[1] == "add":
     urls = "\n".join("magnet:?xt=urn:btih:" + h for h in hashes)

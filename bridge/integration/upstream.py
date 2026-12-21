@@ -85,6 +85,49 @@ def torrent_info(release):
     )
 
 
+def torrent_answer(release):
+    files = [
+        {
+            "fuse_path": name,
+            "size": size,
+            **release.get("file_metadata", {}).get(name, {}),
+        }
+        for name, size in release["files"]
+    ]
+    if "hold" not in release:
+        return {"files": files}
+    tv = release["app"] == "sonarr"
+    return {
+        "hash": hashlib.sha1(torrent_info(release)).hexdigest(),
+        "type": "tv" if tv else "movie",
+        "title": "Synthetic Series" if tv else "Synthetic Film",
+        "already_present": False,
+        "decision": "added",
+        "files": files,
+    }
+
+
+def readiness_outcome(release, target):
+    """Simulate the offset-zero check only for an exact physical mapping."""
+    answer = torrent_answer(release)
+    for file in answer["files"]:
+        expected = {
+            "hash": answer["hash"],
+            "file_index": file["file_index"],
+            "size": file["size"],
+            "fuse_path": file["fuse_path"],
+        }
+        if (
+            target == expected
+            and type(target["file_index"]) is int
+            and type(target["size"]) is int
+        ):
+            if release["hold"] and file == answer["files"][-1]:
+                return "unavailable"
+            return "sampled"
+    return "mismatch"
+
+
 def torrent(release):
     return (
         b"d8:announce"
@@ -267,19 +310,20 @@ class Upstream(BaseHTTPRequestHandler):
                 )
                 self.send(400)
                 return
-            self.json(
-                200,
-                {
-                    "files": [
-                        {
-                            "fuse_path": name,
-                            "size": size,
-                            **release.get("file_metadata", {}).get(name, {}),
-                        }
-                        for name, size in release["files"]
-                    ],
-                },
-            )
+            answer = torrent_answer(release)
+            if "hold" in release and payload.get("hash") != answer["hash"]:
+                self.send(400)
+                return
+            self.json(200, answer)
+        elif self.path == "/api/library/readiness" and "hold" in release:
+            target = json.loads(read)
+            outcome = readiness_outcome(release, target)
+            if outcome != "mismatch":
+                print(
+                    f"{release['app']} header {target['file_index']} {outcome}",
+                    flush=True,
+                )
+            self.json(200, {"outcome": outcome})
         else:
             self.send(404)
 

@@ -48,41 +48,91 @@ python3 bridge/coverage_gate.py "$work/coverage.json"
 "$work/env/bin/coverage" html -d "$work/html"
 ```
 
-### Torrent mapping and simulated header reads
+### Torrent readiness
 
-Run `python3 -B -m unittest discover -s bridge/tests -p 'test_readiness*.py'`
-for the focused checks. The simulated reader receives a Core file index,
-expected size, offset zero and a byte limit of at most 4096. It receives
-no user path. Core assigns positive indices after sorting files. The
-zero-based positions in qBittorrent's file list are separate.
+Run the focused Python checks from the repository root.
 
-The fixture can return bytes, report a different size or raise a timeout.
-This tests how Bridge interprets evidence. It does not impose a deadline
-on a blocked system call. The running observer never supplies a reader.
-A successful sample says nothing about the tail or the rest of the file.
+```sh
+python3 -B -m unittest discover -s bridge/tests -p 'test*readiness*.py'
+```
 
-The [mounted observer tests](tests/test_mounted_observer.py) exercise
-Bridge scheduling and the HTTP contract with simulated Core responses.
-Core owns the actual [mounted check](../README.md#mounted-torrent-header-check).
-Observations leave completion unchanged.
+The simulated header reader receives a Core file index, expected size,
+offset zero and a byte limit of at most 4096. It receives no user path.
+Core assigns positive indices after sorting files. The zero-based
+positions in qBittorrent's file list are separate. A combined episode
+file needs one sample even when it represents multiple episodes.
+
+The Python fixture can return bytes, report a different size or raise
+a timeout. These tests check how Bridge interprets the evidence. They
+cannot measure the lifetime of a blocked kernel read.
+
+For the mounted helper test, use a disposable Docker engine with
+`/dev/fuse` and build from the commit under test. The test mounts real
+Core nodes and uses the real helper subprocess. Its resident data source
+is simulated so one callback can deliberately outlive the five-second
+deadline. The test checks that the same torrent stays busy, another
+torrent can progress and the original can recover after cleanup.
+
+```sh
+set -o pipefail
+git archive HEAD | docker build -f docker/Dockerfile --target src -t flodni-readiness:ci -
+docker run --rm --network none --device /dev/fuse --cap-add SYS_ADMIN \
+  --security-opt apparmor=unconfined -e FLODNI_TEST_READINESS_FUSE=1 \
+  flodni-readiness:ci go test ./internal/daemon -run '^TestReadinessMountedHelper$' -count=1 -v
+```
 
 ## Application imports and mounted reads
 
-1. Follow the [application setup](integration/README.md) to cache the
-   pinned images. Run `python3 -B bridge/integration/run.py`. Check the
-   reported versions, successful upgrades, cleanup and preservation of
-   existing links after a failed candidate.
-2. Follow the [FUSE setup](e2e/README.md) to build the daemon and seeder
-   from committed sources. Run `python3 -B bridge/e2e/run.py`. Use
-   `--previous-bridge IMAGE` to start with a compatible local baseline.
-   Without that flag, replacing the bridge tests the same build twice.
-   Release CI rebuilds a prior annotated bridge tag when available.
-   This checks compatibility with the earlier source. Verify the actual
-   deployed digest and saved state separately before a migration.
-   The mounted-read rollback case uses a single video. Older builds
-   that require identical link and target names can leave a staging
-   link behind when removing a combined episode job. Check for these
-   jobs before reverting and reconcile staging against both journals.
+Run each default suite and its separate enforcement case. Follow the
+[application setup](integration/README.md) to cache the pinned images
+and the [FUSE setup](e2e/README.md) to build the daemon and seeder.
+
+```sh
+python3 -B bridge/integration/run.py
+python3 -B bridge/integration/run.py --enforce
+python3 -B bridge/e2e/run.py
+python3 -B bridge/e2e/run.py --enforce
+```
+
+- **Application imports.** The default run checks upgrades, cleanup
+  and preservation of existing links after a failed candidate. With
+  `--enforce`, a simulated Core reports one unavailable header. The
+  harness checks the real Sonarr and Radarr queues, grab history,
+  blocklists, library links and Bridge staging before permitting the
+  sample to succeed. It then checks import and cleanup of the same
+  grab. The media files are readable throughout this simulation.
+- **Mounted reads.** With `--enforce`, a fresh stack uses the production
+  Core binary, a private local seeder, warm-on-add and the FUSE mount.
+  The harness checks Bridge's verification log and Core's scoped route
+  log before independently asking Core to sample the exact video and
+  reject two altered identities. It checks ordinary handle releases,
+  compares staged headers, runs the importer and compares imported byte
+  ranges. The application requests and grab history are simulated.
+  Polling can miss a short hold.
+
+These suites test different parts of the import path. Neither runs the
+real applications and a real Core mount together. A successful header
+sample cannot establish tail availability, eventual playback or import.
+Core can already have changed a TV stub during filing. Seeing an
+unchanged application link during a hold does not prove that the old
+stub still serves its original content.
+
+### Image rollback
+
+The default mounted run recreates Bridge with the same build. Pass
+`--previous-bridge IMAGE` to exercise a compatible earlier build.
+Release CI rebuilds a prior annotated Bridge tag when available. That
+run checks completed jobs including a single-video torrent. It cannot
+qualify an older reader for a journal containing pending enforcement
+checks. The harness excludes `--previous-bridge` from `--enforce`.
+
+Before reverting, drain pending checks and verify the actual deployed
+digest, configuration and saved state. Older builds that require
+identical link and target names can leave a staging link behind when
+removing a combined episode job. Check for these jobs and reconcile
+staging against both journals.
+
+### Episode associations
 
 The Sonarr fixture upgrades a two-episode file with a season pack that
 keeps those episodes together and adds a third episode. The uploaded

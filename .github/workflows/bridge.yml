@@ -198,7 +198,9 @@ jobs:
 
       - name: Run real Sonarr and Radarr imports
         if: matrix.suite == 'arr'
-        run: python3 -B bridge/integration/run.py
+        run: |
+          python3 -B bridge/integration/run.py
+          python3 -B bridge/integration/run.py --enforce
 
       - name: Build Bridge
         if: matrix.suite != 'arr'
@@ -239,6 +241,16 @@ jobs:
           fi
           docker image inspect --format '{{index .RepoTags 0}} {{.Id}}' flodni:ci flodni-e2e-seeder:ci flodni-bridge:ci |
             tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Qualify enforced torrent readiness and mounted helper limits
+        if: matrix.suite == 'mounted-reads'
+        run: |
+          set -euo pipefail
+          python3 -B bridge/e2e/run.py --enforce
+          git archive HEAD | docker build -f docker/Dockerfile --target src -t flodni-readiness:ci -
+          docker run --rm --network none --device /dev/fuse --cap-add SYS_ADMIN \
+            --security-opt apparmor=unconfined -e FLODNI_TEST_READINESS_FUSE=1 \
+            flodni-readiness:ci go test ./internal/daemon -run '^TestReadinessMountedHelper$' -count=1 -v | grep -E '^--- PASS: TestReadinessMountedHelper '
 
       - name: Run crash recovery, load and parser qualification
         if: matrix.suite == 'extended'

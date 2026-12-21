@@ -193,6 +193,7 @@ def call():
     query = args.get("query", {})
     headers = args.get("headers", {})
     body = None
+    address = "bridge:8080"
     if args["path"] == "/api":
         query["apikey"] = credential("cloud-bridge-usenet-key")
     if args.get("login"):
@@ -200,7 +201,14 @@ def call():
             "username": "fixture",
             "password": credential("cloud-bridge-password"),
         }
-    if "upload" in args:
+    if args["path"] == "/api/library/readiness":
+        address = "flodni:9080"
+        headers = {
+            "Authorization": "Bearer " + credential("flodni-token"),
+            "Content-Type": "application/json",
+        }
+        body = json.dumps(args["target"]).encode()
+    elif "upload" in args:
         case = args["upload"]
         if case == "torrent":
             field, name, data = "torrents", "fixture.torrent", TORRENT.read_bytes()
@@ -219,9 +227,7 @@ def call():
     elif "form" in args:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
         body = urllib.parse.urlencode(args["form"]).encode()
-    with contextlib.closing(
-        http.client.HTTPConnection("bridge:8080", timeout=10)
-    ) as client:
+    with contextlib.closing(http.client.HTTPConnection(address, timeout=10)) as client:
         path = args["path"] + ("?" + urllib.parse.urlencode(query) if query else "")
         client.request(args.get("method", "GET"), path, body=body, headers=headers)
         response = client.getresponse()

@@ -48,6 +48,35 @@ marker shows that Core received the handle release. It does not prove
 session cleanup, a cold second read or successful playback. Bridge
 already reported completion when the test began these reads.
 
+### Enforced torrent readiness
+
+Run `python3 -B bridge/e2e/run.py --enforce` with freshly built current
+images. This separate run creates new volumes and excludes
+`--previous-bridge`. It enables Core's `torrent_import_readiness` and
+`warm_on_add` with a 1 GiB cache under `/state/warmup`, and starts Bridge
+with `BRIDGE_TORRENT_READINESS=enforce`. The Bridge token, container
+permissions and mount layout stay the same.
+
+For each unfinished row the harness observes, it requires zero progress,
+no completion timestamp and empty import paths. At completion it checks
+that Bridge logged successful verification and Core received a scoped
+readiness request. Before the first ordinary open, the fixture repeats
+the request using the seeder's full hash, video length, Core file index
+and expected mount path. The exact target must return `sampled`. Changing
+the hash while preserving the name suffix or selecting the readme's
+index must return `mismatch`. No ordinary handle release may precede the
+staged reads. The test then compares both staged headers, runs the
+import helper and checks the imported torrent byte ranges. It ends
+before the Usenet and replacement tests. Polling can miss a short hold.
+This check does not exercise a live media application.
+
+CI also runs `TestReadinessMountedHelper` in a separate disposable Linux
+container. That test blocks a synthetic resident read behind real FUSE,
+checks the caller deadline and same-torrent limit, then verifies a
+different torrent and recovery after the blocked callback returns.
+
+### Default and replacement runs
+
 The real `cloud-import` helper moves the torrent link and recreates the
 Usenet link from a read-only staging mount. Reads inside the daemon
 container traverse the real FUSE mount. The test compares beginning,
