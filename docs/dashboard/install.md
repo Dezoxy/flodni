@@ -194,7 +194,7 @@ services:
 
 ### Optional Bridge
 
-Enable the [Bridge dashboard API](../../bridge/README.md#dashboard-api)
+Enable the [Bridge dashboard API](../bridge/dashboard.md#dashboard-api)
 on Bridge's private status listener. Set `BRIDGE_UI_PORT=8081` if distinct
 from its download port, `BRIDGE_UI_BIND` to Bridge's reserved private IPv4
 address on this network and `BRIDGE_DASHBOARD_API=1`. Give Bridge the alias

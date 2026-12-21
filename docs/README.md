@@ -28,7 +28,20 @@ optional and can be upgraded independently.
 | Change a release | [Replacement and removal](library/replacement.md) |
 | Keep large packs out of automatic warmup | [Cold releases and policy changes](library/cold-releases.md) |
 | Integrate with Core | [File lifecycle API](reference/file-lifecycle.md), [readability records](reference/readability.md) |
-| Connect Sonarr and Radarr | [Bridge setup, shared paths, tests and releases](../bridge/README.md) |
+
+## Connect Sonarr and Radarr
+
+[Flodni Bridge](../bridge/README.md) accepts download jobs and stages
+links to Core's virtual files. Start with [setup](bridge/setup.md) or
+[troubleshoot a failed import](bridge/troubleshooting.md).
+
+| Task | Guides |
+|---|---|
+| Configure Bridge | [Secrets and environment](bridge/configuration.md), [privacy and admission](bridge/admission.md) |
+| Check a release | [Episode matching and movie title warnings](bridge/matching.md), [torrent readiness](bridge/readiness.md) |
+| Monitor jobs | [Read-only status page](bridge/status.md), [counts and client history](bridge/history.md), [Dashboard API](bridge/dashboard.md) |
+| Operate Bridge | [Check staging](bridge/staging.md), [operations and recovery](bridge/operations.md) |
+| Test and upgrade | [Test suites](../bridge/TESTING.md), [compatibility and releases](bridge/compatibility.md) |
 
 ## Tune playback
 

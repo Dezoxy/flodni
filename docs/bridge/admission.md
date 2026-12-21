@@ -1,0 +1,59 @@
+# Privacy and admission
+
+[Bridge](../../bridge/README.md) · [Documentation](../README.md)
+
+Use POST for qBittorrent login, add and delete. Send the password in the
+login form. A query parameter cannot log in. Native clients can omit
+`Origin`. When present, it must match the bridge's HTTP host and port.
+Requests marked as coming from another origin on the same site or a
+different site are refused. The session cookie uses `HttpOnly` and
+`SameSite=Strict`.
+
+The bridge connects directly to its configured services and ignores
+proxy environment variables. Make sure those addresses are reachable
+from its private network.
+
+Submit the original torrent file for private releases. A bare magnet
+cannot establish privacy before the engine obtains metadata. The
+bridge adds no trackers to magnets and performs no seeder check on them.
+It only uses the configured extra trackers when the torrent file has
+an explicit integer `private=0`. A missing flag leaves those trackers
+unused. When configured trackers respond, the bridge refuses a public
+grab if the highest reported seeder count is below five. No response
+leaves the count unknown and permits admission. Flodni's own peer
+discovery policy remains separate.
+
+Bridge runs up to four torrent filings at once and holds at most eight
+running and queued jobs combined across both categories. A duplicate
+hash already queued, running or filed needs no new slot. A failed job can
+be submitted again. Removing a queued job frees its slot. For a running
+job, removal stops further history polls and metadata lookups at the next
+check. An in-flight request or a three-second polling sleep can still
+finish. The worker checks the original job again before submitting to
+GoStorm or Flodni. A re-grab of the same hash waits for the previous
+worker to release it.
+
+Bridge accepts all new jobs in a request together or none of them.
+An accepted add returns `Ok.`. Pending jobs report `metaDL` by default
+and `checkingDL` with enforcement enabled.
+
+| Response from `POST /api/v2/torrents/add` | Action |
+|---|---|
+| HTTP 503 `busy` with `Retry-After: 5` | Wait at least five seconds and retry when capacity returns. A worker could also be temporarily unavailable. |
+| HTTP 200 `Fails.` with `X-Flodni-Torrent-Hint` | Split the request into batches of at most eight new torrents. Retrying the same oversized batch while idle cannot help. |
+
+Check the [application tests](../../bridge/integration/README.md) for retry
+behavior. Do not assume the applications automatically retry a refused request.
+
+## NZB uploads
+
+SAB accepts NZB file uploads up to 16 MiB. Flodni checks the layout,
+decoded byte boundaries and selected articles. A terminal refusal
+shows a fixed message and an allowlisted
+[rejection reason](../deploy/usenet.md#rejection-reason-header).
+A missing or unexpected reason yields a status-specific fallback.
+For HTTP 422, Bridge also shows a single recognized detail matching
+`archive_header` or `nzb_no_supported_video`. Missing, duplicate or
+mismatched details leave the parent message unchanged.
+Only `article_missing` indicates a confirmed provider miss. A gap in
+the NZB declaration alone says nothing about provider availability.

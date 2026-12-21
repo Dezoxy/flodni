@@ -1,0 +1,91 @@
+# Dashboard API
+
+[Bridge](../../bridge/README.md) · [Documentation](../README.md)
+
+The separate [Flodni Dashboard](../../dashboard/README.md) service can read
+a Bridge snapshot. Both the service and the connection are optional.
+See the [release pairing](compatibility.md#versions-and-compatibility). The
+built-in status page still shows aggregate counts only.
+
+**Dashboard viewers can see release titles.** Give Dashboard its own
+viewer password and private HTTPS origin. Keep the Bridge status listener
+private to Dashboard and the status page proxy. Continue forwarding only
+`GET /` through that proxy. Keep the raw Bridge response and bearer token
+out of browsers and logs.
+
+1. Configure the [status listener](status.md#read-only-status-page), including
+   its viewer password. Mount a separate random token at
+   `KEY_DIR/bridge-dashboard-token`. Use 32 to 4096 printable ASCII
+   characters without spaces, optionally followed by a single LF.
+2. Set `BRIDGE_DASHBOARD_API=1`. Bridge checks the token against the
+   viewer credentials, download password, SAB key, mounted application
+   keys and Flodni token at startup. An invalid setting, missing listener,
+   missing token or reused credential stops startup. Leave the setting
+   unset or set it to `0` to disable the route.
+3. In Dashboard, set `DASHBOARD_BRIDGE_URL` to the private Bridge status
+   origin, including the port. Point `DASHBOARD_BRIDGE_TOKEN_FILE` at a
+   read-only mount of the token. Leave both unset to omit Bridge.
+4. Dashboard sends `GET /api/dashboard/v1` with exactly one
+   `Authorization: Bearer <token>` header and no query. The endpoint
+   rejects requests with `Origin` or `Sec-Fetch-Site`. The viewer login
+   grants access only to the aggregate page. The dashboard token grants
+   access only to this snapshot.
+
+A successful JSON response contains the Bridge build `version`,
+`total_jobs` across the two journals, a boolean `truncated` and a `jobs`
+array of at most 200 current rows. Each protocol gets up to 100 places
+first and can use spare places from the other. Rows follow reverse
+journal order within each protocol. Each row has these string fields.
+
+| Field | Values |
+|---|---|
+| `app` | `sonarr`, `radarr` |
+| `protocol` | `torrent`, `usenet` |
+| `title` | Display text up to 160 UTF-8 bytes. Dots become spaces. Unsafe or ambiguous names can appear as `Hidden title`. Treat titles as untrusted text. |
+| `stage` | `in_progress`, `on_hold`, `staged`, `failed`, `unknown` |
+| `outcome` | `imported`, `failed`, `mixed`, `partial`, `unknown`, `unavailable`. Only staged jobs with fresh cached client evidence can differ from `unknown`. |
+| `reason` | `none`, `temporary`, `interrupted`, `rejected`, `unknown` |
+| `detail` | For rejected NZBs, a fixed reason code such as `article_missing` or a matched pair such as `archive_header.checksum`. Empty otherwise, including after restart. |
+
+Enabling the snapshot leaves
+[client history checks](history.md#client-history-checks)
+off by default. Set `BRIDGE_CLIENT_HISTORY=1` separately to collect import
+evidence. Staging alone cannot confirm a library import.
+
+The endpoint samples each journal separately in memory. Reads add no
+counts, write no state and contact no upstream service. All responses
+use `Cache-Control: no-store`. A busy journal returns HTTP 503. Disabled
+or unknown targets return 404, missing or invalid credentials return 401,
+browser headers return 403 and unsupported methods return 405.
+[Loopback tests](../../bridge/tests/test_dashboard_api.py) use synthetic jobs.
+
+## Dashboard history
+
+The optional `history` object reads existing
+[daily counts](history.md#daily-bridge-counts) in memory. An older Bridge or an
+offline counter store can omit it. Current jobs remain usable independently.
+
+- `today` is the Bridge UTC date in `YYYY-MM-DD` form. The window includes
+  today so far and the previous 29 UTC calendar days. Daily counters
+  cannot establish an exact rolling 24-hour total.
+- `status` is `ok`, `busy` if the lock timed out or `degraded` for unusable
+  counters. Only `ok` allows interpreting an empty `rows` array as no
+  recorded events. Both error states return an empty array.
+- `rows` contains up to 120 entries, newest date first. Each has a UTC
+  `day`, the same `app` and `protocol` labels as current jobs and a `counts`
+  object. Only positive observations appear. An omitted counter records
+  no observations. Checks can be off and restarts can leave gaps.
+
+| Group | Allowed counters |
+|---|---|
+| Submissions | `posts`, `items`, `deduplicated_posts`, `deduplicated_items`, `jobs`, `retries`, `saturated`, `admission_failed` |
+| Saved transitions | `staged`, `interrupted`, torrent `failed`, Usenet `held` and `rejected` |
+| Final client checks | `client_imported_jobs`, `client_failed_jobs`, `client_mixed_jobs`, `client_partial_jobs`, `client_unknown_jobs`, `client_unavailable_jobs`, `client_overflow_jobs` |
+| Matching client history | `client_grabbed_rows`, `client_imported_rows`, `client_failed_rows` |
+
+Retries are a subset of jobs. Overflow is part of unavailable checks.
+One final job can have several matching episode rows. The daily store
+records only a total for rejected NZBs. Detailed reasons are available
+only on current jobs while retained in memory.
+[History tests](../../bridge/tests/test_dashboard_history.py) exercise the UTC
+boundary, counter failures and the combined response limit with synthetic data.

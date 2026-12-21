@@ -30,7 +30,7 @@ filters. Filtering sends no requests.
 
 - **In progress** means Bridge is preparing the release. Import is pending.
 - **Staged** means Bridge prepared links. **Imported** requires matching
-  [client history](../../bridge/README.md#client-history-checks). A job can
+  [client history](../bridge/history.md#client-history-checks). A job can
   be staged with an unconfirmed, unavailable or failed client outcome.
   Partial results cover some targets. Mixed results include both imports
   and failures.

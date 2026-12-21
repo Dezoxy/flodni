@@ -57,7 +57,7 @@ data. A missing block cannot establish that a component is disabled.
 ## Bridge
 
 The [history projection](../../dashboard/projection_history.go) adds
-optional [Bridge history](../../bridge/README.md#dashboard-history) to
+optional [Bridge history](../bridge/dashboard.md#dashboard-history) to
 `GET /api/bridge`. It accepts at most 120 rows across 30 UTC dates ending
 on Bridge's `today`. Rows run newest first, with one per date, application
 and protocol. Each counter must be positive, valid for that protocol

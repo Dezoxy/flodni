@@ -1,0 +1,79 @@
+# Versions and compatibility
+
+[Bridge](../../bridge/README.md) · [Documentation](../README.md)
+
+The bridge reports its own [build version](../../bridge/VERSION) with
+`--version`. The versions advertised by its qBittorrent and SABnzbd endpoints
+describe protocol compatibility and stay independent of that build.
+
+The torrent readiness pairing is
+[`bridge-v2026.12.4`](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.4)
+with
+[`core-v2026.12.32`](https://github.com/Dezoxy/flodni/releases/tag/core-v2026.12.32).
+Both releases were published on 21 December 2026. Dashboard needs no change.
+Verify the images by digest before deployment.
+
+The previous pairing used the published releases `bridge-v2026.12.3` with
+`core-v2026.12.29` and optional `dashboard-v2026.12.1`. That Core version moved
+to `ghcr.io/dezoxy/flodni-core`. Its binary and API reported `v2026.12.29`.
+Migrating to the new image repository requires no changes
+to service DNS names, `FLODNI_URL`, `GOSTORM_URL` or API paths.
+
+The [isolated tests](../../bridge/TESTING.md#torrent-readiness) below cover
+source candidates. They do not qualify release images or a deployment. The
+mounted and application tests ran separately. The automated application
+runs cover recovery before expiry.
+
+In an additional local run outside CI, simulated Core kept one header
+unavailable for the full 30 minutes. After nine attempts the pinned
+Sonarr and Radarr versions both showed a paused job with its full size
+remaining. Over the next 90 seconds neither requested a replacement,
+blocklisted, imported or removed the job. Bridge made no more checks
+and created no staging links. This run used the Bridge code from
+[PR #475](https://github.com/Dezoxy/flodni/pull/475).
+
+The `2026.12.2` candidate used the Bridge code tested in
+[PR #414](https://github.com/Dezoxy/flodni/pull/414) at `47e7b79`.
+Bridge tests passed on Linux amd64 and arm64. The `arr`, `mounted-reads`
+and `extended` suites passed with the repository fixtures. The earlier
+`2026.12.1` results come from
+[PR #399](https://github.com/Dezoxy/flodni/pull/399).
+
+| Bridge | Counterpart | Coverage |
+|---|---|---|
+| 2026.12.4 source candidate | Linux Core and FUSE | Enforced completion passed with a private local seeder and warm-on-add. The harness checked the scoped sample, rejected two changed identities, compared staged headers and verified imported byte ranges. Application requests were simulated. |
+| 2026.12.4 source candidate | Sonarr 4.0.20.3014 and Radarr 7.0.3.10918 | A simulated Core withheld one header. Three Sonarr queue rows shared one two-file pack. Radarr queued one movie. Both applications showed the full size remaining and imported the same grabs after fresh samples succeeded. The generated media stayed readable. |
+| 2026.12.4 pending journal | Bridge rebuilt from `bridge-v2026.12.3` | The older binary retained `checkingDL` and showed fallback paths without staging links. |
+| 2026.12.2 source candidate | Flodni Core source `47e7b79` | Isolated daemon and FUSE reads with local torrent and news fixtures, including same-build Bridge recovery. |
+| 2026.12.2 source candidate | Sonarr 4.0.20.3014 | Multi-episode NZB import, torrent season upgrade, rejected replacement, cleanup and job and episode history counts. |
+| 2026.12.2 source candidate | Radarr 7.0.3.10918 | Torrent import, NZB upgrade, rejected replacement, cleanup and job and movie history counts. |
+| 2026.12.2 source candidate | [Dashboard API](dashboard.md#dashboard-api) | Synthetic loopback and history tests covered access controls, title filtering, current jobs and bounded UTC counters. They did not qualify a Dashboard image pairing. |
+| 2026.12.1 source candidate | Flodni Core source `749cecb` | Isolated daemon and FUSE reads with local torrent and news fixtures. |
+| 2026.12.1 source candidate | Sonarr 4.0.20.3014 | Multi-episode NZB import, torrent season upgrade, rejected replacement, cleanup and verification of job and episode history counts. |
+| 2026.12.1 source candidate | Radarr 7.0.3.10918 | Torrent import, NZB upgrade, rejected replacement, cleanup and verification of job and movie history counts. |
+| 2026.12.0 source candidate | Flodni v2026.12.26 source | Real daemon, private local seeder, TLS news fixture, FUSE reads, rejection codes and restart. |
+| 2026.12.0 source candidate | Sonarr 4.0.20.3014 and 4.0.19.2979 | Multi-episode NZB import, torrent season upgrade, rejected replacement and cleanup. |
+| 2026.12.0 source candidate | Radarr 7.0.3.10918 and 6.1.1.10360 | Torrent import, NZB upgrade, rejected replacement and cleanup. |
+
+The application tests use simulated Flodni responses and generated
+videos. The separate mounted-read suite uses simulated client requests
+and a real Flodni daemon. See the [test matrix](../../bridge/TESTING.md).
+
+## Releasing Bridge
+
+Bridge releases use `bridge-vYYYY.M.N` tags and the separate
+`ghcr.io/dezoxy/flodni-bridge` image. Pin a qualified image by digest.
+Matching the core's calendar version is unnecessary. See
+[ADR 21](../architecture/decisions/0021-separate-bridge.md)
+for the process and release boundaries.
+
+Before enabling releases, protect the `bridge-v*` tag pattern and
+restrict the `bridge-release` environment to those tags with maintainer
+approval. Only then set the repository variable `BRIDGE_RELEASE_ENABLED`
+to `true`. The [release workflow](../../.github/workflows/bridge.yml)
+requires an annotated tag on a commit reachable from `main`. Its numeric
+part must match `VERSION`. Include a `Breaking:` line in the tag message.
+The workflow tests both Linux architectures and checks provenance before
+assigning the image tag. A bridge release leaves the latest core release
+in place. Check package visibility and verify an unauthenticated pull
+of the qualified digest before advertising public availability.

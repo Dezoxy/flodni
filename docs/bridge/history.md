@@ -1,0 +1,111 @@
+# Bridge counts and client history
+
+[Bridge](../../bridge/README.md) · [Documentation](../README.md)
+
+## Daily Bridge counts
+
+Run `python3 -B /app/flodni_bridge.py --stats` inside the container to
+read the last saved `stats.json` in `STATE_DIR`. The command needs no
+keys, network or running listener. It skips recovery, takes no writer
+lock and changes no files. The JSON report groups counts by UTC date
+and configured category. `-cloud` means torrent and `-usenet` means SAB.
+An unscoped poll goes under `unknown-cloud` or `unknown-usenet` unless a
+requested torrent identifies its category. Missing counters mean zero
+observations. The file contains no job identifiers, names or error text.
+
+- `posts` counts valid submissions reaching admission, including refused
+  batches. `items` counts the submitted torrents, magnets or NZBs.
+  `deduplicated_posts` counts successful posts with no new job.
+  `deduplicated_items` includes repeated items in accepted mixed batches.
+- `jobs` counts committed claims. A `retries` event is a new claim with
+  a matching failed row still in that application's journal. Removed
+  rows and failures still waiting for a successful journal save provide
+  no evidence for a retry. These counts cannot establish how many distinct
+  releases were ever submitted.
+- `saturated` counts capacity refusals, `oversized` counts torrent
+  batches too large to admit and `admission_failed` counts worker start
+  or journal errors. SAB can refuse an upload before validating its
+  contents. `busy_uploads` and `oversized_uploads` count those separately
+  from valid posts.
+- `staged`, `failed`, `rejected`, Usenet `held` and `interrupted` count saved
+  transitions, including interruptions recovered at restart. If a failure
+  or hold first reaches disk in a later save, it counts once on the day
+  of that save. Rows removed or replaced before that save do not count.
+  A season pack can stage several files in one job. `info_polls`, `files_polls`,
+  `properties_polls`, `queue_polls` and `history_polls` count requests
+  separately. Neither staging nor polling confirms a library import.
+
+Bridge keeps today and the previous 29 UTC dates, pruning on startup
+and writes and filtering on reads. Polls share a 30-second timer.
+Other events save immediately and include pending polls. A restart can
+lose unflushed polls. Journal and statistics writes are independent, so
+a crash can also leave gaps. If the file is invalid, changes unexpectedly
+or cannot be written, Bridge logs `Bridge statistics degraded` once and
+stops recording until restart. Filing continues. Check the private state
+directory and preserve the original file before investigating.
+
+Exit `0` and `status=ok` describe a readable snapshot. It can be stale
+after a writer failure. A missing, unsafe or invalid snapshot produces
+`status=degraded` and exit `2`.
+
+## Client history checks
+
+Set `BRIDGE_CLIENT_HISTORY=1` to let one background worker check Sonarr
+and Radarr history. Configure the corresponding
+[application URLs](configuration.md#environment) and API
+[key files](configuration.md#secret-files). Each request sends a download ID
+only to the client mapped to that job's category. The worker reads one page
+of at most 250 history rows and 1 MiB per check. It follows no redirects and
+never saves history responses. A five-second socket timeout and a five-second
+deadline checked between body reads limit slow responses. A stalled header
+or a read already in progress can delay the worker past the deadline.
+
+The worker scans up to eight journal slots every 30 seconds, checking only
+staged jobs. It retains up to 256 recent outcomes in memory for five
+minutes. Polls do not increment the counters below. After Bridge saves
+a removal, it queues a final check for that staged, failed or held job.
+Removal never waits for the client. A restart can lose pending final
+checks and counts between the journal and statistics writes. Bridge
+does not reconstruct removed jobs or retry a failed statistics write.
+
+Each final observation adds one job outcome to the configured category
+on the UTC day the worker records it. Use `--stats` to inspect the totals.
+
+- `client_imported_jobs` and `client_failed_jobs` require one matching
+  grab and the corresponding import or explicit failure for every episode
+  or movie. An unstaged job cannot confirm import.
+- `client_partial_jobs` means only some targets have results.
+  `client_mixed_jobs` means different targets have imports and failures.
+- `client_unknown_jobs` covers missing or ambiguous evidence.
+  `client_unavailable_jobs` includes inaccessible clients, invalid or
+  incomplete pages and checks dropped when the 256-entry final queue
+  fills. `client_overflow_jobs` counts those drops within that total.
+- `client_grabbed_rows`, `client_imported_rows` and `client_failed_rows`
+  count matching history rows separately. A season pack can contribute
+  one imported job and several episode imports.
+
+Bridge checks the exact download ID, target IDs and UTC timestamps.
+Live polls use the exact start of the lookup as their cutoff. For a final
+check, Bridge records when removal starts. The worker waits up to one
+second for that UTC second to end, skipping the wait if it has passed.
+The final check can include whole-second imports and failures during
+the removal second. Only a unique Usenet ID can also count a whole-second
+grab in that second. Torrent jobs still need a grab before the exact
+cutoff. History row IDs must place the grabs before the results.
+
+The next whole second is excluded, even if the worker runs late.
+Fractional timestamps still have to fall fully before the original
+removal instant. Later matching events or competing grabs make the
+outcome unknown. An unknown outcome excludes rows admitted only by
+the removal-second rule from all three row counters.
+
+Torrent hashes can recur. Bridge excludes earlier history and requires
+a known staging time for imports. A grab in the admission second can
+confirm only a complete import with no competing attempt and every import
+strictly after the staging second. The unique Usenet ID needs no admission
+timestamp.
+
+Before rolling back, preserve `stats.json` privately. Older versions with
+a smaller counter allowlist report degraded statistics when they see the
+new fields. Disabling checks stops new observations but keeps prior totals.
+Filing continues independently of statistics.

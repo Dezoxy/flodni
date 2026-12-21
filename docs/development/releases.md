@@ -9,7 +9,7 @@ tags are annotated and immutable.
 | Service | Git and image tag | Image repository |
 |---|---|---|
 | [Core](../architecture/decisions/0023-core-release-names.md) after `v2026.12.28` | `core-vYYYY.M.N` | `ghcr.io/dezoxy/flodni-core` |
-| [Bridge](../../bridge/README.md) | `bridge-vYYYY.M.N` | `ghcr.io/dezoxy/flodni-bridge` |
+| [Bridge](../bridge/compatibility.md#releasing-bridge) | `bridge-vYYYY.M.N` | `ghcr.io/dezoxy/flodni-bridge` |
 | [Dashboard](../dashboard/releasing.md) | `dashboard-vYYYY.M.N` | `ghcr.io/dezoxy/flodni-dashboard` |
 
 Core remains the latest release on GitHub. Its new image receives only
@@ -24,9 +24,10 @@ updates based on a minor or patch increment. See
 [ADR 0006](../architecture/decisions/0006-calendar-versioning.md) for
 the transition from `v0.3.12` to calendar versioning at `v2026.11.0`.
 
-The planned torrent readiness pairing is `core-v2026.12.32` with
+Torrent readiness shipped on 2026-12-21 in `core-v2026.12.32` and
 `bridge-v2026.12.4`. Dashboard needs no upgrade. Both services leave
 the feature off by default. Review the
+[release pairing](../bridge/compatibility.md),
 [scoped endpoint](../reference/file-lifecycle.md#mounted-torrent-header-check)
-and [rollout steps](../../bridge/README.md#enabling-torrent-readiness) before
+and [rollout steps](../bridge/readiness.md#enabling-torrent-readiness) before
 enabling it.

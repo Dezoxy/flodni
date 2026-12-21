@@ -54,6 +54,7 @@ codes and test the fallback for older or unfamiliar responses.
 
 ## Related
 
-- [Bridge operator guide](../../../bridge/README.md)
+- [Bridge setup](../../bridge/setup.md) and
+  [operations and recovery](../../bridge/operations.md)
 - [Scoped authentication](0004-scoped-authentication.md)
 - [Calendar versioning](0006-calendar-versioning.md)
