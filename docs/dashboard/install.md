@@ -15,8 +15,9 @@ Follow the [Core image migration](../../README.md#core-image-migration)
 when moving from the former package. Core reports `v2026.12.30` to
 Dashboard.
 
-The planned `dashboard-v2026.12.3` patch keeps the mobile scroll position
-when data refreshes. It requires no Core or Bridge upgrade.
+The planned `dashboard-v2026.12.4` release redesigns all nine views and
+[navigation](interface.md). Playback separates concurrent streams into
+rows on desktop and cards on mobile. No Core or Bridge upgrade is needed.
 
 The optional Dashboard image uses `ghcr.io/dezoxy/flodni-dashboard`.
 Each service has its own release process. The Dashboard
@@ -31,8 +32,8 @@ measurements for both download sources, delivery and the one-hour chart.
 Older viewers can omit these fields. Core restarts clear sample history.
 Allow two samples for rates to appear. A quiet interval can show zero.
 
-After the patch, check [Service health](interface.md) for Dashboard
-`2026.12.3` and confirm that the connected source versions are unchanged.
+After the upgrade, check [Service health](interface.md) for Dashboard
+`2026.12.4` and confirm that the connected source versions are unchanged.
 A successful version check alone cannot confirm playback.
 With an existing read, check [Playback](playback.md) for delivery and
 [Overview](overview.md) for history. Cache hits can serve data without
