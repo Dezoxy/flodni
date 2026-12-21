@@ -698,7 +698,7 @@ also holds `read`).
 | `webhook` | The two play webhooks (`POST`), the only routes that take `?token=`. |
 | `metrics` | `GET /metrics*` on the control port. |
 | `read` | Health detail, the startup report, sessions, the [Dashboard summary](docs/dashboard/core.md), the library list, file, audit and file-action previews. |
-| `library` | Library add, remove, confirm, inspect, release warm policy and Usenet admission, availability checks and status. |
+| `library` | Library add, remove, confirm, inspect, opt-in torrent header checks, release warm policy and Usenet admission, availability checks and status. |
 | `file_action` | Dispatch one previewed library file action. |
 | `scrape` | `POST /api/torrents/scrape` and its status. |
 | `engine` | The control port's library probe and the engine's torrent list, active and get, settings get, cache and streaming routes. `/stream` plays or reports a hash the engine already holds and never adds by link. |
@@ -1244,7 +1244,7 @@ raises it.
 | `invalid_stubs` | Stubs that parse but declare a size out of range. |
 | `alarms` | Ids of the alarm conditions that fired, `[]` when none. |
 | `auth` | `mode` (`open`, `legacy_token` or `scoped`), `tokens` (count), `scopes` (the sorted union in use) and `jwt`; no name, hash or path. |
-| `opt_in` | The opt-in switches (`unconfirmed_readahead_clamp`, `attribute_fills_to_reader`, `redial_dropped_peer`, `engine_refill_v2`, `engine_cold_boost`, `tracker_tls_insecure`, `scrape_on_failure`, `hide_embedded_subtitles`, `persist_subtitle_plans`, `prepare_subtitle_plans_on_add`, `subtitle_plan_maintenance`, `pause_plex_subtitle_migration`, `warm_catchup_evict_never_played`), each `true` or `false`. |
+| `opt_in` | The opt-in switches (`unconfirmed_readahead_clamp`, `attribute_fills_to_reader`, `redial_dropped_peer`, `engine_refill_v2`, `engine_cold_boost`, `tracker_tls_insecure`, `scrape_on_failure`, `hide_embedded_subtitles`, `persist_subtitle_plans`, `prepare_subtitle_plans_on_add`, `subtitle_plan_maintenance`, `pause_plex_subtitle_migration`, `warm_catchup_evict_never_played`, `dynamic_cache_quota`, `usenet_warm_on_add`, `torrent_import_readiness`), each `true` or `false`. |
 
 Alarm ids: `config_parse_failed`, `config_paths_differ`, `settings_migrated`,
 `settings_corrupt`, `torrents_migrated` (a legacy `torrserver.db` was carried
@@ -3015,6 +3015,55 @@ These routes operate on the physical Flodni stub and its cache windows.
 Repair cannot recreate a missing stub or Arr link, change the torrent, choose
 between ambiguous candidates, or prove a complete file is readable. The live
 probe reads a bounded range to verify the candidate.
+
+#### Mounted torrent header check
+
+`POST /api/library/readiness` is off by default. To enable it, set
+`torrent_import_readiness` to `true` in `config.json` and restart Core.
+It requires scoped authentication and the `library` scope. After the
+normal control gate, the route returns 404 when disabled or running in
+open or legacy token mode. Set the switch back to `false` and restart
+to disable it. Enabling this route allows every scoped library caller
+to request checks against matching filed torrents.
+
+The [Core helper](docs/architecture/decisions/0025-torrent-import-readiness.md)
+needs Linux with `openat2`, access to `/proc`, an absolute mount and
+stub root without symlinks, and a writable state directory supporting
+file locks. Core creates up to two empty `readiness-*.lock` files
+there. Leave them in place. A running helper inherits its slot lock
+so restarting Core cannot replace a stuck child with another reader.
+An earlier Core ignores the switch and can drop it on a config save.
+
+Send one JSON object per physical video, at most 4,096 bytes. Use the
+full lower-case hash and the matching file's one-based `file_index`,
+`size` in bytes and relative `fuse_path` from the Core add response.
+Use the original virtual name even for a combined episode staging alias.
+Invalid requests, including duplicate or unknown keys, return 400.
+
+```json
+{"hash":"0123456789abcdef0123456789abcdef01234567","file_index":1,"size":52428800,"fuse_path":"movies/Example_1080p_01234567.mkv"}
+```
+
+A valid request returns HTTP 200 with one field, for example
+`{"outcome":"sampled"}`. Core checks the filed identity and asks a
+local helper for the first 4,096 bytes through the mount, or the whole
+file if smaller. The special FUSE handle uses verified local data only.
+It starts no playback session, warmup or swarm fetch. No media bytes
+leave Core. Subtitle filtering can require additional local metadata.
+
+| Outcome | Meaning |
+| --- | --- |
+| `sampled` | The requested header was readable at the time of the check. |
+| `busy` | A check for this hash or the two available slots were already in use. |
+| `timeout` | The five-second deadline elapsed or the caller cancelled. A blocked helper holds its slot until reaped. |
+| `mismatch` | Core could not confirm the requested file identity or length. |
+| `unavailable` | Core could not sample the header, for example during playback or when verified data was absent. |
+
+An inconclusive result cannot establish swarm failure. A successful
+sample cannot confirm a later import, complete playback or the path
+mapping inside a separate client container. Cold files can remain
+unavailable until another operation supplies verified local data.
+This check never turns on warming or overrides a cold policy.
 
 #### Scoped swarm probe
 

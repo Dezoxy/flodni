@@ -37,6 +37,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			UsenetCacheQuotaMiB       *int64 `json:"usenet_cache_quota_mib"`
 			DynamicCacheQuota         *bool  `json:"dynamic_cache_quota"`
 			UsenetWarmOnAdd           *bool  `json:"usenet_warm_on_add"`
+			TorrentImportReadiness    *bool  `json:"torrent_import_readiness"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&posted); err != nil {
 			http.Error(w, err.Error(), 400)
@@ -115,6 +116,11 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		newCfg.UsenetWarmOnAdd = onDisk.UsenetWarmOnAdd
+		if v := posted.TorrentImportReadiness; v != nil && *v != onDisk.TorrentImportReadiness && *v != gc().TorrentImportReadiness {
+			http.Error(w, "edit torrent_import_readiness in config.json and restart", http.StatusForbidden)
+			return
+		}
+		newCfg.TorrentImportReadiness = onDisk.TorrentImportReadiness
 		// Scoped mode holds the auth settings at the copy read at start (refuseScopedSave).
 		// The other modes keep the file's own values, as before.
 		scoped := app.auth.Mode() == apiauth.ModeScoped
@@ -220,6 +226,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		cfg.UsenetCacheQuotaMiB = gc().UsenetCacheQuotaMiB
 		cfg.DynamicCacheQuota = gc().DynamicCacheQuota
 		cfg.UsenetWarmOnAdd = gc().UsenetWarmOnAdd
+		cfg.TorrentImportReadiness = gc().TorrentImportReadiness
 		globalConfig.Store(&cfg)
 		applyLogConfig()
 		logger.Info("[Config] Updated via Dashboard API")
