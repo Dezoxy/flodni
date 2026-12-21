@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { bufferSegments, playback } from '../web/playback.mjs';
+import { bufferSegments, playback, visibleRows, detailGroups } from '../web/playback.mjs';
 
 const activity = {
   age_ms: 100, interval_ms: 2000, delivery_bps: 20, average_bps: 10,
@@ -20,6 +20,59 @@ function row(patch = {}, elapsed = 0) {
   };
   return playback({ open_sessions: 1, sessions_visible: true, sessions: [session] }, elapsed).rows[0];
 }
+
+test('summary counts only reported Plex states in the sample, independently of confirmation and filters', () => {
+  const sessions = [
+    { source: 'torrent', confirmed: true, plex },
+    { source: 'usenet', confirmed: true, plex: { ...plex, state: 'playing' } },
+    { source: 'torrent', confirmed: true, plex: { ...plex, state: 'unknown' } },
+    { source: 'torrent', confirmed: true, player_label: 'Office' },
+    { source: 'torrent', confirmed: false, plex },
+  ];
+  const data = playback({ open_sessions: 75, sessions_visible: true, sessions });
+  assert.equal(visibleRows(data, 'unconfirmed').length, 1);
+  assert.deepEqual([data.total, data.confirmed, data.unconfirmed, data.playing, data.paused, data.attention],
+    [75, 4, 1, 1, 1, 0]);
+  for (const hidden of [{ open_sessions: 1 }, { open_sessions: 1, sessions_visible: false, sessions: [] }]) {
+    const result = playback(hidden);
+    assert.deepEqual([result.playing, result.paused, result.attention], [null, null, null]);
+  }
+});
+
+test('attention counts each row once for failed reads or slow reads in the last 30 seconds at sampling', () => {
+  const sessions = [
+    { failed_reads: 1 }, { recent_stalls: [{ ...event, age_ms: 30000 }], confirmed: false },
+    { failed_reads: 2, recent_stalls }, { failed_reads: 0, recent_stalls: [{ ...event, age_ms: 30001 }] },
+    { stalls: 5, recent_stalls: [{ ...event, duration_ms: 999 }] }, { failed_reads: '2' },
+    { activity: { ...activity, delivery_bps: 0, buffer_seconds: null } },
+  ].map(patch => ({ confirmed: true, source: 'torrent', ...patch }));
+  const data = playback({ open_sessions: sessions.length, sessions_visible: true, sessions });
+  assert.equal(data.attention, 3);
+  assert.deepEqual(visibleRows(data, 'attention'), data.rows.slice(0, 3));
+  assert.equal(visibleRows(data, 'all').length, sessions.length);
+});
+
+test('expanded details follow screened labels across reordering but never transfer to a different or ambiguous row', () => {
+  const first = row();
+  const next = row({ activity: undefined, plex: { ...plex, state: 'playing', position_ms: 1000 } });
+  const other = row({ title: 'Spring Atlas' });
+  const previous = detailGroups([first, other]);
+  const groups = rows => Array.from(detailGroups(rows, previous).values());
+  previous.values().next().value.expanded = true;
+  assert.deepEqual(groups([other, next]).map(group => group.expanded), [false, true]);
+  for (const patch of [{ title: 'Spring Atlas' }, { source: 'usenet' }, { size_bytes: 500 },
+    { plex: { ...plex, player_label: 'Office' } }]) {
+    assert.equal(groups([row(patch)])[0].expanded, false);
+  }
+  const duplicates = detailGroups([first, next], previous);
+  assert.equal(duplicates.size, 1);
+  const group = duplicates.values().next().value;
+  assert.equal(group.expanded, false);
+  group.expanded = true;
+  assert.equal(detailGroups([next, first], duplicates).values().next().value.expanded, true);
+  assert.equal(detailGroups([first], duplicates).values().next().value.expanded, false);
+  assert.equal(detailGroups([], previous).size, 0);
+});
 
 test('optional delivery, Plex and stall groups are independent and strip unknown properties', () => {
   const rich = row({

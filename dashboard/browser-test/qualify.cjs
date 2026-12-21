@@ -34,8 +34,8 @@ async function loaded(page, id) {
 
 const click = (page, name) => page.getByRole('button', { name, exact: true }).click();
 
-async function metric(page, label, expected) {
-  const pair = page.locator('dl > div').filter({ has: page.getByText(label, { exact: true }) });
+async function metric(page, label, expected, scope = page) {
+  const pair = scope.locator('dl > div').filter({ has: page.getByText(label, { exact: true }) });
   const value = pair.locator('dd');
   assert.ok(await value.isVisible(), 'hidden metric ' + label);
   assert.equal(await value.innerText(), expected);
@@ -43,17 +43,93 @@ async function metric(page, label, expected) {
 
 async function playback(page) {
   await click(page, 'Confirmed');
+  await page.locator('.pb-toggle').click();
   await metric(page, 'Stalls', '4');
   await metric(page, 'After seek', '1');
   await metric(page, 'Pump position', '2.0 GiB');
   await metric(page, 'Piece frontier', '3.0 GiB');
   assert.equal(await page.locator('circle.pb-offset-1').getAttribute('cx'), '25%');
   await click(page, 'Unconfirmed');
+  await page.locator('.pb-toggle').click();
   await metric(page, 'Stalls', '0');
   await metric(page, 'First byte', '—');
   await metric(page, 'Pump position', '—');
   assert.equal(await page.locator('.pb-scale').count(), 0);
   assert.equal(await page.locator('.pb-name h3').innerText(), 'Hidden title');
+}
+
+async function concurrentPlayback(page, lab) {
+  const rows = page.locator('.pb-session');
+  const compact = rows.locator('.pb-compact');
+  const expanded = rows.locator('.pb-details:visible');
+  const winter = rows.filter({ hasText: 'Winter Atlas' });
+  const toggle = winter.getByRole('button', { name: /Details.*Winter Atlas/ });
+  const details = winter.locator('.pb-details');
+  const summary = page.locator('.pb-summary .metrics');
+  assert.deepEqual(await summary.locator('dt').allTextContents(), ['Open sessions', 'Playing', 'Paused', 'Attention']);
+  assert.deepEqual(await summary.locator('dd').allTextContents(), ['8', '3', '1', '2']);
+  assert.deepEqual(await page.locator('.pb-group').allTextContents(), ['Confirmed · 5', 'Unconfirmed · 3']);
+  const table = page.getByRole('table', { name: 'Open files' });
+  assert.ok(await table.getByRole('columnheader', { name: 'Delivery' }).isVisible());
+  assert.equal(await compact.count(), 8);
+  assert.equal(await expanded.count(), 0);
+  assert.equal(await compact.first().evaluate(node => getComputedStyle(node).display), 'table-row');
+  assert.equal(await winter.locator('.pb-state').innerText(), 'Playing');
+  assert.equal(await winter.locator('.pb-rate').innerText(), '24.0 Mbps');
+  assert.equal(await winter.locator('.pb-time').innerText(), '0:12:25 / 1:13:45');
+  assert.equal(await rows.filter({ hasText: 'Paper Moons' }).locator('.pb-state').innerText(), 'Paused');
+  await click(page, 'Confirmed');
+  assert.equal(await rows.count(), 5);
+  await click(page, 'Unconfirmed');
+  assert.equal(await rows.count(), 3);
+  await click(page, 'Attention');
+  assert.deepEqual((await rows.locator('.pb-name h3').allTextContents()).sort(), ['Northern Lights', 'Winter Atlas S01E02']);
+  assert.deepEqual((await rows.locator('.pb-warning').allTextContents()).sort(), ['Failed read', 'Slow read']);
+  assert.deepEqual(await summary.locator('dd').allTextContents(), ['8', '3', '1', '2']);
+  await click(page, 'All');
+  await click(page, 'Show all details');
+  assert.equal(await expanded.count(), 8);
+  await metric(page, 'First byte', '0 ms', rows.filter({ hasText: 'Northern Lights' }));
+  for (const width of [1440, 320, 390]) {
+    await page.setViewportSize({ width, height: 700 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= width,
+      'expanded playback overflow at ' + width);
+    if (width < 400) assert.equal(await compact.first().evaluate(node => getComputedStyle(node).display), 'grid');
+  }
+  await click(page, 'Hide all details');
+  assert.equal(await expanded.count(), 0);
+  await toggle.press('Enter');
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  assert.ok(await details.isVisible());
+  const position = await toggle.evaluate(node => {
+    node.scrollIntoView({ block: 'center' });
+    return window.scrollY;
+  });
+  assert.ok(position > 0);
+  lab.concurrent = { delivery: 2000000 };
+  await poll(page, lab);
+  await winter.locator('.pb-rate').filter({ hasText: '16.0 Mbps' }).waitFor();
+  assert.equal(await page.evaluate(() => window.scrollY), position, 'expanded playback scroll after refresh');
+  assert.ok(await toggle.evaluate(node => node === document.activeElement));
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(await expanded.count(), 1);
+  await metric(page, 'Delivery', '16.0 Mbps', details);
+  await page.keyboard.press('Space');
+  assert.ok(await details.isHidden());
+
+  // Two indistinguishable Usenet handles share expansion. Keyboard focus
+  // should stay on the same button within the group across a refresh.
+  const hidden = rows.filter({ hasText: 'Hidden title' });
+  const second = hidden.getByRole('button', { name: /Details for 2 matching files/ }).nth(1);
+  await second.press('Enter');
+  assert.equal(await hidden.locator('.pb-details:visible').count(), 2);
+  const previous = await second.elementHandle();
+  await poll(page, lab);
+  await previous.waitForElementState('hidden');
+  assert.ok(await second.evaluate(node => node === document.activeElement));
+  assert.equal(await hidden.locator('.pb-details:visible').count(), 2);
+  await page.keyboard.press('Space');
+  assert.equal(await expanded.count(), 0);
 }
 
 async function cache(page) {
@@ -207,10 +283,13 @@ async function telemetry(page, lab) {
   await page.setViewportSize({ width: 1440, height: 940 });
   await navigate('playback');
   await click(page, 'Confirmed');
-  assert.equal(await page.locator('.pb-player').innerText(), 'Player · Living room TV');
-  assert.match(await page.locator('.pb-plex').innerText(), /Plex for Android [(]TV[)] · Direct Play · 4K · HEVC · EAC3/);
-  assert.equal(await page.locator('.pb-clock').innerText(), '0:12:25 / 1:13:45');
-  assert.ok(await page.locator('.pb-progress .pb-playing').isVisible());
+  assert.equal(await page.locator('.pb-player').innerText(), 'Living room TV');
+  assert.equal(await page.locator('.pb-client').innerText(), 'Plex for Android (TV)');
+  assert.equal(await page.locator('.pb-stream').innerText(), '4K · Direct Play');
+  assert.equal(await page.locator('.pb-time').innerText(), '0:12:25 / 1:13:45');
+  assert.ok(await page.locator('.pb-timeline .pb-playing').isVisible());
+  await page.locator('.pb-toggle').click();
+  assert.equal(await page.locator('.pb-codecs').innerText(), 'HEVC · EAC3');
   await metric(page, 'Delivery', '24.0 Mbps');
   await metric(page, 'Est. coverage', '≈ 4m 16s');
   await metric(page, 'RAM', '1.0 GiB');
@@ -218,8 +297,9 @@ async function telemetry(page, lab) {
   assert.equal(await page.locator('.pb-scale .pb-verified').getAttribute('width'), '12.5%');
   assert.match(await page.locator('.pb-events .pb-seek').innerText(), /seek/);
   await click(page, 'Unconfirmed');
+  await page.locator('.pb-toggle').click();
   await metric(page, 'Delivery', '8.0 Mbps');
-  assert.equal(await page.locator('.pb-plex, .pb-sources').count(), 0);
+  assert.equal(await page.locator('.pb-client, .pb-stream, .pb-time, .pb-timeline, .pb-codecs, .pb-sources').count(), 0);
 
   await navigate('cache');
   assert.equal(await page.locator('.ca-filesystem .ca-legend strong').innerText(), '120.0 GiB');
@@ -300,7 +380,7 @@ async function visit(browser, lab, id) {
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
     for (const width of [1440, 390, 320]) {
       await page.setViewportSize({ width, height: 844 });
-      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= width,
         'horizontal overflow at ' + width);
     }
     await page.setViewportSize({ width: 1440, height: 940 });
@@ -308,9 +388,10 @@ async function visit(browser, lab, id) {
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
     lab.expect([]);
     if (lab.telemetry) await telemetry(page, lab);
+    else if (lab.concurrent) await concurrentPlayback(page, lab);
     else await routes[id].check?.(page, lab);
     lab.expect([]);
-    if (polling && !lab.telemetry) {
+    if (polling && !lab.telemetry && !lab.concurrent) {
       let previous, position;
       if (mobilePoll) {
         await page.setViewportSize({ width: 390, height: 700 });
@@ -343,7 +424,7 @@ async function visit(browser, lab, id) {
   }
   assert.deepEqual(errors, []);
   lab.expect([]);
-  console.log(lab.telemetry ? 'telemetry' : id, 'passed');
+  console.log(lab.concurrent ? 'concurrent playback' : lab.telemetry ? 'telemetry' : id, 'passed');
 }
 
 async function qualify() {
@@ -358,6 +439,9 @@ async function qualify() {
       try {
         console.log(engine.name(), browser.version());
         for (const id of Object.keys(routes)) await visit(browser, lab, id);
+        lab.concurrent = {};
+        await visit(browser, lab, 'playback');
+        lab.concurrent = null;
         lab.telemetry = { active: false, age: 0 };
         await visit(browser, lab, 'overview');
         lab.telemetry = null;

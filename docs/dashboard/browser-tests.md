@@ -26,7 +26,11 @@ the same after the refreshed content appears.
 - `#live-network` shows Core peer counts.
 - `#playback` filters confirmed and unconfirmed sessions. It checks stall
   and seek counts, pump position and frontier. Missing offsets have no
-  position marker. A measured zero remains visible.
+  position marker. A measured zero remains visible. A separate sample with
+  concurrent streams checks the desktop comparison table, mobile cards,
+  summary counts and Attention filter. It opens diagnostics by keyboard
+  and checks that focus, expansion and scroll position survive a rate
+  change on the next poll.
 - `#cache` shows separate head and tail counts and tracked bytes. Without
   a filesystem sample it reports volume use as unobserved.
 - `#usenet` combines Core catalog counts and connection limits with Bridge

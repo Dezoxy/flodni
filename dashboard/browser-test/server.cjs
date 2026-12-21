@@ -96,6 +96,30 @@ function telemetryCore({ active, age }) {
   };
 }
 
+// Keep playback confirmation, Plex state and read trouble independent.
+// The first row changes rate on demand so the test can await the repaint.
+function concurrentCore({ delivery = 3000000 }) {
+  const [torrent, usenet] = telemetryCore({ active: true, age: 0 }).sessions;
+  const clean = { ...session, failed_reads: 0, stalls: 0, stalls_after_seek: 0, max_stall_ms: 0 };
+  const sessions = [
+    { ...torrent, failed_reads: 0, activity: { ...torrent.activity, delivery_bps: delivery } },
+    { ...usenet, confirmed: true, session_age_seconds: 321, activity: { ...usenet.activity, delivery_bps: 0 },
+      plex: { ...torrent.plex, player_label: 'Study', client: 'Plex Web', state: 'paused',
+        decision: 'transcode', position_ms: 312000, duration_ms: 5430000 } },
+    { ...clean, title: 'Northern Lights', player_label: 'Projector', failed_reads: 2, first_byte_ms: 0 },
+    { ...clean, title: 'The Cartographer and the Observatory at the Far Edge of the Archipelago S02E03',
+      plex: { ...torrent.plex, player_label: 'Upstairs television', client: 'Plex for Apple TV',
+        position_ms: 1910000, duration_ms: 2520000 }, activity: { ...torrent.activity, delivery_bps: 1250000 } },
+    { ...usenet, title: 'High Tide', confirmed: true, session_age_seconds: 76,
+      plex: { ...torrent.plex, player_label: 'Tablet', client: 'Plex for iOS', position_ms: 71000 } },
+    { ...clean, title: 'Glass River', confirmed: false, stalls: 1, max_stall_ms: 1200,
+      recent_stalls: [{ age_ms: 36000, duration_ms: 1200, after_seek: false }] },
+    { ...core.sessions[1], source: 'usenet', peers: null, rate_bps: null, session_age_seconds: 4 },
+    { ...core.sessions[1], source: 'usenet', peers: null, rate_bps: null },
+  ];
+  return { ...core, open_sessions: sessions.length, sessions };
+}
+
 const jobs = [
   { app: 'sonarr', protocol: 'usenet', title: 'Winter Atlas S01E02', stage: 'failed',
     reason: 'rejected', detail: 'archive_header.checksum', outcome: 'unknown', private: marker },
@@ -149,7 +173,9 @@ function source(name, token, lab) {
     lab.sources.push(route);
     const failed = name === 'core' && lab.failCore;
     res.writeHead(failed ? 503 : 200, { 'Content-Type': 'application/json', 'Set-Cookie': marker });
-    const data = route === 'core' && lab.telemetry ? telemetryCore(lab.telemetry) : responses[route];
+    let data = responses[route];
+    if (route === 'core' && lab.telemetry) data = telemetryCore(lab.telemetry);
+    if (route === 'core' && lab.concurrent) data = concurrentCore(lab.concurrent);
     res.end(JSON.stringify(failed ? { error: marker } : data));
   });
 }
