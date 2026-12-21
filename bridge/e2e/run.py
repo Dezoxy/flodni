@@ -132,6 +132,9 @@ def core_exit_reason(container):
 
 
 class Stack:
+    labels = ()  # Optional ownership label for cleanup after a Docker CLI timeout.
+    container_flags = ()  # Applies to services and one-shot helpers alike.
+
     def __init__(self, args, work):
         self.args = args
         self.work = work
@@ -165,6 +168,7 @@ class Stack:
             "--dns=127.0.0.1",
             "--network-alias",
             role,
+            *self.container_flags,
             *flags,
             image,
             *args,
@@ -232,6 +236,7 @@ class Stack:
                 "run",
                 "--pull=never",
                 "--rm",
+                *self.container_flags,
                 "--network",
                 "none",
                 "--entrypoint",
@@ -301,7 +306,7 @@ class Stack:
             str(news / "news.crt"),
         )
         (provider / "news.crt").write_bytes((news / "news.crt").read_bytes())
-        docker("network", "create", "--internal", self.network)
+        docker("network", "create", "--internal", *self.labels, self.network)
         self.network_created = True
         self.stage = self.volume("stage")
         self.library = self.volume("library")
@@ -312,6 +317,7 @@ class Stack:
             "run",
             "--pull=never",
             "--rm",
+            *self.container_flags,
             "--network",
             "none",
             "--user",
