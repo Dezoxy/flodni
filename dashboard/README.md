@@ -100,7 +100,7 @@ token. The other source remains available independently.
 | `GET /trends.css`, `GET /trends.mjs` | Viewer | Import trends assets |
 | `GET /movies-tv.css`, `GET /movies-tv.mjs` | Viewer | Movies and TV assets |
 | `GET /imports.css`, `GET /imports.mjs` | Viewer | Imports assets |
-| `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.2"}` |
+| `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.3"}` |
 | `GET /api/core` | Viewer | Core version, uptime, session count, swarm, memory and optional traffic, playback, cache and Usenet details |
 | `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs and optional daily history |
 | `GET /api/movies` | Viewer | Movie stubs from Core `GET /api/library/list?type=movies` |
