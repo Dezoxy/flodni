@@ -38,6 +38,29 @@ type PlaybackState struct {
 
 func (ps *PlaybackState) SetHealthy(healthy bool) {
 	ps.mu.Lock()
+	ps.setHealthyLocked(healthy)
+	ps.mu.Unlock()
+	savePlaybackStateToDB(ps)
+}
+
+// The normal match and a delayed start compete for the same transition.
+// Only its owner records a start. Persist separately, outside both locks.
+func (ps *PlaybackState) confirmWebhook(received time.Time, play, early bool) bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	started := !ps.IsHealthy
+	if early && (!started || !received.After(ps.ConfirmedAt)) {
+		return false
+	}
+	ps.IsStopped = false
+	ps.setHealthyLocked(true)
+	if play && received.After(ps.SessionStart) {
+		ps.SessionStart = received
+	}
+	return started
+}
+
+func (ps *PlaybackState) setHealthyLocked(healthy bool) {
 	ps.IsHealthy = healthy
 	ps.ConfirmedAt = time.Now()
 	if !healthy {
@@ -45,9 +68,6 @@ func (ps *PlaybackState) SetHealthy(healthy bool) {
 	} else if ps.coldStub != nil {
 		ps.coldConfirmed = true
 	}
-	ps.mu.Unlock()
-	// V750: Persist to SQLite
-	savePlaybackStateToDB(ps)
 }
 
 // V750: Determine if this path shows evidence of active playback,

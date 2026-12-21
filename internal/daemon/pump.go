@@ -18,6 +18,10 @@ type tailFillTarget struct {
 	size   int64
 }
 
+// A real saved position is past resumeHeaderLimit, so its negation
+// cannot collide with this request to follow the first playback read.
+const unknownResumeTarget int64 = -1
+
 // NativePumpState tracks a shared pump across multiple handles for the same file.
 type NativePumpState struct {
 	cancel           context.CancelFunc
@@ -28,7 +32,7 @@ type NativePumpState struct {
 	pumpOff          atomic.Int64            // where the pump fetches next; read by /api/sessions
 	gapRead          atomic.Pointer[gapRead] // repair owned by this pump generation
 	interruptPending atomic.Bool             // prevents cascade: only the first handle per seek fires Interrupt()
-	resumeTarget     atomic.Int64            // negative saved offset while awaiting playback, positive correction, zero inactive
+	resumeTarget     atomic.Int64            // negative saved offset (-1 unknown), positive correction, zero inactive
 
 	// Fill pacing (pump_pace.go). startedAt is the pump's start on the pacer's clock, in
 	// Unix nanoseconds (0 = not set); startOff is where it started, the anchor of its lead
@@ -126,6 +130,12 @@ func scanSlotLimit(capacity int, anyHealthyPlayback bool) int {
 }
 
 func (h *MkvHandle) startNativePump(finalHash string, fileIdx int) {
+	h.startPumpWithResume(finalHash, fileIdx, true)
+}
+
+// A recovered early play cannot wait on SQLite while Open and Release
+// rendezvous. Normal pump starts keep the persisted resume fallback.
+func (h *MkvHandle) startPumpWithResume(finalHash string, fileIdx int, useDB bool) {
 	// 1. Verify we don't already have a slot or an active pump
 	if h.hasSlot.Load() {
 		return
@@ -240,8 +250,16 @@ func (h *MkvHandle) startNativePump(finalHash string, fileIdx int) {
 			path:     h.path,
 			refCount: 1,
 		}
-		app.activePumps.Store(h.path, sharedState)
 		h.mu.Lock()
+		// A delayed start may arrive after a header or index probe. Arm
+		// correction before publishing this new primary pump to Read. A
+		// saved position can still replace the unknown offset below.
+		if !useDB && h.isPrimaryHandle.Load() && !h.streamedOnce.Load() {
+			if off := h.followOff(); off <= resumeHeaderLimit || off >= h.size-tailProbeZoneSize(h.size) {
+				sharedState.resumeTarget.Store(unknownResumeTarget)
+			}
+		}
+		app.activePumps.Store(h.path, sharedState)
 		h.pumpCancel = pumpCancel
 		h.pumpState = sharedState
 		h.mu.Unlock()
@@ -268,14 +286,14 @@ func (h *MkvHandle) startNativePump(finalHash string, fileIdx int) {
 					pbs.mu.RLock()
 					lastSeekOff := pbs.LastSeekOff
 					pbs.mu.RUnlock()
-					seeded = h.seedResumeAnchor(pbs, lastSeekOff)
+					seeded = h.seedResume(pbs, lastSeekOff, useDB)
 				}
 			}
 			// V751: registry miss or fresh entry (a clean stop before boot leaves
 			// IsStopped=true, which restorePlaybackStates filters out) → fall back to the
 			// DB so a mid-file resume still anchors the pump at the real position instead
 			// of starting from 0 while the player is served entirely by FetchBlock.
-			if !seeded && stateDB != nil {
+			if !seeded && useDB && stateDB != nil {
 				if rec, err := stateDB.LoadPlaybackStateByPath(h.path); err == nil && rec != nil && rec.LastSeekOff > 0 {
 					if h.seedResumeAnchor(nil, rec.LastSeekOff) {
 						logger.Info(fmt.Sprintf("[ResumeAnchor] Seeded pump start from DB: %.1fMB", float64(rec.LastSeekOff)/(1<<20)))
@@ -1396,6 +1414,10 @@ func shouldFireStarvationRevival(confirmed bool, leadBytes int64, pumpRate, play
 // path). Returns true when the pump start was anchored. Zeroing a poisoned tail-probe
 // value is a targeted UPDATE - it must never clobber the previous session's flags.
 func (h *MkvHandle) seedResumeAnchor(ps *PlaybackState, lastSeekOff int64) bool {
+	return h.seedResume(ps, lastSeekOff, true)
+}
+
+func (h *MkvHandle) seedResume(ps *PlaybackState, lastSeekOff int64, useDB bool) bool {
 	if lastSeekOff <= resumeHeaderLimit {
 		return false
 	}
@@ -1425,7 +1447,7 @@ func (h *MkvHandle) seedResumeAnchor(ps *PlaybackState, lastSeekOff int64) bool 
 			ps.LastSeekOff = 0
 			ps.mu.Unlock()
 		}
-		if stateDB != nil {
+		if useDB && stateDB != nil {
 			if err := stateDB.UpdatePlaybackSeekOff(h.path, 0); err != nil {
 				logger.Info(fmt.Sprintf("[ResumeAnchor] Failed to zero poisoned last_seek_off for %s: %v", filepath.Base(h.path), err), "file", filepath.Base(h.path), "err", err)
 			} else {

@@ -440,7 +440,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		if (pending != 0 || landing > 0) && h.playbackIsLive() {
 			if off > resumeHeaderLimit && off < h.size-tailProbeZoneSize(h.size) {
 				h.resumeFollow.Store(off)
-			} else if landing == 0 && pending != 0 {
+			} else if landing == 0 && pending != 0 && pending != unknownResumeTarget {
 				h.resumeFollow.Store(abs(pending))
 			}
 		}
@@ -1158,6 +1158,8 @@ func (h *MkvHandle) Release(fuseCtx context.Context) syscall.Errno {
 	if !h.released.CompareAndSwap(false, true) {
 		return 0
 	}
+	// Fence a delayed notification before closing a session it might claim.
+	app.earlyPlex.invalidate(h.path, time.Now())
 	if h.cold != nil {
 		h.cold.cancel()
 		// A resolver already publishing the target finishes before the session closes.
@@ -1251,7 +1253,7 @@ func (h *MkvHandle) releaseResources() syscall.Errno {
 			// This survives long pauses, buffering gaps, and Apple TV re-reads without
 			// killing the pump and causing freeze on resume.
 			if pbVal, ok := app.playbackRegistry.Load(h.path); ok {
-				if pbState := pbVal.(*PlaybackState); pbState.IsHealthy {
+				if pbVal.(*PlaybackState).GetStatus() {
 					logger.Info(fmt.Sprintf("[V306] Healthy playback — pump stays alive (no grace period) for %s", filepath.Base(h.path)), "file", filepath.Base(h.path))
 					// Stop any pending grace timer from a previous release cycle
 					if oldTimer, ok := app.pumpTimers.LoadAndDelete(h.path); ok {
@@ -1264,7 +1266,11 @@ func (h *MkvHandle) releaseResources() syscall.Errno {
 			// Grace period: 30s for unconfirmed probes/scans.
 			graceDuration := 30 * time.Second
 			if pbVal, ok := app.playbackRegistry.Load(h.path); ok {
-				if pbState := pbVal.(*PlaybackState); !pbState.ConfirmedAt.IsZero() {
+				pbState := pbVal.(*PlaybackState)
+				pbState.mu.RLock()
+				confirmed := !pbState.ConfirmedAt.IsZero()
+				pbState.mu.RUnlock()
+				if confirmed {
 					graceDuration = 90 * time.Second
 					if pbState.IsInferredPlayback() {
 						graceDuration = 5 * time.Minute // V750

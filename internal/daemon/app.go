@@ -22,6 +22,7 @@ type App struct {
 	pumpTimers       sync.Map // key: path, value: *time.Timer
 	priorityTimers   sync.Map // key: path, value: *time.Timer
 	playbackRegistry sync.Map // path -> *PlaybackState
+	earlyPlex        earlyPlexStarts
 
 	// controlToken is the bearer token the control server enforces, fixed at start-up.
 	// Empty means the port is open. Never read gc().APIToken to decide that. It is read

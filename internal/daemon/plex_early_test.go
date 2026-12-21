@@ -1,0 +1,678 @@
+package daemon
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"flodni/internal/library"
+	"flodni/internal/warmup"
+)
+
+func earlyPlexFixture(t *testing.T) (*VirtualMkvNode, *coldScanEngine, string) {
+	t.Helper()
+	n, engine := useColdScan(t, false, 2)
+	resetSessionState(t)
+	old := fileStates
+	fileStates = newFileStateIndex(nil, 90)
+	t.Cleanup(func() { fileStates = old })
+	c := *gc()
+	c.PumpOnOpen = false
+	c.RefuseUnconfirmedReads = true
+	c.PhysicalSourcePath = t.TempDir()
+	c.FuseMountPath = t.TempDir()
+	library := t.TempDir()
+	c.PlexPathMap = map[string]string{"/series": library, "/virtual": c.FuseMountPath}
+	globalConfig.Store(&c)
+	rel := filepath.Join("tv", "Example_Show", "Season.01", filepath.Base(n.vMeta.Path))
+	n.vMeta.Path = filepath.Join(c.PhysicalSourcePath, rel)
+	n.vMeta.URL += "&play"
+	if err := os.MkdirAll(filepath.Dir(n.vMeta.Path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(n.vMeta.Path, fmt.Appendf(nil, "%s\n%d\n", n.vMeta.URL, n.vMeta.Size), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(library, "episode.mkv")
+	if err := os.Symlink(filepath.Join("/virtual", rel), link); err != nil {
+		t.Fatal(err)
+	}
+	return n, engine, link
+}
+
+func TestEarlyPlexBeforeOpen(t *testing.T) {
+	for _, event := range []string{"media.play", "media.resume"} {
+		t.Run(event, func(t *testing.T) {
+			n, engine, _ := earlyPlexFixture(t)
+			marks, _, _ := useMarks(t, 7)
+			path := n.vMeta.Path
+			key := warmup.FileKey{Hash: testHash, FileIdx: 2}
+			before := playbackStarts.Load()
+			// Template senders such as Tautulli can quote the numeric fields.
+			postWebhook(t, `{"event":"`+event+`","Metadata":{"librarySectionType":"show","parentIndex":"1","index":"5228","Media":[{"Part":[{"file":"/series/episode.mkv"}]}]}}`)
+			if _, exists := app.playbackRegistry.Load(path); exists || engine.wakeCount() != 0 || fileStates.IsPlayed(key) || playbackStarts.Load() != before {
+				t.Fatal("side effects before Open")
+			}
+			openColdScan(t, n)
+			if !playbackConfirmed(path) || !sessionForRead(path).confirmed.Load() || engine.readerCount() != 1 {
+				t.Fatal("early event did not confirm the opened torrent and start its pump")
+			}
+			if m, u := webhookCounts(); m != 0 || u != 1 || ruleCounts()[ruleNone] != 1 || refusalEnforced() || marks.matched.at.Load() == 0 {
+				t.Fatal("wrong receipt count, freshness or refusal gate")
+			}
+			ps, _ := app.playbackRegistry.Load(path)
+			if ps.(*PlaybackState).sessionStartedAt().IsZero() != (event == "media.resume") {
+				t.Fatal("play and resume have distinct start semantics")
+			}
+			postWebhook(t, pmPayload("media.resume", "/series/episode.mkv", ""))
+			if fileStates.IsPlayed(key) || playbackStarts.Load() != before+1 {
+				t.Fatal("unexpected played mark or start count")
+			}
+		})
+	}
+}
+
+func TestEarlyPlexAfterOpen(t *testing.T) {
+	n, engine, _ := earlyPlexFixture(t)
+	h := openColdScan(t, n)
+	if playbackConfirmed(h.path) || engine.readerCount() != 0 {
+		t.Fatal("scan started playback")
+	}
+	if rule := playRule(t, pmPayload("media.play", "/series/episode.mkv", "")); rule != rulePathMap || !playbackConfirmed(h.path) || !refusalEnforced() {
+		t.Fatal("normal mapped match changed")
+	}
+	if len(app.earlyPlex.pending) != 0 {
+		t.Fatal("normal match left a pending event")
+	}
+}
+
+func TestEarlyPlexRequiresExactLiveTarget(t *testing.T) {
+	for _, scenario := range []string{"stop", "ambiguous stop", "remapped stop", "expired", "removed", "changed link", "remapped library", "replaced stub", "new hash", "new index", "new size", "different path", "different resolved index", "failed open", "cold release"} {
+		t.Run(scenario, func(t *testing.T) {
+			n, engine, link := earlyPlexFixture(t)
+			path := n.vMeta.Path
+			before := playbackStarts.Load()
+			postWebhook(t, pmPayload("media.play", "/series/episode.mkv", ""))
+			switch scenario {
+			case "stop":
+				postWebhook(t, pmPayload("media.stop", "/series/episode.mkv", ""))
+			case "ambiguous stop":
+				postWebhook(t, pmPayloadFiles("media.stop", "/series/a.mkv", "/series/b.mkv"))
+			case "remapped stop":
+				other := filepath.Join(filepath.Dir(path), "Example_Show_S01E02_01234567.mkv")
+				if err := os.Link(path, other); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(link, link+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join("/virtual/tv/Example_Show/Season.01", filepath.Base(other)), link); err != nil {
+					t.Fatal(err)
+				}
+				postWebhook(t, pmPayload("media.stop", "/series/episode.mkv", ""))
+				if err := os.Rename(link+".old", link); err != nil {
+					t.Fatal(err)
+				}
+			case "expired":
+				app.earlyPlex.pending[path].received = time.Now().Add(-earlyPlexLifetime)
+			case "removed":
+				forceCloseVirtualFile(path)
+			case "changed link":
+				if err := os.Rename(link, link+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("/virtual/tv/other.mkv", link); err != nil {
+					t.Fatal(err)
+				}
+			case "remapped library":
+				c := *gc()
+				c.PlexPathMap = map[string]string{"/series": t.TempDir(), "/virtual": c.FuseMountPath}
+				target, err := os.Readlink(link)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, filepath.Join(c.PlexPathMap["/series"], "episode.mkv")); err != nil {
+					t.Fatal(err)
+				}
+				globalConfig.Store(&c)
+			case "replaced stub", "new hash", "new index", "new size":
+				if err := os.Rename(path, path+".old"); err != nil {
+					t.Fatal(err)
+				}
+				url, size := n.vMeta.URL, n.vMeta.Size
+				if scenario == "new hash" {
+					url = strings.Replace(url, testHash, strings.Repeat("b", 40), 1)
+				}
+				if scenario == "new index" {
+					url = strings.Replace(url, "index=2", "index=1", 1)
+				}
+				if scenario == "new size" {
+					size++
+				}
+				if err := os.WriteFile(path, fmt.Appendf(nil, "%s\n%d\n", url, size), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "different path":
+				n.vMeta.Path = filepath.Join(gc().PhysicalSourcePath, "tv", "alias", filepath.Base(path))
+			case "different resolved index":
+				useEngineFiles(t, []library.TorrentFile{{Index: 1, Path: "example.mkv", Length: n.vMeta.Size}})
+			case "failed open":
+				n.wake = func(context.Context, string, int) error { return context.Canceled }
+				if _, _, errno := n.Open(t.Context(), 0); errno == 0 {
+					t.Fatal("synthetic wake should fail")
+				}
+				n.wake = nil
+			case "cold release":
+				coldRelease = func(string) bool { return true }
+			}
+			h := openColdScan(t, n)
+			if playbackConfirmed(h.path) || engine.readerCount() != 0 || playbackStarts.Load() != before || fileStates.IsPlayed(warmup.FileKey{Hash: testHash, FileIdx: 2}) {
+				t.Fatal("unverified early event confirmed a file")
+			}
+		})
+	}
+}
+
+func TestEarlyPlexRejectsUntrustedParts(t *testing.T) {
+	for _, scenario := range []string{"wrong section", "wrong hash suffix", "wrong layout", "relative", "traversal", "direct", "unmapped", "multiple parts", "multiple versions", "non-link", "symlink parent", "stub symlink", "stub parent", "oversized", "duplicate index", "outside", "usenet", "cold policy"} {
+		t.Run(scenario, func(t *testing.T) {
+			n, _, link := earlyPlexFixture(t)
+			file := "/series/episode.mkv"
+			path := n.vMeta.Path
+			switch scenario {
+			case "wrong hash suffix", "wrong layout":
+				rel := filepath.Join("tv", "Example_Show", "Season.01", "Example_Show_S01E01_abcdefab.mkv")
+				if scenario == "wrong layout" {
+					rel = filepath.Join("tv", filepath.Base(path))
+				}
+				if err := os.Link(path, filepath.Join(gc().PhysicalSourcePath, rel)); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join("/virtual", rel), filepath.Join(filepath.Dir(link), "other.mkv")); err != nil {
+					t.Fatal(err)
+				}
+				file = "/series/other.mkv"
+			case "relative":
+				file = "series/episode.mkv"
+			case "traversal":
+				file = "/series/x/../episode.mkv"
+			case "direct":
+				file, _ = os.Readlink(link)
+			case "unmapped":
+				file = link
+			case "non-link":
+				if err := os.Rename(link, link+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(link, []byte("video"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink parent":
+				if err := os.Symlink(".", filepath.Join(filepath.Dir(link), "alias")); err != nil {
+					t.Fatal(err)
+				}
+				file = "/series/alias/episode.mkv"
+			case "stub parent":
+				dir := filepath.Dir(path)
+				if err := os.Rename(dir, dir+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Base(dir)+".old", dir); err != nil {
+					t.Fatal(err)
+				}
+			case "stub symlink":
+				if err := os.Rename(path, path+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Base(path)+".old", path); err != nil {
+					t.Fatal(err)
+				}
+			case "oversized", "duplicate index":
+				extra := "&index=1"
+				if scenario == "oversized" {
+					extra = strings.Repeat("x", 65536)
+				}
+				if err := os.WriteFile(path, fmt.Appendf(nil, "%s%s\n%d\n", n.vMeta.URL, extra, n.vMeta.Size), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "outside", "usenet":
+				if err := os.Rename(link, link+".old"); err != nil {
+					t.Fatal(err)
+				}
+				target := path
+				if scenario == "usenet" {
+					target = "/virtual/usenet/example.mkv"
+				}
+				if err := os.Symlink(target, link); err != nil {
+					t.Fatal(err)
+				}
+			case "cold policy":
+				coldRelease = func(string) bool { return true }
+			}
+			payload := pmPayload("media.play", file, "")
+			if scenario == "wrong section" {
+				payload = strings.Replace(payload, `"librarySectionType":"show"`, `"librarySectionType":"movie"`, 1)
+			}
+			if scenario == "multiple parts" {
+				payload = pmPayloadFiles("media.play", file, file)
+			}
+			if scenario == "multiple versions" {
+				payload = strings.Replace(payload, `"Media":[`, `"Media":[{"Part":[]},`, 1)
+			}
+			postWebhook(t, payload)
+			if len(app.earlyPlex.pending) != 0 || playbackConfirmed(path) {
+				t.Fatal("invalid notification parked")
+			}
+		})
+	}
+}
+
+func TestEarlyPlexResolutionRace(t *testing.T) {
+	for _, scenario := range []string{"open during lookup", "stop during lookup", "stop during recheck", "removal during recheck", "cancel during recheck", "release during lookup", "match during lookup", "cancel during lookup", "cancel before publication"} {
+		t.Run(scenario, func(t *testing.T) {
+			n, engine, _ := earlyPlexFixture(t)
+			// Block the policy lookup, after the physical identity has been read.
+			before := playbackStarts.Load()
+			var calls atomic.Int32
+			entered, resume := make(chan struct{}), make(chan struct{})
+			at := int32(1)
+			if strings.Contains(scenario, "recheck") {
+				at = 3 // 1 resolves the notification, 2 checks the Open policy.
+			}
+			coldRelease = func(string) bool {
+				if calls.Add(1) == at {
+					close(entered)
+					<-resume
+				}
+				return false
+			}
+			if at == 3 {
+				postWebhook(t, pmPayload("media.play", "/series/episode.mkv", ""))
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if at == 3 {
+					fh, _, errno := n.Open(ctx, 0)
+					if errno != 0 {
+						if ctx.Err() == nil {
+							t.Error("Open failed")
+						}
+					} else {
+						_ = fh.(*MkvHandle).Release(t.Context())
+						if val, ok := app.priorityTimers.LoadAndDelete(n.vMeta.Path); ok {
+							val.(interface{ Stop() bool }).Stop()
+						}
+						tailFillTargets.Delete(n.vMeta.Path)
+					}
+					return
+				}
+				req := httptest.NewRequest(http.MethodPost, "/plex/webhook", strings.NewReader(pmPayload("media.play", "/series/episode.mkv", "")))
+				req.Header.Set("Content-Type", "application/json")
+				req = req.WithContext(ctx)
+				handlePlexWebhook(httptest.NewRecorder(), req)
+			}()
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				close(resume)
+				<-done
+				t.Fatal("no lookup")
+			}
+			switch scenario {
+			case "open during lookup":
+				openColdScan(t, n)
+			case "stop during lookup", "stop during recheck":
+				postWebhook(t, pmPayload("media.stop", "/series/episode.mkv", ""))
+			case "cancel during recheck", "cancel during lookup":
+				cancel()
+			case "cancel before publication":
+				openCtx, cancelOpen := context.WithCancel(t.Context())
+				defer cancelOpen()
+				prev := engineFileList
+				engineFileList = func(hash string) []library.TorrentFile { cancelOpen(); return prev(hash) }
+				fh, _, errno := n.Open(openCtx, 0)
+				engineFileList = prev
+				if errno == 0 {
+					h := fh.(*MkvHandle)
+					t.Cleanup(func() {
+						_ = h.Release(t.Context())
+						if val, ok := app.priorityTimers.LoadAndDelete(h.path); ok {
+							val.(interface{ Stop() bool }).Stop()
+						}
+						tailFillTargets.Delete(h.path)
+						forgetPathFiles(h.path)
+					})
+				}
+			case "release during lookup":
+				h := openColdScan(t, n)
+				_ = h.Release(t.Context())
+				openColdScan(t, n)
+			case "match during lookup":
+				openColdScan(t, n)
+				postWebhook(t, pmPayload("media.resume", "/series/episode.mkv", ""))
+			case "removal during recheck":
+				forceCloseVirtualFile(n.vMeta.Path)
+			}
+			close(resume)
+			<-done
+			if scenario == "stop during lookup" || scenario == "cancel during lookup" {
+				openColdScan(t, n)
+			}
+			want := scenario == "open during lookup"
+			if playbackConfirmed(n.vMeta.Path) != (want || scenario == "match during lookup") || (engine.readerCount() != 0) != want {
+				t.Fatal("wrong race result")
+			}
+			if scenario == "match during lookup" && playbackStarts.Load() != before+1 {
+				t.Fatal("duplicate start")
+			}
+		})
+	}
+}
+
+func TestEarlyPlexBoundedAndScopedStop(t *testing.T) {
+	n, _, link := earlyPlexFixture(t)
+	postWebhook(t, pmPayload("media.play", "/series/episode.mkv", ""))
+	first := app.earlyPlex.pending[n.vMeta.Path]
+	postWebhook(t, pmPayload("media.resume", "/series/episode.mkv", ""))
+	if first != app.earlyPlex.pending[n.vMeta.Path] {
+		t.Fatal("duplicate extended start deadline")
+	}
+	for i := 1; i <= earlyPlexLimit; i++ {
+		name := fmt.Sprintf("series%d.mkv", i)
+		rel := filepath.Join("tv", fmt.Sprintf("Example_Show (%d)", 1900+i), "Season.01", filepath.Base(n.vMeta.Path))
+		other := filepath.Join(gc().PhysicalSourcePath, rel)
+		if err := os.MkdirAll(filepath.Dir(other), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(n.vMeta.Path, other); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join("/virtual", rel), filepath.Join(filepath.Dir(link), name)); err != nil {
+			t.Fatal(err)
+		}
+		postWebhook(t, pmPayload("media.play", "/series/"+name, ""))
+	}
+	if len(app.earlyPlex.pending) != earlyPlexLimit {
+		t.Fatal("wrong pending limit")
+	}
+	postWebhook(t, pmPayload("media.stop", "/series/series1.mkv", ""))
+	if len(app.earlyPlex.pending) != earlyPlexLimit-1 {
+		t.Fatal("unrelated viewers lost")
+	}
+	h := openColdScan(t, n)
+	if !playbackConfirmed(h.path) {
+		t.Fatal("unrelated stop invalidated original start")
+	}
+}
+
+func TestEarlyPlexReleaseAfterClaim(t *testing.T) {
+	n, _, _ := earlyPlexFixture(t)
+	h := openColdScan(t, n)
+	claimed := make(chan struct{})
+	app.earlyPlex.pending = map[string]*earlyPlexStart{h.path: {received: time.Now(), done: claimed}}
+	finished := make(chan struct{})
+	go func() { _ = h.Release(t.Context()); close(finished) }()
+	waitUntil(t, "release latch", func() bool { return h.released.Load() })
+	_, live := sessions.Load(h.path)
+	close(claimed)
+	<-finished
+	if !live {
+		t.Fatal("Release closed the session during confirmation")
+	}
+}
+
+func TestEarlyPlexOpenDoesNotWaitForPersistence(t *testing.T) {
+	n, _, _ := earlyPlexFixture(t)
+	marks, _, _ := useMarks(t, 7)
+	postWebhook(t, pmPayload("media.play", "/series/episode.mkv", ""))
+	store := newFakeMarkStore()
+	store.block = make(chan struct{})
+	marks.attach(store)
+	fileStates.warmMu.Lock()
+	unblock := sync.OnceFunc(func() { fileStates.warmMu.Unlock(); close(store.block) })
+	defer unblock()
+	guard := time.AfterFunc(2*time.Second, unblock)
+	h := openColdScan(t, n)
+	if !guard.Stop() {
+		t.Error("recovery waited for persistence")
+	}
+	unblock()
+	marks.waitPersist()
+	if !playbackConfirmed(h.path) || store.count() != 1 || fileStates.PlayRecorded() {
+		t.Error("wrong confirmation or persistence")
+	}
+}
+
+func TestEarlyPlexSingleTransition(t *testing.T) {
+	var state PlaybackState
+	received := time.Now()
+	start, owners := make(chan struct{}), make(chan bool, 2)
+	for _, early := range []bool{false, true} {
+		go func() { <-start; owners <- state.confirmWebhook(received, true, early) }()
+	}
+	close(start)
+	if (<-owners) == (<-owners) {
+		t.Fatal("there must be exactly one owner of a start")
+	}
+	state.SetHealthy(false)
+	if state.confirmWebhook(received, true, true) || state.GetStatus() {
+		t.Fatal("delayed start overwrote stop")
+	}
+}
+
+func TestEarlyPlexOfferPrecedesStore(t *testing.T) {
+	n, _, _ := earlyPlexFixture(t)
+	m, _, _ := useMarks(t, 7)
+	store := newFakeMarkStore()
+	store.block = make(chan struct{})
+	m.attach(store)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req := httptest.NewRequest(http.MethodPost, "/plex/webhook", strings.NewReader(pmPayload("media.play", "/series/episode.mkv", "")))
+		req.Header.Set("Content-Type", "application/json")
+		handlePlexWebhook(httptest.NewRecorder(), req)
+	}()
+	defer func() { close(store.block); <-done }()
+	waitUntil(t, "offer ahead of hourly database write", func() bool {
+		app.earlyPlex.mu.Lock()
+		defer app.earlyPlex.mu.Unlock()
+		return app.earlyPlex.pending[n.vMeta.Path] != nil
+	})
+	if m.unmatched.at.Load() == 0 {
+		t.Fatal("missing unmatched receipt")
+	}
+	h := openColdScan(t, n)
+	if !playbackConfirmed(h.path) || m.matched.at.Load() == 0 {
+		t.Fatal("missing matched timestamp")
+	}
+}
+
+func TestEarlyPlexPumpWithoutSQLite(t *testing.T) {
+	for _, scenario := range []string{"no position", "usable RAM", "poisoned RAM"} {
+		t.Run(scenario, func(t *testing.T) {
+			n, engine, _ := earlyPlexFixture(t)
+			postWebhook(t, pmPayload("media.resume", "/series/episode.mkv", ""))
+			var pos int64
+			switch scenario {
+			case "usable RAM":
+				pos = 64 * mb
+			case "poisoned RAM":
+				pos = n.vMeta.Size - 1
+			}
+			ps := &PlaybackState{Path: n.vMeta.Path, Hash: testHash, LastSeekOff: pos}
+			app.playbackRegistry.Store(n.vMeta.Path, ps)
+			db := testStore(t, filepath.Join(t.TempDir(), "state.db"))
+			prev := stateDB
+			stateDB = db
+			t.Cleanup(func() { stateDB = prev })
+			conn, err := db.SQL().Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			closeConn := sync.OnceFunc(func() { _ = conn.Close() })
+			defer closeConn()
+			guard := time.AfterFunc(2*time.Second, closeConn)
+			h := openColdScan(t, n)
+			waitUntil(t, "first pump read", func() bool { return len(engine.readers[0].readCalls()) > 0 })
+			if scenario == "usable RAM" && engine.readers[0].readCalls()[0].off != pos {
+				t.Error("valid resume anchor lost")
+			}
+			_ = h.Release(t.Context())
+			if !guard.Stop() || db.SQL().Stats().WaitCount != 0 {
+				t.Error("recovered start or Release waited for SQL")
+			}
+			closeConn()
+			postWebhook(t, pmPayload("media.stop", "/series/episode.mkv", ""))
+			waitUntil(t, "stop to return slot", func() bool { return !h.hasSlot.Load() })
+			rec, err := db.LoadPlaybackStateByPath(h.path)
+			if err != nil || rec == nil || rec.IsHealthy || !rec.IsStopped || scenario == "poisoned RAM" && rec.LastSeekOff != 0 {
+				t.Fatal("stop state not preserved")
+			}
+		})
+	}
+}
+
+func TestEarlyPlexFirstRealReadCorrectsPump(t *testing.T) {
+	for _, timing := range []string{"before header", "after header", "after tail probe"} {
+		t.Run(timing, func(t *testing.T) {
+			n, engine, _ := earlyPlexFixture(t)
+			first, release := make(chan struct{}), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(release) })
+			reader := &fakeReader{readFn: func(i int, p []byte, off int64) (int, error) {
+				if i == 0 {
+					close(first)
+					<-release
+				}
+				fillPattern(p, off)
+				return len(p), nil
+			}}
+			engine.newRead = func() *fakeReader { return reader }
+			defer resume()
+			var h *MkvHandle
+			switch timing {
+			case "before header":
+				postWebhook(t, pmPayload("media.resume", "/series/episode.mkv", ""))
+				h = openColdScan(t, n)
+			case "after header":
+				h = openDuringEarlyPlexLookup(t, n, 0)
+			case "after tail probe":
+				h = openDuringEarlyPlexLookup(t, n, n.vMeta.Size-8*mb)
+			}
+			select {
+			case <-first:
+			case <-time.After(2 * time.Second):
+				t.Fatal("no pump")
+			}
+			const landing = 32 * mb // Inside the usual jump threshold.
+			if timing == "before header" {
+				readColdScan(t, h, 0, 4096)
+			}
+			if h.resumeFollow.Load() != 0 {
+				t.Fatal("header invented a resume position")
+			}
+			readColdScan(t, h, landing, 4096)
+			if got := h.pumpState.resumeTarget.Load(); got != landing {
+				t.Fatalf("real read did not correct pump, target %d", got)
+			}
+			// A real demand read can have filled its whole chunk already.
+			want := landing
+			if chunk := raCache.ChunkSize(h.path); raCache.Covered(h.path, landing, landing+chunk-1) {
+				want += chunk
+			}
+			resume()
+			waitUntil(t, "corrected pump read", func() bool { return len(reader.readCalls()) > 1 })
+			if off := reader.readCalls()[1].off; off != want {
+				t.Fatalf("second pump read at %d, want %d", off, want)
+			}
+		})
+	}
+}
+
+// Let Open and the initial read finish while the webhook is still resolving.
+func openDuringEarlyPlexLookup(t *testing.T, n *VirtualMkvNode, off int64) *MkvHandle {
+	t.Helper()
+	entered, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	coldRelease = func(string) bool {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-resume
+		}
+		return false
+	}
+	go func() {
+		defer close(done)
+		req := httptest.NewRequest(http.MethodPost, "/plex/webhook", strings.NewReader(pmPayload("media.resume", "/series/episode.mkv", "")))
+		req.Header.Set("Content-Type", "application/json")
+		handlePlexWebhook(httptest.NewRecorder(), req)
+	}()
+	defer func() { close(resume); <-done }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no lookup")
+	}
+	h := openColdScan(t, n)
+	readColdScan(t, h, off, 4096)
+	return h
+}
+
+func TestEarlyPlexPreservesExistingPosition(t *testing.T) {
+	n, _, _ := earlyPlexFixture(t)
+	const landing = 32 * mb
+	h := openDuringEarlyPlexLookup(t, n, landing)
+	if h.pumpState == nil || h.pumpState.resumeTarget.Load() != 0 || h.followOff() != landing {
+		t.Fatal("delayed confirmation replaced a live position")
+	}
+}
+
+func TestEarlyPlexJoiningAnExistingPump(t *testing.T) {
+	engine := useEngineReadPath(t)
+	h, pump := pumpHandle("/test/existing.mkv", 300*mb)
+	h.lastOff = 0
+	pump.playerOff = 80 * mb
+	pump.reader = &fakeReader{}
+	app.activePumps.Store(h.path, pump)
+	t.Cleanup(func() { app.activePumps.Delete(h.path) })
+	t.Cleanup(h.uncountOpen)
+	h.startPumpWithResume(testHash, 2, false)
+	if h.pumpState != pump || h.isPrimaryHandle.Load() || pump.resumeTarget.Load() != 0 || pump.playerOff != 80*mb || engine.readerCount() != 0 {
+		t.Fatal("late join changed an existing pump")
+	}
+}
+
+func TestEarlyPlexMovieWithSharedMountPath(t *testing.T) {
+	n, _, link := earlyPlexFixture(t)
+	c := *gc()
+	c.PlexPathMap = map[string]string{"/film": filepath.Dir(link)}
+	globalConfig.Store(&c)
+	rel := filepath.Join("movies", "Example_1080p_"+library.HashSuffix(testHash)+".mkv")
+	path := filepath.Join(c.PhysicalSourcePath, rel)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(n.vMeta.Path, path); err != nil {
+		t.Fatal(err)
+	}
+	n.vMeta.Path = path
+	if err := os.Symlink(filepath.Join(c.FuseMountPath, rel), filepath.Join(filepath.Dir(link), "movie.mkv")); err != nil {
+		t.Fatal(err)
+	}
+	postWebhook(t, `{"event":"media.play","Metadata":{"librarySectionType":"movie","Media":[{"Part":[{"file":"/film/movie.mkv"}]}]}}`)
+	h := openColdScan(t, n)
+	if !playbackConfirmed(h.path) {
+		t.Fatal("shared mount movie was not confirmed")
+	}
+}

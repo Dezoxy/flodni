@@ -481,6 +481,7 @@ func (d *VirtualDirNode) Getattr(ctx context.Context, f fs.FileHandle, out *fuse
 // virtual .mkv path. Without this, smbd D-states on a file with an active blocking read.
 // Shared by the FUSE Unlink handler and invalidateSyncRemovedPath.
 func forceCloseVirtualFile(fullPath string) {
+	app.earlyPlex.invalidate(fullPath, time.Now())
 	// V-OpenTracker: attendi che i Read() in volo completino prima di cancellare
 	// la pump, per evitare nil-deref su nativeReader durante cancel concorrente.
 	if globalOpenTracker.IsPathOpen(fullPath) {
@@ -643,7 +644,7 @@ func (n *VirtualMkvNode) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.
 	return syscall.ENOSYS
 }
 
-func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.FileHandle, openFlags uint32, errno syscall.Errno) {
 	if a := readinessFor(ctx); a != nil {
 		return a.open(ctx, n, flags)
 	}
@@ -654,7 +655,14 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 		logger.Info(fmt.Sprintf("=== OPEN VIRTUAL === path=%s", n.vMeta.Path), "path", n.vMeta.Path)
 	}
 	hashStr, urlFileIdx := vfs.ExtractHashAndIndex(n.vMeta.URL)
+	// A refused or unresolved Open must not leave a play for a later reader.
+	defer func() {
+		if errno != 0 {
+			app.earlyPlex.invalidate(n.vMeta.Path, time.Now())
+		}
+	}()
 	if hashStr != "" && coldRelease(hashStr) {
+		app.earlyPlex.invalidate(n.vMeta.Path, time.Now())
 		return n.openCold(ctx, hashStr, urlFileIdx)
 	}
 
@@ -762,14 +770,12 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 		noteReaderCaller(n.vMeta.Path, caller.Pid, caller.Uid)
 	}
 
-	if val, exists := app.playbackRegistry.Load(n.vMeta.Path); !exists {
-		app.playbackRegistry.Store(n.vMeta.Path, &PlaybackState{
-			Path:     n.vMeta.Path,
-			Hash:     hashStr,
-			ImdbID:   n.vMeta.ImdbID,
-			OpenedAt: time.Now(),
-		})
-	} else {
+	if val, exists := app.playbackRegistry.LoadOrStore(n.vMeta.Path, &PlaybackState{
+		Path:     n.vMeta.Path,
+		Hash:     hashStr,
+		ImdbID:   n.vMeta.ImdbID,
+		OpenedAt: time.Now(),
+	}); exists {
 		if val != nil {
 			state := val.(*PlaybackState)
 			state.mu.Lock()
@@ -857,7 +863,18 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 		}
 	}
 
-	return h, storeOpenHandle(h), 0
+	// A delayed sender can discover this handle as soon as it is published.
+	// Fence that offer even when no pending start is visible yet.
+	if ctx.Err() != nil {
+		app.earlyPlex.invalidate(h.path, time.Now())
+	}
+	open := storeOpenHandle(h)
+	if isNative {
+		app.earlyPlex.consume(ctx, h)
+	} else {
+		app.earlyPlex.invalidate(n.vMeta.Path, time.Now())
+	}
+	return h, open, 0
 }
 
 // A replacement can reuse the same mount path. Serialize with cold
