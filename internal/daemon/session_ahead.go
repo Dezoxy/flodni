@@ -3,6 +3,7 @@ package daemon
 import (
 	"flodni/internal/gostorm/native"
 	"flodni/internal/promtext"
+	"math"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -33,6 +34,8 @@ type sessionView struct {
 	LastReadEnd       *int64 `json:"last_read_end,omitempty"`
 	AheadBytes        *int64 `json:"ahead_bytes,omitempty"`
 	FrontierOffset    *int64 `json:"frontier_offset,omitempty"`
+	// gapOffset is the first byte known to be missing from both sources.
+	gapOffset *int64
 	// stuckFor is how long the oldest read in flight has run; for the starved re-announce only.
 	stuckFor time.Duration
 	// The pump of the session's file, absent while none runs. They say why ahead_bytes is
@@ -74,16 +77,23 @@ var (
 
 // engineEnd returns the end (exclusive, file offset, at most limit) of the run of verified
 // complete pieces that starts at pos, or pos itself when the piece under pos is not complete.
-func engineEnd(pm *native.FilePieceMap, pos, limit int64) int64 {
+// The second result distinguishes an incomplete piece from the end of the bitmap.
+func engineEnd(pm *native.FilePieceMap, pos, limit int64) (int64, bool) {
 	for pos < limit {
-		idx := (pm.FileOffset + pos) / pm.PieceLen
-		k := int(idx) - pm.First
-		if k < 0 || k >= len(pm.Complete) || !pm.Complete[k] {
-			break
+		if pm.FileOffset < 0 || pm.FileOffset > math.MaxInt64-pos {
+			return pos, false
 		}
-		pos = min((idx+1)*pm.PieceLen-pm.FileOffset, limit)
+		absolute := pm.FileOffset + pos
+		k := absolute/pm.PieceLen - int64(pm.First)
+		if k < 0 || k >= int64(len(pm.Complete)) {
+			return pos, false
+		}
+		if !pm.Complete[k] {
+			return pos, true
+		}
+		pos += min(limit-pos, pm.PieceLen-absolute%pm.PieceLen)
 	}
-	return pos
+	return pos, false
 }
 
 // computeAhead measures from file offset from up to limit (exclusive; the caller clamps it
@@ -94,11 +104,12 @@ func engineEnd(pm *native.FilePieceMap, pos, limit int64) int64 {
 // ahead is how many bytes from from on can be read without waiting: it walks forward over
 // the read-ahead cache and the engine's complete pieces alternately and stops at the first
 // byte neither has, or at limit. So ahead >= frontier-from.
-func computeAhead(from, limit int64, pm *native.FilePieceMap, cacheRun func(off, limit int64) int64) (ahead, frontier int64) {
+// gap stays nil at the scan limit, on guard exhaustion or when coverage is unknown.
+func computeAhead(from, limit int64, pm *native.FilePieceMap, cacheRun func(off, limit int64) int64) (ahead, frontier int64, gap *int64) {
 	if pm == nil || pm.PieceLen <= 0 || from >= limit {
-		return 0, from
+		return 0, from, nil
 	}
-	frontier = engineEnd(pm, from, limit)
+	frontier, _ = engineEnd(pm, from, limit)
 	pos := from
 	// Each pass moves pos forward or ends the loop; the bound is only a guard against a
 	// cache and an engine that keep trading one byte.
@@ -107,13 +118,16 @@ func computeAhead(from, limit int64, pm *native.FilePieceMap, cacheRun func(off,
 		if run := cacheRun(next, limit); run > 0 {
 			next += run
 		}
-		next = engineEnd(pm, next, limit)
+		next, incomplete := engineEnd(pm, next, limit)
 		if next == pos {
+			if incomplete {
+				return pos - from, frontier, new(pos)
+			}
 			break
 		}
 		pos = next
 	}
-	return pos - from, frontier
+	return pos - from, frontier, nil
 }
 
 // fillAhead adds the fields that need the engine. It leaves them unset for a session that
@@ -138,13 +152,13 @@ func (s *TTFFSession) fillAhead(v *sessionView) {
 		v.AheadBytes, v.FrontierOffset = &ahead, &frontier
 		return
 	}
-	limit := min(s.size, end+aheadScanCap)
+	limit := end + min(s.size-end, aheadScanCap)
 	pm := sessionFilePieces(s.hash, s.fileIndex, end, limit)
 	if pm == nil {
 		return
 	}
-	ahead, frontier := computeAhead(end, limit, pm, func(o, l int64) int64 { return sessionCacheRun(s.path, o, l) })
-	v.AheadBytes, v.FrontierOffset = &ahead, &frontier
+	ahead, frontier, gap := computeAhead(end, limit, pm, func(o, l int64) int64 { return sessionCacheRun(s.path, o, l) })
+	v.AheadBytes, v.FrontierOffset, v.gapOffset = &ahead, &frontier, gap
 }
 
 // openSessionViews lists the open sessions, oldest first, with the per-request fields.
@@ -163,8 +177,10 @@ func openSessionViewsWhere(now time.Time, keep func(*TTFFSession) bool) []sessio
 		age := max(int64(now.Sub(time.Unix(0, s.openedAt.Load())).Seconds()), 0)
 		v.SessionAgeSeconds = &age
 		v.stuckFor = s.stuckFor(now)
-		s.fillAhead(&v)
+		// The sources are sampled separately. Take the cursor first so a pump
+		// advancing during the coverage scan cannot turn its frontier into a gap.
 		s.fillPump(&v)
+		s.fillAhead(&v)
 		out = append(out, v)
 		return true
 	})
@@ -195,21 +211,25 @@ func minAheadBytes(vs []sessionView) (int64, bool) {
 	return best, found
 }
 
-// aheadHistogram counts ahead_bytes of every open session that has one.
-func aheadHistogram(vs []sessionView) promtext.Histogram {
+// aheadStats buckets every measured session and counts gaps in confirmed sessions.
+func aheadStats(vs []sessionView) (promtext.Histogram, int64) {
+	var gaps int64
 	h := promtext.Histogram{Bounds: aheadBoundsBytes, Counts: make([]int64, len(aheadBoundsBytes)+1)}
 	for _, v := range vs {
 		if v.AheadBytes == nil {
 			continue
 		}
+		if v.Confirmed && v.gapOffset != nil && v.PumpOffset != nil && *v.gapOffset < *v.PumpOffset {
+			gaps++
+		}
 		i := sort.SearchFloat64s(aheadBoundsBytes, float64(*v.AheadBytes))
 		h.Counts[i]++
 		h.Sum += float64(*v.AheadBytes)
 	}
-	return h
+	return h, gaps
 }
 
-// collectSessionAheadProm writes the two ahead families. Both are computed here, at scrape.
+// collectSessionAheadProm writes the ahead families from one snapshot at scrape.
 func collectSessionAheadProm(w *promtext.Writer) {
 	views := openSessionViews(time.Now())
 	var minSample []promtext.Sample
@@ -219,7 +239,11 @@ func collectSessionAheadProm(w *promtext.Writer) {
 	w.Gauge("flodni_sessions_min_ahead_bytes",
 		"Smallest ahead_bytes over open sessions that a play webhook confirmed and that are over 60 seconds old. No sample while there is none. Alert on it falling under 16 MiB.",
 		minSample...)
+	histogram, gaps := aheadStats(views)
+	w.Gauge("flodni_sessions_with_pump_gap",
+		"Confirmed open torrent sessions with a byte missing from both RAM and verified engine pieces before the pump cursor, within 1 GiB of the last read end.",
+		promSample(gaps))
 	w.Histogram("flodni_session_ahead_bytes",
 		"ahead_bytes of each open session at scrape: bytes the player can read from its last read offset without waiting, capped at 1 GiB.",
-		aheadHistogram(views))
+		histogram)
 }

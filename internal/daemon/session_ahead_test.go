@@ -43,7 +43,7 @@ func TestComputeAhead(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ahead, frontier := computeAhead(tt.from, tt.limit, tt.pm, tt.cache)
+			ahead, frontier, _ := computeAhead(tt.from, tt.limit, tt.pm, tt.cache)
 			if ahead != tt.ahead || frontier != tt.frontier {
 				t.Fatalf("ahead %d frontier %d, want %d %d", ahead, frontier, tt.ahead, tt.frontier)
 			}
@@ -172,7 +172,7 @@ func TestAheadMetrics(t *testing.T) {
 
 func TestAheadHistogramBuckets(t *testing.T) {
 	want := []float64{1 << 20, 4 << 20, 16 << 20, 32 << 20, 64 << 20, 128 << 20, 256 << 20, 512 << 20, 768 << 20, 1024 << 20}
-	h := aheadHistogram(nil)
+	h, _ := aheadStats(nil)
 	if len(h.Bounds) != len(want) || len(h.Counts) != len(want)+1 {
 		t.Fatalf("bounds %v counts %v", h.Bounds, h.Counts)
 	}
