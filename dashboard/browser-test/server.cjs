@@ -97,12 +97,13 @@ function telemetryCore({ active, age }) {
 }
 
 // Keep playback confirmation, Plex state and read trouble independent.
-// The first row changes rate on demand so the test can await the repaint.
+// Core omits the coverage estimate during a quiet interval, even with a recent average.
 function concurrentCore({ delivery = 3000000 }) {
   const [torrent, usenet] = telemetryCore({ active: true, age: 0 }).sessions;
   const clean = { ...session, failed_reads: 0, stalls: 0, stalls_after_seek: 0, max_stall_ms: 0 };
   const sessions = [
-    { ...torrent, failed_reads: 0, activity: { ...torrent.activity, delivery_bps: delivery } },
+    { ...torrent, failed_reads: 0, activity: { ...torrent.activity, delivery_bps: delivery,
+      buffer_seconds: delivery ? torrent.activity.buffer_seconds : null } },
     { ...usenet, confirmed: true, session_age_seconds: 321, activity: { ...usenet.activity, delivery_bps: 0 },
       plex: { ...torrent.plex, player_label: 'Study', client: 'Plex Web', state: 'paused',
         decision: 'transcode', position_ms: 312000, duration_ms: 5430000 } },

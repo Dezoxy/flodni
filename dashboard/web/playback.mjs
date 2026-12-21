@@ -76,6 +76,11 @@ function addDelivery(row, activity, elapsedMs) {
       buffer_seconds !== Math.floor(row.ahead_bytes / average_bps))) return;
   row.activity = { age_ms, interval_ms, delivery_bps, average_bps, buffer_seconds, ram_bytes, disk_bytes, fetch_bytes };
   row.activityUntil = Date.now() + 6001 - age_ms - elapsedMs;
+  row.coverageSeconds = buffer_seconds;
+  if (row.source === 'torrent' && buffer_seconds === null && delivery_bps === 0 &&
+      average_bps > 0 && row.ahead_bytes !== null) {
+    row.coverageSeconds = Math.floor(row.ahead_bytes / average_bps);
+  }
 }
 
 function addStalls(row, events) {
@@ -291,11 +296,11 @@ function estimate(coverage) {
   return coverage === null ? '—' : !coverage ? '< 1 s' : '≈ ' + duration(coverage, true);
 }
 
-function delivery(activity) {
+function delivery({ activity, coverageSeconds }) {
   const box = el('div', 'pb-delivery');
   const facts = el('dl', 'pb-rates');
   facts.append(metric('Delivery', rate(activity.delivery_bps)), metric('Recent average', rate(activity.average_bps)),
-    metric('Est. coverage', estimate(activity.buffer_seconds)));
+    metric('Est. coverage', estimate(coverageSeconds)));
   box.append(facts);
   if (activity.ram_bytes !== null) {
     const split = el('div', 'pb-split');
@@ -390,7 +395,7 @@ function diagnostics(row) {
     metric('Longest stall', time(row.max_stall_ms)),
   );
   card.append(ruler(row));
-  if (row.activityUntil > Date.now()) card.append(delivery(row.activity));
+  if (row.activityUntil > Date.now()) card.append(delivery(row));
   card.append(stats);
   if (row.recent_stalls) card.append(recentStalls(row.recent_stalls));
   if (row.source === 'torrent') {
@@ -400,7 +405,7 @@ function diagnostics(row) {
   return card;
 }
 
-const columns = ['Title', 'Player / client', 'State', 'Plex time', 'Source / stream', 'Delivery', 'Est. coverage', 'Details'];
+const columns = ['Title', 'Player / client', 'State', 'Plex time', 'Source / stream', 'Avg. delivery', 'Est. coverage', 'Details'];
 
 function session(row, group, timers, toggleGroup) {
   const body = el('tbody', 'pb-session' + (row.confirmed ? ' pb-confirmed' : ' pb-unconfirmed'));
@@ -456,8 +461,8 @@ function session(row, group, timers, toggleGroup) {
 
   const remaining = row.activityUntil - Date.now();
   if (remaining > 0) {
-    speed.textContent = rate(row.activity.delivery_bps);
-    coverage.textContent = estimate(row.activity.buffer_seconds);
+    speed.textContent = rate(row.activity.average_bps);
+    coverage.textContent = estimate(row.coverageSeconds);
     timers.push(setTimeout(() => {
       speed.textContent = coverage.textContent = '—';
       cell.querySelector('.pb-delivery')?.remove();
@@ -519,7 +524,8 @@ function render(container, { signal }) {
     el('p', '', 'Files with the same displayed title, source, player and size expand together.'),
     el('p', '', 'Dots mark byte positions within the file. The pump follows the player offset. The frontier ends the consecutive verified pieces after the last read. Available ahead also includes RAM. Both checks look up to 1 GiB ahead.'),
     el('p', '', 'Plex time comes from matched playback. The file ruler shows the last read, then verified pieces and any additional availability. Gray marks unknown coverage.'),
-    el('p', '', 'Delivery measures successful file reads. Estimated coverage uses the recent average, up to 30 seconds. RAM, disk and fetch are cumulative delivery paths. Fetch can include engine cache hits. Recent stalls are slow reads at refresh, including those after a seek.'),
+    el('p', '', 'Avg. delivery measures successful file reads over up to 30 seconds. Delivery in Details shows the latest interval. Estimated coverage divides available bytes ahead by the recent average, even between bursts of torrent reads.'),
+    el('p', '', 'RAM, disk and fetch are cumulative delivery paths. Fetch can include engine cache hits. Recent stalls are slow reads at refresh, including those after a seek.'),
     el('p', '', 'These offsets do not measure viewing time. Rereads can push served bytes past the file size. After seek counts a subset of stalls. Swarm figures cover the entire torrent and may repeat across open files. A dash means unavailable.'));
   container.replaceChildren(overview, list, key);
 

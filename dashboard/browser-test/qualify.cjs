@@ -95,7 +95,7 @@ async function concurrentPlayback(page, lab) {
   assert.deepEqual(await summary.locator('dd').allTextContents(), ['8', '3', '1', '3']);
   assert.deepEqual(await page.locator('.pb-group').allTextContents(), ['Confirmed · 5', 'Unconfirmed · 3']);
   const table = page.getByRole('table', { name: 'Open files' });
-  assert.ok(await table.getByRole('columnheader', { name: 'Delivery' }).isVisible());
+  assert.ok(await table.getByRole('columnheader', { name: 'Avg. delivery', exact: true }).isVisible());
   assert.equal(await compact.count(), 5);
   assert.equal(await group.getAttribute('aria-expanded'), 'false');
   assert.match(await group.innerText(), /Unconfirmed · 3/);
@@ -106,7 +106,8 @@ async function concurrentPlayback(page, lab) {
   assert.equal(await expanded.count(), 0);
   assert.equal(await compact.first().evaluate(node => getComputedStyle(node).display), 'table-row');
   assert.equal(await winter.locator('.pb-state').innerText(), 'Playing');
-  assert.equal(await winter.locator('.pb-rate').innerText(), '24.0 Mbps');
+  assert.equal(await winter.locator('.pb-rate').innerText(), '33.6 Mbps');
+  assert.equal(await winter.locator('.pb-coverage').innerText(), '≈ 4m 16s');
   assert.equal(await winter.locator('.pb-time').innerText(), '0:12:25 / 1:13:45');
   assert.equal(await rows.filter({ hasText: 'Paper Moons' }).locator('.pb-state').innerText(), 'Paused');
   await group.press('Enter');
@@ -146,20 +147,29 @@ async function concurrentPlayback(page, lab) {
   await toggle.press('Enter');
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
   assert.ok(await details.isVisible());
+  await metric(page, 'Delivery', '24.0 Mbps', details);
+  await metric(page, 'Est. coverage', '≈ 4m 16s', details);
   const position = await toggle.evaluate(node => {
     node.scrollIntoView({ block: 'center' });
     return window.scrollY;
   });
   assert.ok(position > 0);
-  lab.concurrent = { delivery: 2000000 };
-  await poll(page, lab);
-  await winter.locator('.pb-rate').filter({ hasText: '16.0 Mbps' }).waitFor();
+  for (const [delivery, latest] of [[0, '0 bps'], [2000000, '16.0 Mbps']]) {
+    // The compact rate stays steady. Wait for the previous row to be replaced.
+    const previous = await winter.elementHandle();
+    lab.concurrent = { delivery };
+    await poll(page, lab);
+    await previous.waitForElementState('hidden');
+    assert.equal(await winter.locator('.pb-rate').innerText(), '33.6 Mbps');
+    assert.equal(await winter.locator('.pb-coverage').innerText(), '≈ 4m 16s');
+    await metric(page, 'Delivery', latest, details);
+    await metric(page, 'Est. coverage', '≈ 4m 16s', details);
+  }
   assert.equal(await group.getAttribute('aria-expanded'), 'true');
   assert.equal(await page.evaluate(() => window.scrollY), position, 'expanded playback scroll after refresh');
   assert.ok(await toggle.evaluate(node => node === document.activeElement));
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
   assert.equal(await expanded.count(), 1);
-  await metric(page, 'Delivery', '16.0 Mbps', details);
   await page.keyboard.press('Space');
   assert.ok(await details.isHidden());
 
