@@ -54,8 +54,14 @@ are in engineering days. See the
    saturation, cancellation, release and the fixed label set. Adapted from
    [Tiramisu](https://github.com/MrRobotoGit/tiramisu/commit/da1fd4f68).
 
-5. **Establish a single-host capacity baseline.** [DESIGNED] 3–5 days.
-   Averages can hide a starving viewer. Extend the Linux
+5. **Establish a single-host capacity baseline.**
+   [IMPLEMENTED] The manual [four-viewer check](../tests/e2e/capacity.md)
+   runs five short baseline and outage pairs at 25 Mbps per viewer. During
+   D's two-second source interruption, each other viewer must complete at
+   least two verified reads. The runner reports per-viewer results and
+   compares healthy p95 latencies against the matching baseline.
+
+   [DESIGNED] The wider matrix and soak tests remain open. Extend the Linux
    [FUSE suite](../tests/e2e/run.sh) with synthetic private seeders. Sweep
    1, 2, 4, 8, 16 and 32 viewers at 8, 25 and 80 Mbps per viewer on shared
    and separate files. Mix cold and warm starts, scans, seeks near EOF,
@@ -65,14 +71,12 @@ are in engineering days. See the
    throughput. Repeat each short case at least five times. Run separate
    overload and 6–24 hour soak tests.
 
-   Start with four viewers at 25 Mbps each on healthy controlled sources.
    Aim for first-byte p95 below 250 ms warm and 3 s cold, and steady read
    p99 below 500 ms. During an unrelated outage, aim for less than a 20%
    rise in each healthy viewer's p95 read latency against the same load.
-   These targets are unmeasured. They establish no capacity or SLA. Compare
-   every byte and report first-byte and seek delays, stalls and throughput
-   per viewer. Require healthy viewers to keep progressing. Track peak RSS,
-   retained buffers and memory after each run. Require bounded memory under
+   These targets establish no capacity or SLA. Extend the short check's
+   byte comparisons and per-viewer measures across the matrix. Track peak
+   RSS, retained buffers and memory after each run. Require bounded memory under
    load, no growth across idle periods after repeated runs and cleanup of
    readers, fetches and helpers.
 
