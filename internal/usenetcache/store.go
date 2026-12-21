@@ -46,6 +46,7 @@ const (
 	loadJob jobKind = iota
 	saveJob
 	canSaveJob
+	quotaJob
 )
 
 type job struct {
@@ -54,6 +55,7 @@ type job struct {
 	key    [32]byte
 	record record
 	length int64
+	resize func(context.Context)
 	done   chan result
 }
 
@@ -119,6 +121,9 @@ func (s *Store) run() {
 				continue
 			}
 			switch req.kind {
+			case quotaJob:
+				req.resize(req.ctx)
+				req.done <- result{}
 			case saveJob:
 				req.done <- result{ok: s.disk.save(req.ctx, req.key, req.record)}
 			case canSaveJob:
@@ -189,6 +194,33 @@ func (s *Store) CanSave(ctx context.Context, key [32]byte, offset, length int64)
 	return s.request(ctx, req, readWait).ok && ctx.Err() == nil
 }
 
+// SetSharedQuota transfers capacity on the disk worker, serialized with saves.
+// Only reclaim may remove records, and only while playback stays idle. A
+// partial trim never releases quota until the full target has been reached.
+func (s *Store) SetSharedQuota(limit int64, reclaim bool, busy func() bool) bool {
+	if s == nil || s.disk == nil || limit <= 0 {
+		return false
+	}
+	var commit sync.Once
+	var applied bool
+	resize := func(ctx context.Context) {
+		if !s.disk.prepareQuota(ctx, limit, reclaim, busy) {
+			return
+		}
+		commit.Do(func() {
+			if ctx.Err() == nil {
+				s.disk.limit.Store(limit)
+				applied = true
+			}
+		})
+	}
+	s.request(context.Background(), job{kind: quotaJob, resize: resize}, saveWait)
+	// Seal a timed-out request or observe a racing commit. The controller
+	// must never lend these same bytes after a late expansion.
+	commit.Do(func() {})
+	return applied
+}
+
 // Close stops accepting jobs and waits briefly for the current I/O. If the
 // kernel is stalled, the worker retains the directory lock until I/O returns.
 func (s *Store) Close() error {
@@ -203,7 +235,7 @@ func (s *Store) Close() error {
 
 func (s *Store) Stats() Stats {
 	return Stats{
-		UsedBytes: s.used.Load(), LimitBytes: s.disk.limit,
+		UsedBytes: s.used.Load(), LimitBytes: s.disk.limit.Load(),
 		Hits: s.hits.Load(), Misses: s.misses.Load(), Writes: s.writes.Load(),
 		Refusals: s.refusals.Load(), Evictions: s.evictions.Load(), Corrupt: s.corrupt.Load(),
 	}

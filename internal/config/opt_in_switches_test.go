@@ -57,6 +57,7 @@ func TestConfigExampleCarriesTheOptInSwitchesOff(t *testing.T) {
 	for _, key := range []string{
 		"unconfirmed_readahead_clamp", "attribute_fills_to_reader", "redial_dropped_peer",
 		"engine_refill_v2", "engine_cold_boost", "tracker_tls_insecure", "scrape_on_failure",
+		"dynamic_cache_quota",
 		"hide_embedded_subtitles", "persist_subtitle_plans", "prepare_subtitle_plans_on_add", "subtitle_plan_maintenance", "pause_plex_subtitle_migration", "warm_catchup_evict_never_played",
 	} {
 		if !strings.Contains(string(raw), `"`+key+`": false`) {
@@ -106,11 +107,11 @@ func TestOptInSwitchesListsEverySwitchUnderItsJSONName(t *testing.T) {
 		UnconfirmedReadaheadClamp: true, AttributeFillsToReader: true, RedialDroppedPeer: true,
 		EngineRefillV2: true, EngineColdBoost: true, TrackerTLSInsecure: true, ScrapeOnFailure: true,
 		HideEmbeddedSubtitles: true, PersistSubtitlePlans: true, PrepareSubtitlePlansOnAdd: true, SubtitlePlanMaintenance: true, PausePlexSubtitleMigration: true,
-		WarmCatchupEvictNeverPlayed: true, UsenetWarmOnAdd: true,
+		WarmCatchupEvictNeverPlayed: true, UsenetWarmOnAdd: true, DynamicCacheQuota: true,
 	}
 	got := all.OptInSwitches()
-	if len(got) != 14 {
-		t.Fatalf("OptInSwitches has %d entries, want 14: %v", len(got), got)
+	if len(got) != 15 {
+		t.Fatalf("OptInSwitches has %d entries, want 15: %v", len(got), got)
 	}
 	b, err := json.Marshal(*all)
 	if err != nil {

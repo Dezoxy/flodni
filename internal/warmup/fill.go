@@ -246,6 +246,18 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		}
 		defer finish(false)
 	}
+	// A fill can spend minutes fetching admitted growth before it shows up
+	// in the ledger. Pin the quota against shrink through its last write.
+	if !req.RoomOnly && d.allocation != nil {
+		d.mu.Lock()
+		d.activeFills++
+		d.mu.Unlock()
+		defer func() {
+			d.mu.Lock()
+			d.activeFills--
+			d.mu.Unlock()
+		}()
+	}
 	if err := roomCheck(req.RoomOnly || catchup); err != nil {
 		return res, err
 	}
@@ -662,7 +674,7 @@ func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []b
 	if !ok {
 		return ch, 0, errors.New("warmup fill: cannot measure staged allocation")
 	}
-	available := quotaBytes() - d.TrackedBytes()
+	available := d.QuotaBytes() - d.TrackedBytes()
 	growth := newSize - d.ledger[path]
 	if growth > available {
 		estimate := fillBlockGrowth(off, off+int64(len(data)), spans)

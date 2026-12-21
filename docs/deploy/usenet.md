@@ -457,7 +457,7 @@ private directory outside the stub tree and state. One example is
 
 The Usenet quota counts allocated record blocks, including replacements
 while they are being written. The volume guard also accounts for other
-files and reserves. Neither cache can evict entries from the other.
+files and reserves. Each cache selects only its own eviction candidates.
 Flodni evicts the oldest written Usenet records first. Each new write
 must fit the quota and the 16,384-record limit. After a quota reduction
 the next write makes room. Restarting alone keeps committed data.
@@ -501,6 +501,35 @@ and the provider. Compare `used_bytes` with
 Refusals include canceled requests, busy queues and quota failures.
 Prometheus uses the `flodni_usenet_window_cache_` prefix for the four
 gauges and appends `_total` to counter names.
+
+### Dynamic cache quotas
+
+Set `dynamic_cache_quota` to true in the configuration file and restart.
+Both caches must open on the verified volume. Configure positive quotas
+with at least 2 GiB left over for working space. Otherwise Flodni keeps
+the fixed limits. The startup report shows the requested switch under
+`opt_in`. Check the daemon log to confirm activation.
+
+Every five seconds the controller checks whether either cache needs
+room. The threshold is 32 MiB or enough for one complete torrent head
+and aligned tail if that is larger. Each new loan moves up to 256 MiB
+and leaves the donor its own threshold plus 32 MiB. A torrent fill in
+progress can defer a transfer. Each cache enforces its own effective
+limit. Playback read-ahead and the 16,384-record cap stay unchanged.
+A burst can still trigger ordinary eviction before the next check.
+
+If a lender needs space back, the borrower can return unused capacity
+or trim its own windows when playback is idle. Torrent reclaim requires
+`warm_catchup_evict_never_played` and usable play history. Played,
+open and warming files stay protected during reclaim. Usenet returns
+the oldest eligible records first. Reclaim can be delayed or refused.
+A restart accounts for existing occupancy without a startup purge.
+
+Compare `flodni_warmup_cache_quota_bytes` and
+`flodni_usenet_window_cache_limit_bytes` with their starting values.
+Their sum can temporarily fall below the configured total during a
+transfer. To restore fixed quotas, disable the switch and restart.
+Check usage first. The next write may need to evict borrowed windows.
 
 ### Warm new imports
 

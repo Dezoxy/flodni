@@ -2448,7 +2448,10 @@ uses `usenet_cache_quota_mib` in MiB. It defaults to zero. Leave space
 for it **within** the volume budget. For example, on a dedicated volume
 with a 200 GiB allowance, set the torrent quota to 190 GiB and the
 Usenet quota to 8192 MiB. That leaves 2 GiB for the reserves above,
-filesystem overhead and working space. The two caches evict separately.
+filesystem overhead and working space. Quotas are fixed by default.
+Set `dynamic_cache_quota` to true and restart to let either cache
+[borrow unused space](docs/deploy/usenet.md#dynamic-cache-quotas).
+The sum of the two configured quotas still bounds the media budget.
 
 With the Usenet cache enabled, set `usenet_warm_on_add` to `true` and
 restart for [new-import warming](docs/deploy/usenet.md#warm-new-imports).
