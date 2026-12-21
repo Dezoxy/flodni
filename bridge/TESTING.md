@@ -48,6 +48,21 @@ python3 bridge/coverage_gate.py "$work/coverage.json"
 "$work/env/bin/coverage" html -d "$work/html"
 ```
 
+### Torrent mapping and simulated header reads
+
+Run `python3 -B -m unittest discover -s bridge/tests -p 'test_readiness*.py'`
+for the focused checks. The simulated reader receives a Core file index,
+expected size, offset zero and a byte limit of at most 4096. It receives
+no user path. Core assigns positive indices after sorting files. The
+zero-based positions in qBittorrent's file list are separate.
+
+The fixture can return bytes, report a different size or raise a timeout.
+This tests how Bridge interprets evidence. It does not impose a deadline
+on a blocked system call. The running observer never supplies a reader.
+A successful sample says nothing about the tail or the rest of the file.
+Real mount access, isolation from playback accounting and restart-safe
+completion holds remain future work.
+
 ## Application imports and mounted reads
 
 1. Follow the [application setup](integration/README.md) to cache the

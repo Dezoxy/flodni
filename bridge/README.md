@@ -120,6 +120,7 @@ example file or request log.
 | `LINK_ROOT`, `CLOUD_ROOT` | `/media/cloud-downloads` and `/cloud/virtual`. Set the same values in the importer's environment if you override them. |
 | `BRIDGE_PUBLIC_TRACKERS` | Empty. Optional newline-separated public UDP tracker URLs. |
 | `BRIDGE_CLIENT_HISTORY` | `0` by default. Set to `1` for [client history checks](#client-history-checks). Other values prevent server startup. |
+| `BRIDGE_TORRENT_READINESS` | `0` by default. Set to `observe` for [torrent mapping observations](#torrent-mapping-observations). Other values prevent server startup. |
 | `FLODNI_USENET_ENABLED` | Set to `1` to enable SAB file uploads. |
 | `FLODNI_USENET_CONNECTIONS` | When enabled, match the reader's connection count. |
 | `FLODNI_USENET_CATALOG_QUOTA_BYTES` | When enabled, match the reader's catalog limit in bytes. |
@@ -197,6 +198,35 @@ For HTTP 422, Bridge also shows a single recognized detail matching
 mismatched details leave the parent message unchanged.
 Only `article_missing` indicates a confirmed provider miss. A gap in
 the NZB declaration alone says nothing about provider availability.
+
+#### Torrent mapping observations
+
+With `BRIDGE_TORRENT_READINESS=observe`, Bridge logs one result after
+successfully staging a torrent job. A pack is one job. Bridge checks
+the original Core add response against the requested hash, media type,
+season and any requested single episode. It checks that file indices
+are unique and positive, sizes are positive and virtual names follow
+Core conventions. A combined episode counts once even when the staging
+link has an alias.
+
+- `mapped_unread` means the returned mapping passed these checks.
+  Bridge has no evidence that the files open or contain readable bytes.
+- `inconclusive_*` means Bridge could not validate the mapping. This
+  includes unsupported layouts, responses over 128 files and packs
+  containing specials outside the requested season. These limits
+  apply only to observation.
+
+For packs, Bridge checks only the files Core returned. It cannot detect
+an omitted episode from a season request alone or independently verify
+the reported indices and sizes against the mount.
+
+Bridge makes no extra requests and opens no media. The result cannot
+delay publication, undo a Core stub change, confirm an import or predict
+playback. A staged job still reports `stoppedUP` with progress 1 even
+when a file is unreadable. There is no enforcement or readiness retry.
+To disable observations, unset the variable and restart after draining
+filings. The journal format is unchanged. An interrupted `metaDL` job
+still becomes an error on restart.
 
 #### Radarr movie title warnings
 
