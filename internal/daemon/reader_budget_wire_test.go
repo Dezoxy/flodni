@@ -131,8 +131,8 @@ func TestPrefetchSitesAskThePredicate(t *testing.T) {
 			h.hasSlot.Store(false)
 
 			readBytes(t, h, 256*1024, wireOff)
-			waitUntil(t, "prefetches to end", flightFree(h.path, wireOff))
-			time.Sleep(100 * time.Millisecond)
+			waitUntil(t, "warm landing to end", flightFree(h.path, wireOff))
+			waitUntil(t, "prediction to end", flightFree(h.path, wireOff+4*mb))
 			if n := len(fe.blockCalls()); (n > 0) != (c.wantBlocks > 0) {
 				t.Errorf("FetchBlock calls = %d, want %d fetches", n, c.wantBlocks)
 			}

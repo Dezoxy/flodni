@@ -51,6 +51,16 @@ func (rl *RateLimiter) Acquire(ctx context.Context) error {
 	}
 }
 
+// TryAcquire takes a token from the same bucket as Acquire without waiting.
+func (rl *RateLimiter) TryAcquire() bool {
+	select {
+	case <-rl.sem:
+		return true
+	default:
+		return false
+	}
+}
+
 // resetLoop runs in background and resets token bucket every interval
 // This ensures rate limit applies per-interval rather than globally
 func (rl *RateLimiter) resetLoop() {

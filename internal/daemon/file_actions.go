@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"math"
 
 	"flodni/internal/apiauth"
 	"flodni/internal/library"
@@ -18,6 +19,7 @@ func newFileActionHooks(probe func(context.Context, library.Item) library.ProbeR
 		},
 		Invalidate: func(path string) {
 			// A repaired stub retains its path and registry membership.
+			raCache.Drop(path, 0, math.MaxInt64)
 			if metaCache != nil {
 				metaCache.Delete(path)
 			}

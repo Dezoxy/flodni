@@ -2355,6 +2355,28 @@ file opened last.
   always did.
 - **One stream** behaves as before: what the player has passed goes first, what
   is ahead stays.
+- **Gaps behind the pump.** During confirmed or inferred torrent playback,
+  the pump checks the unread part of the current chunk and the next two
+  chunks up to twice a second. It needs a recently streaming primary
+  handle and a live piece map. When RAM and verified pieces both miss,
+  the pump can fetch the first affected chunk before continuing forward,
+  even while its lead limit would otherwise keep it parked. The forward
+  cursor stays in place. The gap check skips cold files, SSD windows,
+  refused reads and chunks beyond the stream's must-serve margin or lead.
+- **Repair limits.** The pump tries each target once per player chunk.
+  It allows one second when less than a quarter chunk remains before the
+  gap and four seconds otherwise. A primary handoff, seek, release or
+  request reaching the gap cancels the repair. Demand reads proceed
+  independently. Playback predictions check the entire next chunk,
+  including for resolved cold files with playback evidence. With
+  `pump_on_open` off, an ordinary unconfirmed reader without a pump can
+  still predict an absent next chunk after a streaming miss in the final
+  quarter of a chunk. A cache hit or a partial next chunk skips this
+  prediction. Each handle remembers its last four predictive targets and
+  skips retries of those targets for two seconds. Both paths skip busy
+  slots and discard incomplete, invalidated or superseded fills.
+  [Synthetic tests](internal/daemon/pump_gap_test.go) cover these limits.
+  A pump cursor far ahead still does not guarantee contiguous coverage.
 - **A piece that fails its hash.** With `ResponsiveMode` on (the default), reads
   hand out bytes before their piece is checked, so the cache can hold bytes that
   turn out bad. When a piece that held data fails its hash, its chunks are
