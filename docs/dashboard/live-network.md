@@ -22,8 +22,9 @@ idle. The Usenet rate appears only when the diagram includes that branch.
 - **RAM cache** and **Warmup disk** show torrent bytes delivered through
   read-ahead and warmup windows. Select RAM for occupancy, budget and
   entry count. **Engine fetch** can include data cached by the engine.
-- **FUSE** shows the combined rate of successful replies. The row below
-  the graph separates torrent and Usenet delivery. Scans and rereads count.
+- **FUSE** shows the combined rate of successful replies. The breakdown
+  includes Usenet delivery. The torrent total appears below the stage
+  details. Scans and rereads count.
   No rate is inferred from memory use, open sessions or download speed.
 - **NNTP** shows connected sockets, including idle connections. **Active
   transfers** counts outstanding article requests, including connection
@@ -34,10 +35,17 @@ idle. The Usenet rate appears only when the diagram includes that branch.
   confirmed torrent sessions when enabled. Shared or missing labels
   prevent a device count.
 
-Blue lines represent positive measurements. Five speed bands indicate
-increasing rates. A solid grey line means zero. Dashed lines represent
-logical connections without a measured rate, including paths into the
-caches. A dash in a value means unavailable.
+Blue lines represent positive measurements. Each starts with a minimum
+visible width. Extra width shows the route's share of its group. The two
+downloads share one scale. Routes answering reads use total FUSE delivery
+as their scale. Compare numeric rates across groups. The five animation
+speeds indicate rate bands.
+
+The delivery breakdown shows each source's rate and share of the total.
+Percentages can differ from 100% because of rounding or unattributed
+bytes. With zero total delivery there is no percentage. A solid grey
+line means zero. A dashed line indicates a logical connection. A dotted
+line or a dash in a value means the rate is unavailable.
 
 Select a stage with a pointer or focus it with Tab and press Enter or
 Space. Its details expand below the diagram. Use the details heading

@@ -388,6 +388,39 @@ async function poll(page, lab) {
   lab.expect(['core']);
 }
 
+function networkWidths(page) {
+  return page.locator('[data-route]').evaluateAll(routes => Object.fromEntries(routes.map(route => {
+    const track = route.querySelector('.net-track');
+    return [route.dataset.route, parseFloat(getComputedStyle(track).strokeWidth)];
+  })));
+}
+
+async function networkSources(page) {
+  const sources = page.locator('.net-contributions');
+  assert.deepEqual(await sources.locator('dt').allTextContents(),
+    ['RAM cache', 'Warmup disk', 'Engine fetch', 'Usenet delivery']);
+  assert.deepEqual(await sources.locator('.net-rate').allTextContents(),
+    ['16.0 Mbps', '8.0 Mbps', '0 bps', '8.0 Mbps']);
+  assert.deepEqual(await sources.locator('.net-share').allTextContents(), ['50%', '25%', '0%', '25%']);
+  // Downloads split 12:6. Delivery sources split 16:8:0:8 out of 32 Mbps.
+  const widths = await networkWidths(page);
+  assert.ok(widths.delivery > widths.torrent && widths.torrent > widths.ram && widths.ram > widths.usenet);
+  assert.ok(widths.usenet > widths.disk && widths.disk > widths.fetch);
+  assert.equal(widths.disk, widths.usenetDelivery);
+  const labels = page.locator('.net-route-label:visible');
+  assert.deepEqual(await labels.allTextContents(), ['Engine fetch · 0 bps', 'Usenet delivery · 8.0 Mbps']);
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.equal(await labels.count(), 0);
+    assert.equal(await sources.locator('dt:visible').count(), 4);
+    assert.equal(await sources.locator('.net-rate:visible').count(), 4);
+    assert.equal(await sources.locator('.net-share:visible').count(), 4);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      'mobile network sources overflow at ' + width);
+  }
+  await page.setViewportSize({ width: 1440, height: 940 });
+}
+
 async function telemetry(page, lab) {
   const values = selector => page.locator(selector).allTextContents();
   async function navigate(id) {
@@ -481,6 +514,7 @@ async function telemetry(page, lab) {
   assert.equal(await page.locator('.net-usenet .net-value').innerText(), '6.0 Mbps');
   assert.equal(await page.locator('.net-fuse .net-value').innerText(), '32.0 Mbps');
   await metric(page, 'Active transfers', '2');
+  await networkSources(page);
   await page.locator('.net-readers').click();
   assert.ok(await page.locator('#net-details[open]').isVisible());
   assert.match(await page.locator('#net-details').innerText(), /Living room TV/);
@@ -493,6 +527,19 @@ async function telemetry(page, lab) {
     assert.equal(await page.locator('[data-route="' + key + '"]').getAttribute('data-speed'), '0');
   }
   assert.match(await page.locator('[data-route="delivery"]').getAttribute('data-speed'), /^[1-5]$/);
+  lab.telemetry = { active: false, delivering: false, age: 5000 };
+  await poll(page, lab);
+  await page.locator('.net-fuse .net-value').filter({ hasText: /^0 bps$/ }).waitFor();
+  assert.deepEqual(await values('.net-contributions .net-rate'), Array(4).fill('0 bps'));
+  assert.deepEqual(await values('.net-contributions .net-share'), Array(4).fill('—'));
+  assert.equal(await page.locator('[data-route][data-speed="0"]').count(), 7);
+  assert.equal(new Set(Object.values(await networkWidths(page))).size, 1);
+  assert.match(await page.locator('.net-route-label[data-source=usenetDelivery]').innerText(), /0 bps/);
+  await page.clock.runFor(1001);
+  assert.equal(await page.locator('.net-freshness').innerText(), 'Traffic stale');
+  assert.deepEqual(await values('.net-contributions .net-rate'), Array(4).fill('—'));
+  assert.deepEqual(await values('.net-contributions .net-share'), Array(4).fill('—'));
+  assert.equal(await page.locator('[data-route][data-speed="unknown"]').count(), 7);
   assert.ok(lab.safe(await page.content()), 'private DOM marker');
 }
 
