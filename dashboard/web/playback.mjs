@@ -26,7 +26,7 @@ const messages = {
 };
 
 function message(state, total = null) {
-  return { state, total, confirmed: null, unconfirmed: null, rows: [] };
+  return { state, total, confirmed: null, unconfirmed: null, playing: null, paused: null, attention: null, rows: [] };
 }
 
 // Both views validate independently to keep each route's asset requests local.
@@ -118,19 +118,47 @@ export function playback(core, elapsedMs = 0) {
     addPlex(row, session.plex);
     addDelivery(row, session.activity, elapsedMs);
     addStalls(row, session.recent_stalls);
+    if (row.failed_reads) row.warning = 'Failed read';
+    else if (row.recent_stalls?.[0].age_ms <= 30000) row.warning = 'Slow read';
     rows.push(row);
   }
   const confirmed = rows.filter(row => row.confirmed).length;
   return {
     state: total ? 'ready' : 'empty', rows, total, confirmed, unconfirmed: rows.length - confirmed,
+    playing: rows.filter(row => row.plex?.state === 'playing').length,
+    paused: rows.filter(row => row.plex?.state === 'paused').length,
+    attention: rows.filter(row => row.warning).length,
+    unconfirmedAttention: rows.filter(row => !row.confirmed && row.warning).length,
     partial: total > rows.length, age, fresh,
     expiresInMs: fresh ? (46 - sampleAge) * 1000 - elapsedMs : 0,
   };
 }
 
-export function visibleRows(data, filter) {
-  if (filter === 'all') return data.rows;
-  return data.rows.filter(row => row.confirmed === (filter === 'confirmed'));
+export function visibleRows(data, filter, unconfirmedOpen = false) {
+  return data.rows.filter(row => {
+    if (filter === 'all') return row.confirmed || unconfirmedOpen;
+    if (filter === 'attention') return row.warning;
+    return row.confirmed === (filter === 'confirmed');
+  }).sort((a, b) => b.confirmed - a.confirmed);
+}
+
+const playerLabel = row => row.plex?.player_label ?? row.player_label;
+const displayKey = row => JSON.stringify([row.title, row.source, playerLabel(row), row.size_bytes]);
+
+// Keep only the current sample. Indistinguishable rows share one disclosure
+// and a change in group size resets it. Neither position nor rates identify a file.
+export function detailGroups(rows, previous = new Map()) {
+  const groups = new Map();
+  for (const row of rows) {
+    const key = displayKey(row);
+    if (!groups.has(key)) groups.set(key, { count: 0, expanded: false });
+    groups.get(key).count++;
+  }
+  for (const [key, group] of groups) {
+    const old = previous.get(key);
+    if (old?.count === group.count) group.expanded = old.expanded;
+  }
+  return groups;
 }
 
 // Independent coordinates, never a range of downloaded or watched bytes.
@@ -256,32 +284,17 @@ function clock(ms) {
   return Math.floor(seconds / 3600) + ':' + two(Math.floor(seconds / 60) % 60) + ':' + two(seconds % 60);
 }
 
-function plexProgress(plex) {
-  const box = el('div', 'pb-plex');
-  const line = el('div', 'pb-line');
-  const state = { playing: ' · Playing', paused: ' · Paused' }[plex.state] ?? '';
-  const details = [
-    plex.client === 'unknown' ? null : plex.client,
-    { directplay: 'Direct Play', copy: 'Stream copy', transcode: 'Transcode' }[plex.decision],
-    ...[plex.resolution, plex.video_codec, plex.audio_codec].filter(value => value !== 'unknown').map(value => value.toUpperCase()),
-  ];
-  line.append(el('strong', '', 'Plex' + state), el('span', 'muted', details.filter(Boolean).join(' · ')),
-    el('span', 'pb-clock', clock(plex.position_ms) + ' / ' + clock(plex.duration_ms)));
-  box.append(line);
-  if (plex.position_ms !== null && plex.duration_ms !== null) {
-    box.append(track('pb-progress', [['playing', plex.position_ms]], plex.duration_ms));
-  }
-  return box;
+const decisions = { directplay: 'Direct Play', copy: 'Stream copy', transcode: 'Transcode' };
+
+function estimate(coverage) {
+  return coverage === null ? '—' : !coverage ? '< 1 s' : '≈ ' + duration(coverage, true);
 }
 
 function delivery(activity) {
   const box = el('div', 'pb-delivery');
   const facts = el('dl', 'pb-rates');
-  const coverage = activity.buffer_seconds;
-  const estimate = coverage === null ? '—' : !coverage ? '< 1 s' :
-    '≈ ' + duration(coverage, true);
   facts.append(metric('Delivery', rate(activity.delivery_bps)), metric('Recent average', rate(activity.average_bps)),
-    metric('Est. coverage', estimate));
+    metric('Est. coverage', estimate(activity.buffer_seconds)));
   box.append(facts);
   if (activity.ram_bytes !== null) {
     const split = el('div', 'pb-split');
@@ -360,22 +373,14 @@ function ruler(row) {
   return box;
 }
 
-function sessionCard(row, timers) {
-  const card = el('article', 'pb-session');
-  const header = el('header', 'pb-identity');
-  const badge = el('span', 'pb-glyph');
-  const icon = svg('svg', {viewBox:'0 0 24 24', 'aria-hidden':'true'});
-  icon.append(svg('path', {d: row.confirmed ? 'M6 4v16l13-8z' : 'M2 4h20v13H2zM12 17v4M7 21h10'}));
-  badge.append(icon);
-  const info = el('div', 'pb-name');
-  const source = {torrent:'Torrent', usenet:'Usenet', unknown:'Source unknown'}[row.source];
-  info.append(el('h3', '', row.title), el('p', 'muted',
-    source + ' · ' + formatBytes(row.size_bytes) + ' · Open ' + duration(row.session_age_seconds)));
-  const player = row.plex?.player_label ?? row.player_label;
-  if (player) info.append(el('p', 'pb-player', 'Player · ' + player));
-  const state = el('span', 'pb-status', row.confirmed ? 'Confirmed' : 'Unconfirmed');
-  if (row.confirmed) state.classList.add('pb-confirmed');
-  header.append(badge, info, state);
+function diagnostics(row) {
+  const card = el('div', 'pb-diagnostics');
+  const file = el('p', 'muted', formatBytes(row.size_bytes) + ' · Open ' + duration(row.session_age_seconds));
+  if (row.plex) {
+    const codecs = [row.plex.video_codec, row.plex.audio_codec].filter(value => value !== 'unknown');
+    if (codecs.length) file.append(' · ', el('span', 'pb-codecs', codecs.join(' · ').toUpperCase()));
+  }
+  card.append(file);
   const stats = el('dl', 'pb-stats');
   stats.append(
     metric('First byte', time(row.first_byte_ms)), metric('Served', formatBytes(row.bytes_served)),
@@ -383,15 +388,8 @@ function sessionCard(row, timers) {
     metric('Stalls', number(row.stalls)), metric('After seek', number(row.stalls_after_seek)),
     metric('Longest stall', time(row.max_stall_ms)),
   );
-  card.append(header);
-  if (row.plex) card.append(plexProgress(row.plex));
   card.append(ruler(row));
-  const remaining = row.activityUntil - Date.now();
-  if (remaining > 0) {
-    const panel = delivery(row.activity);
-    card.append(panel);
-    timers.push(setTimeout(() => panel.remove(), remaining));
-  }
+  if (row.activityUntil > Date.now()) card.append(delivery(row.activity));
   card.append(stats);
   if (row.recent_stalls) card.append(recentStalls(row.recent_stalls));
   if (row.source === 'torrent') {
@@ -399,6 +397,79 @@ function sessionCard(row, timers) {
       ' · Peers ' + number(row.peers) + ' · Seeders ' + number(row.seeders)));
   }
   return card;
+}
+
+const columns = ['Title', 'Player / client', 'State', 'Plex time', 'Source / stream', 'Delivery', 'Est. coverage', 'Details'];
+
+function session(row, group, timers, toggleGroup) {
+  const body = el('tbody', 'pb-session' + (row.confirmed ? ' pb-confirmed' : ' pb-unconfirmed'));
+  const line = el('tr', 'pb-compact');
+  const name = el('th', 'pb-name');
+  name.scope = 'row';
+  name.append(el('h3', '', row.title));
+  const { plex } = row;
+  const device = el('td', 'pb-device');
+  const player = playerLabel(row);
+  if (player) device.append(el('span', 'pb-player', player));
+  if (plex && plex.client !== 'unknown') device.append(el('span', 'pb-client', plex.client));
+  if (!device.childElementCount) device.textContent = '—';
+
+  const state = el('td', 'pb-status');
+  const label = { playing: 'Playing', paused: 'Paused' }[plex?.state] ?? (row.confirmed ? 'Confirmed' : 'Unconfirmed');
+  state.append(el('span', 'pb-state pb-' + label.toLowerCase(), label));
+  if (row.warning) state.append(el('span', 'pb-warning', row.warning));
+  const progress = el('td', 'pb-position');
+  if (plex && (plex.position_ms !== null || plex.duration_ms !== null)) {
+    progress.append(el('span', 'pb-time', clock(plex.position_ms) + ' / ' + clock(plex.duration_ms)));
+    if (plex.position_ms !== null && plex.duration_ms !== null) {
+      progress.append(track('pb-timeline', [['playing', plex.position_ms]], plex.duration_ms));
+    }
+  } else progress.textContent = '—';
+
+  const format = el('td', 'pb-format');
+  const source = { torrent: 'Torrent', usenet: 'Usenet', unknown: 'Source unknown' }[row.source];
+  format.append(el('span', 'pb-source', source));
+  const stream = [plex && plex.resolution !== 'unknown' && plex.resolution.toUpperCase(),
+    decisions[plex?.decision]].filter(Boolean).join(' · ');
+  if (stream) format.append(el('span', 'pb-stream', stream));
+
+  const speed = el('td', 'pb-rate', '—');
+  const coverage = el('td', 'pb-coverage', '—');
+  const control = el('td', 'pb-control');
+  const toggle = el('button', 'pb-toggle');
+  toggle.type = 'button';
+  const description = group.count > 1 ? 'Details for ' + group.count + ' matching files' : 'Details';
+  toggle.setAttribute('aria-label', [description, row.title, player].filter(Boolean).join(' · '));
+  toggle.title = description;
+  const arrow = svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
+  arrow.append(svg('path', { d: 'M6 9l6 6 6-6' }));
+  toggle.append(arrow);
+  toggle.onclick = () => toggleGroup(group);
+  control.append(toggle);
+  line.append(name, device, state, progress, format, speed, coverage, control);
+  const details = el('tr', 'pb-details');
+  const cell = el('td');
+  cell.colSpan = columns.length;
+  details.append(cell);
+  body.append(line, details);
+
+  const remaining = row.activityUntil - Date.now();
+  if (remaining > 0) {
+    speed.textContent = rate(row.activity.delivery_bps);
+    coverage.textContent = estimate(row.activity.buffer_seconds);
+    timers.push(setTimeout(() => {
+      speed.textContent = coverage.textContent = '—';
+      cell.querySelector('.pb-delivery')?.remove();
+    }, remaining));
+  }
+  function update() {
+    toggle.setAttribute('aria-expanded', group.expanded);
+    details.hidden = !group.expanded;
+    if (group.expanded && !cell.firstChild) cell.append(diagnostics(row));
+  }
+  update();
+  group.controls.push({ toggle, update });
+  return body;
 }
 
 function render(container, { signal }) {
@@ -412,15 +483,39 @@ function render(container, { signal }) {
 
   const list = el('section', 'panel pb-list');
   const toolbar = el('header', 'panel-head');
+  const groups = el('div', 'pb-groups');
   const filters = el('div', 'pb-filters');
   filters.setAttribute('role', 'group');
   filters.setAttribute('aria-label', 'Filter sessions');
-  toolbar.append(el('h2', '', 'Open files'), filters);
-  const cards = el('div');
-  list.append(toolbar, cards);
+  const all = el('button', 'pb-all', 'Show all details');
+  all.type = 'button';
+  toolbar.append(groups, filters, all);
+  const table = el('table', 'pb-table');
+  table.setAttribute('aria-label', 'Open files');
+  const head = el('thead');
+  const headings = el('tr');
+  for (const label of columns) {
+    const th = el('th', '', label);
+    th.scope = 'col';
+    headings.append(th);
+  }
+  head.append(headings);
+  const unconfirmed = el('tbody', 'pb-unconfirmed-group');
+  const groupRow = el('tr');
+  const groupCell = el('td');
+  groupCell.colSpan = columns.length;
+  const groupToggle = el('button', 'pb-unconfirmed-toggle');
+  groupToggle.type = 'button';
+  groupCell.append(groupToggle);
+  groupRow.append(groupCell);
+  unconfirmed.append(groupRow);
+  const empty = el('p', 'pb-empty', 'No matching sessions in this sample.');
+  list.append(toolbar, table, empty);
   const key = el('details', 'panel pb-key');
   key.append(el('summary', '', 'How to read these measurements'),
     el('p', '', 'One torrent session may represent several open handles. Each Usenet handle has its own row when supported by Core. Scans can open files too. Confirmation means Core matched playback.'),
+    el('p', '', 'Playing and Paused count only reported Plex states. Attention counts files with a failed read this session or a slow read within 30 seconds of the sample. Neither proves playback is buffering.'),
+    el('p', '', 'Files with the same displayed title, source, player and size expand together.'),
     el('p', '', 'Dots mark byte positions within the file. The pump follows the player offset. The frontier ends the consecutive verified pieces after the last read. Available ahead also includes RAM. Both checks look up to 1 GiB ahead.'),
     el('p', '', 'Plex time comes from matched playback. The file ruler shows the last read, then verified pieces and any additional availability. Gray marks unknown coverage.'),
     el('p', '', 'Delivery measures successful file reads. Estimated coverage uses the recent average, up to 30 seconds. RAM, disk and fetch are cumulative delivery paths. Fetch can include engine cache hits. Recent stalls are slow reads at refresh, including those after a seek.'),
@@ -435,16 +530,73 @@ function render(container, { signal }) {
   signal.addEventListener('abort', clearDeliveryTimers, { once: true });
   let data;
   let filter = 'all';
+  let unconfirmedOpen = false;
+  const hasGroup = () => filter === 'all' && data.unconfirmed > 0;
+  groupToggle.onclick = () => {
+    unconfirmedOpen = !unconfirmedOpen;
+    showRows();
+  };
+  let disclosures = new Map();
+  let allExpanded = false;
+  function updateAll() {
+    const visible = [...disclosures.values()].filter(group => group.controls.length);
+    all.disabled = !visible.length && !hasGroup();
+    allExpanded = (!hasGroup() || unconfirmedOpen) && visible.length > 0 && visible.every(group => group.expanded);
+    all.textContent = allExpanded ? 'Hide all details' : 'Show all details';
+  }
+  function setExpanded(group, expanded) {
+    group.expanded = expanded;
+    for (const control of group.controls) control.update();
+  }
+  function toggleGroup(group) {
+    setExpanded(group, !group.expanded);
+    updateAll();
+  }
+  all.onclick = () => {
+    const expand = !allExpanded;
+    if (hasGroup() && !unconfirmedOpen) {
+      unconfirmedOpen = true;
+      showRows();
+    }
+    for (const group of disclosures.values()) {
+      if (group.controls.length) setExpanded(group, expand);
+    }
+    updateAll();
+  };
   function showRows() {
     for (const button of filters.children) {
       button.setAttribute('aria-pressed', button.value === filter);
     }
-    const rows = visibleRows(data, filter);
+    const rows = visibleRows(data, filter, unconfirmedOpen);
     clearDeliveryTimers();
-    cards.replaceChildren(...rows.map(row => sessionCard(row, timers)));
-    if (!rows.length) cards.append(el('p', 'pb-empty', 'No matching sessions in this sample.'));
+    const previous = disclosures;
+    disclosures = detailGroups(data.rows, previous);
+    for (const group of disclosures.values()) group.controls = [];
+    const bodies = rows.map(row => session(row, disclosures.get(displayKey(row)), timers, toggleGroup));
+    if (hasGroup()) {
+      groupToggle.setAttribute('aria-expanded', unconfirmedOpen);
+      groupToggle.textContent = 'Unconfirmed · ' + number(data.unconfirmed);
+      const warnings = data.unconfirmedAttention;
+      if (warnings) groupToggle.append(el('span', 'pb-warning', number(warnings) +
+        (warnings === 1 ? ' read warning' : ' read warnings')));
+      bodies.splice(data.confirmed, 0, unconfirmed);
+    }
+    // Duplicate buttons operate on the whole group. Only the keyboard cursor
+    // has an ordinal, and only while the same number of controls is visible.
+    let focus = hasGroup() && document.activeElement === groupToggle ? groupToggle : null;
+    for (const [key, group] of disclosures) {
+      const old = previous.get(key);
+      if (old?.count !== group.count || old.controls.length !== group.controls.length) continue;
+      const index = old.controls.findIndex(control => control.toggle === document.activeElement);
+      if (index >= 0) focus = group.controls[index].toggle;
+    }
+    table.replaceChildren(head, ...bodies);
+    table.hidden = !bodies.length;
+    empty.hidden = !!bodies.length;
+    updateAll();
+    focus?.focus({ preventScroll: true });
   }
-  for (const label of ['All', 'Confirmed', 'Unconfirmed']) {
+  for (const label of ['All', 'Confirmed', 'Unconfirmed', 'Attention']) {
     const button = el('button', '', label);
     button.type = 'button';
     button.value = label.toLowerCase();
@@ -459,16 +611,20 @@ function render(container, { signal }) {
     data = next;
     counts.hidden = data.total === null;
     counts.replaceChildren(metric('Open sessions', number(data.total)),
-      metric('Confirmed in sample', number(data.confirmed)), metric('Unconfirmed in sample', number(data.unconfirmed)));
+      metric('Playing', number(data.playing)), metric('Paused', number(data.paused)),
+      metric('Attention', number(data.attention), data.attention ? 'pb-alert' : ''));
+    groups.replaceChildren(el('span', 'pb-group', 'Confirmed · ' + number(data.confirmed)),
+      el('span', 'pb-group', 'Unconfirmed · ' + number(data.unconfirmed)));
     list.hidden = data.state !== 'ready';
     note.textContent = messages[data.state] || (data.partial ?
       'Core returned ' + data.rows.length + ' of ' + data.total + ' open sessions. The selection can change on refresh.' :
-      'Scans can open files too. Confirmed sessions have a matching playback event.');
+      'Playing and paused are Plex reports. Scans can also open files.');
     status.textContent = data.state === 'ready' ? (data.fresh ? 'Swarm age at refresh · ' + data.age + ' s' :
       data.age === null ? 'Swarm unavailable' : 'Swarm stale') : '';
     if (list.hidden) {
       clearDeliveryTimers();
-      cards.replaceChildren();
+      disclosures.clear();
+      table.replaceChildren();
     } else showRows();
     return messages[data.state] || 'Playback refreshed. ' + data.total + ' open sessions. ' +
       data.confirmed + ' confirmed in this sample.';

@@ -8,23 +8,50 @@ No media reads, device lookups or provider requests are needed.
 
 ## Reading the sample
 
-**Open sessions** counts registry entries, including media scans. Multiple
-handles can share a torrent session. Core marks torrent playback confirmed
-when it receives a matching play event. By default each open Usenet
-handle has its own unconfirmed row with a hidden title. With optional
-[Plex sessions](playback-api.md#optional-plex-sessions), a fresh match
-can confirm either source on this screen and supply a screened title
-when the original is hidden. An unconfirmed session can still be playing.
-The API does not provide a distinct viewer or device count.
+**Open sessions** counts all open registry entries, including media scans.
+Multiple handles can share a torrent session. Each open Usenet handle
+counts separately. The API does not count distinct viewers or devices.
 
-Core returns up to 64 rows. Confirmed and unconfirmed counts apply to
-those rows. The sample can change between checks. Filtering changes the
-list without changing the counts or making another request. Older Core
-versions may return only the total. If authentication is off, Core hides
-individual sessions. In either case the two confirmation counts stay
-unknown.
+Core returns up to 64 rows. The other summary counts cover only those
+rows, which can change between checks. Older Core versions may return
+only the total. If authentication is off, Core hides individual sessions.
+In either case, the other counts stay unknown.
+
+- **Playing** and **Paused** count only states reported by matched
+  [Plex sessions](playback-api.md#optional-plex-sessions). A confirmed
+  session can have no known Plex state.
+- **Attention** counts each sampled session once if any read has failed
+  since it opened or the sample shows a slow read at most 30 seconds old.
+  The 30-second limit applies only to slow reads. Neither signal proves
+  that the player is buffering.
+
+## Comparing sessions
+
+The desktop table alternates row colors. Each mobile card has its own
+border. In **All**, confirmed sessions appear first. Unconfirmed sessions
+start in a collapsed group showing the session count and how many have
+read warnings. Expand the group to see those files. Dashboard keeps the
+group open across refreshes and filter changes while you stay on Playback.
+
+Core confirms torrent playback when it receives a matching play event.
+By default, Usenet rows are unconfirmed and their titles are hidden.
+A fresh Plex match can confirm either source on this screen and supply a
+screened title when the original is hidden. An unconfirmed session can
+still be playing.
+
+Choose **All**, **Confirmed**, **Unconfirmed** or **Attention** to filter
+the list. The summary stays the same and filtering makes no extra request.
+**Unconfirmed** and **Attention** show matches directly even when the
+group is collapsed. **Attention** can include both kinds of session.
 
 ## Reading each file
+
+Expand a row or card to inspect its diagnostics. Choose **Show all details**
+to compare them. In **All**, this also opens the unconfirmed group.
+Rows with the same displayed title, source, player label
+and file size expand together. On refresh, their details stay open only
+if the number of matching rows stays the same. These fields cannot
+uniquely identify a session.
 
 - **Player** displays a screened player label when Core supplies one for
   confirmed playback. A matched Plex label takes precedence over an older

@@ -12,11 +12,14 @@ refresh. Changing selections uses the same snapshot.
   Daily counters cannot give a rolling 24-hour total.
 - Choose **Jobs**, **Stages** or **Rows** and select an event above the
   chart. Select a Sonarr or Radarr source to isolate its torrent or Usenet
-  activity. **All sources** restores the combined chart. The breakdown
-  keeps each source visible for comparison.
+  activity. **All sources** restores the combined chart. **By source**
+  keeps the totals for all four sources visible for comparison.
 - Each bar represents one UTC day. The lighter final bar marks today.
   Expand **Daily values** for exact dates and counts. A dash means no
   observations recorded. Restarts and disabled checks can leave gaps.
+- Expand **Breakdown** below the chart and source totals to compare every
+  event in the selected group across sources. The table highlights the
+  chart's event and source and follows changes to the UTC window.
 
 ## Reading the counters
 

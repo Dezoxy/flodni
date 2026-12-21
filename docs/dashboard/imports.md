@@ -9,11 +9,24 @@ snapshot under **Library**.
 ## Reading the snapshot
 
 Opening Imports or using **Refresh view** requests `GET /api/bridge` once.
-The view lists all returned jobs in Bridge order. If Bridge returns 200
-of 231 jobs, the heading reports exactly that. Search and filters apply
-only to those 200 rows. Combine a literal title search with application,
-protocol, Bridge stage and client outcome. **Reset** clears all filters.
-Refreshing also clears them. Filtering sends no requests.
+If Bridge returns 200 of 231 jobs, the heading reports exactly that.
+Search, quick filter counts and filters cover only the 200 loaded jobs.
+
+**All** lists jobs in the following order. Within each group, jobs keep
+their Bridge order. Choose a quick filter to isolate one group.
+
+1. **Failed or mixed** includes Bridge failures and staged jobs where the
+   client reports a failed or mixed result.
+2. **On hold** lists jobs paused by Bridge.
+3. **In progress** lists jobs Bridge is preparing.
+4. **Unresolved** includes unknown stages and staged jobs with a partial,
+   unconfirmed or unavailable client result.
+5. **Imported** requires confirmation from client history.
+
+Combine any quick filter with a literal title search, application,
+protocol, Bridge stage and client outcome. Quick filter counts stay
+fixed as you narrow the list. **Reset** or **Refresh view** clears all
+filters. Filtering sends no requests.
 
 - **In progress** means Bridge is preparing the release. Import is pending.
 - **Staged** means Bridge prepared links. **Imported** requires matching

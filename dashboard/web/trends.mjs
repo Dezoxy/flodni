@@ -25,6 +25,7 @@ const sources = {
   'sonarr-torrent': 'Sonarr · Torrent', 'sonarr-usenet': 'Sonarr · Usenet',
   'radarr-torrent': 'Radarr · Torrent', 'radarr-usenet': 'Radarr · Usenet',
 };
+const columns = { all: 'All sources', ...sources };
 const events = new Set(Object.values(groups).flatMap(group => Object.keys(group)));
 const dayMS = 86400000;
 const invalid = () => ({ error: 'Invalid Bridge history. Check the Dashboard version.' });
@@ -82,6 +83,10 @@ export function series(data, span, metric, source = 'all') {
     return { day, count };
   });
   return { total, days };
+}
+
+export function sourceTotals(data, span, metric) {
+  return Object.fromEntries(Object.keys(columns).map(key => [key, series(data, span, metric, key).total]));
 }
 
 export async function readHistory(signal, request = fetch) {
@@ -159,9 +164,8 @@ function chart(container, days) {
   container.replaceChildren(graph, details);
 }
 
-function breakdown(container, totals, group, source, metric) {
+function breakdown(container, data, span, group, source, metric) {
   const table = el('table', 'tr-table');
-  const columns = { all: 'All sources', ...sources };
   table.setAttribute('aria-label', group + ' by source');
   const head = table.createTHead().insertRow();
   head.append(el('th', '', 'Recorded event'));
@@ -172,6 +176,7 @@ function breakdown(container, totals, group, source, metric) {
   }
   const rows = table.createTBody();
   for (const [event, title] of Object.entries(groups[group])) {
+    const totals = sourceTotals(data, span, event);
     const row = rows.insertRow();
     const th = el('th', '', title);
     th.scope = 'row';
@@ -179,7 +184,7 @@ function breakdown(container, totals, group, source, metric) {
     if (event === metric) row.className = 'tr-current';
     for (const [key, label] of Object.entries(columns)) {
       const cell = row.insertCell();
-      cell.append(el('span', 'tr-label', label), el('span', '', format(totals[event][key])));
+      cell.append(el('span', 'tr-label', label), el('span', '', format(totals[key])));
       if (key === source) cell.className = 'tr-selected';
     }
   }
@@ -250,7 +255,7 @@ async function render(container, { signal }) {
   filter.body.setAttribute('role', 'group');
   filter.body.setAttribute('aria-label', 'Chart source');
   const buttons = new Map();
-  for (const [key, name] of Object.entries({ all: 'All sources', ...sources })) {
+  for (const [key, name] of Object.entries(columns)) {
     const button = el('button', 'tr-source');
     button.type = 'button';
     button.onclick = () => { source = key; display(); };
@@ -261,15 +266,15 @@ async function render(container, { signal }) {
   main.append(plot.node, filter.node);
   const table = el('div');
   const note = el('p', 'tr-note muted');
-  const detail = panel('Breakdown', el('span', 'tr-hint muted', '— No observations'));
-  detail.body.append(note, table);
+  const detail = el('details', 'panel tr-breakdown');
+  detail.append(el('summary', '', 'Breakdown'), note, table);
+  function showBreakdown() {
+    if (detail.open) breakdown(table, data, span, group, source, metric);
+  }
+  detail.ontoggle = showBreakdown;
 
   function display() {
-    const totals = {};
-    for (const event of Object.keys(groups[group])) {
-      totals[event] = {};
-      for (const key of buttons.keys()) totals[event][key] = series(data, span, event, key).total;
-    }
+    const totals = sourceTotals(data, span, metric);
     const { total, days } = series(data, span, metric, source);
     range.textContent = (span === 1 ? '' : shortDate.format(midnight(days[0].day)) + ' – ') +
       shortDate.format(data.today) + ' ' + new Date(data.today).getUTCFullYear() + ' UTC · Today so far';
@@ -277,17 +282,17 @@ async function render(container, { signal }) {
       groups[group][metric] + ' · ' + (sources[source] || 'All sources')));
     chart(drawing, days);
     for (const [key, button] of buttons) {
-      const count = totals[metric][key];
+      const count = totals[key];
       button.setAttribute('aria-pressed', key === source);
       button.children[1].textContent = format(count);
       button.querySelector('svg')?.remove();
-      button.append(bar(count, totals[metric].all, true));
+      button.append(bar(count, totals.all, true));
     }
-    note.textContent = notes[group] + ' Gaps can follow restarts.';
-    breakdown(table, totals, group, source, metric);
+    note.textContent = notes[group] + ' A dash means no observations. Gaps can follow restarts.';
+    showBreakdown();
   }
   container.classList.add('tr-view');
-  container.replaceChildren(controls, main, detail.node);
+  container.replaceChildren(controls, main, detail);
   display();
   return data.rows.size ? 'Import trends refreshed. Seven UTC days, including today so far.' :
     'No events recorded in the last 30 UTC days.';

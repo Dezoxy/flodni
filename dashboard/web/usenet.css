@@ -15,7 +15,30 @@
 .un-local, .un-note, .un-scope, .un-caption, .un-usage { color: var(--muted); font-size: .9rem; }
 .un-note, .un-local { padding: 14px var(--gutter); }
 .un-local p:last-child { font: .9rem var(--mono); color: var(--ink); }
-.un-scope { margin-top: -7px; }
+.un-scope { margin: 8px var(--gutter) 0; }
+.un-storage > summary, .un-library > summary {
+  padding: 14px var(--gutter);
+  color: var(--focus);
+  font-weight: 600;
+  font-size: 1rem;
+  cursor: pointer;
+}
+.un-storage > summary:hover, .un-library > summary:hover { background: var(--input); }
+.un-storage > .un-cards { margin-top: var(--gap); gap: var(--gap); }
+.un-library .un-reads { border-top: 1px solid var(--line); }
+.un-issues {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px 22px;
+  list-style: none;
+  margin: 0;
+  padding: 12px var(--gutter);
+  border-top: 1px solid var(--line);
+  color: var(--bad);
+  font-size: .9rem;
+  font-weight: 600;
+}
+.un-issues li { border-inline-start: 3px solid currentColor; padding-inline-start: 8px; }
 .un-usage { padding: 17px var(--gutter); min-height: 89px; border-bottom: 1px solid var(--line); }
 .un-usage strong {
   font: 500 clamp(1.25rem, 1.8vw, 1.8rem) var(--mono);
@@ -122,6 +145,7 @@
   gap: var(--gutter);
 }
 .un-provider { grid-template-columns: repeat(5,minmax(0,1fr)); border-top: 1px solid var(--line); }
+.un-provider > :nth-child(-n+2) dd:not(.muted) { color: var(--focus); font-weight: 600; }
 .un-provider dt, .un-sources dt { color: var(--muted); font-size: .9rem; }
 .un-provider dd, .un-sources dd { margin-top: 4px; font: 500 1.15rem var(--mono); letter-spacing: -.025em; }
 .un-provider .muted, .un-lookup p { font-size: .85rem; line-height: 1.35; }

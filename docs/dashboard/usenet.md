@@ -8,9 +8,18 @@ every two seconds while visible. The requests run independently and
 time out after eight seconds. Hiding the tab cancels pending requests.
 Returning checks Core and retries an interrupted Bridge request. A
 completed Bridge response stays until manual refresh or leaving the view.
-Core updates preserve the selected chart and expanded warmup counters.
+Core updates preserve the selected chart and expanded sections.
 
 ## Reading Core
+
+The first panel shows local readiness, available rates and current
+conditions. It flags invalid, locked or unloaded catalog entries,
+remnants, reached quotas, unavailable enabled components and paused
+warmup. A pause can be intentional. Earlier failures and drops stay
+in the counters because they cannot establish a current problem.
+
+Expand **Storage & warmup** for the catalog, window cache and warmup
+queue. Expand **Library reads** when Core reports read measurements.
 
 - **Local readiness** means the library opened. Startup or catalog issues
   can leave it degraded while ready. The connection limit is configured.

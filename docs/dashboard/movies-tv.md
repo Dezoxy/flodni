@@ -12,11 +12,16 @@ selected section through `GET /api/movies` or `GET /api/tv`. Switching
 sections cancels the previous request and clears its filters. There is
 no polling. The tab remembers the selected section until reload.
 
+Each section opens in **List** mode, with alternating rows on wide screens
+and bordered cards on narrow screens. Choose **Grid** for larger local
+illustrations. Switching layouts keeps the current page and filters.
+
 Search by title or episode code and narrow the results by link state and
-warm policy. Search ignores case and accents. Page through 24 cards at a
-time or enter a page number. Search, filters and paging use the loaded
-snapshot. **Partial list** means the server omitted entries, so a missing
-match may still exist in Core. The view accepts up to 50,000 entries.
+warm policy. Search ignores case and accents. Page through 24 entries at a
+time or enter a page number. Layout changes, search, filters and paging
+use the loaded snapshot. **Partial list** means the server omitted entries,
+so a missing match may still exist in Core. The view accepts up to 50,000
+entries.
 
 ## Reading a card
 

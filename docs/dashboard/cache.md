@@ -7,21 +7,25 @@ entry, on manual refresh and every two seconds while visible. Hiding or
 leaving the view cancels the request. The timeout is eight seconds. An
 older Core can still supply RAM statistics without the disk section.
 
-## Reading the gauges
+## Reading the bars
 
-- The outer RAM ring shows read-ahead memory in use against its budget.
-  The inner ring uses the same budget for buffers accessed in the last
+- The first RAM bar shows read-ahead memory in use against its budget.
+  The second uses the same budget for buffers accessed in the last
   two minutes. These figures can change during sampling. The entry
   count covers buffers across all shards.
-- The disk ring shows approximate tracked bytes against the cache quota.
+- The disk bar shows approximate tracked bytes against the cache quota.
   A warm head has reached the ready threshold. A warm tail has full
   coverage. One file can count in both groups.
-- The **Filesystem** ring shows space available to an unprivileged user
+- The **Filesystem** bar shows space available to an unprivileged user
   as a share of the entire filesystem capacity. **Free** includes reserved
   blocks. **Volume use** is capacity minus free space, including other
   files on the same filesystem.
-- A dash means no ratio is available. The rings stop at a full circle.
-  The percentage and byte totals can still show overages.
+- Each bar shows the reported byte counts alongside rounded units. A dash
+  means no ratio is available and the bar is omitted. The bars stop at
+  100%. The percentage and byte totals can still show overages.
+
+Expand **Cache diagnostics** for available delivery measurements, disk
+activity and volume guard details. The section stays open across polls.
 
 ## Torrent delivery
 
@@ -46,7 +50,7 @@ or disabled disk caching hides its activity counters.
 
 The volume guard verifies storage at startup. Its reservation includes
 pending work and safety margins. Cache writes still depend on both the
-managed quota and the guard limit. The filesystem gauge requires a
+managed quota and the guard limit. The filesystem bar requires a
 separate verified sample no more than 90 seconds old at refresh. Without
 one the guard panel labels volume use unobserved. Older Core versions
 can omit both delivery and filesystem measurements.

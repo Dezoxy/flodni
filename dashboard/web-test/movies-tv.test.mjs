@@ -1,12 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { view, readLibrary, project, filterItems, pageOf, episodeTag } from '../web/movies-tv.mjs';
+import { view, readLibrary, project, filterItems, pageOf, episodeTag, libraryLayout } from '../web/movies-tv.mjs';
 
 const movie = { title: 'River’s Edge (2024)', size_bytes: 9876543210, season: 0, episode: 0,
   linked: true, warm_policy: 'normal' };
 const episode = { ...movie, title: 'Téli út S03E05 A tó', season: 3, episode: 5, linked: null, warm_policy: 'cold' };
 const snapshot = { items: [movie], truncated: false };
+
+test('layout switches change only the display of the current list and start in List mode', () => {
+  function button() {
+    return { setAttribute(key, value) { this[key] = String(value); } };
+  }
+  const list = button(), grid = button();
+  const results = { children: [movie, episode] };
+  const page = results.children;
+  libraryLayout(results, list, grid);
+  assert.equal(results.className, 'mv-list');
+  assert.equal(list['aria-pressed'], 'true');
+  assert.equal(grid['aria-pressed'], 'false');
+  grid.onclick();
+  assert.equal(results.className, 'mv-grid');
+  assert.equal(grid['aria-pressed'], 'true');
+  assert.equal(list['aria-pressed'], 'false');
+  list.onclick();
+  assert.equal(results.className, 'mv-list');
+  assert.equal(results.children, page);
+});
 
 test('only the selected local endpoint is read, and only on demand', async () => {
   assert.deepEqual([view.id, view.group, view.title], ['movies-tv', 'Library', 'Movies and TV']);

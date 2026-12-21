@@ -8,6 +8,10 @@ measurements. The graph is read-only. Source tests use synthetic samples.
 
 ## Reading the graph
 
+Start with **File delivery**, **Torrent download** and **Usenet download**
+above the diagram. A file can come from cache while both downloads are
+idle. The Usenet rate appears only when the diagram includes that branch.
+
 - **Peers** counts connections summed across open torrents. The fan shows
   up to 64 dots. The count above the graph remains exact. Positions convey
   no identity, location or individual speed. A dash means unknown, including
@@ -36,8 +40,10 @@ logical connections without a measured rate, including paths into the
 caches. A dash in a value means unavailable.
 
 Select a stage with a pointer or focus it with Tab and press Enter or
-Space to read its details. **Pause motion** stops animation while checks
-continue. The view respects the system preference for reduced motion.
+Space. Its details expand below the diagram. Use the details heading
+to collapse or reopen them. Refreshing the measurements leaves that
+choice in place. **Pause motion** stops animation while checks continue.
+The view respects the system preference for reduced motion.
 
 ## Sampling and failure handling
 

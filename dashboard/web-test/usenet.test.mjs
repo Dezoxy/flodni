@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { view, usenetSnapshot, historySnapshot, trend, watchUsenet } from '../web/usenet.mjs';
+import { view, usenetSnapshot, currentIssues, historySnapshot, trend, watchUsenet } from '../web/usenet.mjs';
 
 const catalog = { usage_known: false, used_bytes: null, limit_bytes: 4096,
   releases: 1, locked: 1, invalid: 0, unloaded: 2, remnants: 0 };
@@ -31,6 +31,22 @@ test('the Usenet monitor keeps degraded readiness, unknown usage and known zero 
     window_warmup: { ...window_warmup, enabled: false, ready: false } };
   assert.deepEqual(usenetSnapshot({ usenet: local }), local);
   assert.match(usenetSnapshot({}).error, /version/i);
+});
+
+test('Usenet flags current conditions separately from cumulative failures, refusals and drops', () => {
+  const local = { ...usenet, degraded: false, catalog: { ...catalog, invalid: 0, locked: 0, unloaded: 0, remnants: 0 },
+    window_warmup: { ...window_warmup, paused: false }, window_cache: { ...window_cache, refusals: 1, corrupt: 3 } };
+  assert.deepEqual(currentIssues(local), []);
+  assert.deepEqual(currentIssues({ ...local, enabled: false }), []);
+  assert.deepEqual(currentIssues({ ...local, catalog: { ...catalog, invalid: 3, remnants: 1 },
+    window_cache: { ...window_cache, used_bytes: window_cache.limit_bytes }, window_warmup }),
+    ['Invalid manifests · 3', 'Locked · 1', 'Unloaded · 2', 'Remnants · 1', 'Window cache at limit', 'Warmup paused']);
+  assert.deepEqual(currentIssues({ ...usenet, ready: false, window_cache: { ...window_cache, ready: false },
+    window_warmup: { ...window_warmup, ready: false } }), ['Window cache unavailable', 'Warmup unavailable']);
+  assert.deepEqual(currentIssues({ ...local, window_cache: { ...window_cache, enabled: false, ready: false },
+    window_warmup: { ...window_warmup, enabled: false, ready: false } }), []);
+  assert.deepEqual(currentIssues({ ...local, catalog: { ...local.catalog, used_bytes: 4097, usage_known: true } }),
+    ['Catalog at limit']);
 });
 
 test('bad fields never become measurements', () => {

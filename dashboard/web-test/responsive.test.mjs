@@ -10,6 +10,15 @@ test('the mobile drawer and sidebar change at the same width as the shell', () =
   const mobile = css.split('@media (max-width: ' + breakpoint + ')')[1].split('@media')[0];
   assert.match(mobile, /body > #sidebar\s*\{[^}]*display:\s*none/);
   assert.match(mobile, /#open\s*\{[^}]*display:\s*grid/);
+  assert.match(mobile, /#shortcuts\s*\{[^}]*display:\s*grid/);
+  assert.match(mobile, /#search-toggle\s*\{[^}]*display:\s*grid/);
+});
+
+test('bottom shortcuts reserve space for the last row, keyboard focus and the safe area', () => {
+  assert.match(css, /--bar-height:[^;]+env\(safe-area-inset-bottom/);
+  assert.match(css, /scroll-padding-bottom:[^;]+var\(--bar-height\)/);
+  assert.match(css, /#workspace\s*\{[^}]*padding-bottom:[^;]*var\(--bar-height\)/);
+  assert.match(css, /#shortcuts\s*\{[^}]*height:[^;]*var\(--bar-height\)/);
 });
 
 test('compact layout keeps check times visible and lets panel headings wrap', () => {
@@ -48,6 +57,8 @@ for (const [index, theme] of ['light', 'dark'].entries()) {
       check('edge', background, 3);
     }
     check('contrast', 'active', 4.5);
+    for (const background of ['surface', 'canvas', 'tint']) check('accent', background, 4.5);
+    check('focus', 'tint', 3);
   });
 }
 
@@ -56,8 +67,8 @@ test('dense desktop layouts preserve touch targets and scale with the reader’s
   const shell = css.split(desktop)[1];
   assert.ok(shell, 'compact sizing needs a wide screen and a fine primary pointer');
   assert.match(shell, /:root\s*\{[^}]*font-size:\s*87\.5%/);
-  assert.match(shell, /\.toolbar\s*\{[^}]*min-height:\s*48px/);
-  assert.match(shell, /\.view-link\s*\{[^}]*min-height:\s*36px/);
+  assert.match(shell, /\.toolbar\s*\{[^}]*min-height:\s*64px/);
+  assert.match(shell, /\.view-link\s*\{[^}]*min-height:\s*40px/);
   for (const view of ['overview', 'live-network', 'playback', 'cache', 'usenet', 'trends', 'imports', 'movies-tv']) {
     const sheet = await readFile(new URL('../web/' + view + '.css', import.meta.url), 'utf8');
     assert.ok(sheet.includes(desktop), view + ' compact layout must leave touch screens unchanged');

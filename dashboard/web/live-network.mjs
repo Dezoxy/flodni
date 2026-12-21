@@ -258,6 +258,15 @@ function readings(data, flow) {
   };
 }
 
+export function keyRates(flow) {
+  const rates = [
+    ['File delivery', formatRate(flow.rates.delivery)],
+    ['Torrent download', formatRate(flow.rates.torrent)],
+  ];
+  if (flow.news) rates.push(['Usenet download', formatRate(flow.rates.usenet)]);
+  return rates;
+}
+
 function flowMetrics() {
   const list = el('dl', 'net-metrics');
   const metrics = [
@@ -284,6 +293,7 @@ function render(container, { signal }) {
   const heading = el('header', 'panel-head');
   const summary = el('span', 'net-summary', 'Checking Core…');
   heading.append(el('h2', '', 'Live network'), summary);
+  const rates = el('dl', 'net-rates');
   const graph = el('div', 'net-graph');
   graph.setAttribute('role', 'group');
   graph.setAttribute('aria-label', 'Select a stage for details');
@@ -301,12 +311,12 @@ function render(container, { signal }) {
   };
   legend.append(el('span', 'net-density', 'Peers · up to 64 dots'),
     el('span', 'net-measured', 'Measured rate'), el('span', 'net-logical', 'Logical route'), freshness, motion);
-  const details = el('div', 'net-details');
+  const details = el('details', 'net-details');
   details.id = 'net-details';
-  const name = el('h2');
+  const name = el('summary');
   const explanation = el('p', 'muted');
   details.append(name, explanation);
-  panel.append(heading, graph, legend, metrics.list, details);
+  panel.append(heading, rates, graph, legend, details, metrics.list);
   container.replaceChildren(panel);
 
   let selected = 'engine';
@@ -314,13 +324,18 @@ function render(container, { signal }) {
   function select(key) {
     selected = key;
     for (const node of nodes) node.button.setAttribute('aria-pressed', node.key === key);
-    name.textContent = nodes.find(node => node.key === key).name;
+    name.textContent = nodes.find(node => node.key === key).name + ' details';
     explanation.textContent = values[key][1];
     if (key === 'readers' && players.length) {
       explanation.append(' Confirmed player labels · ' + players.join(' · '));
     }
   }
-  for (const node of nodes) node.button.onclick = () => select(node.key);
+  for (const node of nodes) node.button.onclick = event => {
+    select(node.key);
+    details.open = true;
+    if (!event.detail) name.focus({ preventScroll: true });
+    details.scrollIntoView({ block: 'nearest' });
+  };
 
   let expiry, seenTraffic = false;
   signal.addEventListener('abort', () => clearTimeout(expiry), { once: true });
@@ -334,6 +349,11 @@ function render(container, { signal }) {
         'Swarm rate only' : 'Traffic unavailable';
     freshness.classList.toggle('net-warning', flow.state === 'stale');
     motion.hidden = !wires.some(([key]) => (flow.news || !key.startsWith('usenet')) && flow.rates[key] > 0);
+    rates.replaceChildren(...keyRates(flow).map(([label, value]) => {
+      const item = el('div');
+      item.append(el('dt', '', label), el('dd', '', value));
+      return item;
+    }));
     metrics.update(flow, data);
     const status = data.checking ? 'Checking Core…' : data.error || (data.stale ? 'Swarm stale' :
       data.rate === null ? 'Swarm unavailable' : flow.state === 'legacy' ? 'Swarm ↓ ' + formatRate(data.rate) : 'Swarm');

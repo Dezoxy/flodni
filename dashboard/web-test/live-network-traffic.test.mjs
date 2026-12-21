@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { snapshot, liveFlow, watchNetwork } from '../web/live-network.mjs';
+import { snapshot, liveFlow, watchNetwork, keyRates } from '../web/live-network.mjs';
 
 const traffic = {
   age_ms: 100, interval_ms: 2000, torrent_bps: 0, usenet_bps: 41,
@@ -14,6 +14,18 @@ const legacy = {
   usenet: { enabled: true, ready: true, connections: 8 },
 };
 const core = { ...legacy, traffic, io };
+
+test('headline rates separate downloads from delivery and respect the optional Usenet branch', () => {
+  const rates = (input, elapsed = 0) => keyRates(liveFlow(snapshot(input), elapsed));
+  assert.deepEqual(rates(core), [
+    ['File delivery', '336 bps'], ['Torrent download', '0 bps'], ['Usenet download', '328 bps'],
+  ]);
+  assert.deepEqual(rates({ ...core, usenet: { enabled: false } }), [
+    ['File delivery', '336 bps'], ['Torrent download', '0 bps'],
+  ]);
+  assert.deepEqual(rates(core, 5901).map(([, value]) => value), ['—', '—', '—']);
+  assert.deepEqual(rates(legacy).map(([, value]) => value), ['—', '8.2 kbps', '—']);
+});
 
 test('individual paths use only their own measured bytes and preserve real zeros', () => {
   const data = snapshot(core);

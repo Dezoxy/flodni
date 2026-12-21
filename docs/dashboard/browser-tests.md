@@ -11,39 +11,57 @@ No live sources, operator files or deployment permissions are needed.
 
 Each view starts in a fresh browser context. The suite checks the exact
 assets, API calls and upstream requests for each view. Filters, paging,
-theme changes and date selections must use the loaded data.
+layout changes, theme changes and date selections must use the loaded data.
+
+The suite collapses and expands the desktop sidebar. It checks the switch
+to mobile navigation at 760 pixels, taps a shortcut and a search result,
+and opens and dismisses the More drawer. It also checks the active view,
+Ctrl+K and Cmd+K, and keyboard selection in search. At 320 × 680 it opens
+search from the drawer, types a query without refocusing the input and
+closes the results with Escape. Switching between Playback and Overview
+with the shortcuts returns to the top of each page.
 
 For views that poll Core, the browser clock pauses before navigation.
 After checking interactions, the suite advances the clock two seconds
 and expects one new Core request and no Bridge request. It also checks
-that Usenet keeps the warmup counters open, keyboard focus in place and
-the selected chart period unchanged. On Overview, Playback and Cache,
+that Cache and Usenet keep diagnostics open and keyboard focus in place.
+Usenet keeps the selected chart period. On Overview, Playback and Cache,
 the suite scrolls down at 390 × 700 and checks that the position stays
 the same after the refreshed content appears.
 
-- `/` opens Overview by default. It counts open and confirmed sessions
-  from the initial Core response.
-- `#live-network` shows Core peer counts.
+- `/` opens Overview by default. It checks the summary above the sessions,
+  the charts below them and the open and confirmed counts. Inspecting an
+  older chart interval leaves the current rates unchanged.
+- `#live-network` shows Core peer counts and rates above the diagram.
+  Selecting the readers opens stage details that stay open after refresh.
 - `#playback` filters confirmed and unconfirmed sessions. It checks stall
   and seek counts, pump position and frontier. Missing offsets have no
-  position marker. A measured zero remains visible.
-- `#cache` shows separate head and tail counts and tracked bytes. Without
-  a filesystem sample it reports volume use as unobserved.
+  position marker. A measured zero remains visible. A separate sample with
+  eight streams checks alternating desktop rows, gaps between mobile cards
+  and summary counts. The collapsed unconfirmed group flags a read failure.
+  Attention shows the affected session directly. The suite checks that
+  focus, expansion and scroll position survive a rate change, and that
+  two matching hidden titles keep keyboard focus on the selected button.
+- `#cache` shows separate gauges for RAM in use, active RAM and tracked
+  disk space. The diagnostics show head and tail counts. Without a
+  filesystem sample they report volume use as unobserved.
 - `#usenet` combines Core catalog counts and connection limits with Bridge
   rejection totals for today and seven UTC days.
-- `#trends` compares one, seven and thirty UTC days. It selects a source
-  and a row counter and checks that missing observations show a dash.
-- `#movies-tv` pages through 25 movies, searches by title, switches to TV,
-  filters episodes by warm policy and switches back. Each switch loads
+- `#trends` opens the breakdown and compares one, seven and thirty UTC days.
+  It selects a source and a row counter and checks that missing
+  observations show a dash.
+- `#movies-tv` switches between List and Grid while paging through 25
+  movies. It searches by title, switches to TV, filters episodes by warm
+  policy and switches back. Each switch between movies and TV loads
   only the selected Core list. Private paths and hash fragments stay out
   of viewer responses.
-- `#imports` shows Bridge jobs and hides an unsafe title. Local search and
-  reset leave both sources idle. Keyboard search and the mobile drawer
-  navigate between views.
-- `#service-health` checks all three versions. A Core failure leaves Bridge
-  online, and a manual refresh recovers after the fault clears.
+- `#imports` orders Bridge jobs by priority and hides an unsafe title.
+  The suite combines quick filters with local search and resets both.
+- `#service-health` checks all three versions and opens the recent checks.
+  A pending check becomes a Core failure while Bridge stays online.
+  A manual refresh recovers after the fault clears.
 
-A second synthetic Core fixture exercises the optional measurements.
+Another synthetic Core fixture exercises the optional measurements.
 It keeps file delivery active while both downloads are idle, then starts
 both downloads. The browser checks the three rates, chart ranges, gaps,
 keyboard navigation, stale data and recovery. It also checks Plex time
