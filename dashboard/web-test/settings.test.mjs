@@ -15,7 +15,7 @@ const config = {
   plex_token_source: 'file', api_token: '', auth_tokens_file: '', future: [true, false],
 };
 const engine = {
-  CacheSize: 128 * 1048576 + 8, ReaderReadAHead: 75, UseDisk: true, TorrentsSavePath: '',
+  CacheSize: 128 * 1048576 + 8, ReaderReadAHead: 75, UseDisk: true, TorrentsSavePath: '/cache/warmup',
   DownloadRateLimit: 50, UploadRateLimit: 0, ConnectionsLimit: 20, PeersListenPort: 0,
   TorrentDisconnectTimeout: 40, RetrackersMode: 0, ResponsiveMode: true, AdaptiveShield: true,
   EnableIPv6: false, DisableDHT: true, DisablePEX: false, DisableTCP: false,
@@ -134,6 +134,17 @@ test('both warmup controls explain Core startup timing and warmup_dir precedence
     const { hint } = matches(key)[0];
     assert.match(hint, /Core .*startup/);
     assert.match(hint, /warmup_dir/);
+  }
+});
+
+test('warmup requires a nonblank path only when enabled, including unchanged invalid paths', () => {
+  for (const path of ['', '   ', '\t']) {
+    const current = { ...engine, TorrentsSavePath: path };
+    const values = baseline('engine', current);
+    assert.throws(() => submission('engine', current, values), /dedicated cache directory/);
+    assert.throws(() => submission('engine', engine, values), /dedicated cache directory/);
+    assert.equal(submission('engine', current, { ...values, useDisk: false }).UseDisk, false);
+    assert.equal(submission('engine', current, { ...values, torrentsSavePath: '/cache' }).TorrentsSavePath, '/cache');
   }
 });
 

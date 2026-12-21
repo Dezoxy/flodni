@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	sets "flodni/internal/gostorm/settings"
 	"flodni/internal/gostorm/torr"
@@ -89,6 +90,9 @@ func handleDashboardEngine(w http.ResponseWriter, r *http.Request) {
 			if json.Unmarshal(values[key], dst) != nil {
 				return errEngineInput
 			}
+		}
+		if next.UseDisk && strings.TrimSpace(next.TorrentsSavePath) == "" {
+			return errEngineInput
 		}
 		if next.PeersListenPort < 0 || next.PeersListenPort > 65535 {
 			return errEngineInput

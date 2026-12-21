@@ -75,7 +75,11 @@ Changing the Plex server address can require a replacement token.
 Core reads **Use Warmup Cache** and **Warmup files path** at startup.
 When Core sets `warmup_dir`, that directory takes precedence and Core
 ignores both engine controls. Otherwise, restart Core after changing
-either control. Saving alone leaves the running cache unchanged.
+either control. Saving alone leaves the running Core cache unchanged.
+
+Use a dedicated directory for **Warmup files path**. GoStorm can still
+delete files there at startup and when removing torrents, even when
+Core uses a separate `warmup_dir`. Keep media and backups elsewhere.
 
 A restart can interrupt playback. Review the confirmation before
 restarting Core or forcing a torrent engine change during a stream.

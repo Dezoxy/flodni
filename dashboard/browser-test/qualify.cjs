@@ -801,6 +801,18 @@ async function settings(page, lab) {
     if (consent) await dialog.accept();
     else await dialog.dismiss();
   });
+  const warmupPath = field('torrentsSavePath');
+  for (const blank of ['', '   ']) {
+    await warmupPath.fill(blank);
+    await engine.click();
+    assert.equal(await warmupPath.getAttribute('aria-invalid'), 'true');
+    assert.deepEqual(admin.forced, []);
+  }
+  await field('useDisk').uncheck();
+  assert.ok(await warmupPath.evaluate(input => input.validity.valid));
+  assert.equal(await warmupPath.getAttribute('aria-invalid'), null);
+  await field('useDisk').check();
+  await warmupPath.fill(admin.engine.TorrentsSavePath);
   await field('responsiveMode').uncheck();
   assert.ok(await field('adaptiveShield').isDisabled());
   await engine.click();

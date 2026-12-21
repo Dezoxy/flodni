@@ -1,6 +1,7 @@
 export const view = { id: 'settings', title: 'Settings', group: 'System', icon: 'settings', render };
 
 const mib = 1024 * 1024;
+const warmupPathRequired = 'Enter a dedicated cache directory for warmup files.';
 const clientKeys = [
   'ConnectionsLimit', 'DisableDHT', 'DisablePEX', 'DisableTCP',
   'DisableUTP', 'DisableUpload', 'DownloadRateLimit', 'EnableDebug',
@@ -57,7 +58,7 @@ section('engine', 'Warmup & SSD', [
   ['UseDisk', 'Use Warmup Cache', 'checkbox',
     'Core reads this switch at startup only if warmup_dir is unset. Set the SSD quota in Core settings.'],
   ['TorrentsSavePath', 'Warmup files path', 'text',
-    'Core uses this path at startup when Use Warmup Cache is on. A configured warmup_dir takes precedence.'],
+    'Use a dedicated cache directory. GoStorm can delete files here even when warmup_dir takes precedence for Core at startup.'],
 ]);
 section('engine', 'Swarm Limits', [
   ['ConnectionsLimit', 'Connections Limit', 'number', 'Maximum peers per torrent.', { warnAbove: 50 }],
@@ -153,7 +154,10 @@ export function submission(form, data, values) {
     if (key.startsWith('plex.')) updated.plex[key.slice(5)] = value;
     else updated[key] = value;
   }
-  if (form === 'engine' && !updated.ResponsiveMode) updated.AdaptiveShield = false;
+  if (form === 'engine') {
+    if (updated.UseDisk && !updated.TorrentsSavePath.trim()) throw Error(warmupPathRequired);
+    if (!updated.ResponsiveMode) updated.AdaptiveShield = false;
+  }
   return updated;
 }
 
@@ -426,7 +430,12 @@ function syncToken(panel) {
   if (!changed) token.clearError();
 }
 
-function syncShield(panel) {
+function syncEngine(panel) {
+  const { useDisk, torrentsSavePath: path } = panel.controls;
+  path.input.required = useDisk.input.checked;
+  path.input.setCustomValidity(path.input.required && !path.input.value.trim() ? warmupPathRequired : '');
+  if (!path.input.required) path.clearError();
+
   const { responsiveMode: mode, adaptiveShield: shield } = panel.controls;
   if (!mode.input.checked) shield.input.checked = false;
   shield.input.disabled = mode.input.disabled || !mode.input.checked;
@@ -507,7 +516,7 @@ async function render(container, { signal, denySettings }) {
       panel.save.disabled = disabled;
       for (const { input } of Object.values(panel.controls)) input.disabled = disabled;
     }
-    syncShield(engine);
+    syncEngine(engine);
     updateMetric(container, config, engine);
   }
 
@@ -593,7 +602,7 @@ async function render(container, { signal, denySettings }) {
       if (!panel.data || panel.busy) return;
       report(panel.message, '');
       if (panel === config) syncToken(config);
-      else syncShield(engine);
+      else syncEngine(engine);
       updateMetric(container, config, engine);
     };
     panel.form.onsubmit = event => {

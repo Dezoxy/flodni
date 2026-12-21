@@ -224,7 +224,19 @@ func TestDashboardAdmin(t *testing.T) {
 	} {
 		do(gate, "POST", "engine", bad, valid, 400)
 	}
-	// Invalid ports must be refused before the playback interruption check.
+	// Invalid settings must be refused before the playback interruption check.
+	fields["EnableIPv6"], fields["UseDisk"] = false, true
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{{"", 400}, {" \t ", 400}, {"/cache", 409}} {
+		fields["TorrentsSavePath"] = tc.path
+		data, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		do(gate, "POST", "engine", `{"action":"set","sets":`+string(data)+`}`, valid, tc.status)
+	}
 	for _, tc := range []struct{ port, status int }{{-1, 400}, {0, 409}, {65535, 409}, {65536, 400}} {
 		body := strings.Replace(put, `"PeersListenPort":0`, fmt.Sprintf(`"PeersListenPort":%d`, tc.port), 1)
 		do(gate, "POST", "engine", body, valid, tc.status)
