@@ -101,8 +101,9 @@ are in engineering days. See the
 8. **Rehearse restore and restart in isolation.** [DESIGNED] 2–3 days.
    Restoring one store alone can leave unmatched files and jobs. Use only
    synthetic data and local test services. Restore a consistent cold copy of
-   [engine state](../README.md#engine-state-and-backup), application state,
-   stubs, Bridge journals and staging, plus optional Usenet state. Exercise
+   [engine state](operations/backup-and-recovery.md#engine-state-and-backup),
+   application state, stubs, Bridge journals and staging, plus optional
+   Usenet state. Exercise
    a full disk and shut down with an active
    [readiness helper](../internal/daemon/readiness_helper_test.go). Time
    recovery to the first correct read. Check committed records, job
@@ -384,7 +385,8 @@ deployment and live playback verification are separate steps.
    [Release](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.0).
 4. **Torrent import readiness.** [IMPLEMENTED] Optional
    [Bridge enforcement](../bridge/README.md#torrent-readiness-enforcement)
-   waits for a [mounted header check](../README.md#mounted-torrent-header-check)
+   waits for a
+   [mounted header check](reference/file-lifecycle.md#mounted-torrent-header-check)
    on every selected video before staging. Core uses verified local data.
    Cold files can remain on hold. The
    [isolated tests](../bridge/README.md#versions-and-compatibility) cover
@@ -564,9 +566,9 @@ Releases and deployment are scheduled separately.
    built features are active, and warns when readers play through the mount
    but no play webhook has matched for `playback_webhook_warn_days`: a log
    line, `warnings` in `/api/health` (advisory, never a status change) and
-   `flodni_warning{name="no_play_webhook"}`. The README's "Play webhook"
-   section says plainly that these features need the webhook. The keep-alive
-   is not part of this step; it is step 8.
+   `flodni_warning{name="no_play_webhook"}`. The
+   [Play webhook guide](playback/plex.md#play-webhook) explains why these
+   features need the webhook. The keep-alive is part of step 8.
 8. **Keep a playing torrent connected.** [FINISHED] The engine closes a
    torrent that has had no reader for its idle timeout
    (`TorrentDisconnectTimeout`, 15 s by default), which keeps idle titles
@@ -618,8 +620,9 @@ step 6.
    that only bytes from the swarm clear it, and serve it read-only at `GET
    /api/torrents/health` with the full hash, so outside tools stop parsing logs
    and stub names. Rows of torrents that left the library are pruned at startup,
-   the endpoint answers 503 when the state database is off, and the README
-   documents the fields as the supported contract.
+   the endpoint answers 503 when the state database is off, and the
+   [readability reference](reference/readability.md) documents the fields as
+   the supported contract.
 3. **One log line per closed session.** [FINISHED] A JSON line with the hash,
    file index, path, outcome, bytes served by serving path, whether the swarm
    served a read, time to first byte and duration, so a log store keeps what the
@@ -763,11 +766,11 @@ others are designed, not built.
    `warmup_dir` shares a filesystem with its parent. A missing
    `.dense-migrated` next to a populated cache no longer drops every head:
    each head is checked for holes and only those go. The startup inode prune
-   has the same "the walk was whole" guard as the other prunes. The README
-   names the deployment side (the "Cache disk" section). A disk that is
-   absent at start still gets a cache on the filesystem underneath, with at
-   most a WARNING; keeping it off that filesystem is the deployment's job
-   (README, "Cache disk").
+   has the same "the walk was whole" guard as the other prunes. The
+   [Cache disk guide](playback/warmup.md#cache-disk) explains the deployment
+   side. A disk that is absent at start still gets a cache on the filesystem
+   underneath, with at most a WARNING. Keeping it off that filesystem is the
+   deployment's job.
 3. **Never serve another file's bytes.** [FINISHED] An open trusted the
    stub's file index when a warm head existed under it, and otherwise
    resolved the file by size and name, so a stub whose index was stale could
@@ -847,7 +850,8 @@ switch them on. Steps 1 to 26 are merged.
 1. **Config file permissions.** [FINISHED] `POST /api/config` writes
     `config.json` with mode 0644, though the file holds `api_token` and
     `plex.token`. Keep the existing file's mode on a rewrite and use 0600 when
-    the file is created. The README recommends `FLODNI_API_TOKEN` and
+    the file is created. The [authentication guide](deploy/authentication.md)
+    recommends `FLODNI_API_TOKEN` and
     `FLODNI_PLEX_TOKEN` for secrets. Built (#169).
 2. **Prune guards.** [FINISHED] The periodic inode prune in
     `internal/daemon/cleanup.go` prunes ghost inodes after its own walk, without
@@ -875,8 +879,9 @@ switch them on. Steps 1 to 26 are merged.
 5. **More Prometheus series** [FINISHED] on `/metrics/prometheus`. Now: short
     reads (`native.ShortReadCounts`, `ShortReadRepairCounts`, already
     per-process atomic counters with no engine lock, so two families and their
-    README rows); Go runtime and process gauges (goroutines, memory,
-    descriptors) and a gauge of open sessions, in the hand-written encoder in
+    [metrics rows](operations/metrics.md)); Go runtime and process gauges
+    (goroutines, memory, descriptors) and a gauge of open sessions, in the
+    hand-written encoder in
     `internal/promtext` (a private `client_golang` registry would add a
     dependency); and `promtool check metrics` in the end-to-end test, which
     needs a new image pin in the `Makefile`. Later parts of this step, each for
@@ -1046,7 +1051,8 @@ switch them on. Steps 1 to 26 are merged.
     /api/torrents/scrape/status`, settings `tracker_scrape_hours`,
     `tracker_scrape_batch` and `tracker_scrape_pace_ms`, and four metrics. A
     private torrent is asked at its own trackers only; no log, field or metric
-    holds an announce URL. Experimental in the README until a consumer runs
+    holds an announce URL. Experimental in the
+    [readability reference](reference/readability.md) until a consumer runs
     against it; tested against local fake trackers only.
 
 The vendored engine stays as it is apart from fixes, and advisories for
@@ -1440,7 +1446,7 @@ briefly leaves the window unprotected. Measurement comes before each change.
    read-ahead cache's idle buffer pool at a quarter of its budget, and add a
    gauge of allocated piece-buffer bytes. Judged on the heap peak. The
    deployment side (a lower `GOGC`, a `GOMEMLIMIT` near the real need) goes in
-   the README's tuning notes, not in code.
+   the deployment tuning notes, not in code.
    Measured 2026-12-04, not worth building: `evicted` stalls were 2.8 % of the
    stalls of 174 plays, and the deployment already sets `GOMEMLIMIT`; the
    container's daily memory peak stayed at or under 9.8 GiB from 2026-11-27,
@@ -1873,7 +1879,8 @@ anything. In order:
    59 % of a week's stalls, and nothing said before the viewer pressed play
    that their swarm was too slow. Flodni knows no duration, so it cannot
    judge a bitrate; a tool outside that knows the runtime can, given a rate.
-   The warmer records every attempt per file (README, "Per-file records") but
+   The warmer records every attempt
+   [per file](reference/readability.md#per-file-records-experimental) but
    not how fast it went. Add what the fill measured: its bytes, its seconds
    and the peers connected when it ended. Measure first, from one week: did
    the files of the worst plays fill more slowly than the rest? If the rate
@@ -1902,15 +1909,14 @@ anything. In order:
    played, and how their first byte compares. It downloads the windows of
    episodes nobody goes on to watch, which pulls against step 3; the week's
    numbers decide whether it stays on. No code unless the run finds a defect.
-5. **Less to maintain.** [PLANNED] Two pull requests. (a) Three parts of
+5. **Less to maintain.** (a) [PLANNED] Three parts of
    `GET /api/torrents/health` are still marked experimental: `files`, `swarm`
    and the part of `scrape` outside its stable fields. For each, name its
    consumer and make it part of the contract, or remove it; a removal goes on
-   the release's `Breaking:` line. (b) The README is over 3,000 lines. Move
-   its reference sections to pages under `docs/`, each linked from the
-   README's documentation table, and leave the README with what Flodni is,
-   how to run it and where to read on. A pure move: no sentence changes its
-   meaning.
+   the release's `Breaking:` line. (b) [IMPLEMENTED] The [README](../README.md)
+   introduces Flodni and links to setup and the
+   [documentation index](README.md). The reference sections moved to guides
+   under `docs/` with their technical content preserved.
 6. **Left over from v2026.12.2.** [PLANNED] Two small things.
    - A pump with no live handle. A Release that lands just after a pump
      registers, during a confirmed playback, skips the grace timer (V306).
@@ -1934,8 +1940,8 @@ where possible and extends layout discovery for recordings that need a
 walk of the EBML element headers. That walk can fetch much of a torrent
 before playback and can be interrupted. Plex can re-analyze existing items
 whose parts all resolve to Flodni stubs and restore its stream list after
-rollback. The [operator guide](../README.md#hide-embedded-subtitles) covers
-metadata limits, Plex path and credential requirements, and progress
+rollback. The [operator guide](playback/subtitles.md#hide-embedded-subtitles)
+covers metadata limits, Plex path and credential requirements, and progress
 reporting.
 
 1. **Indirect SeekHead compatibility.** [FINISHED] Recognize a single
@@ -2055,16 +2061,19 @@ the lifetime of resumable work and the persistent cache boundary.
   first and last failure, reason and source of the last failure and the
   close time of the last swarm-served read. A success keeps the row and
   resets the count. Rows of torrents that left the library are pruned at
-  startup after a complete library scan; README documents the fields.
+  startup after a complete library scan. See the
+  [readability fields](reference/readability.md).
 - 2026-11-12, readability evidence step 3: Flodni logs one JSON line per
   closed session with bytes by serving path and whether the swarm served a
   read (`swarm_served`), plus the file index and failure reason; the same
   fields join `/api/sessions`. The bytes are split by the path that
-  answered, not into swarm and cache. README documents the line.
+  answered, not into swarm and cache. See the
+  [session log](operations/logging.md#session-log).
 - 2026-11-12, readability evidence step 4: `GET /metrics/prometheus` serves
   the time-to-first-byte and read histograms, read counts and bytes by
   serving path, session outcomes, dead-swarm verdicts, warmup cache size,
-  evictions and drops, behind the control token. The README lists the series.
+  evictions and drops, behind the control token. See the
+  [metrics reference](operations/metrics.md).
 - 2026-11-12, readiness step 1, phase a: the cache keeps per file the time of
   the last play a media server webhook confirmed and whether the quota
   evicted it (state database schema 13). Eviction takes head and tail
@@ -2178,8 +2187,9 @@ the lifetime of resumable work and the persistent cache boundary.
   in that time, a `WARNING: [Webhook]` line (marked as possibly false when
   every caller was a known hasher or analysis tool), `warnings` in
   `/api/health` (never changes the status or the HTTP code) and
-  `flodni_warning{name="no_play_webhook"}` report it. The README has a "Play
-  webhook" section. The keep-alive remains designed, not built.
+  `flodni_warning{name="no_play_webhook"}` report it. See the
+  [Play webhook guide](playback/plex.md#play-webhook). The keep-alive remains
+  designed, not built.
 - 2026-11-13, reliability step 8, phase a: `flodni_torrent_idle_closes_total`,
   `flodni_torrent_reopens_total` and `flodni_read_stalls_total`, each split
   by `confirmed`, and `reopens`, `stalls`, `max_stall_ms` and `confirmed` on
@@ -2233,8 +2243,8 @@ the lifetime of resumable work and the persistent cache boundary.
 - 2026-11-13, before a deployment relies on it, step 2: a cache disk that
   vanishes at runtime means no cache, and one absent at start gets a cache on
   the filesystem underneath with at most a WARNING (the deployment keeps it
-  off that, see the README's "Cache disk"). The cache directory is created at
-  start only, a failed
+  off that, see [Cache disk](playback/warmup.md#cache-disk)). The cache
+  directory is created at start only, a failed
   unlink is not an eviction, an unreadable directory keeps the old total, a
   read-only directory serves reads, and a start warns when the cache did not
   initialise or `warmup_dir` is not a separate mount. A missing

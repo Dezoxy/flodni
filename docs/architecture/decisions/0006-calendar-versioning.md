@@ -66,8 +66,9 @@ Option 4. From the next release, a tag is `vYYYY.M.N`:
   order, so every tool that picks the highest version moves to it with no
   special case.
 - **Breaking changes are no longer signalled by the number.** Each release's
-  notes carry an explicit `Breaking:` line, and the README upgrade section is
-  written when an upgrade needs steps. A release with nothing breaking says
+  notes carry an explicit `Breaking:` line, and the
+  [upgrade guide](../../deploy/upgrades.md) is updated when an upgrade needs
+  steps. A release with nothing breaking says
   `Breaking: none`.
 - Tags stay immutable, annotated, and covered by the provenance attestation CI
   signs, exactly as today. A wrong tag is never moved or deleted; the next

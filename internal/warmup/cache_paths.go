@@ -149,6 +149,32 @@ func readCacheDir(root *os.Root) ([]os.DirEntry, error) {
 	return dir.ReadDir(-1)
 }
 
+// statCacheFile only reports metadata for windows openCacheLeaf can serve.
+func (d *DiskWarmupCache) statCacheFile(path string) (os.FileInfo, error) {
+	name, err := cacheLeaf(d.dir, path)
+	if err != nil {
+		return nil, err
+	}
+	root, release, err := d.cacheRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, os.ErrInvalid
+	}
+	return info, nil
+}
+
+func (d *DiskWarmupCache) cacheFileMissing(path string) bool {
+	_, err := d.statCacheFile(path)
+	return os.IsNotExist(err)
+}
+
 // The validated filename is one component. Openat with O_NOFOLLOW also
 // refuses symbolic links within the cache, preserving exact window identity.
 func openCacheLeaf(root *os.Root, name string, flags int, perm os.FileMode) (*os.File, error) {

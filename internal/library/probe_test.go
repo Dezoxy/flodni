@@ -243,8 +243,12 @@ func TestProbePanicReleasesAdmission(t *testing.T) {
 }
 
 func TestProbeCancelledBeforeReplacingStub(t *testing.T) {
-	m := probeFixture(t, charOtherHash, "one.mkv")
-	path := filepath.Join(m.cfg.TVDir, "one.mkv")
+	m := newCharEnv(t).m
+	m.cfg.TokenSet = func() bool { return true }
+	path := filepath.Join(m.cfg.MoviesDir, "one.mkv")
+	if err := m.writeStub(path, m.streamURL(charOtherHash, 2), 80<<20, charOtherHash, ""); err != nil {
+		t.Fatal(err)
+	}
 	entered := make(chan struct{})
 	m.cfg.Probe = func(ctx context.Context, it Item) ProbeResult {
 		close(entered)
@@ -257,7 +261,7 @@ func TestProbeCancelledBeforeReplacingStub(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	finished := make(chan int, 1)
-	go func() { finished <- postProbe(ctx, m, probeBody(charOtherHash, "tv/one.mkv")).Code }()
+	go func() { finished <- postProbe(ctx, m, probeBody(charOtherHash, "movies/one.mkv")).Code }()
 	select {
 	case <-entered:
 	case <-ctx.Done():
@@ -269,7 +273,7 @@ func TestProbeCancelledBeforeReplacingStub(t *testing.T) {
 	if got := <-finished; got != 408 || ctx.Err() != nil {
 		t.Fatalf("replacement did not cancel the probe, status %d, ctx %v", got, ctx.Err())
 	}
-	if got := postProbe(ctx, m, probeBody(charOtherHash, "tv/one.mkv")).Code; got != 409 {
+	if got := postProbe(ctx, m, probeBody(charOtherHash, "movies/one.mkv")).Code; got != 409 {
 		t.Fatalf("old hash after replacement status %d", got)
 	}
 }

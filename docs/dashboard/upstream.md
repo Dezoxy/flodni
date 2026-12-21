@@ -54,7 +54,8 @@ source and terms of any proposed asset before including it.
 
 - Use HTTP Basic authentication for the read-only viewer behind a private
   HTTPS proxy. Keep configuration changes in the separately authenticated
-  Core `/control` panel. Preserve [scoped access](../../README.md#the-scopes).
+  Core `/control` panel. Preserve
+  [scoped access](../deploy/authentication.md#the-scopes).
   The existing `library` scope also permits writes.
 - The [library](movies-tv.md) shows recognized stored labels with local
   placeholders. [Imports](imports.md) uses fixed reasons. Raw addresses,

@@ -153,7 +153,7 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	if d.allocation != nil && !d.allocation.Snapshot().Available {
 		return res, ErrCacheDir
 	}
-	if err := unix.Access(d.dir, unix.W_OK); err != nil {
+	if err := d.checkFillDirectory(); err != nil {
 		return res, fmt.Errorf("%w: %v", ErrCacheDir, err)
 	}
 
@@ -428,7 +428,7 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	// together, and a head that went while the tail waited means the unit went. Stat,
 	// not headSize: a stale size entry can outlive the file.
 	headGone := func() bool {
-		fi, err := os.Stat(hpath)
+		fi, err := d.statCacheFile(hpath)
 		return err != nil || fi.Size() < headTarget
 	}
 	var tailFloor int64
@@ -702,9 +702,30 @@ func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []b
 	return next, len(data), nil
 }
 
+func (d *DiskWarmupCache) openFillDirectory() (*os.File, error) {
+	root, release, err := d.cacheRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return root.Open(".")
+}
+
+func (d *DiskWarmupCache) checkFillDirectory() error {
+	f, err := d.openFillDirectory()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	return unix.Faccessat(int(f.Fd()), ".", unix.W_OK, 0)
+}
+
 // syncFillDirectory makes the staged rename durable before publishing new tail coverage.
-func syncFillDirectory(dir string) bool {
-	f, err := os.Open(dir)
+func (d *DiskWarmupCache) syncFillDirectory() bool {
+	if d.indexDir == "" || d.indexDir != d.dir {
+		return false
+	}
+	f, err := d.openFillDirectory()
 	if err != nil {
 		return false
 	}

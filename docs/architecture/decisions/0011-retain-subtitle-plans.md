@@ -36,5 +36,5 @@ still require preparation.
 
 ## Related
 
-- [Operator guide](../../../README.md#hide-embedded-subtitles)
+- [Operator guide](../../playback/subtitles.md#hide-embedded-subtitles)
 - [Warmup eviction policy](0008-catch-up-eviction.md)

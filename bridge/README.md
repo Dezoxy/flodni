@@ -44,7 +44,8 @@ Run with a read-only root filesystem, all Linux capabilities dropped
 and `no-new-privileges` enabled. Set container memory and process
 limits after measuring peak usage with the intended upload sizes.
 
-1. Run Flodni with a dedicated [scoped token](../README.md#the-scopes) granting
+1. Run Flodni with a dedicated
+   [scoped token](../docs/deploy/authentication.md#the-scopes) granting
    `library` and `upload`. The latter handles large torrent uploads.
 2. Give the bridge a private, persistent `/state` directory and a separate
    writable staging directory at `/media/cloud-downloads`. The image
@@ -211,7 +212,7 @@ Drain active filings before changing modes and restart Bridge each time.
    `BRIDGE_TORRENT_READINESS=observe` and check for `mapped_unread`
    on representative movies, episodes and packs.
 2. Review who has the `library` scope. Enable Core's
-   [mounted header check](../README.md#mounted-torrent-header-check)
+   [mounted header check](../docs/reference/file-lifecycle.md#mounted-torrent-header-check)
    with `"torrent_import_readiness": true` in `config.json` and restart
    Core. Set `BRIDGE_TORRENT_READINESS=mounted` and check how often
    Core can sample every file under your existing warming policy.

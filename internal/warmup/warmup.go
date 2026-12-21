@@ -422,7 +422,20 @@ func (d *DiskWarmupCache) removeFile(path string) {
 // removed unlinks path and reports whether it is gone: a file already missing is gone,
 // a failed unlink (read-only directory, a stuck entry) is not, and is logged.
 func (d *DiskWarmupCache) removed(path string) bool {
-	err := d.removeCacheFile(path)
+	return removalSucceeded(path, d.removeCacheFile(path))
+}
+
+// Keep a directory walk and all its unlinks on the same root, even when
+// the cache has no allocation guard to pin the directory across operations.
+func (d *DiskWarmupCache) removedAt(root *os.Root, path string) bool {
+	name, err := cacheLeaf(d.dir, path)
+	if err == nil {
+		err = root.Remove(name)
+	}
+	return removalSucceeded(path, err)
+}
+
+func removalSucceeded(path string, err error) bool {
 	if err != nil && !os.IsNotExist(err) {
 		logf.Info(fmt.Sprintf("[DiskWarmup] remove %s failed: %v", filepath.Base(path), err), "file", filepath.Base(path), "err", err)
 		return false
@@ -743,7 +756,7 @@ func (d *DiskWarmupCache) dropResidue(path string) {
 	if _, ok := d.handles.Load(path); ok {
 		return
 	}
-	fi, err := os.Stat(path)
+	fi, err := d.statCacheFile(path)
 	if err != nil || fi.Size() >= headReadyFloor {
 		return
 	}
@@ -894,7 +907,7 @@ func (d *DiskWarmupCache) processWrite(hash string, fileID int, data []byte, off
 	// whether eviction ran, never the accounting.
 	// Only a chunk at offset 0 can create the file, so only it may make room for it.
 	held := false
-	if _, err := os.Stat(path); off == 0 && os.IsNotExist(err) {
+	if off == 0 && d.cacheFileMissing(path) {
 		if d.allocation != nil {
 			if len(data) == 0 {
 				return
@@ -965,7 +978,7 @@ func (d *DiskWarmupCache) writeHeadWith(path string, off int64, data []byte, wri
 		if entry := val.(sizeEntry); entry.size > FileSize {
 			return
 		}
-	} else if fi, err := os.Stat(path); err == nil && fi.Size() > FileSize {
+	} else if fi, err := d.statCacheFile(path); err == nil && fi.Size() > FileSize {
 		d.sizeCache.Store(path, sizeEntry{size: fi.Size(), updatedAt: time.Now()})
 		return
 	}
@@ -980,7 +993,7 @@ func (d *DiskWarmupCache) writeHeadWith(path string, off int64, data []byte, wri
 		return
 	}
 
-	if _, err := os.Stat(path); os.IsNotExist(err) {
+	if d.cacheFileMissing(path) {
 		// A head file starts at 0. Whatever size the cache still holds for a vanished
 		// file is stale; creating the file at off > 0 would hide a hole behind it.
 		if off != 0 {
@@ -1084,7 +1097,7 @@ func (d *DiskWarmupCache) GetAvailableRange(hash string, fileID int) int64 {
 			return 0
 		}
 		d.missing.Delete(path)
-		if fi, err := os.Stat(path); err == nil && fi.Size() > 0 {
+		if fi, err := d.statCacheFile(path); err == nil && fi.Size() > 0 {
 			logf.Info(fmt.Sprintf("[DiskWarmup] Negative cache hid an existing warmup file (%.1fMB, %s) for %s", float64(fi.Size())/(1<<20), since.Truncate(time.Second), filepath.Base(path)), "file", filepath.Base(path))
 		}
 	}
@@ -1097,7 +1110,7 @@ func (d *DiskWarmupCache) GetAvailableRange(hash string, fileID int) int64 {
 		}
 	}
 
-	fi, err := os.Stat(path)
+	fi, err := d.statCacheFile(path)
 	if err != nil {
 		// Only the entry that was seen: a writer may have stored a newer one since.
 		if hadEntry {
@@ -1110,7 +1123,7 @@ func (d *DiskWarmupCache) GetAvailableRange(hash string, fileID int) int64 {
 		// entry, or the second stat sees its file.
 		seen := time.Now()
 		d.missing.Store(path, seen)
-		if fi, err = os.Stat(path); err != nil {
+		if fi, err = d.statCacheFile(path); err != nil {
 			return 0
 		}
 		d.missing.CompareAndDelete(path, seen)
@@ -1149,7 +1162,7 @@ func (d *DiskWarmupCache) GetAvailableRange(hash string, fileID int) int64 {
 func (d *DiskWarmupCache) removeCorrupt(path string) {
 	d.tailMu.Lock()
 	defer d.tailMu.Unlock()
-	fi, err := os.Stat(path)
+	fi, err := d.statCacheFile(path)
 	if err != nil || fi.Size() <= FileSize+(16*1024*1024) {
 		return
 	}
@@ -1231,7 +1244,7 @@ func (d *DiskWarmupCache) headSize(path string) int64 {
 	if val, ok := d.sizeCache.Load(path); ok {
 		return val.(sizeEntry).size
 	}
-	if fi, err := os.Stat(path); err == nil {
+	if fi, err := d.statCacheFile(path); err == nil {
 		return fi.Size()
 	}
 	return 0
@@ -1329,7 +1342,7 @@ func (d *DiskWarmupCache) writeTailWith(hash string, fileID int, data []byte, ab
 		return
 	}
 
-	if _, err := os.Stat(path); os.IsNotExist(err) {
+	if d.cacheFileMissing(path) {
 		d.missing.Delete(path)
 
 		f, err := d.openWindow(path, held)
@@ -1386,7 +1399,7 @@ func (d *DiskWarmupCache) writeTailWith(hash string, fileID int, data []byte, ab
 	_, pending := d.pendingAlloc[path]
 	// Stage data is already synced, but its rename must also be durable before a
 	// new sidecar can vouch for ranges absent from the previous inode.
-	synced := persistTails && (pending || syncFillDirectory(d.indexDir)) &&
+	synced := persistTails && (pending || d.syncFillDirectory()) &&
 		d.saveCoverage(ch.f, path, tailStart, tailLen, tr, held)
 	if pending {
 		covered, _ := tr.snapshot()
@@ -1453,7 +1466,16 @@ func (d *DiskWarmupCache) removeHashFiles(hash string) {
 	d.tailMu.Lock()
 	defer d.tailMu.Unlock()
 	d.removals.Add(1)
-	entries, _ := os.ReadDir(d.dir)
+	root, release, err := d.cacheRoot()
+	var entries []os.DirEntry
+	if err == nil {
+		defer release()
+		entries, err = readCacheDir(root)
+	}
+	if err != nil {
+		logf.Warn(fmt.Sprintf("[DiskWarmup] removal walk of %s failed: %v: nothing removed", d.dir, err), "dir", d.dir, "err", err)
+		return
+	}
 	prefix := hash + "-"
 	for _, e := range entries {
 		name := e.Name()
@@ -1463,10 +1485,10 @@ func (d *DiskWarmupCache) removeHashFiles(hash string) {
 			d.closeHandle(fullPath)
 			d.sizeCache.Delete(fullPath)
 			d.tailCoverage.Delete(fullPath)
-			if d.removed(fullPath) {
+			if d.removedAt(root, fullPath) {
 				d.debit(fullPath)
 			}
-			d.removeFile(fullPath + coverSuffix)
+			_ = d.removedAt(root, fullPath+coverSuffix)
 			d.lastRead.Delete(splitCacheName(strings.TrimSuffix(strings.TrimSuffix(name, tailSuffix), warmupSuffix)))
 		}
 	}
@@ -1951,7 +1973,7 @@ func (d *DiskWarmupCache) cutHeadLocked(path string, off int64) int64 {
 		return 0
 	}
 	alloc := off
-	if fi, err := os.Stat(path); err == nil {
+	if fi, err := d.statCacheFile(path); err == nil {
 		alloc = max(allocatedBytes(fi), off) // a dense head holds at least its length
 	}
 	d.credit(path, alloc)
@@ -1963,7 +1985,7 @@ func (d *DiskWarmupCache) cutHeadLocked(path string, off int64) int64 {
 // there was one. tailMu held.
 func (d *DiskWarmupCache) dropTailLocked(path string) bool {
 	_, tracked := d.tailCoverage.Load(path)
-	_, statErr := os.Stat(path)
+	_, statErr := d.statCacheFile(path)
 	if !tracked && statErr != nil {
 		return false
 	}
