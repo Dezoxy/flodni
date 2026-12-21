@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { snapshot, liveFlow, watchNetwork, keyRates } from '../web/live-network.mjs';
+import { snapshot, liveFlow, watchNetwork, keyRates, routeReading } from '../web/live-network.mjs';
 
 const traffic = {
   age_ms: 100, interval_ms: 2000, torrent_bps: 0, usenet_bps: 41,
@@ -40,6 +40,44 @@ test('individual paths use only their own measured bytes and preserve real zeros
   assert.doesNotMatch(JSON.stringify(data), /private/);
   const noSwarm = liveFlow(snapshot({ ...core, swarm: null }), 0);
   assert.deepEqual(noSwarm.rates, flow.rates);
+});
+
+test('active widths add a visible floor to linear shares on separate download and delivery scales', () => {
+  const flow = liveFlow(snapshot({ ...core, traffic: { ...traffic, torrent_bps: 100, usenet_bps: 50,
+    delivery_bps: 1000, ram_bps: 500, disk_bps: 250, fetch_bps: 1, usenet_delivery_bps: 249 } }), 0);
+  assert.equal(routeReading(flow, 'torrent').width, 9);
+  assert.equal(routeReading(flow, 'usenet').width, 6);
+  assert.equal(routeReading(flow, 'delivery').width, 12);
+  assert.deepEqual(routeReading(flow, 'ram'), { width: 7.5, rate: '4.0 kbps', percent: '50%' });
+  assert.deepEqual(routeReading(flow, 'disk'), { width: 5.25, rate: '2.0 kbps', percent: '25%' });
+  assert.deepEqual(routeReading(flow, 'fetch'), { width: 3.009, rate: '8 bps', percent: '<1%' });
+  assert.equal(routeReading(flow, 'usenetDelivery').percent, '25%');
+  assert.equal(routeReading({ ...flow, news: false }, 'torrent').width, 12);
+});
+
+test('missing rates never inflate known contributions or substitute a different denominator', () => {
+  const sample = patch => liveFlow(snapshot({ ...core, traffic: { ...traffic, ...patch } }), 0);
+  const partial = sample({ torrent_bps: null, disk_bps: null, fetch_bps: null });
+  assert.deepEqual(routeReading(partial, 'usenet'), { width: 3, rate: '328 bps', percent: '—' });
+  assert.equal(routeReading(partial, 'ram').percent, '12%');
+  assert.equal(routeReading(partial, 'usenetDelivery').percent, '71%');
+  assert.equal(routeReading(sample({ delivery_bps: 1000, ram_bps: 999 }), 'ram').percent, '>99%');
+  assert.equal(routeReading(sample({ delivery_bps: 1000, ram_bps: 1000 }), 'ram').percent, '100%');
+  for (const delivery_bps of [null, 0, 4]) {
+    assert.deepEqual(routeReading(sample({ delivery_bps }), 'ram'), { width: 3, rate: '40 bps', percent: '—' });
+  }
+});
+
+test('idle routes have measured zero rates, while stale, missing and gap samples clear the display', () => {
+  const data = snapshot(core);
+  assert.deepEqual(routeReading(liveFlow(data, 5900), 'fetch'), { width: 1.8, rate: '0 bps', percent: '0%' });
+  const idle = liveFlow(snapshot({ ...core, traffic: { ...traffic, delivery_bps: 0 } }), 0);
+  assert.deepEqual(routeReading(idle, 'fetch'), { width: 1.8, rate: '0 bps', percent: '—' });
+  for (const flow of [liveFlow(data, 5901), liveFlow(snapshot(legacy), 0, true), liveFlow(snapshot({ ...legacy, io }), 0)]) {
+    for (const key of ['torrent', 'usenet', 'delivery', 'ram', 'disk', 'fetch', 'usenetDelivery']) {
+      assert.deepEqual(routeReading(flow, key), { width: 1.8, rate: '—', percent: '—' });
+    }
+  }
 });
 
 test('legacy swarm fallback never credits FUSE, cache occupancy, sockets or a configured limit', () => {
