@@ -61,10 +61,16 @@ are in engineering days. See the
    least two verified reads. The runner reports per-viewer results and
    compares healthy p95 latencies against the matching baseline.
 
-   [DESIGNED] The wider matrix and soak tests remain open. Extend the Linux
-   [FUSE suite](../tests/e2e/run.sh) with synthetic private seeders. Sweep
-   1, 2, 4, 8, 16 and 32 viewers at 8, 25 and 80 Mbps per viewer on shared
-   and separate files. Mix cold and warm starts, scans, seeks near EOF,
+   [IMPLEMENTED] The
+   [short matrix](../tests/e2e/capacity.md#short-capacity-matrix)
+   runs five repeats at 8, 25 and 80 Mbps per viewer for 1, 2, 4 and 8
+   viewers. It checks separate files and, for multiple viewers, a shared
+   file. Each run reports verified reads, sampled seeder payload rate,
+   memory, cache activity, retries and waits.
+
+   [DESIGNED] Extend the Linux [FUSE suite](../tests/e2e/run.sh) to 16
+   and 32 viewers at the same rates on shared and separate files.
+   Mix cold and warm starts, scans, seeks near EOF,
    uncached tail Cues and background jobs. Cut the only seeder for one
    torrent while another stays healthy. Check that private torrents never
    use DHT, PEX or public trackers. Record hardware, limits and source

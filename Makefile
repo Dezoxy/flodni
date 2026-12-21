@@ -26,7 +26,7 @@ PORT      ?= 8080
 
 STRUCTURIZR := docker run --rm -v "$(CURDIR)/$(ARCH_DIR):/w:ro"
 
-.PHONY: help go-check errcheck go-test e2e e2e-capacity validate inspect check docs test view export mermaid-views mermaid-render mermaid pdf clean
+.PHONY: help go-check errcheck go-test e2e e2e-capacity e2e-matrix validate inspect check docs test view export mermaid-views mermaid-render mermaid pdf clean
 .DEFAULT_GOAL := help
 
 ## help            list the targets
@@ -68,16 +68,21 @@ e2e:
 	PROMTOOL_IMAGE=$(PROMTOOL_IMAGE) bash tests/e2e/run.sh flodni:ci flodni-e2e-seeder:ci
 
 ## e2e-capacity    four synthetic viewers on FUSE, five baseline/outage pairs (PAIRS=1 for smoke)
+## e2e-matrix      short viewer matrix (MATRIX_CASE=4-25-shared REPEATS=1 for smoke)
 PAIRS ?= 5
-e2e-capacity: SHELL := /bin/bash
-e2e-capacity:
+MATRIX_CASE ?= all
+REPEATS ?= 5
+e2e-capacity: capacity_args = --pairs "$(PAIRS)"
+e2e-matrix: capacity_args = --matrix --case "$(MATRIX_CASE)" --repeats "$(REPEATS)"
+e2e-capacity e2e-matrix: SHELL := /bin/bash
+e2e-capacity e2e-matrix:
 	@set -eo pipefail; \
 	context=$$(mktemp "$${TMPDIR:-/tmp}/flodni-capacity.XXXXXXXX"); \
 	trap 'rm -f -- "$$context"' EXIT; \
 	git ls-files -z | COPYFILE_DISABLE=1 tar --format=ustar -cf "$$context" --no-recursion --null -T -; \
 	docker build -f docker/Dockerfile -t flodni:capacity - < "$$context" >&2; \
 	docker build -f docker/Dockerfile --target e2e-seeder -t flodni-e2e-seeder:capacity - < "$$context" >&2
-	@python3 tests/e2e/capacity.py flodni:capacity flodni-e2e-seeder:capacity --pairs "$(PAIRS)"
+	@python3 tests/e2e/capacity.py flodni:capacity flodni-e2e-seeder:capacity $(capacity_args)
 
 ## validate        parse the workspace with the pinned Structurizr image
 validate:

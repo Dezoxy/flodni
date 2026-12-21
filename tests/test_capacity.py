@@ -27,7 +27,75 @@ def sample(case="baseline"):
     }
 
 
+def matrix_sample(count=4, rate=25, layout="shared"):
+    row = sample()["viewers"][0]
+    return {
+        "case": "matrix", "mbps": rate, "layout": layout,
+        "viewers": [dict(row, id=letter, bytes=96 * 131072) for letter in "ABCDEFGH"[:count]],
+    }
+
+
+def matrix_metrics():
+    lines = [
+        "flodni_readahead_cache_bytes 500", "flodni_fetch_dedup_total 13",
+        'flodni_demand_fetch_attempts_total{attempt="initial"} 11',
+        'flodni_demand_fetch_attempts_total{attempt="retry"} 2',
+    ]
+    for name, label, values in (
+        ("readahead_evictions_total", "reason", ("idle", "ahead", "behind")),
+        ("readahead_discarded_fills_total", "source", ("pump", "prefetch", "demand")),
+        ("demand_fetches_in_flight", "kind", ("direct", "ahead", "subtitle")),
+    ):
+        lines.extend(f'flodni_{name}{{{label}="{v}"}} 1' for v in values)
+    for resource in ("data_slot", "wake_lifecycle"):
+        lines.append(f'flodni_engine_waiters{{resource="{resource}"}} 0')
+        for result in ("acquired", "cancelled", "timeout"):
+            labels = f'{{resource="{resource}",result="{result}"}}'
+            lines.append(f"flodni_engine_waits_total{labels} 1")
+            lines.append(f"flodni_engine_wait_seconds_total{labels} 2.5e-2")
+    return "\n".join(lines)
+
+
 class Results(unittest.TestCase):
+    def test_matrix_requires_exact_requested_workload(self):
+        for change in (
+            lambda r: r.update(mbps=True), lambda r: r.update(mbps=8),
+            lambda r: r.update(layout="separate"), lambda r: r.update(case="outage"),
+            lambda r: r["viewers"].pop(), lambda r: r["viewers"].reverse(),
+            lambda r: r["viewers"][0].update(id="B"),
+            lambda r: r.update(hold_ms=0),
+            lambda r: r["viewers"][0].update(extra="private-fixture"),
+            lambda r: r["viewers"][3].update(bytes=96 * 131072 - 1),
+            lambda r: r["viewers"][0].update(during_hold=1),
+            lambda r: r["viewers"][3].update(seek_ms=1),
+            lambda r: r["viewers"][1].update(stalls=97),
+            lambda r: r["viewers"][2].update(p95_ms=float("nan")),
+        ):
+            result = matrix_sample()
+            change(result)
+            with self.assertRaises(cap.Failure):
+                cap.validate(result, "matrix", (4, 25, "shared"))
+
+    def test_matrix_requires_fixed_aggregate_metrics(self):
+        text = matrix_metrics()
+        stats = cap.matrix_stats(text)
+        self.assertEqual(stats["demand_initial"], 11)
+        self.assertEqual(stats["demand_retries"], 2)
+        self.assertEqual(stats["deduplicated_fetches"], 13)
+        self.assertEqual(stats["data_slot_waits"], 3)
+        self.assertAlmostEqual(stats["wake_lifecycle_wait_seconds"], 0.075)
+        self.assertEqual(stats["discarded_fills"], 3)
+        for bad in (text + "\n" + text, text.split("\n", 1)[1],
+                    text.replace(" 11", " -1"), text.replace("2.5e-2", "NaN")):
+            with self.assertRaises(cap.Failure):
+                cap.matrix_stats(bad)
+
+    def test_matrix_requires_source_activity_but_allows_prefetch(self):
+        for before, after, duration in [(0, 0, 1), (12, 4, 1), (0, 1, 0)]:
+            with self.assertRaises(cap.Failure):
+                cap.source_rate(before, after, duration)
+        self.assertEqual(cap.source_rate(12, 12, 1)["sampled_source_mbps"], 0)
+
     def test_compare_per_viewer_without_timing_gate(self):
         base, outage = sample(), sample("outage")
         base["viewers"][0]["p95_ms"] = 0
@@ -98,13 +166,19 @@ class Runner(unittest.TestCase):
             return "true\ntrue"
         if stage == "ready":
             return "ready"
+        if stage == "source bytes":
+            return next(self.samples)
+        if stage == "read" and "CAPACITY_CASE=matrix" in args:
+            env = dict(item.split("=", 1) for item in args if item.startswith("CAPACITY_"))
+            return json.dumps(matrix_sample(int(env["CAPACITY_VIEWERS"]),
+                                            int(env["CAPACITY_MBPS"]), env["CAPACITY_LAYOUT"]))
         if stage == "read":
             case = next(v for v in args if v.startswith("CAPACITY_CASE=")).split("=")[1]
             data = sample(case)
             data["viewers"][0]["secret"] = "private-fixture"
             return json.dumps(data)
         if stage == "memory":
-            return "VmRSS: 1 kB\nVmHWM: 2 kB\n" + "\n".join(
+            return matrix_metrics() + "\nVmRSS: 1 kB\nVmHWM: 2 kB\n" + "\n".join(
                 f'flodni_cache_buffer_bytes{{holder="{h}"}} 1' for h in cap.HOLDERS
             )
         if "ls" in args:
@@ -117,6 +191,57 @@ class Runner(unittest.TestCase):
             cap.run("core:test", "source:test", pairs)
         self.assertNotIn("private-fixture", output.getvalue())
         return [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def matrix_run(self, *args, samples=None, expected=0):
+        self.samples = iter(samples or ["10", "2000010"] * 105)
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(cap, "docker", self.fake), patch.object(cap.time, "sleep") as pause, \
+                patch.object(cap.time, "monotonic", side_effect=[0, 1, 3] * 105), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            code = cap.main(["core:test", "source:test", "--matrix", *args])
+        self.assertEqual(code, expected, errors.getvalue())
+        self.assertNotIn("private-fixture", output.getvalue() + errors.getvalue())
+        if not code:
+            pause.assert_called_with(0.25)
+        return [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def test_matrix_default_and_controls(self):
+        events = self.matrix_run()
+        self.assertEqual(events[0]["event"], "environment")
+        self.assertEqual(events[-1]["event"], "complete")
+        rows = events[1:-1]
+        self.assertEqual(len(rows), 105)
+        actual = {(r["viewer_count"], r["mbps"], r["layout"], r["repeat"]) for r in rows}
+        self.assertEqual(actual, {
+            (n, rate, layout, repeat) for n in (1, 2, 4, 8) for rate in (8, 25, 80)
+            for layout in ("shared", "separate") if n > 1 or layout == "separate"
+            for repeat in range(1, 6)
+        })
+        nets = [a[-1] for a in self.commands if a[:2] == ("network", "create")]
+        self.assertEqual(len(set(nets)), 105)
+        envs = [sorted(v for v in a if v.startswith("CAPACITY_")) for a in self.commands
+                if "CAPACITY_CASE=matrix" in a]
+        self.assertEqual(len(envs), 210)
+        self.assertEqual(envs[::2], envs[1::2])
+        self.assertFalse(any("source.held" in v for a in self.commands for v in a))
+
+    def test_matrix_smoke_and_failure(self):
+        flags = ["--case", "8-80-shared", "--repeats", "1"]
+        env, row, end = self.matrix_run(*flags)
+        self.assertEqual(end, {"event": "complete", "cases": 1, "repeats": 1})
+        self.assertEqual([v["id"] for v in row["viewers"]], list("ABCDEFGH"))
+        self.assertEqual(row["sampled_source_mbps"], 8)
+        self.assertEqual(row["source_total_bytes"], 2000010)
+        self.assertEqual(row["sampled_source_bytes"], 2000000)
+        self.assertEqual(row["core"]["demand_retries"], 2)
+        self.assertEqual(row["buffer_bytes"], 10)
+        for bad in (["1", "0"], ["0", "0"], ["-1"], ["2.0"], ["private-fixture"]):
+            self.commands.clear()
+            self.assertEqual(self.matrix_run(*flags, samples=bad, expected=1), [env])
+            self.assertIn(("network", "rm", "owned"), self.commands)
+        for args in (["--case", "1-25-shared"], ["--pairs", "1"], ["--repeats", "0"]):
+            with self.assertRaises(SystemExit):
+                self.matrix_run(*args)
 
     def test_fresh_pairs_and_scoped_cleanup(self):
         events = self.run_mock(5)
@@ -196,6 +321,21 @@ class Runner(unittest.TestCase):
         ):
             with self.subTest(unknown=unknown):
                 self.assertEqual(message(unknown), "read exited 1")
+
+    def test_known_reader_errors_match_workload(self):
+        for mode, reason, known in (
+            ("matrix", "viewer H: read 96: wrong bytes", True),
+            ("matrix", "viewer H: read 97: wrong bytes", False),
+            ("matrix", "viewer Z: read 1: wrong bytes", False),
+            ("baseline", "viewer H: read 1: wrong bytes", False),
+            ("matrix", "insufficient matrix overlap", True),
+            ("matrix", "insufficient matrix overlap /private-fixture", False),
+            ("outage", "insufficient matrix overlap", False),
+        ):
+            error = subprocess.CalledProcessError(1, "private-fixture", stderr=f"FAIL: {reason}")
+            with patch.object(cap.subprocess, "run", side_effect=error), self.assertRaises(cap.Failure) as raised:
+                cap.docker("read", "exec", "-e", "CAPACITY_CASE=" + mode)
+            self.assertEqual(str(raised.exception), "read " + reason if known else "read exited 1")
 
     def test_cli_failure_is_bounded_and_redacted(self):
         for error in (subprocess.TimeoutExpired("private-fixture", 5),

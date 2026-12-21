@@ -20,7 +20,7 @@ func TestCapacityChecksEveryByte(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expected := capacityDigests(0)
+	expected := capacityDigests(0, 0, 1, false)
 	if err := verifyCapacityRead(data, len(data), nil, expected[0]); err != nil {
 		t.Fatal(err)
 	}
@@ -38,24 +38,24 @@ func TestCapacityHoldProof(t *testing.T) {
 	hold := capacitySpan{now, now.Add(2 * time.Second)}
 	seek := capacitySpan{now.Add(-time.Millisecond), hold.end.Add(time.Millisecond)}
 	valid := [4]capacityViewer{{DuringHold: 3}, {DuringHold: 2}, {DuringHold: 9}, {}}
-	if err := checkCapacityHold("outage", hold, seek, valid); err != nil {
+	if err := checkCapacityHold("outage", hold, seek, valid[:]); err != nil {
 		t.Fatal(err)
 	}
 	for i := range 3 {
 		short := valid
 		short[i].DuringHold = 1
-		if checkCapacityHold("outage", hold, seek, short) == nil {
+		if checkCapacityHold("outage", hold, seek, short[:]) == nil {
 			t.Fatalf("missed insufficient progress for viewer %d", i)
 		}
 	}
 	for _, mode := range []string{"baseline", "outage"} {
 		for _, bad := range []capacitySpan{{seek.start, now}, {seek.start, now.Add(time.Second)}, {now.Add(time.Second), seek.end}} {
-			if checkCapacityHold(mode, hold, bad, valid) == nil {
+			if checkCapacityHold(mode, hold, bad, valid[:]) == nil {
 				t.Fatalf("%s accepted a cached, early or late seek", mode)
 			}
 		}
 	}
-	if err := checkCapacityHold("baseline", capacitySpan{now, now.Add(time.Microsecond)}, seek, [4]capacityViewer{}); err != nil {
+	if err := checkCapacityHold("baseline", capacitySpan{now, now.Add(time.Microsecond)}, seek, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -71,12 +71,18 @@ func TestCapacityTiming(t *testing.T) {
 	reads[capacityPrefix].end = at(capacityPrefix*1000 + 800)
 	reads[3].end = at(3600) // Exactly 500ms is not a stall.
 	reads[4].end = at(4601)
-	m := measureCapacity(3, open, reads, capacitySpan{at(1101), at(4500)})
+	reader := capacityReader{open: open, reads: reads, seek: true}
+	m := reader.measure(3, capacitySpan{at(1101), at(4500)})
 	if m.FirstMS != 600 || m.SeekMS != 700 || m.P95MS != 1 || m.P99MS != 500 || m.Stalls != 3 || m.MaxGapMS != 1699 || m.DuringHold != 2 || m.Bytes != capacityReads*capacityChunk {
 		t.Fatalf("wrong latency or fully contained progress: %+v", m)
 	}
 	if want := float64(m.Bytes*8) / reads[len(reads)-1].end.Sub(open).Seconds() / 1e6; m.Mbps != want {
 		t.Fatalf("mbps %v, want %v", m.Mbps, want)
+	}
+	reader.seek = false
+	reader.reads = reads[:matrixReads]
+	if steady := reader.measure(3, capacitySpan{}); steady.SeekMS != 0 || steady.P99MS != 700 || steady.DuringHold != 0 {
+		t.Fatalf("matrix viewer D excluded an ordinary read: %+v", steady)
 	}
 }
 
