@@ -1,7 +1,4 @@
-.pb-summary, .pb-list {
-  container-type: inline-size;
-  overflow-wrap: anywhere;
-}
+.pb-summary, .pb-list { overflow-wrap: anywhere; }
 .pb-summary .panel-head, .pb-list .panel-head { min-height: 0; padding-block: 8px; }
 .pb-summary .panel-head { border: 0; font-size: .85rem; }
 .pb-summary .metrics {
@@ -63,28 +60,58 @@
 .pb-table thead th:nth-child(4) { width: 16%; }
 .pb-table thead th:nth-child(5) { width: 13%; }
 .pb-table thead th:last-child { width: 62px; text-align: center; }
+.pb-unconfirmed-group td { padding: 0; }
+.pb-unconfirmed-toggle {
+  display: flex;
+  justify-content: flex-start;
+  gap: 6px 12px;
+  width: 100%;
+  min-height: 44px;
+  height: auto;
+  padding: 9px var(--gutter);
+  color: var(--focus);
+  font-weight: 600;
+}
+.pb-unconfirmed-toggle::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  margin: 0 6px 3px auto;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+  flex: none;
+}
+.pb-unconfirmed-toggle[aria-expanded=true]::after { transform: rotate(225deg); margin-block: 3px 0; }
+.pb-unconfirmed-toggle:focus-visible { outline-offset: -3px; }
 .pb-table thead th:nth-child(6), .pb-table thead th:nth-child(7),
 .pb-compact .pb-rate, .pb-compact .pb-coverage { text-align: right; }
 .pb-session {
-  border-top: 1px solid var(--line);
+  background: var(--surface);
+  border-top: 1px solid color-mix(in srgb, var(--edge) 45%, var(--line));
   --read: var(--ink);
   --piece: var(--focus);
   --ahead: var(--good);
 }
-.pb-confirmed + .pb-unconfirmed { border-top: 2px solid var(--edge); }
+@container (width > 63rem) {
+  .pb-session:nth-child(even of .pb-session) { background: var(--input); }
+  .pb-confirmed + .pb-unconfirmed, .pb-unconfirmed-group { border-top: 2px solid var(--edge); }
+  .pb-session:has(.pb-toggle[aria-expanded=true]) :is(.pb-name, .pb-diagnostics) {
+    box-shadow: inset 3px 0 var(--focus);
+  }
+}
 .pb-unconfirmed { color: var(--muted); }
-.pb-compact:hover, .pb-session:has(.pb-toggle[aria-expanded=true]) { background: var(--input); }
-.pb-name h3 { margin: 0; font-size: 1rem; line-height: 1.3; font-weight: 600; }
+.pb-name h3 { margin: 0; color: var(--ink); font-size: 1.05rem; line-height: 1.3; font-weight: 650; }
 .pb-player, .pb-client, .pb-stream, .pb-warning { display: block; }
 .pb-client, .pb-stream, .pb-warning { font-size: .86rem; color: var(--muted); }
 .pb-warning { color: var(--bad); font-weight: 600; }
 .pb-time, .pb-rate, .pb-coverage { font-variant-numeric: tabular-nums; }
 .pb-time { font-size: .87rem; }
-.pb-toggle { margin: auto; }
+.pb-toggle { margin: auto; color: var(--focus); }
 .pb-toggle svg { width: 18px; height: 18px; }
 .pb-toggle[aria-expanded=true] svg { transform: rotate(180deg); }
 .pb-details td { padding: 0; }
-.pb-diagnostics { padding: 12px var(--gutter) 18px; color: var(--ink); background: var(--surface); }
+.pb-diagnostics { padding: 12px var(--gutter) 18px; color: var(--ink); border-top: 1px solid var(--line); }
 .pb-diagnostics > p { font-size: .9rem; }
 .pb-line, .pb-delivery, .pb-events, .pb-stalls { display: flex; flex-wrap: wrap; align-items: center; }
 .pb-line, .pb-stalls, .pb-delivery { gap: 8px 16px; }
@@ -195,7 +222,17 @@
 
 @container (max-width: 63rem) {
   .pb-summary .metrics div { flex-direction: column-reverse; gap: 0; }
-  .pb-table, .pb-session, .pb-details, .pb-details td { display: block; }
+  .pb-list { border: 0; background: var(--canvas); box-shadow: none; }
+  .pb-list .panel-head, .pb-empty, .pb-session, .pb-unconfirmed-group {
+    border: 1px solid color-mix(in srgb, var(--edge) 45%, var(--line));
+    border-radius: var(--radius);
+    background: var(--surface);
+  }
+  .pb-table { display: grid; gap: 12px; }
+  .pb-table, .pb-empty { margin-top: 12px; }
+  .pb-session, .pb-details, .pb-details td { display: block; }
+  .pb-unconfirmed-group, .pb-unconfirmed-group tr, .pb-unconfirmed-group td { display: block; }
+  .pb-session:has(.pb-toggle[aria-expanded=true]) { border-color: var(--focus); }
   .pb-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .pb-compact {
     display: grid;

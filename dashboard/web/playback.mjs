@@ -128,15 +128,18 @@ export function playback(core, elapsedMs = 0) {
     playing: rows.filter(row => row.plex?.state === 'playing').length,
     paused: rows.filter(row => row.plex?.state === 'paused').length,
     attention: rows.filter(row => row.warning).length,
+    unconfirmedAttention: rows.filter(row => !row.confirmed && row.warning).length,
     partial: total > rows.length, age, fresh,
     expiresInMs: fresh ? (46 - sampleAge) * 1000 - elapsedMs : 0,
   };
 }
 
-export function visibleRows(data, filter) {
-  if (filter === 'all') return data.rows;
-  if (filter === 'attention') return data.rows.filter(row => row.warning);
-  return data.rows.filter(row => row.confirmed === (filter === 'confirmed'));
+export function visibleRows(data, filter, unconfirmedOpen = false) {
+  return data.rows.filter(row => {
+    if (filter === 'all') return row.confirmed || unconfirmedOpen;
+    if (filter === 'attention') return row.warning;
+    return row.confirmed === (filter === 'confirmed');
+  }).sort((a, b) => b.confirmed - a.confirmed);
 }
 
 const playerLabel = row => row.plex?.player_label ?? row.player_label;
@@ -497,6 +500,15 @@ function render(container, { signal }) {
     headings.append(th);
   }
   head.append(headings);
+  const unconfirmed = el('tbody', 'pb-unconfirmed-group');
+  const groupRow = el('tr');
+  const groupCell = el('td');
+  groupCell.colSpan = columns.length;
+  const groupToggle = el('button', 'pb-unconfirmed-toggle');
+  groupToggle.type = 'button';
+  groupCell.append(groupToggle);
+  groupRow.append(groupCell);
+  unconfirmed.append(groupRow);
   const empty = el('p', 'pb-empty', 'No matching sessions in this sample.');
   list.append(toolbar, table, empty);
   const key = el('details', 'panel pb-key');
@@ -518,12 +530,18 @@ function render(container, { signal }) {
   signal.addEventListener('abort', clearDeliveryTimers, { once: true });
   let data;
   let filter = 'all';
+  let unconfirmedOpen = false;
+  const hasGroup = () => filter === 'all' && data.unconfirmed > 0;
+  groupToggle.onclick = () => {
+    unconfirmedOpen = !unconfirmedOpen;
+    showRows();
+  };
   let disclosures = new Map();
   let allExpanded = false;
   function updateAll() {
     const visible = [...disclosures.values()].filter(group => group.controls.length);
-    all.disabled = !visible.length;
-    allExpanded = visible.length > 0 && visible.every(group => group.expanded);
+    all.disabled = !visible.length && !hasGroup();
+    allExpanded = (!hasGroup() || unconfirmedOpen) && visible.length > 0 && visible.every(group => group.expanded);
     all.textContent = allExpanded ? 'Hide all details' : 'Show all details';
   }
   function setExpanded(group, expanded) {
@@ -535,8 +553,13 @@ function render(container, { signal }) {
     updateAll();
   }
   all.onclick = () => {
+    const expand = !allExpanded;
+    if (hasGroup() && !unconfirmedOpen) {
+      unconfirmedOpen = true;
+      showRows();
+    }
     for (const group of disclosures.values()) {
-      if (group.controls.length) setExpanded(group, !allExpanded);
+      if (group.controls.length) setExpanded(group, expand);
     }
     updateAll();
   };
@@ -544,15 +567,23 @@ function render(container, { signal }) {
     for (const button of filters.children) {
       button.setAttribute('aria-pressed', button.value === filter);
     }
-    const rows = visibleRows(data, filter).slice().sort((a, b) => b.confirmed - a.confirmed);
+    const rows = visibleRows(data, filter, unconfirmedOpen);
     clearDeliveryTimers();
     const previous = disclosures;
     disclosures = detailGroups(data.rows, previous);
     for (const group of disclosures.values()) group.controls = [];
     const bodies = rows.map(row => session(row, disclosures.get(displayKey(row)), timers, toggleGroup));
+    if (hasGroup()) {
+      groupToggle.setAttribute('aria-expanded', unconfirmedOpen);
+      groupToggle.textContent = 'Unconfirmed · ' + number(data.unconfirmed);
+      const warnings = data.unconfirmedAttention;
+      if (warnings) groupToggle.append(el('span', 'pb-warning', number(warnings) +
+        (warnings === 1 ? ' read warning' : ' read warnings')));
+      bodies.splice(data.confirmed, 0, unconfirmed);
+    }
     // Duplicate buttons operate on the whole group. Only the keyboard cursor
     // has an ordinal, and only while the same number of controls is visible.
-    let focus;
+    let focus = hasGroup() && document.activeElement === groupToggle ? groupToggle : null;
     for (const [key, group] of disclosures) {
       const old = previous.get(key);
       if (old?.count !== group.count || old.controls.length !== group.controls.length) continue;
@@ -560,8 +591,8 @@ function render(container, { signal }) {
       if (index >= 0) focus = group.controls[index].toggle;
     }
     table.replaceChildren(head, ...bodies);
-    table.hidden = !rows.length;
-    empty.hidden = !!rows.length;
+    table.hidden = !bodies.length;
+    empty.hidden = !!bodies.length;
     updateAll();
     focus?.focus({ preventScroll: true });
   }

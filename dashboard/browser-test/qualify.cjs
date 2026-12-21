@@ -24,15 +24,39 @@ async function loaded(page, id) {
   assert.ok((await page.locator('main').textContent()).includes(evidence), 'missing data for ' + id);
   assert.equal(await page.locator('#views a[aria-current=page]').getAttribute('href'), '#' + id);
   if (id === 'overview') {
+    assert.equal(await page.locator('.ov-summary .ov-open dd').innerText(), '2');
+    await verticalOrder(page, ['.ov-summary', '.ov-session', '.ov-grid-panels']);
     assert.match(await page.locator('.ov-service p').innerText(), /^v2026\.12\.29 · Uptime /);
   }
+  if (id === 'live-network') {
+    await verticalOrder(page, ['.net-rates', '.net-graph', '.net-metrics']);
+    assert.ok(await page.locator('details#net-details:not([open])').isVisible());
+  }
   if (id === 'service-health') {
-    const core = page.locator('.health-cards section').filter({ has: page.getByRole('heading', { name: 'Core' }) });
-    assert.equal(await core.locator('dd').first().innerText(), 'v2026.12.29');
+    for (const [name, version] of [['Core', 'v2026.12.29'], ['Bridge', '2026.12.1']]) {
+      const card = page.locator('.health-cards section').filter({ has: page.getByRole('heading', { name }) });
+      assert.equal(await card.locator('dd').first().innerText(), version);
+    }
   }
 }
 
 const click = (page, name) => page.getByRole('button', { name, exact: true }).click();
+
+async function verticalOrder(page, selectors) {
+  let bottom = -Infinity;
+  for (const selector of selectors) {
+    const box = await page.locator(selector).first().boundingBox();
+    assert.ok(box && box.y >= bottom, 'misplaced ' + selector);
+    bottom = box.y + box.height;
+  }
+}
+
+async function disclose(page, selector) {
+  const details = page.locator('details' + selector);
+  assert.equal(await details.getAttribute('open'), null);
+  await details.locator(':scope > summary').press('Enter');
+  assert.ok(await details.evaluate(node => node.open));
+}
 
 async function metric(page, label, expected, scope = page) {
   const pair = scope.locator('dl > div').filter({ has: page.getByText(label, { exact: true }) });
@@ -65,28 +89,43 @@ async function concurrentPlayback(page, lab) {
   const winter = rows.filter({ hasText: 'Winter Atlas' });
   const toggle = winter.getByRole('button', { name: /Details.*Winter Atlas/ });
   const details = winter.locator('.pb-details');
+  const group = page.locator('.pb-unconfirmed-group .pb-unconfirmed-toggle');
   const summary = page.locator('.pb-summary .metrics');
   assert.deepEqual(await summary.locator('dt').allTextContents(), ['Open sessions', 'Playing', 'Paused', 'Attention']);
-  assert.deepEqual(await summary.locator('dd').allTextContents(), ['8', '3', '1', '2']);
+  assert.deepEqual(await summary.locator('dd').allTextContents(), ['8', '3', '1', '3']);
   assert.deepEqual(await page.locator('.pb-group').allTextContents(), ['Confirmed · 5', 'Unconfirmed · 3']);
   const table = page.getByRole('table', { name: 'Open files' });
   assert.ok(await table.getByRole('columnheader', { name: 'Delivery' }).isVisible());
-  assert.equal(await compact.count(), 8);
+  assert.equal(await compact.count(), 5);
+  assert.equal(await group.getAttribute('aria-expanded'), 'false');
+  assert.match(await group.innerText(), /Unconfirmed · 3/);
+  assert.equal(await group.locator('.pb-warning').innerText(), '1 read warning');
+  const stripes = await rows.evaluateAll(nodes => nodes.map(node => getComputedStyle(node).backgroundColor));
+  assert.notEqual(stripes[0], stripes[1]);
+  assert.equal(stripes[0], stripes[2]);
   assert.equal(await expanded.count(), 0);
   assert.equal(await compact.first().evaluate(node => getComputedStyle(node).display), 'table-row');
   assert.equal(await winter.locator('.pb-state').innerText(), 'Playing');
   assert.equal(await winter.locator('.pb-rate').innerText(), '24.0 Mbps');
   assert.equal(await winter.locator('.pb-time').innerText(), '0:12:25 / 1:13:45');
   assert.equal(await rows.filter({ hasText: 'Paper Moons' }).locator('.pb-state').innerText(), 'Paused');
+  await group.press('Enter');
+  assert.equal(await rows.count(), 8);
   await click(page, 'Confirmed');
   assert.equal(await rows.count(), 5);
   await click(page, 'Unconfirmed');
   assert.equal(await rows.count(), 3);
+  assert.equal(await group.count(), 0);
   await click(page, 'Attention');
-  assert.deepEqual((await rows.locator('.pb-name h3').allTextContents()).sort(), ['Northern Lights', 'Winter Atlas S01E02']);
-  assert.deepEqual((await rows.locator('.pb-warning').allTextContents()).sort(), ['Failed read', 'Slow read']);
-  assert.deepEqual(await summary.locator('dd').allTextContents(), ['8', '3', '1', '2']);
+  assert.equal(await group.count(), 0);
+  assert.deepEqual((await rows.locator('.pb-name h3').allTextContents()).sort(),
+    ['Hidden title', 'Northern Lights', 'Winter Atlas S01E02']);
+  assert.deepEqual((await rows.locator('.pb-warning').allTextContents()).sort(), ['Failed read', 'Failed read', 'Slow read']);
+  assert.deepEqual(await summary.locator('dd').allTextContents(), ['8', '3', '1', '3']);
   await click(page, 'All');
+  assert.equal(await group.getAttribute('aria-expanded'), 'true');
+  await group.press('Space');
+  assert.equal(await rows.count(), 5);
   await click(page, 'Show all details');
   assert.equal(await expanded.count(), 8);
   await metric(page, 'First byte', '0 ms', rows.filter({ hasText: 'Northern Lights' }));
@@ -94,9 +133,15 @@ async function concurrentPlayback(page, lab) {
     await page.setViewportSize({ width, height: 700 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= width,
       'expanded playback overflow at ' + width);
-    if (width < 400) assert.equal(await compact.first().evaluate(node => getComputedStyle(node).display), 'grid');
+    if (width < 400) {
+      assert.equal(await compact.first().evaluate(node => getComputedStyle(node).display), 'grid');
+      const gap = await rows.evaluateAll(nodes =>
+        nodes[1].getBoundingClientRect().top - nodes[0].getBoundingClientRect().bottom);
+      assert.ok(gap > 0, 'mobile streams touch');
+    }
   }
   await click(page, 'Hide all details');
+  assert.equal(await group.getAttribute('aria-expanded'), 'true');
   assert.equal(await expanded.count(), 0);
   await toggle.press('Enter');
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
@@ -109,6 +154,7 @@ async function concurrentPlayback(page, lab) {
   lab.concurrent = { delivery: 2000000 };
   await poll(page, lab);
   await winter.locator('.pb-rate').filter({ hasText: '16.0 Mbps' }).waitFor();
+  assert.equal(await group.getAttribute('aria-expanded'), 'true');
   assert.equal(await page.evaluate(() => window.scrollY), position, 'expanded playback scroll after refresh');
   assert.ok(await toggle.evaluate(node => node === document.activeElement));
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
@@ -133,12 +179,17 @@ async function concurrentPlayback(page, lab) {
 }
 
 async function cache(page) {
+  const used = page.locator('.ca-gauge progress.ca-used');
+  assert.deepEqual(await used.evaluateAll(bars => bars.map(bar => bar.position)), [1812 / 4096, 172 / 256]);
+  assert.equal(await page.locator('.ca-gauge progress.ca-active').evaluate(bar => bar.position), 920 / 4096);
+  await disclose(page, '.ca-extra');
   await metric(page, 'Warm heads', '815');
   await metric(page, 'Warm tails', '743');
   await metric(page, 'Volume use', 'Unobserved');
 }
 
 async function usenet(page) {
+  await disclose(page, '.un-storage');
   await metric(page, 'Releases', '76');
   const rejected = page.locator('.un-measures [value=rejected] strong');
   assert.equal(await rejected.innerText(), '5');
@@ -148,6 +199,8 @@ async function usenet(page) {
 
 async function trends(page) {
   const total = page.locator('.tr-total strong');
+  await disclose(page, '.tr-breakdown');
+  await page.locator('.tr-table').waitFor();
   assert.equal(await total.innerText(), '17');
   await click(page, '30 days');
   assert.equal(await total.innerText(), '28');
@@ -165,9 +218,13 @@ async function trends(page) {
 
 async function library(page, lab) {
   const titles = page.locator('.mv-card h3');
-  assert.equal(await titles.count(), 24);
+  assert.equal(await page.locator('.mv-list .mv-card').count(), 24);
+  await click(page, 'Grid');
+  assert.equal(await page.locator('.mv-grid .mv-card').count(), 24);
   await click(page, 'Next page');
   assert.deepEqual(await titles.allTextContents(), ['Hidden title']);
+  await click(page, 'List');
+  assert.deepEqual(await page.locator('.mv-list .mv-card h3').allTextContents(), ['Hidden title']);
   await page.getByRole('searchbox', { name: 'Search titles or episodes' }).fill('Paper');
   assert.deepEqual(await titles.allTextContents(), ['Paper Moons 2025']);
   lab.expect([]);
@@ -187,20 +244,95 @@ async function library(page, lab) {
 async function navigation(page, lab) {
   const search = page.getByRole('searchbox', { name: 'Search titles' });
   assert.ok((await page.locator('main').textContent()).includes('Hidden title'));
+  const groups = () => page.locator('.import-list tbody tr').evaluateAll(rows => rows.map(row => row.dataset.group));
+  const priority = ['failed', 'held', 'active', 'unresolved', 'imported'];
+  assert.deepEqual(await groups(), priority);
+  for (const value of priority) {
+    await page.locator('.import-quick button[value=' + value + ']').click();
+    assert.deepEqual(await groups(), [value]);
+  }
+  await search.fill('Winter');
+  assert.deepEqual(await groups(), []);
   await search.fill('Paper');
-  assert.equal(await page.locator('.import-list tbody tr').count(), 1);
+  assert.deepEqual(await groups(), ['imported']);
   await page.getByRole('button', { name: 'Reset', exact: true }).click();
-  assert.equal(await page.locator('.import-list tbody tr').count(), 3);
+  assert.deepEqual(await groups(), priority);
+  assert.equal(await page.locator('.import-quick [aria-pressed=true]').getAttribute('value'), 'all');
   lab.expect([]);
 
+  const sidebar = page.locator('#sidebar');
+  const openWidth = (await sidebar.boundingBox()).width;
+  await page.locator('#close').click();
+  assert.ok(await page.locator('#sidebar[data-collapsed]').isVisible());
+  assert.ok((await sidebar.boundingBox()).width < openWidth);
+  assert.equal(await page.locator('#views a:visible').count(), Object.keys(routes).length);
+  await page.locator('#close').click();
+  assert.equal((await sidebar.boundingBox()).width, openWidth);
+  await page.keyboard.press('Control+k');
+  await page.waitForSelector('#find:focus');
   await page.locator('#find').fill('Live network');
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('Enter');
   await loaded(page, 'live-network');
   lab.expect(['core'], assets('live-network'));
 
+  const shortcuts = page.locator('#shortcuts');
+  await page.setViewportSize({ width: 761, height: 844 });
+  assert.ok(await sidebar.isVisible());
+  assert.ok(await shortcuts.isHidden());
+  await page.setViewportSize({ width: 760, height: 844 });
+  await sidebar.waitFor({ state: 'hidden' });
+  assert.ok(await shortcuts.isVisible());
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.locator('#open').click();
+  assert.deepEqual(await shortcuts.locator('a:visible').evaluateAll(links => links.map(link => link.hash)),
+    ['#overview', '#playback', '#live-network', '#imports']);
+  const current = shortcuts.locator('a[aria-current=page]');
+  assert.equal(await current.getAttribute('href'), '#live-network');
+  async function shortcut(id, extra = []) {
+    await shortcuts.locator('a[href="#' + id + '"]').tap();
+    await loaded(page, id);
+    assert.equal(await current.getAttribute('href'), '#' + id);
+    assert.equal(await page.evaluate(() => window.scrollY), 0, 'scroll on navigation to ' + id);
+    lab.expect(['core'], extra);
+  }
+  await shortcut('overview', assets('overview'));
+  await shortcut('playback', assets('playback'));
+  await page.locator('.pb-toggle').tap();
+  // Both modules are already loaded. A fast navigation must reset scroll
+  // even when the previous view never shrinks between frames.
+  for (const id of ['overview', 'playback']) {
+    assert.ok(await page.evaluate(() => {
+      window.scrollTo(0, 400);
+      return window.scrollY > 0;
+    }));
+    await shortcut(id);
+  }
+  await page.setViewportSize({ width: 320, height: 680 });
+  await page.locator('#open').tap();
+  await page.waitForSelector('#drawer[open]');
+  await page.keyboard.press('Meta+k');
+  await page.waitForSelector('#drawer', { state: 'hidden' });
+  await page.waitForSelector('#find:focus');
+  // Typing through the keyboard cannot refocus an input that lost focus
+  // when the modal drawer closed.
+  await page.keyboard.type('Cache');
+  assert.ok(await page.locator('#find:focus').isVisible());
+  assert.equal(await page.locator('#find').inputValue(), 'Cache');
+  assert.ok(await page.locator('#results a[href="#cache"]').isVisible());
+  await page.keyboard.press('Escape');
+  await page.locator('#find').waitFor({ state: 'hidden' });
+  assert.ok(await page.locator('#results').isHidden());
+  await page.locator('#search-toggle').tap();
+  await page.waitForSelector('#find:focus');
+  await page.locator('#find').fill('Cache');
+  // A real tap exercises WebKit's focusout before the link click.
+  await page.locator('#results a[href="#cache"]').tap();
+  await loaded(page, 'cache');
+  await page.locator('#find').waitFor({ state: 'hidden' });
+  assert.ok(await page.locator('#open[data-current]').isVisible());
+  assert.equal(await current.count(), 0);
+  lab.expect(['core'], assets('cache'));
+  await page.locator('#open').tap();
   await page.waitForSelector('#drawer[open]');
   await page.keyboard.press('Escape');
   await page.waitForSelector('#drawer', { state: 'hidden' });
@@ -213,17 +345,29 @@ async function navigation(page, lab) {
 
 async function recovery(page, lab) {
   const status = page.locator('.health-cards .state');
+  const summary = page.locator('.health-summary');
   const online = ['Online', 'Online', 'Online'];
   assert.deepEqual(await status.allTextContents(), online);
+  assert.equal(await summary.getAttribute('data-state'), 'online');
+  await disclose(page, '.health-history');
+  assert.equal(await page.locator('.checks tbody tr:visible').count(), 3);
   lab.failCore = true;
-  await page.locator('#refresh').click();
+  // Sample synchronously before any loopback response can arrive.
+  const pending = await page.evaluate(() => {
+    document.querySelector('#refresh').click();
+    return document.querySelector('.health-summary').dataset.state;
+  });
+  assert.equal(pending, 'pending');
   await page.waitForSelector('main[aria-busy=false] .health-cards [data-state=error]');
   assert.deepEqual(await status.allTextContents(), ['Online', 'Unavailable', 'Online']);
+  assert.equal(await summary.getAttribute('data-state'), 'error');
+  assert.match(await summary.innerText(), /Core · Unavailable/);
   lab.expect(routes['service-health'].api);
   lab.failCore = false;
   await page.locator('#refresh').click();
   await loaded(page, 'service-health');
   assert.deepEqual(await status.allTextContents(), online);
+  assert.equal(await summary.getAttribute('data-state'), 'online');
   lab.expect(routes['service-health'].api);
 }
 
@@ -248,7 +392,7 @@ async function telemetry(page, lab) {
   }
 
   const plot = page.locator('.ov-history');
-  const rates = '.ov-legend .ov-flow-rate strong';
+  const rates = '.ov-summary .ov-flow-rate strong';
   assert.ok(await plot.isVisible());
   assert.equal(await plot.getAttribute('aria-valuemax'), '300000');
   assert.deepEqual(await values(rates), ['32.0', '0', '0']);
@@ -261,6 +405,7 @@ async function telemetry(page, lab) {
   assert.equal(await plot.getAttribute('aria-valuemax'), '3600000');
   await plot.press('Home');
   assert.match(await plot.getAttribute('aria-valuetext'), /File delivery 16\.0 Mbps/);
+  assert.deepEqual(await values(rates), ['32.0', '0', '0']);
   await plot.press('Escape');
   lab.telemetry = { active: true, age: 5000 };
   await poll(page, lab);
@@ -270,6 +415,7 @@ async function telemetry(page, lab) {
   assert.ok(await plot.evaluate(node => node === document.activeElement));
   await page.clock.runFor(1001);
   assert.match(await page.locator('.ov-missing').innerText(), /Stale traffic/);
+  assert.deepEqual(await values(rates), ['—', '—', '—']);
   assert.ok(await plot.isHidden());
   lab.expect([]);
   lab.telemetry = { active: true, age: 0 };
@@ -303,26 +449,36 @@ async function telemetry(page, lab) {
 
   await navigate('cache');
   assert.equal(await page.locator('.ca-filesystem .ca-legend strong').innerText(), '120.0 GiB');
+  await disclose(page, '.ca-extra');
   await metric(page, 'Volume use', '384.0 GiB');
   assert.deepEqual(await values('.ca-delivery .ca-ram dd'), ['3.0 GiB', '16.0 Mbps']);
   assert.deepEqual(await values('.ca-delivery .ca-disk dd'), ['2.0 GiB', '8.0 Mbps']);
 
   await navigate('usenet');
   assert.deepEqual(await values('.un-provider dd:not(.muted)'), ['6.0 Mbps', '8.0 Mbps', '5', '2', '980']);
+  await disclose(page, '.un-library');
   assert.deepEqual(await values('.un-lookup .un-caption strong'), ['90.0% hits', '75.0% hits']);
   await metric(page, 'Unattributed', '128.0 MiB');
+  const library = await page.locator('.un-library').elementHandle();
   await poll(page, lab);
+  await library.waitForElementState('hidden');
+  await page.waitForSelector('.un-library[open] > summary:focus');
 
   await navigate('live-network');
+  assert.deepEqual(await values('.net-rates dt'), ['File delivery', 'Torrent download', 'Usenet download']);
+  assert.deepEqual(await values('.net-rates dd'), ['32.0 Mbps', '12.0 Mbps', '6.0 Mbps']);
   assert.equal(await page.locator('.net-engine .net-value').innerText(), '12.0 Mbps');
   assert.equal(await page.locator('.net-usenet .net-value').innerText(), '6.0 Mbps');
   assert.equal(await page.locator('.net-fuse .net-value').innerText(), '32.0 Mbps');
   await metric(page, 'Active transfers', '2');
   await page.locator('.net-readers').click();
+  assert.ok(await page.locator('#net-details[open]').isVisible());
   assert.match(await page.locator('#net-details').innerText(), /Living room TV/);
   lab.telemetry = { active: false, age: 0 };
   await poll(page, lab);
   await page.locator('.net-engine .net-value').filter({ hasText: /^0 bps$/ }).waitFor();
+  assert.deepEqual(await values('.net-rates dd'), ['32.0 Mbps', '0 bps', '0 bps']);
+  assert.ok(await page.locator('#net-details[open]').isVisible());
   for (const key of ['torrent', 'usenet']) {
     assert.equal(await page.locator('[data-route="' + key + '"]').getAttribute('data-speed'), '0');
   }
@@ -334,7 +490,7 @@ async function visit(browser, lab, id) {
   const mobilePoll = !lab.telemetry && ['overview', 'playback', 'cache'].includes(id);
   const context = await browser.newContext({
     httpCredentials: lab.credentials, ignoreHTTPSErrors: true, serviceWorkers: 'block',
-    isMobile: mobilePoll, hasTouch: mobilePoll,
+    isMobile: mobilePoll || id === 'imports', hasTouch: mobilePoll || id === 'imports',
     viewport: { width: 1440, height: 940 }, colorScheme: 'light', reducedMotion: 'reduce',
   });
   const errors = [];
@@ -415,8 +571,10 @@ async function visit(browser, lab, id) {
       if (id === 'usenet') {
         await warmup.waitForElementState('hidden');
         await page.locator('.un-extra[open] summary:focus').waitFor();
+        assert.ok(await page.locator('.un-storage[open]').isVisible());
         assert.equal(await page.locator('.un-measures [value=rejected] strong').innerText(), '2');
       }
+      if (id === 'cache') await page.waitForSelector('.ca-extra[open] > summary:focus');
     }
     assert.ok(lab.safe(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))));
   } finally {

@@ -25,7 +25,8 @@ test('viewer registers one Playback view and counts only shown session rows', ()
   assert.equal(data.confirmed, 1);
   assert.equal(data.unconfirmed, 1);
   assert.equal(data.partial, true);
-  assert.deepEqual(visibleRows(data,'all'), data.rows);
+  assert.deepEqual(visibleRows(data,'all'), [data.rows[0]]);
+  assert.deepEqual(visibleRows(data,'all',true), data.rows);
   assert.deepEqual(visibleRows(data,'confirmed'), [data.rows[0]]);
   assert.deepEqual(visibleRows(data,'unconfirmed'), [data.rows[1]]);
   assert.equal(data.rows[0].first_byte_ms, 0);

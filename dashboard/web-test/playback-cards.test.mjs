@@ -48,8 +48,27 @@ test('attention counts each row once for failed reads or slow reads in the last 
   ].map(patch => ({ confirmed: true, source: 'torrent', ...patch }));
   const data = playback({ open_sessions: sessions.length, sessions_visible: true, sessions });
   assert.equal(data.attention, 3);
-  assert.deepEqual(visibleRows(data, 'attention'), data.rows.slice(0, 3));
-  assert.equal(visibleRows(data, 'all').length, sessions.length);
+  assert.deepEqual(visibleRows(data, 'attention'), [data.rows[0], data.rows[2], data.rows[1]]);
+  assert.equal(visibleRows(data, 'all', true).length, sessions.length);
+});
+
+test('All starts with confirmed files and counts warnings in its collapsed group without hiding filter matches', () => {
+  const sessions = [
+    { confirmed: false, failed_reads: 3, recent_stalls },
+    { confirmed: true, failed_reads: 1 },
+    { confirmed: false, recent_stalls: [{ ...event, age_ms: 30001 }] },
+    { confirmed: true },
+    { confirmed: false, recent_stalls },
+  ];
+  const data = playback({ open_sessions: 9, sessions_visible: true, sessions });
+  const [a, b, c, d, e] = data.rows;
+  assert.deepEqual([data.unconfirmed, data.unconfirmedAttention], [3, 2]);
+  assert.deepEqual(visibleRows(data, 'all'), [b, d]);
+  assert.deepEqual(visibleRows(data, 'all', true), [b, d, a, c, e]);
+  assert.deepEqual(visibleRows(data, 'confirmed', true), [b, d]);
+  assert.deepEqual(visibleRows(data, 'unconfirmed'), [a, c, e]);
+  assert.deepEqual(visibleRows(data, 'attention'), [b, a, e]);
+  assert.deepEqual(data.rows, [a, b, c, d, e]);
 });
 
 test('expanded details follow screened labels across reordering but never transfer to a different or ambiguous row', () => {

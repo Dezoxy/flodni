@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { view, historyData, series, readHistory, groups } from '../web/trends.mjs';
+import { view, historyData, series, readHistory, groups, sourceTotals } from '../web/trends.mjs';
 
 const today = '2028-03-01';
 const row = { day: today, app: 'sonarr', protocol: 'usenet', counts: {
@@ -15,6 +15,15 @@ const history = { status: 'ok', today, rows: [
   { ...row, day: '2028-02-01', counts: { jobs: 30 } },
 ] };
 const data = historyData({ history });
+
+test('chart source totals and the expanded breakdown share the same UTC window and gaps', () => {
+  assert.deepEqual(sourceTotals(data, 7, 'jobs'), {
+    all: 31n, 'sonarr-torrent': 9n, 'sonarr-usenet': 15n, 'radarr-torrent': null, 'radarr-usenet': 7n,
+  });
+  assert.deepEqual(sourceTotals(data, 1, 'client_imported_rows'), {
+    all: 12n, 'sonarr-torrent': null, 'sonarr-usenet': 12n, 'radarr-torrent': null, 'radarr-usenet': null,
+  });
+});
 
 test('Monitor navigation and independent metrics', () => {
   assert.deepEqual([view.id, view.group, view.title], ['trends', 'Monitor', 'Import trends']);

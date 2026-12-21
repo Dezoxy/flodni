@@ -31,19 +31,25 @@ Open `/` for Overview. Each fragment selects a view in the browser.
   The other views refresh manually. **Refresh view** repeats the current
   requests. Leaving a view cancels pending requests and stops polling.
 - Service health checks `GET /api/version`, `GET /api/core` and
-  `GET /api/bridge` concurrently. Each service shows its own status and
-  version as soon as its request finishes. Online means the API returned
-  a valid version. Provider availability and playback remain untested.
+  `GET /api/bridge` concurrently. The overall status and any failures
+  appear first. The summary counts unconfigured sources separately from
+  failures. Each service shows its status and version as soon as its
+  request finishes. Online means the API returned a valid version.
+  Provider availability and playback remain untested.
 - Read **Response time** as the elapsed time in this browser, including
   the proxy, network and response parsing. **Last checked** uses the
-  browser's clock. **Recent checks** shows up to ten individual service
+  browser's clock. Expand **Recent checks** for up to ten individual
   results in this tab, newest first. Reloading clears them.
-- Use **Find a view** to filter by group or title. Press Enter to open
-  the first match, use the arrow keys to select a result or press Escape
-  to dismiss the list. Filtering happens in the browser.
-- The menu button collapses the desktop sidebar. At 760 pixels or less
-  it opens a modal drawer. Escape closes the drawer. The search field
-  moves below the title on small phones.
+- Use the button beside the Flodni logo to collapse the desktop sidebar
+  to icons. Select it again to restore the labels. At 760 pixels or less,
+  the bottom bar links to Overview, Playback, Live network and Imports.
+  **More** opens all nine views and the appearance controls. Press Escape
+  or use the close button to dismiss the drawer.
+- Use **Find a view** to filter by group or title. On mobile, tap the
+  search icon. On either layout, press Ctrl+K or Command+K to focus the
+  search field. Press Enter to open the first match, use the arrow keys to
+  select a result or press Escape to dismiss the list. Filtering happens
+  in the browser.
 - At 1100 pixels and wider with a mouse or trackpad, the sidebar, controls,
   charts and rows use a compact layout. Body text scales with the browser
   font setting and defaults to 14 pixels. The toolbar and content share a

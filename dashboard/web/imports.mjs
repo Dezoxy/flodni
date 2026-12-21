@@ -10,6 +10,11 @@ const outcomes = {
   unknown: 'Unconfirmed', unavailable: 'Unavailable',
 };
 const labels = { ...outcomes, pending: 'Pending', unstaged: 'Not staged' };
+const quickFilters = {
+  all: 'All', failed: 'Failed or mixed', held: 'On hold', active: 'In progress',
+  unresolved: 'Unresolved', imported: 'Imported',
+};
+const priority = Object.keys(quickFilters);
 const filters = [
   ['app', 'All apps', apps], ['protocol', 'All protocols', protocols],
   ['stage', 'All stages', stages], ['outcome', 'All outcomes', labels],
@@ -144,10 +149,20 @@ export function jobStatus(job) {
   return { outcome, note };
 }
 
+function jobGroup(job) {
+  if (job.stage === 'failed' || job.outcome === 'failed' || job.outcome === 'mixed') return 'failed';
+  if (job.stage === 'on_hold') return 'held';
+  if (job.stage === 'in_progress') return 'active';
+  return job.outcome === 'imported' ? 'imported' : 'unresolved';
+}
+
 export function filterJobs(jobs, selected) {
   const term = (selected.query ?? '').trim().toLowerCase();
-  return jobs.filter(job => job.title.toLowerCase().includes(term) && filters.every(([key]) =>
-    !selected[key] || selected[key] === (key === 'outcome' ? outcomeKey(job) : job[key])));
+  const group = selected.group || 'all';
+  const matches = jobs.filter(job => (group === 'all' || group === jobGroup(job)) &&
+    job.title.toLowerCase().includes(term) && filters.every(([key]) =>
+      !selected[key] || selected[key] === (key === 'outcome' ? outcomeKey(job) : job[key])));
+  return matches.sort((a, b) => priority.indexOf(jobGroup(a)) - priority.indexOf(jobGroup(b)));
 }
 
 export function jobCount(snapshot, matches) {
@@ -166,6 +181,7 @@ function element(tag, className = '', text = '') {
 
 function jobRow(job) {
   const row = element('tr');
+  row.dataset.group = jobGroup(job);
   const release = element('th');
   release.scope = 'row';
   const name = element('div', 'import-name');
@@ -197,6 +213,22 @@ function jobRow(job) {
 }
 
 function showJobs(panel, snapshot, count) {
+  let group = 'all';
+  const quick = element('div', 'import-quick');
+  quick.setAttribute('role', 'group');
+  quick.setAttribute('aria-label', 'Quick filters for loaded jobs');
+  for (const [key, label] of Object.entries(quickFilters)) {
+    const button = element('button', '', label);
+    button.type = 'button';
+    button.value = key;
+    const total = key === 'all' ? snapshot.jobs.length : snapshot.jobs.filter(job => jobGroup(job) === key).length;
+    button.append(element('span', '', String(total)));
+    button.onclick = () => {
+      group = key;
+      update();
+    };
+    quick.append(button);
+  }
   const toolbar = element('div', 'import-filters');
   const search = element('input');
   search.type = 'search';
@@ -227,8 +259,9 @@ function showJobs(panel, snapshot, count) {
   const empty = element('p', 'import-message muted', 'No matching jobs. Reset the filters to see all loaded jobs.');
   function update() {
     const values = Object.fromEntries(Object.entries(controls).map(([key, control]) => [key, control.value]));
-    const jobs = filterJobs(snapshot.jobs, values);
-    clear.disabled = !Object.values(values).some(Boolean);
+    const jobs = filterJobs(snapshot.jobs, { ...values, group });
+    for (const button of quick.children) button.setAttribute('aria-pressed', button.value === group);
+    clear.disabled = group === 'all' && !Object.values(values).some(Boolean);
     count.textContent = jobCount(snapshot, jobs.length);
     table.hidden = jobs.length === 0;
     empty.hidden = !table.hidden;
@@ -236,11 +269,12 @@ function showJobs(panel, snapshot, count) {
   }
   toolbar.oninput = update;
   clear.onclick = () => {
+    group = 'all';
     for (const control of Object.values(controls)) control.value = '';
     update();
     search.focus();
   };
-  panel.append(toolbar, table, empty);
+  panel.append(quick, toolbar, table, empty);
   update();
 }
 

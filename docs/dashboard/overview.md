@@ -12,6 +12,16 @@ entry, on manual refresh and every two seconds while visible. Changing
 views or hiding the tab stops requests. **Reachable** means Dashboard
 returned a valid summary. It says nothing about a particular media file.
 
+The top row shows **Open sessions** across Core and the latest measured
+file delivery, torrent and Usenet rates. A dash means unavailable. A zero
+means Core observed no traffic on that path. Inspecting an earlier chart
+interval leaves these current rates unchanged.
+
+Compare open files below the summary. Alternating rows separate sessions
+on desktop. On phones each file has its own card. Follow **Playback** for
+read failures, stalls and other diagnostics. Traffic history and resource
+usage follow the sessions.
+
 - **Download speed** is the fallback for older Core summaries. It shows
   useful torrent payload in decimal bits per second. The chart keeps up
   to five minutes of rate observations in this tab. Reloading clears
@@ -55,9 +65,9 @@ in view. Averages weight each interval by its observed time inside the
 range. Gaps contribute neither bytes nor time. Restarting Core clears its
 history.
 
-Hover or tap the chart to see rates at that point. With the chart focused,
+Hover or tap the chart to see rates below the plot. With the chart focused,
 the arrow keys move between intervals. Home and End select the oldest and
-newest readings. Escape returns to current rates. Gaps show dashes.
+newest readings. Escape clears the selection. Gaps show **No observation**.
 
 **Idle** means all three reported rates are zero. Rates expire after six
 seconds including request time. A stale or missing sample clears the

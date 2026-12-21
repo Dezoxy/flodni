@@ -154,13 +154,13 @@ function card(item) {
   const node = el('li', 'mv-card');
   const poster = el('div', 'mv-poster');
   poster.append(cover(item));
-  if (item.tag) poster.append(el('span', 'mv-tag', item.tag));
   const state = linkState(item);
   const meta = el('div', 'mv-meta');
   meta.append(el('span', 'mv-' + state, links[state]), el('span', '', size(item.size)));
   const body = el('div', 'mv-caption');
   body.append(el('h3', '', item.title), meta, el('p', 'muted', 'Warm policy · ' + policies[item.policy]));
   node.append(poster, body);
+  if (item.tag) node.append(el('span', 'mv-tag', item.tag));
   return node;
 }
 
@@ -177,6 +177,17 @@ function button(name, action) {
   node.type = 'button';
   node.onclick = action;
   return node;
+}
+
+export function libraryLayout(results, list, grid) {
+  function choose(mode) {
+    results.className = 'mv-' + mode;
+    list.setAttribute('aria-pressed', mode === 'list');
+    grid.setAttribute('aria-pressed', mode === 'grid');
+  }
+  list.onclick = () => choose('list');
+  grid.onclick = () => choose('grid');
+  choose('list');
 }
 
 function browserPanel(result, type) {
@@ -196,7 +207,14 @@ function browserPanel(result, type) {
     search.focus();
   });
   tools.append(search, link, policy, reset);
-  const list = el('ul', 'mv-grid');
+  const list = el('ul');
+  const layouts = el('div', 'mv-types mv-layouts');
+  layouts.setAttribute('role', 'group');
+  layouts.setAttribute('aria-label', 'Library layout');
+  const rows = button('List');
+  const grid = button('Grid');
+  layouts.append(rows, grid);
+  libraryLayout(list, rows, grid);
   const status = el('div', 'mv-summary');
   const count = el('span', 'muted');
   count.setAttribute('role', 'status');
@@ -215,7 +233,7 @@ function browserPanel(result, type) {
   };
   const max = el('span');
   paging.append(prev, field, max, next);
-  status.append(count, paging);
+  status.append(count, paging, layouts);
   const empty = el('p', 'panel mv-empty', 'No matching titles. Change the filters or reset.');
   const footer = el('div', 'mv-bottom');
   const back = button('Previous', () => advance(-1));

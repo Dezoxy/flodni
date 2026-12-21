@@ -44,9 +44,9 @@
   background: linear-gradient(transparent calc(50% - .5px), var(--line) 50%, transparent calc(50% + .5px));
 }
 .tr-bars li { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 30px 1fr 30px; justify-items: center; }
-.tr-bars svg, .tr-source svg { stroke: none; fill: currentColor; width: 100%; }
+.tr-bars svg, .tr-source svg { stroke: none; fill: var(--focus); width: 100%; }
 .tr-bars svg { min-height: 135px; height: 100%; max-width: 58px; z-index: 1; }
-.tr-bars li:last-child svg { fill: var(--muted); }
+.tr-bars li:last-child svg { fill: color-mix(in srgb, var(--focus) 70%, var(--surface)); }
 .tr-value { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: 100%; }
 .tr-date { align-self: end; color: var(--muted); }
 .tr-bars[data-span="30"]::before { content: attr(data-peak); position: absolute; top: 0; color: var(--muted); }
@@ -60,7 +60,11 @@
 .tr-bars[data-span="30"] li:first-child .tr-date { left: 0; }
 .tr-bars[data-span="30"] li:last-child .tr-date { right: 0; }
 .tr-days { margin-top: 20px; font-size: .91rem; }
-.tr-days summary { cursor: pointer; color: var(--muted); width: fit-content; }
+.tr-days summary, .tr-breakdown summary { cursor: pointer; color: var(--focus); font-weight: 600; }
+.tr-days summary { width: fit-content; padding-block: 6px; }
+.tr-breakdown summary { padding: 15px var(--gutter); }
+.tr-breakdown summary:hover { background: var(--input); }
+.tr-breakdown[open] summary { border-bottom: 1px solid var(--line); }
 .tr-days dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 0 24px; margin-top: 12px; }
 .tr-days dl div { display: flex; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
 .tr-days dd, .tr-number { font-family: var(--mono); }
@@ -77,12 +81,12 @@
   border: 1px solid transparent;
   font-size: .94rem;
 }
-.tr-source[aria-pressed=true] { background: var(--input); border-color: var(--edge); }
+.tr-source[aria-pressed=true] { background: color-mix(in srgb, var(--focus) 7%, var(--surface)); border-color: var(--focus); }
 .tr-source[aria-pressed=true] span:first-child { font-weight: 600; }
 .tr-source svg { grid-column: 1/-1; height: 6px; background: var(--line); border-radius: 2px; }
 .tr-number { text-align: right; }
 .tr-note { padding: 15px var(--gutter); line-height: 1.5; }
-.tr-hint, .tr-note { font-size: .9rem; }
+.tr-note { font-size: .9rem; }
 .tr-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: .94rem; }
 .tr-table :is(th, td) { text-align: right; padding: 14px var(--gutter) 14px 0; border-top: 1px solid var(--line); }
 .tr-table th { font-weight: 400; }
@@ -90,7 +94,8 @@
 .tr-table thead { color: var(--muted); }
 .tr-table td { font-family: var(--mono); }
 .tr-label { display: none; }
-.tr-current { background: var(--input); }
+.tr-table tbody tr:nth-child(even) { background: var(--input); }
+.tr-table tbody tr.tr-current { background: color-mix(in srgb, var(--focus) 8%, var(--surface)); box-shadow: inset 3px 0 var(--focus); }
 .tr-table .tr-selected, .tr-current th { font-weight: 600; color: var(--ink); }
 @media (max-width: 1090px) {
   .tr-main { grid-template-columns: minmax(0, 1fr); }
@@ -102,7 +107,9 @@
 @media (max-width: 980px) {
   .tr-table, .tr-table :is(tbody, th) { display: block; }
   .tr-table thead { display: none; }
-  .tr-table tr { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 24px; padding: 16px var(--gutter); border-top: 1px solid var(--line); }
+  .tr-table tbody { padding: 0 12px 12px; }
+  .tr-table tr { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 24px; padding: 16px var(--gutter); border: 1px solid var(--line); border-radius: var(--radius); }
+  .tr-table tr + tr { margin-top: 12px; }
   .tr-table tr th:first-child { width: auto; padding: 0; font-weight: 600; }
   .tr-table :is(th, td) { padding: 0; border: none; }
   .tr-table td { display: flex; justify-content: space-between; gap: 10px; }
@@ -121,7 +128,6 @@
   .tr-main .panel:last-child .tr-body, .tr-table tr { grid-template-columns: minmax(0, 1fr); }
   .tr-source { padding: 8px; gap: 7px; }
   .tr-table tr th:first-child { margin-bottom: 4px; }
-  .tr-hint { font-size: .8rem; }
 }
 
 @media (min-width: 1100px) and (pointer: fine) {

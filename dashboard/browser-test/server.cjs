@@ -114,7 +114,8 @@ function concurrentCore({ delivery = 3000000 }) {
       plex: { ...torrent.plex, player_label: 'Tablet', client: 'Plex for iOS', position_ms: 71000 } },
     { ...clean, title: 'Glass River', confirmed: false, stalls: 1, max_stall_ms: 1200,
       recent_stalls: [{ age_ms: 36000, duration_ms: 1200, after_seek: false }] },
-    { ...core.sessions[1], source: 'usenet', peers: null, rate_bps: null, session_age_seconds: 4 },
+    { ...core.sessions[1], source: 'usenet', peers: null, rate_bps: null, session_age_seconds: 4,
+      reads: 1, failed_reads: 1 },
     { ...core.sessions[1], source: 'usenet', peers: null, rate_bps: null },
   ];
   return { ...core, open_sessions: sessions.length, sessions };
@@ -125,6 +126,10 @@ const jobs = [
     reason: 'rejected', detail: 'archive_header.checksum', outcome: 'unknown', private: marker },
   { app: 'radarr', protocol: 'torrent', title: 'Paper Moons 2025', stage: 'staged',
     reason: 'none', detail: '', outcome: 'imported' },
+  { app: 'radarr', protocol: 'torrent', title: 'Northern Lights', stage: 'staged',
+    reason: 'none', detail: '', outcome: 'unknown' },
+  { app: 'sonarr', protocol: 'usenet', title: 'Summer Harbour S03E05', stage: 'in_progress',
+    reason: 'none', detail: '', outcome: 'unknown' },
   { app: 'sonarr', protocol: 'usenet', title: '/' + marker, stage: 'on_hold',
     reason: 'temporary', detail: '', outcome: 'unknown' },
 ];

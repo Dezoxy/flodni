@@ -118,6 +118,29 @@ test('search is literal and combines with all four independent filters', () => {
   }), [imported]);
 });
 
+test('quick filters use both Bridge and client outcomes without reordering the snapshot', () => {
+  const active = { ...show, stage: 'in_progress' };
+  const held = { ...film, stage: 'on_hold', reason: 'temporary', detail: '' };
+  const imported = { ...show, outcome: 'imported' };
+  const mixed = { ...show, outcome: 'mixed' };
+  const failed = { ...show, outcome: 'failed' };
+  const unknown = { ...show, stage: 'unknown', reason: 'unknown' };
+  const unavailable = { ...show, outcome: 'unavailable' };
+  const partial = { ...show, outcome: 'partial' };
+  const jobs = Object.freeze([imported, show, held, mixed, active, unknown, film, unavailable, partial, failed]);
+  const groups = {
+    failed: [mixed, film, failed], held: [held], active: [active],
+    unresolved: [show, unknown, unavailable, partial], imported: [imported],
+  };
+  assert.deepEqual(filterJobs(jobs, { group: 'all' }), Object.values(groups).flat());
+  for (const [group, expected] of Object.entries(groups)) {
+    assert.deepEqual(filterJobs(jobs, { group }), expected);
+  }
+  assert.deepEqual(filterJobs(jobs, { group: 'failed', stage: 'staged' }), [mixed, failed]);
+  assert.deepEqual(filterJobs(jobs, { group: 'held', outcome: 'unstaged' }), [held]);
+  assert.deepEqual(filterJobs(jobs, { group: 'unresolved', query: 'film' }), []);
+});
+
 test('staging cannot confirm import and a hold cannot identify a missing article', () => {
   assert.equal(jobStatus(show).outcome, 'Unconfirmed');
   assert.equal(jobStatus({ ...show, stage: 'in_progress' }).outcome, 'Pending');

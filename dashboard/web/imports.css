@@ -1,6 +1,27 @@
 .imports { container-type: inline-size; }
 .imports .panel-head { flex-wrap: wrap; }
-.import-count, .import-foot { font: .9rem/1.5 var(--mono); }
+.import-count, .import-foot { font-size: .92rem; font-variant-numeric: tabular-nums; }
+.import-quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 14px var(--gutter) 0;
+}
+.import-quick button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: auto;
+  height: auto;
+  min-height: 40px;
+  padding: 6px 12px;
+  border: 1px solid var(--edge);
+  font-size: .94rem;
+  font-weight: 500;
+}
+.import-quick button span { font-variant-numeric: tabular-nums; font-weight: 600; }
+.import-quick button[aria-pressed=true] { color: var(--contrast); background: var(--active); border-color: var(--active); }
 .import-filters {
   display: grid;
   gap: 10px;
@@ -29,9 +50,12 @@
 .import-list :is(th, td) { padding: 17px 10px; }
 .import-list :is(th, td):first-child { padding-left: var(--gutter); width: 36%; }
 .import-list :is(th, td):last-child { padding-right: var(--gutter); width: 29%; }
-.import-list thead { color: var(--muted); font-size: .93rem; }
-.import-list thead th { padding-block: 13px; }
+.import-list thead { color: var(--muted); font-size: .93rem; background: var(--input); }
+.import-list thead th { padding-block: 13px; font-weight: 600; }
 .import-list tbody tr { border-top: 1px solid var(--line); }
+.import-list tbody tr:nth-child(even) { background: var(--input); }
+.import-list tbody tr[data-group=failed] { box-shadow: inset 3px 0 var(--bad); }
+.import-list [data-stage=failed], .import-list [data-outcome=mixed] { color: var(--bad); font-weight: 600; }
 .import-list tbody td:last-child { font-size: .94rem; }
 .import-name { display: flex; align-items: center; gap: 16px; }
 .import-name svg {
@@ -43,7 +67,7 @@
   padding: 10px;
   color: var(--muted);
 }
-.import-name div { font: 500 1rem/1.35 var(--mono); overflow-wrap: anywhere; }
+.import-name div { font-size: 1rem; font-weight: 600; overflow-wrap: anywhere; }
 .import-name span { display: block; font: .93rem/1.4 system-ui, sans-serif; margin-top: 4px; }
 .import-list .state { margin-left: 4px; }
 .import-list [data-stage=on_hold] { --dot: light-dark(#b16d00, #f8c56d); }
@@ -68,6 +92,7 @@
 }
 @container (max-width: 790px) {
   .import-list, .import-list tbody { display: block; }
+  .import-list tbody { display: grid; gap: 12px; padding: 12px; background: var(--input); }
   .import-list thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
   .import-list tbody tr {
     display: grid;
@@ -75,7 +100,11 @@
     gap: 13px 10px;
     padding: 17px var(--gutter);
   }
-  .import-list tbody tr:first-child { border-top: 0; }
+  .import-list tbody tr:nth-child(n) {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
   .import-list tbody tr :is(th:first-child, td) { width: auto; padding: 0; }
   .import-list th, .import-list td:last-child { grid-column: 1 / -1; }
   .import-label { display: block; font-size: .83rem; margin-bottom: 4px; }
@@ -85,6 +114,8 @@
   .import-list td { font-size: .94rem; }
 }
 @container (max-width: 610px) {
+  .import-quick { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .import-quick button { font-size: .85rem; gap: 5px; padding: 8px; text-align: left; }
   .import-filters { gap: 8px; padding-block: 14px; }
   .import-filters select { grid-column: span 2; padding-inline: 5px; }
   .import-clear { padding: 0 4px; }
@@ -92,6 +123,7 @@
 }
 
 @media (min-width: 1100px) and (pointer: fine) {
+  .import-quick button { min-height: 34px; }
   .import-filters, .import-foot { padding-block: 10px; }
   .import-filters :is(input, select), .import-clear { height: 34px; padding-block: 4px; }
   .import-list :is(th, td), .import-list thead th { padding-block: 9px; }

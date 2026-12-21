@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { summary, trafficWindow, trafficReading, trafficPath, positionMetric } from '../web/overview.mjs';
+import { summary, trafficWindow, trafficReading, trafficPath, positionMetric, currentRates } from '../web/overview.mjs';
 
 const base = { version: 'dev', uptime_seconds: 9000, open_sessions: 0,
   memory: { used_bytes: 0, active_bytes: 0, budget_bytes: 100, entries: 0 }, swarm: null };
@@ -9,6 +9,18 @@ const traffic = { age_ms: 0, interval_ms: 2000, torrent_bps: 0, usenet_bps: 0, d
   torrent_delivery_bps: 1250000, usenet_delivery_bps: 0, ram_bps: 1200000, disk_bps: 50000, fetch_bps: 0,
   history: [latest] };
 const sample = (patch, elapsed) => summary({ ...base, traffic: { ...traffic, ...patch } }, elapsed).traffic;
+
+test('the overview summary follows the latest interval and clears all rates on expiry', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10000 });
+  const data = sample({ history: [[2000, 1000, 200, 300, 400, 0, 0], latest] });
+  assert.deepEqual(currentRates(data), ['10.0 Mbps', '0 bps', '0 bps']);
+  t.mock.timers.tick(6000);
+  assert.deepEqual(currentRates(data), ['10.0 Mbps', '0 bps', '0 bps']);
+  t.mock.timers.tick(1);
+  for (const missing of [data, undefined, { state: 'stale' }, { state: 'unavailable' }]) {
+    assert.deepEqual(currentRates(missing), ['—', '—', '—']);
+  }
+});
 
 test('cached delivery is live even with both downloads idle, independent of swarm freshness', t => {
   t.mock.timers.enable({ apis: ['Date'], now: 10000 });

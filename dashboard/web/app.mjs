@@ -82,6 +82,11 @@ export const views = [
     refresh: 'Manual refresh', render: renderHealth },
 ];
 
+export const shortcuts = ['overview', 'playback', 'live-network', 'imports'].map(id => {
+  const view = views.find(view => view.id === id);
+  return id === 'live-network' ? { ...view, title: 'Network' } : view;
+});
+
 const icons = {
   overview: 'M3 3h7v10H3ZM14 3h7v6h-7ZM3 17h7v4H3ZM14 13h7v8h-7Z',
   'live-network': 'M7 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M22 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M7 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M7 7l10 4M7 17l10-4M4.5 8.5v7',
@@ -182,6 +187,34 @@ export function healthAnnouncement(result) {
 
 let checks = [];
 
+export function healthSummary(results) {
+  const pending = services.length - results.length;
+  const off = results.filter(result => result.status === 'Not configured').length;
+  const failures = results.filter(result => !result.version && result.status !== 'Not configured');
+  const online = results.length - off - failures.length;
+  const counts = [online + ' online'];
+  if (failures.length) counts.push(failures.length + ' failed');
+  if (off) counts.push(off + ' not configured');
+  if (pending) counts.push(pending + ' pending');
+  let title = off ? 'Configured services online' : 'All services online';
+  if (pending) title = 'Checking services…';
+  if (failures.length) {
+    title = failures.length === 1 ? '1 service needs attention' : failures.length + ' services need attention';
+  }
+  return { title, detail: counts.join(' · '), failures, state: failures.length ? 'error' : pending ? 'pending' : 'online' };
+}
+
+function updateSummary(panel, results) {
+  const { title, detail, failures, state } = healthSummary(results);
+  panel.dataset.state = state;
+  panel.replaceChildren(element('h2', 'state', title), element('p', 'muted', detail));
+  for (const result of failures) {
+    const message = element('p', 'health-failure');
+    message.append(element('strong', '', result.name + ' · ' + result.status), ' ', help[result.status]);
+    panel.append(message);
+  }
+}
+
 function state(node, result, text) {
   node.textContent = text;
   node.dataset.state = result.version ? 'online' : result.status === 'Not configured' ? 'off' : 'error';
@@ -204,17 +237,16 @@ function healthCard(result) {
     metrics.append(metric);
   }
   service.append(top, metrics);
-  if (!result.version) {
-    const cls = result.status === 'Not configured' ? 'health-note muted' : 'health-note issue';
-    service.append(element('p', cls, help[result.status]));
+  if (result.status === 'Not configured') {
+    service.append(element('p', 'health-note muted', help[result.status]));
   }
   return service;
 }
 
 function healthHistory() {
-  const history = element('section', 'panel');
-  const heading = element('header', 'panel-head');
-  heading.append(element('h2', '', 'Recent checks'), element('span', 'muted', 'This tab'));
+  const history = element('details', 'panel health-history');
+  const heading = element('summary', '', 'Recent checks');
+  heading.append(element('span', 'muted', checks.length + ' in this tab'));
   const table = element('table', 'checks');
   table.setAttribute('aria-label', 'Recent service checks');
   const header = table.createTHead().insertRow();
@@ -236,6 +268,9 @@ function healthHistory() {
 }
 
 async function renderHealth(container, { signal }) {
+  const summary = element('section', 'panel health-summary');
+  const completed = [];
+  updateSummary(summary, completed);
   const cards = element('div', 'health-cards');
   const pending = new Map();
   for (const { name } of services) {
@@ -243,8 +278,10 @@ async function renderHealth(container, { signal }) {
     pending.set(name, slot);
     cards.append(slot);
   }
-  container.append(cards);
+  container.append(summary, cards);
   const results = await checkServices(signal, result => {
+    completed.push(result);
+    updateSummary(summary, completed);
     pending.get(result.name).replaceWith(healthCard(result));
     checks = rememberCheck(checks, result);
     if (result.name === 'Dashboard') {
@@ -259,8 +296,9 @@ async function renderHealth(container, { signal }) {
 }
 
 function viewLink(view) {
-  const link = element('a', 'view-link', view.title);
+  const link = element('a', 'view-link');
   link.href = '#' + view.id;
+  link.append(element('span', '', view.title));
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('aria-hidden', 'true');
@@ -278,49 +316,86 @@ function navigation() {
   const mobile = matchMedia('(max-width: 760px)');
   const open = byId('open');
   const close = byId('close');
+  const bar = byId('shortcuts');
+  for (const shortcut of shortcuts) open.before(viewLink(shortcut));
   for (const group of new Set(views.map(view => view.group))) {
     menu.append(element('h2', '', group));
-    for (const view of views.filter(view => view.group === group)) menu.append(viewLink(view));
+    for (const view of views.filter(view => view.group === group)) {
+      const link = viewLink(view);
+      link.title = view.title;
+      menu.append(link);
+    }
   }
 
+  let collapsed = false;
+  function sizeSidebar() {
+    const compact = collapsed && !mobile.matches;
+    sidebar.toggleAttribute('data-collapsed', compact);
+    const label = mobile.matches ? 'Close navigation' : compact ? 'Expand navigation' : 'Collapse navigation';
+    close.setAttribute('aria-label', label);
+    close.title = label;
+    if (mobile.matches) close.removeAttribute('aria-expanded');
+    else close.setAttribute('aria-expanded', String(!compact));
+  }
   function restore() {
     if (drawer.open) drawer.close();
     drawer.before(sidebar);
     sidebar.hidden = mobile.matches;
-    open.hidden = !sidebar.hidden;
+    open.setAttribute('aria-expanded', 'false');
+    sizeSidebar();
   }
   restore();
   mobile.addEventListener('change', restore);
   open.onclick = () => {
     sidebar.hidden = false;
-    if (mobile.matches) {
-      drawer.append(sidebar);
-      drawer.showModal();
-    } else {
-      open.hidden = true;
-    }
+    drawer.append(sidebar);
+    // A WebKit tap need not focus More. Give the dialog a focus target to
+    // restore before handing off to another control such as view search.
+    open.focus();
+    drawer.showModal();
+    open.setAttribute('aria-expanded', 'true');
     close.focus();
   };
   close.onclick = () => {
-    if (drawer.open) restore();
-    sidebar.hidden = true;
-    open.hidden = false;
-    open.focus();
+    if (drawer.open) {
+      restore();
+      open.focus();
+      return;
+    }
+    collapsed = !collapsed;
+    sizeSidebar();
   };
   drawer.oncancel = restore;
   drawer.onclick = event => {
     if (event.target === drawer) restore();
   };
-  menu.onclick = event => {
+  menu.onclick = bar.onclick = event => {
     if (!event.target.closest('a')) return;
     if (drawer.open) restore();
     byId('content').focus();
   };
+  return restore;
 }
 
-export function search(input = byId('find'), results = byId('results')) {
+export function searchShortcut(event) {
+  return !!(event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey &&
+    !event.isComposing && event.key.toLowerCase() === 'k';
+}
+
+export function search(input, results, toggle) {
   const field = input.closest('search');
+  function expanded(value) {
+    toggle.setAttribute('aria-expanded', String(value));
+    toggle.setAttribute('aria-label', value ? 'Close view search' : 'Find a view');
+  }
+  function focusSearch() {
+    expanded(true);
+    input.focus();
+    if (results.hidden) show();
+    input.select();
+  }
   function show() {
+    expanded(true);
     const matches = findViews(input.value);
     results.replaceChildren(...matches.map(viewLink));
     if (!matches.length) results.append(element('p', 'muted', 'No matching views'));
@@ -329,7 +404,20 @@ export function search(input = byId('find'), results = byId('results')) {
   function hide() {
     results.hidden = true;
     input.value = '';
+    expanded(false);
   }
+  // Keep the search field focused until click, including on WebKit where
+  // tapping a button can fire focusout with no related target first.
+  toggle.onmousedown = results.onmousedown = event => {
+    if (event.button === 0) event.preventDefault();
+  };
+  toggle.onclick = () => {
+    if (results.hidden) focusSearch();
+    else {
+      toggle.focus();
+      hide();
+    }
+  };
   input.onfocus = input.oninput = show;
   input.onclick = show;
   field.addEventListener('focusout', event => {
@@ -343,7 +431,8 @@ export function search(input = byId('find'), results = byId('results')) {
   field.onkeydown = event => {
     if (event.key === 'Escape') {
       event.preventDefault();
-      input.focus();
+      if (toggle.getClientRects().length) toggle.focus();
+      else input.focus();
       hide();
     } else if (event.key === 'Enter' && event.target === input && !results.hidden) {
       results.querySelector('a')?.click();
@@ -355,6 +444,7 @@ export function search(input = byId('find'), results = byId('results')) {
       links[(links.indexOf(event.target) + delta + links.length) % links.length].focus();
     }
   };
+  return focusSearch;
 }
 
 function appearance() {
@@ -376,15 +466,24 @@ function appearance() {
 
 function start() {
   appearance();
-  navigation();
-  search();
+  const restore = navigation();
+  const focusSearch = search(byId('find'), byId('results'), byId('search-toggle'));
+  window.addEventListener('keydown', event => {
+    if (!searchShortcut(event)) return;
+    event.preventDefault();
+    if (byId('drawer').open) restore();
+    focusSearch();
+  });
   const content = byId('content');
   const refresh = byId('refresh');
   const announcement = byId('announcement');
-  let active;
+  let active, currentView;
   async function render() {
     const view = resolveView(location.hash);
     active?.abort();
+    // Cached views can replace a long page without ever shrinking the document.
+    if (currentView && currentView !== view) window.scrollTo(0, 0);
+    currentView = view;
     active = new AbortController();
     const { signal } = active;
     document.title = view.title + ' · Flodni Dashboard';
@@ -396,10 +495,11 @@ function start() {
     connection.hidden = true;
     connection.textContent = '';
     delete connection.dataset.state;
-    for (const link of byId('views').querySelectorAll('a')) {
+    for (const link of document.querySelectorAll('#views a, #shortcuts a')) {
       if (link.hash === '#' + view.id) link.setAttribute('aria-current', 'page');
       else link.removeAttribute('aria-current');
     }
+    byId('open').toggleAttribute('data-current', !shortcuts.some(item => item.id === view.id));
     refresh.setAttribute('aria-disabled', 'true');
     content.setAttribute('aria-busy', 'true');
     announcement.textContent = 'Refreshing ' + view.title + '…';

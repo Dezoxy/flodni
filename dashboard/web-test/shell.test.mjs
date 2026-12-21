@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import {
-  views, resolveView, findViews, search, themePreference, checkVersion, checkServices, rememberCheck, healthAnnouncement,
+  views, shortcuts, resolveView, findViews, search, searchShortcut, themePreference, checkVersion, checkServices,
+  rememberCheck, healthAnnouncement, healthSummary,
 } from '../web/app.mjs';
 
 const sampleViews = [
@@ -25,6 +26,30 @@ test('find searches only registered titles and groups, ignoring case and whitesp
   assert.deepEqual(findViews('library', sampleViews), [sampleViews[1]]);
   assert.deepEqual(findViews('  ', sampleViews), sampleViews);
   assert.deepEqual(findViews('.*', sampleViews), []);
+});
+
+test('mobile shortcuts link to registered views and More opens the full menu', async () => {
+  const html = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
+  const nav = html.match(/<nav id="shortcuts"[^>]*>([\s\S]*?)<\/nav>/)?.[1] ?? '';
+  assert.match(nav, /<button id="open"[^>]*aria-controls="drawer"[^>]*>[\s\S]*More/);
+  assert.deepEqual(shortcuts.map(({ id, title }) => [id, title]), [
+    ['overview', 'Overview'], ['playback', 'Playback'], ['live-network', 'Network'], ['imports', 'Imports'],
+  ]);
+  for (const { id, icon } of shortcuts) {
+    const original = resolveView('#' + id);
+    assert.equal(id, original.id);
+    assert.equal(icon, original.icon);
+  }
+  assert.equal(resolveView('#live-network').title, 'Live network');
+});
+
+test('view search accepts Ctrl+K and Cmd+K without stealing other shortcuts', () => {
+  assert.equal(searchShortcut({ key: 'k', ctrlKey: true }), true);
+  assert.equal(searchShortcut({ key: 'K', metaKey: true }), true);
+  for (const event of [{ key: 'k' }, { key: 'j', ctrlKey: true }, { key: 'k', ctrlKey: true, altKey: true },
+    { key: 'K', metaKey: true, shiftKey: true }, { key: 'k', metaKey: true, isComposing: true }]) {
+    assert.equal(searchShortcut(event), false);
+  }
 });
 
 test('theme preferences default to the system appearance', () => {
@@ -80,6 +105,29 @@ test('recent checks stay bounded and ordered with newest first', () => {
   assert.deepEqual(rows, [29, 28, 27, 26, 25, 24, 23, 22, 21, 20]);
 });
 
+test('overall health prioritizes errors, separates optional sources and waits for pending checks', () => {
+  const dashboard = { name: 'Dashboard', status: 'Online', version: '2026.12.3' };
+  const core = { ...dashboard, name: 'Core' };
+  const bridge = { ...dashboard, name: 'Bridge' };
+  const off = { name: 'Bridge', status: 'Not configured' };
+  const failure = { name: 'Core', status: 'Unavailable' };
+  assert.equal(healthSummary([]).state, 'pending');
+  assert.equal(healthSummary([dashboard, core]).state, 'pending');
+  assert.equal(healthSummary([dashboard, core, bridge]).title, 'All services online');
+  const partial = healthSummary([off, dashboard, core]);
+  assert.equal(partial.state, 'online');
+  assert.equal(partial.title, 'Configured services online');
+  assert.match(partial.detail, /2 online · 1 not configured/);
+  assert.deepEqual(partial.failures, []);
+  const early = healthSummary([failure]);
+  assert.equal(early.state, 'error');
+  assert.equal(early.title, '1 service needs attention');
+  assert.match(early.detail, /2 pending/);
+  assert.deepEqual(healthSummary([off, dashboard, failure]).failures, [failure]);
+  assert.equal(healthSummary([dashboard, failure, { name: 'Bridge', status: 'Access denied' }]).title,
+    '2 services need attention');
+});
+
 test('the shell loads only local assets and works with the restricted CSP', async () => {
   const html = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
   assert.match(html, /href="\/style.css"/);
@@ -118,12 +166,13 @@ test('search stays open for internal focus and closes on Tab away or a pointer e
   const input = { closest: () => field, value: 'health' };
   const link = {};
   const results = { hidden: false };
-  field.contains = target => target === input || target === link;
-  search(input, results);
+  const toggle = { setAttribute(key, value) { this[key] = value; } };
+  field.contains = target => target === input || target === link || target === toggle;
+  search(input, results, toggle);
   function leaveFor(relatedTarget) {
     field.dispatchEvent(Object.assign(new Event('focusout'), { relatedTarget }));
   }
-  for (const target of [link, input]) {
+  for (const target of [link, input, toggle]) {
     leaveFor(target);
     assert.equal(results.hidden, false);
     assert.equal(input.value, 'health');
@@ -134,6 +183,7 @@ test('search stays open for internal focus and closes on Tab away or a pointer e
     leaveFor(target);
     assert.equal(results.hidden, true);
     assert.equal(input.value, '');
+    assert.equal(toggle['aria-expanded'], 'false');
   }
 });
 

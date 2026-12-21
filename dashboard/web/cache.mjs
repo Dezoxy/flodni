@@ -116,54 +116,40 @@ function stats(rows) {
   return list;
 }
 
-// Both arcs use the same budget. Active bytes can change while Core samples RAM.
-function dial(used, limit, active) {
+export function gaugeReading(used, limit) {
   const ratio = fraction(used, limit);
-  const box = el('div', 'ca-dial');
-  const ns = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(ns, 'svg');
-  svg.setAttribute('viewBox', '0 0 120 120');
-  svg.setAttribute('aria-hidden', 'true');
-  function circle(radius, cls, dash) {
-    const ring = document.createElementNS(ns, 'circle');
-    ring.setAttribute('class', cls);
-    ring.setAttribute('cx', 60);
-    ring.setAttribute('cy', 60);
-    ring.setAttribute('r', radius);
-    ring.setAttribute('pathLength', 100);
-    if (dash) ring.setAttribute('stroke-dasharray', dash);
-    svg.append(ring);
-  }
-  function arc(radius, value, cls) {
-    circle(radius, 'ca-track', value === null ? '1 1' : '');
-    if (value) circle(radius, cls, Math.min(1, value) * 100 + ' 100');
-  }
-  circle(57, 'ca-ticks', '0.32 1.68');
-  arc(49, ratio, 'ca-used');
-  if (active !== undefined) arc(39, fraction(active, limit), 'ca-active');
-  let label = '—';
-  if (ratio !== null) {
-    label = ratio > 9.99 ? '>999%' : Math.round(ratio * 100) + '%';
-    if (ratio > 0 && ratio < 0.01) label = '<1%';
-    if (ratio > 1 && ratio < 1.01) label = '>100%';
-  }
-  box.append(svg, el('span', '', label));
-  return box;
+  const exact = used === null ? '' : used.toLocaleString() + (limit ? ' of ' + limit.toLocaleString() : '') + ' bytes';
+  if (ratio === null) return { value: null, percent: '—', exact };
+  let percent = ratio > 9.99 ? '>999%' : Math.round(ratio * 100) + '%';
+  if (ratio > 0 && ratio < 0.01) percent = '<1%';
+  if (ratio > 1 && ratio < 1.01) percent = '>100%';
+  return { value: Math.min(1, ratio), percent, exact };
 }
 
-function gauge(label, used, limit, active, unit = active === undefined ? 'quota' : 'budget') {
+function gauge(label, used, limit, unit, cls = 'ca-used') {
+  const { value, percent, exact } = gaugeReading(used, limit);
   const body = el('div', 'ca-gauge');
   const legend = el('div', 'ca-legend');
-  legend.append(el('p', 'ca-key', label), el('strong', '', bytes(used)),
-    el('p', 'muted', limit ? 'of ' + bytes(limit) + ' ' + unit : 'No limit reported'));
-  body.append(dial(used, limit, active), legend);
+  legend.append(el('span', 'muted', label), el('strong', '', bytes(used)),
+    el('span', 'muted', limit ? 'of ' + bytes(limit) + ' ' + unit : 'No limit reported'));
+  const readout = el('div', 'ca-readout');
+  if (value !== null) {
+    const bar = el('progress', cls);
+    bar.max = 1;
+    bar.value = value;
+    bar.setAttribute('aria-hidden', 'true');
+    readout.append(bar);
+  }
+  if (exact) readout.append(el('span', 'ca-exact', exact));
+  const warning = unit === 'capacity' ? used === 0 : limit && used >= limit;
+  body.append(legend, readout, el('span', warning ? 'ca-percent ca-warning' : 'ca-percent', percent));
   return body;
 }
 
 function ramPanel(m) {
-  const ram = panel('Read-ahead RAM');
-  ram.append(gauge('In use', m.used_bytes, m.budget_bytes, m.active_bytes),
-    stats([['Active', bytes(m.active_bytes)], ['Entries', m.entries]]),
+  const ram = panel('Read-ahead RAM', 'Entries · ' + m.entries.toLocaleString());
+  ram.append(gauge('In use', m.used_bytes, m.budget_bytes, 'budget'),
+    gauge('Active', m.active_bytes, m.budget_bytes, 'budget', 'ca-active'),
     el('p', 'ca-note', 'Active buffers were accessed in the last two minutes.'));
   return ram;
 }
@@ -171,23 +157,25 @@ function ramPanel(m) {
 function diskPanel(c) {
   const label = !c.enabled ? 'Disabled' : c.degraded ? 'Degraded' : c.ready ? 'Ready' : 'Unavailable';
   const disk = panel('Disk cache', label, !c.enabled ? 'off' : label === 'Ready' ? 'online' : 'error');
-  if (!c.ready) {
+  if (c.ready) {
+    disk.append(gauge('Tracked', c.tracked_bytes, c.limit_bytes, 'quota'),
+      el('p', 'ca-note', 'Tracked space is estimated. Warmup ' + (c.paused ? 'paused' : 'not paused') +
+        ' · ' + c.queued.toLocaleString() + ' queued'));
+  } else {
     disk.append(el('p', 'ca-empty', c.enabled ?
       'Disk cache unavailable. Check Core storage settings.' : 'Disk caching is disabled in Core.'));
-    return disk;
   }
-  disk.append(gauge('Tracked', c.tracked_bytes, c.limit_bytes),
-    stats([['Warm heads', c.heads], ['Warm tails', c.tails]]),
-    el('p', 'ca-note', 'Tracked bytes estimate the space used by cached windows.'));
+  if (c.volume.enabled && !c.volume.startup_verified) {
+    disk.append(el('p', 'ca-note ca-warning', 'Volume guard unverified at startup.'));
+  }
   return disk;
 }
 
 function filesystemPanel(fs) {
   const panelFS = panel('Filesystem', 'Age at refresh · ' + fs.age_seconds + ' s');
   panelFS.classList.add('ca-filesystem');
-  panelFS.append(gauge('Available', fs.available_bytes, fs.capacity_bytes, undefined, 'capacity'),
-    stats([['Free', bytes(fs.free_bytes)], ['Volume use', bytes(fs.capacity_bytes - fs.free_bytes)]]),
-    el('p', 'ca-note', 'Free includes reserved blocks. Volume use includes other files.'));
+  panelFS.append(gauge('Available', fs.available_bytes, fs.capacity_bytes, 'capacity'),
+    el('p', 'ca-note', 'Space available to an unprivileged user on the entire filesystem.'));
   return panelFS;
 }
 
@@ -229,9 +217,11 @@ function volumePanel(v, filesystem) {
     return volume;
   }
   const rows = [['Guard limit', bytes(v.limit_bytes)], ['Reserved', bytes(v.reserved_bytes)], ['Refusals', v.refusals]];
-  if (!filesystem) rows.unshift(['Volume use', 'Unobserved']);
+  if (filesystem) {
+    rows.unshift(['Free', bytes(filesystem.free_bytes)], ['Volume use', bytes(filesystem.capacity_bytes - filesystem.free_bytes)]);
+  } else rows.unshift(['Volume use', 'Unobserved']);
   volume.append(stats(rows), el('p', 'ca-note', filesystem ?
-    'The startup guard reserves space for allocations, pending work and safety margins.' :
+    'Free includes reserved blocks. Volume use includes other files. Reservations include pending work and safety margins.' :
     'Verification runs at startup. No recent filesystem sample.'));
   return volume;
 }
@@ -246,7 +236,19 @@ export function watchCache(signal, receive, visibility = document, request = fet
 
 function render(container, { signal }) {
   container.replaceChildren(el('p', 'muted', 'Checking Core…'));
-  return watchCache(signal, data => display(container, data));
+  let expanded = false;
+  return watchCache(signal, data => {
+    const previous = container.querySelector('.ca-extra');
+    if (previous) expanded = previous.open;
+    const focused = previous?.contains(document.activeElement);
+    const message = display(container, data);
+    const next = container.querySelector('.ca-extra');
+    if (next) {
+      next.open = expanded;
+      if (focused) next.querySelector('summary').focus({ preventScroll: true });
+    }
+    return message;
+  });
 }
 
 function display(container, data) {
@@ -262,25 +264,26 @@ function display(container, data) {
   const top = el('div', 'ca-main');
   top.append(ramPanel(memory));
   container.replaceChildren(top);
-  if (data.io || data.traffic) container.append(deliveryPanel(data.io, data.traffic));
+  const extra = el('details', 'ca-extra');
+  extra.append(el('summary', 'panel', 'Cache diagnostics'));
+  if (cache || data.io || data.traffic) container.append(extra);
+  if (data.io || data.traffic) extra.append(deliveryPanel(data.io, data.traffic));
   if (!cache) {
     const note = 'Core omitted disk statistics. Check the Core version.';
     top.append(el('p', 'panel ca-empty', note));
     return 'RAM refreshed. ' + note;
   }
   top.append(diskPanel(cache));
-  if (cache.filesystem) {
-    top.classList.add('ca-measured');
-    top.append(filesystemPanel(cache.filesystem));
-  }
+  if (cache.filesystem) top.append(filesystemPanel(cache.filesystem));
   if (!cache.ready) {
-    container.append(volumePanel(cache.volume, cache.filesystem));
+    extra.append(volumePanel(cache.volume, cache.filesystem));
     return cache.enabled ? 'RAM refreshed. Disk cache unavailable. Check Core storage settings.' :
       'RAM refreshed. Disk cache disabled.';
   }
   const lower = el('div', 'ca-more');
   const warm = panel('Disk warmup', cache.paused ? 'Paused' : 'Not paused');
-  warm.append(stats([['Queued now', cache.queued], ['Warmed', cache.warmed],
+  warm.append(stats([['Warm heads', cache.heads], ['Warm tails', cache.tails],
+    ['Queued now', cache.queued], ['Warmed', cache.warmed],
     ['Failed', cache.failed], ['No room', cache.no_room]]),
     el('p', 'ca-note', 'Fill outcomes count attempts since Core started.'));
   const losses = panel('Evictions & drops');
@@ -288,6 +291,6 @@ function display(container, data) {
     ['Unverified drops', cache.unverified_drops], ['Write queue drops', cache.write_queue_drops]]),
     el('p', 'ca-note', 'Counts since Core started.'));
   lower.append(warm, losses, volumePanel(cache.volume, cache.filesystem));
-  container.append(lower);
+  extra.append(lower);
   return 'Cache refreshed. RAM in use ' + bytes(memory.used_bytes) + '. Disk tracked ' + bytes(cache.tracked_bytes) + '.';
 }

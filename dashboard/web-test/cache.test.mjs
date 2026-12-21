@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { view, cacheSnapshot, fraction, loadCache, watchCache } from '../web/cache.mjs';
+import { view, cacheSnapshot, fraction, gaugeReading, loadCache, watchCache } from '../web/cache.mjs';
 
 const memory = { used_bytes: 4096, active_bytes: 512, budget_bytes: 8192, entries: 4 };
 const volume = { enabled: true, startup_verified: true, used_bytes: null, limit_bytes: 65536,
@@ -36,6 +36,21 @@ test('an unknown size or missing denominator has no ratio, overage remains visib
   assert.equal(fraction(0, 10), 0);
   assert.equal(fraction(10, 10), 1);
   assert.equal(fraction(11, 10), 1.1);
+});
+
+test('cache bars preserve exact byte totals, distinguish missing data and cap only the bar', () => {
+  const measured = gaugeReading(1025, 2048);
+  assert.equal(measured.exact, (1025).toLocaleString() + ' of ' + (2048).toLocaleString() + ' bytes');
+  assert.equal(measured.value, 1025 / 2048);
+  assert.equal(measured.percent, '50%');
+  assert.deepEqual(gaugeReading(0, 0), { value: null, percent: '—', exact: '0 bytes' });
+  assert.deepEqual(gaugeReading(null, 1024), { value: null, percent: '—', exact: '' });
+  assert.equal(gaugeReading(0, 100).percent, '0%');
+  assert.equal(gaugeReading(1, 200).percent, '<1%');
+  assert.equal(gaugeReading(100, 100).percent, '100%');
+  assert.equal(gaugeReading(1001, 1000).percent, '>100%');
+  assert.deepEqual(gaugeReading(110, 100), { value: 1, percent: '110%', exact: '110 of 100 bytes' });
+  assert.equal(gaugeReading(1000, 100).percent, '>999%');
 });
 
 test('one bounded same-origin fetch, cancellation discards late results', async () => {

@@ -2,7 +2,7 @@
 <html lang="en" data-theme="auto">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <title>Flodni Dashboard</title>
   <link rel="stylesheet" href="/style.css">
@@ -12,14 +12,23 @@
   <a class="skip" href="#content">Skip to content</a>
   <aside id="sidebar" aria-label="Dashboard">
     <div class="brand">
-      <button id="close" type="button" aria-label="Close navigation">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18M3 12h18M3 20h18"/></svg>
+      <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+        <path d="M5 11 16 5l11 6-11 6Z" fill="currentColor"/>
+        <path d="m5 16 11 6 11-6M5 21l11 6 11-6"/>
+      </svg>
+      <div>Flodni<span>Dashboard</span></div>
+      <button id="close" type="button" aria-label="Collapse navigation" aria-controls="views" aria-expanded="true">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16m7-11-3 3 3 3"/></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
       </button>
-      <div>flodni<span>Dashboard</span></div>
     </div>
     <nav id="views" aria-label="Views"></nav>
     <footer>
       <p class="state" id="connection" hidden></p>
+      <p class="viewer">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>
+        Read-only viewer
+      </p>
       <fieldset aria-label="Appearance">
         <label><input type="radio" name="theme" value="light"><span>Light</span></label>
         <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
@@ -30,26 +39,37 @@
   <dialog id="drawer" aria-label="Navigation"></dialog>
   <div id="workspace">
     <header class="toolbar">
-      <button id="open" type="button" aria-label="Open navigation" aria-controls="sidebar">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18M3 12h18M3 20h18"/></svg>
-      </button>
-      <h1><span id="group"></span><span id="title"></span></h1>
-      <span class="update" id="update">Manual refresh</span>
+      <div class="heading">
+        <h1><span id="group"></span><span id="title"></span></h1>
+        <span class="update" id="update">Manual refresh</span>
+      </div>
       <search>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
-        <input type="search" id="find" aria-label="Find a view" placeholder="Find a view…"
-               autocomplete="off" spellcheck="false" aria-controls="results">
-        <nav id="results" aria-label="Matching views" hidden></nav>
+        <button id="search-toggle" type="button" aria-label="Find a view" aria-controls="search-box" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+        </button>
+        <div id="search-box">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+          <input type="search" id="find" aria-label="Find a view" placeholder="Find a view…"
+                 autocomplete="off" spellcheck="false" aria-controls="results" aria-keyshortcuts="Control+k Meta+k">
+          <kbd aria-hidden="true">Ctrl K</kbd>
+          <nav id="results" aria-label="Matching views" hidden></nav>
+        </div>
       </search>
       <button id="refresh" type="button" aria-label="Refresh view" title="Refresh view">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 5a8 8 0 1 0 4 9M12 2l4 3-4 3"/></svg>
       </button>
-      <span class="viewer" title="Viewer · read-only" aria-label="Viewer, read-only" role="img">V</span>
     </header>
     <p id="announcement" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></p>
     <main id="content" tabindex="-1">
       <noscript>Enable JavaScript to use Flodni Dashboard.</noscript>
     </main>
   </div>
+  <nav id="shortcuts" aria-label="Quick navigation">
+    <button id="open" type="button" aria-controls="drawer" aria-haspopup="dialog" aria-expanded="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3.5"/></svg>
+      More
+    </button>
+  </nav>
 </body>
 </html>

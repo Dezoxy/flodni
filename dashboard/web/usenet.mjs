@@ -213,6 +213,30 @@ function state(data) {
   return data.ready ? ['Ready', 'online'] : ['Unavailable', 'error'];
 }
 
+// Catalog counts describe the current library. Cache and warmup event
+// counters accumulate since startup and cannot establish a current problem.
+export function currentIssues(u) {
+  const issues = [];
+  if (!u.enabled) return issues;
+  const { catalog, window_cache: cache, window_warmup: warmup } = u;
+  if (u.ready) {
+    for (const [label, value] of [['Invalid manifests', catalog.invalid], ['Locked', catalog.locked],
+      ['Unloaded', catalog.unloaded], ['Remnants', catalog.remnants]]) {
+      if (value) issues.push(label + ' · ' + value.toLocaleString());
+    }
+    if (catalog.limit_bytes && catalog.used_bytes >= catalog.limit_bytes) issues.push('Catalog at limit');
+  }
+  if (cache.enabled) {
+    if (!cache.ready) issues.push('Window cache unavailable');
+    else if (cache.limit_bytes && cache.used_bytes >= cache.limit_bytes) issues.push('Window cache at limit');
+  }
+  if (warmup.enabled) {
+    if (!warmup.ready) issues.push('Warmup unavailable');
+    else if (warmup.paused) issues.push('Warmup paused');
+  }
+  return issues;
+}
+
 function rate(value) {
   if (!count(value)) return '—';
   const bits = value * 8;
@@ -264,7 +288,8 @@ function lookup(label, hits, misses) {
 
 function libraryReads(u) {
   const { io, window_cache: disk } = u;
-  const section = panel('Usenet library reads');
+  const section = el('details', 'panel un-panel un-library');
+  section.append(el('summary', '', 'Library reads'));
   const body = el('div', 'un-reads');
   const hits = el('div', 'un-hits');
   if (disk.enabled && disk.ready) hits.append(lookup('Disk windows', io.usenet_disk_hits, io.usenet_disk_misses));
@@ -295,10 +320,14 @@ function localPanel(u) {
     el('p', '', 'Connection limit · ' + (u.connections || 'Unknown')));
   section.append(content);
   if (sampled) section.append(provider(u.io, traffic, fresh));
-  if (!u.io) return section;
-  const group = el('div', 'view');
-  group.append(section, libraryReads(u));
-  return group;
+  const issues = currentIssues(u);
+  if (issues.length) {
+    const list = el('ul', 'un-issues');
+    list.setAttribute('aria-label', 'Current conditions');
+    for (const issue of issues) list.append(el('li', '', issue));
+    section.append(list);
+  }
+  return section;
 }
 
 function storage(u) {
@@ -332,7 +361,10 @@ function storage(u) {
     warm.append(details);
   } else warm.append(el('p', 'un-note', 'No warmup measurements available.'));
   cards.append(catalog, cache, warm);
-  return cards;
+  const details = el('details', 'un-storage');
+  details.append(el('summary', 'panel', 'Storage & warmup'), cards,
+    el('p', 'un-scope', 'Cache and warmup event counts cover the current Core process.'));
+  return details;
 }
 
 function chart(days, event, total) {
@@ -441,11 +473,15 @@ async function render(container, { signal }) {
   local.append(el('p', 'muted', 'Checking Core…'));
   container.replaceChildren(local, history);
 
-  let expanded = false;
+  const expanded = new Map();
   function showCore(core) {
-    const details = local.querySelector('.un-extra');
-    if (details) expanded = details.open;
-    const focused = details?.contains(document.activeElement);
+    let focused;
+    for (const selector of ['.un-storage', '.un-extra', '.un-library']) {
+      const details = local.querySelector(selector);
+      if (!details) continue;
+      expanded.set(selector, details.open);
+      if (details.querySelector(':scope > summary') === document.activeElement) focused = selector;
+    }
     if (!core) {
       local.replaceChildren(el('p', 'muted', 'Checking Core…'));
       return 'Usenet paused while hidden.';
@@ -455,14 +491,13 @@ async function render(container, { signal }) {
       return core.error;
     }
     local.replaceChildren(localPanel(core));
-    if (core.enabled) {
-      local.append(storage(core), el('p', 'un-scope',
-        'Cache and warmup event counts cover the current Core process.'));
-      const next = local.querySelector('.un-extra');
-      if (next) {
-        next.open = expanded;
-        if (focused) next.querySelector('summary').focus({ preventScroll: true });
-      }
+    if (core.enabled) local.append(storage(core));
+    if (core.io) local.append(libraryReads(core));
+    for (const [selector, open] of expanded) {
+      const details = local.querySelector(selector);
+      if (!details) continue;
+      details.open = open;
+      if (selector === focused) details.querySelector('summary').focus({ preventScroll: true });
     }
     return 'Local Usenet status. ' + state(core)[0] + '.';
   }

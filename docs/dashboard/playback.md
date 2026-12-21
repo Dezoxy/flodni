@@ -27,7 +27,12 @@ In either case, the other counts stay unknown.
 
 ## Comparing sessions
 
-The desktop table and compact mobile cards group sessions by confirmation.
+The desktop table alternates row colors. Each mobile card has its own
+border. In **All**, confirmed sessions appear first. Unconfirmed sessions
+start in a collapsed group showing the session count and how many have
+read warnings. Expand the group to see those files. Dashboard keeps the
+group open across refreshes and filter changes while you stay on Playback.
+
 Core confirms torrent playback when it receives a matching play event.
 By default, Usenet rows are unconfirmed and their titles are hidden.
 A fresh Plex match can confirm either source on this screen and supply a
@@ -36,12 +41,14 @@ still be playing.
 
 Choose **All**, **Confirmed**, **Unconfirmed** or **Attention** to filter
 the list. The summary stays the same and filtering makes no extra request.
-**Attention** can include sessions from both confirmation groups.
+**Unconfirmed** and **Attention** show matches directly even when the
+group is collapsed. **Attention** can include both kinds of session.
 
 ## Reading each file
 
 Expand a row or card to inspect its diagnostics. Choose **Show all details**
-to compare them. Rows with the same displayed title, source, player label
+to compare them. In **All**, this also opens the unconfirmed group.
+Rows with the same displayed title, source, player label
 and file size expand together. On refresh, their details stay open only
 if the number of matching rows stays the same. These fields cannot
 uniquely identify a session.
