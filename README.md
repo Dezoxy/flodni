@@ -1142,10 +1142,12 @@ then reports "not saved" and does not start its 30 s debounce, so the next
 save retries the record at once, and a removal that failed leaves the record in
 place. Every failure is logged and counted in
 `flodni_engine_db_write_errors_total{op}` (`set`, `rem` or `clear`, all present
-from 0). Alert on any increase: a record that did not commit exists only in
-memory and is lost at the next restart. A torrent added through the API is
-answered before its record is written (the save runs after the metadata
-arrives), so the counter, not the add response, is where a failed save shows.
+from 0). Alert on any increase. Unsaved changes can be lost at restart.
+`POST /torrents` with `action=add` and `save_to_db=true` waits for the
+record to commit. A metadata timeout returns 504 and a failed save returns
+500. Without that flag, success gives no persistence guarantee.
+`POST /torrent/upload` with `save` saves in the background, so check the
+counter for commit failures after an upload.
 
 To back it up, stop flodni and copy `config.db`: a cold copy is the safe one.
 To restore, stop flodni, copy `config.db` back and start it.
@@ -3662,9 +3664,9 @@ it off nothing is listed, queued or counted.
 
 A closed torrent is woken from the engine's stored record only, and a hash
 with no record, or a record without the metainfo, is refused. This is the
-strict wake (`docs/roadmap.md`, step 1): a wake from a bare magnet would add
-the torrent with the DHT and the public trackers and no private flag known
-until the metainfo arrived (hard rule 3). Such a stub, from a library add made
+[strict wake](docs/roadmap.md#before-a-deployment-relies-on-it). A bare
+magnet would enable DHT and public trackers before the engine knew whether
+the torrent was private (hard rule 3). Such a stub, from a library add made
 before the engine saved it, a lost `config.db` (see "Engine state and
 backup") or a raw engine `rem` with the stub left, stops opening until it is
 added again. At startup the daemon logs one `WARNING: N of M library

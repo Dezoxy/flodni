@@ -4,6 +4,107 @@ What is being worked on, in order. A step may span independently tested pull
 requests. Each merges only after review and all required checks pass.
 [ideas.md](ideas.md) holds what is not planned yet.
 
+## Engine reliability and capacity qualification
+
+PRs #482–#486 merged, including pump budgeting, gap detection and repair,
+and [early play recovery](../internal/daemon/plex_early_test.go). Build on
+those changes in the suggested order below. Each item is one proposed PR.
+Effort estimates are in engineering days. See the
+[longer-term options](ideas.md#engine-reliability-options).
+
+1. **Guard delayed RAM writes after replacement.** [DESIGNED] 2–4 days.
+   An old read might populate the new file's cache at the same path.
+   Corruption has not been demonstrated. Check file identity under the
+   cache shard lock on every publication from both `WarmLanding` sites,
+   progressive `FetchAhead` callbacks in
+   [handle.go](../internal/daemon/handle.go) and the
+   [pump](../internal/daemon/pump.go). PR #485's
+   [single-use Fill](../internal/readahead/fill_test.go) covers an aligned
+   chunk. Preserve partial and repeated writes for the current file.
+   Delay each writer across a same-size replacement with different bytes.
+   Require only new bytes on reread and uninterrupted fills on unrelated
+   paths sharing the shard.
+
+2. **Distinguish stored record failures.** [DESIGNED] 2–3 days.
+   A failed lookup can look like a missing torrent. Carry missing, transient
+   and invalid results from bbolt through the router and read cache to
+   [stored wake](../internal/gostorm/native/wakestored_test.go). Reject a
+   metainfo hash mismatch before activation. Test absent, unreadable,
+   malformed and mismatched records. Retry a transient failure successfully.
+   Check for false re-add prompts and swarm failure counts. Require no
+   fallback to DHT, PEX or public trackers in any case.
+
+3. **Cancel queued playback wakes.** [DESIGNED] 2–4 days.
+   A cancelled read waiting for `lifeMu` could still activate a torrent.
+   Make the wait cancellable while preserving the order of wakes, saves
+   and removals. Kernel I/O already in progress may still block. Extend the
+   [lifecycle tests](../internal/gostorm/torr/lifecycle_test.go) to cancel a
+   waiter while the lock is held. Require prompt return before release, no
+   later activation, no resurrection after removal and progress for a
+   surviving waiter under the race detector.
+
+4. **Measure cache memory and fetch contention.** [DESIGNED] 1–3 days.
+   Payload alone can hide memory pressure. Track allocations by cache
+   holder, including partial pieces and retained buffers. Measure slot wait,
+   in-flight fetches, retries, discarded fills and lifecycle waits separately
+   from failures. Adapt the idea from
+   [Tiramisu](https://github.com/MrRobotoGit/tiramisu/commit/da1fd4f68).
+   Extend [metric tests](../internal/daemon/engine_cache_prom_test.go) with
+   saturation, cancellation and release. Require accurate totals, in-flight
+   gauges back at zero and a fixed set of labels without paths or hashes.
+
+5. **Establish a single-host capacity baseline.** [DESIGNED] 3–5 days.
+   Averages can hide a starving viewer. Extend the Linux
+   [FUSE suite](../tests/e2e/run.sh) with synthetic private seeders. Sweep
+   1, 2, 4, 8, 16 and 32 viewers at 8, 25 and 80 Mbps per viewer on shared
+   and separate files. Mix cold and warm starts, scans, seeks near EOF,
+   uncached tail Cues and background jobs. Cut the only seeder for one
+   torrent while another stays healthy. Check that private torrents never
+   use DHT, PEX or public trackers. Record hardware, limits and source
+   throughput. Repeat each short case at least five times. Run separate
+   overload and 6–24 hour soak tests.
+
+   Start with four viewers at 25 Mbps each on healthy controlled sources.
+   Aim for first-byte p95 below 250 ms warm and 3 s cold, and steady read
+   p99 below 500 ms. During an unrelated outage, aim for less than a 20%
+   rise in each healthy viewer's p95 read latency against the same load.
+   These targets are unmeasured. They establish no capacity or SLA. Compare
+   every byte and report first-byte and seek delays, stalls and throughput
+   per viewer. Require healthy viewers to keep progressing. Track peak RSS,
+   retained buffers and memory after each run. Require bounded memory under
+   load, no growth across idle periods after repeated runs and cleanup of
+   readers, fetches and helpers.
+
+6. **Share retries only if duplicate work hurts playback.** [DESIGNED]
+   2–4 days, conditional on measured contention or stalls from duplicate
+   retries. After a failed or incomplete fetch, elect one replacement per
+   equivalent missing range. Grouping by chunk alone risks blocking other
+   offsets. Extend the [read tests](../internal/daemon/engine_bridge_test.go)
+   with simultaneous followers. Verify one retry for identical misses,
+   independent progress at other offsets, prompt cancellation, no leaked
+   waiters and lower contention on the same workload.
+
+7. **Trace bad pieces through repair and restart.** [DESIGNED] 3–5 days.
+   The [repair test](../internal/daemon/warmup_repair_test.go) simulates
+   the engine. Feed a real engine a bad piece followed by a good copy.
+   Observe hash failure and repair, restart with the seeder offline and
+   compare the full repaired SSD window through FUSE with known bytes.
+   Responsive reads may serve bytes before verification. Separately change
+   cached bytes without changing file size and record what the next restart
+   detects, rejects or serves. Leave the disk format unchanged.
+
+8. **Rehearse restore and restart in isolation.** [DESIGNED] 2–3 days.
+   Restoring one store alone can leave unmatched files and jobs. Use only
+   synthetic data and local test services. Restore a consistent cold copy of
+   [engine state](../README.md#engine-state-and-backup), application state,
+   stubs, Bridge journals and staging, plus optional Usenet state. Exercise
+   a full disk and shut down with an active
+   [readiness helper](../internal/daemon/readiness_helper_test.go). Time
+   recovery to the first correct read. Check committed records, job
+   reconciliation, visible write failures and helper cleanup. Check that
+   no traffic leaves the test network and no sensitive data reaches logs
+   or reports.
+
 ## Playback, imports and Bridge
 
 1. **Torrent resume reads.** [FINISHED] With a saved position at 400 MiB,

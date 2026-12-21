@@ -1,9 +1,99 @@
 # Ideas
 
-Things that would make Flodni more reliable or easier to maintain, not yet
-planned. An idea moves to [roadmap.md](roadmap.md) when it is chosen; until
-then nothing here is a commitment. Everything that was listed here moved to
-the roadmap's "Ideas round (after v0.1.0)" section on 2026-11-14.
+Nothing here is planned. An idea moves to [roadmap.md](roadmap.md) when
+the owner chooses it. The original list moved to the roadmap's "Ideas
+round (after v0.1.0)" section on 2026-11-14.
+
+## Engine reliability options
+
+Use the proposed [engine reliability and capacity tests][capacity] to
+decide which problems remain after the fixes.
+
+### Integrity and playback
+
+- **Wait for verified pieces.** Responsive reads can return bytes before
+  the piece hash is known. A later cache drop cannot recall those bytes.
+  If that exposure matters, compare new streams with `ResponsiveMode` on
+  and off under slow delivery and piece failure. Check exact bytes across
+  FUSE, time to first byte, seek latency and stalls per confirmed hour.
+  Require evidence across all read paths before promising verified playback.
+- **Detect SSD damage after a write.** The index cache copies verified
+  pieces. If an offline byte change survives a restart and reaches a
+  reader, compare checksums per window with discarding and rebuilding
+  suspect windows. Test with the source offline too. Refusing damaged data
+  can cost an offline start. Measure extra I/O and startup delay.
+
+### Capacity and fairness on one host
+
+- **Limit new work under memory pressure.** Read-ahead has a global budget.
+  Each loaded torrent has its own piece cache. Include retained buffers,
+  in-flight reads and process overhead when comparing peak resident memory
+  with the host or container limit. If playback loses headroom as torrents
+  wake, defer background work first. Before queuing or refusing new viewers,
+  agree on a maximum wait and a visible failure. Check that existing streams
+  keep making progress and queued work resumes when pressure falls.
+- **Protect two viewers of the same file.** Revisit the
+  [second reader measurements][second] if secondary readers exceed 10% of
+  play stalls. Replay a subtitle scan and two genuine players seeking apart.
+  Compare each reader's longest wait and throughput. A blanket delay can
+  starve the second player and tie up FUSE workers.
+- **Pause speculative reads.** [Fill pacing](../README.md#fill-pacing)
+  already meters bulk pump traffic. If stalls coincide with background
+  fills, trial [upstream's pause][pause] on other torrents when contiguous
+  playable bytes run low. Resume at a higher threshold. Keep demand reads
+  moving and compare stalls per confirmed hour and background completion
+  times against pacing alone.
+- **Change peer scheduling only with evidence.** The
+  [three scheduler ideas](#should-improve) need full slots with persistently
+  choking peers, willing peers sitting idle or a low hedge win rate,
+  respectively. Check the [peer counters][peers] first. Trial one change
+  at a time with owner approval for any vendored engine work.
+
+### What would justify another upstream trial
+
+Tiramisu's latest release as of 2026-12-21, [v1.14.9][release] (2026-12-20),
+only redesigned the Devices card. Flodni already corrects resume reads.
+A [Cues test](../internal/daemon/engine_bridge_test.go) checks that a
+read from the head to the MKV index in the tail and back stays in warmup.
+Keep the library cursor deferred pending measured demand. Skip synthetic
+stall videos because they change the bytes a reader receives.
+
+[ADR 0007](architecture/decisions/0007-stay-off-tentacle.md) assessed
+v1.13.1. On 2026-11-24 upstream [excluded default public trackers][trackers]
+for known private torrents and added [DHT and PEX guards][discovery].
+Parity remains unproven. Reconsider Tentacle only for reproducible playback
+gains on Flodni workloads. Across add, wake, refresh and restart, prove
+that stored private trackers win and private torrents never use DHT, PEX,
+public tracker fallback or holepunch.
+Prove API compatibility or a migration for existing callers, then rehearse
+state migration and rollback. Budget for maintaining the diverged engine.
+Preserve GPL-3.0 and Tiramisu attribution, check each component's licence
+and update [NOTICE](../NOTICE) for any code under another licence.
+
+### Support beyond one installation
+
+- If incidents require sharing raw logs, design a local diagnostic report
+  with an allowlist of versions, limits, aggregate pressure and error
+  counts. Test redaction with seeded secrets, paths, titles, hashes, peer
+  addresses and tracker URLs. Let the operator inspect it before sharing.
+- Before promising support, publish tested version combinations, host
+  limits and workloads, plus upgrade and rollback instructions. Inventory
+  each shipped build's source, dependencies, licences and notices.
+- For independent operators or customers, isolate state, mounts, secrets
+  and resource limits per instance. Count the extra memory and operating
+  cost. Consider a fenced standby only if a restore rehearsal misses an
+  agreed recovery target. Test that only one instance can write.
+- If accountability requires an audit trail, decide which actions need
+  attribution, who can read them and when records expire. Test expiry
+  and avoid retaining viewing history by default.
+
+[capacity]: roadmap.md#engine-reliability-and-capacity-qualification
+[second]: roadmap.md#a-second-reader-on-a-playing-file-after-v2026113
+[peers]: roadmap.md#stall-peer-evidence-after-v2026118
+[pause]: https://github.com/MrRobotoGit/tiramisu/commit/bf3d688f7
+[release]: https://github.com/MrRobotoGit/tiramisu/releases/tag/v1.14.9
+[trackers]: https://github.com/MrRobotoGit/tiramisu/commit/903668b90e
+[discovery]: https://github.com/MrRobotoGit/tiramisu/commit/0379553520
 
 ## Later product work
 
@@ -156,20 +246,24 @@ vendored engine's request scheduling, so each needs the owner (hard rule 4)
 and none of the upstream diffs applies as is. Designed upstream, not built
 here. Take one only when this host's stalls point at it.
 
-- **A peer that keeps us choked gives up its slot sooner** (upstream
+- **A peer that keeps us choked gives up its slot sooner** ([upstream][choke]
   v1.13.6 to v1.13.8). Would target `swarm` stalls. Upstream changed it five
   times in three days, from learned per-client waits to a fixed table per
   client family, so it is not settled. Evidence first: do choked peers hold
   connection slots during this host's stalls?
 - **A silent holder loses its requests once another peer would serve them
-  sooner** (upstream v1.13.6), instead of after the fixed 2 s
+  sooner** ([upstream][silent] v1.13.6), instead of after the fixed 2 s
   (`holderStallAfter` in `steal-request-grace.go`). Would target reads over
   1 s. Needs per-peer delivery and latency estimates the vendored engine
   does not keep.
-- **Hedges gated by their outcome** (upstream v1.13.6): stay on while at
-  least half of the last 20 arrive first, and go to the peer with the
+- **Hedges gated by their outcome** ([upstream][hedge] v1.13.6) stay on
+  while at least half of the last 20 arrive first, and go to the peer with the
   shortest expected delivery. The vendored engine hedges without checking
   that a hedge pays off.
+
+[choke]: https://github.com/MrRobotoGit/tiramisu/commit/c8962aebe
+[silent]: https://github.com/MrRobotoGit/tiramisu/commit/f66db3f3a
+[hedge]: https://github.com/MrRobotoGit/tiramisu/commit/a5b859e65
 
 ## Nice to have
 
@@ -177,4 +271,4 @@ None.
 
 ## Enterprise-grade, optional
 
-None.
+See [support beyond one installation](#support-beyond-one-installation).
