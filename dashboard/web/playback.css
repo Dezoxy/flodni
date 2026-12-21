@@ -263,7 +263,7 @@
   .pb-timeline { flex: 1; min-width: 0; height: 4px; margin: 0; }
   .pb-position:not(:has(.pb-time)) { display: none; }
   .pb-rate::before, .pb-coverage::before { color: var(--muted); }
-  .pb-rate::before { content: "Delivery "; }
+  .pb-rate::before { content: "Avg. delivery "; }
   .pb-coverage::before { content: "Est. coverage "; }
   .pb-rates, .pb-split { flex-basis: 100%; }
   .pb-split { border: 0; padding: 0; }

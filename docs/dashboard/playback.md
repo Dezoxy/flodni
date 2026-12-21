@@ -88,11 +88,16 @@ uniquely identify a session.
   available beyond the frontier. Gray means unknown. A seek can leave
   gaps anywhere in the file. Without a read end, the view keeps the dots
   and shows available bytes separately against the 1 GiB scan limit.
-- **Delivery** shows the last measured rate of successful file reads.
-  **Recent average** covers up to 30 seconds. **Est. coverage** divides
-  available bytes by that average when both rates are positive. Bursty
-  reads can make this differ from how long a player can keep playing.
-  The panel expires when the sample exceeds six seconds in age.
+- **Avg. delivery** shows the rate of successful file reads over up to
+  30 seconds. Expand a row to compare **Delivery** for the latest interval
+  with that **Recent average**. A quiet interval can show zero between
+  bursts of reads.
+- **Est. coverage** divides available bytes ahead by the recent average.
+  When a torrent has a quiet interval, Dashboard uses the fresh byte count
+  and average to estimate coverage even if Core omits the estimate. A dash
+  means the byte count is unknown or the average has reached zero. This
+  estimate can differ from how long the player can keep playing. The
+  delivery panel expires when the sample exceeds six seconds in age.
 - **RAM**, **Disk** and **Fetch** show cumulative bytes delivered through
   each torrent read path. Disk covers warm head and tail windows. Fetch
   can include engine cache hits. The split appears only when all three
