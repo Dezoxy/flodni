@@ -52,3 +52,12 @@ func TestTryCompletePiecesSkipsBusyLocks(t *testing.T) {
 		})
 	}
 }
+
+func TestTryCompletePiecesSkipsDroppedTorrent(t *testing.T) {
+	tor := newForgetTorrent(t)
+	file := tor.Files()[0]
+	tor.Drop()
+	if _, _, complete := file.Torrent().TryCompletePieces(0, 1, 1); complete != nil {
+		t.Fatalf("retained file exposed a dropped torrent's bitmap: %v", complete)
+	}
+}

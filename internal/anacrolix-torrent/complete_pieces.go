@@ -24,14 +24,14 @@ func (t *Torrent) CompletePieces(first, n int) []bool {
 }
 
 // TryCompletePieces samples the pieces covering torrent bytes [from, limit).
-// A nil bitmap means the range was invalid, over budget or busy. Never wait
-// behind a writer on the demand read path, including when reading metadata.
+// Return nil for a closed torrent, an invalid or oversized range, or a busy
+// lock. Never wait behind a writer on the demand read path.
 func (t *Torrent) TryCompletePieces(from, limit int64, maxPieces int) (pieceLen int64, first int, complete []bool) {
 	if from < 0 || limit <= from || maxPieces <= 0 || !t.cl._mu.internal.TryRLock() {
 		return
 	}
 	defer t.cl.rUnlock()
-	if !t.nameMu.TryRLock() {
+	if t.closed.IsSet() || !t.nameMu.TryRLock() {
 		return
 	}
 	defer t.nameMu.RUnlock()
