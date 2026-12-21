@@ -107,6 +107,18 @@ func (e *earlyPlexStarts) offer(ctx context.Context, file, section string, recei
 		e.mu.Unlock()
 		return
 	}
+	// A normal match can win while this path is being resolved, even
+	// before Open publishes the handle. Its playback state is the fence.
+	if raw, ok := app.playbackRegistry.Load(target.path); ok {
+		ps := raw.(*PlaybackState)
+		ps.mu.RLock()
+		stale := !received.After(ps.ConfirmedAt)
+		ps.mu.RUnlock()
+		if stale {
+			e.mu.Unlock()
+			return
+		}
+	}
 	if e.pending == nil {
 		e.pending = make(map[string]*earlyPlexStart)
 	}
@@ -122,6 +134,25 @@ func (e *earlyPlexStarts) offer(ctx context.Context, file, section string, recei
 		}
 		return true
 	})
+}
+
+// Compete with offers and claims atomically, without fencing an unrelated
+// file. Only a stop or teardown needs the conservative global barrier.
+func (e *earlyPlexStarts) confirmMatched(path string, ps *PlaybackState, received time.Time, play bool) bool {
+	e.mu.Lock()
+	var done chan struct{}
+	if p := e.pending[path]; p != nil && !p.received.After(received) {
+		done = p.done
+		if done == nil {
+			delete(e.pending, path)
+		}
+	}
+	started := ps.confirmWebhook(received, play, false)
+	e.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+	return started
 }
 
 // Stop may reach the handler before a slower play even finishes parsing.
@@ -182,7 +213,14 @@ func (e *earlyPlexStarts) consume(ctx context.Context, h *MkvHandle) {
 	h.mu.Unlock()
 	valid := match && time.Since(p.received) < earlyPlexLifetime && t.current()
 	e.mu.Lock()
-	if e.pending[h.path] != p || p.done != nil {
+	// The resolving webhook may already be starting this pump. Let it
+	// finish before Open can attempt an ordinary proactive start.
+	if done := p.done; done != nil {
+		e.mu.Unlock()
+		<-done
+		return
+	}
+	if e.pending[h.path] != p {
 		e.mu.Unlock()
 		return
 	}
@@ -214,7 +252,9 @@ func (e *earlyPlexStarts) consume(ctx context.Context, h *MkvHandle) {
 	// No played-file protection mark or next-episode warming from this fallback.
 	playbackStarts.Add(1)
 	prioritizePlayback(t.file.hash)
-	h.pumpOnce.Do(func() { h.startPumpWithResume(t.file.hash, t.file.fileID, false) })
+	if h.claimPumpStart() {
+		h.startPumpWithResume(t.file.hash, t.file.fileID, false)
+	}
 	// Receipt was counted once as unmatched. Refresh health without arming
 	// refusal of unrelated readers, which still needs a match at receipt.
 	webhookStatus.noteRecoveredWebhook()

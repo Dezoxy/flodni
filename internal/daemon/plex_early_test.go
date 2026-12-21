@@ -276,9 +276,16 @@ func TestEarlyPlexRejectsUntrustedParts(t *testing.T) {
 }
 
 func TestEarlyPlexResolutionRace(t *testing.T) {
-	for _, scenario := range []string{"open during lookup", "stop during lookup", "stop during recheck", "removal during recheck", "cancel during recheck", "release during lookup", "match during lookup", "cancel during lookup", "cancel before publication"} {
+	for _, scenario := range []string{"open during lookup", "stop during lookup", "stop during recheck", "removal during recheck", "cancel during recheck", "release during lookup", "match during lookup", "cancel during lookup", "cancel before publication",
+		"proactive stop during recheck", "proactive cancel during recheck", "proactive removal during recheck"} {
 		t.Run(scenario, func(t *testing.T) {
 			n, engine, _ := earlyPlexFixture(t)
+			if strings.HasPrefix(scenario, "proactive ") {
+				cfg := *gc()
+				cfg.PumpOnOpen = true
+				globalConfig.Store(&cfg)
+				scenario = strings.TrimPrefix(scenario, "proactive ")
+			}
 			// Block the policy lookup, after the physical identity has been read.
 			before := playbackStarts.Load()
 			var calls atomic.Int32
@@ -309,11 +316,7 @@ func TestEarlyPlexResolutionRace(t *testing.T) {
 							t.Error("Open failed")
 						}
 					} else {
-						_ = fh.(*MkvHandle).Release(t.Context())
-						if val, ok := app.priorityTimers.LoadAndDelete(n.vMeta.Path); ok {
-							val.(interface{ Stop() bool }).Stop()
-						}
-						tailFillTargets.Delete(n.vMeta.Path)
+						finishEarlyPlexOpen(t, fh.(*MkvHandle))
 					}
 					return
 				}
@@ -499,10 +502,44 @@ func TestEarlyPlexOfferPrecedesStore(t *testing.T) {
 	}
 }
 
+func TestEarlyPlexOrdinaryProactiveReopen(t *testing.T) {
+	n, engine, _ := earlyPlexFixture(t)
+	cfg := *gc()
+	cfg.PumpOnOpen = true
+	globalConfig.Store(&cfg)
+	prev := stateDB
+	stateDB = testStore(t, filepath.Join(t.TempDir(), "state.db"))
+	t.Cleanup(func() { stateDB = prev })
+	path := n.vMeta.Path
+	const saved = 64 * mb
+	savePlaybackStateToDB(&PlaybackState{Path: path, Hash: testHash, LastSeekOff: saved, IsStopped: true})
+	app.playbackRegistry.Store(path, &PlaybackState{Path: path, Hash: testHash, IsStopped: true})
+	h := openColdScan(t, n)
+	if engine.readerCount() != 1 || playbackConfirmed(h.path) {
+		t.Fatal("ordinary proactive reopen changed")
+	}
+	waitUntil(t, "ordinary pump read", func() bool { return len(engine.readers[0].readCalls()) > 0 })
+	if engine.readers[0].readCalls()[0].off != saved {
+		t.Fatal("ordinary reopen lost its database resume position")
+	}
+}
+
 func TestEarlyPlexPumpWithoutSQLite(t *testing.T) {
+	for _, proactive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pump_on_open=%t", proactive), func(t *testing.T) {
+			testEarlyPlexPumpWithoutSQLite(t, proactive)
+		})
+	}
+}
+
+func testEarlyPlexPumpWithoutSQLite(t *testing.T, proactive bool) {
 	for _, scenario := range []string{"no position", "usable RAM", "poisoned RAM"} {
 		t.Run(scenario, func(t *testing.T) {
 			n, engine, _ := earlyPlexFixture(t)
+			cfg := *gc()
+			cfg.PumpOnOpen = proactive
+			globalConfig.Store(&cfg)
+			before := playbackStarts.Load()
 			postWebhook(t, pmPayload("media.resume", "/series/episode.mkv", ""))
 			var pos int64
 			switch scenario {
@@ -525,6 +562,9 @@ func TestEarlyPlexPumpWithoutSQLite(t *testing.T) {
 			defer closeConn()
 			guard := time.AfterFunc(2*time.Second, closeConn)
 			h := openColdScan(t, n)
+			if !playbackConfirmed(h.path) || playbackStarts.Load() != before+1 || engine.readerCount() != 1 {
+				t.Fatal("expected one confirmation and one pump")
+			}
 			waitUntil(t, "first pump read", func() bool { return len(engine.readers[0].readCalls()) > 0 })
 			if scenario == "usable RAM" && engine.readers[0].readCalls()[0].off != pos {
 				t.Error("valid resume anchor lost")
@@ -600,8 +640,52 @@ func TestEarlyPlexFirstRealReadCorrectsPump(t *testing.T) {
 	}
 }
 
+func TestEarlyPlexMatchDuringResolution(t *testing.T) {
+	for _, same := range []bool{false, true} {
+		t.Run(fmt.Sprintf("same_file=%t", same), func(t *testing.T) {
+			n, engine, _ := earlyPlexFixture(t)
+			path := n.vMeta.Path
+			other := filepath.Join(filepath.Dir(path), library.EpisodeFilename("Example_Show", 1, 2, library.HashPrefix(testHash)))
+			if same {
+				other = path
+			}
+			before := playbackStarts.Load()
+			duringEarlyPlexLookup(t, func() {
+				// A normal match can see a registered file before its handle
+				// is published. Only the matching file supersedes a start.
+				app.playbackRegistry.Store(other, &PlaybackState{Path: other, Hash: testHash, OpenedAt: time.Now()})
+				postWebhook(t, pmPayload("media.play", filepath.Base(other), ""))
+				if !playbackConfirmed(other) {
+					t.Fatal("normal match failed")
+				}
+			})
+			if parked := app.earlyPlex.pending[path] != nil; parked == same {
+				t.Fatalf("delayed start parked=%t, same file=%t", parked, same)
+			}
+			h := openColdScan(t, n)
+			wantStarts := before + 2
+			if same {
+				wantStarts--
+			}
+			if !playbackConfirmed(h.path) || playbackStarts.Load() != wantStarts || engine.readerCount() != 1 {
+				t.Fatal("wrong recovery or duplicate start")
+			}
+		})
+	}
+}
+
 // Let Open and the initial read finish while the webhook is still resolving.
 func openDuringEarlyPlexLookup(t *testing.T, n *VirtualMkvNode, off int64) *MkvHandle {
+	t.Helper()
+	var h *MkvHandle
+	duringEarlyPlexLookup(t, func() {
+		h = openColdScan(t, n)
+		readColdScan(t, h, off, 4096)
+	})
+	return h
+}
+
+func duringEarlyPlexLookup(t *testing.T, f func()) {
 	t.Helper()
 	entered, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
@@ -624,9 +708,7 @@ func openDuringEarlyPlexLookup(t *testing.T, n *VirtualMkvNode, off int64) *MkvH
 	case <-time.After(3 * time.Second):
 		t.Fatal("no lookup")
 	}
-	h := openColdScan(t, n)
-	readColdScan(t, h, off, 4096)
-	return h
+	f()
 }
 
 func TestEarlyPlexPreservesExistingPosition(t *testing.T) {
@@ -674,5 +756,161 @@ func TestEarlyPlexMovieWithSharedMountPath(t *testing.T) {
 	h := openColdScan(t, n)
 	if !playbackConfirmed(h.path) {
 		t.Fatal("shared mount movie was not confirmed")
+	}
+}
+
+// Hold the ordinary startup in its database fallback before letting the
+// resolver discover the handle. The resolver must neither join that wait
+// nor start a second reader.
+func TestEarlyPlexOrdinaryStartupOwnsSQLiteWait(t *testing.T) {
+	n, engine, _ := earlyPlexFixture(t)
+	cfg := *gc()
+	cfg.PumpOnOpen = true
+	globalConfig.Store(&cfg)
+	prev := stateDB
+	db := testStore(t, filepath.Join(t.TempDir(), "state.db"))
+	stateDB = db
+	t.Cleanup(func() { stateDB = prev })
+	conn, err := db.SQL().Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	unblock := sync.OnceFunc(func() { _ = conn.Close() })
+	defer unblock()
+	guard := time.AfterFunc(3*time.Second, unblock)
+	opened := make(chan *MkvHandle, 1)
+	duringEarlyPlexLookup(t, func() {
+		go func() {
+			fh, _, _ := n.Open(t.Context(), 0)
+			h, _ := fh.(*MkvHandle)
+			opened <- h
+		}()
+		waitUntil(t, "ordinary startup waiting on SQL", func() bool { return db.SQL().Stats().WaitCount != 0 })
+	})
+	if !playbackConfirmed(n.vMeta.Path) || engine.readerCount() != 1 {
+		t.Error("wrong confirmation or duplicate startup")
+	}
+	// Teardown must also finish before the database connection returns.
+	forceCloseVirtualFile(n.vMeta.Path)
+	if !guard.Stop() {
+		t.Error("early confirmation or removal inherited the ordinary startup's database wait")
+	}
+	if _, ok := app.activePumps.Load(n.vMeta.Path); ok {
+		t.Error("removal left the pump registered")
+	}
+	unblock()
+	h := <-opened
+	if h == nil {
+		t.Fatal("Open failed")
+	}
+	postWebhook(t, pmPayload("media.stop", "/series/episode.mkv", ""))
+	finishEarlyPlexOpen(t, h)
+}
+
+func finishEarlyPlexOpen(t *testing.T, h *MkvHandle) {
+	t.Helper()
+	if v, ok := app.activePumps.Load(h.path); ok {
+		v.(*NativePumpState).cancel()
+	}
+	waitUntil(t, "pump to release slot", func() bool { return !h.hasSlot.Load() })
+	_ = h.Release(t.Context())
+	if v, ok := app.priorityTimers.LoadAndDelete(h.path); ok {
+		v.(interface{ Stop() bool }).Stop()
+	}
+	tailFillTargets.Delete(h.path)
+	forgetPathFiles(h.path)
+}
+
+func TestEarlyPlexTeardownBeforePumpPublication(t *testing.T) {
+	for _, scenario := range []string{"stop", "removal"} {
+		t.Run(scenario, func(t *testing.T) {
+			n, engine, _ := earlyPlexFixture(t)
+			cfg := *gc()
+			cfg.PumpOnOpen = true
+			globalConfig.Store(&cfg)
+			entered, resume := make(chan struct{}), make(chan struct{})
+			reader := &fakeReader{}
+			engine.newRead = func() *fakeReader { close(entered); <-resume; return reader }
+			opened := make(chan *MkvHandle, 1)
+			go func() {
+				fh, _, _ := n.Open(t.Context(), 0)
+				h, _ := fh.(*MkvHandle)
+				opened <- h
+			}()
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				close(resume)
+				t.Fatal("no proactive startup")
+			}
+			if scenario == "stop" {
+				postWebhook(t, pmPayload("media.play", "/series/episode.mkv", ""))
+				postWebhook(t, pmPayload("media.stop", "/series/episode.mkv", ""))
+			} else {
+				forceCloseVirtualFile(n.vMeta.Path)
+				// Unlink discards the original Open's file association.
+				forgetPathFiles(n.vMeta.Path)
+			}
+			close(resume)
+			h := <-opened
+			if h == nil {
+				t.Fatal("Open failed")
+			}
+			defer finishEarlyPlexOpen(t, h)
+			if _, registered := openPathFiles.Load(pathFile{h.path, testHash, 2}); scenario == "removal" && registered {
+				t.Error("rejected startup restored the removed file association")
+			}
+			if _, live := app.activePumps.Load(h.path); live || h.hasSlot.Load() || globalOpenTracker.IsPathOpen(h.path) || len(reader.readCalls()) > 0 || reader.closes.Load() != 1 {
+				t.Fatal("ordinary startup published a pump or leaked a reader after teardown")
+			}
+		})
+	}
+}
+
+func TestEarlyPlexStaleReadCannotReplacePump(t *testing.T) {
+	n, engine, _ := earlyPlexFixture(t)
+	old := openColdScan(t, n)
+	postWebhook(t, pmPayload("media.play", "/series/episode.mkv", ""))
+	forceCloseVirtualFile(old.path)
+	// The replacement already owns the only pump for this path.
+	replacement := &NativePumpState{path: old.path, reader: &fakeReader{}, refCount: 1, cancel: func() {}}
+	masterDataSemaphore <- struct{}{}
+	app.activePumps.Store(old.path, replacement)
+	defer func() { app.activePumps.CompareAndDelete(old.path, replacement); <-masterDataSemaphore }()
+	_, _ = old.Read(t.Context(), make([]byte, mb), 32*mb)
+	registered, _ := app.activePumps.Load(old.path)
+	if registered != replacement || replacement.refCount != 1 || engine.readerCount() != 0 || old.hasSlot.Load() || len(masterDataSemaphore) != 1 {
+		t.Error("a rejected attachment created a reader or displaced the replacement")
+	}
+}
+
+func TestEarlyPlexTeardownDuringReadUpgrade(t *testing.T) {
+	for _, scenario := range []string{"stop", "removal"} {
+		t.Run(scenario, func(t *testing.T) {
+			n, engine, _ := earlyPlexFixture(t)
+			h := openColdScan(t, n)
+			postWebhook(t, pmPayload("media.play", "/series/episode.mkv", ""))
+			entered, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			reader := &fakeReader{}
+			engine.newRead = func() *fakeReader { close(entered); <-resume; return reader }
+			go func() { defer close(done); _, _ = h.Read(t.Context(), make([]byte, mb), 32*mb) }()
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				close(resume)
+				<-done
+				t.Fatal("no read upgrade")
+			}
+			if scenario == "stop" {
+				postWebhook(t, pmPayload("media.stop", "/series/episode.mkv", ""))
+			} else {
+				forceCloseVirtualFile(h.path)
+			}
+			close(resume)
+			<-done
+			if _, live := app.activePumps.Load(h.path); live || h.hasSlot.Load() || len(masterDataSemaphore) != 0 || globalOpenTracker.IsPathOpen(h.path) || len(reader.readCalls()) > 0 || reader.closes.Load() != 1 {
+				t.Error("read upgrade published a pump or leaked a reader after teardown")
+			}
+		})
 	}
 }

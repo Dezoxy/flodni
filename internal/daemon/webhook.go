@@ -208,8 +208,7 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		app.playbackWebhookRules[matchRule].Add(1)
 		if exactMatch != "" && exactState != nil {
-			app.earlyPlex.invalidate(exactMatch, received)
-			started := exactState.confirmWebhook(received, payload.Event == "media.play", false)
+			started := app.earlyPlex.confirmMatched(exactMatch, exactState, received, payload.Event == "media.play")
 			savePlaybackStateToDB(exactState)
 			noteConfirmedLate(exactMatch)
 			var player string
@@ -377,7 +376,7 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 				if ps.cancel != nil {
 					ps.cancel()
 				}
-				app.activePumps.Delete(stopMatch)
+				app.activePumps.CompareAndDelete(stopMatch, ps)
 				logger.Info(fmt.Sprintf("[PLEX] STOP: force-terminated pump for %s", filepath.Base(stopMatch)), "file", filepath.Base(stopMatch))
 			}
 

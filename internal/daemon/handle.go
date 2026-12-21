@@ -76,6 +76,7 @@ type MkvHandle struct {
 	usesWarmup      bool          // true for every handle: all remaining files use the SSD warmup
 	state           atomic.Uint32 // handleState: stateWarmup | stateStreaming
 	pumpOnce        sync.Once
+	forceClosed     bool         // under mu, fences pump publication after unlink
 	isPrimaryHandle atomic.Bool  // pump creator, primary reconnects (refCount 0→1), proven readers
 	seqAdvances     atomic.Int32 // consecutive sequential streaming reads, feeds the promotion below
 	budgetHold      budgetHold   // reader budget: this handle's wait for a webhook (reader_budget.go)
@@ -396,9 +397,9 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			h.fileID = fileID
 			h.holdFile(hash, fileID)
 			logger.Info(fmt.Sprintf("[LateResolution] Recovered hash for %s: %s", filepath.Base(h.path), h.hash[:8]), "file", filepath.Base(h.path), "hash", h.hash[:8])
-			go h.pumpOnce.Do(func() {
-				h.startNativePump(h.hash, h.fileID)
-			})
+			if h.claimPumpStart() {
+				go h.startNativePump(hash, fileID)
+			}
 		}
 	}
 
@@ -820,9 +821,12 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		// Attach to existing pump if one is already running for this path.
 		if val, ok := app.activePumps.Load(h.path); ok {
 			ps := val.(*NativePumpState)
-			if h.attachToExistingPump(ps) {
-				logger.Info(fmt.Sprintf("[V258] Handle ATTACHED to existing active pump (Refs: %d): %s", atomic.LoadInt32(&ps.refCount), filepath.Base(h.path)), "file", filepath.Base(h.path))
+			if !h.attachToExistingPump(ps) {
+				// A stale handle must not upgrade over the current pump.
+				pumpCreationMu.Unlock()
+				goto pumpSlotResolved
 			}
+			logger.Info(fmt.Sprintf("[V258] Handle ATTACHED to existing active pump (Refs: %d): %s", atomic.LoadInt32(&ps.refCount), filepath.Base(h.path)), "file", filepath.Base(h.path))
 		}
 		// Unlock early if attached or not needed
 		if h.hasSlot.Load() {
@@ -837,23 +841,17 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 						case masterDataSemaphore <- struct{}{}:
 							upReader := nativeBridge.NewStreamReader(h.hash, h.fileID, h.size)
 							pumpCtx, pumpCancel := context.WithCancel(context.Background())
-							h.mu.Lock()
-							h.hasSlot.Store(true)
-							h.refDropped.Store(false)
-							h.nativeReader = upReader
-							h.pumpCancel = pumpCancel
-							h.mu.Unlock()
-
 							sharedState := &NativePumpState{
 								cancel:   pumpCancel,
 								reader:   upReader,
 								path:     h.path,
 								refCount: 1,
 							}
-							app.activePumps.Store(h.path, sharedState)
-							h.mu.Lock()
-							h.pumpState = sharedState
-							h.mu.Unlock()
+							if !h.publishPump(sharedState, false, 0) {
+								pumpCreationMu.Unlock()
+								sharedState.discardUnpublished()
+								goto pumpSlotResolved
+							}
 							h.countOpen()
 							if h.cold != nil {
 								becomePrimary(h, promotePumpCreator, off, h.seqAdvances.Load())

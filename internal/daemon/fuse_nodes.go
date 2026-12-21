@@ -497,7 +497,7 @@ func forceCloseVirtualFile(fullPath string) {
 		if ps.cancel != nil {
 			ps.cancel()
 		}
-		app.activePumps.Delete(fullPath)
+		app.activePumps.CompareAndDelete(fullPath, ps)
 		logger.Info(fmt.Sprintf("UNLINK: force-terminated active pump for %s", filepath.Base(fullPath)), "file", filepath.Base(fullPath))
 	}
 	// Close all handles referencing this file
@@ -510,8 +510,15 @@ func forceCloseVirtualFile(fullPath string) {
 			}
 			h.cancelSubtitleView()
 			h.mu.Lock()
+			h.forceClosed = true
+			ps := h.pumpState
 			reader := h.nativeReader
 			h.mu.Unlock()
+			// Startup may have published between the first lookup and
+			// fencing this handle. Never cancel a replacement by path.
+			if ps != nil && app.activePumps.CompareAndDelete(fullPath, ps) && ps.cancel != nil {
+				ps.cancel()
+			}
 			if reader != nil {
 				_ = reader.Close() // force-closing a read handle; nothing to recover
 			}
@@ -843,24 +850,6 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 			coldHeadReady = warmup.DiskWarmup.HeadReady(finalHash, fileIdx) // the resolved pair, not the stub's
 		}
 		markColdOpen(n.vMeta.Path, warmup.FileKey{Hash: finalHash, FileIdx: fileIdx}, coldHeadReady)
-		// Gillian: proactive pump start at Open() — pump ready before first Read().
-		// pumpOnce ensures single start; late rescue path in Read() handles hash=='' case.
-		// Dezoxy fork: with pump_on_open off, only confirmed playback starts it here; a
-		// scanner's Open gets demand fetches and Read()'s pump upgrade handles playback.
-		if startPumpAtOpen(gc().PumpOnOpen, playbackConfirmed(n.vMeta.Path)) {
-			h.pumpOnce.Do(func() {
-				h.startNativePump(finalHash, fileIdx)
-			})
-		}
-		if !headReady {
-			// Real cold start: no warmup data present yet. Signal warmupActive here, at Open(),
-			// rather than waiting for the first WriteChunk - that first-connection burst is
-			// exactly the window aggressive PEX churn (Task 3) needs to catch, and by the time
-			// WriteChunk fires once, the torrent's initial peer set has often already connected.
-			// warmup.OnWarmupStateChange (wired at startup) still owns turning this back off once
-			// the writeWorker synchronously observes real STARTING/COMPLETED transitions.
-			forceTorrentWarmupActive(finalHash, fileIdx)
-		}
 	}
 
 	// A delayed sender can discover this handle as soon as it is published.
@@ -871,6 +860,29 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 	open := storeOpenHandle(h)
 	if isNative {
 		app.earlyPlex.consume(ctx, h)
+		// A parked play gets first use of pumpOnce, without waiting for
+		// SQLite. A stop or removal can win during its identity recheck.
+		if _, live := app.activeHandles.Load(h); !live || ctx.Err() != nil {
+			return h, open, 0
+		}
+		if raw, ok := app.playbackRegistry.Load(h.path); ok {
+			ps := raw.(*PlaybackState)
+			ps.mu.RLock()
+			stopped, confirmed := ps.IsStopped, ps.IsHealthy
+			ps.mu.RUnlock()
+			if !stopped && startPumpAtOpen(gc().PumpOnOpen, confirmed) && h.claimPumpStart() {
+				h.startNativePump(finalHash, fileIdx)
+			}
+		}
+		if !headReady {
+			// Real cold start: no warmup data present yet. Signal warmupActive here, at Open(),
+			// rather than waiting for the first WriteChunk - that first-connection burst is
+			// exactly the window aggressive PEX churn (Task 3) needs to catch, and by the time
+			// WriteChunk fires once, the torrent's initial peer set has often already connected.
+			// warmup.OnWarmupStateChange (wired at startup) still owns turning this back off once
+			// the writeWorker synchronously observes real STARTING/COMPLETED transitions.
+			forceTorrentWarmupActive(finalHash, fileIdx)
+		}
 	} else {
 		app.earlyPlex.invalidate(n.vMeta.Path, time.Now())
 	}
