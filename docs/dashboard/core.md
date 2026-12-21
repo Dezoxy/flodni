@@ -6,7 +6,8 @@ in-memory counters, the existing swarm snapshot and, for authenticated
 readers, open session and buffer state. It never wakes a torrent, probes a
 tracker, contacts a provider or reads a media file.
 
-Use a dedicated [`read` token](../../README.md#scoped-tokens-auth_tokens_file)
+Use a dedicated
+[`read` token](../deploy/authentication.md#scoped-tokens-auth_tokens_file)
 on the Dashboard server. Send it as a bearer token over a private connection.
 The scope also allows other Core reads, including individual sessions and
 library data. Keep the token and the Core control port out of the browser.

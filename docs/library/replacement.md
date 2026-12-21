@@ -1,0 +1,55 @@
+# Removal and replacement
+
+[Documentation](../README.md)
+
+## Removing a title
+
+`POST /api/library/remove` takes a `path` or a `hash`. A hash removes every
+stub whose own link carries that full 40-hex hash, whatever its file name: the
+eight digits older tools put in the name (first eight for episodes, last eight
+for movies) are not used, so a stub of another torrent that shares them is
+left alone. The call reads each stub under both folders. A stub with no
+readable hash is skipped and logged once per call. The torrent is dropped once
+no stub links to it. A stub that cannot be read at all (an I/O error, or JSON that
+does not parse) is not "no hash": it may be a sibling episode of a season pack,
+so the torrent is kept and one line names the first such path. A stub that reads
+fine and links to no hash is still skipped, as before.
+
+A `path` is absolute, relative to a media directory, or the `fuse_path` an add
+returned. Its parent folder, with symlinks resolved, must lie in a configured
+media directory. A link to an outside or missing parent gives 400. A missing
+stub in an ordinary directory gives 404. Flodni checks, reads and removes
+the entry relative to the same open media directory.
+
+If the final `.mkv` entry itself is a symlink, explicit removal by path
+unlinks it without following it. This also applies to a dangling link or a
+link to a directory. The target stays intact. A symlink in the physical
+stub directory cannot supply a release hash. These rules are unit-tested.
+
+## Replacing a release
+
+**Implemented.** When an add of a TV release would replace episode stubs that
+another release filed, the old stubs stay until the new release has shown it
+delivers. The check reads the first 64 KiB of a bounded sample of the new
+release's files: the file that replaces an existing stub, plus the first and
+the last episode by season and episode number, three files at most. A sample
+clip, an extra or a season-0 special is never chosen as first or last, and a
+special is not read as the replaced file unless the release holds nothing else:
+only the files the add would file are candidates. The reads run at the same time under one
+60 s timeout, so a dead release costs one wait, not three. The replacement
+goes ahead only if every sampled file reads. Otherwise the call answers 422,
+the old stubs and registry rows stay, the new torrent is dropped, and the log
+names the release. A release with one file is checked on that file; an add that
+replaces nothing is not checked. A private torrent is read through its own
+peer sources only.
+
+Keep regular files in the physical stub directory. With `replace: "never"`,
+a registered entry still occupies its path even if it is a dangling symlink.
+Check the entry before removing a broken link by path. If the TV root has
+moved, a registry row pointing outside the new root can be superseded.
+Flodni leaves the file at the old location alone.
+
+The trade-off: the check samples, it does not prove. A pack whose middle
+episodes are dead but whose sampled files read still replaces the old stubs,
+and those episodes then fail on first play. Reading every file would delay
+every replacement by the slowest episode of the pack.

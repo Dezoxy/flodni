@@ -13,13 +13,13 @@ HTTP Basic credentials only to Dashboard over an isolated hop. Sign in
 as `viewer`. Disable proxy caching and request logging. Keep secret files
 outside the repository and use distinct credentials for each role. Manage
 settings separately in Core's
-[`/control` panel](../../README.md#finding-a-setting-in-the-control-panel).
+[`/control` panel](../deploy/authentication.md#finding-a-setting-in-the-control-panel).
 
 | Dashboard setting | Purpose |
 |---|---|
 | `DASHBOARD_LISTEN` | Defaults to `127.0.0.1:8091`. Restrict any other bind to the private proxy network. |
 | `DASHBOARD_PASSWORD_FILE` | Viewer password for Dashboard alone. |
-| `DASHBOARD_CORE_URL`, `DASHBOARD_CORE_TOKEN_FILE` | Optional pair for the Core control origin and dedicated bearer token with only the [`read` scope](../../README.md#the-scopes). |
+| `DASHBOARD_CORE_URL`, `DASHBOARD_CORE_TOKEN_FILE` | Optional pair for the Core control origin and dedicated bearer token with only the [`read` scope](../deploy/authentication.md#the-scopes). |
 | `DASHBOARD_BRIDGE_URL`, `DASHBOARD_BRIDGE_TOKEN_FILE` | Optional pair for the private Bridge status origin and its separate dashboard bearer token. |
 
 | Request to Dashboard | Access | Result |

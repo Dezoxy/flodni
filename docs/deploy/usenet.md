@@ -443,7 +443,7 @@ Existing releases are not scanned on restart.
 Use the daemon configuration file and restart. Leave
 `usenet_cache_quota_mib` at zero to disable the cache. To enable it,
 prepare the dedicated ext4 mount and its existing index directory as in
-[warmup cache eviction](../../README.md#warmup-cache-eviction). Use a
+[warmup cache eviction](../playback/warmup.md#warmup-cache-eviction). Use a
 private directory outside the stub tree and state. One example is
 
 ```json

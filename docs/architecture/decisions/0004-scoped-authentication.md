@@ -6,9 +6,10 @@ Date: 2026-11-16
 
 Accepted on 2026-11-16, for v0.3.0, after two rounds of security review.
 Implemented in v0.3.0: the seven migration steps below are built and merged, and
-the README ("Scoped tokens"), `SECURITY.md` and the threat model describe the
-result. Where this record and the code differ, the code and the README are
-current; the differences found while building it are corrected in place below.
+the [scoped tokens guide](../../deploy/authentication.md), `SECURITY.md` and
+the threat model describe the result. Where this record and the code differ,
+the code and the guide are current. The differences found while building it
+are corrected in place below.
 
 The owner decided the five open points that mattered:
 

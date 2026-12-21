@@ -262,6 +262,71 @@ class TreeCase(unittest.TestCase):
         return [detail for _, detail in f]
 
 
+class LinkFragments(TreeCase):
+    def test_existing_file_with_missing_heading_fails(self):
+        self.write("docs/setup.md", "## Install\n")
+        self.write(
+            "README.md",
+            "## Run\n[local](#install) [`Run`](docs/setup.md#run)\n",
+        )
+        found = self.run_check(self.check.check_links)
+        self.assertEqual(len(found), 2, found)
+        self.assertIn("README.md", found[0])
+        self.assertIn("#install", found[0])
+        self.assertIn("[`Run`](docs/setup.md#run)", found[1])
+
+    def test_generated_and_explicit_anchors(self):
+        self.write(
+            "docs/setup.md",
+            """
+            ## Scoped tokens (`auth_tokens_file`)
+            ## Café
+            ## Café
+            <a name="legacy"></a><a id='old'></a>
+            [local](#scoped-tokens-auth_tokens_file)
+            """,
+        )
+        self.write(
+            "README.md",
+            """
+            [first](docs/setup.md#caf%C3%A9) [second](docs/setup.md#café-1)
+            [previous](docs/setup.md#legacy) [older](docs/setup.md#old)
+            """,
+        )
+        self.assertEqual(self.run_check(self.check.check_links), [])
+
+    def test_examples_are_neither_links_nor_targets(self):
+        self.write(
+            "README.md",
+            """
+            ```sh
+            # Example
+            [ignored](#example-link)
+            ```
+            <!-- [ignored](#comment)
+            # Hidden
+            -->
+            `[ignored](#inline)` and `<a name="alias"></a>`
+            [bad](#example) [bad](#alias) [bad](#hidden)
+            """,
+        )
+        found = self.run_check(self.check.check_links)
+        self.assertEqual(len(found), 3, found)
+        self.assertIn("#example)", found[0])
+        self.assertIn("#alias)", found[1])
+        self.assertIn("#hidden)", found[2])
+
+    def test_non_markdown_fragments_only_check_file_existence(self):
+        self.write("main.go", "package main\n")
+        self.write(
+            "README.md",
+            "[line](main.go#L1) [web](https://example.org/#a) [bad](gone.go#L1)",
+        )
+        found = self.run_check(self.check.check_links)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("gone.go#L1", found[0])
+
+
 class Mermaid(TreeCase):
     """check_mermaid: the six rules of the model-or-Mermaid split."""
 

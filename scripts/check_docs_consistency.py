@@ -10,8 +10,7 @@ Every check whose subject is missing is skipped, not failed, so a repository
 adopts them as it grows: no docs index, no view register, no speaker notes and
 no requirement documents still passes. What exists must be consistent.
 
-The canonical copy lives in development-base (scripts/); repositories copy it
-unchanged.
+Adapted from development-base (scripts/) with local Markdown fragment checks.
 
 Run from anywhere: python3 scripts/check_docs_consistency.py
 """
@@ -23,6 +22,7 @@ import re
 import sys
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import unquote
 
 REPO = Path(__file__).resolve().parents[1]
 ARCH = REPO / "docs" / "architecture"
@@ -187,20 +187,65 @@ def check_skill_mirror(f: Failures) -> None:
             )
 
 
+def link_prose(path: Path) -> str:
+    """Keep commented-out examples out of both links and anchor targets."""
+    return re.sub(r"<!--.*?-->", "", prose(read(path)), flags=re.DOTALL)
+
+
+def markdown_anchors(text: str) -> set[str]:
+    """GitHub-style slugs for our ATX headings, plus named HTML anchors."""
+    slugs = set()
+    for _, _, title in headings(text):
+        title = LINK_RE.sub(r"\1", title)
+        base = re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-")
+        slug = base
+        suffix = 0
+        while slug in slugs:
+            suffix += 1
+            slug = f"{base}-{suffix}"
+        slugs.add(slug)
+    # Custom anchors do not affect the numbering of repeated headings.
+    slugs.update(
+        re.findall(
+            r"""<a\s+(?:name|id)=["']([^"']+)["']""",
+            INLINE_CODE.sub("", text),
+            re.IGNORECASE,
+        )
+    )
+    return slugs
+
+
 def check_links(f: Failures) -> None:
-    """Every relative markdown link resolves to something on disk.
+    """Check relative paths and fragments on local Markdown pages.
 
     `embed:` is Structurizr's scheme for showing a view inside a documentation
     page. It names a view key, not a file, so it has nothing to resolve. Only
     an embed carrying alt text reaches here at all, because the link pattern
     needs a non-empty label.
     """
+    anchors = {}
+    # Consume inline examples before links, but keep code inside link labels.
+    code_or_link = re.compile(f"{INLINE_CODE.pattern}|{LINK_RE.pattern}")
     for src in markdown_files():
-        for text, link in LINK_RE.findall(prose(read(src))):
-            if link.startswith(("http://", "https://", "#", "mailto:", "embed:")):
+        for text, link in code_or_link.findall(link_prose(src)):
+            if not link or link.startswith(
+                ("http://", "https://", "mailto:", "embed:")
+            ):
                 continue
-            if not (src.parent / link.split("#")[0]).exists():
+            path, _, fragment = link.partition("#")
+            target = (src.parent / path).resolve() if path else src
+            if not target.exists():
                 f.add("links", f"{rel(src)}: [{text}]({link}) does not resolve")
+            elif (
+                fragment
+                and target.suffix.lower() == ".md"
+                and REPO in target.parents
+                and target.is_file()
+            ):
+                if target not in anchors:
+                    anchors[target] = markdown_anchors(link_prose(target))
+                if unquote(fragment) not in anchors[target]:
+                    f.add("links", f"{rel(src)}: [{text}]({link}) has no such anchor")
 
 
 def check_docs_index(f: Failures) -> None:

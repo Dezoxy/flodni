@@ -129,18 +129,17 @@ func TestSwarmGauge(t *testing.T) {
 	}
 }
 
-// The field is experimental: the README must say so, as it does for files.
+// The field is experimental: the readability guide must say so, as it does for files.
 func TestSwarmFieldDocumentedExperimental(t *testing.T) {
-	b, err := os.ReadFile("../../README.md")
+	b, err := os.ReadFile("../../docs/reference/readability.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	readme := string(b)
-	i := strings.Index(readme, "### Swarm signal (experimental)")
-	if i < 0 {
-		t.Fatal("README has no \"Swarm signal (experimental)\" section")
+	_, rest, found := strings.Cut(string(b), "\n### Swarm signal (experimental)\n")
+	if !found {
+		t.Fatal("readability guide has no \"Swarm signal (experimental)\" section")
 	}
-	sec := readme[i:]
+	sec, _, _ := strings.Cut(rest, "\n#")
 	for _, want := range []string{"`swarm`", "**experimental**", "flodni_swarm_awake_torrents", "`last_piece_at`", "`rate_bps`"} {
 		if !strings.Contains(sec, want) {
 			t.Errorf("section lacks %s", want)

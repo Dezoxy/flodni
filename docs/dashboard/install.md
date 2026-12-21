@@ -11,7 +11,7 @@ Dashboard needs no media, state directory, Docker socket or FUSE device.
 
 The planned measurement update pairs Core `core-v2026.12.30` and
 Dashboard `dashboard-v2026.12.2`. Bridge stays at `bridge-v2026.12.3`.
-Follow the [Core image migration](../../README.md#core-image-migration)
+Follow the [Core image migration](../deploy/upgrades.md#core-image-migration)
 when moving from the former package. Core reports `v2026.12.30` to
 Dashboard.
 
@@ -148,7 +148,7 @@ The commands require new output files. Protect both as credentials.
 Line one of `dashboard-issued` supplies the bare Dashboard token. Add
 the JSON entry on line two to the existing `tokens` array in Core's
 `auth_tokens_file`. Core loads the file at startup. Follow the
-[scoped token migration](../../README.md#scoped-tokens-auth_tokens_file)
+[scoped token migration](../deploy/authentication.md#scoped-tokens-auth_tokens_file)
 if Core still uses a shared token. Combining the two modes stops startup.
 The `read` scope also grants other Core reads, including library metadata.
 Keep the caller separate from Bridge and administrator credentials.
