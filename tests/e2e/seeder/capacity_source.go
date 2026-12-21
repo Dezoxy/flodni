@@ -1,0 +1,234 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/metainfo"
+	"github.com/anacrolix/torrent/storage"
+)
+
+const (
+	capacitySeek = 160 << 20
+	capacitySize = 256<<20 + 12345
+	capacitySeed = 61
+)
+
+// Only D uses this storage. The seeder verifies all four fixtures before
+// arming it. Peer requests read storage outside the client's lock.
+type capacityStorage struct {
+	storage.ClientImpl
+	gate *capacityGate
+}
+
+func (s capacityStorage) OpenTorrent(info *metainfo.Info, hash metainfo.Hash) (storage.TorrentImpl, error) {
+	t, err := s.ClientImpl.OpenTorrent(info, hash)
+	if err != nil {
+		return t, err
+	}
+	piece := t.Piece
+	t.Piece = func(p metainfo.Piece) storage.PieceImpl {
+		return capacityPiece{piece(p), s.gate, int64(p.Index()) == capacitySeek/info.PieceLength}
+	}
+	return t, nil
+}
+
+type capacityPiece struct {
+	storage.PieceImpl
+	gate   *capacityGate
+	target bool
+}
+
+func (p capacityPiece) ReadAt(buf []byte, off int64) (int, error) {
+	if p.gate.armed.Load() {
+		if err := p.gate.wait(p.target); err != nil {
+			return 0, err
+		}
+	}
+	return p.PieceImpl.ReadAt(buf, off)
+}
+
+type capacityGate struct {
+	ctx              context.Context
+	cancel           context.CancelCauseFunc
+	out              string
+	armed, triggered atomic.Bool
+	released         chan struct{}
+}
+
+func newCapacityGate(ctx context.Context, out string) *capacityGate {
+	ctx, cancel := context.WithCancelCause(ctx)
+	return &capacityGate{ctx: ctx, cancel: cancel, out: out, released: make(chan struct{})}
+}
+
+// The first request for any block of the seek piece owns the handshake.
+// Once triggered, all new D reads wait for release or fail with the source.
+func (g *capacityGate) wait(target bool) error {
+	if target && g.triggered.CompareAndSwap(false, true) {
+		if err := g.hold(); err != nil {
+			g.cancel(err)
+			return err
+		}
+		close(g.released)
+		if err := writeAtomic(filepath.Join(g.out, "source.resumed"), "1"); err != nil {
+			g.cancel(err)
+			return err
+		}
+	}
+	if g.triggered.Load() {
+		select {
+		case <-g.ctx.Done():
+			return context.Cause(g.ctx)
+		case <-g.released:
+		}
+	}
+	return nil
+}
+
+func (g *capacityGate) hold() error {
+	ctx, cancel := context.WithTimeout(g.ctx, 12*time.Second)
+	defer cancel()
+	if _, err := os.Stat(filepath.Join(g.out, "viewer.seek")); err != nil {
+		return fmt.Errorf("seek piece requested before viewer seek: %w", err)
+	}
+	release := filepath.Join(g.out, "viewer.release")
+	if _, err := os.Stat(release); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("expected no release marker before hold")
+	}
+	if err := writeAtomic(filepath.Join(g.out, "source.held"), "1"); err != nil {
+		return err
+	}
+	// Keep the baseline handshake short compared with the outage.
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for viewer release: %w", context.Cause(ctx))
+		case <-tick.C:
+			if _, err := os.Stat(release); err == nil {
+				return context.Cause(ctx)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+}
+
+func runCapacitySource(out, flodni string, peerPort, trackerPort int) error {
+	sig, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	ctx, cancel := context.WithTimeout(sig, 3*time.Minute)
+	defer cancel()
+
+	dataDir, err := os.MkdirTemp("", "capacity-data")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(dataDir) }() // private scratch fixtures
+	ip, err := ownIPv4()
+	if err != nil {
+		return err
+	}
+	stopTracker := startTracker(trackerPort, announceHandler(ip, peerPort, nil))
+	defer stopTracker()
+	base := storage.NewFileWithCompletion(dataDir, storage.NewMapPieceCompletion())
+	defer func() { _ = base.Close() }()
+	cl, err := newClient(dataDir, peerPort)
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	g := newCapacityGate(ctx, out)
+	defer g.cancel(nil) // unblock storage before closing the client on every exit
+
+	var titles [4]*metainfo.MetaInfo
+	for i := range titles {
+		letter := string(rune('A' + i))
+		path := filepath.Join(dataDir, capacityRelease(letter)+".mkv")
+		if err := writeRandom(path, byte(capacitySeed+i), capacitySize, nil); err != nil {
+			return err
+		}
+		mi, err := buildMetaInfo(path)
+		if err != nil {
+			return err
+		}
+		titles[i] = mi
+		spec, err := torrent.TorrentSpecFromMetaInfoErr(mi)
+		if err != nil {
+			return err
+		}
+		if letter == "D" {
+			spec.Storage = capacityStorage{base, g}
+		}
+		tt, _, err := cl.AddTorrentSpec(spec)
+		if err != nil {
+			return err
+		}
+		select {
+		case <-tt.GotInfo():
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		tt.VerifyData()
+		if err := waitComplete(ctx, tt, 2*time.Minute); err != nil {
+			return err
+		}
+	}
+
+	g.armed.Store(true)
+	for _, u := range []string{":8090/echo", ":9080/control"} {
+		if err := waitHTTP(g.ctx, "http://"+flodni+u, 2*time.Minute); err != nil {
+			return err
+		}
+	}
+	for i, mi := range titles {
+		letter := string(rune('A' + i))
+		if err := fileCapacityMovie(g.ctx, out, flodni, letter, mi); err != nil {
+			return err
+		}
+	}
+	if err := writeAtomic(filepath.Join(out, "source.ready"), "1"); err != nil {
+		return err
+	}
+	<-g.ctx.Done()
+	if errors.Is(context.Cause(g.ctx), context.Canceled) && sig.Err() != nil {
+		return nil
+	}
+	return context.Cause(g.ctx)
+}
+
+func capacityRelease(letter string) string {
+	return "Flodni.E2E.Capacity." + letter + ".2026.1080p.WEB-DL"
+}
+
+func fileCapacityMovie(ctx context.Context, out, flodni, letter string, mi *metainfo.MetaInfo) error {
+	var file bytes.Buffer
+	if err := mi.Write(&file); err != nil {
+		return err
+	}
+	hash := mi.HashInfoBytes().HexString()
+	path, err := addAccepted(ctx, flodni, map[string]any{
+		"type": "movie", "hash": hash, "torrent_file": file.Bytes(),
+		"title": "Flodni E2E Capacity " + letter, "year": 2026,
+		"release_title": capacityRelease(letter), "metadata_wait": 60,
+	})
+	if err != nil {
+		return err
+	}
+	want := "movies/Flodni_E2E_Capacity_" + letter + "_2026_1080p_" + hash[len(hash)-8:] + ".mkv"
+	if path != want {
+		return fmt.Errorf("unexpected virtual path for fixture %s", letter)
+	}
+	return writeAtomic(filepath.Join(out, strings.ToLower(letter)+".path"), "/mnt/flodni-virtual/"+want)
+}
