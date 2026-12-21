@@ -66,9 +66,13 @@ uniquely identify a session.
 - **Reads** and **Failed reads** show the session counters. **After seek**
   counts a subset of stalls. **Longest stall** is in milliseconds.
 - The ruler runs from byte zero to the file size. Its three dots locate
-  the start of the last data read, the player position followed by the
-  pump and the exclusive frontier of verified pieces. Hover over the
-  offset labels for exact bytes. Missing positions have no dot.
+  the start of the last data read, the live read-ahead pump cursor and
+  the exclusive frontier of verified pieces. Hover over the offset labels
+  for exact bytes. Missing positions have no dot.
+- **Pump position** shows where the pump is fetching. If no pump runs or
+  an older Core omits its cursor, the label shows a dash. The saved
+  player position never substitutes for the cursor. Gaps can remain
+  behind the pump.
 - **Available ahead** includes verified pieces and RAM from the end of
   the last read. The frontier uses verified pieces alone. Core checks
   both up to 1 GiB ahead. Cumulative served bytes include rereads and

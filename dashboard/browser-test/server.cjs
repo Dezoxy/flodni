@@ -17,13 +17,13 @@ const session = {
   source: 'torrent', confirmed: true, title: 'Winter Atlas S01E02', size_bytes: 8 * GiB,
   bytes_served: 2 * GiB, reads: 8212, failed_reads: 1, stalls: 4, stalls_after_seek: 1,
   max_stall_ms: 115, first_byte_ms: 79, session_age_seconds: 974, last_read_offset: 2047 * MiB,
-  player_offset: 2 * GiB, ahead_bytes: GiB, frontier_offset: 3 * GiB,
+  player_offset: 2 * GiB, pump_offset: 4 * GiB, ahead_bytes: GiB, frontier_offset: 3 * GiB,
   peers: 32, seeders: 6, rate_bps: 7280000, internal: marker,
 };
 const core = {
   version: 'core-v2026.12.29', uptime_seconds: 8412, open_sessions: 2, sessions_visible: true,
   sessions: [session, { ...session, confirmed: false, title: '/' + marker, first_byte_ms: null,
-    player_offset: null, frontier_offset: null, ahead_bytes: null, last_read_offset: null,
+    player_offset: null, pump_offset: undefined, frontier_offset: null, ahead_bytes: null, last_read_offset: null,
     bytes_served: 0, reads: 0, failed_reads: 0, stalls: 0, stalls_after_seek: 0, max_stall_ms: 0,
     session_age_seconds: 1, peers: 8, rate_bps: 0, seeders: null }],
   memory: { used_bytes: 1812 * MiB, budget_bytes: 4 * GiB, active_bytes: 920 * MiB, entries: 123 },

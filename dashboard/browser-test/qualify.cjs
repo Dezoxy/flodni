@@ -11,7 +11,7 @@ const routes = {
   trends: { api: ['bridge'], selector: '.tr-total', evidence: 'New jobs', check: trends },
   'movies-tv': { api: ['movies'], selector: '.mv-card', evidence: 'Paper Moons', check: library },
   imports: { api: ['bridge'], selector: '.import-list', evidence: 'Winter Atlas', check: navigation },
-  'service-health': { api: ['version', 'core', 'bridge'], selector: '.health-cards section:first-child dd:text-is("2026.12.4")', evidence: 'Recent checks', check: recovery },
+  'service-health': { api: ['version', 'core', 'bridge'], selector: '.health-cards section:first-child dd:text-is("2026.12.5")', evidence: 'Recent checks', check: recovery },
 };
 const shell = ['/', '/app.mjs', '/style.css'];
 const assets = id => id === 'service-health' ? [] : ['/' + id + '.css', '/' + id + '.mjs'];
@@ -70,9 +70,9 @@ async function playback(page) {
   await page.locator('.pb-toggle').click();
   await metric(page, 'Stalls', '4');
   await metric(page, 'After seek', '1');
-  await metric(page, 'Pump position', '2.0 GiB');
+  await metric(page, 'Pump position', '4.0 GiB');
   await metric(page, 'Piece frontier', '3.0 GiB');
-  assert.equal(await page.locator('circle.pb-offset-1').getAttribute('cx'), '25%');
+  assert.equal(await page.locator('circle.pb-offset-1').getAttribute('cx'), '50%');
   await click(page, 'Unconfirmed');
   await page.locator('.pb-toggle').click();
   await metric(page, 'Stalls', '0');

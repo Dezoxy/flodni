@@ -32,6 +32,7 @@ type dashboardSession struct {
 	SessionAgeSeconds int64  `json:"session_age_seconds"`
 	AheadBytes        *int64 `json:"ahead_bytes"`
 	PlayerOffset      *int64 `json:"player_offset"`
+	PumpOffset        *int64 `json:"pump_offset,omitempty"`
 	FrontierOffset    *int64 `json:"frontier_offset"`
 	LastReadOffset    *int64 `json:"last_read_offset"`
 	LastReadEnd       *int64 `json:"last_read_end,omitempty"`
@@ -107,6 +108,9 @@ func dashboardPlayback(views []sessionView, sample *swarmSample) []dashboardSess
 			row.Source = "torrent"
 			row.fillActivity(v)
 			row.PlayerLabel = dashboardPlayerName(v, owners)
+			if pump := v.PumpOffset; pump != nil && *pump >= 0 && *pump <= v.Size {
+				row.PumpOffset = pump
+			}
 			if start, end := v.LastReadOffset, v.LastReadEnd; start != nil && end != nil &&
 				*start >= 0 && *start <= *end && *end <= v.Size {
 				row.LastReadEnd = end

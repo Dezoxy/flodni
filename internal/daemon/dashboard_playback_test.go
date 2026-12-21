@@ -88,7 +88,8 @@ func TestDashboardPlayback(t *testing.T) {
 		"reads": float64(3), "failed_reads": float64(1), "stalls": float64(2),
 		"stalls_after_seek": float64(1), "max_stall_ms": float64(78),
 		"confirmed": true, "session_age_seconds": got["session_age_seconds"],
-		"ahead_bytes": float64(170), "player_offset": float64(30), "frontier_offset": float64(150),
+		"ahead_bytes": float64(170), "player_offset": float64(30), "pump_offset": float64(0),
+		"frontier_offset":  float64(150),
 		"last_read_offset": float64(20), "last_read_end": float64(30),
 		"peers": float64(7), "seeders": float64(3), "rate_bps": float64(10),
 	}
@@ -101,6 +102,25 @@ func TestDashboardPlayback(t *testing.T) {
 	row := dashboardRows(t, 1, true)[0].(map[string]any)
 	if row["peers"] != nil || row["seeders"] != nil || row["rate_bps"] != nil || fake.calls != 1 {
 		t.Fatalf("stale swarm data reused or refreshed: %v", row)
+	}
+}
+
+func TestDashboardPlaybackPumpOffset(t *testing.T) {
+	setupDashboardPlayback(t)
+	const path = "/private/film.mkv"
+	s := openAheadSession(path, 2000, 0, -1, time.Minute)
+	s.hash = dashboardTestHash
+	pump := &NativePumpState{}
+	app.activePumps.Store(path, pump)
+	t.Cleanup(func() { app.activePumps.Delete(path) })
+	for _, offset := range []int64{1400, 2000, -1, 2001} {
+		pump.pumpOff.Store(offset)
+		row := dashboardRows(t, 1, true)[0].(map[string]any)
+		got, present := row["pump_offset"]
+		valid := offset >= 0 && offset <= s.size
+		if row["player_offset"] != float64(0) || present != valid || present && got != float64(offset) {
+			t.Errorf("pump at %d: pump_offset = %v, player_offset = %v", offset, got, row["player_offset"])
+		}
 	}
 }
 
@@ -138,6 +158,9 @@ func TestDashboardPlaybackUnknown(t *testing.T) {
 		row := dashboardRows(t, 1, true)[0].(map[string]any)
 		if row["source"] != source || row["title"] != "Hidden title" || row["confirmed"] != false {
 			t.Fatalf("unexpected identity: %v", row)
+		}
+		if _, ok := row["pump_offset"]; ok {
+			t.Error("pump_offset present without a pump")
 		}
 		for _, k := range []string{"ahead_bytes", "player_offset", "last_read_offset", "frontier_offset",
 			"first_byte_ms", "peers", "seeders", "rate_bps"} {

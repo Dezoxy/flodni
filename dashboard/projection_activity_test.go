@@ -26,6 +26,19 @@ func checkSessionProjection(t *testing.T, session, extra, want string) {
 	checkProjection(t, base, rows(extra), rows(want))
 }
 
+func TestSessionProjectionPumpOffset(t *testing.T) {
+	for _, extra := range []string{"", `"pump_offset":0`, `"pump_offset":750`, `"pump_offset":1000`} {
+		checkSessionProjection(t, activitySession, extra, extra)
+	}
+	for _, invalid := range []string{"null", "-1", "1001", "0.5", "true", `"private"`, "9007199254740992"} {
+		checkSessionProjection(t, activitySession, `"pump_offset":`+invalid, "")
+	}
+	for _, source := range []string{"usenet", "unknown"} {
+		row := strings.Replace(activitySession, "torrent", source, 1)
+		checkSessionProjection(t, row, `"pump_offset":750`, "")
+	}
+}
+
 func TestSessionProjectionOptionalGroups(t *testing.T) {
 	const all = activityDTO + "," + stallsDTO + "," + plexDTO
 	for _, extra := range []string{"", activityDTO, stallsDTO, plexDTO, all, `"recent_stalls":[]`} {
