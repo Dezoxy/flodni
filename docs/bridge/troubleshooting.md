@@ -69,7 +69,8 @@ lives in memory. Only `article_missing` confirms a provider miss. See
 
 ## A staged job never appears in the library
 
-1. Check the completed job's `content_path`. Verify that the application
+1. Check `content_path` for a torrent or `storage` in SABnzbd history
+   for a completed NZB. Verify that the application
    can traverse staging and resolve the absolute link through its own
    virtual mount. Check its executable copy of
    [cloud-import](../../bridge/cloud-import) and the [shared paths](setup.md).
