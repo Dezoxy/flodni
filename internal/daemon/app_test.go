@@ -21,12 +21,14 @@ func newTestApp(t *testing.T) *App {
 		return a.(*App)
 	}
 	prev := app
+	prevRestart := restartRequested.Swap(false)
 	a := newApp()
 	app = a
 	testApps.Store(t, a)
 	t.Cleanup(func() {
 		assertDrained(t, a)
 		app = prev
+		restartRequested.Store(prevRestart)
 		testApps.Delete(t)
 	})
 	return a

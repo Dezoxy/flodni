@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { adminAccess, findViews, resolveView } from '../web/app.mjs';
 import {
-  matches, baseline, submission, originChanged, rangeBounds, readahead, applyEngine, restartCore, saveStatus,
+  matches, baseline, submission, originChanged, rangeBounds, readahead, applyEngine, engineSaveMessage,
+  restartCore, saveStatus,
 } from '../web/settings.mjs';
 
 const config = {
@@ -128,6 +129,24 @@ test('the metrics port explains how Dashboard reconnects after a Core restart', 
   assert.match(matches('metrics_port')[0].hint, /DASHBOARD_CORE_URL/);
 });
 
+test('both warmup controls explain Core startup timing and warmup_dir precedence', () => {
+  for (const key of ['UseDisk', 'TorrentsSavePath']) {
+    const { hint } = matches(key)[0];
+    assert.match(hint, /Core .*startup/);
+    assert.match(hint, /warmup_dir/);
+  }
+});
+
+test('success confirms storage and flags either warmup change without assuming a restart', () => {
+  for (const change of [{ UseDisk: false }, { TorrentsSavePath: '/cache' }]) {
+    const message = engineSaveMessage(engine, { ...engine, ...change });
+    assert.match(message, /Engine settings saved\. Restart Core.*unless warmup_dir is set/);
+  }
+  for (const change of [{ DisableDHT: false }, { CacheSize: 64 * 1048576 }]) {
+    assert.equal(engineSaveMessage(engine, { ...engine, ...change }), 'Engine settings saved.');
+  }
+});
+
 test('only an empty 200 confirms a write, ambiguous replies require a reload', async () => {
   assert.equal(await saveStatus(new Response(null, { status: 200 })), 200);
   for (const status of [400, 409, 413, 415]) {
@@ -156,9 +175,9 @@ test('client changes and 409 each require explicit consent before force and neve
   assert.equal(await applyEngine(engine, changed, save, message => {
     assert.match(message, /DisableDHT/);
     return true;
-  }), 'restarted');
+  }), 200);
   assert.deepEqual(writes.pop(), { action: 'set', sets: changed, force: true });
-  assert.equal(await applyEngine(engine, engine, save, assert.fail), 'live');
+  assert.equal(await applyEngine(engine, engine, save, assert.fail), 200);
   assert.deepEqual(writes.pop(), { action: 'set', sets: engine });
   const busy = async body => { writes.push(body); return 409; };
   assert.equal(await applyEngine(engine, engine, busy, () => false), null);

@@ -72,6 +72,11 @@ form must load successfully before it can save. Core owns the SSD warmup
 quota. Leave the Plex token blank to retain the stored credential.
 Changing the Plex server address can require a replacement token.
 
+Core reads **Use Warmup Cache** and **Warmup files path** at startup.
+When Core sets `warmup_dir`, that directory takes precedence and Core
+ignores both engine controls. Otherwise, restart Core after changing
+either control. Saving alone leaves the running cache unchanged.
+
 A restart can interrupt playback. Review the confirmation before
 restarting Core or forcing a torrent engine change during a stream.
 If Dashboard cannot confirm a save, reload and inspect the stored

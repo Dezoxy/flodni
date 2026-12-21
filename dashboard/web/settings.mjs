@@ -54,8 +54,10 @@ section('engine', 'Cache & Data', [
   ['ReaderReadAHead', 'Readahead Cache (%)', 'range', 'Reserve about 75% of the cache for readahead.', { min: 10, max: 95, step: 5 }],
 ]);
 section('engine', 'Warmup & SSD', [
-  ['UseDisk', 'Use Warmup Cache', 'checkbox', 'Set the SSD quota in Core settings.'],
-  ['TorrentsSavePath', 'Warmup files path', 'text', ''],
+  ['UseDisk', 'Use Warmup Cache', 'checkbox',
+    'Core reads this switch at startup only if warmup_dir is unset. Set the SSD quota in Core settings.'],
+  ['TorrentsSavePath', 'Warmup files path', 'text',
+    'Core uses this path at startup when Use Warmup Cache is on. A configured warmup_dir takes precedence.'],
 ]);
 section('engine', 'Swarm Limits', [
   ['ConnectionsLimit', 'Connections Limit', 'number', 'Maximum peers per torrent.', { warnAbove: 50 }],
@@ -188,13 +190,20 @@ export async function applyEngine(original, sets, send, confirm) {
     if (!confirm('Changing ' + changed.join(', ') + '. ' + warning)) return null;
     body.force = true;
   }
-  let status = await send(body);
+  const status = await send(body);
   if (status === 409 && !body.force) {
     if (!confirm('Core reports active playback. ' + warning)) return null;
-    status = await send({ ...body, force: true });
-    return status === 200 ? 'restarted' : status;
+    return send({ ...body, force: true });
   }
-  return status === 200 ? (body.force ? 'restarted' : 'live') : status;
+  return status;
+}
+
+export function engineSaveMessage(original, saved) {
+  // A successful write confirms storage. Force only permits an engine restart.
+  if (original.UseDisk !== saved.UseDisk || original.TorrentsSavePath !== saved.TorrentsSavePath) {
+    return 'Engine settings saved. Restart Core for warmup changes unless warmup_dir is set.';
+  }
+  return 'Engine settings saved.';
 }
 
 export async function restartCore(confirm, restart, ready, wait) {
@@ -380,7 +389,7 @@ function makeForm(kind, showMode) {
   const title = element('h2', '', config ? 'Core · Flodni FUSE' : 'GoStorm Engine', id + '-title');
   form.setAttribute('aria-labelledby', title.id);
   heading.append(title, element('p', 'muted', config ? 'Restart Core after saving to apply all changes.'
-    : 'Changes apply live unless a restart is required.'));
+    : 'Some changes restart the engine. Core reads warmup settings at startup.'));
   form.append(heading);
   const controls = {};
   const items = fields.filter(field => field.form === kind);
@@ -559,9 +568,8 @@ async function render(container, { signal, denySettings }) {
       }
       if (signal.aborted) return;
       if (result === null) report(panel.message, 'Apply cancelled.');
-      else if (result === 200) await load(panel, 'Config saved. Restart Core to apply.');
-      else if (result === 'live' || result === 'restarted') {
-        await load(panel, result === 'live' ? 'Engine settings applied live.' : 'Engine settings applied. Engine restarted.');
+      else if (result === 200) {
+        await load(panel, panel === config ? 'Config saved. Restart Core to apply.' : engineSaveMessage(panel.data, data));
       } else report(panel.message, result === 409 && panel === config
         ? 'Config conflict. Check the file and re-enter the Plex token if the server changed.'
         : 'Save refused (HTTP ' + result + '). Check your settings.', true);

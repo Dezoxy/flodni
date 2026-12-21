@@ -30,6 +30,10 @@ func dashboardAdmin(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if restartRequested.Load() {
+			http.Error(w, "restarting", http.StatusServiceUnavailable)
+			return
+		}
 		if r.Method == http.MethodPost && (r.Pattern == dashboardAdminConfig || r.Pattern == dashboardAdminEngine) {
 			const limit = 1 << 20
 			body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))

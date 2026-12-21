@@ -89,7 +89,12 @@ func TestDashboardAdmin(t *testing.T) {
 	h.GostormSettings = func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(sets.Snapshot())
 	}
-	restartSelf = func() { restarts++ }
+	restartSelf = func() {
+		if !restartRequested.Load() {
+			t.Error("old process still available at signal time")
+		}
+		restarts++
+	}
 	old, readOnly := sets.BTsets, sets.ReadOnly
 	sets.BTsets, sets.ReadOnly = sets.DefaultBTSets(), false
 	sets.BTsets.BlockListURL, sets.BTsets.SslKey, sets.BTsets.SslCert = secret, secret, secret
@@ -171,11 +176,14 @@ func TestDashboardAdmin(t *testing.T) {
 	}
 	before, running := readCfgFile(t, s.cfgPath), gc()
 	for _, body := range []string{
+		`{"metrics_port":9080,"gostorm_url":"http://engine.example:8090"}`,
+		`{"metrics_port":9080,"auth_panel_https":true}`,
+		`{"metrics_port":9080,"subtitle_plan_maintenance":true}`,
 		`{}`, `{"metrics_port":null}`, `{"metrics_port":0}`, `{"metrics_port":-1}`, `{"metrics_port":65536}`,
 	} {
 		do(gate, "POST", "config", body, valid, 400)
 		if gc() != running || readCfgFile(t, s.cfgPath) != before {
-			t.Error("invalid Dashboard metrics port changed live or saved settings")
+			t.Error("invalid Dashboard configuration changed live or saved settings")
 		}
 	}
 	for _, port := range []int{1, 65535} {
@@ -230,7 +238,11 @@ func TestDashboardAdmin(t *testing.T) {
 	if !sets.Snapshot().EnableIPv6 {
 		t.Fatal("refusal changed settings")
 	}
+	// Engine conflicts and refused requests leave the current process ready.
+	do(gate, "GET", "config", "", valid, 200)
 	do(gate, "POST", "restart", "{}", valid, 200)
+	do(gate, "GET", "config", "", valid, 503)
+	do(gate, "GET", "access", "", valid, 503)
 	if restarts != 1 {
 		t.Fatal("authorized changes did not reach the existing handlers")
 	}

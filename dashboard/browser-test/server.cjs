@@ -231,7 +231,7 @@ const config = {
   plex_token_source: 'file', api_token: '', dynamic_cache_quota: true, auth_tokens_file: '',
 };
 const engine = {
-  CacheSize: 128 * MiB + 8, ReaderReadAHead: 75, UseDisk: true, TorrentsSavePath: '',
+  CacheSize: 128 * MiB + 8, ReaderReadAHead: 75, UseDisk: true, TorrentsSavePath: '/cache',
   DownloadRateLimit: 50, UploadRateLimit: 0, ConnectionsLimit: 20, PeersListenPort: 0,
   TorrentDisconnectTimeout: 40, RetrackersMode: 0, ResponsiveMode: true, AdaptiveShield: true,
   EnableIPv6: false, DisableDHT: true, DisablePEX: false, DisableTCP: false,
@@ -264,9 +264,18 @@ async function administration(req, res, lab) {
   admin.calls.push(route === 'engine' ? 'engine:' + data.action : route);
   if (signed !== assertion('approved')) return res.writeHead(403).end(marker);
   if (route === 'access') return res.writeHead(204).end();
-  if (route === 'restart') return res.end('{"ok":true}');
+  if (route === 'restart') {
+    admin.restarting = true;
+    return res.end('{"ok":true}');
+  }
   if (route === 'config') {
+    if (!post && admin.restarting) {
+      // The retiring process refuses recovery probes until a fresh Core serves.
+      admin.restarting = false;
+      return res.writeHead(503).end(marker);
+    }
     if (!post) return res.end(JSON.stringify(admin.config));
+    if (admin.refuseConfig) return res.writeHead(400).end(marker);
     assert.ok(!('plex_token_source' in data));
     admin.config = { ...data, plex_token_source: 'file' };
     return res.end();

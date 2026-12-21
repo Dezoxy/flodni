@@ -777,6 +777,16 @@ async function settings(page, lab) {
   assert.ok(await field('peersListenPort').isHidden());
   await search.fill('ssd quota');
   await page.locator('#search-results button').click();
+  admin.refuseConfig = true;
+  await field('disk_warmup_quota_gb').fill('36');
+  await field('plex_token').fill('synthetic-replacement');
+  await config.click();
+  await page.locator('#flodni-status', { hasText: 'Save refused (HTTP 400)' }).waitFor();
+  assert.ok(await config.isEnabled());
+  assert.equal(await field('disk_warmup_quota_gb').inputValue(), '36');
+  assert.equal(await field('plex_token').inputValue(), '');
+  assert.equal(admin.config.disk_warmup_quota_gb, 15);
+  admin.refuseConfig = false;
   await field('disk_warmup_quota_gb').fill('37');
   await config.click();
   await page.locator('#flodni-status', { hasText: 'Config saved. Restart Core to apply.' }).waitFor();
@@ -794,7 +804,7 @@ async function settings(page, lab) {
   await field('responsiveMode').uncheck();
   assert.ok(await field('adaptiveShield').isDisabled());
   await engine.click();
-  await page.locator('#gostorm-status', { hasText: 'Engine settings applied live.' }).waitFor();
+  await page.locator('#gostorm-status', { hasText: /^Engine settings saved\.$/ }).waitFor();
   assert.equal(admin.engine.AdaptiveShield, false);
   assert.equal(admin.engine.CacheSize, 128 * 1048576 + 8);
   assert.deepEqual(prompts, []);
@@ -807,13 +817,26 @@ async function settings(page, lab) {
   assert.equal(admin.engine.UseDisk, true);
   consent = true;
   await engine.click();
-  await page.locator('#gostorm-status', { hasText: 'Engine settings applied. Engine restarted.' }).waitFor();
+  await page.locator('#gostorm-status', { hasText: /Engine settings saved\. Restart Core.*warmup_dir/ }).waitFor();
   assert.match(prompts.shift(), /active playback/);
   assert.deepEqual(admin.forced, [false, false, false, true]);
   assert.equal(admin.engine.UseDisk, false);
 
-  await page.locator('#btn-restart').click();
+  const restart = page.locator('#btn-restart');
+  // Dashboard sanitizes Core's 503 into a 502. Retry only the config read.
+  const beforeRestart = lab.traffic.length;
+  await Promise.all([
+    page.waitForResponse(r => r.url() === lab.origin + '/api/admin/config' && r.status() === 502),
+    restart.click(),
+  ]);
+  assert.ok(await restart.isDisabled());
+  assert.equal(await page.locator('#restart-status').innerText(), 'Restarting Core…');
   await page.locator('#restart-status', { hasText: 'Core is back online.' }).waitFor();
+  assert.deepEqual(lab.traffic.slice(beforeRestart, beforeRestart + 3), [
+    { path: '/api/admin/restart', status: 200 },
+    { path: '/api/admin/config', status: 502 },
+    { path: '/api/admin/config', status: 200 },
+  ]);
   assert.match(prompts.shift(), /Restart Core/);
   assert.deepEqual(prompts, []);
   assert.equal(admin.calls.filter(call => call === 'restart').length, 1);
@@ -827,7 +850,7 @@ async function settings(page, lab) {
   assert.equal(await link.count(), 0);
   assert.equal(await page.locator('main form').count(), 0);
   assert.ok(lab.safe(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))));
-  assert.deepEqual(lab.traffic.filter(r => r.status >= 400).map(r => r.status), [409, 409, 403]);
+  assert.deepEqual(lab.traffic.filter(r => r.status >= 400).map(r => r.status), [400, 409, 409, 502, 403]);
   assert.deepEqual(lab.sources, []);
   lab.traffic.length = 0;
   lab.expect([]);
@@ -869,7 +892,7 @@ async function visit(browser, lab, id) {
       if (lab.failCore && message.location().url === lab.origin + '/api/core' &&
           /^Failed to load resource: .*502/.test(message.text())) return;
       if (lab.admin && message.location().url.startsWith(lab.origin + '/api/admin/') &&
-          /^Failed to load resource: .*(403|409)/.test(message.text())) return;
+          /^Failed to load resource: .*(400|403|409|502)/.test(message.text())) return;
       errors.push('browser console error');
     });
 
