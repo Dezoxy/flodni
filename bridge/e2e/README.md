@@ -33,6 +33,21 @@ avoids configured public trackers for the private torrent. The SAB API
 uploads generated NZBs to the real bridge. Flodni connects to a local
 TLS NNTP service with a fresh certificate and checks generated yEnc data.
 
+Before the first torrent import, the harness matches the seeder's full
+info hash to the fixture and qBittorrent job. It checks the release,
+staging folder, file listing and exact movie link target before following
+the link. The reported and mounted lengths must match the seeder's video.
+Two separate opens through the staged link must each return the seeder's
+first 4,096 bytes. After each read the harness waits for a new Core
+`RELEASE VIRTUAL` line for the fixture in Docker's log tail, then checks
+the tracker canary again. Raw log lines stay out of the report.
+
+These are ordinary FUSE reads inside the disposable Core container.
+They can affect reader accounting, caching and fetches. The release
+marker shows that Core received the handle release. It does not prove
+session cleanup, a cold second read or successful playback. Bridge
+already reported completion when the test began these reads.
+
 The real `cloud-import` helper moves the torrent link and recreates the
 Usenet link from a read-only staging mount. Reads inside the daemon
 container traverse the real FUSE mount. The test compares beginning,

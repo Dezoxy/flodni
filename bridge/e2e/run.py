@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import re
 import secrets
 import subprocess
 import tempfile
@@ -14,6 +15,7 @@ STAGE = "/media/cloud-downloads"
 READ_ONLY_STAGE = "/media/cloud-downloads-readonly"
 MOUNT = "/mnt/flodni-virtual"
 MOVIE = "radarr-cloud"
+RELEASE = "Flodni.E2E.2026.1080p.WEB-DL"
 NZB_CATEGORY = "radarr-usenet"
 ARTICLE_SIZE = 256 * 1024
 PAGE = 4096
@@ -509,7 +511,13 @@ class Stack:
             )
 
         wait_for("private torrent and its expected payload", seeding, timeout=120)
-        return self.execute("fixtures", "cat", "/tmp/fixture.hash").decode()
+        info_hash = self.execute("seeder", "cat", "/e2e/hash")
+        require(
+            re.fullmatch(rb"[0-9a-f]{40}", info_hash)
+            and info_hash == self.execute("fixtures", "cat", "/tmp/fixture.hash"),
+            "Seeder and captured torrent identities disagree",
+        )
+        return info_hash.decode()
 
     def torrent_info(self, info_hash):
         return json.loads(self.qb("info", query={"hashes": info_hash}))
@@ -533,9 +541,78 @@ class Stack:
 
         return wait_for("completed qBittorrent job", completed, timeout=160)
 
-    def torrent_source(self, job):
-        (file,) = json.loads(self.qb("files", query={"hash": job["hash"]}))
-        return f"{job['content_path']}/{file['name']}"
+    def torrent_source(self, job, info_hash):
+        # Pin the fixture independently of the link and the client file listing.
+        folder = job["content_path"]
+        require(
+            job["hash"] == info_hash
+            and job["category"] == MOVIE
+            and job["name"] == RELEASE
+            and job["state"] == "stoppedUP"
+            and job["progress"] == 1
+            and re.fullmatch(
+                re.escape(f"{STAGE}/{MOVIE}/{RELEASE}.") + "[0-9a-f]{32}", folder
+            ),
+            "Unexpected torrent job or staging directory",
+        )
+        files = json.loads(self.qb("files", query={"hash": info_hash}))
+        name = f"Flodni_E2E_2026_1080p_{info_hash[-8:]}.mkv"
+        require(
+            len(files) == 1
+            and files[0]["index"] == 0
+            and files[0]["name"] == name
+            and files[0]["progress"] == 1
+            and files[0]["size"] == job["size"] == job["total_size"],
+            "Unexpected qBittorrent file mapping",
+        )
+        source = f"{folder}/{name}"
+        require(
+            self.execute("flodni", "readlink", source)
+            == f"{MOUNT}/movies/{name}\n".encode(),
+            "Unexpected staged torrent target",
+        )
+        return source
+
+    def observe_staged_torrent(self, job, info_hash):
+        source = self.torrent_source(job, info_hash)
+        reference, size = self.torrent_reference()
+        mounted_size = self.execute(
+            "flodni", "timeout", "10", "stat", "-Lc", "%s", source
+        )
+        require(
+            size == job["size"] == int(mounted_size),
+            "Staged torrent length differs from seeder",
+        )
+        expected = self.read_blocks("seeder", reference, 0, 1)
+        # The default INFO log uses the physical stub path. Never print raw logs.
+        marker = (
+            f"=== RELEASE VIRTUAL === path=/mnt/flodni-real/movies/{Path(source).name}"
+        ).encode()
+
+        def releases():
+            try:
+                lines = docker("logs", "--tail", "200", self.name("flodni"), timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                raise RuntimeError("Torrent release evidence unavailable") from None
+            return sum(
+                line.startswith(b"[GoProxy] ") and line.endswith(marker)
+                for line in lines.splitlines()
+            )
+
+        require(releases() == 0, "Torrent already opened before staged read")
+        for count in (1, 2):
+            require(
+                self.read_blocks("flodni", source, 0, 1) == expected,
+                "Staged torrent header differs from seeder",
+            )
+            wait_for(
+                "torrent handle release",
+                lambda count=count: releases() == count,
+                timeout=10,
+            )
+        self.assert_canary_silent()
+        print("PASS staged torrent header, reopen and FUSE handle releases", flush=True)
+        return source
 
     def remove_torrent(self, job):
         self.qb(
@@ -665,7 +742,7 @@ class Stack:
         require(len(data) == blocks * PAGE, f"Short read at page {offset}")
         return data
 
-    def compare_torrent(self, dest):
+    def torrent_reference(self):
         reference = self.execute(
             "seeder",
             "sh",
@@ -673,6 +750,10 @@ class Stack:
             'set -- /tmp/seeder-data*/*/*.mkv; test "$#" -eq 1; printf "%s" "$1"',
         ).decode()
         size = int(self.execute("seeder", "stat", "-c", "%s", reference))
+        return reference, size
+
+    def compare_torrent(self, dest):
+        reference, size = self.torrent_reference()
         require(
             int(self.execute("flodni", "stat", "-L", "-c", "%s", dest)) == size,
             "Wrong torrent length",
@@ -787,7 +868,7 @@ class Stack:
         info_hash = self.seed_torrent()
         torrent_job = self.submit_torrent(info_hash)
         self.assert_canary_silent()
-        torrent_source = self.torrent_source(torrent_job)
+        torrent_source = self.observe_staged_torrent(torrent_job, info_hash)
         torrent_target = self.import_media(torrent_source, torrent_dest)
         self.assert_missing(torrent_source)
         self.compare_torrent(torrent_dest)
@@ -837,7 +918,7 @@ class Stack:
                 torrent_job["content_path"] != previous_job["content_path"],
                 "Candidate torrent submission reused the previous staging directory",
             )
-            candidate_source = self.torrent_source(torrent_job)
+            candidate_source = self.torrent_source(torrent_job, info_hash)
             require(
                 self.execute("flodni", "readlink", candidate_source) == torrent_target,
                 "Candidate staging did not link to the original FUSE file",
@@ -852,7 +933,7 @@ class Stack:
                 "Bridge rollback lost the candidate torrent history",
             )
             require(
-                self.torrent_source(torrent_job) == candidate_source,
+                self.torrent_source(torrent_job, info_hash) == candidate_source,
                 "Bridge rollback changed the candidate staging path",
             )
             require(
