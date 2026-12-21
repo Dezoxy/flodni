@@ -522,14 +522,15 @@ func collectReadAheadProm(w *promtext.Writer) {
 	if b := gc(); b != nil {
 		w.Gauge("flodni_readahead_cache_budget_bytes", "Size budget of the read-ahead cache.", promSample(b.ReadAheadBudget))
 	}
-	pumps := playingPumpCount()
-	w.Gauge("flodni_playing_pumps", "Read-ahead pumps of playing files, the streams that read_ahead_budget_mb is shared among. Scan pumps and pumps of paused or unconfirmed files are not counted.", promSample(pumps))
+	budget := currentPumpBudget("")
+	w.Gauge("flodni_readahead_reserved_bytes", "Read-ahead cache bytes still needed by playing files without a pump, including the whole partly consumed chunk.", promSample(budget.reserved))
+	w.Gauge("flodni_playing_pumps", "Registered read-ahead pumps of confirmed or inferred playbacks.", promSample(budget.playing))
 	var lead int64
 	if b := gc(); b != nil {
-		lead = streamLeadLimit(b.ReadAheadBudget, pumps, b.ReadAheadBase)
+		lead = budget.leadLimit(b.ReadAheadBudget, b.ReadAheadBase)
 	}
 	w.Gauge("flodni_pump_lead_limit_bytes",
-		"How far one pump may read ahead of its player: its share of read_ahead_budget_mb (the budget divided by the live pumps, minus a few chunks of slack), for a chunk of read_ahead_base.",
+		"How far one pump may read ahead of its player: its share of read_ahead_budget_mb (the budget left after reservations divided by the playing pumps, subject to a floor, minus up to three chunks of slack), for a chunk of read_ahead_base.",
 		promSample(lead))
 	collectPaceProm(w)
 }

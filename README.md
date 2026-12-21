@@ -1519,15 +1519,13 @@ play is confirmed.
   128 MB), and its peer connections. Size the cap so that cap x `CacheSize`
   stays well under the container's memory limit: four held torrents at 512 MB
   is about 2 GB. The read-ahead cache is one global budget and does not grow
-  with the number of plays. That budget, `read_ahead_budget_mb`, is shared by
-  the playing streams: each pump may lead its player by the budget divided by
-  the pumps of playing files, minus three chunks of slack (never under 32 MiB,
-  or two chunks if larger, while the budget allows). Scan, paused and
-  unconfirmed pumps are not counted. The leads now fit the budget together;
-  the cache's eviction order across streams is being fixed separately, so a
-  stream that starts beside another can still cost it chunks ahead of its
-  player for a while. One stream gets the whole budget minus the slack, as
-  before. The share is in `flodni_pump_lead_limit_bytes`.
+  with the number of plays. The pumps of playing files divide the budget
+  left after accounting for unread RAM held by players without a pump.
+  A pump gets at least 32 MiB or two chunks, whichever is larger, up to the
+  configured budget. Its lead limit leaves up to three chunks of slack
+  within that share. The minimum keeps pumps moving under pressure, so the
+  shares can still add up to more than the budget and force evictions.
+  See `flodni_pump_lead_limit_bytes` and `flodni_readahead_reserved_bytes`.
   A held torrent keeps uploading what its cache
   holds, under the configured limits, for the play plus the ceiling.
 - **The off switch.** Set `playback_keepalive_minutes` (default 15, read live)
@@ -2334,6 +2332,15 @@ file opened last.
 - **Opening a file** never drops another file's chunks while that file is being
   read: a file is alive while any of its chunks was read or written in the last
   120 s. Opening a file sweeps only the files that went idle past that window.
+- **A pump can finish before its viewer.** For each playing file without a
+  pump, the other pumps leave room for cached chunks at and beyond the
+  earliest open primary reader's position. This counts each chunk once,
+  including the whole partly consumed chunk and any chunks beyond a gap.
+  It counts only cached payload, so a short last chunk costs its actual
+  length. As the reader passes chunks, the other pumps can use that space.
+  The reservation changes the lead limit and gives no eviction protection.
+  Playing means confirmed or inferred by Core. A pause that leaves that
+  state unchanged still counts while the primary handle stays open.
 - **A file with a player is never idle.** Its viewer may be paused, so its
   chunks survive any open and any eviction of the idle class.
 - **Over budget**, one chunk goes at a time, in this order:
@@ -2399,11 +2406,11 @@ It is on by default and does nothing for one viewer.
 - **A seek** moves the pump to the player: its lead falls to M or less and needs no
   tokens. Only a chunk that will be read draws: a chunk already cached is skipped
   before the gate, and a read that comes up short gives its unread tokens back.
-- **Where it has an effect.** Pacing needs a lead limit above M plus a chunk, because
-  a pump's lead limit is its share of `read_ahead_budget_mb` (the budget divided by the
-  playing pumps) minus three chunks of slack. A small budget with big chunks leaves
-  nothing to meter. Chunks of a pump's lead that lie beyond M, per pump, for the
-  default 16 MiB chunk and `fill_pace_margin_mb` 128:
+- **Where it has an effect.** Pacing needs a lead limit above M plus a
+  chunk. Each pump gets a share of the budget left after reservations,
+  minus up to three chunks of slack. A small budget with big chunks leaves
+  nothing to meter. The table shows chunks beyond M per pump with no
+  reservations, the default 16 MiB chunk and `fill_pace_margin_mb` 128.
 
   | `read_ahead_budget_mb` | 2 streams | 4 streams | 8 streams | 16 streams |
   | --- | --- | --- | --- | --- |
@@ -3932,7 +3939,7 @@ scraper on the same host or Docker network.
 | `flodni_library_torrents_unstored` | gauge | none | Library torrents with no stored engine record holding metainfo, counted once at startup after the library walk and not refreshed. Not exported until counted. See "A stub the engine does not store". |
 | `flodni_library_unlinked_stubs` | gauge | none | Stubs no library symlink points at (`linked` is `false` in `GET /api/library/list`), as of the last list of movies and of tv (a client list, the audit and a catch-up pass refresh it). Not exported, rather than 0, while there is no linked set or a kind has not been listed yet. See "Listing stubs". |
 | `flodni_stub_index_mismatch_total` | counter | none | Library paths whose stub file index differs from the file an open resolved by size and name, once per path per process. Non-zero means a stale stub. See "A stub whose file index is stale". |
-| `flodni_playing_sessions_without_pump` | gauge | none | Confirmed playbacks with an open primary handle and no read-ahead pump right now, computed at scrape; a player in the last read-ahead lead of the file is not counted (its pump ended for good). The pump watchdog restarts a missing pump after 10 s, so a value above 0 for a few minutes means it could not. |
+| `flodni_playing_sessions_without_pump` | gauge | none | Confirmed playbacks with an open primary handle and no read-ahead pump right now, computed at scrape. Excludes players within the last read-ahead lead or cached through EOF in RAM. The pump watchdog restarts a missing pump after 10 s, so a value above 0 for a few minutes means it could not. |
 | `flodni_pump_watchdog_restarts_total` | counter | none | Pumps the watchdog started for a confirmed playback that had none for 10 s. 0 from start. |
 | `flodni_tracker_scrapes_total` | counter | `result` | Experimental. Tracker scrapes per torrent and tracker: `ok` (answered), `error` (the request failed or the answer left the torrent out), `skipped` (no BEP 48 scrape URL or an unsupported scheme). All values present from 0 once the scraper runs. See Tracker scrape. |
 | `flodni_torrents_by_seeders` | gauge | `bucket` | Experimental. Torrents by the seeders of their latest scrape answer: `0`, `1-2`, `3+`. A torrent with an error entry is in none. |
@@ -3943,8 +3950,9 @@ scraper on the same host or Docker network.
 | `flodni_readahead_cache_active_bytes` | gauge | none | The part that is not stale. |
 | `flodni_readahead_cache_entries` | gauge | none | Entries in the cache. |
 | `flodni_readahead_cache_budget_bytes` | gauge | none | The cache's size budget. |
-| `flodni_playing_pumps` | gauge | none | Read-ahead pumps of playing files, the streams `read_ahead_budget_mb` is shared among. Scan pumps and pumps of paused or unconfirmed files are not counted. 0 when none runs. |
-| `flodni_pump_lead_limit_bytes` | gauge | none | How far one pump may read ahead of its player: its share of `read_ahead_budget_mb` (the budget divided by `flodni_playing_pumps`, minus three chunks of slack), worked out for a chunk of `read_ahead_base`. With no pump running it is the single-stream limit. |
+| `flodni_playing_pumps` | gauge | none | Registered pumps of confirmed or inferred playbacks. Files without a pump never raise this count or engage fill pacing. |
+| `flodni_readahead_reserved_bytes` | gauge | none | Cached payload in chunks still needed by playing files without a pump. Includes disjoint chunks and the whole partly consumed chunk, counted once per path. |
+| `flodni_pump_lead_limit_bytes` | gauge | none | Lead limit for a chunk of `read_ahead_base`. Divide the budget left after reservations by the playing pump count (at least one), apply the minimum share and subtract up to three chunks of slack. |
 | `flodni_pump_fill_bytes_total` | counter | `class` | Bytes the pumps filled: `must_serve` (within the margin M of the player, never paced) or `bulk` (beyond it, what fill pacing meters). Both present from 0. See Fill pacing. |
 | `flodni_pump_fill_rate_bytes` | gauge | none | Bulk fill rate in bytes per second, a 5 s moving average. |
 | `flodni_pump_pacing_engaged` | gauge | none | 1 while fill pacing is limiting bulk fills (two or more playing pumps and one still filling), else 0. |

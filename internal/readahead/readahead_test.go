@@ -808,3 +808,30 @@ func TestNearPlayerWindowIsBudgetOverPlayersWithAFloor(t *testing.T) {
 		t.Fatalf("by reason = %v", got)
 	}
 }
+
+func TestRetainedBytes(t *testing.T) {
+	c := newTestCache(t, 1<<20)
+	const p = "tail"
+	c.Put(p, 0, 1023, make([]byte, 1024))
+	c.Put(p, 2049, 2079, make([]byte, 31))
+	c.Put(p, 3072, 3081, make([]byte, 10))
+	c.Put("tail:other", 0, 1023, make([]byte, 1024))
+	first := c.getShard(p).buffers[c.chunkKey(p, 0)]
+	first.lastAccess = 1
+	for _, tc := range []struct{ off, limit, want int64 }{
+		{0, 3082, 1065}, {1023, 3082, 1065}, {1024, 3082, 41},
+		{1024, 2049, 0}, {2050, 3072, 31}, {2080, 3077, 5},
+		{3082, 3082, 0}, {4096, 3082, 0}, {-1, 3082, 0},
+	} {
+		if got := c.RetainedBytes(p, tc.off, tc.limit); got != tc.want {
+			t.Errorf("[%d,%d) = %d, want %d", tc.off, tc.limit, got, tc.want)
+		}
+	}
+	if first.lastAccess != 1 {
+		t.Fatal("accounting refreshed access time")
+	}
+	c.Drop(p, 2048, 3072)
+	if got := c.RetainedBytes(p, 1024, 3082); got != 10 {
+		t.Fatalf("after drop got %d", got)
+	}
+}
