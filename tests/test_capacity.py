@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -25,6 +26,12 @@ def sample(case="baseline"):
             for viewer in "ABCD"
         ],
     }
+
+
+def mixed_sample(case):
+    data = sample("baseline" if case == "mixed-baseline" else "outage")
+    data.update(case=case, cold_ms=34, reopen_ms=0.25, scan_bytes=1 << 20)
+    return data
 
 
 def matrix_sample(count=4, rate=25, layout="shared"):
@@ -57,6 +64,31 @@ def matrix_metrics():
 
 
 class Results(unittest.TestCase):
+    def test_mixed_requires_verified_start_scan_hold_and_recovery(self):
+        for case in ("mixed-slow", "mixed-cut"):
+            for change in (
+                lambda r: r.pop("cold_ms"), lambda r: r.update(cold_ms=0),
+                lambda r: r.update(reopen_ms=False), lambda r: r.update(reopen_ms=float("nan")),
+                lambda r: r.update(scan_bytes=(1 << 20) - 1), lambda r: r.update(scan_bytes=1048576.0),
+                lambda r: r.update(hold_ms=1999), lambda r: r.update(extra="private-fixture"),
+                lambda r: r["viewers"][0].update(during_hold=1),
+                lambda r: r["viewers"][1].update(seek_ms=1),
+                lambda r: r["viewers"][1].update(stalls=193),
+                lambda r: r["viewers"][2].update(secret="private-fixture"),
+                lambda r: r["viewers"][3].update(bytes=192 * 131072 - 1),
+                lambda r: r["viewers"][3].update(seek_ms=2000),
+                lambda r: r["viewers"][3].update(during_hold=1),
+            ):
+                data = mixed_sample(case)
+                change(data)
+                with self.assertRaises(cap.Failure):
+                    cap.validate(data, case)
+            data = mixed_sample(case)
+            data["hold_ms"] = 2000
+            self.assertEqual(cap.validate(data, case), data)
+        base = mixed_sample("mixed-baseline")
+        self.assertEqual(cap.validate(base, "mixed-baseline"), base)
+
     def test_matrix_requires_exact_requested_workload(self):
         for change in (
             lambda r: r.update(mbps=True), lambda r: r.update(mbps=8),
@@ -149,6 +181,9 @@ class Results(unittest.TestCase):
 class Runner(unittest.TestCase):
     def setUp(self):
         self.commands = []
+        self.configs = []
+        self.redials = {}
+        self.mixed_case = None
         self.failure = None
 
     def fake(self, stage, *args, **kwargs):
@@ -159,6 +194,7 @@ class Runner(unittest.TestCase):
             return "aarch64 6 6200000000"
         if stage == "config":
             config = json.loads(Path(args[1]).read_text())
+            self.configs.append(config)
             self.assertTrue(config["pump_on_open"])
             self.assertFalse(config["warm_on_add"] or config["telemetry"])
             self.assertEqual(config["read_ahead_budget_mb"], 64)
@@ -174,11 +210,22 @@ class Runner(unittest.TestCase):
                                             int(env["CAPACITY_MBPS"]), env["CAPACITY_LAYOUT"]))
         if stage == "read":
             case = next(v for v in args if v.startswith("CAPACITY_CASE=")).split("=")[1]
+            if case.startswith("mixed-"):
+                self.mixed_case = case
+                return json.dumps(mixed_sample(case))
             data = sample(case)
             data["viewers"][0]["secret"] = "private-fixture"
             return json.dumps(data)
         if stage == "memory":
-            return matrix_metrics() + "\nVmRSS: 1 kB\nVmHWM: 2 kB\n" + "\n".join(
+            metrics = matrix_metrics()
+            if self.mixed_case:
+                self.assertIn("engine_peer_redials_total", args[-1])
+                fallback = int(self.mixed_case == "mixed-cut" and self.configs[-1].get("redial_dropped_peer", False))
+                value = self.redials.get(self.mixed_case, fallback)
+                if value is not None:
+                    metrics += f"\nflodni_engine_peer_redials_total {value}"
+                self.mixed_case = None
+            return metrics + "\nVmRSS: 1 kB\nVmHWM: 2 kB\n" + "\n".join(
                 f'flodni_cache_buffer_bytes{{holder="{h}"}} 1' for h in cap.HOLDERS
             )
         if "ls" in args:
@@ -204,6 +251,148 @@ class Runner(unittest.TestCase):
         if not code:
             pause.assert_called_with(0.25)
         return [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def mixed_run(self, *args, expected=0, profile="mixed"):
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(cap, "docker", self.fake), contextlib.redirect_stdout(output), \
+                contextlib.redirect_stderr(errors):
+            code = cap.main(["core:test", "source:test", "--" + profile, *args])
+        self.assertEqual(code, expected, errors.getvalue())
+        self.diagnostic = errors.getvalue()
+        self.assertNotIn("private-fixture", output.getvalue() + errors.getvalue())
+        return [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def test_mixed_uses_matching_baselines_and_fresh_stacks(self):
+        events = self.mixed_run()
+        self.assertEqual(events[0]["target_mbps"], 25)
+        self.assertIs(events[0]["redial_dropped_peer"], True)
+        self.assertTrue(all(event["profile"] == "mixed" for event in events))
+        self.assertEqual(events[-1], {"event": "complete", "cases": 3, "repeats": 5, "profile": "mixed"})
+        self.assertEqual([cfg["redial_dropped_peer"] for cfg in self.configs], [True] * 15)
+        cases = ("mixed-baseline", "mixed-slow", "mixed-cut")
+        rows = [e for e in events if e["event"] == "case"]
+        self.assertEqual([(r["repeat"], r["case"]) for r in rows],
+                         [(i, case) for i in range(1, 6) for case in cases])
+        for row in rows:
+            self.assertEqual(row["core"]["demand_retries"], 2)
+            self.assertEqual(row["core"]["peer_redials"], int(row["case"] == "mixed-cut"))
+            self.assertEqual(row["buffer_bytes"], 10)
+            self.assertEqual(row["scan_bytes"], 1 << 20)
+            self.assertEqual((row["cold_ms"], row["reopen_ms"]), (34, 0.25))
+        comparisons = [e for e in events if e["event"] == "comparison"]
+        self.assertEqual([(e["repeat"], e["case"]) for e in comparisons],
+                         [(i, case) for i in range(1, 6) for case in cases[1:]])
+        for comparison in comparisons:
+            self.assertEqual([v["id"] for v in comparison["viewers"]], list("ABC"))
+        nets = [a[-1] for a in self.commands if a[:2] == ("network", "create")]
+        self.assertEqual(len(set(nets)), 15)
+        envs = [v for a in self.commands for v in a if v.startswith("CAPACITY_CASE=")]
+        self.assertEqual(envs, ["CAPACITY_CASE=" + c for c in cases for _ in range(2)] * 5)
+        for marker in ("source.held", "source.resumed", "source.served"):
+            self.assertEqual(sum(marker in a[-1] for a in self.commands), 15)
+
+    def test_mixed_redial_setting_is_scoped_to_the_opt_in(self):
+        self.mixed_run("--repeats", "1")
+        diagnostic = self.mixed_run("--repeats", "1", profile="mixed-default")
+        self.assertIs(diagnostic[0]["redial_dropped_peer"], False)
+        self.assertTrue(all(event["profile"] == "mixed-default" for event in diagnostic))
+        cases = [e for e in diagnostic if e["event"] == "case"]
+        self.assertEqual([e["case"] for e in cases], list(cap.MIXED))
+        self.assertEqual([e["core"]["peer_redials"] for e in cases], [0, 0, 0])
+        self.assertEqual(diagnostic[-1]["event"], "complete")
+        pair = self.run_mock()
+        matrix = self.matrix_run("--case", "1-8-separate", "--repeats", "1")
+        self.assertNotIn("redial_dropped_peer", cap.CONFIG)
+        self.assertEqual(self.configs[:3], [dict(cap.CONFIG, redial_dropped_peer=True)] * 3)
+        self.assertEqual(self.configs[3:], [cap.CONFIG] * 6)
+        for event in pair + matrix:
+            self.assertNotIn("profile", event)
+            self.assertNotIn("redial_dropped_peer", event)
+            self.assertNotIn("peer_redials", event.get("core", {}))
+
+    def test_mixed_requires_redial_evidence_per_case(self):
+        for profile in ("mixed", "mixed-default"):
+            for case in cap.MIXED:
+                for bad in (None, "-1", "1.5", "+1", "01", "private-fixture", "9223372036854775808",
+                            "1\nflodni_engine_peer_redials_total 1", "1\nflodni_engine_peer_redials_total{} 1"):
+                    with self.subTest(profile=profile, case=case, bad=bad):
+                        self.redials = {case: bad}
+                        events = self.mixed_run("--repeats", "1", profile=profile, expected=1)
+                        self.assertIn(f"{profile} repeat 1 {case}", self.diagnostic)
+                        self.assertIn("redial", self.diagnostic)
+                        self.assertEqual([e["event"] for e in events],
+                                         ["environment"] + ["case"] * cap.MIXED.index(case))
+
+    def test_mixed_redial_evidence_cannot_cross_profiles_or_cases(self):
+        self.redials = {"mixed-baseline": 2, "mixed-slow": 1, "mixed-cut": 0}
+        events = self.mixed_run("--repeats", "1", expected=1)
+        self.assertIn("mixed-cut missing peer redial", self.diagnostic)
+        self.assertEqual([e["event"] for e in events], ["environment", "case", "case"])
+        for case in cap.MIXED:
+            self.redials = {case: 1}
+            events = self.mixed_run("--repeats", "1", profile="mixed-default", expected=1)
+            self.assertIn(f"mixed-default repeat 1 {case} unexpected peer redial", self.diagnostic)
+            self.assertNotIn("complete", [e["event"] for e in events])
+        for arg in ("--mixed", "--matrix", "--pairs"):
+            with self.assertRaises(SystemExit):
+                self.mixed_run(arg, *(["1"] if arg == "--pairs" else []), profile="mixed-default")
+
+    def test_mixed_default_propagates_tail_failure(self):
+        fake = self.fake
+
+        def read_error(stage, *args, **kwargs):
+            if stage == "read" and "CAPACITY_CASE=mixed-cut" in args:
+                raise cap.Failure("read viewer D: read 49: read error")
+            return fake(stage, *args, **kwargs)
+
+        with patch.object(self, "fake", read_error):
+            events = self.mixed_run("--repeats", "1", profile="mixed-default", expected=1)
+        self.assertIn("mixed-default repeat 1 mixed-cut read viewer D: read 49: read error", self.diagnostic)
+        self.assertEqual([e["event"] for e in events], ["environment", "case", "case"])
+        self.assertEqual(self.commands.count(("network", "rm", "owned")), 3)
+
+    def test_mixed_compares_only_complete_repeats(self):
+        def read(_core, _source, case, *, redial):
+            self.assertTrue(redial)
+            baseline = next(values)
+            if baseline is None:
+                raise cap.Failure("served")
+            row = mixed_sample(case)
+            row["viewers"][0]["p95_ms"] = baseline
+            return row
+
+        values = iter([10, 11, 12, 4, 8, 12, 9, 10, None])
+        with patch.object(cap, "run_case", side_effect=read):
+            events = self.mixed_run(expected=1)
+        self.assertEqual([(e["repeat"], e["viewers"][0]["p95_ratio"])
+                          for e in events if e["event"] == "comparison"],
+                         [(1, 1.1), (1, 1.2), (2, 2), (2, 3)])
+        self.assertNotIn("complete", [e["event"] for e in events])
+
+    def test_mixed_smoke_and_incomplete_evidence(self):
+        flags = ["--repeats", "1"]
+        self.assertEqual(self.mixed_run(*flags)[-1]["repeats"], 1)
+        for stage in ("proof", "served", "memory", "cleanup container"):
+            self.commands.clear()
+            self.failure = stage
+            events = self.mixed_run(*flags, expected=1)
+            self.assertEqual([row["event"] for row in events], ["environment"])
+            self.assertIn(("network", "rm", "owned"), self.commands)
+        for args in (["--case", "all"], ["--pairs", "1"], ["--matrix"], ["--repeats", "2"]):
+            with self.assertRaises(SystemExit):
+                self.mixed_run(*args)
+
+    def test_mixed_served_marker_requires_exact_evidence(self):
+        self.mixed_run("--repeats", "1")
+        proof = next(a[-1] for a in self.commands if "source.served" in a[-1])
+        with tempfile.TemporaryDirectory() as work:
+            for value in (None, "1", "0", "11", "1\n"):
+                if value is not None:
+                    (Path(work) / "source.served").write_text(value)
+                check = "sleep() { :; }; " + proof.replace("/e2e/", "./")
+                result = subprocess.run(["sh", "-ec", check], cwd=work, capture_output=True,
+                                        timeout=2, check=False)
+                self.assertEqual(result.returncode == 0, value == "1")
 
     def test_matrix_default_and_controls(self):
         events = self.matrix_run()
@@ -331,6 +520,16 @@ class Runner(unittest.TestCase):
             ("matrix", "insufficient matrix overlap", True),
             ("matrix", "insufficient matrix overlap /private-fixture", False),
             ("outage", "insufficient matrix overlap", False),
+            ("mixed-baseline", "cold read: read 1: short read", True),
+            ("mixed-slow", "reopen read: open failed", True),
+            ("mixed-cut", "background scan: read 8: wrong bytes", True),
+            ("mixed-cut", "viewer D: receipt marker failed", True),
+            ("mixed-cut", "viewer D: source hold check failed", True),
+            ("mixed-cut", "background scan outside viewer window", True),
+            ("mixed-cut", "background scan: read 9: wrong bytes", False),
+            ("mixed-cut", "cold read: read 2: wrong bytes", False),
+            ("mixed-slow", "background scan: open failed private-fixture", False),
+            ("outage", "background scan outside viewer window", False),
         ):
             error = subprocess.CalledProcessError(1, "private-fixture", stderr=f"FAIL: {reason}")
             with patch.object(cap.subprocess, "run", side_effect=error), self.assertRaises(cap.Failure) as raised:

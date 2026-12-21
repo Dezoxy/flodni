@@ -68,12 +68,21 @@ are in engineering days. See the
    file. Each run reports verified reads, sampled seeder payload rate,
    memory, cache activity, retries and waits.
 
+   [IMPLEMENTED] The
+   [mixed workload](../tests/e2e/capacity.md#mixed-four-viewer-workload)
+   measures a cold open and immediate reopen, a concurrent scan, a resume
+   and a tail seek to Matroska Cues. Five repeats compare a baseline,
+   delayed delivery and withdrawal of one torrent from its only seeder.
+   The test enables `redial_dropped_peer` in all three cases and requires
+   a recorded redial in the withdrawal case. A separate `--mixed-default`
+   diagnostic leaves redial off and requires a zero count. The first
+   local default-off run failed on the interrupted tail read.
+   Other viewers must progress and the interrupted viewer must recover.
+   Private peer discovery tests and the tracker canary run separately.
+
    [DESIGNED] Extend the Linux [FUSE suite](../tests/e2e/run.sh) to 16
    and 32 viewers at the same rates on shared and separate files.
-   Mix cold and warm starts, scans, seeks near EOF,
-   uncached tail Cues and background jobs. Cut the only seeder for one
-   torrent while another stays healthy. Check that private torrents never
-   use DHT, PEX or public trackers. Record hardware, limits and source
+   Include other background jobs. Record hardware, limits and source
    throughput. Repeat each short case at least five times. Run separate
    overload and 6–24 hour soak tests.
 

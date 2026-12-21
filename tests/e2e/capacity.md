@@ -84,3 +84,79 @@ Neither identifies duplicate retry ranges. Read-ahead bytes, outstanding
 demand and current waiters can change after the snapshot. Require a zero
 exit and a final `complete` event. This short matrix cannot establish safe
 sustained load or memory use after an idle period.
+
+## Mixed four-viewer workload
+
+Run `make e2e-mixed` for five repeats of three cases (15 fresh stacks).
+This target uses `--mixed`, which enables Core's existing
+`redial_dropped_peer` switch in all three disposable configurations.
+The switch stays off by default in Core. The ordinary pair and matrix
+workloads keep their original settings.
+
+Use `make e2e-mixed REPEATS=1` for a smoke run. With both images already
+built, run one repeat directly. The second command runs the same cases
+as a separate diagnostic with the switch left at its default.
+
+```bash
+python3 tests/e2e/capacity.py flodni:capacity flodni-e2e-seeder:capacity \
+  --mixed --repeats 1
+python3 tests/e2e/capacity.py flodni:capacity flodni-e2e-seeder:capacity \
+  --mixed-default --repeats 1
+```
+
+All three cases use the four-viewer limits, read count, block size and
+25 Mbps pacing above. First the reader opens A, verifies the first
+128 KiB and immediately reopens A to check that block again. `cold_ms`
+and `reopen_ms` cover each open through the first read. A fresh stack and
+a quick reopen do not guarantee a cache miss followed by a cache hit.
+
+During the timed workload a separate reader verifies the first 1 MiB
+of A while all four viewers are active. `scan_bytes` must be 1,048,576.
+B starts at 80 MiB to simulate a resume. After 48 reads, D seeks to the
+last 128 KiB containing generated Matroska Cues, verifies the bytes and
+resumes at 160 MiB. The reader measures the tail read as `seek_ms`,
+excluding the wait for source withdrawal before that read. A cached
+tail that completes before release fails the case. The test checks
+bytes and timing. It does not decode media.
+
+- `mixed-baseline` releases the requested tail data immediately.
+- `mixed-slow` delays delivery for two seconds on a live connection.
+- `mixed-cut` withdraws D's torrent from its only seeder before the tail
+  read. After the two-second hold, the seeder restores the torrent.
+
+In both interruptions, D's tail read must span the hold. A, B and C
+must each complete at least two verified reads inside it. Each case
+requires the seeder's hold, resume and delivery markers, a verified
+tail and all subsequent reads. The runner allows two seconds for the
+seeder's delivery marker after the reader exits.
+
+Each event identifies the `mixed` or `mixed-default` profile. The
+environment records `redial_dropped_peer`. Each completed case reports
+`core.peer_redials` from `flodni_engine_peer_redials_total`. This counter
+records how many peer addresses Core accepted back into private torrents
+since startup. It covers the whole fresh daemon and cannot identify the
+connection that delivered D's bytes. The `mixed` profile requires at
+least one redial in `mixed-cut`. The `mixed-default` diagnostic requires
+zero in every case. Both profiles require the same verified reads.
+
+In the first local synthetic run with redial off, D's first tail read
+failed in `mixed-cut` with `viewer D: read 49: read error`. A separate
+run with redial enabled recovered the seek in about 3.02 seconds. These
+observations establish neither the cause of the failure nor a recovery
+deadline. They do not predict behavior on a deployment. A read failure
+still exits nonzero and leaves the repeat incomplete in either profile.
+
+Each case also includes the memory and Core measurements from the matrix.
+The sampled source rate is specific to the matrix. Each complete repeat
+compares A, B and C separately against that repeat's mixed baseline for
+both interruptions. Require a zero exit and a final `complete` event.
+
+### Independent privacy checks
+
+The capacity workloads use private torrents on an internal network.
+They do not monitor DHT, peer exchange or public tracker traffic.
+Run `make go-test` for the
+[peer discovery tests](../../internal/anacrolix-torrent/private_guard_test.go)
+and [tracker rules](../../internal/library/privacy_test.go). The separate
+`make e2e` [tracker canary](run.sh) requires a public control to announce
+and checks that the private test torrents stay silent.
