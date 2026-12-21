@@ -226,7 +226,7 @@ const config = {
   read_ahead_budget_mb: 256, master_concurrency_limit: 20, streaming_threshold_kb: 128,
   physical_source_path: '', fuse_mount_path: '', hide_embedded_subtitles: true,
   persist_subtitle_plans: false, prepare_subtitle_plans_on_add: false, gostorm_url: '',
-  metrics_port: 0, log_level: 'INFO', warm_catchup_evict_never_played: true, disk_warmup_quota_gb: 15,
+  metrics_port: 9080, log_level: 'INFO', warm_catchup_evict_never_played: true, disk_warmup_quota_gb: 15,
   plex: { url: 'https://example.com', token: '', library_id: 0, tv_library_id: 2 },
   plex_token_source: 'file', api_token: '', dynamic_cache_quota: true, auth_tokens_file: '',
 };

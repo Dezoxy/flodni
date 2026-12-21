@@ -169,6 +169,22 @@ func TestDashboardAdmin(t *testing.T) {
 	if !json.Valid([]byte(settings)) || strings.Contains(settings, "auth_jwt") {
 		t.Fatal("invalid or unredacted Dashboard configuration")
 	}
+	before, running := readCfgFile(t, s.cfgPath), gc()
+	for _, body := range []string{
+		`{}`, `{"metrics_port":null}`, `{"metrics_port":0}`, `{"metrics_port":-1}`, `{"metrics_port":65536}`,
+	} {
+		do(gate, "POST", "config", body, valid, 400)
+		if gc() != running || readCfgFile(t, s.cfgPath) != before {
+			t.Error("invalid Dashboard metrics port changed live or saved settings")
+		}
+	}
+	for _, port := range []int{1, 65535} {
+		body := strings.Replace(settings, `"metrics_port":9080`, fmt.Sprintf(`"metrics_port":%d`, port), 1)
+		do(gate, "POST", "config", body, valid, 200)
+		if gc().MetricsPort != port {
+			t.Errorf("valid Dashboard metrics port %d not applied", port)
+		}
+	}
 	do(gate, "POST", "config", settings, valid, 200)
 	saved := loadCfg(t)
 	if !saved.AuthJWT.Same(&cfg) || saved.Plex.Token != secret {

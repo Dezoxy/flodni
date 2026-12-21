@@ -74,8 +74,12 @@ Changing the Plex server address can require a replacement token.
 
 A restart can interrupt playback. Review the confirmation before
 restarting Core or forcing a torrent engine change during a stream.
-If saving times out, reload and inspect the stored settings before
-trying again. Keep a private recovery path with scoped service tokens.
+If Dashboard cannot confirm a save, reload and inspect the stored
+settings before trying again. A failed settings write leaves the old
+engine configuration active. If the engine cannot reconnect after saving,
+the new settings remain on disk. Check the peer port and other network
+settings before restarting Core. Keep a private recovery path with scoped
+service tokens.
 
 To disable administration, remove both Dashboard admin variables,
 restart Dashboard and remove the extra proxy routes. Removing a person

@@ -9,7 +9,7 @@ const config = {
   read_ahead_budget_mb: 256, master_concurrency_limit: 20, streaming_threshold_kb: 128,
   physical_source_path: '', fuse_mount_path: '', hide_embedded_subtitles: true,
   persist_subtitle_plans: false, prepare_subtitle_plans_on_add: false, gostorm_url: '',
-  metrics_port: 0, log_level: 'INFO', warm_catchup_evict_never_played: true, disk_warmup_quota_gb: 15,
+  metrics_port: 9080, log_level: 'INFO', warm_catchup_evict_never_played: true, disk_warmup_quota_gb: 15,
   plex: { url: 'https://example.com', token: '', library_id: 0, tv_library_id: 2, extra: true },
   plex_token_source: 'file', api_token: '', auth_tokens_file: '', future: [true, false],
 };
@@ -108,20 +108,24 @@ test('engine preserves bytes, maps inverted toggles, applies unlimited rates and
 });
 
 test('port controls and submissions reject invalid ports before any save or restart', () => {
-  for (const [form, data, name, key] of [
-    ['config', config, 'metrics_port', 'metrics_port'],
-    ['engine', engine, 'peersListenPort', 'PeersListenPort'],
+  for (const [form, data, name, key, min] of [
+    ['config', config, 'metrics_port', 'metrics_port', 1],
+    ['engine', { ...engine, PeersListenPort: 4567 }, 'peersListenPort', 'PeersListenPort', 0],
   ]) {
     const port = matches(name)[0];
-    assert.deepEqual([port.min, port.max], [0, 65535]);
+    assert.deepEqual([port.min, port.max], [min, 65535]);
     const values = baseline(form, data);
-    for (const value of ['0', '65535']) {
+    for (const value of [String(min), '65535']) {
       assert.equal(submission(form, data, { ...values, [name]: value })[key], Number(value));
     }
-    for (const value of ['-1', '65536', '1.5']) {
+    for (const value of [String(min - 1), '65536', '1.5']) {
       assert.throws(() => submission(form, data, { ...values, [name]: value }));
     }
   }
+});
+
+test('the metrics port explains how Dashboard reconnects after a Core restart', () => {
+  assert.match(matches('metrics_port')[0].hint, /DASHBOARD_CORE_URL/);
 });
 
 test('only an empty 200 confirms a write, ambiguous replies require a reload', async () => {

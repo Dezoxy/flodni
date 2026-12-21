@@ -51,6 +51,11 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		newCfg := posted.Config
+		// Dashboard saves require a fixed control port for probes after restart.
+		if r.Pattern == dashboardAdminConfig && (newCfg.MetricsPort < 1 || newCfg.MetricsPort > 65535) {
+			http.Error(w, "metrics_port must be between 1 and 65535", http.StatusBadRequest)
+			return
+		}
 		// No token enforced: any client that reaches the port could choose the token
 		// the next start enforces. Setting it needs the environment or the file, so a
 		// posted token is refused whatever its value (comparing it with a pending one

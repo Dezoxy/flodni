@@ -34,7 +34,9 @@ section('config', 'Paths', [
 ]);
 section('config', 'Connectivity & Rescue', [
   ['gostorm_url', 'GoStorm URL', 'text', '', advanced],
-  ['metrics_port', 'Metrics Port', 'number', '', port],
+  ['metrics_port', 'Metrics Port', 'number',
+    'If you change this port, update DASHBOARD_CORE_URL and restart Dashboard after restarting Core.',
+    { ...port, min: 1 }],
   ['log_level', 'Log Level', 'select', '', { ...advanced, choices: ['INFO', 'DEBUG', 'ERROR'] }],
 ]);
 section('config', 'Cache Catch-up', [
