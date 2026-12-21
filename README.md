@@ -4024,7 +4024,15 @@ scraper on the same host or Docker network.
 | `flodni_tracker_scrape_evidence_total` | counter | `result` | Experimental. Failure-evidence events by what the opt-in `scrape_on_failure` did: `started` (a one-torrent scrape pass), `rate_limited` (one pass per torrent per hour), `busy` (a pass was running), `disabled` (switch off, scrape not running, or the pass could not start). All values present from 0. See Tracker scrape. |
 | `flodni_tracker_scrape_pass_running` | gauge | none | Experimental. 1 while a scrape pass runs. |
 | `flodni_tracker_scrape_last_pass_finished_timestamp_seconds` | gauge | none | Experimental. Unix time the last finished full pass ended; absent before the first. |
-| `flodni_readahead_cache_bytes` | gauge | none | Bytes in the read-ahead cache. |
+| `flodni_cache_buffer_bytes` | gauge | `holder` | Backing capacity in bytes for complete and incomplete pieces (`piece_complete`, `piece_partial`), their freelist (`piece_free`), resident read-ahead entries (`readahead`), their recycle pool and copies awaiting publication (`readahead_pool`, `readahead_copy`), active read buffers (`demand`, `pump`, `prefetch`) and outstanding head writes (`warmup_write`). |
+| `flodni_engine_cache_accounted_bytes` | gauge | `state` | Bytes written into resident `complete` or `partial` pieces. Overlapping writes may count twice up to the piece extent. |
+| `flodni_demand_fetches_in_flight` | gauge | `kind` | Native demand fetches still active. An `ahead` fetch can hold its buffer after the requesting read returns. Cold reads and SSD tail misses share `direct`. They and `subtitle` fetches use the caller's destination. |
+| `flodni_demand_fetch_attempts_total` | counter | `attempt` | Actual demand calls, including probes. The first call is `initial`. Further calls for the same range are counted as `retry`, including an `ahead` fallback after a failed direct tail fetch. An SSD hit or a cancelled backoff adds none. |
+| `flodni_readahead_discarded_fills_total` | counter | `source` | Nonempty `demand`, `pump` or `prefetch` fills rejected for RAM publication. Counts a progressive fill once even if several updates are rejected. Includes short speculative results and excludes later evictions. |
+| `flodni_engine_waiters` | gauge | `resource` | Callers queued for a temporary read slot (`data_slot`) or the lifecycle gate (`wake_lifecycle`) for a stored wake or an authorized stream’s final record check. |
+| `flodni_engine_waits_total` | counter | `resource`, `result` | Completed contended waits by admission outcome (`acquired`, `cancelled`, `timeout`). Immediate admissions and nonblocking skips add none. |
+| `flodni_engine_wait_seconds_total` | counter | `resource`, `result` | Cumulative seconds in completed waits. Timing stops at admission or cancellation, before any subsequent read or wake failure. |
+| `flodni_readahead_cache_bytes` | gauge | none | Payload bytes in the read-ahead cache. |
 | `flodni_readahead_cache_active_bytes` | gauge | none | The part that is not stale. |
 | `flodni_readahead_cache_entries` | gauge | none | Entries in the cache. |
 | `flodni_readahead_cache_budget_bytes` | gauge | none | The cache's size budget. |
@@ -4076,6 +4084,15 @@ Every label value is exported at 0 from the start. Durations are in seconds
 and the buckets are fixed (1 ms to 120 s). Series names and labels are meant
 to be stable; buckets and help text are not.
 
+- Compare `flodni_cache_buffer_bytes` with the payload gauges. A short
+  final piece can retain a full piece buffer. A queued warmup write holds
+  its loan until the worker returns it. The capacity sum excludes idle Go
+  `sync.Pool` entries, allocator overhead and other process memory. Use
+  `go_memstats_heap_inuse_bytes` for the wider Go heap. Neither measures
+  process RSS. A scrape can span a transfer between holders.
+- Slot and lifecycle waits track contention independently of failures.
+  Divide the increase in wait seconds by the increase in completed waits
+  for the same resource and outcome to get the mean completed wait.
 - Counters reset when Flodni restarts; use `rate()` or `increase()`.
 - `flodni_session_first_byte_seconds` and
   `flodni_session_first_deep_read_seconds` cover only sessions that reach
@@ -4094,7 +4111,7 @@ to be stable; buckets and help text are not.
   from: a `racache_hit` may hold bytes the swarm delivered a moment ago.
 - The dead-swarm series stay 0 when the state database is off; nothing is
   recorded then.
-- Durations are kept in microseconds and exported in seconds: a read under
+- Read histogram durations use microseconds and export seconds. A read under
   1 ms lands in `le="0.001"` and adds its fraction to `_sum`, and a read of
   1.5 ms is in `le="0.005"`. The JSON `/metrics/ttff` keeps whole
   milliseconds (`max` truncated, `avg` and the percentiles in ms).

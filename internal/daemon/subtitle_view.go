@@ -246,12 +246,8 @@ func (r subtitleProbe) ReadAt(p []byte, off int64) (int, error) {
 	defer cancel()
 	// Match the normal foreground read. An attached handle shares its pump's
 	// slot, and only a handle without one acquires a temporary slot per fetch.
-	if !r.h.hasSlot.Load() {
-		select {
-		case masterDataSemaphore <- struct{}{}:
-			defer func() { <-masterDataSemaphore }()
-		case <-ctx.Done():
-		}
+	if !r.h.hasSlot.Load() && acquireDataSlot(ctx, nil) == 0 {
+		defer func() { <-masterDataSemaphore }()
 	}
 	if err := ctx.Err(); err != nil {
 		if context.Cause(ctx) == errSubtitleRangeTimeout {
@@ -264,7 +260,7 @@ func (r subtitleProbe) ReadAt(p []byte, off int64) (int, error) {
 			return 0, fmt.Errorf("wake subtitle source: %w", err)
 		}
 	}
-	n, err := nativeBridge.FetchDemand(torr.WithVerifiedDemand(ctx), r.hash, r.fileID, r.h.size, off, p)
+	n, err := fetchDemand(torr.WithVerifiedDemand(ctx), demandSubtitle, 0, subtitleFileKey{r.hash, r.fileID, r.h.size}, off, p)
 	if n > 0 {
 		subtitleMetrics.verifiedBytes.Add(int64(n))
 		if s := enforcedSession(r.h.path); s != nil {

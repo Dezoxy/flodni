@@ -151,40 +151,69 @@ func countEviction(v evictView, id int) {
 // going through the engine, its client lock or the server's mutex.
 var openCaches sync.Map // *Cache -> struct{}
 
-// StrandedPartialBytes is the bytes held by partially written pieces that lie outside every
-// reader's protected window, summed over the open caches. For /metrics/prometheus.
-func StrandedPartialBytes() int64 {
-	var total int64
+// MemoryStats separates retained backing capacity from the engine's written
+// byte count. Overlapping writes can count twice, up to the piece extent.
+type MemoryStats struct {
+	CompleteCapacity, PartialCapacity, FreeBytes int64
+	CompleteBytes, PartialBytes, StrandedBytes   int64
+}
+
+// CacheMemory folds allocation accounting into the existing stranded scan.
+// Individual loads can straddle a concurrent write or buffer transfer.
+func CacheMemory() (m MemoryStats) {
 	openCaches.Range(func(k, _ any) bool {
-		total += k.(*Cache).strandedPartialBytes()
+		k.(*Cache).sampleMemory(&m)
 		return true
 	})
-	return total
+	return m
 }
+
+// StrandedPartialBytes counts partially written bytes outside reader windows.
+func StrandedPartialBytes() int64 { return CacheMemory().StrandedBytes }
 
 // strandedPartialBytes sums the Size of pieces that are partly written (Size > 0, not complete)
 // and in no active reader's window. Such a piece is never evicted (pieceEvictable); after a seek
 // its bytes stay until dropStrandedPartials frees them or the piece is fetched to the end.
-//
+func (c *Cache) strandedPartialBytes() int64 {
+	var m MemoryStats
+	c.sampleMemory(&m)
+	return m.StrandedBytes
+}
+
 // Locks: this cache's muReaders for reading, held for the whole sample (the same read lock the
 // read path takes in refreshPriorities and getRemPieces; it waits only behind Close, CloseReader
 // or a reader attach), and each reader's own mu, briefly, inside getPiecesRange. It takes neither
 // the engine's client lock nor muRemove, muPriority or any piece lock: sizes and completion are
 // atomic loads, so a piece being written is read at whichever size it has. It does not call
 // checkReader, which would park idle readers; the window is the one the evictor would use now.
-func (c *Cache) strandedPartialBytes() int64 {
+func (c *Cache) sampleMemory(m *MemoryStats) {
 	c.muReaders.RLock()
 	defer c.muReaders.RUnlock()
 	if c.isClosed.Load() || c.pieces == nil {
-		return 0
+		return
 	}
+	m.FreeBytes += c.freeBytes.Load()
 	ranges := c.windowsLocked()
-	var total int64
 	for id, p := range c.pieces {
 		sz := atomic.LoadInt64(&p.Size)
-		if sz > 0 && !p.Complete.Load() && !inRanges(ranges, id) {
-			total += sz
+		complete := p.Complete.Load()
+		if sz > 0 && !complete && !inRanges(ranges, id) {
+			m.StrandedBytes += sz
+		}
+		capacity := p.bufferCap.Load()
+		if capacity == 0 {
+			continue
+		}
+		sz = min(sz, capacity, c.pieceLength)
+		if c.totalLength > 0 {
+			sz = min(sz, c.totalLength-int64(id)*c.pieceLength)
+		}
+		if complete {
+			m.CompleteCapacity += capacity
+			m.CompleteBytes += sz
+		} else {
+			m.PartialCapacity += capacity
+			m.PartialBytes += sz
 		}
 	}
-	return total
 }

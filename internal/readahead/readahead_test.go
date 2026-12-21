@@ -835,3 +835,42 @@ func TestRetainedBytes(t *testing.T) {
 		t.Fatalf("after drop got %d", got)
 	}
 }
+
+func TestCacheBufferCapacity(t *testing.T) {
+	c := newTestCache(t, 1<<20)
+	check := func(payload, resident, pool int64) {
+		t.Helper()
+		s := c.MemoryStats()
+		if s.PayloadBytes != payload || s.BufferBytes != resident || s.PoolBytes != pool || s.CopyBytes != 0 {
+			t.Fatalf("memory = %+v, want payload %d, capacity %d, pool %d, copies 0", s, payload, resident, pool)
+		}
+	}
+	check(0, 0, 0)
+	c.Put("short", 0, 3, make([]byte, 4))
+	// Budget is read after copying the bytes and before taking the shard lock.
+	budget := c.cfg.Budget
+	c.cfg.Budget = func() int64 {
+		if got := c.MemoryStats().CopyBytes; got != testBase {
+			t.Errorf("copy holds %d, want the whole backing capacity", got)
+		}
+		return budget()
+	}
+	c.Put("adaptive", 0, 899, make([]byte, 900))
+	c.cfg.Budget = budget
+	check(904, testBase+4, 0)
+	c.Put("adaptive", 0, 3, make([]byte, 4))
+	check(8, 8, testBase)
+	c.Put("adaptive", 0, 899, make([]byte, 900))
+	check(904, testBase+4, 0)
+	fill := c.BeginWrite("adaptive", 0, testBase, nil)
+	c.Drop("adaptive", 0, 1)
+	if fill.Store(make([]byte, testBase)) {
+		t.Fatal("late write accepted")
+	}
+	fill.Release()
+	check(4, 4, testBase)
+	for i := 0; i < cap(c.pool); i++ {
+		c.recycle(make([]byte, testBase))
+	}
+	check(4, 4, int64(cap(c.pool))*testBase)
+}

@@ -43,15 +43,16 @@ are in engineering days. See the
    the cancelled wake never activates, a removal stays effective and a
    surviving wake proceeds. In-progress kernel I/O can still block.
 
-4. **Measure cache memory and fetch contention.** [DESIGNED] 1–3 days.
-   Payload alone can hide memory pressure. Track allocations by cache
-   holder, including partial pieces and retained buffers. Measure slot wait,
-   in-flight fetches, retries, discarded fills and lifecycle waits separately
-   from failures. Adapt the idea from
+4. **Measure cache memory and fetch contention.** [IMPLEMENTED]
+   Core exposes backing capacity by holder alongside accounted payload,
+   including partial pieces, reusable buffers and active loans. The existing
+   Prometheus endpoint reports outstanding demand fetches, actual retries,
+   discarded fills and waits for read slots and stored wake admission.
+   [Lifecycle tests](../internal/gostorm/torr/wait_metrics_test.go) separate
+   time in the queue from work after admission.
+   [Synthetic tests](../internal/daemon/engine_cache_prom_test.go) cover
+   saturation, cancellation, release and the fixed label set. Adapted from
    [Tiramisu](https://github.com/MrRobotoGit/tiramisu/commit/da1fd4f68).
-   Extend [metric tests](../internal/daemon/engine_cache_prom_test.go) with
-   saturation, cancellation and release. Require accurate totals, in-flight
-   gauges back at zero and a fixed set of labels without paths or hashes.
 
 5. **Establish a single-host capacity baseline.** [DESIGNED] 3–5 days.
    Averages can hide a starving viewer. Extend the Linux

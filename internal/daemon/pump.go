@@ -1108,8 +1108,8 @@ func (h *MkvHandle) pumpChunkWithBudget(r streamReader, offset, chunkSize, playe
 	}
 
 	// Use buffer from pool to reduce allocations
-	bufPtr := readBufferPool.Get().(*[]byte)
-	defer readBufferPool.Put(bufPtr)
+	bufPtr := borrowReadBuffer(loanPump)
+	defer returnReadBuffer(loanPump, bufPtr)
 
 	write := raCache.BeginWrite(h.path, offset, end, source)
 	defer write.Release()
@@ -1117,6 +1117,8 @@ func (h *MkvHandle) pumpChunkWithBudget(r streamReader, offset, chunkSize, playe
 	if n > 0 {
 		if write.Store((*bufPtr)[:n]) {
 			noteFillAttributed(h.path, offset, int64(n), h.size)
+		} else {
+			fetchMetrics.discarded[loanPump].Add(1)
 		}
 		h.paceAfterRead(ps, playing, offset, int64(n), chunkSize, playerOff, leadLimit)
 		if h.usesWarmup && warmup.DiskWarmup != nil && h.hash != "" && offset <= warmup.FileSize {

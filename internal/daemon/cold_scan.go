@@ -268,14 +268,10 @@ func (h *MkvHandle) noteColdReadProgress(off int64, n int) {
 // attaches a pump, creates a read-ahead flight, or queues an SSD verification fill,
 // even when PumpOnOpen is enabled.
 func (h *MkvHandle) readColdDemand(ctx context.Context, source subtitleFileKey, dest []byte, off int64, streaming bool) (int, syscall.Errno) {
-	select {
-	case masterDataSemaphore <- struct{}{}:
-		defer func() { <-masterDataSemaphore }()
-	case <-ctx.Done():
-		return 0, syscall.EINTR
-	case <-time.After(30 * time.Second):
-		return 0, syscall.ETIMEDOUT
+	if errno := acquireDataSlot(ctx, time.After(30*time.Second)); errno != 0 {
+		return 0, errno
 	}
+	defer func() { <-masterDataSemaphore }()
 	if !streaming {
 		rateCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
@@ -292,7 +288,7 @@ func (h *MkvHandle) readColdDemand(ctx context.Context, source subtitleFileKey, 
 		if errno := h.wakeColdRead(ctx, source.hash, source.fileID); errno != 0 {
 			return 0, errno
 		}
-		n, err := nativeBridge.FetchDemand(ctx, source.hash, source.fileID, source.size, off, dest)
+		n, err := fetchDemand(ctx, demandDirect, attempt, source, off, dest)
 		if ctx.Err() != nil {
 			h.noteLiveReadTimeout(ctx, n, err)
 			return 0, syscall.EINTR

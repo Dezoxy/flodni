@@ -42,11 +42,25 @@ func (g lifecycleGate) TryLock() bool {
 }
 
 func (g lifecycleGate) LockContext(ctx context.Context) error {
+	done := ctx.Done()
 	select {
 	case g <- struct{}{}:
 		return nil
-	case <-ctx.Done():
+	case <-done:
 		return ctx.Err()
+	default:
+	}
+	// Count only contended admission. The lookup and any activation happen
+	// after the wait ends and cannot change its outcome.
+	started := lifecycleWaits.Start()
+	select {
+	case g <- struct{}{}:
+		lifecycleWaits.Finish(started, nil)
+		return nil
+	case <-done:
+		err := ctx.Err()
+		lifecycleWaits.Finish(started, err)
+		return err
 	}
 }
 

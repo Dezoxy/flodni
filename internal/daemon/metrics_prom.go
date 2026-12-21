@@ -220,6 +220,7 @@ func collectProm(w *promtext.Writer) {
 	collectScrapeProm(w)
 	collectScrapeEvidenceProm(w)
 	collectReadAheadProm(w)
+	collectFetchProm(w)
 	collectStubIndexProm(w)
 	collectAuthRefusalsProm(w)
 
@@ -504,10 +505,30 @@ func collectReaderBudgetProm(w *promtext.Writer) {
 }
 
 func collectReadAheadProm(w *promtext.Writer) {
-	total, active, entries := raCache.Stats()
-	w.Gauge("flodni_readahead_cache_bytes", "Bytes held in the read-ahead cache.", promSample(total))
-	w.Gauge("flodni_readahead_cache_active_bytes", "Bytes in the read-ahead cache that are not stale.", promSample(active))
-	w.Gauge("flodni_readahead_cache_entries", "Entries in the read-ahead cache.", promSample(int64(entries)))
+	ra := raCache.MemoryStats()
+	pieces := torrstor.CacheMemory()
+	w.Gauge("flodni_readahead_cache_bytes", "Payload bytes held in the read-ahead cache.", promSample(ra.PayloadBytes))
+	w.Gauge("flodni_readahead_cache_active_bytes", "Bytes in the read-ahead cache that are not stale.", promSample(ra.ActiveBytes))
+	w.Gauge("flodni_readahead_cache_entries", "Entries in the read-ahead cache.", promSample(int64(ra.Entries)))
+	w.Gauge("flodni_readahead_stranded_partial_bytes",
+		"Bytes held by partially written pieces outside every reader's protected window, summed over open torrents. Such a piece is never evicted, so after a seek these stay until that piece is fetched to the end. Sampled at scrape under each cache's reader read lock only, never the engine's client lock.",
+		promSample(pieces.StrandedBytes))
+	w.Gauge("flodni_engine_cache_accounted_bytes", "Bytes written to resident pieces, capped at the piece extent. Overlapping writes may count twice.",
+		promSample(pieces.CompleteBytes, lbl("state", "complete")),
+		promSample(pieces.PartialBytes, lbl("state", "partial")))
+	buffers := []promtext.Sample{
+		promSample(pieces.CompleteCapacity, lbl("holder", "piece_complete")),
+		promSample(pieces.PartialCapacity, lbl("holder", "piece_partial")),
+		promSample(pieces.FreeBytes, lbl("holder", "piece_free")),
+		promSample(ra.BufferBytes, lbl("holder", "readahead")),
+		promSample(ra.PoolBytes, lbl("holder", "readahead_pool")),
+		promSample(ra.CopyBytes, lbl("holder", "readahead_copy")),
+		promSample(warmup.WriteBufferBytes(), lbl("holder", "warmup_write")),
+	}
+	for i, name := range loanNames {
+		buffers = append(buffers, promSample(fetchMetrics.buffers[i].Load(), lbl("holder", name)))
+	}
+	w.Gauge("flodni_cache_buffer_bytes", "Backing capacity of retained cache buffers and active loans. Excludes idle sync.Pool entries, allocator overhead and other process memory. Samples can straddle ownership transfers.", buffers...)
 	byReason := raCache.EvictionsByReason()
 	evictions := make([]promtext.Sample, 0, len(byReason))
 	for i, n := range byReason {
@@ -618,9 +639,6 @@ func collectEngineReadsProm(w *promtext.Writer) {
 	w.Counter("flodni_engine_stream_ends_total",
 		"Open-ended engine streams (the pump's, a GET with no closed byte range) that ended, by reason: eof (served to the end of the file), timeout (the stream timeout ran out), read_error (the engine could not read) or cancel (the client went away or cancelled). Bounded-range fetches are not counted. Present from 0.",
 		endSamples...)
-	w.Gauge("flodni_readahead_stranded_partial_bytes",
-		"Bytes held by partially written pieces outside every reader's protected window, summed over open torrents. Such a piece is never evicted, so after a seek these stay until that piece is fetched to the end. Sampled at scrape under each cache's reader read lock only, never the engine's client lock.",
-		promSample(torrstor.StrandedPartialBytes()))
 	repaired, unfilled := native.ShortReadRepairCounts()
 	w.Counter("flodni_engine_short_read_repairs_total",
 		"Outcome of the stream reader's refill loop, per read that needed it: repaired after a reconnect, or unfilled and left a gap.",
