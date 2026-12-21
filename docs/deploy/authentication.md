@@ -61,6 +61,11 @@ Core to share matched playback times, client type and screened media
 titles with the same readers. Core reuses its configured Plex URL and
 token. The player name still needs the separate label setting.
 
+With polling enabled, `FLODNI_DASHBOARD_PLEX_VIEWERS=1` on Core exposes
+[Plex account or profile names](../dashboard/playback-api.md#optional-plex-viewers)
+alongside matched playback activity to all those readers. This is off
+by default and independent of device labels. Restart Core after changing it.
+
 ### One token per caller
 
 Give each caller the scopes it needs and nothing more; no caller needs `admin`

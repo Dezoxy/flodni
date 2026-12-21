@@ -1,4 +1,4 @@
-import { watchVisible } from './app.mjs';
+import { watchVisible, safeText, plexDetails, sessionActivity } from './app.mjs';
 
 export const view = {
   id: 'playback', title: 'Playback', group: 'Monitor', icon: 'playback', render,
@@ -29,52 +29,12 @@ function message(state, total = null) {
   return { state, total, confirmed: null, unconfirmed: null, playing: null, paused: null, attention: null, rows: [] };
 }
 
-// Both views validate independently to keep each route's asset requests local.
-function safeText(value, limit) {
-  return typeof value === 'string' && value.trim() !== '' && new TextEncoder().encode(value).length <= limit &&
-    /^[\p{L}0-9 ()+'’-]+$/u.test(value) &&
-    !/[a-z0-9]{24}|[a-f0-9]{8}|\d{1,3}(?:[ -]+\d{1,3}){3}/iu.test(value) &&
-    !/\b(?:https?|udp|magnet|tracker|announce|password|passkey|secret|token|api[ -]*key|bearer|tmdb|imdb|tvdb|tt\d{7,})\b/iu.test(value);
-}
-
-// Keep each optional group independent. Only copy measured values and known
-// enum strings into the view, even when a newer Core adds more fields.
-const nullableCount = value => value === null || count(value) !== null;
-const plexChoices = {
-  state: ['playing', 'paused'],
-  decision: ['directplay', 'copy', 'transcode'],
-  client: ['Plex Web', 'Plex for Android', 'Plex for iOS', 'Plex for Apple TV', 'Plex for Roku',
-    'Plex for Mac', 'Plex for Windows', 'Plex for Linux', 'Plex HTPC', 'Plex for Samsung',
-    'Plex for LG', 'Plex for Android (TV)'],
-  video_codec: ['h264', 'hevc', 'av1', 'vp9', 'mpeg2video', 'mpeg4', 'vc1'],
-  audio_codec: ['aac', 'ac3', 'eac3', 'truehd', 'dca', 'dts', 'flac', 'mp3', 'opus', 'pcm'],
-  resolution: ['sd', '480', '576', '720', '1080', '2160', '4k', '8k'],
-};
-
-function addPlex(row, match) {
-  if (!match || !row.confirmed || row.source === 'unknown') return;
-  const { position_ms, duration_ms } = match;
-  if (!nullableCount(position_ms) || !nullableCount(duration_ms) || duration_ms === 0 ||
-      (duration_ms !== null && position_ms > duration_ms)) return;
-  const plex = { position_ms, duration_ms };
-  for (const [key, choices] of Object.entries(plexChoices)) {
-    if (match[key] !== 'unknown' && !choices.includes(match[key])) return;
-    plex[key] = match[key];
-  }
-  if (safeText(match.player_label, 64)) plex.player_label = match.player_label;
-  row.plex = plex;
-}
-
-function addDelivery(row, activity, elapsedMs) {
+function addDelivery(row, session, elapsedMs) {
+  const activity = sessionActivity(session, elapsedMs);
   if (!activity) return;
-  const { age_ms, interval_ms, delivery_bps, average_bps, buffer_seconds, ram_bytes, disk_bytes, fetch_bytes } = activity;
-  const sources = [ram_bytes, disk_bytes, fetch_bytes];
-  if (![age_ms, interval_ms, delivery_bps, average_bps].every(n => count(n) !== null) ||
-      age_ms + elapsedMs > 6000 || !interval_ms || interval_ms > 6000 ||
-      !(sources.every(n => n === null) || (row.source === 'torrent' && sources.every(n => count(n) !== null)))) return;
-  if (buffer_seconds !== null && (row.ahead_bytes === null || !delivery_bps || !average_bps ||
-      buffer_seconds !== Math.floor(row.ahead_bytes / average_bps))) return;
-  row.activity = { age_ms, interval_ms, delivery_bps, average_bps, buffer_seconds, ram_bytes, disk_bytes, fetch_bytes };
+  const { age_ms, delivery_bps, average_bps, buffer_seconds } = activity;
+  row.activity = activity;
+  row.activityAge = age_ms + elapsedMs;
   row.activityUntil = Date.now() + 6001 - age_ms - elapsedMs;
   row.coverageSeconds = buffer_seconds;
   if (row.source === 'torrent' && buffer_seconds === null && delivery_bps === 0 &&
@@ -121,8 +81,10 @@ export function playback(core, elapsedMs = 0) {
     const end = count(session.last_read_end);
     if (end !== null && row.last_read_offset !== null && row.size_bytes !== null &&
         end >= row.last_read_offset && end <= row.size_bytes) row.last_read_end = end;
-    addPlex(row, session.plex);
-    addDelivery(row, session.activity, elapsedMs);
+    const plex = plexDetails(session);
+    if (plex) row.plex = plex;
+    if (row.rate_bps !== null) row.swarmAge = age;
+    addDelivery(row, session, elapsedMs);
     addStalls(row, session.recent_stalls);
     if (row.failed_reads) row.warning = 'Failed read';
     else if (row.recent_stalls?.[0].age_ms <= 30000) row.warning = 'Slow read';
@@ -296,7 +258,7 @@ function estimate(coverage) {
   return coverage === null ? '—' : !coverage ? '< 1 s' : '≈ ' + duration(coverage, true);
 }
 
-function delivery({ activity, coverageSeconds }) {
+function delivery({ activity, coverageSeconds, activityAge, plex }) {
   const box = el('div', 'pb-delivery');
   const facts = el('dl', 'pb-rates');
   facts.append(metric('Delivery', rate(activity.delivery_bps)), metric('Recent average', rate(activity.average_bps)),
@@ -314,6 +276,7 @@ function delivery({ activity, coverageSeconds }) {
     if (total) split.append(track('pb-breakdown', values, total));
     box.append(split);
   }
+  if (plex?.viewer_label) box.append(el('small', 'pb-activity-age muted', 'FUSE sample age at refresh · ' + activityAge + ' ms'));
   return box;
 }
 
@@ -399,8 +362,13 @@ function diagnostics(row) {
   card.append(stats);
   if (row.recent_stalls) card.append(recentStalls(row.recent_stalls));
   if (row.source === 'torrent') {
-    card.append(el('p', 'pb-swarm', 'Torrent download ' + rate(row.rate_bps) +
-      ' · Peers ' + number(row.peers) + ' · Seeders ' + number(row.seeders)));
+    const swarm = el('p', 'pb-swarm', 'Torrent download ' + rate(row.rate_bps) +
+      ' · Peers ' + number(row.peers) + ' · Seeders ' + number(row.seeders));
+    if (row.plex?.torrent_shared) swarm.append(' · ', el('strong', 'pb-shared', 'Shared torrent'));
+    if (row.plex?.viewer_label && row.rate_bps !== null) {
+      swarm.append(' · ', el('span', 'pb-swarm-age', 'Sample age at refresh · ' + row.swarmAge + ' s'));
+    }
+    card.append(swarm);
   }
   return card;
 }
@@ -416,6 +384,7 @@ function session(row, group, timers, toggleGroup) {
   const { plex } = row;
   const device = el('td', 'pb-device');
   const player = playerLabel(row);
+  if (plex?.viewer_label) device.append(el('strong', 'pb-viewer', plex.viewer_label));
   if (player) device.append(el('span', 'pb-player', player));
   if (plex && plex.client !== 'unknown') device.append(el('span', 'pb-client', plex.client));
   if (!device.childElementCount) device.textContent = '—';
@@ -522,6 +491,7 @@ function render(container, { signal }) {
     el('p', '', 'One torrent session may represent several open handles. Each Usenet handle has its own row when supported by Core. Scans can open files too. Confirmation means Core matched playback.'),
     el('p', '', 'Playing and Paused count only reported Plex states. Attention counts files with a failed read this session or a slow read within 30 seconds of the sample. Neither proves playback is buffering.'),
     el('p', '', 'Files with the same displayed title, source, player and size expand together.'),
+    el('p', '', 'Plex viewer names appear on matched sessions when enabled. Shared torrent means another open session uses the same torrent. File delivery and torrent download do not measure a viewer’s connection.'),
     el('p', '', 'Dots mark byte positions within the file. The pump follows the player offset. The frontier ends the consecutive verified pieces after the last read. Available ahead also includes RAM. Both checks look up to 1 GiB ahead.'),
     el('p', '', 'Plex time comes from matched playback. The file ruler shows the last read, then verified pieces and any additional availability. Gray marks unknown coverage.'),
     el('p', '', 'Avg. delivery measures successful file reads over up to 30 seconds. Delivery in Details shows the latest interval. Estimated coverage divides available bytes ahead by the recent average, even between bursts of torrent reads.'),

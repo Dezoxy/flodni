@@ -103,6 +103,8 @@
 .pb-unconfirmed { color: var(--muted); }
 .pb-name h3 { margin: 0; color: var(--ink); font-size: 1.05rem; line-height: 1.3; font-weight: 650; }
 .pb-player, .pb-client, .pb-stream, .pb-warning { display: block; }
+.pb-viewer { display: block; color: var(--focus); }
+.pb-activity-age { flex-basis: 100%; }
 .pb-client, .pb-stream, .pb-warning { font-size: .86rem; color: var(--muted); }
 .pb-warning { color: var(--bad); font-weight: 600; }
 .pb-time, .pb-rate, .pb-coverage { font-variant-numeric: tabular-nums; }

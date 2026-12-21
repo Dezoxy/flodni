@@ -115,6 +115,33 @@ func (matches dashboardPlexMatches) apply(key dashboardPlexRow, row *dashboardSe
 	}
 }
 
+// A swarm rate belongs to every open file with the same hash, including
+// files without a Plex match. A truncated page can prove sharing only.
+func (matches dashboardPlexMatches) applyTorrents(total int, views []sessionView, rows []dashboardSession) {
+	if len(matches) == 0 {
+		return
+	}
+	counts := make(map[string]int)
+	for i, v := range views {
+		if rows[i].Source == "torrent" {
+			counts[strings.ToLower(v.Hash)]++
+		}
+	}
+	for i, v := range views {
+		row := &rows[i]
+		if row.Source != "torrent" {
+			continue
+		}
+		matches.apply(dashboardPlexRow{path: v.Path, hash: v.Hash}, row)
+		if row.Plex != nil && row.Plex.ViewerLabel != "" {
+			row.Plex.TorrentShared = counts[strings.ToLower(v.Hash)] > 1
+			if !row.Plex.TorrentShared && total > len(views) {
+				row.RateBps = nil
+			}
+		}
+	}
+}
+
 // Treat Plex titles as untrusted display text. Screen them before caching
 // and never derive a title from a Plex path, release ID or filename.
 func dashboardPlexTitle(title, token string) string {

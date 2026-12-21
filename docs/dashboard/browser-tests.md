@@ -49,6 +49,10 @@ the same after the refreshed content appears.
   two matching hidden titles keep keyboard focus on the selected button.
   Between bursts of reads, the average and estimated coverage remain
   visible while the latest delivery rate in Details falls to zero.
+- Playback and Live network check two named sessions sharing the same
+  torrent rate with different file delivery rates. A Usenet viewer has
+  no torrent rate. Both views drop missing matches and hidden sessions.
+  Tests include narrow screens and independent sample expiry.
 - `#cache` shows separate gauges for RAM in use, active RAM and tracked
   disk space. The diagnostics show head and tail counts. Without a
   filesystem sample they report volume use as unobserved.

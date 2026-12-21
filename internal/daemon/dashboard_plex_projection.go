@@ -1,8 +1,44 @@
 package daemon
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"regexp"
+	"strings"
+)
 
-// Library IDs are private lookup keys. Ignore users, addresses, stream keys
+var viewerCredential = regexp.MustCompile(`fl_[a-zA-Z0-9_-]{43}`)
+
+// Only a screened display name may leave the optional User object.
+// Malformed viewer metadata must not invalidate an otherwise usable session.
+type dashboardPlexViewer string
+
+func (v *dashboardPlexViewer) UnmarshalJSON(raw []byte) error {
+	*v = ""
+	if !dashboardPlexViewersEnabled() || len(raw) > 4096 {
+		return nil
+	}
+	var user struct{ Title string }
+	if json.Unmarshal(raw, &user) != nil {
+		return nil
+	}
+	name := user.Title
+	if len(name) > 64 || strings.TrimSpace(name) != name || viewerCredential.MatchString(name) {
+		return nil
+	}
+	// Screen underscores as separators, but preserve the original spelling.
+	text := strings.ReplaceAll(name, "_", " ")
+	if !dashboardText.MatchString(text) || dashboardPrivate.MatchString(text) || privatePlayer.MatchString(text) ||
+		app.controlToken != "" && strings.Contains(name, app.controlToken) {
+		return nil
+	}
+	if cfg := gc(); cfg != nil && cfg.Plex.Token != "" && strings.Contains(name, cfg.Plex.Token) {
+		return nil
+	}
+	*v = dashboardPlexViewer(name)
+	return nil
+}
+
+// Library IDs are private lookup keys. Ignore addresses, stream keys
 // and session keys entirely.
 type dashboardPlexVideo struct {
 	RatingKey  dashboardPlexID
@@ -10,6 +46,7 @@ type dashboardPlexVideo struct {
 	ViewOffset *int64
 	Duration   *int64
 	Player     json.RawMessage
+	User       dashboardPlexViewer
 	Media      []struct {
 		ID                                      dashboardPlexID
 		VideoCodec, AudioCodec, VideoResolution string
@@ -32,6 +69,7 @@ func (v dashboardPlexVideo) project() (dashboardPlexPlayback, bool) {
 	row := dashboardPlexPlayback{
 		State:       dashboardPlexChoice(player.State, "playing", "paused"),
 		PlayerLabel: string(name),
+		ViewerLabel: string(v.User),
 		Client: dashboardPlexChoice(player.Product, "Plex Web", "Plex for Android", "Plex for iOS",
 			"Plex for Apple TV", "Plex for Roku", "Plex for Mac", "Plex for Windows", "Plex for Linux",
 			"Plex HTPC", "Plex for Samsung", "Plex for LG", "Plex for Android (TV)"),

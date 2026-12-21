@@ -142,6 +142,30 @@ function concurrentCore({ delivery = 3000000 }) {
   return { ...core, open_sessions: sessions.length, sessions };
 }
 
+// Two viewers share a torrent but have different file delivery rates.
+// Send the same swarm sample twice so adding the rates would double it.
+function viewerCore({ hidden, unmatched }) {
+  const snapshot = telemetryCore({ active: true, age: 0 });
+  const [torrent, usenet] = snapshot.sessions;
+  const shared = (title, name, delivery) => ({
+    ...torrent, title, rate_bps: 1500000,
+    activity: { ...torrent.activity, age_ms: 4500, delivery_bps: delivery },
+    plex: { ...torrent.plex, viewer_label: name, torrent_shared: true },
+  });
+  const sessions = [
+    shared(torrent.title, 'Éva_2', 2000000),
+    shared('Winter Atlas S01E03', '界'.repeat(21) + 'A', 1000000),
+    { ...usenet, confirmed: true, activity: { ...usenet.activity, age_ms: 4500 },
+      plex: { ...torrent.plex, viewer_label: 'Guest', torrent_shared: true } },
+    { ...torrent, title: 'Private profile', activity: undefined, rate_bps: null,
+      plex: { ...torrent.plex, viewer_label: marker + '@example.invalid', torrent_shared: true } },
+    { ...usenet, activity: undefined, plex: { ...torrent.plex, viewer_label: marker } },
+  ];
+  if (unmatched) for (const session of sessions) session.plex = undefined;
+  return { ...snapshot, swarm: { ...snapshot.swarm, age_seconds: 45, rate_bps: 1500000 },
+    open_sessions: sessions.length, sessions_visible: !hidden, sessions: hidden ? [] : sessions };
+}
+
 const jobs = [
   { app: 'sonarr', protocol: 'usenet', title: 'Winter Atlas S01E02', stage: 'failed',
     reason: 'rejected', detail: 'archive_header.checksum', outcome: 'unknown', private: marker },
@@ -216,6 +240,7 @@ function source(name, token, lab) {
     if (route === 'bridge' && lab.journal) data = journalSnapshot();
     if (route === 'core' && lab.telemetry) data = telemetryCore(lab.telemetry);
     if (route === 'core' && lab.concurrent) data = concurrentCore(lab.concurrent);
+    if (route === 'core' && lab.viewers) data = viewerCore(lab.viewers);
     res.end(JSON.stringify(failed ? { error: marker } : data));
   });
 }

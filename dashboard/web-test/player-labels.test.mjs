@@ -9,6 +9,75 @@ const core = {
   memory: { used_bytes: 64, active_bytes: 12, budget_bytes: 128, entries: 4 },
 };
 
+const plex = {
+  position_ms: null, duration_ms: null, state: 'playing', decision: 'directplay', client: 'Plex Web',
+  video_codec: 'h264', audio_codec: 'aac', resolution: '1080', viewer_label: 'River_One', torrent_shared: true,
+};
+const activity = {
+  age_ms: 5500, interval_ms: 2000, delivery_bps: 125000, average_bps: 250000,
+  buffer_seconds: null, ram_bytes: null, disk_bytes: null, fetch_bytes: null,
+};
+const matched = { ...session, title: 'Winter Atlas', rate_bps: 500000, plex, activity };
+const sample = { ...core, sessions: [matched], swarm: { age_seconds: 45, rate_bps: 999999 } };
+
+test('only screened viewer labels from visible, confirmed Plex matches reach either view', () => {
+  function check(input, expected) {
+    assert.equal(playback(input).rows[0]?.plex?.viewer_label, expected);
+    assert.deepEqual(snapshot(input).viewers.map(row => row.name), expected ? [expected] : []);
+  }
+  const short = 'fl_' + 'X_-3'.repeat(10) + 'yz';
+  for (const viewer_label of [short, 'L’été (2)', 'River_One', '清水', 'é'.repeat(32)]) {
+    check({ ...sample, sessions: [{ ...matched, plex: { ...plex, viewer_label } }] }, viewer_label);
+  }
+  for (const viewer_label of [short + 'A', 'Room' + short + 'ATV',
+    undefined, null, false, 1, {}, '', ' ', '___', '123', ' River', 'River ',
+    'River\n', 'x'.repeat(24), 'é'.repeat(32) + 'x', 'name@example.invalid', 'user.name', 'TV\u202e',
+    'user/host', 'private_token', 'longpasskey', 'MyPassword', 'API_KEY', 'deadbeef', 'TV_192_0_2_1']) {
+    const input = { ...sample, sessions: [{ ...matched, plex: { ...plex, viewer_label } }] };
+    check(input, undefined);
+    assert.equal(playback(input).rows[0].plex.torrent_shared, undefined);
+    assert.equal(playback(input).rows[0].plex.state, 'playing');
+  }
+  for (const patch of [{ confirmed: false }, { source: 'unknown' }, { plex: undefined },
+    { plex: { ...plex, state: 'invalid' } }, { plex: { ...plex, duration_ms: 0 } }]) {
+    check({ ...sample, sessions: [{ ...matched, ...patch }] }, undefined);
+  }
+  for (const patch of [{ sessions_visible: false }, { open_sessions: 0 },
+    { open_sessions: 65, sessions: Array(65).fill(matched) }]) check({ ...sample, ...patch }, undefined);
+});
+
+test('duplicate Plex names stay separate with whole torrent rates and individual latest FUSE delivery', () => {
+  const input = { ...sample, open_sessions: 3, sessions: [
+    matched, { ...matched, activity: { ...activity, delivery_bps: 0 } }, { ...matched, source: 'usenet' },
+  ] };
+  const rows = snapshot(input).viewers;
+  assert.deepEqual(rows.map(row => [row.name, row.torrent, row.shared, row.delivery]), [
+    ['River_One', 500000, true, 125000], ['River_One', 500000, true, 0], ['River_One', null, false, 125000],
+  ]);
+  assert.deepEqual(playback(input).rows.map(row => row.plex.torrent_shared), [true, true, undefined]);
+  const malformed = { ...sample, sessions: [{ ...matched, title: '/private/path',
+    plex: { ...plex, torrent_shared: 'true' }, activity: { ...activity, interval_ms: 0 } }] };
+  assert.equal(snapshot(malformed).viewers[0].title, 'Hidden title');
+  assert.equal(snapshot(malformed).viewers[0].shared, false);
+  assert.equal(snapshot(malformed).viewers[0].delivery, null);
+});
+
+test('viewer sample ages include request time and expire independently of the Plex label', () => {
+  const fresh = snapshot(sample, 500);
+  assert.equal(fresh.age, 45);
+  assert.equal(fresh.viewers[0].deliveryAge, 6000);
+  assert.equal(fresh.viewers[0].delivery, 125000);
+  assert.equal(playback(sample, 500).rows[0].activityAge, 6000);
+  assert.equal(snapshot(sample, 501).viewers[0].delivery, null);
+  assert.equal(snapshot(sample, 999).viewers[0].torrent, 500000);
+  const slow = { ...sample, sessions: [{ ...matched, activity: { ...activity, age_ms: 0 } }] };
+  const viewer = snapshot(slow, 1000).viewers[0];
+  assert.equal(viewer.torrent, null);
+  assert.equal(viewer.delivery, 125000);
+  assert.equal(viewer.name, 'River_One');
+  assert.equal(playback(slow, 1000).rows[0].rate_bps, null);
+});
+
 test('both views accept only safe player labels on visible, confirmed torrent sessions', () => {
   for (const player_label of ['L’été (2)', 'é'.repeat(32), 'Living room TV']) {
     const data = { ...core, sessions: [{ ...session, player_label }] };
@@ -52,20 +121,23 @@ for (const watch of [watchPlayback, watchNetwork]) {
     const controller = new AbortController();
     t.after(() => controller.abort());
     const unlabeled = { ...session, player_label: undefined };
-    const samples = [Response.json(core), Response.json({ ...core, sessions: [unlabeled] }),
-      Response.json(core), new Response(null, { status: 502 }), Response.json(core)];
+    const samples = [Response.json(sample), Response.json({ ...core, sessions: [unlabeled] }),
+      Response.json(sample), new Response(null, { status: 502 }), Response.json(sample)];
     let latest, calls = 0;
     await watch(controller.signal, data => { latest = data; }, visibility, async () => samples[calls++]);
     const labeled = () => JSON.stringify(latest).includes(session.player_label);
     assert.ok(labeled());
+    assert.ok(JSON.stringify(latest).includes(plex.viewer_label));
     for (const expected of [false, true, false, true]) {
       t.mock.timers.tick(2000);
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(labeled(), expected);
+      assert.equal(JSON.stringify(latest).includes(plex.viewer_label), expected);
     }
     visibility.hidden = true;
     visibility.dispatchEvent(new Event('visibilitychange'));
     assert.equal(labeled(), false);
+    assert.equal(JSON.stringify(latest).includes(plex.viewer_label), false);
     controller.abort();
     t.mock.timers.tick(30000);
     assert.equal(calls, 5);

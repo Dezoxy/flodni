@@ -131,3 +131,63 @@ func TestSessionProjectionPlex(t *testing.T) {
 		checkSessionProjection(t, activitySession, bad+","+activityDTO, activityDTO)
 	}
 }
+
+func TestSessionProjectionPlexViewer(t *testing.T) {
+	plex := withFields(plexDTO, `"player_label":"Study TV"`)
+	const shared = `"torrent_shared":true`
+	const name = `"viewer_label":"L’été_2"`
+	named := withFields(plex, name)
+	both := withFields(named, shared)
+	checkSessionProjection(t, activitySession, both, both)
+	checkSessionProjection(t, activitySession, withFields(plex, shared), plex)
+	checkSessionProjection(t, strings.Replace(activitySession, "torrent", "usenet", 1), both, named)
+	for _, row := range []string{
+		strings.Replace(activitySession, "torrent", "unknown", 1),
+		strings.Replace(activitySession, "true", "false", 1),
+	} {
+		checkSessionProjection(t, row, both, "")
+	}
+	for _, value := range []string{"false", "null", "1", `"true"`} {
+		checkSessionProjection(t, activitySession, withFields(named, `"torrent_shared":`+value), named)
+	}
+	short := "fl_" + strings.Repeat("X_-3", 10) + "yz"
+	for _, value := range []string{
+		`"` + short + `A"`, `"Room` + short + `ATV"`,
+		`null`, `42`, `true`, `{}`, `["name"]`, `""`, `" "`, `" guest"`, `"guest "`, `"guest\n"`,
+		`"name@example.invalid"`, `"host.local"`, `"/private/path"`, `"192_0_2_1"`, `"127.0.0.1"`,
+		`"2001:db8::1"`, `"prefixdeadbeefsuffix"`, `"Bearer_value"`, `"API_key"`, `"paſſword"`, `"tt1234567"`,
+		`"UserToken"`, `"user_tracker"`, `"123"`, `"__"`, `"123456789"`, `"abcdefghijklmnopqrstuvwxyz"`,
+		`"TV [1]"`, `"TV\u202e"`, `"TV\u0000"`, `"TV\ud800"`, `"` + strings.Repeat("é", 32) + `a"`,
+	} {
+		checkSessionProjection(t, activitySession, withFields(plex, `"viewer_label":`+value+","+shared), plex)
+	}
+	for _, label := range []string{short, "Ada", "A (2)", "Árvíz_2", "用户", strings.Repeat("é", 32)} {
+		valid := withFields(plex, `"viewer_label":"`+label+`"`)
+		checkSessionProjection(t, activitySession, valid, valid)
+	}
+	base := strings.Replace(coreJSON, `"open_sessions":0`, `"open_sessions":1`, 1)
+	body := withFields(base, `"sessions_visible":true,"sessions":[`+withFields(activitySession, both)+"]")
+	got, ok := project([]byte(body), false, []string{"été_2"})
+	if !ok || bytes.Contains(got, []byte("viewer_label")) || bytes.Contains(got, []byte("torrent_shared")) ||
+		!bytes.Contains(got, []byte("Study TV")) {
+		t.Fatal("configured secret must remove only the viewer and sharing flag")
+	}
+}
+
+func TestSessionProjectionViewerBudget(t *testing.T) {
+	base := strings.Replace(coreJSON, `"open_sessions":0`, `"open_sessions":64`, 1)
+	size := func(plex string) int {
+		t.Helper()
+		row := withFields(activitySession, plex)
+		body := withFields(base, `"sessions_visible":true,"sessions":[`+strings.Repeat(row+",", 63)+row+"]")
+		got, ok := project([]byte(body), false, nil)
+		if !ok || len(body) > maxSourceBody {
+			t.Fatal("invalid 64-session fixture")
+		}
+		return len(got)
+	}
+	full := withFields(plexDTO, `"viewer_label":"`+strings.Repeat("é", 32)+`","torrent_shared":true`)
+	if growth := size(full) - size(plexDTO); growth != 64*104 {
+		t.Fatalf("viewer metadata added %d bytes across 64 sessions", growth)
+	}
+}

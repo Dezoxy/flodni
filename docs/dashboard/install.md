@@ -214,6 +214,11 @@ tab open. Player names still require the label setting. Remove the
 polling variable to disable it. Restart Core after changing either
 setting. Dashboard needs no Plex credentials.
 
+To show [Plex viewers](playback-api.md#optional-plex-viewers) on Live
+network and Playback, also set `FLODNI_DASHBOARD_PLEX_VIEWERS=1` on
+Core and restart. Leave it off unless every Core reader and Dashboard
+viewer may see account or profile names alongside viewing activity.
+
 ```sh
 export DASHBOARD_CORE_URL=http://flodni:9080
 export DASHBOARD_CORE_TOKEN_PATH=/etc/flodni-dashboard/core-token

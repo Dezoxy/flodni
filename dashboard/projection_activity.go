@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"regexp"
+	"strings"
 )
 
 // Each group is optional. A missing or malformed group leaves the session
@@ -21,7 +23,7 @@ func projectActivity(row fields, session output, secrets []string) {
 	// Core matches unique opens before stripping paths and identifiers.
 	if row["plex"] != nil && session["confirmed"] == true &&
 		(session["source"] == "torrent" || session["source"] == "usenet") {
-		if plex := plexProjection(object(row["plex"]), secrets); plex != nil {
+		if plex := plexProjection(object(row["plex"]), session["source"] == "torrent", secrets); plex != nil {
 			session["plex"] = plex
 		}
 	}
@@ -76,7 +78,7 @@ func stallProjection(raw json.RawMessage) []output {
 
 // Match Core's dashboard_plex_projection.go. Only the explicit "unknown"
 // fallback can stand in for a value outside the supported choices.
-func plexProjection(in fields, secrets []string) output {
+func plexProjection(in fields, torrent bool, secrets []string) output {
 	out := output{}
 	choice := func(key string, allowed ...string) bool {
 		value, ok := read[string](in[key])
@@ -103,5 +105,29 @@ func plexProjection(in fields, secrets []string) output {
 	if label, ok := read[string](in["player_label"]); ok && displayable(label, 64, secrets) && !privateSession.MatchString(label) {
 		out["player_label"] = label
 	}
+	if label, ok := read[string](in["viewer_label"]); ok && safeViewerLabel(label, secrets) {
+		out["viewer_label"] = label
+		if shared, ok := read[bool](in["torrent_shared"]); torrent && ok && shared {
+			out["torrent_shared"] = true
+		}
+	}
 	return out
+}
+
+var viewerCredential = regexp.MustCompile(`fl_[a-zA-Z0-9_-]{43}`)
+var privateViewer = regexp.MustCompile(`(?i)secret|token|password|passkey|bearer|api[ -]*key|^[^\pL]+$`)
+
+func safeViewerLabel(label string, secrets []string) bool {
+	if len(label) > 64 || strings.TrimSpace(label) != label || viewerCredential.MatchString(label) {
+		return false
+	}
+	// Screen the original for credentials before treating underscores as
+	// separators in the same private-text checks Core applies to names.
+	for _, secret := range secrets {
+		if strings.Contains(label, secret) {
+			return false
+		}
+	}
+	text := strings.ReplaceAll(label, "_", " ")
+	return displayable(text, 64, nil) && !privateSession.MatchString(text) && !privateViewer.MatchString(text)
 }

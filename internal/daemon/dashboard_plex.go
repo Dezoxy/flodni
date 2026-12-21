@@ -34,16 +34,18 @@ type dashboardPlexOpen struct {
 }
 
 type dashboardPlexPlayback struct {
-	title       string
-	PositionMS  *int64 `json:"position_ms"`
-	DurationMS  *int64 `json:"duration_ms"`
-	State       string `json:"state"`
-	PlayerLabel string `json:"player_label,omitempty"`
-	Client      string `json:"client"`
-	Decision    string `json:"decision"`
-	VideoCodec  string `json:"video_codec"`
-	AudioCodec  string `json:"audio_codec"`
-	Resolution  string `json:"resolution"`
+	title         string
+	PositionMS    *int64 `json:"position_ms"`
+	DurationMS    *int64 `json:"duration_ms"`
+	State         string `json:"state"`
+	PlayerLabel   string `json:"player_label,omitempty"`
+	ViewerLabel   string `json:"viewer_label,omitempty"`
+	TorrentShared bool   `json:"torrent_shared,omitempty"`
+	Client        string `json:"client"`
+	Decision      string `json:"decision"`
+	VideoCodec    string `json:"video_codec"`
+	AudioCodec    string `json:"audio_codec"`
+	Resolution    string `json:"resolution"`
 }
 
 type dashboardPlexSample struct {
@@ -69,6 +71,10 @@ func newDashboardPlexPoller(open func() []dashboardPlexOpen) *dashboardPlexPolle
 
 func dashboardPlexEnabled() bool {
 	return os.Getenv("FLODNI_DASHBOARD_PLEX_SESSIONS") == "1"
+}
+
+func dashboardPlexViewersEnabled() bool {
+	return dashboardPlexEnabled() && os.Getenv("FLODNI_DASHBOARD_PLEX_VIEWERS") == "1"
 }
 
 // run has a single background caller. A summary request can only read a
@@ -105,6 +111,9 @@ func (p *dashboardPlexPoller) snapshotAt(now time.Time) map[dashboardPlexOpen]da
 		if playback, ok := sample.rows[reader]; ok {
 			if !playerLabelsEnabled() {
 				playback.PlayerLabel = ""
+			}
+			if !dashboardPlexViewersEnabled() {
+				playback.ViewerLabel = ""
 			}
 			rows[reader] = playback
 		}
@@ -333,7 +342,7 @@ func dashboardPlexUniqueKeys(dec *json.Decoder, depth int) bool {
 func dashboardPlexKey(key string) string {
 	for _, field := range [...]string{
 		"MediaContainer", "size", "totalSize", "offset", "Metadata",
-		"viewOffset", "duration", "Player", "state", "product", "title", "ratingKey", "id",
+		"viewOffset", "duration", "Player", "User", "state", "product", "title", "ratingKey", "id",
 		"Media", "videoCodec", "audioCodec", "videoResolution", "Part", "file", "decision",
 		"TranscodeSession", "videoDecision", "audioDecision",
 	} {
