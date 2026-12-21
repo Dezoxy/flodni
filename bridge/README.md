@@ -120,7 +120,7 @@ example file or request log.
 | `LINK_ROOT`, `CLOUD_ROOT` | `/media/cloud-downloads` and `/cloud/virtual`. Set the same values in the importer's environment if you override them. |
 | `BRIDGE_PUBLIC_TRACKERS` | Empty. Optional newline-separated public UDP tracker URLs. |
 | `BRIDGE_CLIENT_HISTORY` | `0` by default. Set to `1` for [client history checks](#client-history-checks). Other values prevent server startup. |
-| `BRIDGE_TORRENT_READINESS` | `0` by default. Use `observe` for [mapping checks](#torrent-mapping-observations) or `mounted` for [Core header checks](#mounted-torrent-observations). Other values prevent server startup. |
+| `BRIDGE_TORRENT_READINESS` | `0` by default. Use `observe` for [mapping checks](#torrent-mapping-observations), `mounted` for [Core header checks](#mounted-torrent-observations) or `enforce` to [gate completion](#torrent-readiness-enforcement). Other values prevent server startup. |
 | `FLODNI_USENET_ENABLED` | Set to `1` to enable SAB file uploads. |
 | `FLODNI_USENET_CONNECTIONS` | When enabled, match the reader's connection count. |
 | `FLODNI_USENET_CATALOG_QUOTA_BYTES` | When enabled, match the reader's catalog limit in bytes. |
@@ -160,7 +160,8 @@ GoStorm or Flodni. A re-grab of the same hash waits for the previous
 worker to release it.
 
 Bridge accepts all new jobs in a request together or none of them.
-An accepted add still returns `Ok.` and pending jobs report `metaDL`.
+An accepted add returns `Ok.`. Pending jobs report `metaDL` by default
+and `checkingDL` with enforcement enabled.
 
 | Response from `POST /api/v2/torrents/add` | Action |
 |---|---|
@@ -213,8 +214,8 @@ link has an alias.
   Bridge has no evidence that the files open or contain readable bytes.
 - `inconclusive_*` means Bridge could not validate the mapping. This
   includes unsupported layouts, responses over 128 files and packs
-  containing specials outside the requested season. These limits
-  apply only to observation.
+  containing specials outside the requested season. Enforcement holds
+  jobs whose mapping fails the same checks.
 
 For packs, Bridge checks only the files Core returned. It cannot detect
 an omitted episode from a season request alone or independently verify
@@ -224,9 +225,9 @@ The `observe` setting adds no requests. Bridge opens no media in any
 mode. Both observation modes run after publication. A staged job still
 reports `stoppedUP` with progress 1 even when a file is unreadable.
 Neither mode protects a previous stub, confirms an import or predicts
-playback. There is no enforcement or readiness retry. To disable
-observations, unset the variable and restart after draining filings.
-The journal format is unchanged. An interrupted `metaDL` job still
+playback. Both observation modes leave the journal format unchanged
+and skip retries. To disable observations, unset the variable and
+restart after draining filings. An interrupted `metaDL` job still
 becomes an error on restart.
 
 #### Mounted torrent observations
@@ -256,8 +257,65 @@ Removing a job discards remaining checks and late results, including
 after a new grab of the same hash. In-flight requests can still finish
 on Core. Pending observations are lost on restart.
 
-Before switching to an earlier Bridge, unset `BRIDGE_TORRENT_READINESS`
-or set it to `0`. Earlier builds can reject `mounted` at startup.
+#### Torrent readiness enforcement
+
+Set `BRIDGE_TORRENT_READINESS=enforce` only with the same Core setting
+and scoped token required for mounted observations. Verify that importers
+see the same virtual tree as Core. Enforcement requires `LINK_ROOT` and
+`CLOUD_ROOT` to be absolute paths below the filesystem root with no
+`.` or `..` components. Bridge checks the configured strings at startup
+without opening media. Bridge checks new torrent grabs before
+creating staging links or reporting completion. Existing staged rows and
+Usenet jobs keep their previous behavior.
+
+- A job starts in `checkingDL` (queued) at zero progress. The size is zero
+  until the selected files are known. Bridge then reports their total size.
+  Until publication, the file list and both paths are empty and the job has
+  no completion time. Eight queued or checking jobs fill the readiness
+  limit. A new job then gets HTTP 503 even if a filing worker is free.
+- Bridge saves the validated selection, aliases and retry schedule in
+  `torrents.json`. The two mounted workers sample one physical file per
+  turn. A combined episode keeps its staging alias and needs one sample.
+  A successful pass must cover every selected file within two minutes
+  and finish before the job expires. Only then can Bridge publish links
+  and report `stoppedUP` at full progress.
+- A busy or unavailable reader, timeout or mismatch ends that pass.
+  Bridge records each attempt before making requests. Up to nine passes
+  can start over 30 minutes from receipt of the mapping. Delays start at
+  15 seconds and grow to eight minutes, with a shorter final delay. Each
+  retry starts from the first file. Restarting resumes the saved schedule
+  without reusing samples or repeating the add.
+- On expiry, Bridge reports `stoppedDL` (paused) for manual review.
+  An uncertain add, duplicate JSON field in the add response, missing or
+  invalid mapping or restart before the mapping was saved goes directly
+  on hold. Holds retain the known size and free readiness capacity.
+  The status page shows **On hold**.
+  Dashboard shows `in_progress` while checking and `unknown` on hold.
+  Its current schema reserves `on_hold` for Usenet.
+
+Bridge checks the job identity and deadlines again immediately before
+replacing the journal, then logs `Torrent readiness verified` only after
+commit. Normal restarts recover the saved state. Atomic file replacement
+alone cannot guarantee recovery after sudden power loss. Killing Bridge
+between link creation and commit can leave unreferenced staging links
+without reporting completion. Use `--check-staging` to detect them.
+
+Inspect Core, the virtual mount and the library before retrying. Core can
+already have replaced a TV stub during filing. A sampled header cannot
+guarantee later playback or confirm import. Bridge takes no automatic
+removal, blocklist, search or replacement action for readiness failures.
+The existing configured public seeder rejection still reports an error.
+A repeat submission of a held hash keeps its hold. After resolving the
+cause, manually remove the queue item in the app without blocklisting,
+deleting media or requesting a replacement search, then explicitly grab
+the release again if needed.
+
+**Rollback.** Unset `BRIDGE_TORRENT_READINESS` or set it to `0` **before**
+switching to any earlier Bridge binary. Older versions can reject even
+`mounted` at startup. Restarting this version without enforcement converts
+pending checks to manual holds. Earlier versions leave `checkingDL` and
+`stoppedDL` rows incomplete and cannot resume checks. They may synthesize
+paths from titles, but there are no staged links for those pending rows.
 
 #### Radarr movie title warnings
 
@@ -454,8 +512,8 @@ counter failures and the combined response limit with synthetic data.
   Verify client connections, history and existing library links. If a
   rollback needs a snapshot, reconcile jobs added since that snapshot
   before restoring. Never run two writers against the same journals.
-- Unlike a paused NZB, an interrupted torrent job reports an error on
-  restart. Check the library before retrying a submission. A previous
+- An interrupted legacy `metaDL` job reports an error on restart.
+  Check the library before retrying a submission. A previous
   admission may have completed even if the bridge lost its response.
 
 ### Daily Bridge counts
@@ -483,7 +541,7 @@ observations. The file contains no job identifiers, names or error text.
   or journal errors. SAB can refuse an upload before validating its
   contents. `busy_uploads` and `oversized_uploads` count those separately
   from valid posts.
-- `staged`, `failed`, `rejected`, `held` and `interrupted` count saved
+- `staged`, `failed`, `rejected`, Usenet `held` and `interrupted` count saved
   transitions, including interruptions recovered at restart. If a failure
   or hold first reaches disk in a later save, it counts once on the day
   of that save. Rows removed or replaced before that save do not count.

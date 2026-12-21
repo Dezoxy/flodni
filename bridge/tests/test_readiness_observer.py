@@ -72,7 +72,7 @@ class ReadinessObserverChecks(LocalBridgeTest):
             self.assertEqual(store.get(self.key)["state"], "stoppedUP")
 
     def test_invalid_mode_aborts_before_recovery_but_does_not_break_cli(self):
-        for value in ("", "1", "enforce", "observe "):
+        for value in ("", "1", "enforce ", "observe "):
             bridge = self.configured(value)
             with self.assertRaisesRegex(
                 SystemExit, "^Invalid BRIDGE_TORRENT_READINESS setting$"
