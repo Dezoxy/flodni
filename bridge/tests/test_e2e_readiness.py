@@ -1,14 +1,186 @@
-"""Synthetic Core startup failures must never expose Docker output."""
+"""Synthetic Core startup and staged torrent checks without Docker."""
 
 import contextlib
 import io
+import json
 import subprocess
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from bridge.e2e import run
+
+
+class StagedTorrentChecks(unittest.TestCase):
+    key = "12345678" + "0" * 24 + "abcdef01"
+    release = "Flodni.E2E.2026.1080p.WEB-DL"
+    folder = f"{run.STAGE}/{run.MOVIE}/{release}." + "a" * 32
+    name = "Flodni_E2E_2026_1080p_abcdef01.mkv"
+    source = f"{folder}/{name}"
+    target = f"{run.MOUNT}/movies/{name}\n".encode()
+    marker = f"[GoProxy] 2026/01/01 00:00:00 === RELEASE VIRTUAL === path=/mnt/flodni-real/movies/{name}\n".encode()
+    header = b"x" * 4096
+
+    def setUp(self):
+        self.stack = run.Stack(SimpleNamespace(seeder="synthetic"), Path("."))
+        self.job = {
+            "hash": self.key,
+            "category": run.MOVIE,
+            "name": self.release,
+            "content_path": self.folder,
+            "size": 32768,
+            "total_size": 32768,
+            "state": "stoppedUP",
+            "progress": 1,
+        }
+        self.file = {"index": 0, "name": self.name, "size": 32768, "progress": 1}
+        self.qb = self.enterContext(
+            patch.object(self.stack, "qb", return_value=json.dumps([self.file]))
+        )
+        self.execute = self.enterContext(patch.object(self.stack, "execute"))
+        self.execute.side_effect = [
+            self.target,
+            b"32768\n",
+            self.header,
+            self.header,
+            self.header,
+            b"1\n",
+        ]
+        self.enterContext(
+            patch.object(
+                self.stack, "torrent_reference", return_value=("/reference", 32768)
+            )
+        )
+        self.logs = self.enterContext(
+            patch.object(run, "docker", side_effect=[b"", self.marker, self.marker * 2])
+        )
+
+    def test_seeder_hash_must_match_captured_hash_in_full(self):
+        with (
+            patch.object(self.stack, "start"),
+            patch.object(self.stack, "volume"),
+            patch.object(run, "wait_for"),
+        ):
+            self.execute.side_effect = [self.key.encode(), self.key.encode()]
+            self.assertEqual(self.stack.seed_torrent(), self.key)
+            self.execute.assert_any_call("seeder", "cat", "/e2e/hash")
+            for other in (b"f" * 32 + b"abcdef01", b"private"):
+                self.execute.side_effect = [self.key.encode(), other]
+                with self.assertRaises(RuntimeError):
+                    self.stack.seed_torrent()
+
+    def test_two_header_opens_before_import_match_seeder_and_release(self):
+        output = io.StringIO()
+        self.logs.side_effect = [b"", b"private-canary", self.marker, self.marker * 2]
+        with contextlib.redirect_stdout(output), patch.object(run.time, "sleep"):
+            self.assertEqual(
+                self.stack.observe_staged_torrent(self.job, self.key), self.source
+            )
+        self.assertEqual(
+            output.getvalue(),
+            "PASS staged torrent header, reopen and FUSE handle releases\n",
+        )
+        self.qb.assert_called_once_with("files", query={"hash": self.key})
+        mounted = call(
+            "flodni",
+            "timeout",
+            "40",
+            "dd",
+            f"if={self.source}",
+            "bs=4096",
+            "skip=0",
+            "count=1",
+            "status=none",
+            timeout=50,
+        )
+        self.assertEqual(self.execute.call_args_list[3:5], [mounted, mounted])
+        self.assertEqual(
+            self.execute.call_args_list[2],
+            call(
+                "seeder",
+                "timeout",
+                "40",
+                "dd",
+                "if=/reference",
+                "bs=4096",
+                "skip=0",
+                "count=1",
+                "status=none",
+                timeout=50,
+            ),
+        )
+        self.assertEqual(
+            self.execute.call_args_list[-1],
+            call("fixtures", "cat", "/tmp/fixture-canary"),
+        )
+
+    def test_wrong_job_or_file_never_touches_staging(self):
+        for update in (
+            {"hash": "f" * 32 + self.key[-8:]},
+            {"content_path": self.folder + "/.."},
+            {"category": "sonarr-cloud"},
+            {"size": 1},
+        ):
+            with self.subTest(update=update), self.assertRaises(RuntimeError):
+                self.stack.observe_staged_torrent(self.job | update, self.key)
+        for update in ({"size": 1}, {"name": "../file.mkv"}, {"index": 1}):
+            self.qb.return_value = json.dumps([self.file | update])
+            with self.subTest(update=update), self.assertRaises(RuntimeError):
+                self.stack.observe_staged_torrent(self.job, self.key)
+        self.execute.assert_not_called()
+
+    def test_wrong_link_inside_mount_never_followed(self):
+        for original, wrong in (
+            (b"movies/", b"tv/"),
+            (b"2026", b"2025"),
+            (b"1080p", b"2160p"),
+            (b"abcdef01", b"12345678"),
+        ):
+            self.execute.reset_mock()
+            self.execute.side_effect = [self.target.replace(original, wrong)]
+            with self.subTest(original=original), self.assertRaises(RuntimeError):
+                self.stack.observe_staged_torrent(self.job, self.key)
+            self.execute.assert_called_once_with("flodni", "readlink", self.source)
+
+    def test_mounted_size_first_header_and_reopen_must_all_match(self):
+        for results in (
+            [b"8"],
+            [b"32768", self.header, b""],
+            [b"32768", self.header, b"y" * 4096],
+            [b"32768", self.header, self.header, b"x" * 4095],
+        ):
+            self.execute.side_effect = [self.target, *results]
+            self.logs.side_effect = [b"", self.marker, self.marker * 2]
+            with self.assertRaises(RuntimeError):
+                self.stack.observe_staged_torrent(self.job, self.key)
+
+    def test_stale_release_or_unrelated_log_cannot_confirm_new_handle(self):
+        self.logs.side_effect = [self.marker]
+        with self.assertRaises(RuntimeError):
+            self.stack.observe_staged_torrent(self.job, self.key)
+        self.logs.side_effect = [
+            b"",
+            b"private-canary\n" + self.marker.replace(b"abcdef01", b"12345678"),
+        ]
+        self.execute.side_effect = [self.target, b"32768", self.header, self.header]
+        with (
+            patch.object(run.time, "monotonic", side_effect=[0, 0, 100]),
+            patch.object(run.time, "sleep"),
+            self.assertRaisesRegex(
+                RuntimeError, "^Timed out waiting for torrent handle release$"
+            ),
+        ):
+            self.stack.observe_staged_torrent(self.job, self.key)
+
+    def test_log_timeout_never_exposes_docker_output(self):
+        self.logs.side_effect = subprocess.TimeoutExpired(
+            "private", 5, output=b"private"
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "^Torrent release evidence unavailable$"
+        ):
+            self.stack.observe_staged_torrent(self.job, self.key)
 
 
 class CoreReadinessChecks(unittest.TestCase):
