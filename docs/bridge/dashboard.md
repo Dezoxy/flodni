@@ -4,32 +4,36 @@
 
 The separate [Flodni Dashboard](../../dashboard/README.md) service can read
 a Bridge snapshot. Both the service and the connection are optional.
-See the [release pairing](compatibility.md#versions-and-compatibility). The
-built-in status page still shows aggregate counts only.
+See [compatibility](compatibility.md) and the
+[status page migration guide](status.md).
 
 **Dashboard viewers can see release titles.** Give Dashboard its own
-viewer password and private HTTPS origin. Keep the Bridge status listener
-private to Dashboard and the status page proxy. Continue forwarding only
-`GET /` through that proxy. Keep the raw Bridge response and bearer token
-out of browsers and logs.
+viewer password and private HTTPS origin. Restrict the Bridge listener
+to Dashboard. Keep the port unpublished and the raw Bridge response
+and bearer token out of browsers and logs.
 
-1. Configure the [status listener](status.md#read-only-status-page), including
-   its viewer password. Mount a separate random token at
-   `KEY_DIR/bridge-dashboard-token`. Use 32 to 4096 printable ASCII
-   characters without spaces, optionally followed by a single LF.
-2. Set `BRIDGE_DASHBOARD_API=1`. Bridge checks the token against the
-   viewer credentials, download password, SAB key, mounted application
-   keys and Flodni token at startup. An invalid setting, missing listener,
-   missing token or reused credential stops startup. Leave the setting
-   unset or set it to `0` to disable the route.
-3. In Dashboard, set `DASHBOARD_BRIDGE_URL` to the private Bridge status
-   origin, including the port. Point `DASHBOARD_BRIDGE_TOKEN_FILE` at a
-   read-only mount of the token. Leave both unset to omit Bridge.
+1. Mount a dedicated random token at `KEY_DIR/bridge-dashboard-token`.
+   Use 32 to 4096 printable ASCII characters without spaces, optionally
+   followed by a single LF. Bridge rejects a token matching the download
+   password, SAB key, mounted application keys or Flodni token.
+2. Set `BRIDGE_DASHBOARD_API=1` and `BRIDGE_UI_PORT` to a separate port,
+   for example `8081`. The default `BRIDGE_UI_BIND=127.0.0.1` works only
+   within the same network namespace. For a separate container, use
+   Bridge's private IPv4 address on the shared network. Use `0.0.0.0`
+   only when every interface is isolated from untrusted clients.
+   Invalid settings, a missing token or a bind failure stop startup.
+3. In [Dashboard](../dashboard/install.md#optional-bridge), set
+   `DASHBOARD_BRIDGE_URL` to the private API origin, including the port.
+   Point `DASHBOARD_BRIDGE_TOKEN_FILE` at a read-only mount of the token.
+   Leave both unset to omit Bridge.
 4. Dashboard sends `GET /api/dashboard/v1` with exactly one
-   `Authorization: Bearer <token>` header and no query. The endpoint
-   rejects requests with `Origin` or `Sec-Fetch-Site`. The viewer login
-   grants access only to the aggregate page. The dashboard token grants
-   access only to this snapshot.
+   `Authorization: Bearer <token>` header and no query. Bridge rejects
+   requests with `Origin` or `Sec-Fetch-Site`. The listener provides no
+   HTML page or HTTP Basic login.
+
+When `BRIDGE_DASHBOARD_API` is unset or `0`, Bridge ignores the two
+`BRIDGE_UI_*` settings, skips the dashboard token and opens no Dashboard
+listener. The download API remains independent.
 
 A successful JSON response contains the Bridge build `version`,
 `total_jobs` across the two journals, a boolean `truncated` and a `jobs`
@@ -54,9 +58,9 @@ evidence. Staging alone cannot confirm a library import.
 
 The endpoint samples each journal separately in memory. Reads add no
 counts, write no state and contact no upstream service. All responses
-use `Cache-Control: no-store`. A busy journal returns HTTP 503. Disabled
-or unknown targets return 404, missing or invalid credentials return 401,
-browser headers return 403 and unsupported methods return 405.
+use `Cache-Control: no-store`. A busy journal returns HTTP 503. Unknown
+targets, including `GET /`, return 404. Missing or invalid credentials
+return 401, browser headers return 403 and unsupported methods return 405.
 [Loopback tests](../../bridge/tests/test_dashboard_api.py) use synthetic jobs.
 
 ## Current journal status

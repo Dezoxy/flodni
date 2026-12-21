@@ -21,7 +21,7 @@ from test_client_history import (
     staged_nzb,
     staged_torrent,
 )
-from test_status_page import free_port
+from test_dashboard_api import free_port
 
 
 class HistoryWiringChecks(LocalBridgeTest):
@@ -106,7 +106,8 @@ class HistoryWiringChecks(LocalBridgeTest):
         b = self.bridge
         os.environ["BRIDGE_CLIENT_HISTORY"] = "1"
         os.environ["BRIDGE_UI_PORT"] = str(free_port())
-        (self.root / "bridge-ui-password").write_text("synthetic-viewer")
+        os.environ["BRIDGE_DASHBOARD_API"] = "1"
+        (self.root / "bridge-dashboard-token").write_text("T" * 32)
 
         # A failed status bind must not start a history worker or claim readiness.
         with (

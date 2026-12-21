@@ -39,7 +39,7 @@ links to Core's virtual files. Start with [setup](bridge/setup.md) or
 |---|---|
 | Configure Bridge | [Secrets and environment](bridge/configuration.md), [privacy and admission](bridge/admission.md) |
 | Check a release | [Episode matching and movie title warnings](bridge/matching.md), [torrent readiness](bridge/readiness.md) |
-| Monitor jobs | [Read-only status page](bridge/status.md), [counts and client history](bridge/history.md), [Dashboard API](bridge/dashboard.md) |
+| Monitor jobs | [Move Bridge status to Dashboard](bridge/status.md), [counts and client history](bridge/history.md), [Dashboard API](bridge/dashboard.md) |
 | Operate Bridge | [Check staging](bridge/staging.md), [operations and recovery](bridge/operations.md) |
 | Test and upgrade | [Test suites](../bridge/TESTING.md), [compatibility and releases](bridge/compatibility.md) |
 

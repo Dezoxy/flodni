@@ -15,11 +15,11 @@ Core's FUSE mount. Existing library links keep working while Bridge is offline.
 [Troubleshooting](../docs/bridge/troubleshooting.md) ·
 [All documentation](../docs/README.md)
 
-![Bridge status page showing job counts and import outcomes with sample data](../docs/screenshots/bridge-status.png)
-
-The optional [status page](../docs/bridge/status.md) groups jobs without
-showing titles. **Staged** means links are ready. Check **Library import**
-for the outcome in Sonarr or Radarr when client history checks are enabled.
+Open [Dashboard Imports](../docs/dashboard/imports.md) for current jobs and
+[Import trends](../docs/dashboard/trends.md) for 30 UTC days of counts.
+**Staged** means links are ready. Client history checks can confirm
+imports. [Migrate from the former Bridge page](../docs/bridge/status.md)
+before upgrading. Dashboard viewers can see release titles.
 
 ## Quick start
 
@@ -57,7 +57,7 @@ Core samples every selected video's header. These checks are off by default.
 | Set up the clients | <a name="connect-the-services"></a><a name="example-container"></a>[Shared paths and Docker](../docs/bridge/setup.md), <a name="secret-files"></a><a name="environment"></a>[secrets and environment](../docs/bridge/configuration.md) |
 | Review an import | <a name="privacy-and-admission"></a>[Privacy and admission](../docs/bridge/admission.md), <a name="radarr-movie-title-warnings"></a>[episode matching and title warnings](../docs/bridge/matching.md) |
 | Check files before completion | <a name="enabling-torrent-readiness"></a><a name="torrent-mapping-observations"></a><a name="mounted-torrent-observations"></a><a name="torrent-readiness-enforcement"></a>[Torrent readiness, enforcement and rollback](../docs/bridge/readiness.md) |
-| Monitor jobs | <a name="read-only-status-page"></a>[Read-only status page](../docs/bridge/status.md), <a name="daily-bridge-counts"></a><a name="client-history-checks"></a>[counts and client history](../docs/bridge/history.md) |
+| Monitor jobs | <a name="read-only-status-page"></a>[Move Bridge status to Dashboard](../docs/bridge/status.md), <a name="daily-bridge-counts"></a><a name="client-history-checks"></a>[counts and client history](../docs/bridge/history.md) |
 | Connect [Dashboard](../dashboard/README.md) | <a name="dashboard-api"></a><a name="dashboard-history"></a>[Private API and history](../docs/bridge/dashboard.md). Dashboard viewers can see release titles. |
 | Diagnose an issue | [Troubleshooting](../docs/bridge/troubleshooting.md), <a name="check-staging"></a>[staging checks](../docs/bridge/staging.md), <a name="operate-and-recover"></a>[operations and recovery](../docs/bridge/operations.md) |
 | Plan an upgrade | <a name="versions-and-compatibility"></a>[Compatibility matrix and releases](../docs/bridge/compatibility.md) |

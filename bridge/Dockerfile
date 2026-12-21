@@ -13,7 +13,7 @@ LABEL org.opencontainers.image.title="Flodni Bridge" \
 
 WORKDIR /app
 COPY --from=layout /layout/ /
-COPY --chmod=0444 flodni_bridge.py status.html VERSION ./
+COPY --chmod=0444 flodni_bridge.py VERSION ./
 COPY --chmod=0555 cloud-import /usr/local/bin/cloud-import
 
 USER 65534:65534

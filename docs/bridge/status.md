@@ -1,49 +1,71 @@
-# Read-only status page
+# Move Bridge status to Dashboard
 
 [Bridge](../../bridge/README.md) · [Documentation](../README.md)
 
-The optional page groups current jobs by application, protocol, stage
-and import outcome. Paused Usenet jobs show a fixed hold reason when
-available. **Staged** means Bridge prepared links. **Library import**
-shows the latest cached [client history check](history.md#client-history-checks)
-for that exact staged job. Without a result, when it expires after five
-minutes or while checks are off, import stays **Unknown**. **Unavailable**
-means the worker could not obtain usable history.
+<a name="read-only-status-page"></a>
 
-The **Client history totals** section covers today and the previous 29 UTC
-days across both applications. Each final check adds one job outcome.
-Matching history rows count separately, so a season pack can contribute
-one imported job and several episode imports. Disabling checks preserves
-previous totals. A busy or degraded counter store makes the totals
-unavailable while the current job table remains usable.
+**Breaking change in source.** Bridge no longer serves an HTML page or
+accepts HTTP Basic credentials on its optional listener. Use
+[Flodni Dashboard](../../dashboard/README.md) for browser access. Sonarr
+and Radarr keep their existing download clients, ports and credentials.
 
-**Refresh** reads in-memory snapshots only. It samples each journal
-separately, makes no requests to Sonarr, Radarr or Flodni and adds no
-counts. The page shows neither job names nor identifiers. Removed jobs
-leave the current table before their final checks finish.
+**Check viewer access before connecting Bridge.** The former page showed
+counts only. Every Dashboard viewer can see release titles through
+`GET /api/bridge`, even when looking only at totals. If those viewers
+should not see titles, leave Bridge disconnected and use the local
+[daily counts](history.md#daily-bridge-counts) for historical totals.
 
-1. Mount a dedicated password at `KEY_DIR/bridge-ui-password`. Use a
-   unique random value. Bridge refuses an empty password, the download
-   password or the active SAB key. Leave `BRIDGE_UI_PORT` unset to keep
-   the page disabled when the dashboard API is off. No template or
-   additional secret is then required.
-2. Set `BRIDGE_UI_PORT` to a separate port, for example `8081`. The
-   default loopback bind suits a proxy in the same network namespace.
-   For a separate proxy container, bind explicitly to Bridge's private
-   address on the proxy network. Use `BRIDGE_UI_BIND=0.0.0.0` only if all
-   container interfaces are isolated from untrusted clients. Do not
-   publish the port. Restrict access to the trusted proxy.
-3. Serve a dedicated HTTPS origin through that proxy. Forward only
-   `GET /` without a query and pass the `Authorization` header unchanged
-   to the status port. Keep the download API on its private listener.
-   Disable proxy caching and credential logging. Configure request time
-   limits and login rate limits there. HTTP Basic credentials travel in
-   cleartext between proxy and Bridge, so keep that hop private.
-4. Sign in as `viewer` with the dedicated password. The page sets no
-   cookie and offers no management actions. Browsers can remember Basic
-   credentials. Close the private browser session after use.
+## Find the same information
 
-An invalid enabled configuration or a failed status bind stops startup.
-The page handles one request at a time with a five-second socket timeout.
-If either journal lock is busy, the page can return HTTP 503. Refresh
-later. The download API continues serving on its own listener.
+- Open [Imports](../dashboard/imports.md) at `/#imports`. **All Bridge
+  jobs** shows the UTC sample time, Usenet state and client history
+  setting. Expand **Job breakdown** for groups by application, protocol,
+  stage, hold reason and import outcome. The totals cover both journals.
+  Search and filters cover only the loaded titles (up to 200). Use
+  **Refresh view** to request a new snapshot.
+- **Staged** means Bridge prepared links. Use optional
+  [client history checks](history.md#client-history-checks) to confirm
+  import. Cached results expire after five minutes.
+- Open [Import trends](../dashboard/trends.md) at `/#trends` and choose
+  **30 days** for today and the previous 29 UTC dates. **Jobs** shows
+  final client outcomes and **Rows** counts matching history entries.
+  One season pack can contribute one job and several episode imports.
+
+## Migrate
+
+1. Choose compatible builds by capability. Dashboard must support the
+   full job breakdown and Import trends. Bridge must supply
+   [journal status](dashboard.md#current-journal-status) and
+   [history](dashboard.md#dashboard-history). Older builds can display
+   a title list without the full breakdown. Verify the release notes
+   and image digests for both services. Keep the previous digests and
+   configuration for rollback.
+2. [Install Dashboard](../dashboard/install.md) behind its own private
+   HTTPS origin with a unique viewer password. Remove any public routes
+   and proxy rules to the old Bridge page. Keep both Bridge ports private.
+   Never forward browser requests to the Bridge API listener.
+3. Follow the [Bridge upgrade precautions](operations.md). Deploy the
+   API-only Bridge build without the `KEY_DIR/bridge-ui-password` mount.
+   Enable the [private API](dashboard.md) with `BRIDGE_DASHBOARD_API=1`,
+   a separate `BRIDGE_UI_PORT`, a suitable `BRIDGE_UI_BIND` and a dedicated
+   `KEY_DIR/bridge-dashboard-token`. Keep the old password separate for
+   rollback. Never reuse it as a bearer token.
+4. [Connect Dashboard](../dashboard/install.md#optional-bridge) to that
+   private listener. Restart Dashboard and check Bridge in **Service
+   health**. Verify the total and hold reasons in **Imports** and the
+   30-day window in **Import trends**. A missing or degraded history
+   snapshot can leave current jobs available.
+
+## Disable or roll back
+
+To disconnect Bridge, unset both `DASHBOARD_BRIDGE_URL` and
+`DASHBOARD_BRIDGE_TOKEN_FILE` and restart Dashboard. Unset
+`BRIDGE_DASHBOARD_API` or set it to `0` and restart Bridge. With this
+build, `BRIDGE_UI_PORT` alone opens no listener.
+
+For a binary rollback, follow [recovery precautions](operations.md).
+Stop the new Bridge instance before restoring the previous image and
+configuration. On older builds, setting `BRIDGE_UI_PORT` can start the
+HTML listener even when the API is off. Restore its dedicated password
+mount before startup or unset the port and disable the API. Keep public
+routes closed. Verify the download clients and existing library links.
