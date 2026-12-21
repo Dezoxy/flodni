@@ -127,3 +127,77 @@ func TestSharedCacheRefusedTransfer(t *testing.T) {
 		t.Fatal("failed to restore unallocated capacity")
 	}
 }
+
+func TestSharedCacheWindowHeadroom(t *testing.T) {
+	const mib = 1 << 20
+	const base = 1024 * mib
+	for _, tc := range []struct {
+		name            string
+		head, tail, low int64
+	}{
+		{"small", 4 * mib, 4 * mib, 32 * mib},
+		{"defaults", 64 * mib, 16 * mib, 80*mib + 4096},
+		{"large head", 128 * mib, 16 * mib, 144*mib + 4096},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			torrent := cacheShare{base: base, limit: base, window: torrentWindowBytes(tc.head, tc.tail, base)}
+			usenet := cacheShare{base: base, limit: base}
+			torrent.resize = func(n int64, reclaim bool) bool {
+				if reclaim {
+					t.Fatal("unexpected torrent reclaim")
+				}
+				torrent.limit = n
+				return true
+			}
+			usenet.resize = func(n int64, reclaim bool) bool {
+				if reclaim {
+					usenet.used = min(usenet.used, n)
+				}
+				usenet.limit = n
+				return true
+			}
+			// Repeated borrowing from an empty torrent cache must still
+			// allow the next whole pair, including the aligned tail.
+			want := tc.low + 32*mib
+			for range 6 {
+				usenet.used = usenet.limit
+				balanceSharedCache(torrent, usenet, true)
+			}
+			if torrent.limit != want {
+				t.Fatalf("donor floor = %d, want %d", torrent.limit, want)
+			}
+			// Fill part of the retained space. A loan must be returned
+			// while more than 32 MiB is still free for larger windows.
+			torrent.used = 32 * mib
+			balanceSharedCache(usenet, torrent, true)
+			if torrent.limit-torrent.used != want {
+				t.Fatal("lender failed to recover headroom")
+			}
+			balanceSharedCache(torrent, usenet, true)
+			if torrent.limit-torrent.used != want {
+				t.Fatal("headroom bounced after reclaim")
+			}
+
+			torrent.limit, torrent.used = base, 0
+			usenet.limit, usenet.used = base, 2*base-64*mib
+			balanceSharedCache(torrent, usenet, false)
+			if torrent.limit != want {
+				t.Fatal("restart ignored the minimum usable quota")
+			}
+
+			torrent.limit, torrent.used = base, 128*mib
+			usenet.limit, usenet.used = base, 2*base-torrent.used
+			balanceSharedCache(torrent, usenet, false)
+			if torrent.limit-torrent.used != torrent.window {
+				t.Fatal("restart lent space for a complete window from an occupied donor")
+			}
+
+			torrent.limit, torrent.used = base, base-tc.low
+			usenet.limit, usenet.used = base, 0
+			balanceSharedCache(torrent, usenet, true)
+			if torrent.limit != base+sharedCacheChunk {
+				t.Fatal("torrent pressure failed to trigger a loan")
+			}
+		})
+	}
+}

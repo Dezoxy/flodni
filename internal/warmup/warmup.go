@@ -336,6 +336,7 @@ func (d *DiskWarmupCache) noteWrite(hash string, fileID int) {
 // DiskWarmupCache persists the first 128MB of each streamed file to SSD.
 type DiskWarmupCache struct {
 	sharedQuota    atomic.Int64 // positive override published under mu and tailMu
+	activeFills    int          // fills admitting or writing windows, under mu
 	allocation     *AllocationGuard
 	dir            string
 	indexDir       string              // explicit index directory only, never the legacy engine's save path

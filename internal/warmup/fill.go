@@ -246,6 +246,18 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		}
 		defer finish(false)
 	}
+	// A fill can spend minutes fetching admitted growth before it shows up
+	// in the ledger. Pin the quota against shrink through its last write.
+	if !req.RoomOnly && d.allocation != nil {
+		d.mu.Lock()
+		d.activeFills++
+		d.mu.Unlock()
+		defer func() {
+			d.mu.Lock()
+			d.activeFills--
+			d.mu.Unlock()
+		}()
+	}
 	if err := roomCheck(req.RoomOnly || catchup); err != nil {
 		return res, err
 	}

@@ -518,6 +518,9 @@ func (d *DiskWarmupCache) setSharedQuotaLocked(limit int64, reclaim bool, protec
 	if limit >= d.QuotaBytes() {
 		return nil, true
 	}
+	if d.activeFills > 0 {
+		return nil, false
+	}
 	// Delayed allocation can make the ledger understate a donor's use. Bound
 	// work under the writer locks and retry on the next controller pass.
 	if err := d.settleAllocations(64); err != nil || len(d.pendingAlloc) > 0 {

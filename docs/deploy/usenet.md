@@ -510,12 +510,13 @@ with at least 2 GiB left over for working space. Otherwise Flodni keeps
 the fixed limits. The startup report shows the requested switch under
 `opt_in`. Check the daemon log to confirm activation.
 
-Every five seconds the controller checks for a cache with at most
-32 MiB remaining. It can borrow up to 256 MiB at a time, leaving the
-other cache 64 MiB free on a new loan. Each cache enforces its own
-effective limit. This changes neither playback read-ahead nor the
-16,384-record cap. A burst can still trigger ordinary eviction before
-the next check.
+Every five seconds the controller checks whether either cache needs
+room. The threshold is 32 MiB or enough for one complete torrent head
+and aligned tail if that is larger. Each new loan moves up to 256 MiB
+and leaves the donor its own threshold plus 32 MiB. A torrent fill in
+progress can defer a transfer. Each cache enforces its own effective
+limit. Playback read-ahead and the 16,384-record cap stay unchanged.
+A burst can still trigger ordinary eviction before the next check.
 
 If a lender needs space back, the borrower can return unused capacity
 or trim its own windows when playback is idle. Torrent reclaim requires

@@ -88,3 +88,44 @@ func TestSharedQuotaGuardAndDelayedAllocation(t *testing.T) {
 		t.Fatal("changed limit with unavailable guard")
 	}
 }
+
+func TestSharedQuotaRefusesShrinkDuringFetch(t *testing.T) {
+	d := fillEnv(t, newSwarm(fillFile).allArrive())
+	d.allocation = testAllocationGuard(t, d.dir, quota)
+	fetching, resume := make(chan struct{}), make(chan struct{})
+	fetch := TailFetch
+	first := true
+	TailFetch = func(hash string, id int, off int64, buf []byte) (int, error) {
+		if first {
+			first = false
+			close(fetching)
+			<-resume
+		}
+		return fetch(hash, id, off, buf)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.FillWindows(fillReq())
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("fill ended before fetch: %v", err)
+	case <-fetching:
+	}
+	// The first fetch has no tracked bytes yet, but admission promised both
+	// windows. Growing is still safe while the fetch is in progress.
+	if d.SetSharedQuota(mb, false, nil) || d.SetSharedQuota(mb, true, nil) {
+		t.Error("lent already-admitted window space")
+	}
+	if !d.SetSharedQuota(2*quota, false, nil) {
+		t.Error("refused expansion during fill")
+	}
+	close(resume)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !d.SetSharedQuota(16*mb, false, nil) {
+		t.Fatal("finished fill still blocks lending")
+	}
+}
