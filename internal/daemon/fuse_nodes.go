@@ -297,7 +297,10 @@ func (r *VirtualMkvRoot) Readdir(ctx context.Context) (fs.DirStream, syscall.Err
 
 // Statfs implements fs.NodeStatfser to provide filesystem statistics for Samba compatibility
 func (r *VirtualMkvRoot) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
-	logger.Info(fmt.Sprintf("=== STATFS === path=%s", r.sourcePath), "source_path", r.sourcePath)
+	quiet := readinessFor(ctx) != nil
+	if !quiet {
+		logger.Info(fmt.Sprintf("=== STATFS === path=%s", r.sourcePath), "source_path", r.sourcePath)
+	}
 
 	// Calculate realistic values based on virtual files
 	// Block size: standard 4KB
@@ -321,7 +324,9 @@ func (r *VirtualMkvRoot) Statfs(ctx context.Context, out *fuse.StatfsOut) syscal
 	// Namemax: maximum filename length
 	out.NameLen = 255
 
-	logger.Info(fmt.Sprintf("STATFS: blocks=%d/%d files=%d/%d bsize=%d", out.Blocks, out.Bfree, out.Files, out.Ffree, out.Bsize), "blocks", out.Blocks, "bfree", out.Bfree, "files", out.Files, "ffree", out.Ffree, "bsize", out.Bsize)
+	if !quiet {
+		logger.Info(fmt.Sprintf("STATFS: blocks=%d/%d files=%d/%d bsize=%d", out.Blocks, out.Bfree, out.Files, out.Ffree, out.Bsize), "blocks", out.Blocks, "bfree", out.Bfree, "files", out.Files, "ffree", out.Ffree, "bsize", out.Bsize)
+	}
 
 	return 0
 }
@@ -628,6 +633,9 @@ func (n *VirtualMkvNode) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.
 }
 
 func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	if a := readinessFor(ctx); a != nil {
+		return a.open(ctx, n, flags)
+	}
 	if activity := beginSubtitlePassForeground(); activity != nil {
 		defer activity.leave()
 	}

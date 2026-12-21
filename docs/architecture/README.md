@@ -51,6 +51,7 @@ ordinary files and streams their bytes on demand to a media server.
 - [0022 Run Flodni Dashboard separately](decisions/0022-separate-dashboard.md) (accepted)
 - [0023 Core release names](decisions/0023-core-release-names.md) (accepted)
 - [0024 Share unused cache capacity](decisions/0024-share-unused-cache-capacity.md) (accepted)
+- [0025 Torrent import readiness](decisions/0025-torrent-import-readiness.md) (accepted)
 
 New ADR: copy [templates/adr.md](templates/adr.md) to
 `decisions/NNNN-short-title.md`. Keep this index up to date; there is
