@@ -431,6 +431,8 @@ func Run() {
 		TailContext:     backgroundWarmContext,
 		TailSkipped:     func() { countWarmPolicySkip(triggerTail, 1) },
 	})
+	stopSharedCache := startSharedCache(gc(), cacheVolume, usenetRuntime.windowStore, addWarmer)
+	defer stopSharedCache()
 	// Index mode (Dezoxy fork): nothing reaches the SSD before its pieces pass their
 	// checksum, and scans fetch only the pieces they touch.
 	if gc().WarmupDir != "" {
@@ -951,6 +953,7 @@ func Run() {
 			},
 			// Stop the managers explicitly: os.Exit bypasses defer statements.
 			stopBackground: func() {
+				stopSharedCache()
 				backgroundStopOnce.Do(func() { close(backgroundStopChan) })
 				usenetRuntime.stopWindowWarmup()
 				app.closeSubtitlePass()
@@ -990,6 +993,7 @@ func Run() {
 	server, err = fs.Mount(mount, rootData, fuseOptions(gc()))
 	if err != nil {
 		logger.Error("FUSE mount failed", "err", err)
+		stopSharedCache()
 		app.closeSubtitlePass()
 		stopSubtitleMount(rootData.subtitleMount)
 		usenetRuntime.stopWindowWarmup()

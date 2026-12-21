@@ -335,6 +335,7 @@ func (d *DiskWarmupCache) noteWrite(hash string, fileID int) {
 
 // DiskWarmupCache persists the first 128MB of each streamed file to SSD.
 type DiskWarmupCache struct {
+	sharedQuota    atomic.Int64 // positive override published under mu and tailMu
 	allocation     *AllocationGuard
 	dir            string
 	indexDir       string              // explicit index directory only, never the legacy engine's save path
@@ -1458,8 +1459,16 @@ func (d *DiskWarmupCache) removeHashFiles(hash string) {
 	}
 }
 
-// quotaBytes is the size limit eviction enforces: the configured quota, or the
-// built-in default before one is set.
+// QuotaBytes returns this cache's current rolling limit, including any loan.
+func (d *DiskWarmupCache) QuotaBytes() int64 {
+	if d != nil {
+		if limit := d.sharedQuota.Load(); limit > 0 {
+			return limit
+		}
+	}
+	return quotaBytes()
+}
+
 func quotaBytes() int64 {
 	if diskQuotaGB > 0 {
 		return diskQuotaGB * 1024 * 1024 * 1024
@@ -1493,7 +1502,7 @@ type Stats struct {
 // cache is enabled.
 func CounterStats() Stats {
 	return Stats{
-		QuotaBytes:          quotaBytes(),
+		QuotaBytes:          DiskWarmup.QuotaBytes(),
 		EvictedHeads:        evictedHeads.Load(),
 		EvictedTails:        evictedTails.Load(),
 		EvictedHeadBytes:    evictedHeadBytes.Load(),

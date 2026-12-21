@@ -152,6 +152,9 @@ type Config struct {
 	// UsenetCacheQuotaMiB opts into a separate Usenet window cache on the guarded volume.
 	// Zero disables it. Only the config file can set it, and it takes effect at startup.
 	UsenetCacheQuotaMiB int64 `json:"usenet_cache_quota_mib"`
+	// DynamicCacheQuota lets torrent and Usenet windows share unused space.
+	// Only the config file can opt in, and it takes effect at startup.
+	DynamicCacheQuota bool `json:"dynamic_cache_quota"`
 	// UsenetWarmOnAdd fills missing startup ranges for newly admitted Usenet media.
 	// Off by default. It requires the guarded Usenet cache and takes effect at startup.
 	UsenetWarmOnAdd bool `json:"usenet_warm_on_add"`
@@ -381,6 +384,7 @@ func (c *Config) OptInSwitches() map[string]bool {
 		"subtitle_plan_maintenance":       c.SubtitlePlanMaintenance,
 		"pause_plex_subtitle_migration":   c.PausePlexSubtitleMigration,
 		"warm_catchup_evict_never_played": c.WarmCatchupEvictNeverPlayed,
+		"dynamic_cache_quota":             c.DynamicCacheQuota,
 		"usenet_warm_on_add":              c.UsenetWarmOnAdd,
 	}
 }

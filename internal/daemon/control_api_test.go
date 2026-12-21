@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -505,5 +506,34 @@ func TestCatchupEvictionSettingPersistsAndAppliesLive(t *testing.T) {
 		if got := loadCfg(t).WarmCatchupEvictNeverPlayed; got != tc.want {
 			t.Fatalf("setting loaded back from disk = %v, want %v", got, tc.want)
 		}
+	}
+}
+
+func TestDynamicCacheQuotaIsStartupOnly(t *testing.T) {
+	const route = "/api/config"
+	for _, enabled := range []bool{false, true} {
+		value := strconv.FormatBool(enabled)
+		t.Run(value, func(t *testing.T) {
+			setting := `"dynamic_cache_quota":` + value
+			change := `"dynamic_cache_quota":` + strconv.FormatBool(!enabled)
+			s := newScopedFixture(t, ","+setting)
+			post := func(body string, want int) {
+				t.Helper()
+				if code, _ := s.do(http.MethodPost, route, s.fx.Token["admin"], body); code != want {
+					t.Fatalf("POST %s returned %d, want %d", body, code, want)
+				}
+			}
+			post("{"+change+"}", http.StatusForbidden)
+			edit := strings.Replace(readCfgFile(t, s.cfgPath), setting, change, 1)
+			if err := os.WriteFile(s.cfgPath, []byte(edit), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, body := range []string{"{}", "{" + setting + "}", "{" + change + "}"} {
+				post(body, http.StatusOK)
+				if loadCfg(t).DynamicCacheQuota == enabled || gc().DynamicCacheQuota != enabled {
+					t.Fatalf("POST %s lost a pending edit or changed the running quota policy", body)
+				}
+			}
+		})
 	}
 }

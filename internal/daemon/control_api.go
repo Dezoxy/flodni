@@ -35,6 +35,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			SubtitlePlanMaintenance   *bool  `json:"subtitle_plan_maintenance"`
 			CacheVolumeQuotaGiB       *int64 `json:"cache_volume_quota_gib"`
 			UsenetCacheQuotaMiB       *int64 `json:"usenet_cache_quota_mib"`
+			DynamicCacheQuota         *bool  `json:"dynamic_cache_quota"`
 			UsenetWarmOnAdd           *bool  `json:"usenet_warm_on_add"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&posted); err != nil {
@@ -104,6 +105,11 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		newCfg.UsenetCacheQuotaMiB = onDisk.UsenetCacheQuotaMiB
+		if v := posted.DynamicCacheQuota; v != nil && *v != onDisk.DynamicCacheQuota && *v != gc().DynamicCacheQuota {
+			http.Error(w, "edit dynamic_cache_quota in config.json and restart", http.StatusForbidden)
+			return
+		}
+		newCfg.DynamicCacheQuota = onDisk.DynamicCacheQuota
 		if v := posted.UsenetWarmOnAdd; v != nil && *v != onDisk.UsenetWarmOnAdd && *v != gc().UsenetWarmOnAdd {
 			http.Error(w, "edit usenet_warm_on_add in config.json and restart", http.StatusForbidden)
 			return
@@ -212,6 +218,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		// Keep the running startup value so a panel can keep echoing it while
 		// an on-disk change waits for restart.
 		cfg.UsenetCacheQuotaMiB = gc().UsenetCacheQuotaMiB
+		cfg.DynamicCacheQuota = gc().DynamicCacheQuota
 		cfg.UsenetWarmOnAdd = gc().UsenetWarmOnAdd
 		globalConfig.Store(&cfg)
 		applyLogConfig()

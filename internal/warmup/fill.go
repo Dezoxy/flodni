@@ -662,7 +662,7 @@ func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []b
 	if !ok {
 		return ch, 0, errors.New("warmup fill: cannot measure staged allocation")
 	}
-	available := quotaBytes() - d.TrackedBytes()
+	available := d.QuotaBytes() - d.TrackedBytes()
 	growth := newSize - d.ledger[path]
 	if growth > available {
 		estimate := fillBlockGrowth(off, off+int64(len(data)), spans)

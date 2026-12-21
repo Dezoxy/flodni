@@ -131,7 +131,7 @@ func collectUsenetProm(w *promtext.Writer) {
 	w.Gauge("flodni_usenet_window_cache_enabled", "Whether the Usenet window cache has a configured quota.", promSample(int64(boolToInt(cache.Enabled))))
 	w.Gauge("flodni_usenet_window_cache_ready", "Whether the Usenet window cache opened at startup.", promSample(int64(boolToInt(cache.Ready))))
 	w.Gauge("flodni_usenet_window_cache_used_bytes", "Allocated Usenet window cache bytes.", promSample(cache.UsedBytes))
-	w.Gauge("flodni_usenet_window_cache_limit_bytes", "Configured Usenet window cache byte limit.", promSample(cache.LimitBytes))
+	w.Gauge("flodni_usenet_window_cache_limit_bytes", "Effective Usenet window cache byte limit.", promSample(cache.LimitBytes))
 	w.Counter("flodni_usenet_window_cache_hits_total", "Usenet window cache lookups served from disk or memory.", promtext.Sample{Value: float64(cache.Hits)})
 	w.Counter("flodni_usenet_window_cache_misses_total", "Usenet window cache lookups without a usable record.", promtext.Sample{Value: float64(cache.Misses)})
 	w.Counter("flodni_usenet_window_cache_writes_total", "Usenet window cache records stored.", promtext.Sample{Value: float64(cache.Writes)})

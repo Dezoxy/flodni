@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
@@ -40,7 +41,8 @@ type diskStore struct {
 	indexPath          string
 	indexStat, dirStat unix.Statx_t
 	guard              allocationGuard
-	limit, block, used int64
+	limit              atomic.Int64
+	block, used        int64
 	entries            map[[32]byte]entry
 	hot                [2]hotRecord
 	owner              *Store
@@ -55,8 +57,9 @@ func openDisk(indexPath string, limit int64, guard allocationGuard, owner *Store
 	if err != nil {
 		return nil, errUnavailable
 	}
-	d := &diskStore{index: index, indexPath: indexPath, guard: guard, limit: limit,
+	d := &diskStore{index: index, indexPath: indexPath, guard: guard,
 		owner: owner, entries: make(map[[32]byte]entry)}
+	d.limit.Store(limit)
 	if err := d.open(); err != nil {
 		_ = d.close()
 		return nil, err
@@ -226,7 +229,7 @@ func (d *diskStore) inventory() error {
 		d.entries[key] = entry{stat: st, offset: offset, length: int64(length), bytes: int64(st.Blocks) * 512}
 	}
 	// Reopening at a lower quota preserves verified records. Only a
-	// subsequent admitted write may evict them to make staging room.
+	// subsequent admitted write or explicit reclaim may evict them.
 	return nil
 }
 
@@ -304,13 +307,52 @@ func (d *diskStore) addUsed(change int64) {
 	d.owner.used.Store(d.used)
 }
 
-func (d *diskStore) makeRoom(ctx context.Context, peak int64, added int, keep [32]byte) bool {
-	if d.used <= d.limit-peak && len(d.entries)+added <= maxEntries {
+func (d *diskStore) prepareQuota(ctx context.Context, limit int64, reclaim bool, busy func() bool) bool {
+	if d.writeBlocked || !d.guard.MatchesUsenetIndex(d.index) || ctx.Err() != nil {
+		return false
+	}
+	finish, ok := d.guard.ReserveUsenetMedia(0)
+	if !ok {
+		return false
+	}
+	settled := true
+	defer func() { finish(settled) }()
+	if ctx.Err() != nil || !d.attached() {
+		return false
+	}
+	// An overfull cache after a restart may need several increases to
+	// recover its borrowed capacity. An increase never takes more space
+	// from a peer than the controller has already released.
+	if limit >= d.limit.Load() || limit >= d.used {
+		return true
+	}
+	if !reclaim || busy == nil {
+		return false
+	}
+	// Corrupt or unowned bytes cannot be counted as reclaimable.
+	remaining := d.used
+	for _, item := range d.entries {
+		remaining -= item.bytes
+	}
+	if remaining > limit {
+		return false
+	}
+	ok = d.trim(ctx, limit, len(d.entries), nil, busy)
+	if d.dir.Sync() != nil {
+		d.writeBlocked = true
+		settled = false
+		return false
+	}
+	return ok
+}
+
+func (d *diskStore) trim(ctx context.Context, target int64, count int, keep *[32]byte, busy func() bool) bool {
+	if d.used <= target && len(d.entries) <= count {
 		return true
 	}
 	keys := make([][32]byte, 0, len(d.entries))
 	for key := range d.entries {
-		if key != keep {
+		if keep == nil || key != *keep {
 			keys = append(keys, key)
 		}
 	}
@@ -326,6 +368,9 @@ func (d *diskStore) makeRoom(ctx context.Context, peak int64, added int, keep [3
 	})
 	for _, key := range keys {
 		old := d.entries[key]
+		if busy != nil && (!d.attached() || busy()) {
+			return false
+		}
 		if ctx.Err() != nil || !d.unlink(entryName(key), old.stat) {
 			return false
 		}
@@ -337,7 +382,7 @@ func (d *diskStore) makeRoom(ctx context.Context, peak int64, added int, keep [3
 		}
 		d.addUsed(-old.bytes)
 		d.owner.evictions.Add(1)
-		if d.used <= d.limit-peak && len(d.entries)+added <= maxEntries {
+		if d.used <= target && len(d.entries) <= count {
 			return true
 		}
 	}
@@ -379,7 +424,7 @@ func (d *diskStore) canSave(ctx context.Context, key [32]byte, offset, length in
 		}
 	}
 	peak := d.stagingBytes(int64(headerSize) + length)
-	if peak > d.limit-old.bytes || !d.couldMakeRoom(ctx, peak, added, key) || ctx.Err() != nil {
+	if peak > d.limit.Load()-old.bytes || !d.couldMakeRoom(ctx, peak, added, key) || ctx.Err() != nil {
 		return false
 	}
 	finish, reserved := d.guard.ReserveUsenetMedia(peak)
@@ -395,7 +440,7 @@ func (d *diskStore) canSave(ctx context.Context, key [32]byte, offset, length in
 // associated with evictable inventory records.
 func (d *diskStore) couldMakeRoom(ctx context.Context, peak int64, added int, keep [32]byte) bool {
 	used, count := d.used, len(d.entries)+added
-	if used <= d.limit-peak && count <= maxEntries {
+	if used <= d.limit.Load()-peak && count <= maxEntries {
 		return true
 	}
 	for key, item := range d.entries {
@@ -405,7 +450,7 @@ func (d *diskStore) couldMakeRoom(ctx context.Context, peak int64, added int, ke
 		if key != keep {
 			used -= item.bytes
 			count--
-			if used <= d.limit-peak && count <= maxEntries {
+			if used <= d.limit.Load()-peak && count <= maxEntries {
 				return true
 			}
 		}
@@ -432,7 +477,7 @@ func (d *diskStore) save(ctx context.Context, key [32]byte, value record) (saved
 	}
 	size := int64(headerSize) + length
 	peak := d.stagingBytes(size)
-	if peak > d.limit-old.bytes || ctx.Err() != nil {
+	if peak > d.limit.Load()-old.bytes || ctx.Err() != nil {
 		return false
 	}
 	finish, reserved := d.guard.ReserveUsenetMedia(peak)
@@ -453,7 +498,7 @@ func (d *diskStore) save(ctx context.Context, key [32]byte, value record) (saved
 			d.writeBlocked = true
 		}
 	}()
-	if !d.makeRoom(ctx, peak, added, key) || ctx.Err() != nil {
+	if !d.trim(ctx, d.limit.Load()-peak, maxEntries-added, &key, nil) || ctx.Err() != nil {
 		return false
 	}
 	st, ok := d.publish(ctx, key, value, size, peak, old, exists)

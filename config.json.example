@@ -23,6 +23,7 @@
   "disk_warmup_quota_gb": 15,
   "cache_volume_quota_gib": 0,
   "usenet_cache_quota_mib": 0,
+  "dynamic_cache_quota": false,
   "usenet_warm_on_add": false,
   "warmup_head_size_mb": 64,
   "warm_on_add": false,

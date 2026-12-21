@@ -85,6 +85,9 @@ const TriggerHeadCreate = "head_create"
 // TriggerRequest is the trigger of an eviction made on request (EvictTo).
 const TriggerRequest = "request"
 
+// TriggerSharedReclaim identifies windows returned to the other media cache.
+const TriggerSharedReclaim = "shared_reclaim"
+
 // IsPlayed, if set, reports whether a playback confirmed by the media server protects
 // the file now (a play inside the configured protection time). It runs under the
 // cache's quota lock and tailMu, so it must read memory only, never block and never call
@@ -245,7 +248,7 @@ func lowWaterBytes(quota int64) int64 { return quota / 100 * lowWaterPercent }
 
 func (d *DiskWarmupCache) enforceQuotaLocked(needed int64, opts evictOpts) (evicted []Eviction, room bool) {
 	// A new head with room for its whole window needs no walk or tail lock.
-	if !opts.request && d.TrackedBytes()+needed <= quotaBytes() {
+	if !opts.request && d.TrackedBytes()+needed <= d.QuotaBytes() {
 		return nil, true
 	}
 	d.tailMu.Lock()
@@ -259,8 +262,9 @@ func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (
 	if d.allocation != nil && !d.allocation.Snapshot().Available {
 		return nil, false
 	}
-	quota := quotaBytes()
-	if opts.request {
+	strict := opts.trigger == TriggerCatchup || opts.trigger == TriggerSharedReclaim
+	quota := d.QuotaBytes()
+	if opts.request || opts.limit > 0 {
 		quota = opts.limit
 	} else if d.TrackedBytes()+needed <= quota {
 		return nil, true
@@ -340,7 +344,7 @@ func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (
 	var eligibleBytes int64
 	byRead := evictByRead.Load()
 	for stem, u := range units {
-		if opts.trigger == TriggerCatchup && (u.nonregular || !catchupVictimKey(stem, u.key)) {
+		if strict && (u.nonregular || !catchupVictimKey(stem, u.key)) {
 			continue
 		}
 		u.rank = u.newest
@@ -377,7 +381,7 @@ func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (
 	// room. A request names its own target. Only files never played give headroom
 	// past the quota: a played file goes only as far as the quota needs (see below).
 	lowWater := quota
-	if !opts.request && opts.trigger != TriggerCatchup {
+	if !opts.request && !strict {
 		lowWater = lowWaterBytes(quota)
 	}
 	if opts.checkOnly {
@@ -397,7 +401,7 @@ func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (
 		return a.key.Hash+"-"+strconv.Itoa(a.key.FileIdx) < b.key.Hash+"-"+strconv.Itoa(b.key.FileIdx)
 	})
 
-	if opts.trigger == TriggerCatchup {
+	if strict {
 		evictionProtectionMu.Lock()
 		defer evictionProtectionMu.Unlock()
 
@@ -482,6 +486,52 @@ func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (
 	}
 	atomic.StoreInt64(&d.totalSize, diskTotal)
 	return evicted, diskTotal+needed <= quota
+}
+
+// SetSharedQuota publishes a rolling limit for the shared cache controller.
+// Shrinking may evict only when the controller is reclaiming a loan. In that
+// case use catch-up's protected victim selection, never an operator eviction.
+// A failed shrink leaves the old limit in force, even after an unlink error.
+func (d *DiskWarmupCache) SetSharedQuota(limit int64, reclaim bool, protect func(FileKey) bool) bool {
+	if d == nil || limit <= 0 || d.indexDir == "" || d.dir != d.indexDir {
+		return false
+	}
+	d.mu.Lock()
+	d.tailMu.Lock()
+	evicted, ok := d.setSharedQuotaLocked(limit, reclaim, protect)
+	if ok {
+		d.sharedQuota.Store(limit)
+	}
+	d.tailMu.Unlock()
+	d.mu.Unlock()
+	reportEvictions(evicted)
+	return ok
+}
+
+func (d *DiskWarmupCache) setSharedQuotaLocked(limit int64, reclaim bool, protect func(FileKey) bool) ([]Eviction, bool) {
+	volume := d.allocation.Snapshot()
+	if !volume.Available || limit > volume.MediaLimitBytes() {
+		return nil, false
+	}
+	// A restart can leave the borrower over its base share. Accept even
+	// partial restoration without walking the disk or removing any window.
+	if limit >= d.QuotaBytes() {
+		return nil, true
+	}
+	// Delayed allocation can make the ledger understate a donor's use. Bound
+	// work under the writer locks and retry on the next controller pass.
+	if err := d.settleAllocations(64); err != nil || len(d.pendingAlloc) > 0 {
+		return nil, false
+	}
+	if d.TrackedBytes() <= limit {
+		return nil, true
+	}
+	if !reclaim || IsOpen == nil || IsPlayed == nil || protect == nil {
+		return nil, false
+	}
+	return d.enforceQuotaBothLocked(0, evictOpts{
+		policy: EvictNeverPlayed, trigger: TriggerSharedReclaim, limit: limit, protect: protect,
+	})
 }
 
 // EvictResult is what one EvictTo call removed.

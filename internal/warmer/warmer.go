@@ -1237,13 +1237,17 @@ func (w *Warmer) policyFor(trigger string) warmup.EvictPolicy {
 
 func (w *Warmer) protectFor(trigger string, policy warmup.EvictPolicy) func(warmup.FileKey) bool {
 	if trigger == TriggerCatchup && policy == warmup.EvictNeverPlayed {
-		return func(k warmup.FileKey) bool {
-			// A fetch can outlive the last recorded play. The final victim check
-			// runs under the lock that publishes changes to play protection.
-			return w.protect(k) || w.d.CatchupEverPlayed(k) || w.policyFor(trigger) != warmup.EvictNeverPlayed
-		}
+		return w.ProtectSharedCache
 	}
 	return w.protect
+}
+
+// ProtectSharedCache applies the same checks to catch-up and loan recovery.
+// A fetch can outlive the last recorded play. Recheck the policy under the
+// eviction gate and protect every key if the play history is unavailable.
+func (w *Warmer) ProtectSharedCache(k warmup.FileKey) bool {
+	return w == nil || w.d.Policy == nil || w.policyFor(TriggerCatchup) != warmup.EvictNeverPlayed ||
+		w.protect(k) || w.d.CatchupEverPlayed(k)
 }
 
 // preflight runs before any wake for catch-up and next-episode files. RoomOnly
