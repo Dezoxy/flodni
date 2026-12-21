@@ -50,11 +50,11 @@ func (d *DiskWarmupCache) fileEvictionLocked(key FileKey, execute bool, filling 
 	if IsOpen(key) || IsPlayed(key) || (filling != nil && filling(key)) {
 		return e, 0, "file_protected"
 	}
-	root, err := os.OpenRoot(d.dir)
+	root, release, err := d.cacheRoot()
 	if err != nil {
 		return e, 0, "cache_unavailable"
 	}
-	defer func() { _ = root.Close() }()
+	defer release()
 	paths := [2]string{head, tail}
 	var info [2]os.FileInfo
 	for i, path := range paths {

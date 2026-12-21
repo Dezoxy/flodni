@@ -33,11 +33,11 @@ func (d *DiskWarmupCache) ReadStoredCandidate(ctx context.Context, hash string, 
 		}
 	}()
 	before := d.removals.Load()
-	root, err := os.OpenRoot(d.dir)
+	root, release, err := d.cacheRoot()
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = root.Close() }()
+	defer release()
 	head := filepath.Base(d.filePath(hash, fileID))
 	n, err = readStoredCandidateHead(ctx, root, head, off, p)
 	if err != nil {
@@ -87,7 +87,7 @@ func (tr *tailRange) candidateRange(fileSize, start, end int64) (int64, bool) {
 }
 
 // Lookup with O_NONBLOCK refuses special files without risking a blocked open.
-// The separate OS root confines lookups to the configured cache directory.
+// The cache root confines lookups to the same directory as playback reads.
 func openStoredCandidate(root *os.Root, name string) (*os.File, error) {
 	info, err := root.Lstat(name)
 	if err != nil {

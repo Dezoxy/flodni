@@ -7,6 +7,7 @@ package library
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"unicode"
 
 	"flodni/internal/atomicfile"
+	"flodni/internal/vfs"
 )
 
 var (
@@ -339,19 +341,40 @@ func marshalStub(fields interface{}) ([]byte, error) { return json.Marshal(field
 // declared size. It takes the info hash, not a magnet, so a caller cannot hand it
 // tracker URLs: the stub's magnet is always StubMagnet(hash).
 func WriteStub(path, streamURL string, size int64, hash, imdbID string) error {
+	return writeStubUnder(filepath.Dir(path), path, streamURL, size, hash, imdbID)
+}
+
+// Only dir is trusted. Resolve every part of the stub path beneath that root.
+func writeStubUnder(dir, path, streamURL string, size int64, hash, imdbID string) error {
+	rel, err := localMediaPath(dir, path)
+	if err != nil {
+		return err
+	}
 	data, err := encodeStub(streamURL, size, hash, imdbID)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	if err := root.MkdirAll(filepath.Dir(rel), 0755); err != nil {
 		return err
 	}
 	// An identical stub is left alone: a rewrite makes a new inode and mtime, which a
 	// scan or a media server reads as a change that never happened.
-	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, data) {
+	old, _, err := vfs.ReadStubBytesAt(root, rel)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if bytes.Equal(old, data) {
 		return nil
 	}
-	return atomicfile.WriteFile(path, data, 0644)
+	return atomicfile.WriteFileAt(root, rel, data, 0644)
 }
 
 func encodeStub(streamURL string, size int64, hash, imdbID string) ([]byte, error) {

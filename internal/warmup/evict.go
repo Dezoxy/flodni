@@ -54,7 +54,7 @@ const (
 var evictByRead atomic.Bool
 
 // Tests can fail a single stat independently of the directory read.
-var quotaEntryInfo = os.DirEntry.Info
+var quotaEntryInfo = (*os.Root).Lstat
 
 // SetEvictionOrder selects the order inside each class: EvictOrderRead, or anything
 // else for EvictOrderWritten. Read at each quota walk, so it takes effect at once.
@@ -274,7 +274,12 @@ func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (
 		d.walks.Add(1)
 	}
 	walkStart := time.Now()
-	entries, err := os.ReadDir(d.dir)
+	root, release, err := d.cacheRoot()
+	var entries []os.DirEntry
+	if err == nil {
+		defer release()
+		entries, err = readCacheDir(root)
+	}
 	if err != nil {
 		// A vanished or unreadable directory proves nothing about the total: keep the
 		// old one rather than store 0, which would undercount until the next restart.
@@ -297,7 +302,7 @@ func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (
 		if !ok {
 			continue
 		}
-		info, err := quotaEntryInfo(e)
+		info, err := quotaEntryInfo(root, name)
 		if os.IsNotExist(err) {
 			continue
 		}
