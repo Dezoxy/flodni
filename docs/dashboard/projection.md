@@ -50,6 +50,11 @@ credentials. A missing, malformed or unsafe label is omitted from the row.
 sample only. Dashboard makes no additional request and saves no label
 history. Anyone with viewer access to `GET /api/core` can see these labels.
 
+The separate [Plex viewer option](playback-api.md#optional-plex-viewers)
+allows a screened `plex.viewer_label` on a matched torrent or Usenet row.
+Only a named torrent row can carry `plex.torrent_shared`. A missing name
+leaves playback times available.
+
 The [storage projection](../../dashboard/projection_storage.go) adds
 `cache` and `usenet` independently to `GET /api/core`. A malformed block
 is omitted without hiding valid RAM, swarm, session or other storage

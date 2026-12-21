@@ -24,6 +24,7 @@ func TestDashboardTrafficBodyBudget(t *testing.T) {
 		},
 		Plex: &dashboardPlexPlayback{
 			PositionMS: &n, DurationMS: &n, State: "buffering", PlayerLabel: label,
+			ViewerLabel: label, TorrentShared: true,
 			Client: "Plex for Windows", Decision: "transcode", VideoCodec: "unknown",
 			AudioCodec: "unknown", Resolution: "unknown",
 		},

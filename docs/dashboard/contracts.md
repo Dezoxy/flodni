@@ -185,6 +185,10 @@ expired label from RAM at the next session sweep or sooner if a summary
 reads it. Playback prefers a matched Plex label. The Readers detail of
 Live network lists confirmed torrent webhook labels.
 
+With a separate [viewer opt-in](playback-api.md#optional-plex-viewers),
+`plex.viewer_label` identifies the displayed account or profile on
+a matched row. `plex.torrent_shared` flags a shared torrent rate.
+
 Dashboard has no admin proxy, background collection, media reads, torrent
 wakes, tracker or provider probes, LAN discovery, public IP lookups,
 remote artwork, analytics or CDN dependencies.

@@ -171,6 +171,22 @@
 .net-metrics dt { font-size: .88rem; color: var(--muted); }
 .net-metrics dd, .net-measures dd { margin-top: 5px; font: 500 1rem/1.4 var(--mono); }
 .net-freshness { font: .85rem/1.5 var(--mono); }
+.net-viewers { padding: 14px var(--gutter); border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.net-viewers h3 { margin: 0 0 5px; font-size: 1.05rem; }
+.net-viewers p { font-size: .9rem; }
+.net-viewers ul { margin: 12px 0 0; padding: 0; list-style: none; }
+.net-viewer, .net-viewer dl { display: grid; align-items: baseline; gap: 8px 16px; }
+.net-viewer {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, 2fr);
+  padding-block: 12px;
+  border-top: 1px solid var(--line);
+}
+.net-viewer dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.net-viewer-name { display: block; }
+.net-viewer dt, .net-viewer .muted, .net-viewer-age { color: var(--muted); font-size: .85rem; }
+.net-viewer-rate { font: 500 .95rem/1.5 var(--mono); }
+.net-viewer-age { display: inline-block; margin-left: 8px; }
+.net-viewer-shared { color: var(--focus); font-size: .85rem; font-weight: 600; }
 
 .net-legend {
   display: flex;
@@ -223,6 +239,8 @@
 
 @container (max-width: 795px) {
   .net-measures { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .net-viewer { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .net-viewer dl { grid-column: 1/-1; }
   .net-route-label { display: none; }
   .net-graph { height: 750px; margin: 0 clamp(25px, 7cqw, 60px); }
   .net-routes > g { transform: matrix(0, 1, 1, 0, 0, 0); }

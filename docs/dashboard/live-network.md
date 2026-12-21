@@ -37,6 +37,15 @@ idle. The Usenet rate appears only when the diagram includes that branch.
   confirmed torrent sessions when enabled. Shared or missing labels
   prevent a device count.
 
+With [Plex viewers](playback-api.md#optional-plex-viewers) enabled,
+each named match has a separate entry, even for identical display names.
+**Torrent download** covers the entire torrent. A shared rate may appear
+on several rows. Usenet has no equivalent per-session download sample.
+**FUSE delivery** measures reads from that open file. Plex can buffer or
+transcode data, so neither rate measures traffic to the device.
+Download samples expire after 45 seconds and delivery after six seconds.
+A dash indicates missing or expired data. Zero means measured inactivity.
+
 Blue lines represent positive measurements. Each starts with a minimum
 visible width. Extra width shows the route's share of its group. The two
 downloads share one scale. Routes answering reads use total FUSE delivery

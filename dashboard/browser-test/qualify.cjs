@@ -611,8 +611,86 @@ async function telemetry(page, lab) {
   assert.ok(lab.safe(await page.content()), 'private DOM marker');
 }
 
+async function viewerRates(page, lab, id) {
+  const playback = id === 'playback';
+  const names = page.locator(playback ? '.pb-viewer' : '.net-viewer-name');
+  const rows = page.locator(playback ? '.pb-session' : '.net-viewer');
+  const first = rows.filter({ hasText: 'Éva_2' });
+  const second = rows.filter({ hasText: '界' });
+  const guest = rows.filter({ hasText: 'Guest' });
+  const expected = ['Éva_2', '界'.repeat(21) + 'A', 'Guest'].sort();
+  assert.deepEqual((await names.allTextContents()).sort(), expected);
+  if (playback) await click(page, 'Show all details');
+  for (const [row, title, speed] of [
+    [first, 'Winter Atlas S01E02', '16.0 Mbps'],
+    [second, 'Winter Atlas S01E03', '8.0 Mbps'],
+    [guest, 'Paper Moons 2025', '8.0 Mbps'],
+  ]) {
+    assert.equal(await row.locator(playback ? '.pb-name h3' : '.net-viewer-title').innerText(), title);
+    const shared = row.locator(playback ? '.pb-shared' : '.net-viewer-shared');
+    if (row === guest) assert.equal(await shared.count(), 0);
+    else assert.equal(await shared.innerText(), 'Shared torrent');
+    if (playback) {
+      await metric(page, 'Delivery', speed, row);
+      assert.match(await row.locator('.pb-activity-age').innerText(), /4500 ms$/);
+      if (row === guest) assert.equal(await row.locator('.pb-swarm').count(), 0);
+      else {
+        assert.match(await row.locator('.pb-swarm').innerText(), /12[.]0 Mbps/);
+        assert.match(await row.locator('.pb-swarm-age').innerText(), /45 s$/);
+      }
+    } else {
+      assert.deepEqual(await row.locator('.net-viewer-rate').allTextContents(),
+        [row === guest ? '—' : '12.0 Mbps', speed]);
+      assert.deepEqual(await row.locator('.net-viewer-age').allTextContents(),
+        row === guest ? ['4500 ms'] : ['45 s', '4500 ms']);
+    }
+  }
+  if (!playback) assert.equal(await page.locator('.net-engine .net-value').innerText(), '12.0 Mbps');
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      'mobile viewer overflow in ' + id);
+    assert.ok(await names.evaluateAll(nodes => nodes.length === 3 && nodes.every(node =>
+      node.clientWidth > 0 && node.scrollWidth <= node.clientWidth)), 'clipped viewer names in ' + id);
+  }
+
+  // The swarm ages out half a second before delivery. Neither timer
+  // removes an independently matched Plex name.
+  await page.clock.runFor(1000);
+  if (playback) {
+    assert.match(await first.locator('.pb-swarm').innerText(), /Torrent download —/);
+    await metric(page, 'Delivery', '16.0 Mbps', first);
+  } else {
+    assert.deepEqual(await first.locator('.net-viewer-rate').allTextContents(), ['—', '16.0 Mbps']);
+  }
+  await page.clock.runFor(501);
+  if (playback) {
+    assert.equal(await first.locator('.pb-rate').innerText(), '—');
+    assert.equal(await first.locator('.pb-delivery').count(), 0);
+  } else {
+    assert.deepEqual(await rows.locator('.net-viewer-rate').allTextContents(), Array(6).fill('—'));
+    assert.equal(await rows.locator('.net-viewer-age').count(), 0);
+  }
+  assert.deepEqual((await names.allTextContents()).sort(), expected);
+  lab.expect([]);
+
+  // A fresh response without a Plex match must remove the old profile.
+  lab.viewers = { unmatched: true };
+  await page.clock.runFor(499);
+  await names.first().waitFor({ state: 'detached' });
+  lab.expect(['core']);
+  lab.viewers = {};
+  await poll(page, lab);
+  await names.first().waitFor();
+  lab.viewers = { hidden: true };
+  await poll(page, lab);
+  await names.first().waitFor({ state: 'detached' });
+  assert.ok(!(await page.content()).includes('Éva_2'), 'hidden profile retained');
+  if (!playback) assert.ok(await page.locator('.net-viewers').isHidden());
+}
+
 async function visit(browser, lab, id) {
-  const mobilePoll = !lab.telemetry && ['overview', 'playback', 'cache'].includes(id);
+  const mobilePoll = Boolean(lab.viewers) || (!lab.telemetry && ['overview', 'playback', 'cache'].includes(id));
   const context = await browser.newContext({
     httpCredentials: lab.credentials, ignoreHTTPSErrors: true, serviceWorkers: 'block',
     isMobile: mobilePoll || id === 'imports', hasTouch: mobilePoll || id === 'imports',
@@ -668,11 +746,12 @@ async function visit(browser, lab, id) {
     await page.getByText('Light', { exact: true }).click();
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
     lab.expect([]);
-    if (lab.telemetry) await telemetry(page, lab);
+    if (lab.viewers) await viewerRates(page, lab, id);
+    else if (lab.telemetry) await telemetry(page, lab);
     else if (lab.concurrent) await concurrentPlayback(page, lab);
     else await routes[id].check?.(page, lab);
     lab.expect([]);
-    if (polling && !lab.telemetry && !lab.concurrent) {
+    if (polling && !lab.telemetry && !lab.concurrent && !lab.viewers) {
       let previous, position;
       if (mobilePoll) {
         await page.setViewportSize({ width: 390, height: 700 });
@@ -707,7 +786,7 @@ async function visit(browser, lab, id) {
   }
   assert.deepEqual(errors, []);
   lab.expect([]);
-  console.log(lab.concurrent ? 'concurrent playback' : lab.telemetry ? 'telemetry' : id, 'passed');
+  console.log(lab.viewers ? id + ' viewers' : lab.concurrent ? 'concurrent playback' : lab.telemetry ? 'telemetry' : id, 'passed');
 }
 
 async function qualify() {
@@ -722,6 +801,11 @@ async function qualify() {
       try {
         console.log(engine.name(), browser.version());
         for (const id of Object.keys(routes)) await visit(browser, lab, id);
+        for (const id of ['playback', 'live-network']) {
+          lab.viewers = {};
+          await visit(browser, lab, id);
+          lab.viewers = null;
+        }
         lab.concurrent = {};
         await visit(browser, lab, 'playback');
         lab.concurrent = null;

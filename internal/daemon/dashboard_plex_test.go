@@ -40,6 +40,7 @@ func plexPollSetup(t *testing.T, handler http.HandlerFunc) (*config.Config, *das
 	globalConfig.Store(cfg)
 	t.Setenv(plexPollEnv, "1")
 	t.Setenv(playerEnv, "1")
+	t.Setenv(viewerEnv, "")
 	open := []dashboardPlexOpen{{Path: "/virtual/a/movie.mkv", ID: 1, OpenedAt: 100}}
 	p := newDashboardPlexPoller(func() []dashboardPlexOpen { return open })
 	t.Cleanup(p.client.CloseIdleConnections)

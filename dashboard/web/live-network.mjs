@@ -1,4 +1,4 @@
-import { watchVisible } from './app.mjs';
+import { watchVisible, safeText, plexDetails, sessionActivity } from './app.mjs';
 
 export const view = {
   id: 'live-network', title: 'Live network', group: 'Monitor', icon: 'live-network', render,
@@ -9,25 +9,30 @@ const number = n => n === null ? '—' : n.toLocaleString();
 const lastFreshSecond = 45;
 const rateBand = rate => rate ? Math.min(5, Math.max(1, Math.floor(Math.log10(rate)) - 2)) : 0;
 
-// Both views validate independently to keep each route's asset requests local.
-function safeText(value, limit) {
-  return typeof value === 'string' && value.trim() !== '' && new TextEncoder().encode(value).length <= limit &&
-    /^[\p{L}0-9 ()+'’-]+$/u.test(value) &&
-    !/[a-z0-9]{24}|[a-f0-9]{8}|\d{1,3}(?:[ -]+\d{1,3}){3}/iu.test(value) &&
-    !/\b(?:https?|udp|magnet|tracker|announce|password|passkey|secret|token|api[ -]*key|bearer|tmdb|imdb|tvdb|tt\d{7,})\b/iu.test(value);
-}
-
-function playerLabels(core) {
+function sessionLabels(core, swarm, elapsedMs) {
   const rows = core?.sessions;
   if (core?.sessions_visible !== true || !Array.isArray(rows) ||
-      rows.length > Math.min(64, count(core.open_sessions))) return [];
+      rows.length > Math.min(64, count(core.open_sessions))) return { players: [], viewers: [] };
   const labels = new Set();
+  const viewers = [];
   for (const row of rows) {
-    if (row?.confirmed === true && row.source === 'torrent' && safeText(row.player_label, 64)) {
+    if (row?.confirmed !== true) continue;
+    if (row.source === 'torrent' && safeText(row.player_label, 64)) {
       labels.add(row.player_label);
     }
+    const plex = plexDetails(row);
+    if (!plex?.viewer_label) continue;
+    const activity = sessionActivity(row, elapsedMs);
+    const deliveryAge = activity ? activity.age_ms + elapsedMs : null;
+    viewers.push({
+      name: plex.viewer_label, title: safeText(row.title, 160) ? row.title : 'Hidden title',
+      source: row.source, state: plex.state, shared: plex.torrent_shared === true,
+      torrent: swarm && row.source === 'torrent' ? count(row.rate_bps) : null,
+      delivery: activity?.delivery_bps ?? null, deliveryAge,
+      deliveryUntil: activity ? Date.now() + 6001 - deliveryAge : null,
+    });
   }
-  return [...labels];
+  return { players: [...labels], viewers };
 }
 
 export function snapshot(core, elapsedMs = 0) {
@@ -42,7 +47,7 @@ export function snapshot(core, elapsedMs = 0) {
     news.ready === true ? 'Ready' : 'Not ready');
   return {
     expiresInMs: swarm ? (lastFreshSecond + 1 - reported) * 1000 - elapsedMs : 0,
-    age, stale, rate, usenet, players: playerLabels(core),
+    age, stale, rate, usenet, ...sessionLabels(core, swarm, elapsedMs),
     speed: rateBand(rate),
     active: count(swarm?.active), peers: count(swarm?.peers), seeders: count(swarm?.seeders),
     sessions: count(core?.open_sessions), entries: count(memory?.entries),
@@ -183,7 +188,8 @@ export function watchNetwork(signal, receive, visibility = document, request = f
     receive(data, expire) {
       if (data.age !== null && !data.stale) {
         expire(() => {
-          receive({ ...data, stale: true, speed: 0, rate: null, peers: null, seeders: null, active: null });
+          const viewers = data.viewers.map(viewer => ({ ...viewer, torrent: null }));
+          receive({ ...data, viewers, stale: true, speed: 0, rate: null, peers: null, seeders: null, active: null });
         }, data.expiresInMs);
       }
       hasResult = true;
@@ -497,6 +503,51 @@ function routeDetails(graph) {
   } };
 }
 
+function viewerRate(kind, label, rate, age) {
+  const field = el('div', 'net-viewer-' + kind);
+  const value = el('dd');
+  value.append(el('span', 'net-viewer-rate', formatRate(rate)));
+  if (rate !== null) value.append(el('span', 'net-viewer-age', age));
+  field.append(el('dt', '', label), value);
+  return field;
+}
+
+function viewerList(signal) {
+  const section = el('section', 'net-viewers');
+  const list = el('ul');
+  section.append(el('h3', '', 'Plex viewers'), el('p', 'muted',
+    'Each row is a matched file session. Whole-torrent downloads can repeat across sessions. FUSE delivery measures file reads. Neither rate measures the viewer’s connection. Ages are at refresh.'), list);
+  const timers = [];
+  function clearTimers() {
+    timers.forEach(clearTimeout);
+    timers.length = 0;
+  }
+  signal.addEventListener('abort', clearTimers, { once: true });
+  return { section, update(data) {
+    clearTimers();
+    section.hidden = !data.viewers.length;
+    list.replaceChildren(...data.viewers.map(viewer => {
+      const item = el('li', 'net-viewer');
+      const name = el('div');
+      const source = viewer.source === 'torrent' ? 'Torrent' : 'Usenet';
+      const state = { playing: 'Playing', paused: 'Paused' }[viewer.state];
+      name.append(el('strong', 'net-viewer-name', viewer.name), el('span', 'muted', state ? source + ' · ' + state : source));
+      const rates = el('dl');
+      const torrent = viewerRate('torrent', 'Torrent download', viewer.torrent, data.age + ' s');
+      if (viewer.shared) torrent.append(el('dd', 'net-viewer-shared', 'Shared torrent'));
+      const remaining = viewer.deliveryUntil - Date.now();
+      const delivery = viewerRate('delivery', 'FUSE delivery', remaining > 0 ? viewer.delivery : null,
+        viewer.deliveryAge + ' ms');
+      if (remaining > 0) timers.push(setTimeout(() => {
+        delivery.replaceWith(viewerRate('delivery', 'FUSE delivery', null));
+      }, remaining));
+      rates.append(torrent, delivery);
+      item.append(name, el('span', 'net-viewer-title', viewer.title), rates);
+      return item;
+    }));
+  } };
+}
+
 function render(container, { signal }) {
   const panel = el('section', 'panel net-panel');
   const heading = el('header', 'panel-head');
@@ -511,6 +562,7 @@ function render(container, { signal }) {
   graph.append(drawing, ...nodes.map(node => node.button));
   const breakdown = contributions(graph);
   const routesPanel = routeDetails(graph);
+  const viewers = viewerList(signal);
   const metrics = flowMetrics();
   const freshness = el('span', 'net-freshness');
   const legend = el('div', 'net-legend');
@@ -529,7 +581,8 @@ function render(container, { signal }) {
   const name = el('summary');
   const explanation = el('p', 'muted');
   details.append(name, explanation);
-  panel.append(heading, rates, graph, legend, scale, breakdown.list, details, metrics.list, routesPanel.current, routesPanel.history);
+  panel.append(heading, rates, graph, legend, scale, breakdown.list, details, metrics.list,
+    viewers.section, routesPanel.current, routesPanel.history);
   container.replaceChildren(panel);
 
   let selected = 'engine';
@@ -570,6 +623,7 @@ function render(container, { signal }) {
     breakdown.update(flow);
     metrics.update(flow, data);
     routesPanel.update(flow, data.requestedAt);
+    viewers.update(data);
     const status = data.checking ? 'Checking Core…' : data.error || (data.stale ? 'Swarm stale' :
       data.rate === null ? 'Swarm unavailable' : flow.state === 'legacy' ? 'Swarm ↓ ' + formatRate(data.rate) : 'Swarm');
     summary.textContent = data.rate === null ? status : [

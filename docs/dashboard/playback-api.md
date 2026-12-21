@@ -150,9 +150,31 @@ the following fields.
 | `decision` | `directplay`, `copy`, `transcode` or `unknown`. |
 | `video_codec`, `audio_codec`, `resolution` | Recognized source media values or `unknown`. |
 | `player_label` | Optional screened player name, only with the separate [label setting](#optional-player-labels). |
+| `viewer_label` | Optional screened Plex account or profile name with the [viewer setting](#optional-plex-viewers). |
+| `torrent_shared` | True when a named row shares a torrent with another open session. |
 
-Core keeps the sample in memory. Paths, user names, addresses, client
-identifiers and session keys are excluded from the response.
+Core keeps the sample in memory. The response excludes paths, addresses,
+account and client identifiers and session keys.
+
+## Optional Plex viewers
+
+With Plex sessions enabled, set `FLODNI_DASHBOARD_PLEX_VIEWERS=1` on
+Core and restart to share names. The default is off. Remove the variable
+and restart to disable it. Review access first. **Every Core caller with
+the read scope and every connected Dashboard viewer can see these names
+alongside playback activity.** Player labels are a separate option.
+
+Only a fresh, unique match can supply a name. Core uses the screened
+`User.title` from the current Plex session, up to 64 UTF-8 bytes.
+A missing or unsafe name leaves the row unnamed. Two Plex sessions
+watching the same file cannot be distinguished by the file path, so
+neither receives a guessed name. Names stay out of traffic history.
+
+The existing `rate_bps` belongs to the whole torrent. Multiple open files
+can share that rate, including files with no Plex match. On a truncated
+list, Core withholds the named row's rate if sharing remains uncertain.
+Never add shared rates or divide them among viewers. The session's own
+`activity.delivery_bps` measures file bytes delivered through FUSE.
 
 See [session delivery and recent stalls](activity.md) for the optional
 `activity` and `recent_stalls` fields.

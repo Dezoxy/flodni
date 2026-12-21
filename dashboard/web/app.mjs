@@ -69,6 +69,65 @@ export function watchVisible(signal, visibility, { read, receive, pause, once = 
   return resume();
 }
 
+export function safeText(value, limit) {
+  return typeof value === 'string' && value.trim() !== '' && new TextEncoder().encode(value).length <= limit &&
+    /^[\p{L}0-9 ()+'’-]+$/u.test(value) &&
+    !/[a-z0-9]{24}|[a-f0-9]{8}|\d{1,3}(?:[ -]+\d{1,3}){3}/iu.test(value) &&
+    !/\b(?:https?|udp|magnet|tracker|announce|password|passkey|secret|token|api[ -]*key|bearer|tmdb|imdb|tvdb|tt\d{7,})\b/iu.test(value);
+}
+
+// Keep each optional group independent. Only copy measured values and known
+// enum strings into the view, even when a newer Core adds more fields.
+const count = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
+const nullableCount = value => value === null || count(value) !== null;
+const plexChoices = {
+  state: ['playing', 'paused'],
+  decision: ['directplay', 'copy', 'transcode'],
+  client: ['Plex Web', 'Plex for Android', 'Plex for iOS', 'Plex for Apple TV', 'Plex for Roku',
+    'Plex for Mac', 'Plex for Windows', 'Plex for Linux', 'Plex HTPC', 'Plex for Samsung',
+    'Plex for LG', 'Plex for Android (TV)'],
+  video_codec: ['h264', 'hevc', 'av1', 'vp9', 'mpeg2video', 'mpeg4', 'vc1'],
+  audio_codec: ['aac', 'ac3', 'eac3', 'truehd', 'dca', 'dts', 'flac', 'mp3', 'opus', 'pcm'],
+  resolution: ['sd', '480', '576', '720', '1080', '2160', '4k', '8k'],
+};
+
+function safeViewer(value) {
+  if (typeof value !== 'string' || value.trim() !== value || !/\p{L}/u.test(value)) return false;
+  if (/fl_[a-zA-Z0-9_-]{43}/.test(value)) return false;
+  const text = value.replaceAll('_', ' ');
+  return safeText(text, 64) && !/secret|token|password|passkey|bearer|api[ -]*key/iu.test(text);
+}
+
+export function plexDetails({ confirmed, source, plex: match }) {
+  if (!match || confirmed !== true || !['torrent', 'usenet'].includes(source)) return;
+  const { position_ms, duration_ms } = match;
+  if (!nullableCount(position_ms) || !nullableCount(duration_ms) || duration_ms === 0 ||
+      (duration_ms !== null && position_ms > duration_ms)) return;
+  const plex = { position_ms, duration_ms };
+  for (const [key, choices] of Object.entries(plexChoices)) {
+    if (match[key] !== 'unknown' && !choices.includes(match[key])) return;
+    plex[key] = match[key];
+  }
+  if (safeText(match.player_label, 64)) plex.player_label = match.player_label;
+  if (safeViewer(match.viewer_label)) {
+    plex.viewer_label = match.viewer_label;
+    if (source === 'torrent' && match.torrent_shared === true) plex.torrent_shared = true;
+  }
+  return plex;
+}
+
+export function sessionActivity({ activity, source, ahead_bytes }, elapsedMs) {
+  if (!activity) return;
+  const { age_ms, interval_ms, delivery_bps, average_bps, buffer_seconds, ram_bytes, disk_bytes, fetch_bytes } = activity;
+  const sources = [ram_bytes, disk_bytes, fetch_bytes];
+  if (![age_ms, interval_ms, delivery_bps, average_bps].every(n => count(n) !== null) ||
+      age_ms + elapsedMs > 6000 || !interval_ms || interval_ms > 6000 ||
+      !(sources.every(n => n === null) || (source === 'torrent' && sources.every(n => count(n) !== null)))) return;
+  if (buffer_seconds !== null && (count(ahead_bytes) === null || !delivery_bps || !average_bps ||
+      buffer_seconds !== Math.floor(ahead_bytes / average_bps))) return;
+  return { age_ms, interval_ms, delivery_bps, average_bps, buffer_seconds, ram_bytes, disk_bytes, fetch_bytes };
+}
+
 export const views = [
   moduleView('overview', 'Overview', 'Monitor', coreRefresh),
   moduleView('live-network', 'Live network', 'Monitor', coreRefresh),

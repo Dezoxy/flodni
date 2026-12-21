@@ -81,11 +81,7 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := dashboardPlayback(views, sample)
 	plex := dashboardPlexRows(visible)
-	for i, v := range views {
-		if rows[i].Source == "torrent" {
-			plex.apply(dashboardPlexRow{path: v.Path, hash: v.Hash}, &rows[i])
-		}
-	}
+	plex.applyTorrents(total, views, rows)
 	usenetTotal, rows := dashboardUsenetPlayback(visible, rows, plex)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(dashboardSummary{

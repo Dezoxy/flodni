@@ -108,3 +108,6 @@ Core uses the configured Plex URL and token. Authenticated readers can
 see matched playback details and screened titles for torrent and Usenet
 rows. Player names still require the separate label setting. Remove the
 variable and restart to return to webhook-only operation.
+
+[Viewer names](playback-api.md#optional-plex-viewers) require polling
+and a separate opt-in on Core. Review reader access before enabling it.

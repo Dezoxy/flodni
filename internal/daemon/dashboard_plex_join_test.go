@@ -132,7 +132,8 @@ func TestDashboardPlexJoinUsenet(t *testing.T) {
 	})
 	node, _ := newSequentialUsenetVideo(t)
 	node.path = "usenet/private/movie.mkv"
-	video := strings.Replace(plexPollVideo, "/media/a/movie.mkv", "/media/"+node.path, 1)
+	t.Setenv(viewerEnv, "1")
+	video := strings.Replace(viewerVideo(`{"title":"Guest_2"}`), "/media/a/movie.mkv", "/media/"+node.path, 1)
 	setTitle := func(title string) {
 		body.Store(plexPollBody(strings.Replace(video, "{", `{"title":"`+title+`",`, 1)))
 	}
@@ -150,6 +151,9 @@ func TestDashboardPlexJoinUsenet(t *testing.T) {
 	if row := checkPlexJoin(t, 1, true); row["title"] != "Sample Movie" || row["source"] != "usenet" ||
 		row["player_label"] != nil || row["plex"].(map[string]any)["player_label"] != "Front TV" {
 		t.Fatal("wrong Usenet metadata or label scope")
+	}
+	if plex := checkPlexJoin(t, 1, true)["plex"].(map[string]any); plex["viewer_label"] != "Guest_2" || plex["torrent_shared"] != nil {
+		t.Fatal("incorrect Usenet viewer or torrent marker")
 	}
 	if len(dashboardRows(t, 1, false)) != 0 || requests.Load() != 1 {
 		t.Fatal("unauthenticated rows or viewer request to Plex")

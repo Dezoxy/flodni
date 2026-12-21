@@ -59,6 +59,10 @@ and file size expand together. On refresh, their details stay open only
 if the number of matching rows stays the same. These fields cannot
 uniquely identify a session.
 
+- With [Plex viewers](playback-api.md#optional-plex-viewers) enabled,
+  matched rows can show an account or profile name. Torrent download is
+  the whole torrent's rate, which can be shared across several files.
+  Compare [Live network](live-network.md) for individual file delivery.
 - **Player** displays a screened player label when Core supplies one for
   confirmed playback. A matched Plex label takes precedence over an older
   torrent webhook label. A label can describe more than one session.
