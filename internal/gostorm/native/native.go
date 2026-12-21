@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 
 	"flodni/internal/gostorm/settings"
@@ -17,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/anacrolix/torrent"
 )
 
 // TorrentStats is used by NativeClient methods to report torrent status.
@@ -1081,11 +1084,11 @@ func FilePieces(hash string, fileID int, from, limit int64) *FilePieceMap {
 }
 
 func filePieces(t *torr.Torrent, fileID int, from, limit int64) *FilePieceMap {
-	// Close can clear the wrapper pointer at any time. Keep one generation
-	// for the file offset, piece length and the engine's locked bitmap read.
 	live := t.UnderlyingTorrent()
 	file := t.ResidentFile(live, fileID)
-	if file == nil {
+	// Close can clear the wrapper pointer at any time. Keep one generation
+	// for the file offset, piece length and the engine's locked bitmap read.
+	if file == nil || file.Offset() < 0 || file.Offset() > math.MaxInt64-(limit-1) {
 		return nil
 	}
 	info := live.Info()
@@ -1093,8 +1096,36 @@ func filePieces(t *torr.Torrent, fileID int, from, limit int64) *FilePieceMap {
 		return nil
 	}
 	pl := info.PieceLength
-	first := int((file.Offset() + from) / pl)
-	last := int((file.Offset() + limit - 1) / pl)
-	return &FilePieceMap{PieceLen: pl, FileOffset: file.Offset(), First: first,
-		Complete: live.CompletePieces(first, last-first+1)}
+	first := (file.Offset() + from) / pl
+	last := (file.Offset() + (limit - 1)) / pl
+	if last > math.MaxInt || last-first >= int64(math.MaxInt) {
+		return nil
+	}
+	return &FilePieceMap{PieceLen: pl, FileOffset: file.Offset(), First: int(first),
+		Complete: live.CompletePieces(int(first), int(last-first+1))}
+}
+
+// FilePiecesBounded is a best-effort demand observation. It skips busy
+// registries and missing cached file tables, and bounds the bitmap work.
+func FilePiecesBounded(hash string, fileID int, from, limit int64, maxPieces int) *FilePieceMap {
+	if from < 0 || limit <= from || maxPieces <= 0 {
+		return nil
+	}
+	file := torr.TryTelemetryFile(hash, fileID)
+	if file == nil || limit > file.Length() {
+		return nil
+	}
+	return filePiecesBounded(file, from, limit, maxPieces)
+}
+
+func filePiecesBounded(file *torrent.File, from, limit int64, maxPieces int) *FilePieceMap {
+	if file == nil || file.Offset() < 0 || file.Offset() > math.MaxInt64-limit {
+		return nil
+	}
+	off := file.Offset()
+	pl, first, complete := file.Torrent().TryCompletePieces(off+from, off+limit, maxPieces)
+	if complete == nil {
+		return nil
+	}
+	return &FilePieceMap{PieceLen: pl, FileOffset: off, First: first, Complete: complete}
 }

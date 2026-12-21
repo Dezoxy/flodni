@@ -58,6 +58,38 @@ const rateFields = {
   ram: 'ram_bps', disk: 'disk_bps', fetch: 'fetch_bps',
 };
 
+function routeHistory(t) {
+  const history = t?.history, routes = t?.route_history;
+  if (!Array.isArray(history) || !history.length || history.length > 256 ||
+      !Array.isArray(routes) || routes.length !== history.length) return [];
+  const rows = [];
+  const valid = (row, length) => Array.isArray(row) && row.length === length && row.every(n => count(n) !== null);
+  for (const [i, base] of history.entries()) {
+    if (!valid(base, 7)) return [];
+    const [age, interval, torrent, usenet, delivery, ram, disk] = base;
+    if (age >= 3600000 || !interval || interval >= 66000 || (i && age + interval > rows.at(-1).age)) return [];
+    const rates = { torrent, usenet, delivery, ram, disk };
+    rows.push({ age, interval, rates });
+    const row = routes[i];
+    if (row === null) continue;
+    if (!valid(row, 17) || age !== row[0] || interval !== row[1]) return [];
+    const [, , torrentDelivery, usenetDelivery, fetch, torrentUnknown, ramFill, ramEviction, warmupWrite,
+      demand, verified, unobserved, readAhead, usenetRam, usenetDisk, usenetNetwork, usenetUnknown] = row;
+    // Each component rounds down separately, losing at most N - 1 bytes/s.
+    const combined = delivery - torrentDelivery - usenetDelivery;
+    const torrentGap = torrentDelivery - ram - disk - fetch - torrentUnknown;
+    const usenetGap = usenetDelivery - usenetRam - usenetDisk - usenetNetwork - usenetUnknown;
+    if (combined < 0 || combined > 1 || torrentGap < 0 || torrentGap > 3 ||
+        usenetGap < 0 || usenetGap > 3 || verified + unobserved > demand) return [];
+    Object.assign(rates, { torrentDelivery, usenetDelivery, fetch, torrentUnknown, ramFill, ramEviction,
+      warmupWrite, demand, verified, unobserved, readAhead, usenetRam, usenetDisk, usenetNetwork, usenetUnknown });
+  }
+  const last = rows.at(-1);
+  if (routes.at(-1) === null || last.age !== t.age_ms || last.interval !== t.interval_ms ||
+      Object.entries(rateFields).some(([key, field]) => last.rates[key] !== t[field])) return [];
+  return rows;
+}
+
 function trafficSample(core) {
   const t = core?.traffic;
   return {
@@ -65,6 +97,7 @@ function trafficSample(core) {
     enabled: core?.usenet?.enabled !== false,
     age: count(t?.age_ms), interval: count(t?.interval_ms),
     rates: Object.fromEntries(Object.entries(rateFields).map(([key, field]) => [key, count(t?.[field])])),
+    history: routeHistory(t),
     sockets: count(core?.io?.connected_sockets), transfers: count(core?.io?.active_transfers),
   };
 }
@@ -77,10 +110,12 @@ export function liveFlow(data, elapsed = Math.max(0, Date.now() - data.requested
   const legacy = s.legacy && !seenTraffic;
   const stale = !s.legacy && age > 6000;
   const fresh = !stale && s.age !== null && s.interval > 0 && s.interval <= 6000;
+  const history = fresh ? s.history : [];
   const rates = Object.fromEntries(Object.keys(rateFields).map(key => [key, fresh ? s.rates[key] : null]));
+  if (history.length) Object.assign(rates, history.at(-1).rates);
   if (legacy) rates.torrent = data.rate;
   return {
-    rates, state: legacy ? 'legacy' : stale ? 'stale' : fresh ? 'fresh' : 'unavailable',
+    rates, history, state: legacy ? 'legacy' : stale ? 'stale' : fresh ? 'fresh' : 'unavailable',
     expires: s.legacy || stale ? null : 6001 - age,
     sockets: stale ? null : s.sockets, transfers: stale ? null : s.transfers,
     news: Boolean(data.usenet || (s.enabled && (fresh || s.sockets !== null || s.transfers !== null))),
@@ -182,10 +217,11 @@ const stages = [
 ];
 
 // Keep paths mounted across polls so width changes can transition in place.
-// Branches feeding the caches have no rate of their own.
 const wires = [
   ['torrent', 'M80 340H300'],
   ['usenet', 'M80 810H300'],
+  ['ramFill', 'M300 340C410 340 410 190 520 190'],
+  ['warmupWrite', 'M300 340C410 340 410 540 520 540'],
   ['ram', 'M520 190C650 190 610 360 740 360'],
   ['disk', 'M520 540C650 540 610 360 740 360'],
   ['fetch', 'M300 340C450 340 550 360 740 360'],
@@ -193,20 +229,30 @@ const wires = [
   ['delivery', 'M740 360H920'],
 ];
 
+function percentage(share) {
+  if (share === null) return '—';
+  if (share > 0 && share < .01) return '<1%';
+  if (share > .99 && share < 1) return '>99%';
+  return Math.round(share * 100) + '%';
+}
+
+export function verifiedReading({ demand, verified, unobserved }) {
+  return formatRate(verified) + ' · ' + percentage(demand > unobserved ? verified / demand : null);
+}
+
 export function routeReading({ rates, news }, key) {
-  const rate = rates[key];
+  const rate = rates[key] ?? null;
   let total = rates.delivery;
   if (key === 'torrent' || key === 'usenet') {
     const usenet = news ? rates.usenet : 0;
     total = rates.torrent === null || usenet === null ? null : rates.torrent + usenet;
+  } else if (key === 'ramFill' || key === 'warmupWrite') {
+    total = rate === null ? null : rates.ramFill + rates.warmupWrite;
   }
   // Never redistribute unmeasured bytes across the known paths.
   const share = total > 0 && rate !== null && rate <= total ? rate / total : null;
   const width = rate > 0 ? 3 + 9 * (share ?? 0) : 1.8;
-  let percent = share === null ? '—' : Math.round(share * 100) + '%';
-  if (share > 0 && share < .01) percent = '<1%';
-  if (share > .99 && share < 1) percent = '>99%';
-  return { width, rate: formatRate(rate), percent };
+  return { width, rate: formatRate(rate), percent: percentage(share) };
 }
 
 function routes() {
@@ -215,8 +261,7 @@ function routes() {
   });
   const group = svg('g', {});
   const fan = svg('g', { class: 'net-fan' });
-  group.append(fan, svg('path', { class: 'net-route', d:
-    'M300 340C410 340 410 190 520 190M300 340C410 340 410 540 520 540' }));
+  group.append(fan);
   const edges = wires.map(([key, d]) => {
     const edge = svg('g', { class: 'net-edge', 'data-route': key });
     const track = svg('path', { class: 'net-track', d });
@@ -231,7 +276,7 @@ function routes() {
       const rate = flow.rates[key];
       const hidden = key.startsWith('usenet') && !flow.news;
       edge.setAttribute('visibility', hidden ? 'hidden' : 'visible');
-      const band = hidden || rate === null ? 'unknown' : String(rateBand(rate));
+      const band = rate === undefined ? 'logical' : hidden || rate === null ? 'unknown' : String(rateBand(rate));
       if (edge.dataset.speed !== band) edge.dataset.speed = band;
       track.setAttribute('stroke-width', routeReading(flow, key).width);
     }
@@ -290,6 +335,7 @@ function contributions(graph) {
   list.setAttribute('aria-label', 'Share of file delivery');
   const sources = [
     ['ram', 'RAM cache'], ['disk', 'Warmup disk'], ['fetch', 'Engine fetch'], ['usenetDelivery', 'Usenet delivery'],
+    ['torrentUnknown', 'Unattributed torrent'],
   ].map(([key, label]) => {
     const item = el('div');
     item.dataset.source = key;
@@ -309,6 +355,13 @@ function contributions(graph) {
       graph.append(caption);
     }
     return flow => {
+      if (key === 'torrentUnknown') {
+        if (!(flow.rates[key] > 0)) {
+          item.remove();
+          return;
+        }
+        if (!item.parentNode) list.append(item);
+      }
       const reading = routeReading(flow, key);
       item.hidden = key === 'usenetDelivery' && !flow.news;
       rate.textContent = reading.rate;
@@ -341,6 +394,109 @@ function flowMetrics() {
   return { list, update: (flow, data) => metrics.forEach(set => set(flow, data)) };
 }
 
+function measurements(rates, news, historical = false) {
+  const content = document.createDocumentFragment();
+  function group(title, labels) {
+    const list = el('dl', 'net-measures');
+    for (const [key, label] of Object.entries(labels)) {
+      if (rates[key] === undefined || (!news && key.startsWith('usenet'))) continue;
+      const item = el('div');
+      item.dataset.measure = key;
+      const value = key === 'verified' ? verifiedReading(rates) : formatRate(rates[key]);
+      const measurement = el('dd', '', value);
+      measurement.title = number(rates[key]) + ' bytes/s';
+      item.append(el('dt', '', label), measurement);
+      list.append(item);
+    }
+    content.append(el('h3', '', title), list);
+  }
+  if (historical) {
+    group('Downloads and file delivery', {
+      torrent: 'Torrent download', usenet: 'Usenet download', delivery: 'File delivery',
+      torrentDelivery: 'Torrent delivery', usenetDelivery: 'Usenet delivery',
+      ram: 'RAM delivery', disk: 'Warmup delivery', fetch: 'Engine fetch',
+    });
+    if (rates.demand === undefined) {
+      content.append(el('p', 'muted', 'Attribution unavailable for this interval.'));
+      return content;
+    }
+  }
+  group('Cache work and torrent delivery', {
+    ramFill: 'RAM fill', warmupWrite: 'Warmup writes', ramEviction: 'RAM budget evictions',
+    torrentUnknown: 'Unattributed torrent delivery',
+  });
+  group('Engine reads', {
+    demand: 'Demand', verified: 'Verified at start', unobserved: 'Unobserved demand', readAhead: 'Read-ahead',
+  });
+  content.append(el('p', 'muted', 'Verified at start counts bytes in pieces already complete when a read began. The percentage uses all demand, including reads without a snapshot. A dash means there was no demand or no snapshot was available.'));
+  if (news) group('Successful Usenet delivery', {
+    usenetRam: 'From RAM', usenetDisk: 'From disk', usenetNetwork: 'From network', usenetUnknown: 'Unattributed',
+  });
+  return content;
+}
+
+function intervalLabel(ms) {
+  if (ms < 1000) return ms + ' ms';
+  const minutes = Math.floor(ms / 60000);
+  return (minutes ? minutes + 'm ' : '') + (ms % 60000) / 1000 + ' s';
+}
+
+function routeDetails(graph) {
+  const current = el('section', 'net-current');
+  const captions = ['ramFill', 'warmupWrite'].map(key => {
+    const caption = el('span', 'net-work-label');
+    caption.dataset.source = key;
+    caption.setAttribute('aria-hidden', 'true');
+    const value = el('span', 'net-value');
+    caption.append(key === 'ramFill' ? 'RAM fill' : 'Warmup writes', value);
+    graph.append(caption);
+    return rates => {
+      caption.hidden = rates[key] === undefined;
+      value.textContent = formatRate(rates[key] ?? null);
+    };
+  });
+  const history = el('details', 'net-history');
+  const selection = el('select');
+  selection.setAttribute('aria-label', 'Historical interval');
+  const note = el('p', 'muted');
+  const sample = el('div');
+  history.append(el('summary', '', 'Route history'), note, selection, sample);
+
+  // Neither array indexes nor relative ages identify an interval across polls.
+  // Hold one bounded history while open and keep the live view independent.
+  let latest;
+  history.ontoggle = () => {
+    if (!history.open || history.hidden) return;
+    const { news, captured } = latest;
+    const rows = latest.rows.toReversed();
+    note.textContent = 'Ages at ' + captured.toLocaleTimeString() + '. Close and reopen to refresh this snapshot.';
+    selection.replaceChildren(...rows.map(({ age, interval, rates }) => {
+      const gap = rates.demand === undefined ? ' · Attribution unavailable' : '';
+      const option = el('option', '', intervalLabel(age) + ' ago · ' + intervalLabel(interval) + ' interval' + gap);
+      option.title = number(age) + ' ms ago · ' + number(interval) + ' ms interval';
+      return option;
+    }));
+    selection.onchange = () => sample.replaceChildren(measurements(rows[selection.selectedIndex].rates, news, true));
+    selection.onchange();
+  };
+  return { current, history, update(flow, requestedAt) {
+    const available = flow.history.length > 0;
+    current.hidden = history.hidden = !available;
+    captions.forEach(set => set(flow.rates));
+    if (!available) {
+      latest = null;
+      history.open = false;
+      selection.onchange = null;
+      selection.replaceChildren();
+      sample.replaceChildren();
+      current.replaceChildren();
+      return;
+    }
+    latest = { rows: flow.history, news: flow.news, captured: new Date(requestedAt) };
+    current.replaceChildren(measurements(flow.rates, flow.news));
+  } };
+}
+
 function render(container, { signal }) {
   const panel = el('section', 'panel net-panel');
   const heading = el('header', 'panel-head');
@@ -354,6 +510,7 @@ function render(container, { signal }) {
   const nodes = stages.map(stage);
   graph.append(drawing, ...nodes.map(node => node.button));
   const breakdown = contributions(graph);
+  const routesPanel = routeDetails(graph);
   const metrics = flowMetrics();
   const freshness = el('span', 'net-freshness');
   const legend = el('div', 'net-legend');
@@ -366,13 +523,13 @@ function render(container, { signal }) {
   legend.append(el('span', 'net-density', 'Peers · up to 64 dots'),
     el('span', 'net-measured', 'Active'), el('span', 'net-idle', 'Zero'),
     el('span', 'net-unknown', 'Unknown rate'), el('span', 'net-logical', 'Logical route'), freshness, motion);
-  const scale = el('p', 'net-scale', 'Widths compare downloads and deliveries separately. Percentages show each path’s share of file delivery.');
+  const scale = el('p', 'net-scale', 'Widths compare downloads, cache work and file delivery separately. Cache fills and writes can reuse data in RAM or on disk. The percentages below show shares of file delivery.');
   const details = el('details', 'net-details');
   details.id = 'net-details';
   const name = el('summary');
   const explanation = el('p', 'muted');
   details.append(name, explanation);
-  panel.append(heading, rates, graph, legend, scale, breakdown.list, details, metrics.list);
+  panel.append(heading, rates, graph, legend, scale, breakdown.list, details, metrics.list, routesPanel.current, routesPanel.history);
   container.replaceChildren(panel);
 
   let selected = 'engine';
@@ -412,6 +569,7 @@ function render(container, { signal }) {
     }));
     breakdown.update(flow);
     metrics.update(flow, data);
+    routesPanel.update(flow, data.requestedAt);
     const status = data.checking ? 'Checking Core…' : data.error || (data.stale ? 'Swarm stale' :
       data.rate === null ? 'Swarm unavailable' : flow.state === 'legacy' ? 'Swarm ↓ ' + formatRate(data.rate) : 'Swarm');
     summary.textContent = data.rate === null ? status : [

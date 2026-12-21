@@ -277,7 +277,7 @@ func (v *usenetVideo) Read(ctx context.Context, handle fs.FileHandle, dest []byt
 			defer release()
 		}
 	}
-	n, err := v.lib.ReadAt(ctx, v.file, dest, off)
+	n, sources, err := v.lib.ReadAtWithSources(ctx, v.file, dest, off)
 	switch {
 	case errors.Is(ctx.Err(), context.Canceled):
 		return nil, syscall.EINTR
@@ -288,6 +288,9 @@ func (v *usenetVideo) Read(ctx context.Context, handle fs.FileHandle, dest []byt
 		return nil, syscall.EIO
 	}
 	end = off + int64(n)
-	deliveredUsenet.Add(int64(n))
+	deliveredUsenet.ram.Add(sources.RAMBytes)
+	deliveredUsenet.disk.Add(sources.DiskBytes)
+	deliveredUsenet.network.Add(sources.NetworkBytes)
+	deliveredUsenet.unknown.Add(sources.UnknownBytes)
 	return fuse.ReadResultData(dest[:n]), 0
 }

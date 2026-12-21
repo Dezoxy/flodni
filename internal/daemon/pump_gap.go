@@ -92,6 +92,7 @@ func (r speculativeChunk) fetch(ctx context.Context, valid func() bool) bool {
 	}
 	data := (*buf)[:n]
 	got, err := nativeBridge.FetchBlockContext(ctx, r.hash, r.fileID, r.start, data)
+	countEngineReadAhead(got)
 	if err != nil || got <= 0 {
 		return false
 	}

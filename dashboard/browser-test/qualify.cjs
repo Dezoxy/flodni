@@ -396,6 +396,8 @@ function networkWidths(page) {
 }
 
 async function networkSources(page) {
+  assert.equal(await page.locator('.net-current:visible, .net-history:visible').count(), 0);
+  assert.equal(await page.locator('[data-route][data-speed="logical"]').count(), 2);
   const sources = page.locator('.net-contributions');
   assert.deepEqual(await sources.locator('dt').allTextContents(),
     ['RAM cache', 'Warmup disk', 'Engine fetch', 'Usenet delivery']);
@@ -419,6 +421,71 @@ async function networkSources(page) {
       'mobile network sources overflow at ' + width);
   }
   await page.setViewportSize({ width: 1440, height: 940 });
+}
+
+async function networkRoutes(page, lab) {
+  const current = page.locator('.net-current');
+  const history = page.locator('details.net-history');
+  const select = history.locator('select');
+  const reading = (scope, key) => scope.locator('[data-measure="' + key + '"] dd');
+  // The previous sample expired 1001 ms into this poll interval.
+  lab.telemetry = { active: true, routes: true, age: 0 };
+  await page.clock.runFor(999);
+  await current.waitFor();
+  lab.expect(['core']);
+  const widths = await networkWidths(page);
+  // Both warmup writes and engine fetches measure 4 Mbps, out of 22 and 38 respectively.
+  assert.ok(widths.ramFill > widths.warmupWrite && widths.warmupWrite > widths.fetch);
+  const captions = page.locator('.net-work-label:visible .net-value');
+  assert.deepEqual(await captions.allTextContents(), ['18.0 Mbps', '4.0 Mbps']);
+  const unknown = page.locator('.net-contributions [data-source=torrentUnknown]:visible');
+  assert.equal(await unknown.locator('.net-rate').innerText(), '2.0 Mbps');
+  assert.equal(await unknown.locator('.net-share').innerText(), '5%');
+  for (const [key, value] of Object.entries({
+    ramFill: '18.0 Mbps', warmupWrite: '4.0 Mbps', ramEviction: '2.0 Mbps',
+    demand: '8.0 Mbps', verified: '6.0 Mbps · 75%', unobserved: '1.0 Mbps', readAhead: '14.0 Mbps',
+    torrentUnknown: '2.0 Mbps', usenetRam: '4.0 Mbps', usenetDisk: '2.0 Mbps',
+    usenetNetwork: '1.6 Mbps', usenetUnknown: '400.0 kbps',
+  })) {
+    assert.equal(await reading(current, key).innerText(), value, key);
+  }
+  await disclose(page, '.net-history');
+  assert.equal(await reading(history, 'delivery').innerText(), '38.0 Mbps');
+  await select.selectOption({ index: 2 });
+  assert.match(await select.locator('option:checked').textContent(), /Attribution unavailable/);
+  assert.ok(await reading(history, 'ramFill').isHidden());
+  assert.equal(await reading(history, 'delivery').innerText(), '34.9 Mbps');
+  await select.selectOption({ index: 1 });
+  const selected = await select.locator('option:checked').textContent();
+  assert.equal(selected, '2 s ago · 2 s interval');
+  assert.equal(await reading(history, 'ramFill').innerText(), '0 bps');
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.equal(await captions.count(), 0);
+    assert.ok(await select.isVisible());
+    assert.ok(await reading(current, 'verified').isVisible());
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      'mobile route history overflow at ' + width);
+  }
+  await page.setViewportSize({ width: 1440, height: 940 });
+  lab.telemetry = { active: false, routes: true, age: 5000 };
+  await poll(page, lab);
+  await reading(current, 'ramFill').filter({ hasText: /^0 bps$/ }).waitFor();
+  assert.equal(await reading(current, 'torrentUnknown').innerText(), '0 bps');
+  assert.ok(await unknown.isHidden());
+  assert.equal(await select.locator('option:checked').textContent(), selected);
+  assert.equal(await page.locator('[data-route=ramFill]').getAttribute('data-speed'), '0');
+  assert.equal((await networkWidths(page)).warmupWrite, widths.delivery);
+  await select.selectOption({ index: 0 });
+  assert.equal(await reading(history, 'ramFill').innerText(), '18.0 Mbps');
+  await history.locator('summary').press('Enter');
+  await disclose(page, '.net-history');
+  await reading(history, 'ramFill').filter({ hasText: /^0 bps$/ }).waitFor();
+  await page.clock.runFor(1001);
+  assert.ok(await current.isHidden());
+  assert.ok(await history.isHidden());
+  assert.ok(await unknown.isHidden());
+  assert.equal(await page.locator('[data-route][data-speed="logical"]').count(), 2);
 }
 
 async function telemetry(page, lab) {
@@ -540,6 +607,7 @@ async function telemetry(page, lab) {
   assert.deepEqual(await values('.net-contributions .net-rate'), Array(4).fill('—'));
   assert.deepEqual(await values('.net-contributions .net-share'), Array(4).fill('—'));
   assert.equal(await page.locator('[data-route][data-speed="unknown"]').count(), 7);
+  await networkRoutes(page, lab);
   assert.ok(lab.safe(await page.content()), 'private DOM marker');
 }
 

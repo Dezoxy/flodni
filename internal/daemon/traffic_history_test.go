@@ -16,6 +16,7 @@ func TestTrafficHistoryWire(t *testing.T) {
 		t.Fatal("baseline was reported as idle")
 	}
 	at := start.Add(2500 * time.Millisecond)
+	// With no matching attribution, preserve the original wire format.
 	h.observe(at, trafficCounters{
 		Torrent: 125, Usenet: 50, TorrentDelivery: 22, UsenetDelivery: 4,
 		RAM: 5, Disk: 10, Fetch: 6,
@@ -90,6 +91,7 @@ func TestTrafficHistoryRetentionAndWeighting(t *testing.T) {
 	for range 1200 {
 		at = at.Add(2 * time.Second)
 		c.Torrent += 60
+		c.routes.ramFill += 60
 		h.observe(at, c)
 		at = at.Add(4 * time.Second)
 		h.observe(at, c)
@@ -101,6 +103,10 @@ func TestTrafficHistoryRetentionAndWeighting(t *testing.T) {
 	for i, row := range got.History {
 		if row[0] >= 3600000 || (i > 0 && got.History[i-1][0] != row[0]+row[1]) {
 			t.Fatalf("gap, overlap or expired row %d: %v", i, row)
+		}
+		route := got.RouteHistory[i]
+		if route == nil || route[0] != row[0] || route[1] != row[1] || route[6] != row[2] {
+			t.Fatalf("misaligned or unweighted routes at row %d: %v", i, route)
 		}
 		if i < 55 && (row[1] != 60000 || row[2] != 10) {
 			t.Fatalf("coarse point %d was not weighted by duration: %v", i, row)
@@ -186,5 +192,63 @@ func TestTrafficHistoryForgetsExpiredRowsDuringGap(t *testing.T) {
 				t.Fatal("expired counter endpoints remain in storage")
 			}
 		}
+	}
+}
+
+func TestTrafficHistoryRouteWire(t *testing.T) {
+	var h trafficHistory
+	at := time.Unix(100, 0)
+	h.observe(at, trafficCounters{})
+	at = at.Add(2500 * time.Millisecond)
+	h.observe(at, trafficCounters{TorrentDelivery: 22, RAM: 5, Disk: 10, Fetch: 7})
+	raw, err := json.Marshal(h.snapshot(at.Add(125 * time.Millisecond)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sample struct {
+		Routes json.RawMessage `json:"route_history"`
+	}
+	if err := json.Unmarshal(raw, &sample); err != nil {
+		t.Fatal(err)
+	}
+	if string(sample.Routes) != `[[125,2500,8,0,2,0,0,0,0,0,0,0,0,0,0,0,0]]` {
+		t.Fatalf("unexpected route history: %s", sample.Routes)
+	}
+}
+
+func TestTrafficHistoryRouteGaps(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		before, after uint64
+	}{
+		{"reset", 4, 2}, {"unsafe", 0, 1 << 54},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var h trafficHistory
+			at := time.Unix(100, 0)
+			observe := func(fill uint64) {
+				at = at.Add(2 * time.Second)
+				h.observe(at, trafficCounters{routes: routeCounters{ramFill: fill}})
+			}
+			observe(tc.before)
+			observe(tc.before + 1)
+			observe(tc.after + 1)
+			if got := h.snapshot(at); got == nil || len(got.History) != 2 || got.RouteHistory != nil {
+				t.Fatal("bad route sample should leave only base traffic")
+			}
+			observe(tc.after + 11)
+			got := h.snapshot(at)
+			if len(got.RouteHistory) != 3 || got.RouteHistory[0] == nil || got.RouteHistory[1] != nil ||
+				got.RouteHistory[2] == nil || got.RouteHistory[2][6] != 5 {
+				t.Fatal("missing recovery or attribution gap")
+			}
+			for range 180 {
+				observe(tc.after + 11)
+			}
+			got = h.snapshot(at)
+			if len(got.RouteHistory) != len(got.History) || got.History[0][1] != 60000 || got.RouteHistory[0] != nil {
+				t.Fatal("archive hid a route reset inside a valid minute")
+			}
+		})
 	}
 }

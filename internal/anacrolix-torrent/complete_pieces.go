@@ -22,3 +22,30 @@ func (t *Torrent) CompletePieces(first, n int) []bool {
 	}
 	return out
 }
+
+// TryCompletePieces samples the pieces covering torrent bytes [from, limit).
+// Return nil for a closed torrent, an invalid or oversized range, or a busy
+// lock. Never wait behind a writer on the demand read path.
+func (t *Torrent) TryCompletePieces(from, limit int64, maxPieces int) (pieceLen int64, first int, complete []bool) {
+	if from < 0 || limit <= from || maxPieces <= 0 || !t.cl._mu.internal.TryRLock() {
+		return
+	}
+	defer t.cl.rUnlock()
+	if t.closed.IsSet() || !t.nameMu.TryRLock() {
+		return
+	}
+	defer t.nameMu.RUnlock()
+	if !t.haveInfo() || t.info.PieceLength <= 0 {
+		return
+	}
+	pl := t.info.PieceLength
+	start, last := from/pl, (limit-1)/pl
+	if last >= int64(t.numPieces()) || last-start >= int64(maxPieces) {
+		return
+	}
+	complete = make([]bool, last-start+1)
+	for i := range complete {
+		complete[i] = t.pieceComplete(int(start) + i)
+	}
+	return pl, int(start), complete
+}

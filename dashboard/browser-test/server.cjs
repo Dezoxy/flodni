@@ -47,12 +47,29 @@ const core = {
   },
 };
 
+// Match each base window, leaving a gap in attribution four seconds back.
+function routeHistory(history, fetch, unknown) {
+  return history.map(([age, interval, torrent, , total, ram, disk], index) => {
+    const back = history.length - 1 - index;
+    if (back === 2) return null;
+    const other = total - ram - disk;
+    const engine = back ? Math.floor(other / 4) : fetch;
+    const unattributed = back ? Math.floor(other / 20) : unknown;
+    const news = other - engine - unattributed;
+    return [age, interval, total - news, news, engine, unattributed,
+      Math.floor(torrent * 1.5), 250000, 500000, 1000000, 750000, 125000, 1750000,
+      Math.floor(news / 2), Math.floor(news / 4), Math.floor(news / 5), Math.floor(news / 20)];
+  });
+}
+
 // Exercise Core's optional groups through the same authenticated source and
 // Go projection as the older summary. Extra fields must stop at the proxy.
-function telemetryCore({ active, age, delivering = true }) {
+function telemetryCore({ active, age, delivering = true, routes = false }) {
   const torrent = active ? 1500000 : 0, usenet = active ? 750000 : 0;
   const ram = delivering ? 2000000 : 0, disk = delivering ? 1000000 : 0;
-  const usenetDelivery = delivering ? 1000000 : 0, delivery = ram + disk + usenetDelivery;
+  const fetch = routes && delivering ? 500000 : 0, unknown = routes && delivering && active ? 250000 : 0;
+  const torrentDelivery = ram + disk + fetch + unknown;
+  const usenetDelivery = delivering ? 1000000 : 0, delivery = torrentDelivery + usenetDelivery;
   const history = [];
   for (let i = 54; i >= 0; i--) {
     history.push([age + 300000 + i * 60000, 60000, 1200000, 500000, 2000000, 1000000, 500000]);
@@ -73,8 +90,9 @@ function telemetryCore({ active, age, delivering = true }) {
   return {
     ...core,
     traffic: { age_ms: age, interval_ms: 2000, torrent_bps: torrent, usenet_bps: usenet,
-      delivery_bps: delivery, torrent_delivery_bps: ram + disk, usenet_delivery_bps: usenetDelivery,
-      ram_bps: ram, disk_bps: disk, fetch_bps: 0, history, private: marker },
+      delivery_bps: delivery, torrent_delivery_bps: torrentDelivery, usenet_delivery_bps: usenetDelivery,
+      ram_bps: ram, disk_bps: disk, fetch_bps: fetch, history, private: marker,
+      route_history: routes ? routeHistory(history, fetch, unknown) : undefined },
     io: { torrent_bytes: 8 * GiB, usenet_bytes: GiB, torrent_delivery_bytes: 6 * GiB,
       usenet_delivery_bytes: GiB, ram_bytes: 3 * GiB, disk_bytes: 2 * GiB, fetch_bytes: GiB,
       unknown_bytes: 0, downloaded_articles: 980, connected_sockets: 5, active_transfers: active ? 2 : 0,

@@ -33,6 +33,14 @@ const (
 // ReasonNames labels the Reason* indexes of EvictionsByReason.
 var ReasonNames = [numReasons]string{"idle", "behind", "ahead"}
 
+var filledBytes, evictedBytes atomic.Uint64
+
+// TrafficTotals returns process-wide payload bytes published and removed
+// over budget. Invalidation, replacement and idle sweeps are not evictions.
+func TrafficTotals() (fill, evicted uint64) {
+	return filledBytes.Load(), evictedBytes.Load()
+}
+
 type raBuffer struct {
 	path           string
 	start, end     int64
@@ -564,6 +572,7 @@ type Fill struct {
 	path                     string
 	start, limit, chunk, seq int64
 	progressive              bool
+	published                int64 // largest prefix accepted under the shard lock
 }
 
 // PrepareFill accepts an aligned, incomplete chunk [start, limit). A demand
@@ -725,6 +734,12 @@ func (c *Cache) put(p string, start, end int64, d []byte, fill *Fill, done <-cha
 	fresh := &raBuffer{p, start, end, dataCopy, time.Now().UnixNano(), c.seq.Add(1), responsiveOnly}
 	shard.buffers[key] = fresh
 	shard.total += dataSize
+	added := dataSize
+	if fill != nil && fill.progressive {
+		added = max(dataSize-fill.published, 0)
+		fill.published += added
+	}
+	filledBytes.Add(uint64(added))
 	newUsed := atomic.AddInt64(&c.used, dataSize)
 	shard.mu.Unlock()
 
@@ -920,6 +935,7 @@ func (c *Cache) evictOverBudget(fresh *raBuffer, limit int64) {
 			continue
 		}
 		c.removeLocked(best.shard, best.key, best.buf)
+		evictedBytes.Add(uint64(len(best.buf.data)))
 		best.shard.mu.Unlock()
 		c.evictions[best.reason].Add(1)
 

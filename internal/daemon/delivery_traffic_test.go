@@ -150,6 +150,12 @@ func (a *deliveryArticles) Fetch(ctx context.Context, id string) (usenet.Article
 	return a.mountArticles.Fetch(ctx, id)
 }
 
+type deliveryHeadStore struct{ warmTestStore }
+
+func (s *deliveryHeadStore) Save(ctx context.Context, key [32]byte, offset int64, data []byte) bool {
+	return offset == 0 && s.warmTestStore.Save(ctx, key, offset, data)
+}
+
 func TestDeliveryUsenetCountsOnlyReturnedBytes(t *testing.T) {
 	want := deliverySnapshot()
 	source := &deliveryArticles{}
@@ -157,6 +163,7 @@ func TestDeliveryUsenetCountsOnlyReturnedBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	lib.SetWindowStore(&deliveryHeadStore{warmTestStore{records: make(map[[32]byte]warmTestRecord)}})
 	release, err := lib.Add(t.Context(), []byte(mountNZB))
 	if err != nil {
 		t.Fatal(err)
@@ -173,6 +180,8 @@ func TestDeliveryUsenetCountsOnlyReturnedBytes(t *testing.T) {
 		t.Fatalf("expected discarded partial read, got %v, %v, prefix %x", result, errno, buf[0])
 	}
 	want.UsenetBytes += 6
+	want.UsenetDiskBytes += 2
+	want.UsenetUnknownBytes += 4
 	if got := deliverySnapshot(); got != want {
 		t.Fatalf("delivery = %+v, want %+v", got, want)
 	}

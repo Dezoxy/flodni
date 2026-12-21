@@ -5,7 +5,9 @@ import (
 	"time"
 
 	"flodni/internal/gostorm/torr"
+	"flodni/internal/readahead"
 	"flodni/internal/usenet"
+	"flodni/internal/warmup"
 )
 
 type dashboardTrafficSummary struct {
@@ -16,6 +18,8 @@ type dashboardTrafficSummary struct {
 // Only these process-wide numbers may appear on an open control port.
 // Usenet library reads and successful FUSE replies count different work.
 type dashboardIO struct {
+	routes routeCounters // sampler only, distinct from Usenet library totals
+
 	TorrentBytes         uint64 `json:"torrent_bytes"`
 	UsenetBytes          uint64 `json:"usenet_bytes"`
 	TorrentDeliveryBytes uint64 `json:"torrent_delivery_bytes"`
@@ -39,6 +43,11 @@ type dashboardIO struct {
 
 func dashboardIOFrom(torrent uint64, d deliveryStats, u usenet.TrafficStats) dashboardIO {
 	return dashboardIO{
+		routes: routeCounters{
+			usenetRAM:  uint64(d.UsenetRAMBytes),
+			usenetDisk: uint64(d.UsenetDiskBytes), usenetNetwork: uint64(d.UsenetNetworkBytes),
+			usenetUnknown: uint64(d.UsenetUnknownBytes),
+		},
 		TorrentBytes: torrent, UsenetBytes: u.DownloadedBytes,
 		TorrentDeliveryBytes: uint64(d.TorrentBytes), UsenetDeliveryBytes: uint64(d.UsenetBytes),
 		RAMBytes: uint64(d.RAMBytes), DiskBytes: uint64(d.WarmupHeadBytes + d.WarmupTailBytes),
@@ -54,7 +63,12 @@ func dashboardIOFrom(torrent uint64, d deliveryStats, u usenet.TrafficStats) das
 // dashboard lock so HTTP readers never wait for the pools.
 func readDashboardIO() dashboardIO {
 	u := usenet.TrafficSnapshot()
-	return dashboardIOFrom(torr.UsefulDownloadBytes(), deliverySnapshot(), u)
+	io := dashboardIOFrom(torr.UsefulDownloadBytes(), deliverySnapshot(), u)
+	r := &io.routes
+	r.ramFill, r.ramEvicted = readahead.TrafficTotals()
+	r.diskWrite = warmup.WrittenBytes()
+	r.demand, r.verified, r.unobserved, r.readAhead = engineRouteTotals()
+	return io
 }
 
 var processTraffic = new(dashboardTrafficSampler)
@@ -72,10 +86,12 @@ func (s *dashboardTrafficSampler) observe(now time.Time, sample dashboardIO) {
 	if s.io != nil && now.Sub(s.at) < time.Millisecond {
 		return
 	}
+	sample.routes.unknown = sample.UnknownBytes
 	s.history.observe(now, trafficCounters{
 		Torrent: sample.TorrentBytes, Usenet: sample.UsenetBytes,
 		TorrentDelivery: sample.TorrentDeliveryBytes, UsenetDelivery: sample.UsenetDeliveryBytes,
 		RAM: sample.RAMBytes, Disk: sample.DiskBytes, Fetch: sample.FetchBytes,
+		routes: sample.routes,
 	})
 	s.io, s.at = &sample, now
 }

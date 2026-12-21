@@ -3,6 +3,7 @@ package native
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"flodni/internal/gostorm/settings"
 	"flodni/internal/gostorm/torr"
@@ -12,6 +13,7 @@ import (
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
+	"github.com/anacrolix/torrent/storage"
 )
 
 // A cold process has no settings DB. A RAM miss must work before it opens.
@@ -63,6 +65,43 @@ func TestFilePiecesConcurrentClose(t *testing.T) {
 		}
 	}
 	check(filePieces(wrapper, 1, 0, 2))
+	file := live.Files()[1]
+	deadline := time.Now().Add(time.Second)
+	for {
+		if m := filePiecesBounded(file, 0, 2, 2); m != nil {
+			check(m)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no uncontended observation")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if filePiecesBounded(live.Files()[1], 0, 2, 1) != nil {
+		t.Error("two-piece snapshot exceeded the bound")
+	}
+	t.Run("client write lock", func(t *testing.T) {
+		// Adding another torrent opens its storage under the client write lock.
+		raw, err := bencode.Marshal(metainfo.Info{Name: "other", Length: pieceSize, PieceLength: pieceSize, Pieces: make([]byte, 20)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gate := pieceTestStorage{ClientImpl: storage, onOpen: func() {
+			done := make(chan *FilePieceMap, 1)
+			go func() { done <- filePiecesBounded(file, 0, 2, 2) }()
+			select {
+			case got := <-done:
+				if got != nil {
+					t.Error("observed pieces during client contention")
+				}
+			case <-time.After(time.Second):
+				t.Error("demand observation waited for the client lock")
+			}
+		}}
+		if _, _, err := client.AddTorrentSpec(&torrent.TorrentSpec{InfoHash: metainfo.HashBytes(raw), InfoBytes: raw, Storage: gate}); err != nil {
+			t.Fatal(err)
+		}
+	})
 	if live.Files()[0].Offset() != 0 {
 		t.Error("observation reordered engine files")
 	}
@@ -94,4 +133,14 @@ func TestFilePiecesConcurrentClose(t *testing.T) {
 	if filePieces(wrapper, 1, 0, 2) != nil {
 		t.Error("closed wrapper reported pieces")
 	}
+}
+
+type pieceTestStorage struct {
+	storage.ClientImpl
+	onOpen func()
+}
+
+func (s pieceTestStorage) OpenTorrent(info *metainfo.Info, hash metainfo.Hash) (storage.TorrentImpl, error) {
+	s.onOpen()
+	return s.ClientImpl.OpenTorrent(info, hash)
 }

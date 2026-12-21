@@ -1,6 +1,7 @@
 package usenet
 
 import (
+	"bytes"
 	"sync"
 	"testing"
 	"time"
@@ -43,10 +44,13 @@ func TestTrafficConcurrentReadsAndSockets(t *testing.T) {
 	f := &File{Size: 4, spans: record{Size: 4, Stride: 4, IDs: []string{"single@test"}}.mediaSpans()}
 	const readers = 8
 	var wg sync.WaitGroup
+	sources := make(chan ReadSources, readers)
 	for range readers {
 		wg.Go(func() {
 			var buf [2]byte
-			if n, err := l.ReadAt(t.Context(), f, buf[:], 1); err != nil || n != 2 || string(buf[:]) != "bc" {
+			n, src, err := l.ReadAtWithSources(t.Context(), f, buf[:], 1)
+			sources <- src
+			if err != nil || n != 2 || string(buf[:]) != "bc" {
 				t.Errorf("read %q: %d, %v", buf, n, err)
 			}
 			_ = TrafficSnapshot()
@@ -79,6 +83,20 @@ func TestTrafficConcurrentReadsAndSockets(t *testing.T) {
 	}
 	unblock()
 	wg.Wait()
+	close(sources)
+	var leaders int
+	for src := range sources {
+		switch src {
+		case ReadSources{NetworkBytes: 2}:
+			leaders++
+		case ReadSources{UnknownBytes: 2}:
+		default:
+			t.Fatalf("unexpected shared read attribution: %+v", src)
+		}
+	}
+	if leaders != 1 {
+		t.Fatalf("%d network readers, want one", leaders)
+	}
 	want.ActiveTransfers--
 	want.DownloadedBytes += 4
 	want.DownloadedArticles++
@@ -116,7 +134,11 @@ func TestTrafficWarmupDiskAndFailedReads(t *testing.T) {
 	store := &memoryWindowStore{}
 	store.Save(t.Context(), f.windowKeys[windowHead], 0, []byte("head"))
 	l := &Library{source: p, windowStore: store}
-	requireWindowRead(t, l, f, 2, []byte("adab"))
+	buf := make([]byte, 4)
+	n, src, err := l.ReadAtWithSources(t.Context(), f, buf, 2)
+	if err != nil || n != 4 || string(buf) != "adab" || src != (ReadSources{DiskBytes: 2, RAMBytes: 2}) {
+		t.Fatalf("mixed read: %q, %d, %+v, %v", buf, n, src, err)
+	}
 	want.DiskHits++
 	want.DiskMisses++
 	want.RAMHits++
@@ -128,8 +150,8 @@ func TestTrafficWarmupDiskAndFailedReads(t *testing.T) {
 	}
 
 	f.spans[0].IDs[1] = "invalid@test"
-	if n, err := l.ReadAt(t.Context(), f, make([]byte, 4), 2); n != 2 || err == nil {
-		t.Fatalf("expected partial read before bad CRC, got %d, %v", n, err)
+	if n, src, err := l.ReadAtWithSources(t.Context(), f, buf, 2); n != 2 || err == nil || src != (ReadSources{DiskBytes: 2}) {
+		t.Fatalf("expected partial read before bad CRC, got %d, %+v, %v", n, src, err)
 	}
 	want.DiskHits++
 	want.DiskMisses++
@@ -147,7 +169,11 @@ func TestTrafficWarmupDiskAndFailedReads(t *testing.T) {
 func TestTrafficEncryptedReadExcludesPadding(t *testing.T) {
 	l, f, _, plain := testEncryptedRead(t, 37, 7, 9)
 	want := TrafficSnapshot()
-	requireWindowRead(t, l, f, 31, plain[31:])
+	buf := make([]byte, 6)
+	n, src, err := l.ReadAtWithSources(t.Context(), f, buf, 31)
+	if err != nil || n != 6 || !bytes.Equal(buf, plain[31:]) || src != (ReadSources{UnknownBytes: 6}) {
+		t.Fatalf("decrypted slice: %d bytes, %+v, %v", n, src, err)
+	}
 	want.ServedBytes += 6
 	if got := TrafficSnapshot(); got != want {
 		t.Fatalf("decrypted slice: %+v, want %+v", got, want)

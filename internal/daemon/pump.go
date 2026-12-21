@@ -1114,6 +1114,7 @@ func (h *MkvHandle) pumpChunkWithBudget(r streamReader, offset, chunkSize, playe
 	write := raCache.BeginWrite(h.path, offset, end, source)
 	defer write.Release()
 	n, err := r.ReadAt((*bufPtr)[:end-offset], offset)
+	countEngineReadAhead(n)
 	if n > 0 {
 		if write.Store((*bufPtr)[:n]) {
 			noteFillAttributed(h.path, offset, int64(n), h.size)
