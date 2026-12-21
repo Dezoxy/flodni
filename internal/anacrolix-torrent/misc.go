@@ -91,6 +91,9 @@ func torrentRequestOffset(torrentLength, pieceSize int64, r Request) (off int64)
 // allocates per piece.
 const maxPieceLength = 1 << 30
 
+// ValidateInfo applies the engine's metainfo checks before a stored torrent is activated.
+func ValidateInfo(info *metainfo.Info) error { return validateInfo(info) }
+
 func validateInfo(info *metainfo.Info) error {
 	// Malformed-info guards, adapted from Tiramisu fd976eb (v1 only).
 	if info.PieceLength < 0 {

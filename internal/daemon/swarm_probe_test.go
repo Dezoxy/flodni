@@ -181,3 +181,17 @@ func TestRepairProbeDoesNotWriteReleaseReadability(t *testing.T) {
 		}
 	}
 }
+
+func TestStoredWakeProbe(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		reason string
+	}{{native.ErrStoreUnavailable, "store_error"}, {native.ErrInvalidRecord, "invalid"}} {
+		store := &probeTestStore{}
+		p := swarmProbe{store: store, now: time.Now, wake: func(context.Context, string) error { return tc.err }}
+		got := p.run(t.Context(), library.Item{Hash: strings.Repeat("c", 40), FileIndex: 1, Size: 500})
+		if got.Outcome != "inconclusive" || got.Reason != tc.reason || store.failures != 0 || store.reads != 0 {
+			t.Errorf("got %+v, reads=%d failures=%d", got, store.reads, store.failures)
+		}
+	}
+}

@@ -85,6 +85,10 @@ func (p swarmProbe) run(ctx context.Context, item library.Item) library.ProbeRes
 		return inconclusive("canceled")
 	case errors.Is(err, native.ErrNotStored):
 		return inconclusive("not_stored")
+	case errors.Is(err, native.ErrStoreUnavailable):
+		return inconclusive("store_error")
+	case errors.Is(err, native.ErrInvalidRecord), errors.Is(err, native.ErrInvalidWake):
+		return inconclusive("invalid")
 	case err != nil:
 		return inconclusive("unavailable")
 	}

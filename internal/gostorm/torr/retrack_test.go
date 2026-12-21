@@ -142,11 +142,12 @@ func TestWakeOfAStoredPrivateTorrentKeepsOnlyItsOwnTrackers(t *testing.T) {
 	def := func() []string { return []string{"udp://public.example:1337/announce"} }
 	file := func() []string { return []string{"udp://file.example:80/announce"} }
 	public := func() []string { return append(def(), file()...) }
-	h := metainfo.NewHashFromHex(removeTestHash)
+	info := testInfoBytes(t, &yes)
+	h := metainfo.HashBytes(info)
 	// A record saved before the retracker gate carries the public lists too.
 	sets.AddTorrent(&sets.TorrentDB{TorrentSpec: &torrent.TorrentSpec{
 		InfoHash:  h,
-		InfoBytes: testInfoBytes(t, &yes),
+		InfoBytes: info,
 		Trackers:  [][]string{{own}, def(), file()},
 	}})
 

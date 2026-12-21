@@ -1033,6 +1033,9 @@ pumpSlotResolved:
 				}
 				return nil, errnoWakeRefused
 			}
+			if noteStoredWakeIssue(err) {
+				return nil, errnoWakeRefused
+			}
 			if errors.Is(err, native.ErrEngineNotReady) {
 				// Transient: the engine is not up yet. Nothing is recorded or latched, so
 				// the next read asks again; the caller sees the same EIO.
@@ -1162,7 +1165,7 @@ DATA_READY:
 // torrentLive reports whether the engine holds the torrent in RAM; a closed one is only
 // a database record without an engine torrent.
 var torrentLive = func(hash string) bool {
-	return torr.PeekTorrent(hash).UnderlyingTorrent() != nil
+	return torr.PeekLiveTorrent(hash).UnderlyingTorrent() != nil
 }
 
 // rewake re-activates a handle's torrent that the engine closed while the handle stayed

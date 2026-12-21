@@ -36,55 +36,51 @@ func (v *DBReadCache) CloseDB() {
 }
 
 func (v *DBReadCache) Get(xPath, name string) []byte {
-	if v.closed.Load() {
-		return nil
-	}
-	cacheKey := v.makeDataCacheKey(xPath, name)
-
-	// Re-check under the lock: CloseDB nils the cache, and unlike the bare map it replaced,
-	// calling into a nil *dataLRU dereferences.
-	v.dataCacheMutex.Lock()
-	if v.dataCache != nil {
-		if data, ok := v.dataCache.get(cacheKey); ok {
-			defer v.dataCacheMutex.Unlock()
-			return data
-		}
-	}
-	v.dataCacheMutex.Unlock()
-
-	data := v.db.Get(xPath, name)
-
-	v.dataCacheMutex.Lock()
-	if v.dataCache != nil { // Двойная проверка
-		v.dataCache.put(cacheKey, data)
-	}
-	v.dataCacheMutex.Unlock()
-
+	data, _ := v.getRecord(xPath, name, 0)
 	return data
 }
 
-// getBounded leaves the playback record cache's contents and order alone.
-func (v *DBReadCache) getBounded(xPath, name string, maxBytes int) []byte {
+// Bounded maintenance reads leave the playback cache and its order alone.
+// Never cache a failed read or a missing key.
+func (v *DBReadCache) getRecord(xPath, name string, maxBytes int) ([]byte, error) {
 	if v.closed.Load() {
-		return nil
+		return nil, ErrStoreUnavailable
 	}
 	key := v.makeDataCacheKey(xPath, name)
 	v.dataCacheMutex.Lock()
 	if v.dataCache != nil {
 		if entry := v.dataCache.items[key]; entry != nil {
+			if maxBytes == 0 {
+				v.dataCache.order.MoveToFront(entry)
+			}
 			raw := entry.Value.(*dataEntry).val
 			v.dataCacheMutex.Unlock()
-			if len(raw) > maxBytes {
-				return nil
+			if maxBytes > 0 && len(raw) > maxBytes {
+				return nil, ErrInvalidRecord
 			}
-			return raw
+			return raw, nil
 		}
 	}
 	v.dataCacheMutex.Unlock()
-	if db, ok := v.db.(boundedReader); ok {
-		return db.getBounded(xPath, name, maxBytes)
+
+	var data []byte
+	var err error
+	if xPath == "Torrents" {
+		data, err = readRecord(v.db, xPath, name, maxBytes)
+	} else {
+		// Settings can also live in the legacy JSON store.
+		data = v.db.Get(xPath, name)
 	}
-	return nil
+	if err != nil || data == nil || maxBytes > 0 {
+		return data, err
+	}
+
+	v.dataCacheMutex.Lock()
+	if v.dataCache != nil {
+		v.dataCache.put(key, data)
+	}
+	v.dataCacheMutex.Unlock()
+	return data, nil
 }
 
 func (v *DBReadCache) Set(xPath, name string, value []byte) {

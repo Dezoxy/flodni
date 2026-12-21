@@ -14,10 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/anacrolix/torrent/metainfo"
-
 	"flodni/internal/cache"
-	"flodni/internal/gostorm/settings"
+	"flodni/internal/gostorm/torr"
 	"flodni/internal/vfs"
 )
 
@@ -36,18 +34,6 @@ const unstoredLogHashes = 5
 // metainfo for, set once after the startup walk. Nil until then: a zero before the
 // count exists would read as "all stored".
 var libraryUnstored atomic.Pointer[int]
-
-// engineHasMetainfo reports whether the engine's database holds a record for the hash
-// with the torrent's metainfo. A record without it is refused a wake. One database
-// read; a record that does not decode counts as absent.
-func engineHasMetainfo(hash string) bool {
-	var h metainfo.Hash
-	if err := h.FromHexString(hash); err != nil {
-		return false
-	}
-	rec := settings.GetTorrent(h)
-	return rec != nil && rec.TorrentSpec != nil && len(rec.InfoBytes) > 0
-}
 
 // StartupCacheBuilder pre-populates metadata cache at startup
 // This dramatically improves Plex scan performance (30s -> 10s for 1000+ files)
@@ -68,9 +54,7 @@ type StartupCacheBuilder struct {
 	foundHashes    map[string]bool // lower-case info hashes of every stub seen, for pruning
 	stubsSeen      int             // stubs noted, duplicates included: tells a directory that held none
 
-	// hasMetainfo says whether the engine stores the hash with its metainfo; a test
-	// swaps it.
-	hasMetainfo func(hash string) bool
+	storedStatus func(hash string) error
 
 	// onDone gets the walk's outcome once the prunes have run; nil in tests that do not
 	// need it.
@@ -94,13 +78,13 @@ type StartupCacheBuilder struct {
 // NewStartupCacheBuilder creates a new startup cache builder
 func NewStartupCacheBuilder(sourcePath string, metaCache *cache.LRUCache, logger *slog.Logger) *StartupCacheBuilder {
 	return &StartupCacheBuilder{
-		sourcePath:  sourcePath,
-		metaCache:   metaCache,
-		logger:      logger,
-		startTime:   time.Now(),
-		foundFiles:  make(map[string]bool),
-		foundHashes: make(map[string]bool),
-		hasMetainfo: engineHasMetainfo,
+		sourcePath:   sourcePath,
+		metaCache:    metaCache,
+		logger:       logger,
+		startTime:    time.Now(),
+		foundFiles:   make(map[string]bool),
+		foundHashes:  make(map[string]bool),
+		storedStatus: torr.StoredStatus,
 	}
 }
 
@@ -488,14 +472,24 @@ func (b *StartupCacheBuilder) warnUnstored() {
 		hashes = append(hashes, h)
 	}
 	b.mu.Unlock()
-	if len(hashes) == 0 || b.hasMetainfo == nil {
+	if len(hashes) == 0 || b.storedStatus == nil {
 		return
 	}
 	sort.Strings(hashes)
 	var missing []string
 	for _, h := range hashes {
-		if !b.hasMetainfo(h) {
+		err := b.storedStatus(h)
+		switch {
+		case err == nil:
+		case errors.Is(err, torr.ErrNotStored):
 			missing = append(missing, h)
+		default:
+			reason := torr.ErrStoreUnavailable
+			if errors.Is(err, torr.ErrInvalidRecord) || errors.Is(err, torr.ErrInvalidWake) {
+				reason = torr.ErrInvalidRecord
+			}
+			b.logger.Warn("WARNING: library missing torrent count unavailable: " + reason.Error())
+			return
 		}
 	}
 	n := len(missing)

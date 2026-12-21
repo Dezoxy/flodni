@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"flodni/internal/flog"
+	"flodni/internal/gostorm/torr"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -206,7 +208,12 @@ func unstoredEnv(t *testing.T, stored map[string]bool, hashes ...string) (*Start
 	for _, h := range hashes {
 		b.foundHashes[h] = true
 	}
-	b.hasMetainfo = func(h string) bool { return stored[h] }
+	b.storedStatus = func(h string) error {
+		if stored[h] {
+			return nil
+		}
+		return torr.ErrNotStored
+	}
 	return b, &out
 }
 
@@ -444,5 +451,26 @@ func TestUnparsableStubStillBlocksThePrunes(t *testing.T) {
 	b.pruneReadability(true)
 	if got := rowCount(t, db); got != 2 {
 		t.Fatalf("rows = %d, want 2: an unparsable stub must block the prune", got)
+	}
+}
+
+func TestWarnUnstoredInconclusive(t *testing.T) {
+	for _, failure := range []error{torr.ErrStoreUnavailable, torr.ErrInvalidRecord} {
+		b, out := unstoredEnv(t, nil, inLibHash, orphHash)
+		b.storedStatus = func(hash string) error {
+			if hash == inLibHash {
+				return torr.ErrNotStored
+			}
+			return fmt.Errorf("private detail: %w", failure)
+		}
+		b.warnUnstored()
+		if libraryUnstored.Load() != nil || b.unstoredRan || !strings.Contains(out.String(), failure.Error()) {
+			t.Fatal("inconclusive startup count published or diagnostic missing")
+		}
+		for _, bad := range []string{inLibHash, orphHash, "private detail", "added again", b.sourcePath} {
+			if strings.Contains(out.String(), bad) {
+				t.Fatal("inconclusive startup exposed details or suggested an add")
+			}
+		}
 	}
 }

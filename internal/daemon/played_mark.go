@@ -131,7 +131,11 @@ func choosePlayedFile(k playedKeys, cands []playedCandidate) (playedCandidate, b
 				if !c.cold.stillCurrent() {
 					return none, false
 				}
-				target, err := c.cold.target(knownFiles(c.cold.hash))
+				files, err := knownFiles(c.cold.hash)
+				if err != nil {
+					return none, false
+				}
+				target, err := c.cold.target(files)
 				if err != nil {
 					return none, false
 				}

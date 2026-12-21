@@ -92,8 +92,11 @@ func AddTorrent(spec *torrent.TorrentSpec, title, poster string, data string, ca
 		return nil, err
 	}
 
-	torDB := GetTorrentDB(spec.InfoHash)
+	setAddDetails(torr, GetTorrentDB(spec.InfoHash), title, poster, data, category)
+	return torr, nil
+}
 
+func setAddDetails(torr, torDB *Torrent, title, poster, data, category string) {
 	if torr.Title == "" {
 		torr.Title = title
 		if title == "" && torDB != nil {
@@ -124,8 +127,6 @@ func AddTorrent(spec *torrent.TorrentSpec, title, poster string, data string, ca
 			torr.Data = torDB.Data
 		}
 	}
-
-	return torr, nil
 }
 
 // ErrNoMetadata and ErrNotSaved are why an add that asked for a record has none.
@@ -335,6 +336,29 @@ func PeekTorrent(hashHex string) *Torrent {
 	return tr // Found in DB or nil
 }
 
+// LookupPlayback never starts a background wake. The caller must handle
+// lookup failures before deciding whether a new link may be added.
+func LookupPlayback(hashHex string, extend bool) (*Torrent, error) {
+	hash, ok := parseHash(hashHex)
+	if !ok {
+		return nil, ErrInvalidWake
+	}
+	btsMu.RLock()
+	server := bts
+	btsMu.RUnlock()
+	if server == nil {
+		return nil, ErrEngineNotReady
+	}
+	if held := server.GetTorrent(hash); held != nil {
+		if extend {
+			held.AddExpiredTime(min(time.Minute, time.Second*time.Duration(sets.BTsets.TorrentDisconnectTimeout)))
+		}
+		return held, nil
+	}
+	record, err := sets.LookupTorrent(hash, 0)
+	return torrentFromStoredRecord(record), err
+}
+
 func GetTorrent(hashHex string) *Torrent {
 	btsMu.RLock()
 	defer btsMu.RUnlock()
@@ -366,7 +390,7 @@ func GetTorrent(hashHex string) *Torrent {
 
 			// The record may be gone by now (a removal, a refused hash): then nothing
 			// is added, and the DB wrapper handed to the caller is all there is.
-			t, err := LoadStored(tor.Hash().HexString())
+			t, err := LoadStored(hash.HexString())
 			if err != nil {
 				log.TLogln("New torrent not loaded:", redact.Err(err))
 				return

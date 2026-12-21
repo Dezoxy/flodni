@@ -22,14 +22,16 @@ are in engineering days. See the
    fills across same-file reopens and verify that an unrelated fill on the
    same shard continues through replacement.
 
-2. **Distinguish stored record failures.** [DESIGNED] 2–3 days.
-   A failed lookup can look like a missing torrent. Carry missing, transient
-   and invalid results from bbolt through the router and read cache to
-   [stored wake](../internal/gostorm/native/wakestored_test.go). Reject a
-   metainfo hash mismatch before activation. Test absent, unreadable,
-   malformed and mismatched records. Retry a transient failure successfully.
-   Check for false re-add prompts and swarm failure counts. Require no
-   fallback to DHT, PEX or public trackers in any case.
+2. **Distinguish stored record failures.** [IMPLEMENTED] A failed bbolt
+   read could stay cached as a missing torrent. Only a confirmed absence
+   now prompts a re-add. [Stored wakes](../internal/gostorm/torr/lifecycle.go)
+   reject missing, malformed or mismatched metainfo before activation.
+   [Store tests](../internal/gostorm/settings/torrent_bounded_test.go) cover
+   bounded reads and recovery on the next request.
+   [Mount tests](../internal/daemon/wake_refused_test.go) check that local
+   errors leave the swarm record alone.
+   [Playback tests](../internal/gostorm/web/api/stream_test.go)
+   check that neither a temporary failure nor an invalid record adds a link.
 
 3. **Cancel queued playback wakes.** [DESIGNED] 2–4 days.
    A cancelled read waiting for `lifeMu` could still activate a torrent.
@@ -729,9 +731,9 @@ others are designed, not built.
    is saved at once and the startup counts the stubs the engine does not store
    (#136); every wake goes through one path, `torr.LoadStored`, that adds a
    torrent from the engine's stored record alone and refuses a hash with no
-   record or no metainfo (a refusal answers `EIO`, is counted in
-   `flodni_wake_refused_total` and recorded as the reason `not_stored`, never as
-   a dead swarm); and a load, a save and a removal are serialised in the engine,
+   record or no metainfo. Both return `EIO`. Only a missing record counts
+   toward `flodni_wake_refused_total` and records `not_stored`. Neither
+   signals a dead swarm. The engine serialises loads, saves and removals,
    so a removal racing a wake leaves the torrent neither loaded nor stored.
    Explicit adds (`add`, upload) stay adds; `GET /stream` adds only with a
    token (Durable records step 10). The end-to-end

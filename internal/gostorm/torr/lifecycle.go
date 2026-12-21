@@ -3,11 +3,11 @@ package torr
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
 	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
 
 	"flodni/internal/gostorm/log"
@@ -28,12 +28,20 @@ var lifeMu sync.Mutex
 // newTorrent is how the lifecycle adds a torrent to the engine; tests replace it.
 var newTorrent = NewTorrent
 var newSubtitlePassTorrent = newTorrentWithGeneration
+var lookupForWake = settings.LookupTorrent
 
-// ErrNotStored means the engine keeps no record of the hash that holds metainfo, so
+// ErrNotStored means the engine keeps no record of the hash, so
 // a wake refused it. A bare magnet for such a hash would be added with the public
 // trackers and the DHT, and a private torrent (BEP 27) must never get those
 // (hard rule 3).
 var ErrNotStored = errors.New("the engine does not store this torrent")
+
+// These local failures give no evidence about the swarm or a missing key.
+var (
+	ErrInvalidWake      = errors.New("invalid stored wake request")
+	ErrInvalidRecord    = settings.ErrInvalidRecord
+	ErrStoreUnavailable = settings.ErrStoreUnavailable
+)
 
 // ErrEngineNotReady means the engine is not up yet, so nothing can be said about
 // whether the hash is stored. It is transient and deliberately not an ErrNotStored:
@@ -76,13 +84,12 @@ func waitSignal(ready <-chan struct{}, bound time.Duration) bool {
 // LoadStored wakes a torrent the engine closed, from its stored record only. It
 // returns the wrapper the engine already holds, else adds one from the record's own
 // spec (its metainfo, trackers and peers; no magnet is parsed) and restores what
-// the record kept besides. A hash without a record, or whose record has no
-// metainfo, is ErrNotStored: nothing is added. A wake before the engine is up is
-// ErrEngineNotReady, which is not a verdict on the hash.
+// the record kept besides. Only a missing key returns ErrNotStored. An
+// unreadable store or invalid record never authorizes a fallback add.
 func LoadStored(hashHex string) (*Torrent, error) {
 	hash, ok := parseHash(hashHex)
 	if !ok {
-		return nil, fmt.Errorf("%w: malformed hash", ErrNotStored)
+		return nil, ErrInvalidWake
 	}
 	lifeMu.Lock()
 	defer lifeMu.Unlock()
@@ -109,7 +116,7 @@ func LoadStoredForSubtitlePass(ctx context.Context, hashHex string) (*Torrent, <
 	}
 	hash, ok := parseHash(hashHex)
 	if !ok {
-		return nil, nil, fmt.Errorf("%w: malformed hash", ErrNotStored)
+		return nil, nil, ErrInvalidWake
 	}
 	if !lifeMu.TryLock() {
 		return nil, nil, ErrTorrentLifecycleBusy
@@ -139,30 +146,15 @@ func loadStoredLocked(ctx context.Context, hash metainfo.Hash, maintenance bool)
 	if held := localBts.GetTorrent(hash); held != nil {
 		return held, nil, nil
 	}
-	var rec *Torrent
-	if maintenance {
-		rec = torrentFromStoredRecord(settings.GetTorrentBounded(hash, storedMaxRecordBytes))
-	} else {
-		rec = GetTorrentDB(hash)
-	}
-	if rec == nil || rec.TorrentSpec == nil {
-		return nil, nil, ErrNotStored
-	}
-	// A record without metainfo would be added as a bare magnet: its private flag
-	// unknown, so the DHT and PEX stay on until the metainfo arrives.
-	if len(rec.TorrentSpec.InfoBytes) == 0 {
-		return nil, nil, fmt.Errorf("%w: its record holds no metainfo", ErrNotStored)
-	}
-	if maintenance && (rec.TorrentSpec.InfoHash != hash || len(rec.TorrentSpec.InfoBytes) > storedMaxInfoBytes ||
-		metainfo.HashBytes(rec.TorrentSpec.InfoBytes) != hash) {
-		return nil, nil, fmt.Errorf("%w: stored metainfo no longer matches", ErrNotStored)
+	rec, err := storedForWake(hash, maintenance)
+	if err != nil {
+		return nil, nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
 	var t *Torrent
 	var created <-chan struct{}
-	var err error
 	if maintenance {
 		t, created, err = newSubtitlePassTorrent(rec.TorrentSpec, localBts)
 	} else {
@@ -179,6 +171,63 @@ func loadStoredLocked(ctx context.Context, hash metainfo.Hash, maintenance bool)
 	t.Timestamp = rec.Timestamp
 	t.Category = rec.Category
 	return t, created, nil
+}
+
+// StoredStatus checks the same record as playback without activating it.
+func StoredStatus(hashHex string) error {
+	hash, ok := parseHash(hashHex)
+	if !ok {
+		return ErrInvalidWake
+	}
+	_, err := storedForWake(hash, false)
+	return err
+}
+
+func storedForWake(hash metainfo.Hash, maintenance bool) (*settings.TorrentDB, error) {
+	limit := 0
+	if maintenance {
+		limit = storedMaxRecordBytes
+	}
+	rec, err := lookupForWake(hash, limit)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil {
+		return nil, ErrNotStored
+	}
+	// A bare magnet could enable discovery before its private flag is known.
+	// Verify the exact bytes that will reach the client, including on playback.
+	var info metainfo.Info
+	if len(rec.InfoBytes) == 0 || maintenance && len(rec.InfoBytes) > storedMaxInfoBytes ||
+		metainfo.HashBytes(rec.InfoBytes) != hash || bencode.Unmarshal(rec.InfoBytes, &info) != nil ||
+		torrent.ValidateInfo(&info) != nil {
+		return nil, ErrInvalidRecord
+	}
+	return rec, nil
+}
+
+// AddStreamTorrent is for an authorized stream whose first lookup found
+// no record. Repeat the decision under lifeMu: a late record takes precedence
+// over the link, and only a confirmed absence permits starting from the link.
+func AddStreamTorrent(spec *torrent.TorrentSpec, title, poster, data, category string) (*Torrent, error) {
+	lifeMu.Lock()
+	defer lifeMu.Unlock()
+	t, _, err := loadStoredLocked(context.Background(), spec.InfoHash, false)
+	if err != ErrNotStored {
+		return t, err
+	}
+	btsMu.RLock()
+	server := bts
+	btsMu.RUnlock()
+	if server == nil {
+		return nil, ErrEngineNotReady
+	}
+	t, err = newTorrent(spec, server)
+	if err != nil {
+		return nil, err
+	}
+	setAddDetails(t, nil, title, poster, data, category)
+	return t, nil
 }
 
 // addUnderLock is AddTorrent's first half: it fills the spec from the record and

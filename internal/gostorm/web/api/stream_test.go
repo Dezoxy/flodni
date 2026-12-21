@@ -29,11 +29,11 @@ func streamRig(t *testing.T, tokenEnforced bool) (*gin.Engine, *streamCalls) {
 	calls := &streamCalls{}
 	pPeek, pAdd, pLoad, pParse := peekTorrent, streamAdd, loadStored, parseLink
 	t.Cleanup(func() { peekTorrent, streamAdd, loadStored, parseLink = pPeek, pAdd, pLoad, pParse })
-	peekTorrent = func(h string) *torr.Torrent {
+	peekTorrent = func(h string) (*torr.Torrent, error) {
 		if h == storedHash {
-			return &torr.Torrent{Stat: state.TorrentInDB}
+			return &torr.Torrent{Stat: state.TorrentInDB}, nil
 		}
-		return nil
+		return nil, nil
 	}
 	streamAdd = func(*torrent.TorrentSpec, string, string, string, string) (*torr.Torrent, error) {
 		calls.add++
@@ -135,12 +135,12 @@ func TestStreamGetStoredHashWithTokenWakesFromRecord(t *testing.T) {
 func TestStreamGetHashGoneBetweenPeeksIsNotAdded(t *testing.T) {
 	r, calls := streamRig(t, false)
 	n := 0
-	peekTorrent = func(string) *torr.Torrent {
+	peekTorrent = func(string) (*torr.Torrent, error) {
 		n++
 		if n == 1 {
-			return &torr.Torrent{Stat: state.TorrentInDB}
+			return &torr.Torrent{Stat: state.TorrentInDB}, nil
 		}
-		return nil
+		return nil, nil
 	}
 	rec := doStream(r, http.MethodGet, "magnet:?xt=urn:btih:"+storedHash+"&tr=http://evil.invalid/a", "&index=1&play")
 	if rec.Code != http.StatusNotFound || calls.add != 0 {
@@ -148,8 +148,8 @@ func TestStreamGetHashGoneBetweenPeeksIsNotAdded(t *testing.T) {
 	}
 }
 
-// A record without metainfo is never added from the link, token or not.
-func TestStreamGetStoredWithoutMetainfoIs404(t *testing.T) {
+// A record removed between lookup and wake is never added from the link.
+func TestStreamGetRecordGoneAtWakeIs404(t *testing.T) {
 	for _, token := range []bool{false, true} {
 		r, calls := streamRig(t, token) // the rig's loadStored answers ErrNotStored
 		rec := doStream(r, http.MethodGet, "magnet:?xt=urn:btih:"+storedHash, "&index=1&play")
@@ -163,7 +163,7 @@ func TestStreamGetStoredWithoutMetainfoIs404(t *testing.T) {
 // neither added nor woken.
 func TestStreamGetHeldInRAMPassesGate(t *testing.T) {
 	r, calls := streamRig(t, false)
-	peekTorrent = func(string) *torr.Torrent { return &torr.Torrent{Stat: state.TorrentWorking} }
+	peekTorrent = func(string) (*torr.Torrent, error) { return &torr.Torrent{Stat: state.TorrentWorking}, nil }
 	r.Use(gin.Recovery()) // a bare wrapper has no engine torrent to stream; only the gate matters
 	rec := doStream(r, http.MethodGet, "magnet:?xt=urn:btih:"+storedHash, "&stat")
 	if rec.Code == http.StatusForbidden || calls.add != 0 || calls.load != 0 {
@@ -185,6 +185,85 @@ func TestStreamGetMalformedLinksAreRefusedNotPanics(t *testing.T) {
 			if rec.Code < 400 || rec.Code >= 500 && rec.Code != http.StatusInternalServerError || *calls != (streamCalls{}) {
 				t.Errorf("token=%v %.30q: status %d, calls %+v", token, link, rec.Code, *calls)
 			}
+		}
+	}
+}
+
+func TestPlaybackStoreErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code int
+	}{{torr.ErrStoreUnavailable, 503}, {torr.ErrInvalidRecord, 500}} {
+		for _, route := range []string{"play", "stream"} {
+			t.Run(route+"/"+tc.err.Error(), func(t *testing.T) {
+				var r *gin.Engine
+				var calls *streamCalls
+				if route == "play" {
+					r, calls = playRig(t)
+				} else {
+					r, calls = streamRig(t, true)
+				}
+				loadStored = func(string) (*torr.Torrent, error) { calls.load++; return nil, tc.err }
+				rec := httptest.NewRecorder()
+				if route == "play" {
+					r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/play/"+storedHash+"/1", nil))
+				} else {
+					rec = doStream(r, http.MethodGet, "magnet:?xt=urn:btih:"+storedHash+"&tr=https://tracker.invalid/", "&play&index=1")
+				}
+				if rec.Code != tc.code || *calls != (streamCalls{load: 1}) {
+					t.Fatalf("status %d calls %+v", rec.Code, *calls)
+				}
+			})
+		}
+	}
+}
+
+func TestPlaybackLookupFailureCannotAddFromLink(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code int
+	}{{torr.ErrStoreUnavailable, 503}, {torr.ErrInvalidRecord, 500}} {
+		for _, token := range []bool{false, true} {
+			r, calls := streamRig(t, token)
+			peeks := 0
+			peekTorrent = func(string) (*torr.Torrent, error) { peeks++; return nil, tc.err }
+			rec := doStream(r, http.MethodGet, "magnet:?xt=urn:btih:"+storedHash+"&tr=https://tracker.invalid/", "&play&index=1")
+			want := tc.code
+			if !token {
+				want = http.StatusForbidden
+				if rec.Body.String() != "adding by GET is disabled; use POST /torrents" {
+					t.Error("restricted lookup disclosed a store failure")
+				}
+			}
+			if rec.Code != want || *calls != (streamCalls{}) || peeks != 1 {
+				t.Fatalf("token=%t: status %d, want %d, calls %+v, peeks %d", token, rec.Code, want, *calls, peeks)
+			}
+		}
+
+		r, calls := playRig(t)
+		playGet = func(string) (*torr.Torrent, error) { return nil, tc.err }
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/play/"+storedHash+"/1", nil))
+		if rec.Code != tc.code || *calls != (streamCalls{}) {
+			t.Fatalf("status %d, calls %+v", rec.Code, *calls)
+		}
+	}
+}
+
+func TestPlaybackLookupFailureKeepsBasicAuthChallenge(t *testing.T) {
+	_, calls := streamRig(t, true)
+	_, _ = playRig(t)
+	peekTorrent = func(string) (*torr.Torrent, error) { return nil, torr.ErrStoreUnavailable }
+	playGet = peekTorrent
+	r := gin.New()
+	r.Use(func(c *gin.Context) { c.Set("auth_required", true) })
+	r.GET("/play/:hash/:id", play)
+	r.GET("/stream", stream)
+	for _, path := range []string{"/play/" + storedHash + "/1", "/stream?link=" + storedHash + "&play&index=1"} {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") == "" || *calls != (streamCalls{}) {
+			t.Fatalf("status %d, calls %+v", rec.Code, *calls)
 		}
 	}
 }

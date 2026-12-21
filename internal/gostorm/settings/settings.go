@@ -223,7 +223,9 @@ func setupDatabaseRouting(bboltDB, jsonDB GoStormDB, settingsInJson bool) {
 			log.TLogln("Error register db route", r.xpath, err)
 		}
 	}
+	mu.Lock()
 	tdb = NewDBReadCache(dbRouter)
+	mu.Unlock()
 }
 
 func logConfiguration(settingsInJson bool) {

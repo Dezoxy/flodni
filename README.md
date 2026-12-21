@@ -1029,9 +1029,9 @@ answers 403 ("adding by GET is disabled; use `POST /torrents`") for any other
 link, for an `http(s)` or `file:` link (refused before any fetch, so no
 server-side request and no local file read), and for `&save` or `&preload`
 (they change state). A stored hash wakes from its record only, so the link's
-trackers are never used; a record without metainfo answers 404. A page can
-still wake a stored hash through `GET /stream` or `GET /play`. With a token
-set, `/stream` keeps adding a hash the engine does not hold. Add through
+trackers are never used. A page can still wake a stored hash through
+`GET /stream` or `GET /play`. With a token set, `/stream` can add a new
+hash only after a successful lookup finds no record. Add through
 `POST /torrents` or `POST /torrent/upload`. The panel's own
 save and restart calls are same-origin POSTs that do carry `Origin`, and pass
 because the hostnames match, so a reverse proxy in front of the control port
@@ -1251,7 +1251,7 @@ raises it.
 | `state_db` | `active`, `path`, `migration`: `already_completed`, `migrated`, `failed` (the open or the migration failed; the daemon runs on JSON) or `disabled`. |
 | `inode_map.files_loaded` | Files in the inode map before the startup walk. |
 | `fuse` | `mount_path`, `mounted`. |
-| `library_unstored` | `n` of `of`: library torrents with no stored engine record with metainfo. `null` when no stub was found to count. |
+| `library_unstored` | `n` of `of`: library torrents with no stored engine record. `null` when there are no stubs or the count is inconclusive. |
 | `prunes` | `readability`, `file_state`, `inodes`, each `status` (`ran`, `skipped` or `failed`), a `reason` when not `ran`, and `rows_pruned`. A guarded skip carries the walk's `complete`, `errors` and `stubs`. |
 | `invalid_stubs` | Stubs that parse but declare a size out of range. |
 | `alarms` | Ids of the alarm conditions that fired, `[]` when none. |
@@ -3672,19 +3672,28 @@ it off nothing is listed, queued or counted.
 
 ### A stub the engine does not store
 
-A closed torrent is woken from the engine's stored record only, and a hash
-with no record, or a record without the metainfo, is refused. This is the
+A closed torrent wakes only from its stored record. Core checks that the
+record and its metainfo both match the requested hash. This is the
 [strict wake](docs/roadmap.md#before-a-deployment-relies-on-it). A bare
 magnet would enable DHT and public trackers before the engine knew whether
-the torrent was private (hard rule 3). Such a stub, from a library add made
+the torrent was private (hard rule 3). A stub with no record, from an add made
 before the engine saved it, a lost `config.db` (see "Engine state and
 backup") or a raw engine `rem` with the stub left, stops opening until it is
 added again. At startup the daemon logs one `WARNING: N of M library
 torrents have no stored engine record with metainfo` line, naming the first
 five hashes, and exports `flodni_library_torrents_unstored` (counted once,
-after the library walk), so read it before deploying the strict wake.
+after the library walk). If any record is unreadable or invalid, startup
+logs a warning without identifiers, omits the gauge and reports
+`library_unstored` as `null`.
 
-What a refusal looks like:
+A temporary read failure logs `torrent store unavailable`. Missing, malformed
+or mismatched metainfo gives `invalid stored torrent record`. A foreground
+wake returns `EIO` in either case. The next request can retry. Neither error
+marks a dead swarm or latches a missing record. On the engine port, `/play`
+and `/stream` return 503 for a temporary lookup failure and 500 for an
+invalid record. Neither falls back to adding the link.
+
+Only a confirmed missing record prompts a re-add:
 
 - An open of the stub answers `EIO` (`ENOENT` if the stub is already gone
   from disk) and logs `[VFS] wake refused at open ...`.
@@ -3716,7 +3725,7 @@ Every path that starts a torrent for a hash, labelled:
 | Path | Kind | What it does |
 |---|---|---|
 | A read or an open through the mount, warm on add, catch-up | wake | `native.Wake` loads the stored record (`torr.LoadStored`); the magnet is used for its hash only, and a link that is not a magnet is refused without being fetched. Refuses an unstored hash. |
-| `/play/{hash}/{id}`, `/stream` with a stored hash, and the engine's own lookup of a stored torrent | wake | `torr.LoadStored`. `/play` takes a bare hash only (40 hex or 32 base32): 400 for anything else, an `http(s)` or `file:` value never being fetched or read, and 404 for an unstored hash or a record without metainfo; `/stream` wakes a stored hash from its record the same way. |
+| `/play/{hash}/{id}`, `/stream` with a stored hash, and the engine's own lookup of a stored torrent | wake | `torr.LoadStored`. `/play` takes a bare hash only (40 hex or 32 base32): 400 for anything else, an `http(s)` or `file:` value never being fetched or read, and 404 for an unstored hash; `/stream` wakes a stored hash from its record the same way. |
 | `POST /torrents` (`add`), upload, and `/stream?link=` on a new link with a token set | explicit add | The caller's link or file starts the torrent, a stored record or not; the stored metainfo and trackers are merged in when there is one. |
 
 A load, a save and a removal of one torrent are serialised in the engine, so a
@@ -3995,7 +4004,7 @@ scraper on the same host or Docker network.
 | `flodni_warmup_unverified_drops_total` | counter | none | Warmup blocks, head or tail, never written because their pieces did not verify in time. |
 | `flodni_warmup_write_queue_drops_total` | counter | none | Head chunks dropped because the warmup write queue was full. |
 | `flodni_readability_torrents` | gauge | `state` | Library torrents by readability: `failed` has a failure streak, `ok` has none and a read served by the swarm, `never_read` is the rest (no record, or a streak reset by a metainfo without a read). Not exported when the state database is off. |
-| `flodni_library_torrents_unstored` | gauge | none | Library torrents with no stored engine record holding metainfo, counted once at startup after the library walk and not refreshed. Not exported until counted. See "A stub the engine does not store". |
+| `flodni_library_torrents_unstored` | gauge | none | Library torrents with no stored engine record, counted once at startup after the library walk. Omitted if the count is inconclusive. See "A stub the engine does not store". |
 | `flodni_library_unlinked_stubs` | gauge | none | Stubs no library symlink points at (`linked` is `false` in `GET /api/library/list`), as of the last list of movies and of tv (a client list, the audit and a catch-up pass refresh it). Not exported, rather than 0, while there is no linked set or a kind has not been listed yet. See "Listing stubs". |
 | `flodni_stub_index_mismatch_total` | counter | none | Library paths whose stub file index differs from the file an open resolved by size and name, once per path per process. Non-zero means a stale stub. See "A stub whose file index is stale". |
 | `flodni_playing_sessions_without_pump` | gauge | none | Confirmed playbacks with an open primary handle and no read-ahead pump right now, computed at scrape. Excludes players within the last read-ahead lead or cached through EOF in RAM. The pump watchdog restarts a missing pump after 10 s, so a value above 0 for a few minutes means it could not. |
