@@ -75,6 +75,7 @@ STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
 LINK_ROOT = Path(os.environ.get("LINK_ROOT", "/media/cloud-downloads"))
 CLOUD_ROOT = os.environ.get("CLOUD_ROOT", "/cloud/virtual").rstrip("/")
 PORT = os.environ.get("PORT", "8080")
+TORRENT_READINESS = os.environ.get("BRIDGE_TORRENT_READINESS", "0")
 # Category -> the application that grabs into it.
 CATEGORIES = {"radarr-cloud": "radarr", "sonarr-cloud": "sonarr"}
 USENET_CATEGORIES = ("radarr-usenet", "sonarr-usenet")
@@ -350,6 +351,126 @@ def torrent_episode_aliases(info, files, info_hash):
         if name not in names and len(os.fsencode(name)) <= 255:
             aliases[path.name] = name
     return aliases
+
+
+READINESS_FILE_LIMIT = 128
+READINESS_HEADER_BYTES = 4096
+
+
+def _mapped_video(file, kind, info_hash, season, episode):
+    """Return one physical mapping key for a canonical Core virtual path."""
+    path = file.get("fuse_path")
+    if not isinstance(path, str) or len(path) > 1024 or not path.isprintable():
+        return None
+    parts = path.split("/")
+    if any(not p or p in (".", "..") or len(p.encode()) > 255 for p in parts):
+        return None
+    if kind == "movie":
+        if "season" in file or "episode" in file:
+            return None
+        if re.fullmatch(
+            r"movies/[A-Za-z0-9._-]+_(?:1080|2160)p(?:_DV|_HDR)?"
+            r"(?:_Atmos|_5\.1)?(?:_REMUX)?_" + info_hash[-8:] + r"\.mkv",
+            path,
+        ):
+            return "movies", "movie"
+        return None
+
+    # Core omits season zero and uses the hash prefix for TV, the tail for movies.
+    s, e = file.get("season", 0), file.get("episode")
+    if (
+        len(parts) != 4
+        or parts[0] != "tv"
+        or type(s) is not int
+        or not 0 <= s < 2**63
+        or type(e) is not int
+        or not 0 < e < 2**63
+        or (season is not None and (type(season) is not int or season != s))
+        or (episode is not None and (type(episode) is not int or episode != e))
+    ):
+        return None
+    show = re.sub(r" \([0-9]{4}\)$", "", parts[1])
+    if (
+        not show
+        or show.startswith(".")
+        or re.search(r"""[<>:"/\\|?*'&\s]""", show)
+        or parts[2] != f"Season.{s:02d}"
+        or parts[3] != f"{show}_S{s:02d}E{e:02d}_{info_hash[:8]}.mkv"
+    ):
+        return None
+    return parts[1], (s, e)
+
+
+def torrent_readiness(job, answer, *, season=None, episode=None, read_header=None):
+    """Check the raw add response. Only synthetic tests supply a header reader."""
+    if not isinstance(job, dict) or not isinstance(answer, dict):
+        return "inconclusive_identity"
+    info_hash = job.get("hash")
+    kind = answer.get("type")
+    if (
+        not isinstance(info_hash, str)
+        or not re.fullmatch("[0-9a-f]{40}", info_hash)
+        or answer.get("hash") != info_hash
+        or (job.get("category"), kind)
+        not in (("sonarr-cloud", "tv"), ("radarr-cloud", "movie"))
+    ):
+        return "inconclusive_identity"
+    files = answer.get("files")
+    if (
+        not isinstance(files, list)
+        or not files
+        or answer.get("dry_run", False) is not False
+        or answer.get("skipped", []) != []
+        or answer.get("decision", "added")
+        not in ("added", "already_present", "replaced")
+    ):
+        return "inconclusive_manifest"
+    if len(files) > READINESS_FILE_LIMIT:
+        return "inconclusive_limit"
+
+    # Validate every entry before sampling any. Aliases never add a physical file.
+    selected, mappings = {}, set()
+    folder = None
+    for file in files:
+        if not isinstance(file, dict):
+            return "inconclusive_manifest"
+        index, size = file.get("file_index"), file.get("size")
+        video = _mapped_video(file, kind, info_hash, season, episode)
+        if video is None:
+            return "inconclusive_manifest"
+        parent, mapping = video
+        if (
+            type(index) is not int
+            or not 0 < index < 2**63
+            or index in selected
+            or type(size) is not int
+            or not 0 < size < 2**63
+            or (folder is not None and parent != folder)
+            or mapping in mappings
+        ):
+            return "inconclusive_manifest"
+        folder = parent
+        selected[index] = size
+        mappings.add(mapping)
+    if read_header is None:
+        return "mapped_unread"
+    for index, size in selected.items():
+        limit = min(size, READINESS_HEADER_BYTES)
+        try:
+            observed_size, data = read_header(index, size, 0, limit)
+        except TimeoutError:
+            return "inconclusive_timeout"
+        except Exception:  # noqa: BLE001 - never expose reader errors
+            return "inconclusive_unavailable"
+        if type(observed_size) is not int or observed_size != size:
+            return "inconclusive_size"
+        if not isinstance(data, bytes) or len(data) > limit:
+            return "inconclusive_unavailable"
+        if not data:
+            return "inconclusive_empty"
+        if len(data) < limit:
+            return "inconclusive_short"
+    return "sampled"
 
 
 def torrent_identity(data):
@@ -2049,6 +2170,18 @@ def file_torrent(store, job, torrent, magnet):
     else:
         if completed:
             log(f"Torrent filed ({len(files)} files)")
+            if TORRENT_READINESS == "observe":
+                # Only inspect the add response, after the current row committed.
+                try:
+                    verdict = torrent_readiness(
+                        job,
+                        answer,
+                        season=payload.get("season"),
+                        episode=payload.get("episode"),
+                    )
+                except Exception:  # noqa: BLE001 - never expose input or fail a staged job
+                    verdict = "inconclusive_unavailable"
+                log(f"Torrent mapping observation: {verdict}")
 
 
 def fail_torrent(store, job, reason):
@@ -3830,6 +3963,8 @@ def main(args):
     history = os.environ.get("BRIDGE_CLIENT_HISTORY", "0")
     if history not in ("0", "1"):
         sys.exit("Invalid BRIDGE_CLIENT_HISTORY setting")
+    if TORRENT_READINESS not in ("0", "observe"):
+        sys.exit("Invalid BRIDGE_TORRENT_READINESS setting")
     try:
         port = bridge_port()
     except ValueError:
