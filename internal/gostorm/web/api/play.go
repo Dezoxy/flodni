@@ -76,7 +76,7 @@ func play(c *gin.Context) {
 
 	if tor.Stat == state.TorrentInDB {
 		// A wake of a stored torrent: from its record only, never from the link.
-		tor, err = loadStored(infoHash)
+		tor, err = loadStored(c.Request.Context(), infoHash)
 		if err != nil {
 			abortPlayback(c, err)
 			return

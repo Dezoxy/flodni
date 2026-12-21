@@ -765,6 +765,11 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 			select {
 			case err := <-activated:
 				if err != nil {
+					// The wake can return the caller's interruption before
+					// select takes the ctx.Done branch below.
+					if interrupted := ctx.Err(); interrupted != nil && errors.Is(err, interrupted) {
+						return nil, 0, syscall.EINTR
+					}
 					if errors.Is(err, native.ErrNotStored) {
 						noteWakeRefused(n.vMeta.Path, hashStr, "open")
 						// A stub already deleted on disk is gone, not unreadable.

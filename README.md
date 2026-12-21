@@ -3689,9 +3689,9 @@ logs a warning without identifiers, omits the gauge and reports
 A temporary read failure logs `torrent store unavailable`. Missing, malformed
 or mismatched metainfo gives `invalid stored torrent record`. A foreground
 wake returns `EIO` in either case. The next request can retry. Neither error
-marks a dead swarm or latches a missing record. On the engine port, `/play`
-and `/stream` return 503 for a temporary lookup failure and 500 for an
-invalid record. Neither falls back to adding the link.
+marks a dead swarm or latches a missing record. After access checks, the
+engine port's `/play` and `/stream` return 503 for a temporary lookup failure
+and 500 for an invalid record. Neither falls back to adding the link.
 
 Only a confirmed missing record prompts a re-add:
 
@@ -3724,9 +3724,19 @@ Every path that starts a torrent for a hash, labelled:
 
 | Path | Kind | What it does |
 |---|---|---|
-| A read or an open through the mount, warm on add, catch-up | wake | `native.Wake` loads the stored record (`torr.LoadStored`); the magnet is used for its hash only, and a link that is not a magnet is refused without being fetched. Refuses an unstored hash. |
-| `/play/{hash}/{id}`, `/stream` with a stored hash, and the engine's own lookup of a stored torrent | wake | `torr.LoadStored`. `/play` takes a bare hash only (40 hex or 32 base32): 400 for anything else, an `http(s)` or `file:` value never being fetched or read, and 404 for an unstored hash; `/stream` wakes a stored hash from its record the same way. |
-| `POST /torrents` (`add`), upload, and `/stream?link=` on a new link with a token set | explicit add | The caller's link or file starts the torrent, a stored record or not; the stored metainfo and trackers are merged in when there is one. |
+| A read or an open through the mount, warm on add, catch-up | wake | `native.Wake` loads the stored record (`torr.LoadStoredContext`). The magnet supplies only the hash. It refuses an unstored hash or a non-magnet link without fetching it. |
+| `/play/{hash}/{id}`, `/stream` with a stored hash | wake | `torr.LoadStoredContext`. After access checks, `/play` accepts a bare hash (40 hex or 32 base32) and returns 404 for an unstored hash. Other formats return 400 without fetching or reading a URL or file. `/stream` wakes a stored hash from its record the same way. |
+| The engine's own lookup of a stored torrent | wake | `torr.LoadStored` loads the stored record in the background. |
+| `/stream?link=` on a new link with a legacy token or `admin` scope | explicit add | Checks again under the lifecycle lock. A stored record takes precedence over the link. Only a confirmed absence allows a link add. |
+| `POST /torrents` (`add`) and upload | explicit add | The caller's link or file starts the torrent, a stored record or not; the stored metainfo and trackers are merged in when there is one. |
+
+A cancelled playback request leaves the lifecycle queue without activating
+the torrent. Native wakes return their wake slot. The same cancellation
+check covers the final lookup before an authorized `/stream` link add.
+If the file head is already cached, an open can return immediately and let
+the background wake continue independently. Its 45 s timeout applies to the
+metadata wait. Cancellation cannot interrupt an engine add, a save or kernel
+I/O already in progress.
 
 A load, a save and a removal of one torrent are serialised in the engine, so a
 torrent that was removed stays removed: a wake that was still adding it

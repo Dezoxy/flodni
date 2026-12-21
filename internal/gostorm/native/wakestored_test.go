@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	sets "flodni/internal/gostorm/settings"
 	"flodni/internal/gostorm/torr"
@@ -71,11 +73,99 @@ func TestWakeStoredForSubtitlePassDoesNotReportReachability(t *testing.T) {
 func TestWakeStoredForSubtitlePassPreservesLifecycleBusy(t *testing.T) {
 	c := NewNativeClient()
 	const hash = "0123456789abcdef0123456789abcdef01234567"
-	err := c.wakeStoredUsing(t.Context(), hash, nil, func(string) (*torr.Torrent, error) {
+	err := c.wakeStoredUsing(t.Context(), hash, nil, func(context.Context, string) (*torr.Torrent, error) {
 		return nil, torr.ErrTorrentLifecycleBusy
 	})
 	if !errors.Is(err, torr.ErrTorrentLifecycleBusy) || len(c.wakeSemaphore) != 0 {
 		t.Fatalf("refused wake returned %v with %d active permits", err, len(c.wakeSemaphore))
+	}
+}
+
+// A maintenance wake checks its context again inside the lifecycle lock.
+// Pause there to exercise the real native wake paths without an engine add.
+type heldLifecycle struct {
+	context.Context
+	hold func()
+}
+
+func (c heldLifecycle) Err() error {
+	if !torr.SubtitlePassCanWake() {
+		c.hold()
+	}
+	return c.Context.Err()
+}
+
+type queuedWake struct {
+	context.Context
+	queued func()
+}
+
+func (c queuedWake) Done() <-chan struct{} {
+	c.queued()
+	return c.Context.Done()
+}
+
+func TestWakeCancellationReleasesSlotBeforeLifecycleUnlock(t *testing.T) {
+	engineFixture(t)
+	const hash = "0123456789abcdef0123456789abcdef01234567"
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	holder := heldLifecycle{t.Context(), sync.OnceFunc(func() { close(entered); <-release })}
+	go func() {
+		defer close(done)
+		_, _, _ = torr.LoadStoredForSubtitlePass(holder, hash)
+	}()
+	var waits sync.WaitGroup
+	defer func() {
+		close(release)
+		<-done
+		waits.Wait()
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("maintenance wake never acquired the lifecycle lock")
+	}
+
+	c := NewNativeClient()
+	c.wakeSemaphore = make(chan struct{}, 1)
+	prev := ReachabilityOutcome
+	t.Cleanup(func() { ReachabilityOutcome = prev })
+	ReachabilityOutcome = func(Outcome) { t.Error("cancelled wake reported a swarm outcome") }
+	for name, wake := range map[string]func(context.Context, string) error{
+		"open":   func(ctx context.Context, hash string) error { return c.Wake(ctx, storedMagnet(hash), -1) },
+		"stored": c.WakeStored,
+		"probe":  c.WakeStoredForProbe,
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		queued := make(chan struct{})
+		wait := queuedWake{ctx, sync.OnceFunc(func() { close(queued) })}
+		result := make(chan error, 1)
+		waits.Go(func() { result <- wake(wait, hash) })
+		select {
+		case <-queued:
+			if len(c.wakeSemaphore) != 1 {
+				cancel()
+				t.Fatalf("%s: wake queued without holding a slot", name)
+			}
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatalf("%s: wake never reached the lifecycle wait", name)
+		}
+		cancel()
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.Canceled) || len(c.wakeSemaphore) != 0 {
+				t.Fatalf("%s: got %v with %d active permits", name, err, len(c.wakeSemaphore))
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: wake still holds its slot after cancellation", name)
+		}
+	}
+	if _, ok := c.activeHashes.Load(hash); ok {
+		t.Fatal("a cancelled wake marked the hash active")
+	}
+	if _, err := c.WakeStoredForSubtitlePass(t.Context(), hash); !errors.Is(err, torr.ErrTorrentLifecycleBusy) {
+		t.Fatalf("maintenance wake did not yield: %v", err)
 	}
 }
 
@@ -198,7 +288,7 @@ func TestWakeStoredFailureDoesNotRetryOrReport(t *testing.T) {
 		c := NewNativeClient()
 		c.activeHashes.Store(hash, true)
 		calls := 0
-		err := c.wakeUsing(t.Context(), storedMagnet(hash)+"&tr=https://tracker.invalid/", func(Outcome) { t.Error("store error reported reachability") }, func(string) (*torr.Torrent, error) {
+		err := c.wakeUsing(t.Context(), storedMagnet(hash)+"&tr=https://tracker.invalid/", func(Outcome) { t.Error("store error reported reachability") }, func(context.Context, string) (*torr.Torrent, error) {
 			calls++
 			return nil, failure
 		})

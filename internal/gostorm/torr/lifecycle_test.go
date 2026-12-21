@@ -95,6 +95,165 @@ func assertGone(t *testing.T, h metainfo.Hash) {
 	}
 }
 
+// Signal when a wake starts listening for cancellation at the held gate.
+type queuedWakeContext struct {
+	context.Context
+	queued func()
+}
+
+func (c queuedWakeContext) Done() <-chan struct{} {
+	c.queued()
+	return c.Context.Done()
+}
+
+func TestLoadStoredContextCancellationDuringRemoval(t *testing.T) {
+	warmupFixture(t)
+	adder := useFakeAdder(t, false)
+	store := func(info []byte) metainfo.Hash {
+		hash := metainfo.HashBytes(info)
+		putRecord(hash, info, "release")
+		return hash
+	}
+	removed := store(infoReadyBytes(t))
+	abandoned := store(testInfoBytes(t, new(true)))
+	survivor := store(testInfoBytes(t, nil))
+
+	// Hold a real removal just before it deletes the stored record.
+	prev := engineRemove
+	entered, release := make(chan struct{}), make(chan struct{})
+	engineRemove = func(bt *BTServer, hash metainfo.Hash) bool {
+		close(entered)
+		<-release
+		return prev(bt, hash)
+	}
+	t.Cleanup(func() { engineRemove = prev })
+	unblock := sync.OnceFunc(func() { close(release) })
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer unblock()
+	workers.Go(func() { RemTorrent(removed.HexString()) })
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("removal never acquired the lifecycle lock")
+	}
+
+	queue := func(ctx context.Context, hash metainfo.Hash, fromLink bool) <-chan error {
+		t.Helper()
+		queued := make(chan struct{})
+		result := make(chan error, 1)
+		workers.Go(func() {
+			wait := queuedWakeContext{ctx, sync.OnceFunc(func() { close(queued) })}
+			var err error
+			if fromLink {
+				_, err = AddStreamTorrent(wait, &torrent.TorrentSpec{InfoHash: hash}, "link", "", "", "")
+			} else {
+				_, err = LoadStoredContext(wait, hash.HexString())
+			}
+			result <- err
+		})
+		select {
+		case <-queued:
+		case <-time.After(2 * time.Second):
+			t.Fatal("wake never reached the lifecycle wait")
+		}
+		return result
+	}
+	check := func(result <-chan error, want error) {
+		t.Helper()
+		select {
+		case err := <-result:
+			if !errors.Is(err, want) {
+				t.Fatalf("queued wake returned %v, want %v", err, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("queued wake did not return, want %v", want)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cancelled := queue(ctx, abandoned, false)
+	cancelledLink := queue(ctx, removed, true)
+	deleted := queue(t.Context(), removed, false)
+	live := queue(t.Context(), survivor, false)
+	cancel()
+	check(cancelled, context.Canceled)
+	check(cancelledLink, context.Canceled)
+	if adder.calls.Load() != 0 {
+		t.Fatal("a wake ran while removal still held the gate")
+	}
+	unblock()
+	check(deleted, ErrNotStored)
+	check(live, nil)
+	assertGone(t, removed)
+	if adder.calls.Load() != 1 || heldByEngine(survivor) == nil || heldByEngine(abandoned) != nil {
+		t.Fatal("only the surviving wake should have activated")
+	}
+}
+
+func TestWakeCancelledDuringStoredLookup(t *testing.T) {
+	for _, path := range []string{"stored", "lateRecord", "newLink"} {
+		t.Run(path, func(t *testing.T) {
+			warmupFixture(t)
+			adder := useFakeAdder(t, false)
+			info := testInfoBytes(t, new(true))
+			hash := metainfo.HashBytes(info)
+			if path == "newLink" {
+				hash = lifeHash(989)
+			} else {
+				putRecord(hash, info, "stored")
+			}
+			link := &torrent.TorrentSpec{InfoHash: hash}
+			wake := func(ctx context.Context) (*Torrent, error) {
+				if path == "stored" {
+					return LoadStoredContext(ctx, hash.HexString())
+				}
+				return AddStreamTorrent(ctx, link, "link", "", "", "")
+			}
+
+			// Pause the final lookup after lifecycle admission. A valid
+			// record and an absent key must both respect cancellation.
+			lookup := lookupForWake
+			t.Cleanup(func() { lookupForWake = lookup })
+			entered, resume := make(chan struct{}), make(chan struct{})
+			lookupForWake = func(key metainfo.Hash, limit int) (*sets.TorrentDB, error) {
+				record, err := lookup(key, limit)
+				close(entered)
+				<-resume
+				return record, err
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				_, err := wake(ctx)
+				result <- err
+			}()
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				close(resume)
+				t.Fatal("wake never reached the stored lookup")
+			}
+			cancel()
+			close(resume)
+			select {
+			case err := <-result:
+				if !errors.Is(err, context.Canceled) || adder.calls.Load() != 0 || heldByEngine(hash) != nil {
+					t.Fatalf("cancelled lookup returned %v with %d adds", err, adder.calls.Load())
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("wake did not finish after lookup returned")
+			}
+			lookupForWake = lookup
+			tr, err := wake(t.Context())
+			if err != nil || tr == nil || adder.calls.Load() != 1 || (tr.TorrentSpec == link) != (path == "newLink") {
+				t.Fatalf("retry returned %v with %d adds or the wrong source", err, adder.calls.Load())
+			}
+		})
+	}
+}
+
 func TestRemoveStaysRemovedUnderConcurrentWakesSavesAndPeeks(t *testing.T) {
 	_, tail := warmupFixture(t)
 	useFakeAdder(t, false)
@@ -462,23 +621,23 @@ func TestTokenStreamFinalLookup(t *testing.T) {
 		}
 		return lookup(key, limit)
 	}
-	if tr, err := AddStreamTorrent(link, "link title", "", "", ""); !errors.Is(err, ErrStoreUnavailable) || tr != nil || a.calls.Load() != 0 || attempts != 1 {
+	if tr, err := AddStreamTorrent(t.Context(), link, "link title", "", "", ""); !errors.Is(err, ErrStoreUnavailable) || tr != nil || a.calls.Load() != 0 || attempts != 1 {
 		t.Fatal("store failure retried or added a link")
 	}
 	putRecord(h, []byte("damaged"), "fixture")
-	if tr, err := AddStreamTorrent(link, "link title", "", "", ""); !errors.Is(err, ErrInvalidRecord) || tr != nil || a.calls.Load() != 0 {
+	if tr, err := AddStreamTorrent(t.Context(), link, "link title", "", "", ""); !errors.Is(err, ErrInvalidRecord) || tr != nil || a.calls.Load() != 0 {
 		t.Fatal("damaged record fell through to a link add")
 	}
 	putRecord(h, info, "record title")
-	tr, err := AddStreamTorrent(link, "link title", "", "", "")
+	tr, err := AddStreamTorrent(t.Context(), link, "link title", "", "", "")
 	if err != nil || tr == nil || a.calls.Load() != 1 || tr.Title != "record title" || tr.TorrentSpec == link || len(tr.Trackers) != 1 || tr.Trackers[0][0] == foreignTr {
 		t.Fatal("stored private record was replaced with link metadata")
 	}
-	if held, err := AddStreamTorrent(link, "link title", "", "", ""); err != nil || held != tr || a.calls.Load() != 1 {
+	if held, err := AddStreamTorrent(t.Context(), link, "link title", "", "", ""); err != nil || held != tr || a.calls.Load() != 1 {
 		t.Fatal("live target was re-added")
 	}
 	fresh := &torrent.TorrentSpec{InfoHash: lifeHash(987)}
-	if added, err := AddStreamTorrent(fresh, "new title", "", "", ""); err != nil || added == nil || added.Title != "new title" || a.calls.Load() != 2 || attempts != 4 {
+	if added, err := AddStreamTorrent(t.Context(), fresh, "new title", "", "", ""); err != nil || added == nil || added.Title != "new title" || a.calls.Load() != 2 || attempts != 4 {
 		t.Fatal("new link no longer adds")
 	}
 }

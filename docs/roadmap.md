@@ -33,14 +33,15 @@ are in engineering days. See the
    [Playback tests](../internal/gostorm/web/api/stream_test.go)
    check that neither a temporary failure nor an invalid record adds a link.
 
-3. **Cancel queued playback wakes.** [DESIGNED] 2–4 days.
-   A cancelled read waiting for `lifeMu` could still activate a torrent.
-   Make the wait cancellable while preserving the order of wakes, saves
-   and removals. Kernel I/O already in progress may still block. Extend the
-   [lifecycle tests](../internal/gostorm/torr/lifecycle_test.go) to cancel a
-   waiter while the lock is held. Require prompt return before release, no
-   later activation, no resurrection after removal and progress for a
-   surviving waiter under the race detector.
+3. **Cancel queued playback wakes.** [IMPLEMENTED]
+   A cancelled native wake releases its slot while the lifecycle lock is
+   still held. [Wake tests](../internal/gostorm/native/wakestored_test.go)
+   cover playback, stored wakes and probes. [Web playback
+   tests](../internal/gostorm/web/api/stream_test.go) cover cancellation of
+   stored wakes and the final check before an authorized link add.
+   [Lifecycle tests](../internal/gostorm/torr/lifecycle_test.go) check that
+   the cancelled wake never activates, a removal stays effective and a
+   surviving wake proceeds. In-progress kernel I/O can still block.
 
 4. **Measure cache memory and fetch contention.** [DESIGNED] 1–3 days.
    Payload alone can hide memory pressure. Track allocations by cache

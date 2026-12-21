@@ -25,7 +25,7 @@ const TokenEnforcedKey = "api_token_enforced"
 var (
 	peekTorrent = func(hash string) (*torr.Torrent, error) { return torr.LookupPlayback(hash, false) }
 	streamAdd   = torr.AddStreamTorrent
-	loadStored  = torr.LoadStored
+	loadStored  = torr.LoadStoredContext
 	parseLink   = utils.ParseLink
 )
 
@@ -148,13 +148,13 @@ func stream(c *gin.Context) {
 	if tor == nil || tor.Stat == state.TorrentInDB {
 		switch {
 		case tor != nil:
-			tor, err = loadStored(spec.InfoHash.HexString())
+			tor, err = loadStored(c.Request.Context(), spec.InfoHash.HexString())
 		case !c.GetBool(TokenEnforcedKey):
 			// Held when the gate looked and gone since: never add without a token.
 			c.AbortWithError(http.StatusNotFound, errors.New("torrent is not held"))
 			return
 		default:
-			tor, err = streamAdd(spec, title, poster, data, category)
+			tor, err = streamAdd(c.Request.Context(), spec, title, poster, data, category)
 		}
 		if err != nil {
 			abortPlayback(c, err)
@@ -272,7 +272,7 @@ func streamNoAuth(c *gin.Context) {
 
 	if tor.Stat == state.TorrentInDB {
 		// A wake of a stored torrent: from its record only, never from the link.
-		tor, err = loadStored(spec.InfoHash.HexString())
+		tor, err = loadStored(c.Request.Context(), spec.InfoHash.HexString())
 		if err != nil {
 			abortPlayback(c, err)
 			return
