@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -24,7 +25,7 @@ func playRig(t *testing.T) (*gin.Engine, *streamCalls) {
 		}
 		return nil, nil
 	}
-	loadStored = func(string) (*torr.Torrent, error) {
+	loadStored = func(context.Context, string) (*torr.Torrent, error) {
 		calls.load++
 		return nil, torr.ErrNotStored
 	}

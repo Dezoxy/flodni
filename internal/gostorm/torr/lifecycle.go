@@ -23,7 +23,32 @@ import (
 // Lock order: lifeMu is taken before btsMu, and never while holding btsMu,
 // BTServer.mu or a Torrent's muTorrent. Nothing under it waits for metadata,
 // deletes files or calls warmup.RemoveHash.
-var lifeMu sync.Mutex
+var lifeMu = make(lifecycleGate, 1)
+
+// All operations contend for the same slot. A queued wake can leave the wait
+// directly, without a helper goroutine that could acquire it after cancellation.
+type lifecycleGate chan struct{}
+
+func (g lifecycleGate) Lock()   { g <- struct{}{} }
+func (g lifecycleGate) Unlock() { <-g }
+
+func (g lifecycleGate) TryLock() bool {
+	select {
+	case g <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (g lifecycleGate) LockContext(ctx context.Context) error {
+	select {
+	case g <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 // newTorrent is how the lifecycle adds a torrent to the engine; tests replace it.
 var newTorrent = NewTorrent
@@ -87,13 +112,22 @@ func waitSignal(ready <-chan struct{}, bound time.Duration) bool {
 // the record kept besides. Only a missing key returns ErrNotStored. An
 // unreadable store or invalid record never authorizes a fallback add.
 func LoadStored(hashHex string) (*Torrent, error) {
+	return LoadStoredContext(context.Background(), hashHex)
+}
+
+// LoadStoredContext lets a cancelled wake leave the lifecycle queue. If
+// cancellation races admission, loadStoredLocked checks again under the gate
+// and before activation. Once the engine starts adding, the operation finishes.
+func LoadStoredContext(ctx context.Context, hashHex string) (*Torrent, error) {
 	hash, ok := parseHash(hashHex)
 	if !ok {
 		return nil, ErrInvalidWake
 	}
-	lifeMu.Lock()
+	if err := lifeMu.LockContext(ctx); err != nil {
+		return nil, err
+	}
 	defer lifeMu.Unlock()
-	t, _, err := loadStoredLocked(context.Background(), hash, false)
+	t, _, err := loadStoredLocked(ctx, hash, false)
 	return t, err
 }
 
@@ -209,10 +243,12 @@ func storedForWake(hash metainfo.Hash, maintenance bool) (*settings.TorrentDB, e
 // AddStreamTorrent is for an authorized stream whose first lookup found
 // no record. Repeat the decision under lifeMu: a late record takes precedence
 // over the link, and only a confirmed absence permits starting from the link.
-func AddStreamTorrent(spec *torrent.TorrentSpec, title, poster, data, category string) (*Torrent, error) {
-	lifeMu.Lock()
+func AddStreamTorrent(ctx context.Context, spec *torrent.TorrentSpec, title, poster, data, category string) (*Torrent, error) {
+	if err := lifeMu.LockContext(ctx); err != nil {
+		return nil, err
+	}
 	defer lifeMu.Unlock()
-	t, _, err := loadStoredLocked(context.Background(), spec.InfoHash, false)
+	t, _, err := loadStoredLocked(ctx, spec.InfoHash, false)
 	if err != ErrNotStored {
 		return t, err
 	}
@@ -221,6 +257,10 @@ func AddStreamTorrent(spec *torrent.TorrentSpec, title, poster, data, category s
 	btsMu.RUnlock()
 	if server == nil {
 		return nil, ErrEngineNotReady
+	}
+	// A request can end during the final check for a stored record.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	t, err = newTorrent(spec, server)
 	if err != nil {

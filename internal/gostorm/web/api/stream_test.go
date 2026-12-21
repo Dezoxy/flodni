@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -35,11 +36,11 @@ func streamRig(t *testing.T, tokenEnforced bool) (*gin.Engine, *streamCalls) {
 		}
 		return nil, nil
 	}
-	streamAdd = func(*torrent.TorrentSpec, string, string, string, string) (*torr.Torrent, error) {
+	streamAdd = func(context.Context, *torrent.TorrentSpec, string, string, string, string) (*torr.Torrent, error) {
 		calls.add++
 		return nil, errors.New("fake add")
 	}
-	loadStored = func(string) (*torr.Torrent, error) {
+	loadStored = func(context.Context, string) (*torr.Torrent, error) {
 		calls.load++
 		return nil, torr.ErrNotStored
 	}
@@ -120,7 +121,7 @@ func TestStreamGetWithTokenKeepsAdd(t *testing.T) {
 func TestStreamGetStoredHashWithTokenWakesFromRecord(t *testing.T) {
 	r, calls := streamRig(t, true)
 	// A record the engine cannot load fails the request; it is not re-added from the link.
-	loadStored = func(string) (*torr.Torrent, error) {
+	loadStored = func(context.Context, string) (*torr.Torrent, error) {
 		calls.load++
 		return nil, errors.New("fake load failure")
 	}
@@ -189,6 +190,40 @@ func TestStreamGetMalformedLinksAreRefusedNotPanics(t *testing.T) {
 	}
 }
 
+func TestPlaybackCancellationReachesLifecycle(t *testing.T) {
+	for _, route := range []string{"play", "stream", "streamNoAuth", "newLink"} {
+		t.Run(route, func(t *testing.T) {
+			// Keep the initial lookup synthetic. Exercise the real lifecycle
+			// call, which must see cancellation before even checking the engine.
+			realLoad, realAdd := loadStored, streamAdd
+			_, calls := streamRig(t, true)
+			_, _ = playRig(t)
+			loadStored = realLoad
+			hash := storedHash
+			if route == "newLink" {
+				hash = unknownHash
+				streamAdd = realAdd
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Set(TokenEnforcedKey, true)
+			if route == "play" {
+				c.Request = httptest.NewRequestWithContext(ctx, http.MethodGet, "/play/"+hash+"/1", nil)
+				c.Params = gin.Params{{Key: "hash", Value: hash}, {Key: "id", Value: "1"}}
+				play(c)
+			} else {
+				c.Set("auth_required", route == "streamNoAuth")
+				c.Request = httptest.NewRequestWithContext(ctx, http.MethodGet, "/stream?link="+hash+"&play&index=1", nil)
+				stream(c)
+			}
+			if len(c.Errors) != 1 || !errors.Is(c.Errors.Last(), context.Canceled) || calls.add != 0 {
+				t.Fatalf("cancelled playback errors %v, fallback adds %d", c.Errors, calls.add)
+			}
+		})
+	}
+}
+
 func TestPlaybackStoreErrors(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
@@ -203,7 +238,7 @@ func TestPlaybackStoreErrors(t *testing.T) {
 				} else {
 					r, calls = streamRig(t, true)
 				}
-				loadStored = func(string) (*torr.Torrent, error) { calls.load++; return nil, tc.err }
+				loadStored = func(context.Context, string) (*torr.Torrent, error) { calls.load++; return nil, tc.err }
 				rec := httptest.NewRecorder()
 				if route == "play" {
 					r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/play/"+storedHash+"/1", nil))

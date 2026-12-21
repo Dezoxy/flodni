@@ -185,6 +185,44 @@ func TestNotStoredSubReadIsEIO(t *testing.T) {
 	}
 }
 
+// Let the wake cancel the request before Open selects between the returned
+// error and the interrupt. Either branch must give the caller EINTR.
+type interruptedOpen struct{ context.Context }
+
+func (c interruptedOpen) Done() <-chan struct{} {
+	<-c.Context.Done()
+	return c.Context.Done()
+}
+
+func TestOpenWakeCancellationIsInterrupted(t *testing.T) {
+	useEngineReadPath(t)
+	db := readabilityEnv(t, 0, false)
+	n := &VirtualMkvNode{vMeta: &vfs.Metadata{
+		URL: "magnet:?xt=urn:btih:" + rHash, Path: filepath.Join(t.TempDir(), "open.mkv"), Size: 1 << 20,
+	}}
+	before := wakeRefusedCount.Load()
+	for range 32 {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		n.wake = func(ctx context.Context, _ string, _ int) error {
+			cancel()
+			return fmt.Errorf("wake: %w", ctx.Err())
+		}
+		h, _, errno := n.Open(interruptedOpen{ctx}, 0)
+		cancel()
+		if h != nil || errno != syscall.EINTR {
+			t.Fatalf("cancelled Open returned (%v, %v), want (nil, EINTR)", h, errno)
+		}
+	}
+	// A wake's own cancellation does not mean the kernel interrupted Open.
+	n.wake = func(context.Context, string, int) error { return context.Canceled }
+	if _, _, errno := n.Open(t.Context(), 0); errno != syscall.EIO {
+		t.Fatalf("live caller got %v, want EIO", errno)
+	}
+	if wakeRefusedCount.Load() != before || len(records(t, db)) != 0 {
+		t.Fatal("cancellation recorded a stored refusal or swarm outcome")
+	}
+}
+
 func TestOpenOfANotStoredTorrent(t *testing.T) {
 	fe := refusingEngine(t)
 	readabilityEnv(t, 0, false)

@@ -144,7 +144,7 @@ func (c *NativeClient) WakeStoredForProbe(ctx context.Context, hash string) erro
 // identifies the new engine generation even when the wake returns an error.
 func (c *NativeClient) WakeStoredForSubtitlePass(ctx context.Context, hash string) (<-chan struct{}, error) {
 	var created <-chan struct{}
-	err := c.wakeStoredUsing(ctx, hash, nil, func(hash string) (*torr.Torrent, error) {
+	err := c.wakeStoredUsing(ctx, hash, nil, func(ctx context.Context, hash string) (*torr.Torrent, error) {
 		t, generation, err := torr.LoadStoredForSubtitlePass(ctx, hash)
 		created = generation
 		return t, err
@@ -156,10 +156,10 @@ func (c *NativeClient) WakeStoredForSubtitlePass(ctx context.Context, hash strin
 }
 
 func (c *NativeClient) wakeStored(ctx context.Context, hash string, report func(Outcome)) error {
-	return c.wakeStoredUsing(ctx, hash, report, torr.LoadStored)
+	return c.wakeStoredUsing(ctx, hash, report, torr.LoadStoredContext)
 }
 
-func (c *NativeClient) wakeStoredUsing(ctx context.Context, hash string, report func(Outcome), load func(string) (*torr.Torrent, error)) error {
+func (c *NativeClient) wakeStoredUsing(ctx context.Context, hash string, report func(Outcome), load func(context.Context, string) (*torr.Torrent, error)) error {
 	if !reHexHash.MatchString(hash) {
 		return ErrInvalidWake
 	}
@@ -168,20 +168,20 @@ func (c *NativeClient) wakeStoredUsing(ctx context.Context, hash string, report 
 
 // Wake triggers the start of a torrent (Ghost -> Active) entirely in-memory
 // Synchronous & Deduplicated. The link is used for its hash only: the torrent comes
-// from the engine's stored record (torr.LoadStored), so a magnet's trackers and peers
+// from its stored record (torr.LoadStoredContext), so a magnet's trackers and peers
 // never reach a torrent. A hash with no stored metainfo is refused (hard rule 3:
 // a private torrent gets no public tracker or DHT).
-// The context bounds the call: a FUSE Open that the kernel already cancelled must not
-// keep the activation, and its semaphore token, alive for the metadata timeout.
+// Cancellation releases a wake queued for lifecycle admission or metadata.
+// It cannot interrupt an engine add or save already in progress.
 func (c *NativeClient) Wake(ctx context.Context, magnetUrl string, fileIdx int) error {
 	return c.wake(ctx, magnetUrl, ReachabilityOutcome)
 }
 
 func (c *NativeClient) wake(ctx context.Context, magnetUrl string, report func(Outcome)) error {
-	return c.wakeUsing(ctx, magnetUrl, report, torr.LoadStored)
+	return c.wakeUsing(ctx, magnetUrl, report, torr.LoadStoredContext)
 }
 
-func (c *NativeClient) wakeUsing(ctx context.Context, magnetUrl string, report func(Outcome), load func(string) (*torr.Torrent, error)) error {
+func (c *NativeClient) wakeUsing(ctx context.Context, magnetUrl string, report func(Outcome), load func(context.Context, string) (*torr.Torrent, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -230,7 +230,7 @@ func (c *NativeClient) wakeUsing(ctx context.Context, magnetUrl string, report f
 	if t == nil {
 		// Start the torrent from its stored record, never from the link.
 		var err error
-		t, err = load(hash)
+		t, err = load(ctx, hash)
 		if err != nil {
 			if errors.Is(err, ErrNotStored) || errors.Is(err, ErrEngineNotReady) ||
 				errors.Is(err, ErrStoreUnavailable) || errors.Is(err, ErrInvalidRecord) || errors.Is(err, ErrInvalidWake) {
