@@ -53,9 +53,10 @@ type dashboardPlexSample struct {
 }
 
 type dashboardPlexPoller struct {
-	client *http.Client
-	open   func() []dashboardPlexOpen
-	latest atomic.Pointer[dashboardPlexSample]
+	client   *http.Client
+	open     func() []dashboardPlexOpen
+	latest   atomic.Pointer[dashboardPlexSample]
+	metadata dashboardPlexMetadata // owned by the single polling goroutine
 }
 
 // open must return an in-memory census, including duplicate paths. Stop at
@@ -134,6 +135,9 @@ func (p *dashboardPlexPoller) uniqueOpens() map[string]dashboardPlexOpen {
 
 func (p *dashboardPlexPoller) refresh(ctx context.Context) {
 	sample := p.poll(ctx)
+	if sample == nil {
+		p.metadata = dashboardPlexMetadata{}
+	}
 	p.latest.Store(sample)
 }
 
@@ -156,12 +160,55 @@ func (p *dashboardPlexPoller) poll(ctx context.Context) *dashboardPlexSample {
 		return nil
 	}
 	at := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.JoinPath("status/sessions").String(), nil)
+	videos := p.fetchVideos(ctx, base.JoinPath("status/sessions"), cfg.Plex.Token)
+	if len(videos) == 0 {
+		return nil
+	}
+	idCounts := p.resolveMissingFiles(ctx, base, cfg, videos)
+	matcher := subtitlePartMatcher{mount: mount, pathMap: cfg.PlexPathMap}
+	rows := make(map[dashboardPlexOpen]dashboardPlexPlayback)
+	// Consume the path on its first appearance, even if the entry itself
+	// cannot supply playback data. A second occurrence revokes any result.
+	for _, video := range videos {
+		for _, media := range video.Media {
+			for _, part := range media.Part {
+				if ctx.Err() != nil {
+					return nil
+				}
+				path := dashboardPlexPath(&matcher, part.File)
+				reader, ok := readers[path]
+				if !ok || path == "" {
+					continue
+				}
+				ids := dashboardPlexIDs{video.RatingKey, media.ID, part.ID}
+				if _, seen := rows[reader]; seen || idCounts[ids] > 1 || len(video.Media) != 1 || len(media.Part) != 1 {
+					delete(rows, reader)
+					delete(readers, path)
+					continue
+				}
+				playback, valid := video.project()
+				if !valid {
+					delete(readers, path)
+					continue
+				}
+				playback.title = dashboardPlexTitle(video.Title, cfg.Plex.Token)
+				rows[reader] = playback
+			}
+		}
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	return &dashboardPlexSample{at: at, config: cfg, rows: rows}
+}
+
+func (p *dashboardPlexPoller) fetchVideos(ctx context.Context, endpoint *url.URL, token string) []dashboardPlexVideo {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
 		return nil
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-Plex-Token", cfg.Plex.Token)
+	req.Header.Set("X-Plex-Token", token)
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return nil
@@ -193,42 +240,16 @@ func (p *dashboardPlexPoller) poll(ctx context.Context) *dashboardPlexSample {
 		container.Size == nil || *container.Size != count || container.TotalSize != nil && *container.TotalSize != count {
 		return nil
 	}
-	matcher := subtitlePartMatcher{mount: mount, pathMap: cfg.PlexPathMap}
-	rows := make(map[dashboardPlexOpen]dashboardPlexPlayback)
-	// Consume the path on its first appearance, even if the entry itself
-	// cannot supply playback data. A second occurrence revokes any result.
 	budget := dashboardSessionLimit
 	for _, video := range container.Metadata {
 		for _, media := range video.Media {
-			for _, part := range media.Part {
-				if budget == 0 || ctx.Err() != nil {
-					return nil
-				}
-				budget--
-				path := dashboardPlexPath(&matcher, part.File)
-				reader, ok := readers[path]
-				if !ok || path == "" {
-					continue
-				}
-				if _, seen := rows[reader]; seen || len(video.Media) != 1 || len(media.Part) != 1 {
-					delete(rows, reader)
-					delete(readers, path)
-					continue
-				}
-				playback, valid := video.project()
-				if !valid {
-					delete(readers, path)
-					continue
-				}
-				playback.title = dashboardPlexTitle(video.Title, cfg.Plex.Token)
-				rows[reader] = playback
+			budget -= len(media.Part)
+			if budget < 0 {
+				return nil
 			}
 		}
 	}
-	if len(rows) == 0 {
-		return nil
-	}
-	return &dashboardPlexSample{at: at, config: cfg, rows: rows}
+	return container.Metadata
 }
 
 // Reuse the subtitle migration's namespace rules without reading the stub
@@ -312,7 +333,7 @@ func dashboardPlexUniqueKeys(dec *json.Decoder, depth int) bool {
 func dashboardPlexKey(key string) string {
 	for _, field := range [...]string{
 		"MediaContainer", "size", "totalSize", "offset", "Metadata",
-		"viewOffset", "duration", "Player", "state", "product", "title",
+		"viewOffset", "duration", "Player", "state", "product", "title", "ratingKey", "id",
 		"Media", "videoCodec", "audioCodec", "videoResolution", "Part", "file", "decision",
 		"TranscodeSession", "videoDecision", "audioDecision",
 	} {
