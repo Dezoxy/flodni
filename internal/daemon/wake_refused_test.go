@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -323,5 +324,31 @@ func TestOpenBeforeTheEngineIsUpRecordsNothing(t *testing.T) {
 	}
 	if rows := records(t, db); len(rows) != 0 {
 		t.Fatalf("records = %+v, want none", rows)
+	}
+}
+
+func TestStoredWakeReadRecovery(t *testing.T) {
+	for _, failure := range []error{native.ErrStoreUnavailable, native.ErrInvalidRecord, native.ErrInvalidWake} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			storedWakeLogs[failure].Store(0)
+			fe, db, s, h, _ := refusedEnv(t, false)
+			before := wakeRefusedCount.Load()
+			fe.wakeFn = func(context.Context, string, int) error { return fmt.Errorf("private detail: %w", failure) }
+			logs := captureLogs(t)
+			if res, errno := h.Read(t.Context(), make([]byte, 4096), 0); res != nil || errno != syscall.EIO {
+				t.Fatalf("failed wake returned %v", errno)
+			}
+			settled(t)
+			if fe.wakeCount() != 1 || h.wakeRefused.Load() || len(fe.aheadCalls()) != 0 || s.failedReads.Load() != 0 || len(records(t, db)) != 0 || wakeRefusedCount.Load() != before {
+				t.Fatal("local record failure retried, latched, counted or fetched")
+			}
+			if !strings.Contains(logs(), failure.Error()) || strings.Contains(logs(), "private detail") || strings.Contains(logs(), "re-add") {
+				t.Errorf("missing fixed diagnostic or leaked details")
+			}
+			fe.wakeFn = func(context.Context, string, int) error { return nil }
+			if res, errno := h.Read(t.Context(), make([]byte, 4096), 0); errno != 0 || res == nil || fe.wakeCount() != 2 {
+				t.Fatalf("next request did not recover: %v, %d wakes", errno, fe.wakeCount())
+			}
+		})
 	}
 }

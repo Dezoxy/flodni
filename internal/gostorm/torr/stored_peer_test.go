@@ -255,7 +255,7 @@ func TestLoadStoredForSubtitlePassRejectsChangedMetainfo(t *testing.T) {
 	raw := []byte("d4:name7:fixturee")
 	hash := metainfo.HashBytes(raw)
 	putRecord(hash, []byte("unrelated metainfo"), "changed record")
-	if _, _, err := LoadStoredForSubtitlePass(t.Context(), hash.HexString()); !errors.Is(err, ErrNotStored) || a.calls.Load() != 0 {
+	if _, _, err := LoadStoredForSubtitlePass(t.Context(), hash.HexString()); !errors.Is(err, ErrInvalidRecord) || a.calls.Load() != 0 {
 		t.Fatalf("changed record was used: err=%v adds=%d", err, a.calls.Load())
 	}
 	putRecord(hash, raw, "same record")

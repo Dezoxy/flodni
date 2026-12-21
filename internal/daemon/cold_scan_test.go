@@ -126,7 +126,7 @@ func TestColdScanOpenOnlyDoesNotResolveOrWake(t *testing.T) {
 	node, engine := useColdScan(t, true, 2)
 	lookups := 0
 	engineFileList = func(string) []library.TorrentFile { lookups++; return nil }
-	storedFileList = func(string) []library.TorrentFile { lookups++; return nil }
+	lookupStoredFiles = func(string) ([]library.TorrentFile, error) { lookups++; return nil, nil }
 	h := openColdScan(t, node)
 	if _, errno := h.Read(context.Background(), nil, 0); errno != 0 {
 		t.Fatalf("empty read = %v", errno)
@@ -537,9 +537,9 @@ func TestColdScanFirstReadUsesResidentLengthOrFallsBack(t *testing.T) {
 				}
 				return nil
 			}
-			storedFileList = func(string) []library.TorrentFile {
+			lookupStoredFiles = func(string) ([]library.TorrentFile, error) {
 				fullLists++
-				return files
+				return files, nil
 			}
 
 			h := openColdScan(t, node)
@@ -567,5 +567,39 @@ func TestColdScanRejectsSymlinkSwapBeforeFirstRead(t *testing.T) {
 	_, errno := h.Read(context.Background(), make([]byte, 4096), 0)
 	if errno != syscall.EIO || engine.wakeCount() != 0 || engine.demand.Load() != 0 {
 		t.Fatalf("read after symlink swap = %v, wakes=%d demands=%d", errno, engine.wakeCount(), engine.demand.Load())
+	}
+}
+
+func TestStoredWakeColdLookupRecovery(t *testing.T) {
+	node, engine := useColdScan(t, true, 2)
+	engineFileList = func(string) []library.TorrentFile { return nil }
+	h := openColdScan(t, node)
+	lookups := 0
+	lookupStoredFiles = func(string) ([]library.TorrentFile, error) {
+		lookups++
+		if lookups == 1 {
+			return nil, native.ErrStoreUnavailable
+		}
+		return []library.TorrentFile{{Index: 2, Length: h.size}}, nil
+	}
+	if _, errno := h.Read(t.Context(), make([]byte, 4096), 0); errno != syscall.EIO || engine.wakeCount() != 0 || lookups != 1 || h.wakeRefused.Load() {
+		t.Fatal("cold lookup retried, woke or latched")
+	}
+	readColdScan(t, h, 0, 4096)
+	if engine.wakeCount() != 1 || lookups != 2 {
+		t.Fatal("cold read did not recover")
+	}
+}
+
+func TestStoredWakeWarmHeadLookupFailure(t *testing.T) {
+	node, engine := useColdScan(t, false, 2)
+	hash := useDiskWarmup(t)
+	node.vMeta.URL = "http://x/stream?link=" + hash + "&index=2"
+	writeHead(t, hash, 2, int(mb))
+	engineFileList = func(string) []library.TorrentFile { return nil }
+	lookups := 0
+	lookupStoredFiles = func(string) ([]library.TorrentFile, error) { lookups++; return nil, native.ErrStoreUnavailable }
+	if fh, _, errno := node.Open(t.Context(), 0); fh != nil || errno != syscall.EIO || lookups != 1 || engine.wakeCount() != 0 {
+		t.Fatalf("warm head lookup: errno=%v, lookups=%d, wakes=%d", errno, lookups, engine.wakeCount())
 	}
 }

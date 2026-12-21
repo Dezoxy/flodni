@@ -97,16 +97,23 @@ var ReachabilityOutcome func(Outcome)
 // AddTorrent refills from the PeerAddrs cached in the DB, so a release nobody is
 // sharing any more would carry phantom peers for good.
 func ActivePeers(hash string) int {
-	t := torr.PeekTorrent(hash)
-	if t == nil || t.Torrent == nil {
+	live := torr.PeekLiveTorrent(hash).UnderlyingTorrent()
+	if live == nil {
 		return 0
 	}
-	return t.Torrent.Stats().ActivePeers
+	return live.Stats().ActivePeers
 }
 
 // ErrNotStored means the engine keeps no record of the hash, so the wake refused it.
 // It is the engine's own error, so a match on either name holds.
 var ErrNotStored = torr.ErrNotStored
+
+// Stored-only errors are safe to report without input or backend details.
+var (
+	ErrStoreUnavailable = torr.ErrStoreUnavailable
+	ErrInvalidRecord    = torr.ErrInvalidRecord
+	ErrInvalidWake      = torr.ErrInvalidWake
+)
 
 // ErrEngineNotReady means the wake came before the engine was up. It is transient and
 // says nothing about the hash; it is never an ErrNotStored.
@@ -154,7 +161,7 @@ func (c *NativeClient) wakeStored(ctx context.Context, hash string, report func(
 
 func (c *NativeClient) wakeStoredUsing(ctx context.Context, hash string, report func(Outcome), load func(string) (*torr.Torrent, error)) error {
 	if !reHexHash.MatchString(hash) {
-		return fmt.Errorf("%w: malformed hash", ErrNotStored)
+		return ErrInvalidWake
 	}
 	return c.wakeUsing(ctx, storedMagnet(strings.ToLower(hash)), report, load)
 }
@@ -162,8 +169,8 @@ func (c *NativeClient) wakeStoredUsing(ctx context.Context, hash string, report 
 // Wake triggers the start of a torrent (Ghost -> Active) entirely in-memory
 // Synchronous & Deduplicated. The link is used for its hash only: the torrent comes
 // from the engine's stored record (torr.LoadStored), so a magnet's trackers and peers
-// never reach a torrent, and a hash with no stored metainfo is refused with
-// ErrNotStored (hard rule 3: a private torrent gets no public tracker or DHT).
+// never reach a torrent. A hash with no stored metainfo is refused (hard rule 3:
+// a private torrent gets no public tracker or DHT).
 // The context bounds the call: a FUSE Open that the kernel already cancelled must not
 // keep the activation, and its semaphore token, alive for the metadata timeout.
 func (c *NativeClient) Wake(ctx context.Context, magnetUrl string, fileIdx int) error {
@@ -193,20 +200,20 @@ func (c *NativeClient) wakeUsing(ctx context.Context, magnetUrl string, report f
 	// A wake takes a magnet and nothing else: any other link (an http(s) URL) would be
 	// fetched by ParseLink, and a wake must never fetch or add from a link.
 	if !strings.HasPrefix(magnetUrl, "magnet:") {
-		return fmt.Errorf("%w: a wake takes a magnet, not a link to fetch", ErrNotStored)
+		return ErrInvalidWake
 	}
 	// 1. Parse the magnet to get its hash
 	spec, err := apiUtils.ParseLink(magnetUrl)
 	if err != nil {
-		return fmt.Errorf("parse link error: %w", err)
+		return ErrInvalidWake
 	}
 	hash := spec.InfoHash.HexString()
 
 	// 2. Dedup: Check if already active (optimization)
 	var t *torr.Torrent
 	if _, ok := c.activeHashes.Load(hash); ok {
-		// V255: Use PeekTorrent to check RAM only, not re-activate from DB.
-		if existing := torr.PeekTorrent(hash); existing != nil && existing.UnderlyingTorrent() != nil {
+		// V255: Use PeekLiveTorrent to check RAM only, not re-activate from DB.
+		if existing := torr.PeekLiveTorrent(hash); existing.UnderlyingTorrent() != nil {
 			t = existing
 			// A reused torrent may already be past its expiry: the ticker would close it
 			// between this wake and the first read.
@@ -225,7 +232,8 @@ func (c *NativeClient) wakeUsing(ctx context.Context, magnetUrl string, report f
 		var err error
 		t, err = load(hash)
 		if err != nil {
-			if errors.Is(err, ErrNotStored) || errors.Is(err, ErrEngineNotReady) {
+			if errors.Is(err, ErrNotStored) || errors.Is(err, ErrEngineNotReady) ||
+				errors.Is(err, ErrStoreUnavailable) || errors.Is(err, ErrInvalidRecord) || errors.Is(err, ErrInvalidWake) {
 				return err
 			}
 			return fmt.Errorf("add torrent error: %w", err)
@@ -309,11 +317,11 @@ func (c *NativeClient) CleanupHashes() int {
 	removed := 0
 	c.activeHashes.Range(func(key, value interface{}) bool {
 		hash := key.(string)
-		// V255: Use PeekTorrent to avoid re-activating expired torrents from DB.
+		// V255: Use PeekLiveTorrent to avoid re-activating expired torrents from DB.
 		// GetTorrent() would re-activate DB-only entries, causing infinite loops.
-		// Check Torrent handle (nil = DB-only or not found, non-nil = active in engine).
-		t := torr.PeekTorrent(hash)
-		if t == nil || t.Torrent == nil {
+		// Check Torrent handle (nil = not found, non-nil = active in engine).
+		t := torr.PeekLiveTorrent(hash)
+		if t.UnderlyingTorrent() == nil {
 			c.activeHashes.Delete(hash)
 			removed++
 		}
@@ -620,9 +628,9 @@ func (r *NativeReader) Interrupt() {
 var startStreamFn = (*NativeReader).startStream
 
 func (r *NativeReader) startStream(off int64) error {
-	// V255: Use PeekTorrent to avoid extending expiry timer on every Hard Seek.
-	t := torr.PeekTorrent(r.hash)
-	if t == nil || t.Torrent == nil {
+	// V255: Use PeekLiveTorrent to avoid extending expiry timer on every Hard Seek.
+	t := torr.PeekLiveTorrent(r.hash)
+	if t.UnderlyingTorrent() == nil {
 		return fmt.Errorf("torrent not found")
 	}
 
@@ -743,8 +751,8 @@ func openStreamRange(ctx context.Context, hash string, fileID int, offset, lengt
 }
 
 func streamRange(ctx context.Context, hash string, fileID int, offset, length, demandSize int64, pw *io.PipeWriter) error {
-	t := torr.PeekTorrent(hash)
-	if t == nil || t.UnderlyingTorrent() == nil {
+	t := torr.PeekLiveTorrent(hash)
+	if t.UnderlyingTorrent() == nil {
 		return fmt.Errorf("torrent not found")
 	}
 	if err := ctx.Err(); err != nil {

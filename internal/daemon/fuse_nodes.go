@@ -698,10 +698,17 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 	if warmup.DiskWarmup != nil && hashStr != "" {
 		headReady = warmup.DiskWarmup.HeadReady(hashStr, urlFileIdx)
 		tailReady = warmup.DiskWarmup.TailReady(hashStr, urlFileIdx)
-		if headReady && suspectHead(hashStr, urlFileIdx, n.vMeta.Size) {
-			// The head under the stub's index may be another file's: open cold, so the
-			// wake is synchronous and openTarget resolves against the engine's list.
-			headReady, tailReady = false, false
+		if headReady {
+			suspect, err := suspectHead(hashStr, urlFileIdx, n.vMeta.Size)
+			if err != nil {
+				noteStoredWakeIssue(err)
+				return nil, 0, syscall.EIO
+			}
+			if suspect {
+				// The head under the stub's index may be another file's: open cold, so the
+				// wake is synchronous and openTarget resolves against the engine's list.
+				headReady, tailReady = false, false
+			}
 		}
 	}
 	magnetCandidate := n.vMeta.URL
@@ -730,7 +737,9 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 						noteEngineNotReady(n.vMeta.Path, "open (background)")
 						return
 					}
-					logActivationFailed("background activation", n.vMeta.Path, err)
+					if !noteStoredWakeIssue(err) {
+						logActivationFailed("background activation", n.vMeta.Path, err)
+					}
 				}
 			})
 		} else {
@@ -768,7 +777,9 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 						noteEngineNotReady(n.vMeta.Path, "open")
 						return nil, 0, syscall.EIO
 					}
-					logActivationFailed("activation", n.vMeta.Path, err)
+					if !noteStoredWakeIssue(err) {
+						logActivationFailed("activation", n.vMeta.Path, err)
+					}
 					return nil, 0, syscall.EIO
 				}
 			case <-ctx.Done():
@@ -779,7 +790,7 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 
 	// Use warmup IDs directly when available, skipping the resolveTargetFile retry loop.
 	finalHash, fileIdx, headReady, err := openTarget(n.vMeta.URL, n.vMeta.Size, n.vMeta.Path, hashStr, urlFileIdx, headReady)
-	if errors.Is(err, library.ErrStubMismatch) || (err != nil && source.Stale()) {
+	if noteStoredWakeIssue(err) || errors.Is(err, library.ErrStubMismatch) || (err != nil && source.Stale()) {
 		return nil, 0, syscall.EIO // a stale stub no file of the torrent matches: never guess
 	}
 	isNative := (err == nil)

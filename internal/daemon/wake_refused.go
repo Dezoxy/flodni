@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync/atomic"
@@ -60,4 +61,28 @@ func noteEngineNotReady(path, where string) bool {
 	logger.Info(fmt.Sprintf("[VFS] wake at %s for %s: engine not ready yet; not a stored-record verdict, the torrent is not marked",
 		where, filepath.Base(path)), "where", where, "file", filepath.Base(path))
 	return true
+}
+
+// Local store failures are neither absence nor swarm evidence. Log only the
+// fixed reason, at most once per reason per interval across all readers.
+var storedWakeLogs = map[error]*atomic.Int64{
+	native.ErrStoreUnavailable: {},
+	native.ErrInvalidRecord:    {},
+	native.ErrInvalidWake:      {},
+}
+
+func noteStoredWakeIssue(err error) bool {
+	if err == nil {
+		return false
+	}
+	for reason, stamp := range storedWakeLogs {
+		if errors.Is(err, reason) {
+			now := time.Now().UnixNano()
+			if last := stamp.Load(); now-last >= int64(engineNotReadyLogEvery) && stamp.CompareAndSwap(last, now) {
+				logger.Warn("[VFS] " + reason.Error())
+			}
+			return true
+		}
+	}
+	return false
 }

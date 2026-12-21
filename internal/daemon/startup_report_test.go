@@ -3,6 +3,7 @@ package daemon
 import (
 	"encoding/json"
 	"flodni/internal/flog"
+	"flodni/internal/gostorm/torr"
 	"fmt"
 	"io"
 	"net/http"
@@ -61,7 +62,12 @@ func TestStartupReportAfterASimulatedStartup(t *testing.T) {
 	writeStub(t, filepath.Join(b.sourcePath, "movies", "Good_2000_1080p_cafe.mkv"), inLibHash, 1<<30)
 	writeStub(t, filepath.Join(b.sourcePath, "movies", "Tiny_2001_1080p_cafe.mkv"), invalidHash, 1024)
 	writeStub(t, filepath.Join(b.sourcePath, "tv", "Show", "S01E01_cafe.mkv"), tvHash, 1<<30)
-	b.hasMetainfo = func(h string) bool { return h == inLibHash }
+	b.storedStatus = func(h string) error {
+		if h == inLibHash {
+			return nil
+		}
+		return torr.ErrNotStored
+	}
 
 	var logs lockedBuilder
 	r := &startupReporter{logf: flog.Logf(flog.NewText(&logs))}
@@ -142,7 +148,7 @@ func TestStartupReportNamesTheEmptyDirectory(t *testing.T) {
 	t.Cleanup(func() { globalInodeMap = prev })
 
 	b.foundHashes = map[string]bool{}
-	b.hasMetainfo = func(string) bool { return true }
+	b.storedStatus = func(string) error { return nil }
 	if err := os.MkdirAll(filepath.Join(b.sourcePath, "movies"), 0o755); err != nil {
 		t.Fatal(err)
 	}

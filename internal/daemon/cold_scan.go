@@ -131,7 +131,11 @@ func (h *MkvHandle) prepareColdRead(ctx context.Context, off int64, size int) sy
 	}
 	target, verified := s.stub.residentTarget()
 	if !verified {
-		files := knownFiles(s.stub.hash)
+		files, err := knownFiles(s.stub.hash)
+		if err != nil {
+			noteStoredWakeIssue(err)
+			return errnoWakeRefused
+		}
 		if len(files) == 0 {
 			// Older stored records may lack the saved file list. Resolve against the
 			// loaded metadata in that case, without falling back to the stub index.
@@ -143,7 +147,6 @@ func (h *MkvHandle) prepareColdRead(ctx context.Context, off int64, size int) sy
 			}
 			files = engineFileList(s.stub.hash)
 		}
-		var err error
 		target, err = s.stub.target(files)
 		if err != nil {
 			return syscall.EIO
@@ -215,6 +218,8 @@ func (h *MkvHandle) wakeColdTarget(ctx context.Context, hash string, index int) 
 		if h.wakeRefused.CompareAndSwap(false, true) {
 			noteWakeRefused(h.path, hash, "read")
 		}
+		return errnoWakeRefused
+	case noteStoredWakeIssue(err):
 		return errnoWakeRefused
 	case errors.Is(err, native.ErrEngineNotReady):
 		noteEngineNotReady(h.path, "read")

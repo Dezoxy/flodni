@@ -260,7 +260,7 @@ func (r subtitleProbe) ReadAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	if _, err := rewake(ctx, r.hash, r.h.magnet, r.fileID, torrentLive, r.h.wake); err != nil {
-		if errors.Is(err, native.ErrNotStored) || errors.Is(err, native.ErrEngineNotReady) || !torrentLive(r.hash) {
+		if errors.Is(err, native.ErrNotStored) || errors.Is(err, native.ErrEngineNotReady) || noteStoredWakeIssue(err) || !torrentLive(r.hash) {
 			return 0, fmt.Errorf("wake subtitle source: %w", err)
 		}
 	}

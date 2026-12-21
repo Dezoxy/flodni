@@ -40,7 +40,11 @@ func TestWakeStoredForProbeRefusesUnstoredOrMalformedHash(t *testing.T) {
 	t.Cleanup(func() { ReachabilityOutcome = previous })
 	ReachabilityOutcome = func(o Outcome) { t.Fatalf("probe wake reported %+v", o) }
 	for _, h := range []string{hash, storedMagnet(hash), hash + "&tr=http://example.invalid"} {
-		if err := c.WakeStoredForProbe(context.Background(), h); !errors.Is(err, ErrNotStored) {
+		want := ErrInvalidWake
+		if h == hash {
+			want = ErrNotStored
+		}
+		if err := c.WakeStoredForProbe(context.Background(), h); !errors.Is(err, want) {
 			t.Errorf("probe wake returned %v, want ErrNotStored", err)
 		}
 	}
@@ -128,19 +132,19 @@ func TestWakeRefusesARecordWithoutMetainfo(t *testing.T) {
 	}})
 	c := NewNativeClient()
 	err := c.Wake(context.Background(), storedMagnet(hash), -1)
-	if !errors.Is(err, ErrNotStored) {
-		t.Fatalf("Wake = %v, want ErrNotStored", err)
+	if !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("Wake = %v, want invalid record", err)
 	}
-	if err := c.WakeStored(context.Background(), hash); !errors.Is(err, ErrNotStored) {
-		t.Fatalf("WakeStored = %v, want ErrNotStored", err)
+	if err := c.WakeStored(context.Background(), hash); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("WakeStored = %v, want invalid record", err)
 	}
 }
 
 func TestWakeStoredRefusesAMalformedHash(t *testing.T) {
 	c := NewNativeClient()
 	for _, h := range []string{"", "xyz", strings.Repeat("g", 40), "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"} {
-		if err := c.WakeStored(context.Background(), h); !errors.Is(err, ErrNotStored) {
-			t.Fatalf("WakeStored(%q) = %v, want ErrNotStored", h, err)
+		if err := c.WakeStored(context.Background(), h); !errors.Is(err, ErrInvalidWake) {
+			t.Fatalf("WakeStored(%q) = %v, want ErrInvalidWake", h, err)
 		}
 	}
 }
@@ -162,8 +166,8 @@ func TestWakeRefusesALinkThatIsNotAMagnet(t *testing.T) {
 		"https://example.invalid/a.torrent",
 		"0123456789abcdef0123456789abcdef01234567",
 	} {
-		if err := c.Wake(context.Background(), link, -1); !errors.Is(err, ErrNotStored) {
-			t.Errorf("Wake(%q) = %v, want ErrNotStored", link, err)
+		if err := c.Wake(context.Background(), link, -1); !errors.Is(err, ErrInvalidWake) {
+			t.Errorf("Wake(%q) = %v, want ErrInvalidWake", link, err)
 		}
 	}
 }
@@ -184,5 +188,25 @@ func TestWakeBeforeTheEngineIsUpIsNotReadyNotUnstored(t *testing.T) {
 	}
 	if _, ok := c.activeHashes.Load(hash); ok {
 		t.Fatal("a wake before ready left the hash marked active")
+	}
+}
+
+func TestWakeStoredFailureDoesNotRetryOrReport(t *testing.T) {
+	engineFixture(t)
+	const hash = "0123456789abcdef0123456789abcdef01234567"
+	for _, failure := range []error{ErrStoreUnavailable, ErrInvalidRecord} {
+		c := NewNativeClient()
+		c.activeHashes.Store(hash, true)
+		calls := 0
+		err := c.wakeUsing(t.Context(), storedMagnet(hash)+"&tr=https://tracker.invalid/", func(Outcome) { t.Error("store error reported reachability") }, func(string) (*torr.Torrent, error) {
+			calls++
+			return nil, failure
+		})
+		if err != failure || calls != 1 || len(c.wakeSemaphore) != 0 {
+			t.Fatalf("err=%v, calls=%d", err, calls)
+		}
+		if _, ok := c.activeHashes.Load(hash); ok {
+			t.Fatal("failed wake marked active")
+		}
 	}
 }

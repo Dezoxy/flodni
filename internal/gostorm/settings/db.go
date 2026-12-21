@@ -76,18 +76,15 @@ func (v *TDB) CloseDB() {
 }
 
 func (v *TDB) Get(xpath, name string) []byte {
-	return v.getRecord(xpath, name, 0)
+	data, _ := v.getRecord(xpath, name, 0)
+	return data
 }
 
-func (v *TDB) getBounded(xpath, name string, maxBytes int) []byte {
-	return v.getRecord(xpath, name, maxBytes)
-}
-
-func (v *TDB) getRecord(xpath, name string, maxBytes int) []byte {
-	spath := strings.Split(xpath, "/")
-	if len(spath) == 0 {
-		return nil
+func (v *TDB) getRecord(xpath, name string, maxBytes int) ([]byte, error) {
+	if v == nil || v.db == nil {
+		return nil, ErrStoreUnavailable
 	}
+	spath := strings.Split(xpath, "/")
 	var ret []byte
 	err := v.db.View(func(tx *bolt.Tx) error {
 		buckt := tx.Bucket([]byte(spath[0]))
@@ -106,18 +103,20 @@ func (v *TDB) getRecord(xpath, name string, maxBytes int) []byte {
 		}
 
 		data := buckt.Get([]byte(name))
-		if data != nil && (maxBytes == 0 || len(data) <= maxBytes) {
+		if data == nil && buckt.Bucket([]byte(name)) != nil || maxBytes > 0 && len(data) > maxBytes {
+			return ErrInvalidRecord
+		}
+		if data != nil {
 			// CRITICAL: Copy the data before returning
 			ret = make([]byte, len(data))
 			copy(ret, data)
 		}
 		return nil
 	})
-	if err != nil {
-		log.TLogln("Error get sets", xpath+"/"+name, ", error:", err)
+	if err != nil && err != ErrInvalidRecord {
+		return nil, ErrStoreUnavailable
 	}
-
-	return ret
+	return ret, err
 }
 
 func (v *TDB) Set(xpath, name string, value []byte) {

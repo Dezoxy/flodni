@@ -29,9 +29,9 @@ func useEngineFiles(t *testing.T, files []library.TorrentFile) {
 // useStoredFiles stands in the engine's stored record (nil: none).
 func useStoredFiles(t *testing.T, files []library.TorrentFile) {
 	t.Helper()
-	prev := storedFileList
-	storedFileList = func(string) []library.TorrentFile { return files }
-	t.Cleanup(func() { storedFileList = prev })
+	prev := lookupStoredFiles
+	lookupStoredFiles = func(string) ([]library.TorrentFile, error) { return files, nil }
+	t.Cleanup(func() { lookupStoredFiles = prev })
 }
 
 func useMismatchSeen(t *testing.T) {
@@ -106,10 +106,10 @@ func TestSuspectHeadWithNoFileListIsALongerHeadThanTheFile(t *testing.T) {
 	hash := useDiskWarmup(t)
 	useStoredFiles(t, nil)
 	writeHead(t, hash, 2, 3*int(mb))
-	if !suspectHead(hash, 2, 2*mb) {
+	if !mustSuspectHead(t, hash, 2, 2*mb) {
 		t.Error("a 3 MiB head under a 2 MiB stub was taken as plausible")
 	}
-	if suspectHead(hash, 2, 3*mb) || suspectHead(hash, 2, 500*mb) {
+	if mustSuspectHead(t, hash, 2, 3*mb) || mustSuspectHead(t, hash, 2, 500*mb) {
 		t.Error("a head no longer than the file was refused")
 	}
 }
@@ -217,10 +217,10 @@ func TestClosedTorrentStoredLengthDisagreeingMakesTheHeadSuspect(t *testing.T) {
 	useStoredFiles(t, engineOrderFiles())
 	writeHead(t, hash, 3, int(mb)) // under the stale stub's index, and short enough to look plausible
 	// A stub of 100 MiB naming index 3 (b.mkv, 300 MiB): the head is suspect.
-	if !suspectHead(hash, 3, 100*mb) {
+	if !mustSuspectHead(t, hash, 3, 100*mb) {
 		t.Fatal("a stored length that differs from the stub's size did not make the head suspect")
 	}
-	if suspectHead(hash, 3, 300*mb) {
+	if mustSuspectHead(t, hash, 3, 300*mb) {
 		t.Fatal("a stored length that agrees made the head suspect")
 	}
 	// The cold open then resolves by the stored list to the size-matched id.
@@ -238,10 +238,10 @@ func TestClosedTorrentWithNoStoredFilesFallsBackToTheHeadLength(t *testing.T) {
 	useEngineFiles(t, nil)
 	useStoredFiles(t, nil) // the record was saved before the metadata
 	writeHead(t, hash, 2, 3*int(mb))
-	if !suspectHead(hash, 2, 2*mb) {
+	if !mustSuspectHead(t, hash, 2, 2*mb) {
 		t.Error("a head longer than the stub's file was trusted")
 	}
-	if suspectHead(hash, 2, 500*mb) {
+	if mustSuspectHead(t, hash, 2, 500*mb) {
 		t.Error("a plausible head was refused")
 	}
 }
@@ -366,7 +366,7 @@ func TestForeignHeadIsNotServedThroughTheHandle(t *testing.T) {
 	})
 	writeHead(t, hash, 2, 3*int(mb))
 	url := "http://x/stream?link=" + hash + "&index=2"
-	if !suspectHead(hash, 2, 2*mb) {
+	if !mustSuspectHead(t, hash, 2, 2*mb) {
 		t.Fatal("the foreign head was not seen as implausible")
 	}
 	h, idx, _, err := openTarget(url, 2*mb, "/lib/a.mkv", hash, 2, false) // the cold open
@@ -379,4 +379,13 @@ func TestForeignHeadIsNotServedThroughTheHandle(t *testing.T) {
 	if len(fe.aheadCalls())+len(fe.blockCalls()) == 0 {
 		t.Error("the read was answered from the foreign head")
 	}
+}
+
+func mustSuspectHead(t *testing.T, hash string, idx int, size int64) bool {
+	t.Helper()
+	v, err := suspectHead(hash, idx, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
 }

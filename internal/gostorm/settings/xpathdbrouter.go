@@ -92,11 +92,8 @@ func (v *XPathDBRouter) Get(xPath, name string) []byte {
 	return v.getDBForXPath(xPath).Get(xPath, name)
 }
 
-func (v *XPathDBRouter) getBounded(xPath, name string, maxBytes int) []byte {
-	if db, ok := v.getDBForXPath(xPath).(boundedReader); ok {
-		return db.getBounded(xPath, name, maxBytes)
-	}
-	return nil
+func (v *XPathDBRouter) getRecord(xPath, name string, maxBytes int) ([]byte, error) {
+	return readRecord(v.getDBForXPath(xPath), xPath, name, maxBytes)
 }
 
 func (v *XPathDBRouter) Set(xPath, name string, value []byte) {

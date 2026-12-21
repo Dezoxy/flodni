@@ -44,3 +44,15 @@ func TestWakeStoredDepLeavesEngineNotReadyUnlatched(t *testing.T) {
 		t.Fatalf("err = %v, want engine-not-ready, not warmer.ErrNotStored", err)
 	}
 }
+
+func TestStoredWakeWarmerDoesNotLatchStoreFailures(t *testing.T) {
+	old := warmWake
+	t.Cleanup(func() { warmWake = old })
+	deps := addWarmerDeps(nil, nil)
+	for _, failure := range []error{native.ErrStoreUnavailable, native.ErrInvalidRecord, native.ErrInvalidWake} {
+		warmWake = func(context.Context, string) error { return failure }
+		if err := deps.WakeStored(t.Context(), testHash); !errors.Is(err, failure) || errors.Is(err, warmer.ErrNotStored) {
+			t.Fatal("store failure translated into a refusal")
+		}
+	}
+}

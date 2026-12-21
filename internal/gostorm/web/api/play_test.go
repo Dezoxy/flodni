@@ -18,11 +18,11 @@ func playRig(t *testing.T) (*gin.Engine, *streamCalls) {
 	calls := &streamCalls{}
 	pGet, pLoad := playGet, loadStored
 	t.Cleanup(func() { playGet, loadStored = pGet, pLoad })
-	playGet = func(h string) *torr.Torrent {
+	playGet = func(h string) (*torr.Torrent, error) {
 		if h == storedHash {
-			return &torr.Torrent{Stat: state.TorrentInDB}
+			return &torr.Torrent{Stat: state.TorrentInDB}, nil
 		}
-		return nil
+		return nil, nil
 	}
 	loadStored = func(string) (*torr.Torrent, error) {
 		calls.load++
@@ -65,7 +65,7 @@ func TestPlayStoredHashStillPlays(t *testing.T) {
 // 32-char base32 is accepted as a hash, and a stored one still wakes.
 func TestPlayAcceptsBase32Hash(t *testing.T) {
 	r, calls := playRig(t)
-	playGet = func(string) *torr.Torrent { return &torr.Torrent{Stat: state.TorrentInDB} }
+	playGet = func(string) (*torr.Torrent, error) { return &torr.Torrent{Stat: state.TorrentInDB}, nil }
 	req := httptest.NewRequest(http.MethodGet, "/play/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/1", nil)
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)

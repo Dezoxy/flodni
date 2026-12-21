@@ -34,10 +34,17 @@ func residentFiles(hash string) []library.TorrentFile {
 	return filesFromStats(t.Status().FileStats)
 }
 
-// storedFileList is the file list saved with the torrent's record, read without waking
+// lookupStoredFiles is the file list saved with the torrent's record, read without waking
 // the torrent: nil when there is none. A var so a test can stand in the database.
-var storedFileList = func(hash string) []library.TorrentFile {
-	return filesFromStats(torr.StoredFiles(hash))
+var lookupStoredFiles = func(hash string) ([]library.TorrentFile, error) {
+	stats, err := torr.StoredFiles(hash)
+	return filesFromStats(stats), err
+}
+
+// Audits and action previews only need a best-effort snapshot.
+func storedFileList(hash string) []library.TorrentFile {
+	files, _ := lookupStoredFiles(hash)
+	return files
 }
 
 // storedRecordList is every torrent record the engine stores, as hash and name only. A
@@ -57,11 +64,11 @@ func storedRecordList() []library.StoredRecord {
 }
 
 // knownFiles is the torrent's file list: the resident one, else the stored one.
-func knownFiles(hash string) []library.TorrentFile {
+func knownFiles(hash string) ([]library.TorrentFile, error) {
 	if files := engineFileList(hash); len(files) > 0 {
-		return files
+		return files, nil
 	}
-	return storedFileList(hash)
+	return lookupStoredFiles(hash)
 }
 
 // filesFromStats takes the ids and the order from the engine's own list (Status()'s
@@ -84,16 +91,20 @@ func filesFromStats(stats []*state.TorrentFileStat) []library.TorrentFile {
 // the head must not be longer than the stub's whole file, which only another file's
 // head can be. Open runs it before choosing the wake: a suspect head makes a cold open,
 // so the wake is synchronous and openTarget resolves against the engine's list.
-func suspectHead(hash string, idx int, size int64) bool {
-	if files := knownFiles(hash); len(files) > 0 {
+func suspectHead(hash string, idx int, size int64) (bool, error) {
+	files, err := knownFiles(hash)
+	if err != nil {
+		return false, err
+	}
+	if len(files) > 0 {
 		for _, f := range files {
 			if f.Index == idx {
-				return f.Length != size
+				return f.Length != size, nil
 			}
 		}
-		return true
+		return true, nil
 	}
-	return warmup.DiskWarmup.GetAvailableRange(hash, idx) > size
+	return warmup.DiskWarmup.GetAvailableRange(hash, idx) > size, nil
 }
 
 // openTarget decides the (hash, file index) an open serves, and whether the warm head
@@ -109,7 +120,10 @@ func suspectHead(hash string, idx int, size int64) bool {
 func openTarget(url string, size int64, path, hashStr string, urlIdx int, headReady bool) (hash string, idx int, ready bool, err error) {
 	var files []library.TorrentFile
 	if hashStr != "" {
-		files = knownFiles(hashStr)
+		files, err = knownFiles(hashStr)
+		if err != nil {
+			return "", 0, false, err
+		}
 	}
 	if headReady && hashStr != "" && len(files) == 0 {
 		return hashStr, urlIdx, true, nil

@@ -13,7 +13,18 @@ import (
 )
 
 // playGet is a seam for the tests.
-var playGet = torr.GetTorrent
+var playGet = func(hash string) (*torr.Torrent, error) { return torr.LookupPlayback(hash, true) }
+
+func abortPlayback(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, torr.ErrNotStored):
+		c.AbortWithError(http.StatusNotFound, err)
+	case errors.Is(err, torr.ErrEngineNotReady), errors.Is(err, torr.ErrStoreUnavailable):
+		c.AbortWithError(http.StatusServiceUnavailable, err)
+	default:
+		c.AbortWithError(http.StatusInternalServerError, err)
+	}
+}
 
 // play godoc
 //
@@ -47,13 +58,17 @@ func play(c *gin.Context) {
 		return
 	}
 
-	tor := playGet(infoHash)
+	tor, err := playGet(infoHash)
 	if tor == nil && notAuth {
 		c.Header("WWW-Authenticate", "Basic realm=Authorization Required")
 		c.AbortWithStatus(http.StatusUnauthorized)
 		return
 	}
 
+	if err != nil {
+		abortPlayback(c, err)
+		return
+	}
 	if tor == nil {
 		c.AbortWithError(http.StatusNotFound, errors.New("error get torrent"))
 		return
@@ -61,18 +76,9 @@ func play(c *gin.Context) {
 
 	if tor.Stat == state.TorrentInDB {
 		// A wake of a stored torrent: from its record only, never from the link.
-		var err error
 		tor, err = loadStored(infoHash)
 		if err != nil {
-			if errors.Is(err, torr.ErrNotStored) {
-				c.AbortWithError(http.StatusNotFound, err)
-				return
-			}
-			if errors.Is(err, torr.ErrEngineNotReady) {
-				c.AbortWithError(http.StatusServiceUnavailable, err)
-				return
-			}
-			c.AbortWithError(http.StatusInternalServerError, err)
+			abortPlayback(c, err)
 			return
 		}
 	}

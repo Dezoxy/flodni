@@ -23,14 +23,14 @@ const TokenEnforcedKey = "api_token_enforced"
 
 // Seams for the tests: the engine calls /stream may make.
 var (
-	peekTorrent = torr.PeekTorrent
-	streamAdd   = torr.AddTorrent
+	peekTorrent = func(hash string) (*torr.Torrent, error) { return torr.LookupPlayback(hash, false) }
+	streamAdd   = torr.AddStreamTorrent
 	loadStored  = torr.LoadStored
 	parseLink   = utils.ParseLink
 )
 
 // refuseGetAdd reports whether a GET or HEAD /stream on an open port (no token) must be
-// refused, and answers 403. A page can send such a GET from an <img> tag with no Origin,
+// refused, and answers 403 for disallowed operations. A page can send such a GET from an <img> tag with no Origin,
 // so the open-port Origin gate cannot stop it. The request is allowed only when its link
 // names a hash the engine already stores or holds, and it neither saves nor preloads.
 // The hash comes from the link text alone: an http(s) or file: link has none until it
@@ -45,7 +45,12 @@ func refuseGetAdd(c *gin.Context, link string, save, preload bool) bool {
 		reason = "save and preload by GET are disabled; use POST /torrents"
 	default:
 		hash, ok := utils.LinkHash(link)
-		if !ok || peekTorrent(hash) == nil {
+		if ok {
+			held, err := peekTorrent(hash)
+			// Until access is established, expose only the usual refusal.
+			ok = err == nil && held != nil
+		}
+		if !ok {
 			reason = "adding by GET is disabled; use POST /torrents"
 		}
 	}
@@ -124,15 +129,18 @@ func stream(c *gin.Context) {
 		}
 	}
 
-	// V301: Use PeekTorrent for metadata checks to avoid keeping torrents in RAM during probes
-	tor := peekTorrent(spec.InfoHash.HexString())
+	// Look up the record without extending the expiry of a resident torrent.
+	tor, err := peekTorrent(spec.InfoHash.HexString())
+	if err != nil {
+		abortPlayback(c, err)
+		return
+	}
 	if tor != nil {
 		title = tor.Title
 		poster = tor.Poster
 		data = tor.Data
 		category = tor.Category
 	}
-	// The explicit add: this link starts the torrent, a stored record or not.
 	// A stored torrent wakes from its record only, with or without a token: AddTorrent
 	// would merge the link's &tr= trackers into it (lifecycle.go addUnderLock), which
 	// is never legitimate on a stored torrent, a private one above all. Only a hash the
@@ -141,12 +149,6 @@ func stream(c *gin.Context) {
 		switch {
 		case tor != nil:
 			tor, err = loadStored(spec.InfoHash.HexString())
-			if errors.Is(err, torr.ErrNotStored) {
-				// No record, or one without metainfo: never added from the link
-				// (lifecycle.go LoadStored refuses it for the same reason).
-				c.AbortWithError(http.StatusNotFound, err)
-				return
-			}
 		case !c.GetBool(TokenEnforcedKey):
 			// Held when the gate looked and gone since: never add without a token.
 			c.AbortWithError(http.StatusNotFound, errors.New("torrent is not held"))
@@ -155,11 +157,7 @@ func stream(c *gin.Context) {
 			tor, err = streamAdd(spec, title, poster, data, category)
 		}
 		if err != nil {
-			if errors.Is(err, torr.ErrEngineNotReady) {
-				c.AbortWithError(http.StatusServiceUnavailable, err)
-				return
-			}
-			c.AbortWithError(http.StatusInternalServerError, err)
+			abortPlayback(c, err)
 			return
 		}
 	}
@@ -264,9 +262,9 @@ func streamNoAuth(c *gin.Context) {
 		}
 	}
 
-	// V301: Use PeekTorrent for metadata checks
-	tor := torr.PeekTorrent(spec.InfoHash.HexString())
-	if tor == nil {
+	// A failed lookup cannot establish access for an unauthenticated caller.
+	tor, err := peekTorrent(spec.InfoHash.HexString())
+	if err != nil || tor == nil {
 		c.Header("WWW-Authenticate", "Basic realm=Authorization Required")
 		c.AbortWithStatus(http.StatusUnauthorized)
 		return
@@ -274,13 +272,9 @@ func streamNoAuth(c *gin.Context) {
 
 	if tor.Stat == state.TorrentInDB {
 		// A wake of a stored torrent: from its record only, never from the link.
-		tor, err = torr.LoadStored(spec.InfoHash.HexString())
+		tor, err = loadStored(spec.InfoHash.HexString())
 		if err != nil {
-			if errors.Is(err, torr.ErrNotStored) {
-				c.AbortWithError(http.StatusNotFound, err)
-				return
-			}
-			c.AbortWithError(http.StatusInternalServerError, err)
+			abortPlayback(c, err)
 			return
 		}
 	}

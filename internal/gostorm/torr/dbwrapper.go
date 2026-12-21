@@ -53,16 +53,16 @@ func AddTorrentDB(torr *Torrent, posterOK bool) error {
 // order nor a fresh sort. It takes only the settings mutex and the database read: no
 // lifeMu, btsMu, bt.mu or muTorrent. Nil when there is no record, no list (saved before
 // the metainfo) or an unreadable one.
-func StoredFiles(hashHex string) []*state.TorrentFileStat {
+func StoredFiles(hashHex string) ([]*state.TorrentFileStat, error) {
 	hash, ok := parseHash(hashHex)
 	if !ok {
-		return nil
+		return nil, ErrInvalidWake
 	}
-	db := settings.GetTorrent(hash)
-	if db == nil || db.Data == "" {
-		return nil
+	db, err := settings.LookupTorrent(hash, 0)
+	if err != nil || db == nil || db.Data == "" {
+		return nil, err
 	}
-	return parseStoredFiles(db.Data)
+	return parseStoredFiles(db.Data), nil
 }
 
 func parseStoredFiles(data string) []*state.TorrentFileStat {

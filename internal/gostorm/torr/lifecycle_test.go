@@ -14,6 +14,7 @@ import (
 	sets "flodni/internal/gostorm/settings"
 
 	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
 )
 
@@ -102,8 +103,9 @@ func TestRemoveStaysRemovedUnderConcurrentWakesSavesAndPeeks(t *testing.T) {
 	const n = 50
 	hashes := make([]metainfo.Hash, n)
 	for i := range hashes {
-		hashes[i] = lifeHash(i)
-		putRecord(hashes[i], []byte("info"), fmt.Sprintf("title %d", i))
+		info := []byte(fmt.Sprintf("d4:name3:%03de", i))
+		hashes[i] = metainfo.HashBytes(info)
+		putRecord(hashes[i], info, fmt.Sprintf("title %d", i))
 		for _, suffix := range []string{"-1.warmup", "-1.warmup-tail"} {
 			if err := os.WriteFile(filepath.Join(dir, hashes[i].HexString()+suffix), make([]byte, 4096), 0o644); err != nil {
 				t.Fatal(err)
@@ -174,8 +176,9 @@ func TestRemoveStaysRemovedUnderConcurrentWakesSavesAndPeeks(t *testing.T) {
 func TestRemovalWaitsForTheWakeThatIsAdding(t *testing.T) {
 	warmupFixture(t)
 	a := useFakeAdder(t, true)
-	h := lifeHash(0)
-	putRecord(h, []byte("info"), "title")
+	info := testInfoBytes(t, nil)
+	h := metainfo.HashBytes(info)
+	putRecord(h, info, "title")
 
 	loaded := make(chan error, 1)
 	go func() {
@@ -273,8 +276,9 @@ func TestLoadStored(t *testing.T) {
 	a := useFakeAdder(t, false)
 
 	t.Run("restores what the record kept", func(t *testing.T) {
-		h := lifeHash(10)
-		putRecord(h, []byte("info"), "kept title")
+		info := testInfoBytes(t, nil)
+		h := metainfo.HashBytes(info)
+		putRecord(h, info, "kept title")
 		tr, err := LoadStored(h.HexString())
 		if err != nil {
 			t.Fatal(err)
@@ -282,7 +286,7 @@ func TestLoadStored(t *testing.T) {
 		if tr.Title != "kept title" || tr.Category != "movie" || tr.Poster != "p" || tr.Data != "d" || tr.Size != 7 || tr.Timestamp != 42 {
 			t.Errorf("restored %q %q %q %q %d %d", tr.Title, tr.Category, tr.Poster, tr.Data, tr.Size, tr.Timestamp)
 		}
-		if a.infoBytes.Load() != int32(len("info")) {
+		if a.infoBytes.Load() != int32(len(info)) {
 			t.Errorf("spec InfoBytes length = %d, want the record's", a.infoBytes.Load())
 		}
 		// A second wake returns the wrapper the engine holds and adds nothing.
@@ -298,17 +302,9 @@ func TestLoadStored(t *testing.T) {
 			t.Errorf("err = %v, adds = %d", err, a.calls.Load()-calls)
 		}
 	})
-	t.Run("a record without metainfo", func(t *testing.T) {
-		h := lifeHash(12)
-		putRecord(h, nil, "magnet only")
-		calls := a.calls.Load()
-		if _, err := LoadStored(h.HexString()); !errors.Is(err, ErrNotStored) || a.calls.Load() != calls {
-			t.Errorf("err = %v, adds = %d", err, a.calls.Load()-calls)
-		}
-	})
 	t.Run("malformed hash", func(t *testing.T) {
-		if _, err := LoadStored("xyz"); !errors.Is(err, ErrNotStored) {
-			t.Errorf("err = %v, want ErrNotStored", err)
+		if _, err := LoadStored("xyz"); !errors.Is(err, ErrInvalidWake) {
+			t.Errorf("err = %v, want ErrInvalidWake", err)
 		}
 	})
 }
@@ -406,5 +402,83 @@ func TestMarkEngineReadyIsOnceAndWaitSeesIt(t *testing.T) {
 	markEngineReady() // closing twice must not panic
 	if !WaitEngineReady(0) {
 		t.Fatal("WaitEngineReady = false after markEngineReady")
+	}
+}
+
+func TestStoredActivationRefusesBadRecord(t *testing.T) {
+	warmupFixture(t)
+	a := useFakeAdder(t, false)
+	private := true
+	info := testInfoBytes(t, &private)
+	badLayout, err := bencode.Marshal(metainfo.Info{Name: "fixture", Private: &private, Length: 1, PieceLength: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		hash metainfo.Hash
+		info []byte
+	}{
+		{"missing metainfo", lifeHash(38), nil},
+		{"mismatched private metainfo", lifeHash(39), info},
+		{"malformed metainfo", metainfo.HashBytes([]byte("bad")), []byte("bad")},
+		{"invalid private layout", metainfo.HashBytes(badLayout), badLayout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			putRecord(tc.hash, tc.info, "fixture")
+			before := a.calls.Load()
+			if err := StoredStatus(tc.hash.HexString()); !errors.Is(err, ErrInvalidRecord) {
+				t.Error("startup accepted invalid metainfo")
+			}
+			if got, err := LoadStored(tc.hash.HexString()); got != nil || !errors.Is(err, ErrInvalidRecord) || a.calls.Load() != before {
+				t.Fatal("invalid record was activated or classified as absent")
+			}
+		})
+	}
+}
+
+// A token permits an add only when the record is still absent under lifeMu.
+// A private record that arrived after the HTTP lookup owns all its trackers.
+func TestTokenStreamFinalLookup(t *testing.T) {
+	warmupFixture(t)
+	private := true
+	info := testInfoBytes(t, &private)
+	h := metainfo.HashBytes(info)
+	link := &torrent.TorrentSpec{InfoHash: h, Trackers: [][]string{{foreignTr}}}
+	if err := sets.RemTorrent(h); err != nil {
+		t.Fatal(err)
+	}
+	if tr, err := LookupPlayback(h.HexString(), false); err != nil || tr != nil {
+		t.Fatal("expected an absent initial lookup")
+	}
+	a := useFakeAdder(t, false)
+	lookup := lookupForWake
+	t.Cleanup(func() { lookupForWake = lookup })
+	attempts := 0
+	lookupForWake = func(key metainfo.Hash, limit int) (*sets.TorrentDB, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, ErrStoreUnavailable
+		}
+		return lookup(key, limit)
+	}
+	if tr, err := AddStreamTorrent(link, "link title", "", "", ""); !errors.Is(err, ErrStoreUnavailable) || tr != nil || a.calls.Load() != 0 || attempts != 1 {
+		t.Fatal("store failure retried or added a link")
+	}
+	putRecord(h, []byte("damaged"), "fixture")
+	if tr, err := AddStreamTorrent(link, "link title", "", "", ""); !errors.Is(err, ErrInvalidRecord) || tr != nil || a.calls.Load() != 0 {
+		t.Fatal("damaged record fell through to a link add")
+	}
+	putRecord(h, info, "record title")
+	tr, err := AddStreamTorrent(link, "link title", "", "", "")
+	if err != nil || tr == nil || a.calls.Load() != 1 || tr.Title != "record title" || tr.TorrentSpec == link || len(tr.Trackers) != 1 || tr.Trackers[0][0] == foreignTr {
+		t.Fatal("stored private record was replaced with link metadata")
+	}
+	if held, err := AddStreamTorrent(link, "link title", "", "", ""); err != nil || held != tr || a.calls.Load() != 1 {
+		t.Fatal("live target was re-added")
+	}
+	fresh := &torrent.TorrentSpec{InfoHash: lifeHash(987)}
+	if added, err := AddStreamTorrent(fresh, "new title", "", "", ""); err != nil || added == nil || added.Title != "new title" || a.calls.Load() != 2 || attempts != 4 {
+		t.Fatal("new link no longer adds")
 	}
 }
