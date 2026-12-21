@@ -251,8 +251,10 @@ async function telemetry(page, lab) {
 }
 
 async function visit(browser, lab, id) {
+  const mobilePoll = !lab.telemetry && ['overview', 'playback', 'cache'].includes(id);
   const context = await browser.newContext({
     httpCredentials: lab.credentials, ignoreHTTPSErrors: true, serviceWorkers: 'block',
+    isMobile: mobilePoll, hasTouch: mobilePoll,
     viewport: { width: 1440, height: 940 }, colorScheme: 'light', reducedMotion: 'reduce',
   });
   const errors = [];
@@ -309,12 +311,26 @@ async function visit(browser, lab, id) {
     else await routes[id].check?.(page, lab);
     lab.expect([]);
     if (polling && !lab.telemetry) {
+      let previous, position;
+      if (mobilePoll) {
+        await page.setViewportSize({ width: 390, height: 700 });
+        previous = await page.locator(routes[id].selector).first().elementHandle();
+        position = await page.evaluate(() => {
+          window.scrollTo(0, 400);
+          return window.scrollY;
+        });
+        assert.ok(position > 0, 'expected a scrollable ' + id);
+      }
       let warmup;
       if (id === 'usenet') {
         warmup = await page.locator('.un-extra').elementHandle();
         await page.locator('.un-extra summary').press('Enter');
       }
       await poll(page, lab);
+      if (mobilePoll) {
+        await previous.waitForElementState('hidden');
+        assert.equal(await page.evaluate(() => window.scrollY), position, 'mobile scroll after polling ' + id);
+      }
       if (id === 'usenet') {
         await warmup.waitForElementState('hidden');
         await page.locator('.un-extra[open] summary:focus').waitFor();

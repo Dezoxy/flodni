@@ -34,7 +34,7 @@ export function watchVisible(signal, visibility, { read, receive, pause, once = 
   function expire(callback, delay) {
     expiry = setTimeout(callback, delay);
   }
-  async function poll() {
+  async function poll(repeat = false) {
     if (pending || signal.aborted || visibility.hidden) return;
     const controller = new AbortController();
     pending = controller;
@@ -43,7 +43,13 @@ export function watchVisible(signal, visibility, { read, receive, pause, once = 
     pending = null;
     clearTimeout(expiry);
     if (once) visibility.removeEventListener('visibilitychange', resume);
-    return receive(data, expire);
+    // Mobile WebKit can reset the viewport while a view replaces its rows.
+    // Sample after the request so scrolling during a slow poll still counts.
+    const viewport = repeat ? visibility.defaultView : null;
+    const top = viewport?.scrollY;
+    const result = receive(data, expire);
+    if (top > 0 && viewport.scrollY !== top) viewport.scrollTo(viewport.scrollX, top);
+    return result;
   }
   function stop() {
     clearInterval(interval);
@@ -55,7 +61,7 @@ export function watchVisible(signal, visibility, { read, receive, pause, once = 
     stop();
     if (signal.aborted) return;
     if (visibility.hidden) return pause?.();
-    if (!once) interval = setInterval(poll, pollMs);
+    if (!once) interval = setInterval(() => poll(true), pollMs);
     return poll();
   }
   signal.addEventListener('abort', stop, { once: true });
