@@ -520,6 +520,8 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 
 		// Snap pump to player position when seek gap exceeds budget, aligned to chunk boundary.
 		jumpThreshold := int64(gc().ReadAheadBudget)
+		b := currentPumpBudget(h.path)
+		playing, share := b.playing, b.share(jumpThreshold, chunkSize)
 		if playerOff > offset+jumpThreshold {
 			jumpTo := (playerOff / chunkSize) * chunkSize
 			if jumpTo < 0 {
@@ -529,9 +531,9 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 			offset = jumpTo
 			pumpedBytes = 0                 // reset grace period so throttle doesn't fire immediately
 			watchSamples = watchSamples[:0] // V752: fresh window after jump — rates across a jump are meaningless
-		} else if pumpStrandedAhead(offset, playerOff, leadShare(jumpThreshold, h.leadStreams(), chunkSize)) {
+		} else if pumpStrandedAhead(offset, playerOff, share) {
 			// V754: the snap above only fires forward, so a pump anchored past the player could
-			// never rejoin it — nativePumpChunk's hard limit parked it in a 100ms sleep for the
+			// never rejoin it — the hard limit parked it in a 100ms sleep for the
 			// whole session while every read fell through to blocking FetchBlock.
 			jumpTo := (playerOff / chunkSize) * chunkSize
 			if jumpTo < 0 {
@@ -554,7 +556,7 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 
 		// V752: starvation watchdog — revive a pump that crawls below the player's
 		// consumption rate while its lead is thin, without waiting for a player seek.
-		// A blocked read inside nativePumpChunk cannot evaluate here; fetch timeouts
+		// A blocked read inside pumpChunkWithBudget cannot evaluate here; fetch timeouts
 		// (p95/hedge scale) return control to the loop and the next iteration fires.
 		sharedState.pumpOff.Store(offset)
 		watchSamples = append(watchSamples, watchSample{t: now, offset: offset, playerOff: playerOff})
@@ -600,7 +602,7 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 			}
 		}
 
-		stop, nextOffset := h.nativePumpChunk(pumpReader, offset, chunkSize, playerOff)
+		stop, nextOffset := h.pumpChunkWithBudget(pumpReader, offset, chunkSize, playerOff, playing, share)
 		if stop {
 			// Transient errors (seek interrupt, reconnect, piece timeout): retry until genuine EOF.
 			if offset < h.size {
@@ -616,7 +618,8 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 			}
 			// The primary is still far from the end (it went to the tail for its index and came
 			// back, say): the pump goes with it rather than end behind it.
-			if to, ok := eofReanchor(primaryFollowOffset(h.path), h.size, streamLeadLimit(gc().ReadAheadBudget, h.leadStreams(), chunkSize), chunkSize); ok {
+			eofLead := currentPumpBudget(h.path).leadLimit(gc().ReadAheadBudget, chunkSize)
+			if to, ok := eofReanchor(primaryFollowOffset(h.path), h.size, eofLead, chunkSize); ok {
 				logger.Info(fmt.Sprintf("[V306] Pump reached EOF ahead of the player; re-anchoring to %dMB (player at %dMB): %s", to/(1024*1024), primaryFollowOffset(h.path)/(1024*1024), filepath.Base(h.path)), "file", filepath.Base(h.path))
 				offset = to
 				pumpedBytes = 0
@@ -793,7 +796,6 @@ func (h *MkvHandle) dropOrphanedPumpRef() {
 	logger.Info(fmt.Sprintf("[V264] Pump gone: handle drops its stale pump reference: %s", filepath.Base(h.path)), "file", filepath.Base(h.path))
 }
 
-// nativePumpChunk reads a single chunk from the Native pipe into raCache.
 // pumpLeadLimit caps the pump's lead so the player stays inside the raCache window. The cache
 // holds the last `budget` bytes the pump wrote, i.e. [pumpOff-budget, pumpOff]; the pump stops
 // only once diff EXCEEDS the limit, so its settled lead is limit+chunkSize. With limit == budget
@@ -825,41 +827,79 @@ func pumpLeadLimit(budget, chunkSize int64) int64 {
 // shares then add up to more than the budget, the old overcommit, but only past that point.
 const minLeadShare = 32 << 20
 
-// playingPumpCount is the number of registered pumps whose file is a live playback (the
-// predicate of playbackIsLive). Scan pumps (pump_on_open), paused viewers and unconfirmed
-// graces hold a pump too, but are not streams the budget is shared with: counting them would
-// collapse a viewer's lead during a library scan. It ranges over a handful of entries and runs
-// once per pumped chunk, a multi-MiB fetch, so it is not a hot path and needs no counter kept
-// in step with the seven Store/Delete sites.
-func playingPumpCount() int64 {
-	var n int64
-	app.activePumps.Range(func(k, _ any) bool {
-		if path, ok := k.(string); ok && pathPlaybackLive(path) {
-			n++
+// pumpBudget counts playing pumps for pacing and separately accounts for
+// unread cache entries that still belong to players whose pumps have ended.
+type pumpBudget struct {
+	playing, streams, reserved int64
+}
+
+// currentPumpBudget samples the pump registry once. Use that same membership
+// when finding tails: a pump ending between the walks must count either as a
+// pump or as retained bytes. Skip the prospective pump's own path (watchdog).
+func currentPumpBudget(except string) pumpBudget {
+	// Read only atomic positions and immutable handle fields. Deduplicate
+	// before consulting playback state or taking a cache shard's read lock.
+	type tail struct{ off, size int64 }
+	tails := make(map[string]tail)
+	app.activeHandles.Range(func(k, _ any) bool {
+		h := k.(*MkvHandle)
+		if h.path == except || h.released.Load() || !h.isPrimaryHandle.Load() {
+			return true
+		}
+		off := h.followOff()
+		if off >= 0 && off < h.size {
+			if prior, ok := tails[h.path]; !ok || off < prior.off {
+				tails[h.path] = tail{off, h.size}
+			}
 		}
 		return true
 	})
-	return n
+	var b pumpBudget
+	counted := false
+	app.activePumps.Range(func(k, _ any) bool {
+		path := k.(string)
+		delete(tails, path)
+		if pathPlaybackLive(path) {
+			b.playing++
+			if path == except {
+				counted = true
+			}
+		}
+		return true
+	})
+	// A scan or a prospective restart takes the share of one more stream,
+	// but pacing only counts actual playing pumps.
+	b.streams = b.playing
+	if except != "" && !counted {
+		b.streams++
+	}
+	for path, t := range tails {
+		if pathPlaybackLive(path) {
+			b.reserved += raCache.RetainedBytes(path, t.off, t.size)
+		}
+	}
+	return b
 }
 
-// leadStreams is the divisor for this handle's pump. A playing stream counts itself even if
-// the predicate is momentarily false for its own path (at least 1). A pump that is not playing
-// does not enter the divisor, but gets a lead of its own: the share it would have as one more
-// stream, so it never holds more than a viewer's share (and with no viewer, the whole budget,
-// as a scan always had).
-func (h *MkvHandle) leadStreams() int64 { return h.leadStreamsFor(playingPumpCount()) }
+// available keeps the existing progress floor even for a single remaining
+// pump when tails occupy nearly all RAM. The configured budget still bounds
+// the floor. Eviction, not the lead cap, enforces the cache's total size.
+func (b pumpBudget) available(budget, chunkSize int64) int64 {
+	floor := min(budget, max(minLeadShare, 2*chunkSize))
+	return max(budget-b.reserved, floor)
+}
 
-// leadStreamsFor is leadStreams for a playing-pump count the caller already has.
-func (h *MkvHandle) leadStreamsFor(n int64) int64 {
-	if h.playbackIsLive() {
-		return max(1, n)
-	}
-	return n + 1
+func (b pumpBudget) share(budget, chunkSize int64) int64 {
+	return leadShare(b.available(budget, chunkSize), b.streams, chunkSize)
+}
+
+func (b pumpBudget) leadLimit(budget, chunkSize int64) int64 {
+	return streamLeadLimit(b.available(budget, chunkSize), b.streams, chunkSize)
 }
 
 // leadBudget is one stream's share of the global read-ahead budget. The cache evicts the
 // chunk farthest ahead of the path holding the most bytes, so streams that each lead by the
-// whole budget still evict each other's far chunks. One stream (or none) keeps the whole budget, exactly as before.
+// whole budget still evict each other's far chunks. One stream keeps the remaining budget.
 func leadBudget(budget, streams int64) int64 {
 	if streams <= 1 || budget <= 0 {
 		return budget
@@ -883,17 +923,19 @@ func streamLeadLimit(budget, streams, chunkSize int64) int64 {
 	return pumpLeadLimit(leadShare(budget, streams, chunkSize), chunkSize)
 }
 
-func (h *MkvHandle) nativePumpChunk(r streamReader, offset, chunkSize, playerOff int64) (stop bool, nextOffset int64) {
+func pumpUnderPressure(diff, share int64) bool {
+	return diff < share*20/100
+}
+
+// pumpChunkWithBudget reads one chunk using the loop's snapshot of playing pumps and RAM.
+func (h *MkvHandle) pumpChunkWithBudget(r streamReader, offset, chunkSize, playerOff, playing, share int64) (stop bool, nextOffset int64) {
 	// Don't pump beyond file size
 	if offset >= h.size {
 		return true, offset
 	}
 
-	// The cache budget is global: this stream may lead by its share of it, not by all of it
-	// (see leadBudget). The soft limit and the pressure threshold are relative to the share too:
-	// "worn thin" is measured against what the stream may hold. One stream: the whole budget.
-	playing := playingPumpCount()
-	share := leadShare(gc().ReadAheadBudget, h.leadStreamsFor(playing), chunkSize)
+	// The hard and soft limits and the playback pressure threshold use
+	// the same share as the stranded-pump check in this iteration.
 	leadLimit := pumpLeadLimit(share, chunkSize)
 	diff := offset - playerOff
 
@@ -920,7 +962,7 @@ func (h *MkvHandle) nativePumpChunk(r streamReader, offset, chunkSize, playerOff
 	// chunk like SetWarmupActive already is; both just store atomics, cheap either way.
 	if h.hash != "" {
 		if tr := torr.PeekTorrent(h.hash); tr != nil && tr.Torrent != nil {
-			tr.Torrent.SetPlaybackPressure(diff < share*20/100, offset)
+			tr.Torrent.SetPlaybackPressure(pumpUnderPressure(diff, share), offset)
 		}
 	}
 
@@ -1309,7 +1351,7 @@ func becomePrimary(h *MkvHandle, reason string, off int64, reads int32) bool {
 }
 
 // pumpStrandedAhead reports whether the pump sits so far past the player that it can no longer
-// serve it. nativePumpChunk's hard limit already parks a healthy pump at ~its lead share (the
+// serve it. the hard limit already parks a healthy pump at ~its lead share (the
 // whole budget for a single stream), so only a lead beyond 2x that share means a bad anchor
 // rather than throttling. The caller passes the share, so a pump parked at its old single-stream
 // lead rejoins its player once a second stream shrinks the share. playerOff == 0 means no primary

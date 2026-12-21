@@ -52,14 +52,23 @@ func playingWithoutPump() map[string]*MkvHandle {
 			}
 			return true
 		})
-		// A player in the last lead has its pump ended for good (pumpAtEnd): nothing is missing.
-		// This path has no pump now: +1 is the count the ended pump used, if nothing changed since.
-		if best != nil && pumpAtEnd(best.followOff(), best.size, streamLeadLimit(gc().ReadAheadBudget, playingPumpCount()+1, raCache.ChunkSize(path)), raCache.ChunkSize(path)) {
-			best = nil
+		if best == nil {
+			return true
 		}
-		if best != nil {
-			out[path] = best
+		// Estimate the lead with one more pump and only other paths' tails.
+		budget, chunk := gc().ReadAheadBudget, raCache.ChunkSize(path)
+		lead := currentPumpBudget(path).leadLimit(budget, chunk)
+		off := best.followOff()
+		if pumpAtEnd(off, best.size, lead, chunk) {
+			return true
 		}
+		// Another player can shrink the lead after this pump reached EOF.
+		// A fully resident tail needs no restart. Check at most one cache
+		// budget, without refreshing the chunks' access times.
+		if off >= 0 && best.size-off <= budget && raCache.CoveredRun(path, off, best.size) == best.size-off {
+			return true
+		}
+		out[path] = best
 		return true
 	})
 	return out
@@ -122,7 +131,7 @@ func startPumpWatchdog(stop <-chan struct{}) {
 
 func collectPumpWatchdogProm(w *promtext.Writer) {
 	w.Gauge("flodni_playing_sessions_without_pump",
-		"Confirmed playbacks with an open primary handle and no read-ahead pump right now, the player not in the last lead of the file (a pump that ended there ended for good). Alert when it stays above 0 for a few minutes: the watchdog restarts a missing pump after 10 s, so a lasting value means it cannot.",
+		"Confirmed playbacks with an open primary handle and no read-ahead pump right now, excluding players within the last lead or cached through EOF in RAM. Alert when it stays above 0 for a few minutes: the watchdog restarts a missing pump after 10 s, so a lasting value means it cannot.",
 		promSample(int64(len(playingWithoutPump()))))
 	w.Counter("flodni_pump_watchdog_restarts_total",
 		"Pumps the watchdog started for a confirmed playback that had none for 10 s.",

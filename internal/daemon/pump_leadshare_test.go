@@ -72,7 +72,7 @@ func registerPump(t *testing.T, path string, playing bool) {
 
 func TestPlayingPumpCount(t *testing.T) {
 	newTestApp(t)
-	if n := playingPumpCount(); n != 0 {
+	if n := currentPumpBudget("").playing; n != 0 {
 		t.Fatalf("empty registry: %d", n)
 	}
 	registerPump(t, "/a", true)
@@ -80,11 +80,11 @@ func TestPlayingPumpCount(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		registerPump(t, fmt.Sprintf("/scan%d", i), false) // scan, paused or grace pumps
 	}
-	if n := playingPumpCount(); n != 2 {
+	if n := currentPumpBudget("").playing; n != 2 {
 		t.Fatalf("two playing pumps and five others: %d", n)
 	}
 	app.activePumps.Delete("/a")
-	if n := playingPumpCount(); n != 1 {
+	if n := currentPumpBudget("").playing; n != 1 {
 		t.Fatalf("one playing pump: %d", n)
 	}
 }
@@ -100,10 +100,10 @@ func TestScanPumpsDoNotShrinkAViewersLead(t *testing.T) {
 		scans[i] = engineHandle(fmt.Sprintf("/test/scan-%d.mkv", i), 4*gb)
 		registerPump(t, scans[i].path, false)
 	}
-	if n := viewer.leadStreams(); n != 1 {
+	if n := currentPumpBudget(viewer.path).streams; n != 1 {
 		t.Fatalf("viewer divisor with five scan pumps = %d, want 1", n)
 	}
-	if n := scans[0].leadStreams(); n != 2 {
+	if n := currentPumpBudget(scans[0].path).streams; n != 2 {
 		t.Fatalf("a scan pump's own divisor = %d, want playing+1 = 2", n)
 	}
 	// The viewer may lead by the single-stream limit: a chunk that far ahead is read.
@@ -114,13 +114,13 @@ func TestScanPumpsDoNotShrinkAViewersLead(t *testing.T) {
 		t.Fatalf("the viewer's pump was held back at its single-stream lead (reads %d)", len(rd.readCalls()))
 	}
 	registerPump(t, "/test/viewer-2.mkv", true)
-	if n := viewer.leadStreams(); n != 2 {
+	if n := currentPumpBudget(viewer.path).streams; n != 2 {
 		t.Fatalf("two viewers: divisor %d, want 2", n)
 	}
-	if got, want := streamLeadLimit(gc().ReadAheadBudget, viewer.leadStreams(), chunk), gc().ReadAheadBudget/2-3*chunk; got != want {
+	if got, want := currentPumpBudget(viewer.path).leadLimit(gc().ReadAheadBudget, chunk), gc().ReadAheadBudget/2-3*chunk; got != want {
 		t.Fatalf("two viewers: lead %d, want %d", got, want)
 	}
-	if n := viewer.leadStreams(); n != 2 {
+	if n := currentPumpBudget(viewer.path).streams; n != 2 {
 		t.Fatalf("divisor %d", n)
 	}
 }

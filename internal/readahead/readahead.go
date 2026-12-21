@@ -241,6 +241,26 @@ func (c *Cache) MaxCachedOffset(p string) int64 {
 
 }
 
+// RetainedBytes counts resident payload on path with bytes left in [off, limit).
+// Even a partly consumed chunk costs its full length until the player passes it:
+// eviction releases only whole chunks. Include islands beyond gaps, clip at EOF
+// and do not refresh lastAccess. All entries for one path share a shard.
+func (c *Cache) RetainedBytes(path string, off, limit int64) int64 {
+	if off < 0 || off >= limit {
+		return 0
+	}
+	s := c.getShard(path)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var total int64
+	for _, b := range s.buffers {
+		if b.path == path && b.end >= off && b.start < limit {
+			total += min(int64(len(b.data)), limit-b.start)
+		}
+	}
+	return total
+}
+
 // CoveredRun returns how many bytes starting at off the cache holds without a gap, up to
 // limit (exclusive end), 0 when off itself is not cached. Read only: unlike Covered and Get it
 // does not refresh lastAccess, so asking never keeps a chunk alive. It holds one shard read
@@ -496,7 +516,7 @@ func (c *Cache) scanPaths(now int64, limit int64, allPlayers bool) int64 {
 
 // nearWindow is how far past its player a chunk still counts as "near": the budget split over
 // the paths that have a player (never fewer than one), floored at nearFloor (32 MiB, the pump's
-// minLeadShare) and at most the budget. It is the share the pump's lead cap hands each stream.
+// minLeadShare) and at most the budget. This eviction signal is independent of the pump lead cap.
 func (c *Cache) nearWindow(limit, withPlayer int64) int64 {
 	return max(limit/max(withPlayer, 1), min(c.nearFloor, limit))
 }

@@ -180,32 +180,47 @@ func TestSessionPumpGapAtEOFHandoff(t *testing.T) {
 			defer cancel()
 			takeSlot(b)
 			b.nativePump(ctx, &fakeReader{readFn: read}, start, pumpStateFor(b.path))
-			if playingPumpCount() != 1 || raCache.CoveredRun(b.path, start, b.size) != 24*mb {
+			if currentPumpBudget("").playing != 1 || raCache.CoveredRun(b.path, start, b.size) != 24*mb {
 				t.Fatal("short pump did not finish its tail")
 			}
 			b.isPrimaryHandle.Store(keep)
 			fill()
 			s := openAheadSession(a.path, a.size, 1, -1, time.Second)
 			s.confirmed.Store(true)
-			a.lastOff = start + 32*mb
+			a.lastOff = start + 16*mb
 			s.recordRead(srcRACacheHit, time.Millisecond, 128<<10, a.lastOff-(128<<10))
 			withAheadSources(t, &native.FilePieceMap{PieceLen: chunk, Complete: make([]bool, a.size/chunk)}, sessionCacheRun)
 			end := ps.pumpOff.Load()
 			run := raCache.CoveredRun(a.path, start, end)
-			if end-start != 56*mb || raCache.NearPlayerEvictions() != 0 {
-				t.Fatalf("lead=%d near=%d", end-start, raCache.NearPlayerEvictions())
+			wantLead, wantReserved := 56*mb, int64(0)
+			if keep {
+				wantLead, wantReserved = 32*mb, 24*mb
 			}
-			if !keep {
-				if run != end-start {
-					t.Fatalf("unprotected tail left %d bytes contiguous", run)
-				}
-				checkPumpGapGauge(t, 0)
-				return
+			if reserved := currentPumpBudget("").reserved; reserved != wantReserved {
+				t.Fatalf("reserved=%d want %d", reserved, wantReserved)
 			}
-			if run != 36*mb || raCache.CoveredRun(a.path, end-chunk, end) != chunk || raCache.EvictionsByReason()[readahead.ReasonAhead] != 4 {
-				t.Fatalf("contiguous=%d evictions=%v", run, raCache.EvictionsByReason())
+			if end-start != wantLead || run != wantLead {
+				t.Fatalf("lead=%d contiguous=%d want %d", end-start, run, wantLead)
 			}
-			checkPumpGapGauge(t, 1)
+			// Without a primary, the short file yields four chunks to fit
+			// the long pump's 56 MiB lead. A live tail keeps all six.
+			wantAhead := int64(4)
+			if keep {
+				wantAhead = 0
+			}
+			if raCache.NearPlayerEvictions() != 0 || raCache.EvictionsByReason()[readahead.ReasonAhead] != wantAhead {
+				t.Fatalf("near=%d evictions=%v want ahead=%d", raCache.NearPlayerEvictions(), raCache.EvictionsByReason(), wantAhead)
+			}
+			if got := raCache.CoveredRun(b.path, start+wantAhead*chunk, b.size); got != b.size-start-wantAhead*chunk {
+				t.Fatalf("short file retained %d contiguous bytes after %d evictions", got, wantAhead)
+			}
+			checkPumpGapGauge(t, 0)
+			if keep {
+				// The longer pump has already passed this chunk. A real hole in
+				// its otherwise contiguous lead must still be visible at scrape.
+				raCache.Drop(a.path, start+20*mb, start+24*mb)
+				checkPumpGapGauge(t, 1)
+			}
 		})
 	}
 }
