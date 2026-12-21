@@ -10,8 +10,11 @@ and control API. Your other tools handle search and release selection.
 
 [Flodni Bridge](bridge/README.md) is an optional Python service for Sonarr
 and Radarr. It accepts their download jobs and stages links into the
-mount. Playback goes directly through Flodni. You can upgrade the bridge
-without restarting the filesystem.
+mount. Optional
+[torrent readiness checks](bridge/README.md#torrent-readiness-enforcement)
+can delay completion until Core samples every selected video header.
+Playback goes directly through Flodni. You can upgrade the bridge without
+restarting the filesystem.
 
 [Flodni Dashboard](dashboard/README.md) is an optional read-only viewer
 for Core and Bridge. It runs separately behind a private HTTPS proxy.
@@ -152,6 +155,13 @@ and sequence and offer no compatibility guarantee. Avoid automerging
 updates based on a minor or patch increment. See
 [ADR 0006](docs/architecture/decisions/0006-calendar-versioning.md) for
 the transition from `v0.3.12` to calendar versioning at `v2026.11.0`.
+
+The planned torrent readiness pairing is `core-v2026.12.32` with
+`bridge-v2026.12.4`. Dashboard needs no upgrade. Both services leave
+the feature off by default. Review the
+[scoped endpoint](#mounted-torrent-header-check) and
+[rollout steps](bridge/README.md#enabling-torrent-readiness) before
+enabling it.
 
 ### Core image migration
 

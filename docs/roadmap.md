@@ -276,6 +276,15 @@ deployment and live playback verification are separate steps.
    [test matrix](../bridge/TESTING.md) records which services are simulated.
 3. **First release.** [FINISHED] Published `bridge-v2026.12.0` on 2026-12-17.
    [Release](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.0).
+4. **Torrent import readiness.** [IMPLEMENTED] Optional
+   [Bridge enforcement](../bridge/README.md#torrent-readiness-enforcement)
+   waits for a [mounted header check](../README.md#mounted-torrent-header-check)
+   on every selected video before staging. Core uses verified local data.
+   Cold files can remain on hold. The
+   [isolated tests](../bridge/README.md#versions-and-compatibility) cover
+   real FUSE reads separately from application imports with simulated Core
+   responses. The planned pairing is `bridge-v2026.12.4` with
+   `core-v2026.12.32`. Both sides default to off.
 
 ## Embedded Usenet
 
