@@ -158,6 +158,9 @@ type Config struct {
 	// UsenetWarmOnAdd fills missing startup ranges for newly admitted Usenet media.
 	// Off by default. It requires the guarded Usenet cache and takes effect at startup.
 	UsenetWarmOnAdd bool `json:"usenet_warm_on_add"`
+	// TorrentImportReadiness enables the mounted torrent header check only
+	// with scoped authentication. File-only, read at startup.
+	TorrentImportReadiness bool `json:"torrent_import_readiness"`
 	// WarmupDir turns the warmup into an index cache (Dezoxy fork): set, the head and
 	// tail copies live there whether or not GoStorm stores pieces on disk (UseDisk),
 	// tail coverage survives restarts, and the head is capped at WarmupHeadSizeMB
@@ -386,6 +389,7 @@ func (c *Config) OptInSwitches() map[string]bool {
 		"warm_catchup_evict_never_played": c.WarmCatchupEvictNeverPlayed,
 		"dynamic_cache_quota":             c.DynamicCacheQuota,
 		"usenet_warm_on_add":              c.UsenetWarmOnAdd,
+		"torrent_import_readiness":        c.TorrentImportReadiness,
 	}
 }
 

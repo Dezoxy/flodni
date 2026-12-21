@@ -396,6 +396,36 @@ func TestReadinessStatfsDoesNotLogPaths(t *testing.T) {
 	}
 }
 
+func TestReadinessGetattrFailuresAreQuietOnlyForHelper(t *testing.T) {
+	target, _, ctx := readinessFixture(t)
+	registeredReadiness(t, target, ctx)
+	var logs bytes.Buffer
+	previous := logger
+	logger = flog.NewText(&logs)
+	defer func() { logger = previous }()
+
+	missing := filepath.Join(gc().PhysicalSourcePath, "missing")
+	root := VirtualMkvRoot{sourcePath: missing}
+	dir := VirtualDirNode{physicalPath: missing}
+	for _, tc := range []struct {
+		name       string
+		getattr    func(context.Context) syscall.Errno
+		diagnostic string
+	}{
+		{"root", func(c context.Context) syscall.Errno { return root.Getattr(c, nil, &fuse.AttrOut{}) }, "ROOT GETATTR ERROR: stat failed for " + missing},
+		{"directory", func(c context.Context) syscall.Errno { return dir.Getattr(c, nil, &fuse.AttrOut{}) }, "GETATTR DIR ERROR: " + syscall.ENOENT.Error()},
+	} {
+		logs.Reset()
+		if err := tc.getattr(ctx); err != syscall.ENOENT || logs.Len() != 0 {
+			t.Errorf("helper %s getattr returned %v or emitted diagnostics", tc.name, err)
+		}
+		logs.Reset()
+		if err := tc.getattr(t.Context()); err != syscall.ENOENT || !strings.Contains(logs.String(), tc.diagnostic) {
+			t.Errorf("ordinary %s getattr error or diagnostic changed", tc.name)
+		}
+	}
+}
+
 func TestReadinessRejectsSpecialStubBeforeOpeningForIO(t *testing.T) {
 	target, node, _ := readinessFixture(t)
 	path := node.vMeta.Path

@@ -203,6 +203,9 @@ func checkHardwareSupport() {
 }
 
 func Run() {
+	if len(os.Args) > 1 && os.Args[1] == readinessHelperArg {
+		os.Exit(readinessHelperMain())
+	}
 	if len(os.Args) > 1 && os.Args[1] == "subtitle-plans" {
 		os.Exit(subtitlePassMain(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, callSubtitlePass))
 	}
@@ -868,6 +871,7 @@ func Run() {
 		ctl.LibraryList = libHandler.List
 		ctl.LibraryInspect = libHandler.Inspect
 		ctl.LibraryProbe = libHandler.Probe
+		ctl.LibraryReadiness = readinessHandler(gc().TorrentImportReadiness, app.auth, checkMountedHeader)
 		ctl.LibraryAudit = libHandler.Audit
 		ctl.LibraryFile = libHandler.File
 		ctl.LibraryConfirm = libHandler.Confirm

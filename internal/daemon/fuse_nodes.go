@@ -145,9 +145,12 @@ var _ = (fs.NodeGetattrer)((*VirtualMkvRoot)(nil))
 var _ = (fs.NodeStatfser)((*VirtualMkvRoot)(nil))
 
 func (r *VirtualMkvRoot) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	quiet := readinessFor(ctx) != nil
 	st := syscall.Stat_t{}
 	if err := syscall.Stat(r.sourcePath, &st); err != nil {
-		logger.Error(fmt.Sprintf("ROOT GETATTR ERROR: stat failed for %s: %v", r.sourcePath, err), "source_path", r.sourcePath, "err", err)
+		if !quiet {
+			logger.Error(fmt.Sprintf("ROOT GETATTR ERROR: stat failed for %s: %v", r.sourcePath, err), "source_path", r.sourcePath, "err", err)
+		}
 		return vfs.ToErrno(err)
 	}
 
@@ -452,9 +455,12 @@ func (d *VirtualDirNode) Lookup(ctx context.Context, name string, out *fuse.Entr
 
 // Getattr returns directory attributes
 func (d *VirtualDirNode) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	quiet := readinessFor(ctx) != nil
 	st := syscall.Stat_t{}
 	if err := syscall.Stat(d.physicalPath, &st); err != nil {
-		logger.Error(fmt.Sprintf("GETATTR DIR ERROR: %v", err), "err", err)
+		if !quiet {
+			logger.Error(fmt.Sprintf("GETATTR DIR ERROR: %v", err), "err", err)
+		}
 		return vfs.ToErrno(err)
 	}
 
