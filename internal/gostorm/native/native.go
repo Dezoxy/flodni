@@ -1085,7 +1085,24 @@ func FilePieces(hash string, fileID int, from, limit int64) *FilePieceMap {
 
 func filePieces(t *torr.Torrent, fileID int, from, limit int64) *FilePieceMap {
 	live := t.UnderlyingTorrent()
-	return filePiecesBounded(t.ResidentFile(live, fileID), from, limit, math.MaxInt)
+	file := t.ResidentFile(live, fileID)
+	// Close can clear the wrapper pointer at any time. Keep one generation
+	// for the file offset, piece length and the engine's locked bitmap read.
+	if file == nil || file.Offset() < 0 || file.Offset() > math.MaxInt64-(limit-1) {
+		return nil
+	}
+	info := live.Info()
+	if info == nil || info.PieceLength <= 0 {
+		return nil
+	}
+	pl := info.PieceLength
+	first := (file.Offset() + from) / pl
+	last := (file.Offset() + (limit - 1)) / pl
+	if last > math.MaxInt || last-first >= int64(math.MaxInt) {
+		return nil
+	}
+	return &FilePieceMap{PieceLen: pl, FileOffset: file.Offset(), First: int(first),
+		Complete: live.CompletePieces(int(first), int(last-first+1))}
 }
 
 // FilePiecesBounded is a best-effort demand observation. It skips busy
@@ -1102,22 +1119,13 @@ func FilePiecesBounded(hash string, fileID int, from, limit int64, maxPieces int
 }
 
 func filePiecesBounded(file *torrent.File, from, limit int64, maxPieces int) *FilePieceMap {
-	// Close can clear the wrapper pointer at any time. Keep one generation
-	// for the file offset, piece length and the engine's locked bitmap read.
-	if file == nil || file.Offset() < 0 || file.Offset() > math.MaxInt64-(limit-1) {
+	if file == nil || file.Offset() < 0 || file.Offset() > math.MaxInt64-limit {
 		return nil
 	}
-	live := file.Torrent()
-	info := live.Info()
-	if info == nil || info.PieceLength <= 0 {
+	off := file.Offset()
+	pl, first, complete := file.Torrent().TryCompletePieces(off+from, off+limit, maxPieces)
+	if complete == nil {
 		return nil
 	}
-	pl := info.PieceLength
-	first := (file.Offset() + from) / pl
-	last := (file.Offset() + (limit - 1)) / pl
-	if last > math.MaxInt || last-first >= int64(maxPieces) {
-		return nil
-	}
-	return &FilePieceMap{PieceLen: pl, FileOffset: file.Offset(), First: int(first),
-		Complete: live.CompletePieces(int(first), int(last-first+1))}
+	return &FilePieceMap{PieceLen: pl, FileOffset: off, First: first, Complete: complete}
 }
