@@ -160,7 +160,7 @@ func runRepairSource(out, flodni string, peerPort, trackerPort int, bad bool) er
 		s.armed.Store(true)
 		stopTracker := startTracker(trackerPort, repairTracker(core.IP, ip, peerPort, mi.HashInfoBytes()))
 		defer stopTracker()
-		for _, u := range []string{":8090/echo", ":9080/control"} {
+		for _, u := range []string{":8090/echo", ":9080/api/live"} {
 			if err := waitHTTP(ctx, "http://"+flodni+u, time.Minute); err != nil {
 				return err
 			}

@@ -10,20 +10,24 @@ import (
 	"flodni/internal/apiauth"
 )
 
+func fillStubs(h controlHandlers, stub func(http.ResponseWriter, *http.Request)) controlHandlers {
+	v := reflect.ValueOf(&h).Elem()
+	for i := 0; i < v.NumField(); i++ {
+		v.Field(i).Set(reflect.ValueOf(stub))
+	}
+	return h
+}
+
 // stubControl registers every control route through the real registrar with a
 // stub handler that records the pattern it served.
 func stubControl(t *testing.T) (*apiauth.Registrar, *[]string) {
 	t.Helper()
 	var reached []string
-	var h controlHandlers
-	v := reflect.ValueOf(&h).Elem()
 	stub := func(w http.ResponseWriter, r *http.Request) {
 		reached = append(reached, r.URL.Path)
 		w.WriteHeader(http.StatusNoContent)
 	}
-	for i := 0; i < v.NumField(); i++ {
-		v.Field(i).Set(reflect.ValueOf(stub))
-	}
+	h := fillStubs(controlHandlers{}, stub)
 	routes := apiauth.NewRegistrar()
 	registerControlRoutes(routes, h)
 	return routes, &reached
@@ -121,5 +125,38 @@ func TestLiveAnswersOkWithoutDependencies(t *testing.T) {
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Fatalf("%s /api/live = %d, want 405", m, rec.Code)
 		}
+	}
+}
+
+func TestRetiredControlRoutes(t *testing.T) {
+	routes, reached := stubControl(t)
+	s := newScopedFixture(t, "")
+	for _, path := range []string{"/control", "/control/login", "/control/logout"} {
+		for _, method := range []string{"GET", "POST"} {
+			req := httptest.NewRequest(method, path, nil)
+			w := httptest.NewRecorder()
+			routes.ServeHTTP(w, req)
+			if routes.Pattern(req) != "" || w.Code != http.StatusNotFound || len(*reached) != 0 {
+				t.Errorf("%s %s still registered", method, path)
+			}
+			if code, _ := s.do(method, path, s.fx.Token["admin"], ""); code != http.StatusNotFound {
+				t.Errorf("%s %s with admin token returned %d, want 404", method, path, code)
+			}
+			if code, _ := s.do(method, path, "", ""); code != http.StatusUnauthorized {
+				t.Errorf("%s %s still bypasses authentication", method, path)
+			}
+		}
+	}
+}
+
+func TestControlIgnoresRetiredSessionCookie(t *testing.T) {
+	s := newScopedFixture(t, "")
+	req := httptest.NewRequest("GET", "/api/config", nil)
+	req.Header.Set("Cookie", "flodni_session="+s.fx.Token["admin"])
+	w := httptest.NewRecorder()
+	s.h.ServeHTTP(w, req)
+	if w.Code != 401 || w.Header().Get("WWW-Authenticate") != "Bearer" ||
+		w.Header().Get("Flodni-Auth") != "" || w.Header().Get("Set-Cookie") != "" {
+		t.Error("cookie-only request must receive a bearer challenge without a login prompt")
 	}
 }

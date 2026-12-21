@@ -2,9 +2,9 @@
 
 [Documentation](../README.md)
 
-Startup-only: the mount is made once, so a save from the Control Panel changes
-them at the next start. A timeout outside its range refuses the start (and the
-save). The reasoning, and what Flodni leaves to the host, is
+Core reads these settings when it creates the mount at startup.
+Restart after a configuration change. Core refuses to start or save
+a timeout outside its range. See the reasoning and host responsibilities in
 [ADR 0005](../architecture/decisions/0005-fuse-timeouts-splice-readahead.md).
 
 | Key | Values | Default |

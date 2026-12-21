@@ -10,4 +10,8 @@ news = softwareSystem "Usenet Provider" "Optional. Serves articles named by an u
 swarm = softwareSystem "BitTorrent Swarm" "Peers and trackers that hold the pieces of each torrent." "External"
 
 viewer -> mediaServer "Watches titles on" "HTTPS"
-idProxy = softwareSystem "Identity-Aware Proxy" "Optional. Signs in a panel user and forwards each panel request with a signed JWT assertion that the auth gate verifies against its keys and an allowed e-mail list." "External"
+idProxy = softwareSystem "Identity-Aware Proxy" "Signs the operator identity for Dashboard administration. Core verifies the assertion against its startup policy." "External"
+dashboard = softwareSystem "Flodni Dashboard" "Separate browser interface. Requires viewer login for monitoring and additional identity checks for administration." "External"
+operator -> idProxy "Signs in for administration through" "HTTPS"
+idProxy -> dashboard "Forwards the viewer login and signed identity to" "Private HTTP(S)"
+dashboard -> automation "Reads optional Bridge status from" "HTTP/JSON, bearer"

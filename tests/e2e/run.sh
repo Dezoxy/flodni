@@ -51,11 +51,11 @@
 # must see a public control title and none of the private ones.
 # The scoped variant (no seeder, no torrent) starts the real image with a tokens file
 # (auth_tokens_file) of tokens minted at run time by `flodni auth new-token`, and asserts
-# on both ports: no credential is 401 (with Flodni-Auth: login on the control port only), a
-# token of another scope is 403, one of the right scope passes, ?token= works for a
-# webhook-only token and nowhere else, a library add of an http link is 400, /api/live,
-# /control and /echo are open, the startup report says auth.mode scoped with no
-# auth_not_enforced alarm, and no token reaches the container's log.
+# on both ports: no credential is 401 without a panel login hint, a token of another
+# scope is 403, one of the right scope passes, ?token= works for a webhook-only token
+# and nowhere else, a library add of an http link is 400, /api/live and /echo are open,
+# the retired panel routes are absent, the startup report says auth.mode scoped with
+# no auth_not_enforced alarm, and no token reaches the container's log.
 # E2E_WARM_NEGATIVE=1 runs the warm-on-add variant with the switch off: it must
 # fail at step 2 (no fill). It is not part of make e2e.
 set -euo pipefail
@@ -2551,12 +2551,13 @@ run_scoped() {
   chmod 777 "$dir/cache"
   echo "=== variant: $v ===" >&2
 
-  local tok_read tok_hook tok_engine tok_lib tok_metrics entries
+  local tok_read tok_hook tok_engine tok_lib tok_metrics tok_admin entries
   mint reader read || return 1; tok_read=$MINT_TOKEN; entries=$MINT_ENTRY
   mint hook webhook || return 1; tok_hook=$MINT_TOKEN; entries="$entries,$MINT_ENTRY"
   mint engine-client engine || return 1; tok_engine=$MINT_TOKEN; entries="$entries,$MINT_ENTRY"
   mint library-client library || return 1; tok_lib=$MINT_TOKEN; entries="$entries,$MINT_ENTRY"
   mint scraper metrics || return 1; tok_metrics=$MINT_TOKEN; entries="$entries,$MINT_ENTRY"
+  mint administrator admin || return 1; tok_admin=$MINT_TOKEN; entries="$entries,$MINT_ENTRY"
   printf '{"tokens": [%s]}\n' "$entries" >"$dir/tokens.json"
   chmod 644 "$dir/tokens.json"
   write_config "$v" "$dir/config.json"
@@ -2592,13 +2593,18 @@ run_scoped() {
   # Open routes: no credential, both ports.
   sc_expect "control /api/live is open" 200 9080 GET /api/live || return 1
   sc_body "control /api/live" present ok || return 1
-  sc_expect "control /control is open" 200 9080 GET /control || return 1
   sc_expect "engine /echo is open" 200 8090 GET /echo || return 1
+
+  # Unknown routes require admin scope before the router can answer 404.
+  sc_expect "retired panel" 404 9080 GET /control "$tok_admin" || return 1
+  sc_expect "retired panel login" 404 9080 POST /control/login "$tok_admin" || return 1
+  sc_expect "retired panel logout" 404 9080 POST /control/logout "$tok_admin" || return 1
 
   # Control port: no credential, a wrong one, the wrong scope, the right scope.
   sc_expect "control without a credential" 401 9080 GET /api/startup || return 1
-  sc_header "control without a credential" present Flodni-Auth || return 1
+  sc_header "control without a credential" absent Flodni-Auth || return 1
   sc_expect "control with an unknown token" 401 9080 GET /api/startup "$wrong" || return 1
+  sc_header "control with an unknown token" absent Flodni-Auth || return 1
   sc_expect "control with a webhook token on a read route" 403 9080 GET /api/startup "$tok_hook" || return 1
   sc_header "control wrong scope" absent Flodni-Auth || return 1
   sc_expect "control with a read token on a library route" 403 9080 POST /api/library/add "$tok_read" "$magnet_http" || return 1
@@ -2657,14 +2663,14 @@ run_scoped() {
     return 1
   fi
   local t
-  for t in "$tok_read" "$tok_hook" "$tok_engine" "$tok_lib" "$tok_metrics" "$wrong"; do
+  for t in "$tok_read" "$tok_hook" "$tok_engine" "$tok_lib" "$tok_metrics" "$tok_admin" "$wrong"; do
     if grep -qF -- "$t" <<<"$logs"; then
       echo "FAIL ($v): a token reached the container's log" >&2
       return 1
     fi
   done
   echo "ok ($v): the start logged scoped mode and no token reached the log" >&2
-  echo "PASS ($v): both ports enforce the scopes, ?token= is webhook-only, /api/live /control and /echo are open, $((SECONDS - t0))s" >&2
+  echo "PASS ($v): both ports enforce the scopes, ?token= is webhook-only, /api/live and /echo are open, panel routes retired, $((SECONDS - t0))s" >&2
 
   docker rm -f "$flodni" >/dev/null
   docker network rm "$network" >/dev/null

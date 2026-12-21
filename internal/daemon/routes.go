@@ -15,14 +15,13 @@ type controlHandlers struct {
 	Metrics, Profiling, Prometheus, TTFF                                 func(http.ResponseWriter, *http.Request)
 	Sessions, Dashboard, TorrentsHealth, Startup                         func(http.ResponseWriter, *http.Request)
 	ScrapeTrigger, ScrapeStatus                                          func(http.ResponseWriter, *http.Request)
-	Health, Live, Panel                                                  func(http.ResponseWriter, *http.Request)
+	Health, Live                                                         func(http.ResponseWriter, *http.Request)
 	WarmupEvict, Config, GostormSettings, Restart                        func(http.ResponseWriter, *http.Request)
 	LibraryAdd, LibraryRemove, LibraryList, LibraryInspect, LibraryAudit func(http.ResponseWriter, *http.Request)
 	LibraryReadiness                                                     func(http.ResponseWriter, *http.Request)
 	LibraryNZB, LibraryNZBCheck, LibraryNZBStatus                        func(http.ResponseWriter, *http.Request)
 	LibraryFile, LibraryConfirm, LibraryProbe, LibraryPolicy             func(http.ResponseWriter, *http.Request)
 	FileActionPreview, FileRetryWarmup, FileEvictCache, FileRepair       func(http.ResponseWriter, *http.Request)
-	Login, Logout                                                        func(http.ResponseWriter, *http.Request)
 }
 
 // registerControlRoutes is the only place routes reach the control mux. Every
@@ -49,9 +48,6 @@ func registerControlRoutes(r *apiauth.Registrar, h controlHandlers) {
 	r.Handle("/api/live", h.Live)
 	r.Handle("/api/startup", h.Startup)
 	r.Handle("/api/warmup/evict", h.WarmupEvict)
-	r.Handle("/control", h.Panel)
-	r.Handle("/control/login", h.Login)
-	r.Handle("/control/logout", h.Logout)
 	r.Handle("/api/config", h.Config)
 	r.Handle("/api/gostorm/settings", h.GostormSettings)
 	r.Handle("/api/restart", h.Restart)

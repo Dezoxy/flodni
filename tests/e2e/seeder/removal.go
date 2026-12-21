@@ -93,7 +93,7 @@ func runRemoval(out, flodni string, peerPort, trackerPort int) error {
 		log.Printf("seeding %s: all %d bytes verified", t.letter, tt.Length())
 	}
 
-	for _, u := range []string{":8090/echo", ":9080/control"} {
+	for _, u := range []string{":8090/echo", ":9080/api/live"} {
 		if err := waitHTTP(ctx, "http://"+flodni+u, 2*time.Minute); err != nil {
 			return err
 		}

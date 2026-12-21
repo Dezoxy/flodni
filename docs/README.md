@@ -14,7 +14,7 @@ optional and can be upgraded independently.
 |---|---|
 | Try Core without a media library | [Run a verified release or read a generated file](getting-started/quick-start.md) |
 | Configure the container | [Paths and shutdown](deploy/docker.md), [configuration example](../config.json.example), [FUSE options](reference/fuse.md) |
-| Secure the control and engine ports | [Scoped tokens, panel sign-in and proxy identity](deploy/authentication.md), [security policy](../SECURITY.md) |
+| Secure the control and engine ports | [Scoped tokens and proxy identity](deploy/authentication.md), [security policy](../SECURITY.md) |
 | Review container privileges | [Narrower AppArmor profile](deploy/least-privilege.md), designed and awaiting host verification |
 | Enable Usenet | [Configuration, scoped routes, import formats, status and recovery](deploy/usenet.md) |
 | Upgrade or roll back | [Image verification and migration](deploy/upgrades.md), [engine state and backup](operations/backup-and-recovery.md) |

@@ -144,7 +144,7 @@ func run(out, flodni string, peerPort, trackerPort int) error {
 	if err := waitHTTP(ctx, fmt.Sprintf("http://%s:8090/echo", flodni), 2*time.Minute); err != nil {
 		return err
 	}
-	if err := waitHTTP(ctx, fmt.Sprintf("http://%s:9080/control", flodni), 2*time.Minute); err != nil {
+	if err := waitHTTP(ctx, fmt.Sprintf("http://%s:9080/api/live", flodni), 2*time.Minute); err != nil {
 		return err
 	}
 

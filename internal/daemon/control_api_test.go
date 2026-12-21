@@ -537,3 +537,30 @@ func TestDynamicCacheQuotaIsStartupOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestConfirmedPlayingSessionsCountsOnlyLiveConfirmedSessions(t *testing.T) {
+	reg := func(path string, ps *PlaybackState, handle bool) {
+		ps.Path = path
+		app.playbackRegistry.Store(path, ps)
+		var h *MkvHandle
+		if handle {
+			h = &MkvHandle{path: path}
+			app.activeHandles.Store(h, true)
+		}
+		t.Cleanup(func() {
+			app.playbackRegistry.Delete(path)
+			if h != nil {
+				app.activeHandles.Delete(h)
+			}
+		})
+	}
+	base := confirmedPlayingSessions()
+	reg("/m/live.mkv", &PlaybackState{IsHealthy: true}, true)
+	reg("/m/live2.mkv", &PlaybackState{IsHealthy: true}, true)
+	reg("/m/stopped.mkv", &PlaybackState{IsHealthy: true, IsStopped: true}, true)
+	reg("/m/nohandle.mkv", &PlaybackState{IsHealthy: true}, false)
+	reg("/m/unconfirmed.mkv", &PlaybackState{}, true)
+	if got := confirmedPlayingSessions() - base; got != 2 {
+		t.Errorf("counted %d, want 2 (live confirmed only)", got)
+	}
+}

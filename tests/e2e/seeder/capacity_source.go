@@ -258,7 +258,7 @@ func runCapacitySource(out, flodni string, peerPort, trackerPort int) error {
 	}
 
 	g.armed.Store(!matrix)
-	for _, u := range []string{":8090/echo", ":9080/control"} {
+	for _, u := range []string{":8090/echo", ":9080/api/live"} {
 		if err := waitHTTP(g.ctx, "http://"+flodni+u, 2*time.Minute); err != nil {
 			return err
 		}

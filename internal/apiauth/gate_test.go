@@ -3,7 +3,6 @@ package apiauth_test
 import (
 	"bytes"
 	"crypto/tls"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -101,8 +100,8 @@ func (c *control) do(method, target, bearer string, hdr ...string) (*httptest.Re
 }
 
 // The matrix: every control row of the golden copy against no credential, a wrong
-// token, each scope alone, a two-scope token and a cookie (which a gate with no
-// cookie configured ignores). Expected results come from the golden file and the
+// token, each scope alone, a two-scope token and an ignored cookie.
+// Expected results come from the golden file and the
 // rule "the scope or admin", written out in the fixture, not from the table.
 func TestControlScopeMatrix(t *testing.T) {
 	fx := authtest.New(t)
@@ -197,17 +196,16 @@ func TestControlClassifiesByTheRoutersPattern(t *testing.T) {
 	}
 }
 
-// Every 401 in scoped mode tells the panel to show its sign-in form.
-func TestScopedUnauthorizedCarriesTheLoginHeader(t *testing.T) {
+func TestUnauthorizedDoesNotAdvertiseRetiredLogin(t *testing.T) {
 	fx := authtest.New(t)
 	c := newControl(t, fx)
 	for _, bearer := range []string{"", fx.Unknown()} {
 		rec, _ := c.do("GET", "/api/sessions", bearer)
-		if rec.Code != 401 || rec.Header().Get("Flodni-Auth") != "login" {
+		if rec.Code != 401 || rec.Header().Get("Flodni-Auth") != "" {
 			t.Errorf("status %d Flodni-Auth %q", rec.Code, rec.Header().Get("Flodni-Auth"))
 		}
 	}
-	// Legacy mode: no header, so the panel keeps its bearer prompt.
+	// Legacy mode keeps the same bearer challenge.
 	rec := httptest.NewRecorder()
 	apiauth.Middleware("tok", nil, http.NotFoundHandler()).ServeHTTP(rec, httptest.NewRequest("GET", "/api/sessions", nil))
 	if rec.Code != 401 || rec.Header().Get("Flodni-Auth") != "" {
@@ -306,7 +304,7 @@ func TestQueryTokenOffTheWebhooksIsRefusedTheSameWhatever(t *testing.T) {
 	}
 }
 
-// credentials: a fake proxy verifier and a fake cookie.
+// fakeJWT records calls to the proxy verifier.
 type fakeJWT struct {
 	calls int
 	err   error
@@ -397,51 +395,20 @@ func TestCredentialOrder(t *testing.T) {
 			t.Errorf("status %d reached=%v calls=%d", rec.Code, reached, v.calls)
 		}
 	})
-	t.Run("a cookie credential sits between the bearer and the assertion", func(t *testing.T) {
-		ok := func(r *http.Request) (string, bool, error) {
-			if r.Header.Get("Cookie") == "" {
-				return "", false, nil
-			}
-			return "operator", true, nil
-		}
+	t.Run("a stale cookie neither authenticates nor blocks a valid assertion", func(t *testing.T) {
 		v := &fakeJWT{}
-		c := newControl(t, fx, apiauth.WithJWT(v), apiauth.WithCookie(ok))
+		c := newControl(t, fx, apiauth.WithJWT(v))
+		if rec, reached := c.do("GET", "/api/config", "", "Cookie", "flodni_session=x"); reached || rec.Code != 401 {
+			t.Errorf("cookie alone: status %d reached=%v", rec.Code, reached)
+		}
 		rec, reached := c.do("GET", "/api/config", "", "Cookie", "flodni_session=x", "X-Jwt", "a.b.c")
-		if !reached || rec.Code != 204 || v.calls != 0 || c.reached[0].ID.Name != "operator" {
-			t.Fatalf("status %d reached=%v jwt calls=%d id=%+v", rec.Code, reached, v.calls, c.reached)
-		}
-		// A bearer still wins over the cookie.
-		c = newControl(t, fx, apiauth.WithCookie(ok))
-		rec, reached = c.do("POST", "/api/config", fx.Token["read"], "Cookie", "flodni_session=x")
-		if reached || rec.Code != 403 {
-			t.Fatalf("a bearer with a cookie: status %d reached=%v", rec.Code, reached)
-		}
-		// A bad cookie is refused, never falling through to the assertion.
-		bad := func(r *http.Request) (string, bool, error) { return "", true, errors.New("expired") }
-		v = &fakeJWT{}
-		c = newControl(t, fx, apiauth.WithJWT(v), apiauth.WithCookie(bad))
-		rec, reached = c.do("GET", "/api/config", "", "Cookie", "flodni_session=x", "X-Jwt", "a.b.c")
-		if reached || rec.Code != 401 || v.calls != 0 {
-			t.Fatalf("a bad cookie: status %d reached=%v jwt calls=%d", rec.Code, reached, v.calls)
-		}
-		if got := c.obs.last(); got[2] != "session" {
-			t.Errorf("counted %v, want session", got)
+		if !reached || rec.Code != 204 || v.calls != 2 || c.reached[0].ID.Name != "jwt" {
+			t.Errorf("cookie and assertion: status %d reached=%v jwt calls=%d", rec.Code, reached, v.calls)
 		}
 	})
 }
 
-func adminSet(t *testing.T) apiauth.ScopeSet {
-	t.Helper()
-	s, err := apiauth.ParseScopes("admin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
-
-// A request authenticated by a cookie or a proxy header is one a browser sends by
-// itself: a state-changing one needs an Origin of the same host and port, a
-// same-origin Sec-Fetch-Site when present, and a JSON content type.
+// Proxy-authenticated writes need a same-origin JSON request.
 func TestAmbientCredentialsNeedTheCSRFRules(t *testing.T) {
 	fx := authtest.New(t)
 	post := func(c *control, host string, hdr ...string) (*httptest.ResponseRecorder, bool) {
@@ -548,18 +515,6 @@ func TestAmbientCredentialsNeedTheCSRFRules(t *testing.T) {
 			}
 		}
 	})
-	t.Run("the same rules for a cookie", func(t *testing.T) {
-		ck := func(r *http.Request) (string, bool, error) { return "operator", true, nil }
-		c := newControl(t, fx, apiauth.WithCookie(ck))
-		req := httptest.NewRequest("POST", "/api/config", strings.NewReader("{}"))
-		req.Host = "panel.example:9080"
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		c.h.ServeHTTP(rec, req)
-		if rec.Code != 403 {
-			t.Fatalf("a cookie post with no Origin: status %d, want 403", rec.Code)
-		}
-	})
 }
 
 func TestScopedModeCountsTheHostAndOriginRefusalsAndOpenModeToo(t *testing.T) {
@@ -653,12 +608,11 @@ func TestEngineGateAuthenticatesTheBearerOnly(t *testing.T) {
 	}
 }
 
-// 8090 never reads the cookie or the proxy header, even when the control gate does.
+// Only bearer credentials authenticate on the engine port.
 func TestEngineGateIgnoresTheCookieAndTheProxyHeader(t *testing.T) {
 	fx := authtest.New(t)
-	ck := func(r *http.Request) (string, bool, error) { return "operator", true, nil }
 	v := &fakeJWT{}
-	h, o, reached := goStorm(t, fx, apiauth.WithCookie(ck), apiauth.WithJWT(v))
+	h, o, reached := goStorm(t, fx, apiauth.WithJWT(v))
 	req := httptest.NewRequest("POST", "/torrents", nil)
 	req.Header.Set("Cookie", "flodni_session=x")
 	req.Header.Set("X-Jwt", "a.b.c")
@@ -777,7 +731,7 @@ func TestRefusalsKeepLabelsBounded(t *testing.T) {
 	}
 }
 
-// CheckAmbient is the one implementation of the rules; the session package calls it.
+// CheckAmbient enforces the proxy CSRF rules.
 func TestCheckAmbient(t *testing.T) {
 	mk := func(method, host string, hdr ...string) *http.Request {
 		r := httptest.NewRequest(method, "/x", nil)
@@ -854,36 +808,30 @@ func TestWithTokensNilFailsClosed(t *testing.T) {
 	}
 }
 
-// Credentials are not evaluated on an open route: junk beside it changes nothing, and
-// neither the cookie hook nor the verifier is called.
+// Invalid credentials must not prevent health and liveness probes.
 func TestOpenRoutesIgnoreEveryCredential(t *testing.T) {
 	fx := authtest.New(t)
-	cookieCalls := 0
-	ck := func(*http.Request) (string, bool, error) { cookieCalls++; return "", true, errors.New("stale") }
 	v := &fakeJWT{err: jwtErr(jwt.ReasonExpired)}
-	for _, target := range []string{"/control", "/api/live", "/api/health"} {
-		c := newControl(t, fx, apiauth.WithCookie(ck), apiauth.WithJWT(v))
+	for _, target := range []string{"/api/live", "/api/health"} {
+		c := newControl(t, fx, apiauth.WithJWT(v))
 		rec, reached := c.do("GET", target, "junk", "Cookie", "flodni_session=stale", "X-Jwt", "a.b.c")
 		if !reached || rec.Code != 204 {
 			t.Errorf("%s: %d reached=%v, want served", target, rec.Code, reached)
 		}
 	}
-	if cookieCalls != 0 || v.calls != 0 {
-		t.Errorf("the cookie hook ran %d times and the verifier %d on open routes", cookieCalls, v.calls)
+	if v.calls != 0 {
+		t.Errorf("the verifier ran %d times on open routes", v.calls)
 	}
 }
 
-// Flodni-Auth names the panel's sign-in, so it rides every control 401 in scoped mode
-// (a refused cookie included) and never the engine's.
-func TestLoginHeaderOnEveryControl401NeverOnTheEngine(t *testing.T) {
+func TestUnauthorizedResponsesOmitLoginHeader(t *testing.T) {
 	fx := authtest.New(t)
-	bad := func(*http.Request) (string, bool, error) { return "", true, errors.New("expired") }
 	for name, opts := range map[string][]apiauth.Option{
-		"no credential": nil, "refused cookie": {apiauth.WithCookie(bad)}, "failed assertion": {apiauth.WithJWT(&fakeJWT{err: jwtErr(jwt.ReasonSignature)})},
+		"no credential": nil, "failed assertion": {apiauth.WithJWT(&fakeJWT{err: jwtErr(jwt.ReasonSignature)})},
 	} {
 		c := newControl(t, fx, opts...)
 		rec, _ := c.do("GET", "/api/config", "", "Cookie", "flodni_session=x", "X-Jwt", "a.b.c")
-		if rec.Code != 401 || rec.Header().Get("Flodni-Auth") != "login" {
+		if rec.Code != 401 || rec.Header().Get("Flodni-Auth") != "" {
 			t.Errorf("%s: %d Flodni-Auth %q", name, rec.Code, rec.Header().Get("Flodni-Auth"))
 		}
 	}
@@ -1026,7 +974,7 @@ func TestCheckAmbientDetails(t *testing.T) {
 	}
 }
 
-// The one CSRF table (the session package has none of its own): what CheckAmbient
+// The CSRF table specifies what CheckAmbient
 // accepts for a POST with an ambient credential, and the methods that need the same.
 func TestCheckAmbientTable(t *testing.T) {
 	type c struct {
@@ -1096,7 +1044,7 @@ func TestCheckAmbientTable(t *testing.T) {
 		{name: "empty host", host: "", hdr: o("http://panel.lan")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := httptest.NewRequest(http.MethodPost, "/control/login", nil)
+			r := httptest.NewRequest(http.MethodPost, "/api/config", nil)
 			r.Host = tc.host
 			r.Header.Set("Content-Type", j)
 			for k, v := range tc.hdr {

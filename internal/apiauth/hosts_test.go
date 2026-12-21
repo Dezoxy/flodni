@@ -78,7 +78,7 @@ func TestHostAllowlist(t *testing.T) {
 }
 
 // The allowlist applies with a token too, before the token check, so even the
-// open routes (panel page, readiness probe) refuse an unlisted Host.
+// open routes (health and readiness probes) refuse an unlisted Host.
 func TestHostAllowlistWithToken(t *testing.T) {
 	opts := []Option{WithAllowedHosts([]string{"x.example"})}
 	for hname, wrap := range wrappers {
@@ -146,7 +146,7 @@ func TestSecFetchSiteIgnoredWithToken(t *testing.T) {
 }
 
 // A TLS tunnel keeps the original Host and the browser's fetches are
-// same-origin: with the name listed, nothing refuses the panel.
+// same-origin: with the name listed, nothing refuses the request.
 func TestTunnelCasePasses(t *testing.T) {
 	hdr := map[string]string{"Origin": "https://x.example", "Sec-Fetch-Site": "same-origin"}
 	opts := []Option{WithAllowedHosts([]string{"x.example"})}
@@ -185,7 +185,7 @@ func TestOnlyAlwaysAllowedHostsRefusesNames(t *testing.T) {
 	}
 }
 
-// Navigations to the routes the gate treats as open (the panel page, the health
+// Navigations to the routes the gate treats as open (the live probe, the health
 // probe, the engine's /echo) are not refused as cross-site; data routes still are.
 func TestCrossSiteNavigationToOpenRoutes(t *testing.T) {
 	hdr := map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"}
@@ -194,7 +194,8 @@ func TestCrossSiteNavigationToOpenRoutes(t *testing.T) {
 		method, path string
 		want         int
 	}{
-		{"control", "GET", "/control", 200},
+		{"control", "GET", "/control", 403},
+		{"control", "GET", "/api/live", 200},
 		{"control", "GET", "/api/health", 200},
 		{"control", "POST", "/api/config", 403},
 		{"control", "GET", "/api/config", 403},

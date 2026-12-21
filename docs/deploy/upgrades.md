@@ -41,7 +41,9 @@ See the [release pairing](../dashboard/install.md#release-pairing).
    keep the service key and replace its `image:` line. Run
    `docker compose config --quiet` with your usual project options.
    Keep the same mounts, state, configuration, credentials and ports.
-   The operator panel stays at `/control`.
+   When upgrading past the removal of Core's browser interface,
+   [migrate browser access](authentication.md#move-browser-access-to-dashboard)
+   before deploying the new image.
 4. Stage the verified image. When playback is idle, recreate only Core
    using your normal deployment procedure. Check for HTTP 200 on
    `GET /api/health`, confirm `GET /api/startup` reports `v2026.12.30`

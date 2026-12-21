@@ -74,7 +74,7 @@ func runSubtitlePlans(out, flodni string, peerPort, trackerPort int) error {
 	// or warming its windows. run.sh removes seed_ready before restarting.
 	fuseFile := filepath.Join(out, "fuse_path")
 	if _, err := os.Stat(fuseFile); os.IsNotExist(err) {
-		if err := waitHTTP(ctx, "http://"+flodni+":9080/control", 60*time.Second); err != nil {
+		if err := waitHTTP(ctx, "http://"+flodni+":9080/api/live", 60*time.Second); err != nil {
 			return err
 		}
 		var torrentFile bytes.Buffer

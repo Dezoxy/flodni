@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -79,16 +78,7 @@ func TestSubtitlePlanDiskMountPrerequisites(t *testing.T) {
 	}
 }
 
-func TestSubtitlePlanDiskPanelRoundTrip(t *testing.T) {
-	for _, want := range []string{
-		`type="checkbox" name="persist_subtitle_plans"`,
-		`'persist_subtitle_plans',`,
-		`Requires Hide embedded subtitles and a writable warmup_dir. Save and restart Flodni to apply.`,
-	} {
-		if !strings.Contains(string(settingsHTML), want) {
-			t.Errorf("the settings panel lacks %q", want)
-		}
-	}
+func TestSubtitlePlanDiskConfigRoundTrip(t *testing.T) {
 	handler, _, _ := controlAPIServer(t, "", "")
 	const key = "persist_subtitle_plans"
 	dir := t.TempDir()
@@ -119,23 +109,14 @@ func TestSubtitlePlanDiskPanelRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 			if rec.Code != http.StatusOK || string(values[key]) != fmt.Sprint(tt.on) {
-				t.Fatalf("panel GET status = %d, value = %s, want %t", rec.Code, values[key], tt.on)
+				t.Fatalf("config GET status = %d, value = %s, want %t", rec.Code, values[key], tt.on)
 			}
 		})
 	}
 }
 
-func TestPrepareSubtitlePlansOnAddPanelRoundTrip(t *testing.T) {
+func TestPrepareSubtitlePlansOnAddConfigRoundTrip(t *testing.T) {
 	const key = "prepare_subtitle_plans_on_add"
-	for _, want := range []string{
-		`type="checkbox" name="prepare_subtitle_plans_on_add"`,
-		`'prepare_subtitle_plans_on_add',`,
-		`Requires warm on add, subtitle hiding, persistent plans and a writable warmup_dir. Save and restart Flodni to apply.`,
-	} {
-		if !strings.Contains(string(settingsHTML), want) {
-			t.Errorf("the settings panel lacks %q", want)
-		}
-	}
 	handler, _, _ := controlAPIServer(t, "", "")
 	for _, tt := range []struct {
 		name, setting string
@@ -163,7 +144,7 @@ func TestPrepareSubtitlePlansOnAddPanelRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 			if rec.Code != http.StatusOK || string(values[key]) != fmt.Sprint(tt.on) {
-				t.Fatalf("panel GET status = %d, value = %s, want %t", rec.Code, values[key], tt.on)
+				t.Fatalf("config GET status = %d, value = %s, want %t", rec.Code, values[key], tt.on)
 			}
 		})
 	}

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -795,18 +794,5 @@ func TestEmbeddedSubtitleViewFailsOnAmbiguousEBML(t *testing.T) {
 	}
 	if len(fe.blockCalls()) == 0 {
 		t.Fatal("ambiguous EBML never reached the parser")
-	}
-}
-
-func TestEmbeddedSubtitleViewPanelSavesBothToggleValues(t *testing.T) {
-	for _, want := range []string{
-		`type="checkbox" name="hide_embedded_subtitles"`,
-		`input.checked = originalEngine[k] === true`,
-		`data[k] = formData.has(k)`,
-		`restart Flodni`,
-	} {
-		if !strings.Contains(string(settingsHTML), want) {
-			t.Errorf("the panel lacks %q", want)
-		}
 	}
 }

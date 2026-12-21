@@ -1,13 +1,19 @@
-# Authentication and the control panel
+# Core authentication and Dashboard access
+
+<a name="authentication-and-the-control-panel"></a>
 
 [Documentation](../README.md)
 
+For browser administration,
+[move to Dashboard](#move-browser-access-to-dashboard).
+Core's private service APIs continue to accept bearer tokens.
+
 ## Scoped tokens (`auth_tokens_file`)
 
-One shared `api_token` opens every route. A tokens file gives each caller its
-own token with only the scopes it needs, so a leaked webhook URL cannot write
-the configuration. The file holds names, scopes and SHA-256 hashes, never a
-token; it is read once at start and Flodni never writes it.
+One shared `api_token` grants full service API access. A tokens file gives
+each caller its own token with only the scopes it needs, so a leaked webhook
+URL cannot write the configuration. The file holds names, scopes and
+SHA-256 hashes. Core reads it at startup and never writes it.
 
 Make a token and its entry, offline (no daemon, no file written):
 
@@ -46,9 +52,11 @@ also holds `read`).
 | `upload` | `POST /torrent/upload`, which adds a torrent. |
 | `admin` | Everything above, plus config reads and writes, restart, warmup evict, the engine's settings set, torrent add and removal on the engine, shutdown, and `/stream` that adds. |
 
-`GET /api/live`, `GET /api/health`, `GET /control` and the engine's `GET /echo`
-need no credential. A route, method or engine action the table does not list
-needs `admin`.
+`GET /api/live`, `GET /api/health` and the engine's `GET /echo` need no
+credential. Unlisted routes, methods and engine actions require `admin`.
+The separate Dashboard administration routes under `/api/dashboard/admin/`
+also require a verified proxy identity on Core's administrator list.
+A bearer token alone cannot authorize them.
 
 [Plex player labels](../dashboard/playback-api.md) are off by default.
 Setting `FLODNI_DASHBOARD_PLAYER_LABELS=1` on Core can expose a room or
@@ -80,12 +88,13 @@ day to day.
 | an operator CLI | `library`, `upload`, `engine`, `metrics` |
 | a webhook sender that cannot set headers (the `?token=` form) | `webhook` |
 | a metrics scraper | `metrics` |
-| the panel behind an identity-aware proxy | the proxy's assertion (below), which is `admin` |
+| Dashboard monitoring | `read` |
+| Dashboard Settings | A signed proxy assertion for an allowed administrator |
 | the break-glass credential | `admin`, kept offline |
 
-`GET /api/library/list` needs `read`, not `library`. That is six tokens plus the
-break-glass one. The break-glass `admin` token is
-also the way into the panel when the identity provider is down.
+`GET /api/library/list` needs `read`. If the identity provider is down,
+use the offline `admin` token with the private Core service APIs. Keep
+that token out of Dashboard and the browser.
 
 A configuration that uses the tokens file and the proxy sign-in looks like this
 (the `auth_jwt` values show Cloudflare Access; see "Proxy-signed identity (IdP
@@ -99,13 +108,14 @@ mode)" below for what is checked and how the keys are fetched):
     "audience": "<application audience tag>",
     "jwks_url": "https://<team>.cloudflareaccess.com/cdn-cgi/access/certs",
     "header":   "Cf-Access-Jwt-Assertion",
-    "allowed_emails": []
+    "allowed_emails": ["admin@example.com"]
   }
 }
 ```
 
-Migrate in this order, because both settings together stop the start and the
-change is one restart:
+Replace the sample address with the administrators you intend to admit.
+Migrate from the shared token in this order. Core refuses to start with
+both token settings enabled.
 
 1. Make one token per caller with `flodni auth new-token` and put the entries in
    the file. Keep one `admin` token offline as the break-glass credential.
@@ -118,7 +128,9 @@ change is one restart:
 4. Set `auth_tokens_file` in `config.json` (or `FLODNI_AUTH_TOKENS_FILE`, which
    wins) and restart. Check `GET /api/startup`: `auth.mode` is `scoped`.
 
-To roll back, restore `api_token` and remove the file setting.
+To return to the shared token, disable Dashboard administration, remove
+`auth_jwt` and `auth_tokens_file` (including environment overrides), restore
+`api_token` and restart Core. Restore each caller's matching credentials.
 
 A token is `fl_` plus 43 characters. A name matches `[a-z0-9][a-z0-9_-]{0,31}`
 (`internal` is reserved). Scopes are `admin`, `engine`, `file_action`,
@@ -136,8 +148,11 @@ only if its scopes are exactly `webhook`; anywhere else the parameter is refused
 (`query_not_allowed`) without a lookup. A verified `auth_jwt` assertion is
 `admin` on the control port, and its non-GET requests need an `Origin` of the
 same host and port, `Sec-Fetch-Site: same-origin` when present, and
-`Content-Type: application/json`. `auth_panel_https` (startup-only, default
-false) says the panel is served over https, so that `Origin` must be https.
+`Content-Type: application/json`. Set `auth_panel_https` to true at startup
+(default false) to require an HTTPS origin even when a proxy terminates TLS.
+Core also requires HTTPS when the request uses TLS or the first
+`X-Forwarded-Proto` value is `https`. Proxy-authenticated GETs refuse
+`Sec-Fetch-Site: cross-site`.
 
 `flodni_auth_refusals_total{route,scope,reason}` counts every refusal of both
 gates, in every mode. `route` is the route pattern from the table (never a raw
@@ -153,8 +168,7 @@ can become a label. `reason` is one of:
 | `scope` | A valid token without the scope the route needs. |
 | `query_not_allowed` | A `token` query parameter where it is not allowed, or on a webhook with a token that holds more than `webhook`. |
 | `body` | The engine's action peek refused the body (too large, unparsable, encoded). |
-| `csrf` | The `Origin`, `Sec-Fetch-Site` or `Content-Type` rule for a cookie or proxy-header request. |
-| `session` | A session cookie that is expired, tampered with or from before a logout. |
+| `csrf` | The `Origin`, `Sec-Fetch-Site` or `Content-Type` rule for a proxy-authenticated request. |
 | `jwt_malformed`, `jwt_alg`, `jwt_unknown_kid`, `jwt_keys_unavailable`, `jwt_signature`, `jwt_issuer`, `jwt_audience`, `jwt_expired`, `jwt_not_yet_valid`, `jwt_claims` | A proxy assertion was present and failed. |
 | `host`, `origin`, `cross_site` | The Host allowlist and the open-port `Origin` and `Sec-Fetch-Site` refusals. |
 | `closed` | The gate was built with no credential store and answers 503: a wiring mistake, never a configuration. The engine also logs an error at start. |
@@ -204,56 +218,55 @@ it; a post may echo either the running value or the file's, and one that matches
 neither is refused. `api_token` must stay unset in scoped mode. Flodni's own calls to its
 engine go in-process, with no credential and no URL.
 
-### Finding a setting in the control panel
+### Move browser access to Dashboard
 
-On `/control`, **Find a setting** searches both forms by label, section or
-setting key. Search runs locally, excludes field values and never submits a
-form. Use the up and down arrows to browse results, Enter to focus a field
-and Escape to clear the search. Opening an Advanced section this way leaves
-your saved mode unchanged.
+<a name="finding-a-setting-in-the-control-panel"></a>
+<a name="panel-sign-in-session-cookie"></a>
 
-Each form enables its save button only after loading its settings. If a
-load fails, reload the panel before editing that form. Review inline
-validation hints before saving. If a save cannot be confirmed, reload to
-check the stored settings before retrying.
+**Breaking change in source.** Core no longer serves `GET /control`,
+`POST /control/login` or `POST /control/logout`. Core ignores the old
+`flodni_session` cookie and no longer sends `Flodni-Auth: login` on a
+401. There is no browser token prompt or redirect to Dashboard.
 
-### Panel sign-in (session cookie)
+1. Keep the previous image digests, configuration and a consistent
+   [backup](../operations/backup-and-recovery.md). Before upgrading,
+   verify private service access. An operator with the `admin` scope can
+   still use `GET` and `POST /api/config`, `POST /api/gostorm/settings`
+   and `POST /api/restart`. Protect config responses as private data.
+   Automation using these APIs needs no browser login.
+2. If you need a browser, choose compatible Core and Dashboard builds
+   with [Dashboard Settings](../dashboard/administration.md). Configure
+   scoped tokens, a [proxy identity](#proxy-signed-identity-idp-mode)
+   with the Dashboard application's audience and a nonempty
+   `auth_jwt.allowed_emails` list of administrators. Keep Dashboard's
+   service token restricted to `read`. A viewer login alone grants no
+   settings access.
+3. Remove old proxy rules for the Core page, login and logout. Keep
+   Core's control and engine ports private. Close old tabs and clear the
+   former panel's site data, including any `flodni_session` cookie and
+   the legacy `flodniApiToken` local storage entry. Clearing browser data
+   does not revoke a service token.
+4. After upgrading, verify `GET /api/health`, the authenticated startup
+   report and any automation. If enabled, open **System → Settings** at
+   `/#settings` on Dashboard. Verify an allowed administrator can load
+   both forms and an ordinary viewer cannot. Core checks proxy identity
+   on every administration request. If a save times out, reload and
+   inspect stored settings before retrying.
 
-A person signs in to the panel with an `admin` token, so the browser keeps no
-token. `POST /control/login` with `{"token": "..."}` answers 204 and sets the
-`flodni_session` cookie; a token without `admin` gets 403, an unknown one 401
-(counted as `scope` and `invalid`). `POST /control/logout` revokes every
-session. Both routes exist only in scoped mode (404 in open and `api_token`-only
-mode) and only the control port reads the cookie, never the engine's.
+To roll back, disable the Dashboard administration routes and restore
+the previous verified builds and matching configuration using the
+[upgrade guide](upgrades.md). Older Core versions may serve the page
+again. Keep its proxy routes closed and verify private API access.
+A restart invalidates old Core sessions. Recover through the private
+service APIs if proxy login is unavailable.
 
-- The cookie holds the token entry's name, an expiry and a generation, with an
-  HMAC-SHA256 tag. It is `HttpOnly`, `SameSite=Strict`, `Path=/`, with no
-  `Domain`, and expires 12 hours after login (absolute: use never extends it).
-- `Secure` is set when the request arrived over TLS, when the login's `Origin`
-  is https, when a proxy said `X-Forwarded-Proto: https`, or when
-  `auth_panel_https` is true. Logout clears the cookie with the same rule.
-- The HMAC key is 32 random bytes made at each start and kept in memory, so a
-  restart signs everyone out. Logout increments a process-wide generation, so
-  every cookie issued before it stops verifying, a stolen copy included. The
-  cookie also names its token entry, which must still exist and hold `admin` on
-  every request.
-- A cookie request is an ambient-credential request: a non-GET needs the same
-  `Origin` host and port, `Sec-Fetch-Site: same-origin` when present, and
-  `Content-Type: application/json`, as `auth_jwt` requests do (refusals count as
-  `csrf`; a bad or revoked cookie counts as `session` and is not retried as
-  another credential).
-- A 401 in scoped mode on the control port carries `Flodni-Auth: login`, which
-  makes the panel show its sign-in form; without that header (open and
-  `api_token`-only mode) the panel keeps its bearer prompt.
-- Cookies ignore ports: the browser sends `flodni_session` to every port of
-  the panel's hostname, so run no other service you do not trust on it.
-- The panel page answers `Content-Security-Policy: frame-ancestors 'none'` and
-  `X-Frame-Options: DENY`.
-- Every control-port response (the panel, every API route, refusals and the open
-  routes) carries `X-Content-Type-Options: nosniff` and `Referrer-Policy:
-  same-origin`. `Strict-Transport-Security: max-age=31536000` is added only when the
-  request is known to be https: it came over TLS, the first `X-Forwarded-Proto` is
-  `https`, or `auth_panel_https` is true. The engine port is unchanged.
+### Response headers
+
+- Every control-port response, including errors and open probes, carries
+  `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`.
+  Core adds `Strict-Transport-Security: max-age=31536000` when it detects
+  HTTPS through TLS, the first `X-Forwarded-Proto` value or the
+  startup setting `auth_panel_https`.
 - File bytes the engine streams (`/stream`, `/play`) come from the swarm, so a browser
   never renders them. Only video and audio, chosen by file extension from a fixed table
   (playlists such as `.m3u` are not in it), keep their real type. Everything else,
@@ -306,49 +319,40 @@ marked "every mode". Read these before the first start of v0.3.0:
 
 ## Control and engine access
 
-The control server on `metrics_port` (default 9080) is open unless you set a
-token. Set `api_token` in `config.json` or `FLODNI_API_TOKEN` (the variable
-wins) and every route except the panel page and
-`/api/health` needs `Authorization: Bearer <token>`. The Plex webhook cannot send
-headers, so `/plex/webhook` and `/webhook` also accept the token in the URL,
-for example `http://host:9080/plex/webhook?token=<token>`; no other route
-does. `/control` loads without it and asks for the token on its first call,
-then keeps it in the browser's local storage. `GET /api/config` never
-returns the token, and saving from the panel leaves it unchanged.
-It does not return `plex.token` either (empty), but adds
-`plex_token_source` (`env`, `file` or empty) so the panel can say whether a
-Plex token is in use. The panel's token field starts empty: leave it empty to
-keep the stored token, type to replace it. A post with an empty or absent
-`plex.token` keeps the one `config.json` holds at that moment (a hand edit
-included); an environment token (`FLODNI_PLEX_TOKEN`) is never written to the
-file. The panel cannot clear the token; delete `plex.token` from `config.json`.
-The stored token is sent wherever `plex.url` points, so a save that changes the
-URL's scheme, host or port needs a typed token: without one it is refused with
-409 (`re-enter the Plex token when changing plex.url`), and the panel makes the
-token field required once the URL field changes. On an open port (no
-`api_token`), `POST /api/config` also refuses with 403 a non-empty `plex.token`
-and a changed `plex.url`, as it does for `api_token`; set them through
-`FLODNI_PLEX_TOKEN` or by editing `config.json`, then restart. A body that leaves
-both unchanged or absent saves as before.
-With no token enforced (the port is open), two control routes are refused with
-403 and a JSON `error`, because any client that reaches the port could
-otherwise take the service over: `POST /api/config` when the body carries a non-empty
-`api_token` (whatever its value; a body without it, or with it empty, saves as
-before and keeps the token `config.json` holds now, one added by hand since the
-start included; nothing is written on a refusal), `POST /api/config` while
-`config.json` cannot be read or parsed (409, so a file being edited is not replaced
-by defaults; with a token set this answers 409 too), and `POST /api/restart`
-altogether. Each refusal is logged with
-method, path and address. Set the token through `FLODNI_API_TOKEN` or by editing
-`config.json` and restart the service yourself; from then on an authenticated
-caller can change the token and restart through the API. The Control Panel's
-Restart button shows that hint instead of restarting while the port is open.
-A panel save keeps the permission bits of an existing `config.json` (a new
-file is created 0600), and secrets are better passed as the
-`FLODNI_API_TOKEN` and `FLODNI_PLEX_TOKEN` environment variables than stored
-in the file. The
-same token covers GoStorm's port 8090 (every route except `GET /echo`, header
-only, no `?token=`); external clients of 8090 must send it. On an open port
+The control server on `metrics_port` (default 9080) allows open service
+access unless you configure authentication. In shared-token mode, set
+`api_token` in `config.json` or `FLODNI_API_TOKEN` (the variable wins).
+Except for `GET /api/health` and `GET /api/live`, service requests need
+`Authorization: Bearer <token>`. Only `/plex/webhook` and `/webhook`
+also accept `?token=<token>` for senders that cannot set headers.
+Dashboard administration requires scoped authentication and a verified
+proxy identity even when the ordinary service APIs are open.
+
+`GET /api/config` returns both `api_token` and `plex.token` blank. It
+reports `plex_token_source` as `env`, `file` or empty. In Dashboard
+Settings, leave the Plex token blank to keep the value in `config.json`
+or enter a replacement. A post with an empty or absent `plex.token`
+preserves the current file value, including any hand edit. Core never
+writes the environment value from `FLODNI_PLEX_TOKEN` to the file.
+To clear the stored value, remove `plex.token` from `config.json`.
+Changing the scheme, host or port in `plex.url` can send the stored
+token to a different server. If a token is stored, Core refuses such a
+change without a replacement token (409). On an open port,
+`POST /api/config` refuses both a nonempty `plex.token` and a changed
+`plex.url` (403). Edit the file or set the token through the environment
+and restart Core.
+
+On an open port, Core also refuses `POST /api/restart` and any
+`POST /api/config` carrying a nonempty `api_token` (403). An absent or
+empty token preserves the file's current value. Set the token through
+`FLODNI_API_TOKEN` or edit `config.json`, then restart the service.
+Core refuses a save when it cannot read or parse `config.json` (409)
+in any mode. A save keeps the permission bits of the existing file.
+Core creates new files with mode 0600.
+
+In shared-token mode, external clients of GoStorm on port 8090 must
+send the same token in the header for every route except `GET /echo`.
+The engine rejects query authentication. On an open port
 (no token) both servers refuse a request that carries an `Origin` header whose
 hostname differs from the `Host` it was sent to: 403, logged with method, path
 and address, so a web page in a browser on your network cannot drive the API
@@ -366,17 +370,13 @@ server-side request and no local file read), and for `&save` or `&preload`
 trackers are never used. A page can still wake a stored hash through
 `GET /stream` or `GET /play`. With a token set, `/stream` can add a new
 hash only after a successful lookup finds no record. Add through
-`POST /torrents` or `POST /torrent/upload`. The panel's own
-save and restart calls are same-origin POSTs that do carry `Origin`, and pass
-because the hostnames match, so a reverse proxy in front of the control port
-must preserve the `Host` header (nginx: `proxy_set_header Host $host;`), or
-every panel save gets 403; a Cloudflare tunnel preserves it by default. A page
-on the same hostname but another port is not stopped. The engine on 8090 no
-longer sends CORS headers; its `wipe` torrent action, which deleted every
-stored torrent and had no caller, is gone; and `/shutdown` and the Plex
-webhook no longer answer GET (`/shutdown` is `POST`, the webhook 405s other
-methods), because a GET from a web page carries no `Origin`. There is no
-TLS: see [`SECURITY.md`](../../SECURITY.md).
+`POST /torrents` or `POST /torrent/upload`. An open port's hostname
+check allows a page on the same hostname but another port.
+The engine on 8090 no longer sends CORS headers. Its `wipe` torrent
+action, which deleted every stored torrent and had no caller, is gone.
+`/shutdown` and the Plex webhook require POST because a GET from a web
+page carries no `Origin`. The webhook returns 405 for other methods.
+For TLS guidance, see [`SECURITY.md`](../../SECURITY.md).
 
 ## Host allowlist
 
@@ -404,9 +404,9 @@ a warning at start. Only an empty list is off. With no token enforced,
 `POST /api/config` refuses (403) a body that would change what the next start
 enforces: `allowed_hosts`, or a `gostorm_url` host that adds a new name. Edit
 the file or the environment and restart. An invalid posted list is refused
-with 400. The effective list is logged once at start, and a save from the
-panel needs a restart to apply; so does a `gostorm_url` change while the list
-is on, because the engine's list is fixed at start.
+with 400. Core logs the effective list at startup.
+Restart after changing the list or, with checking enabled, `gostorm_url`.
+The engine reads its list only at startup.
 
 Always allowed in addition: IP literals (v4 and v6), `localhost` and this
 machine's own hostname (in Docker the container's hostname, not the service
@@ -419,13 +419,11 @@ log shows it. Wildcards are not supported.
 
 With no token, both servers also refuse `Sec-Fetch-Site: cross-site` on any
 method, logged like the `Origin` refusals. `same-origin`, `same-site`, `none`
-and a missing header pass, so the panel's own fetches pass, behind a TLS tunnel
-too. A browser sends the header only over https or to `localhost`, so a page
-fetching a plain-http LAN address sends none and only the `Origin` check and the
-allowlist apply: it is a second signal, not a replacement. The routes that hold
-no data and are open anyway (`/control`, `/api/health`, `/api/live`, the engine's `/echo`)
-are exempt, so a link from another site still opens the panel; a cross-site
-navigation to any other route is refused without a token.
+and a missing header pass. A browser sends the header only over HTTPS
+or to `localhost`, so for a plain HTTP LAN address only the `Origin`
+check and allowlist apply. The open probes `GET /api/health`,
+`GET /api/live` and the engine's `GET /echo` are exempt from the
+cross-site navigation check.
 
 ## Proxy-signed identity (IdP mode)
 
@@ -441,17 +439,20 @@ the daemon refuses to start). The block, when you add it to
   "audience": "<application audience tag>",
   "jwks_url": "https://<team>.cloudflareaccess.com/cdn-cgi/access/certs",
   "header":   "Cf-Access-Jwt-Assertion",
-  "allowed_emails": []
+  "allowed_emails": ["admin@example.com"]
 }
 ```
 
 The values show Cloudflare Access; `<team>` and the audience tag are your own.
 Any proxy that signs an RS256 or ES256 assertion and publishes a JWKS fits,
-such as oauth2-proxy. The mode is off when the block is absent, and
-`allowed_emails` (optional; ASCII only, matched case-insensitively for A-Z; a
-token with `email_verified` false is refused when it is set) is off while
-empty. `issuer`, `audience`, `jwks_url` and `header` are required; `header`
-may not be `Authorization`, and `jwks_url` must be `https`. Those refusals
+such as oauth2-proxy. The mode is off when the block is absent.
+`allowed_emails` accepts ASCII addresses and ignores case for A-Z. When
+the list is set, Core refuses tokens with `email_verified` false. An empty
+list leaves the general control API unrestricted by email and disables
+Dashboard administration, which always requires an explicit match.
+
+`issuer`, `audience`, `jwks_url` and `header` are required.
+`header` cannot be `Authorization`. `jwks_url` must use HTTPS. Those refusals
 (and an incomplete block) stop the start. `auth_jwt`
 is startup-only: `POST /api/config` never writes it, and a post that carries a
 block that equals neither the file's nor the running one is refused with 403

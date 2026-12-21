@@ -16,7 +16,7 @@ const (
 
 // The control gate has already checked the assertion and ambient CSRF rules.
 // Even an open control port must never serve these routes without that proof.
-// A bearer or cookie named "jwt" is not proof of proxy authentication.
+// A bearer named "jwt" is not proof of proxy authentication.
 func dashboardAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

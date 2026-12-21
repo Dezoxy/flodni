@@ -81,7 +81,7 @@ after activation and keep host and provider identities in private records.
 3. Restart the daemon and check [Usenet status](#usenet-status). Confirm
    `ready` and `archive_key_ready` are true before testing an encrypted
    fixture. The key is read only at startup. Keep its value out of the
-   environment, the provider JSON, the panel and diagnostic output.
+   environment, the provider JSON, Dashboard and diagnostic output.
 
 Leaving the archive key path unset allows direct posts and clear archives.
 It also leaves saved encrypted releases locked. An invalid or missing

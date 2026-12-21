@@ -9,19 +9,10 @@ import (
 	"strings"
 )
 
-// A request authenticated by a cookie or by the proxy's assertion is one a browser
-// sends by itself, so a forged form post carries it too. A state-changing request
-// (anything but GET) then needs all three of: an Origin whose host and port are the
-// request's Host, Sec-Fetch-Site same-origin when the header is there, and a JSON
-// content type. The open port's hostname-only Origin check is not enough here:
-// cookies and SameSite ignore ports, so a page on another port of the same host is
-// "same site" and would send the cookie. A GET keeps the cross-site refusal only.
-//
-// It returns the refusal reason, or "" when the request passes.
-//
-// CheckAmbient is the one implementation of these rules: the gate applies it to a
-// cookie or assertion, and the session package's login calls it (that package imports
-// apiauth, never the reverse).
+// CheckAmbient applies the proxy assertion's CSRF rules. Browsers can
+// present the credential automatically, even on a forged request. Non-GET
+// requests require a matching Origin including port, a JSON content type
+// and same-origin Sec-Fetch-Site when present. GET rejects cross-site.
 func CheckAmbient(r *http.Request, panelHTTPS bool) error {
 	if reason := ambientRefusal(r, panelHTTPS); reason != "" {
 		return errors.New("ambient credential refused: " + reason)
@@ -58,7 +49,7 @@ func ambientRefusal(r *http.Request, panelHTTPS bool) string {
 
 // originMatchesHost reports whether the request's single Origin names the host and
 // port it was sent to. The scheme is not compared, because a TLS tunnel hands Flodni
-// plain http with the original Host, except when the panel is known to be https (the
+// plain http with the original Host, except when the control port is known to be https (the
 // request came over TLS, X-Forwarded-Proto says https, or auth_panel_https): then
 // the Origin must be https too. A missing port means the default of its own scheme
 // (an Origin) or of the Origin's scheme (a Host), so a tunnel's Host panel.example

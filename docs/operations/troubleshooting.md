@@ -30,15 +30,21 @@ docker exec "$CORE" flodni healthcheck
   `state_not_on_mounted_volume`, preserve [the database](backup-and-recovery.md)
   before replacing the container.
 
-## The panel loads but an API call fails
+## Settings is missing or an API call fails
 
-The panel page can load without credentials. A 401 calls for checking the
-credential. For a 403, check the
-[required scope](../deploy/authentication.md#the-scopes),
-[allowed hosts](../deploy/authentication.md#host-allowlist) and, for browser
-requests, the
-[origin checks](../deploy/authentication.md#panel-sign-in-session-cookie).
-Check which host name a reverse proxy forwards.
+<a name="the-panel-loads-but-an-api-call-fails"></a>
+
+Core no longer serves `/control`. Follow the
+[browser migration guide](../deploy/authentication.md#move-browser-access-to-dashboard).
+[Dashboard Settings](../dashboard/administration.md) requires an enabled
+Dashboard administration route and a verified proxy identity on Core's
+administrator list. The viewer login alone cannot open Settings.
+
+For a 401 from a private service API, check the credential. For a 403,
+check the [required scope](../deploy/authentication.md#the-scopes) and
+[allowed hosts](../deploy/authentication.md#host-allowlist). For proxy
+requests, check the forwarded host and port, HTTPS origin, fetch metadata
+and JSON content type.
 
 ## The media server sees an empty directory
 

@@ -53,9 +53,8 @@ func newServer(addr string, h http.Handler) *http.Server {
 	}
 }
 
-// newRoute builds the engine's router. It sets no CORS headers: the control
-// panel reaches the engine through its same-origin proxy and every other caller
-// is a script, so no page on another origin has a reason to read a response.
+// newRoute builds the engine's router without CORS headers. Dashboard
+// administers the engine through Core, so browsers need no direct access.
 func newRoute() *gin.Engine {
 	route := gin.New()
 	// No response is produced before the scope middleware runs, in any mode: a

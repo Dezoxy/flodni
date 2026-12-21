@@ -109,9 +109,8 @@ var authRefusals apiauth.Refusals
 
 // newControlGate wraps the control routes in the gate main serves: the credential
 // store of the start, the router's own pattern for each request, the optional proxy
-// assertion, the Host allowlist and the refusal counter. extra adds options, such as the
-// session cookie (apiauth.WithCookie).
-func newControlGate(routes *apiauth.Registrar, tokens *apiauth.Tokens, verifier apiauth.JWTVerifier, cfg *config.Config, extra ...apiauth.Option) http.Handler {
+// assertion, the Host allowlist and the refusal counter.
+func newControlGate(routes *apiauth.Registrar, tokens *apiauth.Tokens, verifier apiauth.JWTVerifier, cfg *config.Config) http.Handler {
 	opts := []apiauth.Option{
 		apiauth.WithTokens(tokens),
 		apiauth.WithPattern(routes.Pattern),
@@ -122,7 +121,7 @@ func newControlGate(routes *apiauth.Registrar, tokens *apiauth.Tokens, verifier 
 	if verifier != nil {
 		opts = append(opts, apiauth.WithJWT(verifier))
 	}
-	return apiauth.Middleware("", logger, routes, append(opts, extra...)...)
+	return apiauth.Middleware("", logger, routes, opts...)
 }
 
 // engineHTTPClient is the client of Flodni's own calls to its engine. In scoped mode
@@ -146,11 +145,8 @@ func newLibraryEngineClient() *library.GoStormClient {
 	return library.NewGoStormClient(gc().GoStormBaseURL, gc().APIToken)
 }
 
-// gostormSettingsProxy is the panel's same-origin proxy to the engine's settings API.
-// The panel must not build an absolute URL of its own: behind a reverse proxy the
-// GoStorm port is not exposed, and an http:// call from an https:// page is blocked as
-// mixed content, which left the whole GoStorm section empty and unsaveable. In scoped
-// mode it goes in-process: no gostorm_url, no credential.
+// gostormSettingsProxy forwards service requests to the engine settings
+// API. Scoped mode uses the in-process transport without a credential.
 func gostormSettingsProxy(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -188,13 +184,6 @@ func gostormSettingsProxy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
-}
-
-// refusedByHandler lets a handler that refuses a request itself (the cookie login)
-// report it to flodni_auth_refusals_total: route is its pattern, reason one of
-// invalid, scope, csrf or session.
-func refusedByHandler(route, reason string) {
-	authRefusals.Observe(route, apiauth.ScopeFor(apiauth.Control, http.MethodPost, route, ""), reason)
 }
 
 // configureEngineAuth hands the engine the credential store the start decided, before

@@ -223,7 +223,7 @@ type handlerBox struct{ h http.Handler }
 var inproc atomic.Pointer[handlerBox]
 
 // InProcess returns the transport Flodni's own engine calls use in scoped mode (the
-// library client, the panel's engine-settings proxy). It hands each request to the
+// library client, Core's engine-settings proxy). It hands each request to the
 // engine's router in the same process, below the gate: no credential, no socket,
 // no redirect off the machine, no gostorm_url. It is a value, not a listener, so a
 // network client cannot reach it. Three rules: it overwrites any identity already in
