@@ -1,4 +1,4 @@
-"""Run isolated four-viewer outage pairs or a short capacity matrix. No host media mounts."""
+"""Run isolated outage pairs, mixed workloads or a short capacity matrix. No host media mounts."""
 
 import argparse
 import json
@@ -21,6 +21,7 @@ HOLDERS = {
     "piece_complete", "piece_partial", "piece_free", "readahead", "readahead_pool",
     "readahead_copy", "demand", "pump", "prefetch", "warmup_write",
 }
+MIXED = ("mixed-baseline", "mixed-slow", "mixed-cut")
 MATRIX = {
     f"{n}-{rate}-{layout}": (n, rate, layout)
     for n in (1, 2, 4, 8) for rate in (8, 25, 80) for layout in ("separate", "shared")
@@ -35,7 +36,7 @@ for proc in /proc/[0-9]*; do
 done
 exec 3<>/dev/tcp/127.0.0.1/9080
 printf 'GET /metrics/prometheus HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
-grep -E '^flodni_(cache_buffer_bytes|readahead_cache_bytes|readahead_evictions_total|readahead_discarded_fills_total|fetch_dedup_total|demand_fetch_attempts_total|demand_fetches_in_flight|engine_waiters|engine_waits_total|engine_wait_seconds_total)(\{| )' <&3
+grep -E '^flodni_(cache_buffer_bytes|readahead_cache_bytes|readahead_evictions_total|readahead_discarded_fills_total|fetch_dedup_total|demand_fetch_attempts_total|demand_fetches_in_flight|engine_waiters|engine_waits_total|engine_wait_seconds_total|engine_peer_redials_total)(\{| )' <&3
 """
 
 
@@ -62,6 +63,13 @@ def docker(stage, *args, timeout=20):
         matrix = "CAPACITY_CASE=matrix" in args
         if stage == "read" and matrix and reason == "insufficient matrix overlap":
             raise Failure("read insufficient matrix overlap") from None
+        if stage == "read" and any("CAPACITY_CASE=" + case in args for case in MIXED) and re.fullmatch(
+            r"background scan outside viewer window|viewer D: receipt marker failed|"
+            r"(?:(?:cold|reopen) read|background scan): (?:open failed|fixture changed at open)|"
+            r"(?:(?:cold|reopen) read: read 1|background scan: read [1-8]): "
+            r"(?:read error|short read|wrong bytes)", reason,
+        ):
+            raise Failure("read " + reason) from None
         viewer = "[A-H]" if matrix else "[A-D]"
         ordinal = "[1-9]|[1-8][0-9]|9[0-6]" if matrix else "[1-9][0-9]?|1[0-8][0-9]|19[0-2]"
         if stage == "read" and re.fullmatch(
@@ -72,7 +80,7 @@ def docker(stage, *args, timeout=20):
             r"fixture path unavailable|invalid fixture path|invalid fixture or size|duplicate fixture)|"
             r"viewer [A-C]: insufficient reads during outage|"
             r"viewer D: (?:seek completed before release|seek did not span source hold|"
-            r"source hold timeout|source resume timeout|unexpected resume before release|"
+            r"source hold timeout|source hold check failed|source resume timeout|unexpected resume before release|"
             r"seek marker failed|unexpected (?:source\.held|source\.resumed|viewer\.release|viewer\.seek) before seek)",
             reason,
         ):
@@ -136,6 +144,22 @@ def matrix_stats(text):
     return stats
 
 
+def mixed_redials(text, case, enabled):
+    # One unlabeled, nonnegative int64 from this case's fresh daemon.
+    # A peer accepted back into a torrent is separate from proof of delivery.
+    name = "flodni_engine_peer_redials_total"
+    lines = [line for line in text.splitlines() if line.startswith(name)]
+    require(len(lines) == 1, "Core peer redial counter")
+    match = re.fullmatch(name + r" (0|[1-9][0-9]{0,18})", lines[0])
+    require(match and int(match[1]) < 1 << 63, "Core peer redial counter")
+    count = int(match[1])
+    if not enabled:
+        require(count == 0, "unexpected peer redial")
+    elif case == "mixed-cut":
+        require(count > 0, "missing peer redial")
+    return count
+
+
 def source_bytes(core):
     raw = docker("source bytes", "exec", core, "cat", "/e2e/source.bytes")
     require(re.fullmatch(r"[0-9]{1,19}", raw), "source byte counter")
@@ -152,6 +176,8 @@ def source_rate(before, after, duration):
 def validate(data, case, matrix=None):
     require(isinstance(data, dict) and data.get("case") == case, "reader case")
     result = {"case": case}
+    mixed = case in MIXED
+    interrupted = case in ("outage", "mixed-slow", "mixed-cut")
     if matrix:
         count, rate, layout = matrix
         require(data.keys() == {"case", "layout", "mbps", "viewers"}, "matrix fields")
@@ -163,8 +189,18 @@ def validate(data, case, matrix=None):
         count, reads = 4, 192
         hold = data.get("hold_ms")
         require(type(hold) in (float, int) and math.isfinite(hold)
-                and hold >= (2000 if case == "outage" else 0), "hold evidence")
+                and hold >= (2000 if interrupted else 0), "hold evidence")
         result["hold_ms"] = hold
+        if mixed:
+            require(data.keys() == {"case", "viewers", "hold_ms", "cold_ms", "reopen_ms", "scan_bytes"},
+                    "mixed fields")
+            for field in ("cold_ms", "reopen_ms"):
+                value = data[field]
+                require(type(value) in (float, int) and math.isfinite(value) and value > 0, field)
+                result[field] = value
+            require(type(data["scan_bytes"]) is int and data["scan_bytes"] == 1 << 20,
+                    "incomplete background scan")
+            result["scan_bytes"] = data["scan_bytes"]
     rows = data.get("viewers")
     require(isinstance(rows, list) and len(rows) == count, "viewer count")
     letters = tuple("ABCDEFGH"[:count])
@@ -172,7 +208,7 @@ def validate(data, case, matrix=None):
     for expected, row in zip(letters, rows):
         require(isinstance(row, dict), "viewer row")
         key = row.get("id")
-        require(key in letters and key not in viewers and (not matrix or key == expected),
+        require(key in letters and key not in viewers and (not (matrix or mixed) or key == expected),
                 "viewer identity")
         # Whitelist the output fields. Never replay a raw helper result.
         clean = {"id": key}
@@ -187,14 +223,16 @@ def validate(data, case, matrix=None):
         require(clean["bytes"] == reads * 131072 and clean["mbps"] > 0, "short or stalled reader")
         require(clean["p95_ms"] <= clean["p99_ms"] and clean["during_hold"] <= reads,
                 "reader statistics")
+        if matrix or mixed:
+            require(row.keys() == clean.keys() and clean["stalls"] <= reads, "viewer fields")
+        if mixed and key != "D":
+            require(clean["seek_ms"] == 0, "unexpected seek")
         if matrix:
-            require(row.keys() == clean.keys(), "matrix viewer fields")
-            require(clean["seek_ms"] == clean["during_hold"] == 0 and clean["stalls"] <= reads,
-                    "matrix statistics")
+            require(clean["seek_ms"] == clean["during_hold"] == 0, "matrix statistics")
         elif key == "D":
             require(clean["seek_ms"] > 0 and clean["seek_ms"] >= hold and
                     clean["during_hold"] == 0, "missing or unblocked seek")
-        elif case == "outage":
+        elif interrupted:
             require(clean["during_hold"] >= 2, f"viewer {key} insufficient reads during outage")
         viewers[key] = clean
     result["viewers"] = [viewers[k] for k in letters]
@@ -238,7 +276,7 @@ def alive(core, source):
     require(state.split() == ["true", "true"], "container exited")
 
 
-def run_case(core_image, source_image, case, matrix=None):
+def run_case(core_image, source_image, case, matrix=None, *, redial=False):
     env = ("-e", "CAPACITY_CASE=" + case)
     if matrix:
         count, rate, layout = matrix
@@ -257,11 +295,14 @@ def run_case(core_image, source_image, case, matrix=None):
                "--cpus=3", "--memory=3g", "--device", "/dev/fuse", "--cap-add", "SYS_ADMIN",
                "--security-opt", "apparmor:unconfined", "-v", "/state", core_image)
         docker("source create", *common, "--name", source, "--network-alias", "seeder",
-               "--cpus=2", "--memory=2g", *(env if matrix else ()), source_image,
+               "--cpus=2", "--memory=2g", *(env if matrix or case in MIXED else ()), source_image,
                "-mode", "capacity-source", "-out", "/e2e")
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.json"
-            config.write_text(json.dumps(CONFIG), encoding="utf-8")
+            settings = CONFIG.copy()
+            if case in MIXED and redial:
+                settings["redial_dropped_peer"] = True
+            config.write_text(json.dumps(settings), encoding="utf-8")
             helper = str(Path(tmp) / "capacity")
             docker("config", "cp", str(config), core + ":/config.json")
             docker("copy source", "cp", source + ":/out/seeder", helper)
@@ -286,6 +327,13 @@ def run_case(core_image, source_image, case, matrix=None):
             time.sleep(0.25)  # Allow one final source counter update.
             after = source_bytes(core)
             rate_sample = source_rate(before, after, time.monotonic() - start)
+        if case in MIXED:
+            # The seeder may observe the final upload after the reader exits.
+            docker("served", "exec", core, "sh", "-ec",
+                   'i=0; while [ ! -f /e2e/source.served ] && [ "$i" -lt 20 ]; do '
+                   'sleep 0.1; i=$((i + 1)); done; '
+                   'test "$(cat /e2e/source.served)" = 1 && test "$(wc -c </e2e/source.served)" -eq 1',
+                   timeout=6)
         alive(core, source)
         if not matrix:
             docker("proof", "exec", core, "sh", "-ec",
@@ -297,7 +345,11 @@ def run_case(core_image, source_image, case, matrix=None):
         snapshot = docker("memory", "exec", core, "bash", "-ec", MEMORY)
         result.update(memory(snapshot))
         if matrix:
-            result.update(rate_sample, core=matrix_stats(snapshot))
+            result.update(rate_sample)
+            result["core"] = matrix_stats(snapshot)
+        elif case in MIXED:
+            count = mixed_redials(snapshot, case, redial)
+            result["core"] = dict(matrix_stats(snapshot), peer_redials=count)
         return result
     finally:
         cleanup(label)
@@ -330,6 +382,24 @@ def run_matrix(core, source, selection, repeats):
     emit("complete", cases=len(cases), repeats=repeats)
 
 
+def run_mixed(core, source, repeats, *, redial):
+    profile = "mixed" if redial else "mixed-default"
+    environment(core, source, profile=profile, redial_dropped_peer=redial,
+                target_mbps=25, cases=len(MIXED), repeats=repeats)
+    for repeat in range(1, repeats + 1):
+        outcomes = {}
+        for case in MIXED:
+            try:
+                outcomes[case] = run_case(core, source, case, redial=redial)
+            except Failure as exc:
+                raise Failure(f"{profile} repeat {repeat} {case} {exc}") from None
+            emit("case", profile=profile, repeat=repeat, **outcomes[case])
+        for case in MIXED[1:]:
+            emit("comparison", profile=profile, repeat=repeat, case=case,
+                 viewers=compare(outcomes["mixed-baseline"], outcomes[case]))
+    emit("complete", profile=profile, cases=len(MIXED), repeats=repeats)
+
+
 def run(core, source, pairs):
     environment(core, source, target_mbps=25, pairs=pairs)
     for pair in range(1, pairs + 1):
@@ -352,14 +422,20 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--pairs", type=int, choices=(1, 5), default=5)
     mode.add_argument("--matrix", action="store_true")
+    mode.add_argument("--mixed", action="store_true", help="mixed workload with dropped-peer redial enabled")
+    mode.add_argument("--mixed-default", action="store_true", help="diagnose the same workload with redial off")
     parser.add_argument("--case", choices=("all", *MATRIX))
     parser.add_argument("--repeats", type=int, choices=(1, 5))
     args = parser.parse_args(argv)
-    if not args.matrix and (args.case or args.repeats):
-        parser.error("--case and --repeats require --matrix")
+    if args.case and not args.matrix:
+        parser.error("--case requires --matrix")
+    if args.repeats and not (args.matrix or args.mixed or args.mixed_default):
+        parser.error("--repeats requires --matrix, --mixed or --mixed-default")
     try:
         if args.matrix:
             run_matrix(args.core, args.seeder, args.case or "all", args.repeats or 5)
+        elif args.mixed or args.mixed_default:
+            run_mixed(args.core, args.seeder, args.repeats or 5, redial=args.mixed)
         else:
             run(args.core, args.seeder, args.pairs)
     except Failure as exc:

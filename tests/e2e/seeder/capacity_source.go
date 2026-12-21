@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -39,7 +40,11 @@ func (s capacityStorage) OpenTorrent(info *metainfo.Info, hash metainfo.Hash) (s
 	}
 	piece := t.Piece
 	t.Piece = func(p metainfo.Piece) storage.PieceImpl {
-		return capacityPiece{piece(p), s.gate, int64(p.Index()) == capacitySeek/info.PieceLength}
+		target := int64(p.Index()) == capacitySeek/info.PieceLength
+		if s.gate.mixed != nil {
+			target = p.Offset()+p.Length() > capacitySize-capacityChunk
+		}
+		return capacityPiece{piece(p), s.gate, target, p.Offset()}
 	}
 	return t, nil
 }
@@ -48,18 +53,29 @@ type capacityPiece struct {
 	storage.PieceImpl
 	gate   *capacityGate
 	target bool
+	start  int64
 }
 
 func (p capacityPiece) ReadAt(buf []byte, off int64) (int, error) {
-	if p.gate.armed.Load() {
-		if err := p.gate.wait(p.target); err != nil {
-			return 0, err
+	if !p.gate.armed.Load() {
+		return p.PieceImpl.ReadAt(buf, off)
+	}
+	if err := p.gate.wait(p.target); err != nil {
+		return 0, err
+	}
+	n, err := p.PieceImpl.ReadAt(buf, off)
+	if p.gate.mixed != nil && p.target && n == len(buf) && p.start+off+int64(n) > capacitySize-capacityChunk && (err == nil || errors.Is(err, io.EOF)) {
+		if p.start < capacitySize-capacityChunk {
+			p.gate.mixed.pieces.Or(1)
+		} else {
+			p.gate.mixed.pieces.Or(2)
 		}
 	}
-	return p.PieceImpl.ReadAt(buf, off)
+	return n, err
 }
 
 type capacityGate struct {
+	mixed            *mixedSource
 	ctx              context.Context
 	cancel           context.CancelCauseFunc
 	out              string
@@ -75,6 +91,13 @@ func newCapacityGate(ctx context.Context, out string) *capacityGate {
 // The first request for any block of the seek piece owns the handshake.
 // Once triggered, all new D reads wait for release or fail with the source.
 func (g *capacityGate) wait(target bool) error {
+	if g.mixed != nil && g.mixed.cut {
+		if target && !g.mixed.restored.Load() {
+			g.cancel(errors.New("D target requested before restoration"))
+			return context.Cause(g.ctx)
+		}
+		return context.Cause(g.ctx)
+	}
 	if target && g.triggered.CompareAndSwap(false, true) {
 		if err := g.hold(); err != nil {
 			g.cancel(err)
@@ -171,12 +194,23 @@ func runCapacitySource(out, flodni string, peerPort, trackerPort int) error {
 	g := newCapacityGate(ctx, out)
 	defer g.cancel(nil) // unblock storage before closing the client on every exit
 
+	mode := os.Getenv("CAPACITY_CASE")
+	var d *torrent.Torrent
+	var dSpec *torrent.TorrentSpec
+	if mixedCase(mode) {
+		g.mixed = &mixedSource{cut: mode == "mixed-cut"}
+	}
 	titles := make([]*metainfo.MetaInfo, files)
 	for i := range titles {
 		letter := string(rune('A' + i))
 		path := filepath.Join(dataDir, capacityRelease(letter)+".mkv")
 		if err := writeRandom(path, byte(capacitySeed+i), capacitySize, nil); err != nil {
 			return err
+		}
+		if letter == "D" && g.mixed != nil {
+			if err := overlayMixed(path); err != nil {
+				return err
+			}
 		}
 		mi, err := buildMetaInfo(path)
 		if err != nil {
@@ -193,6 +227,9 @@ func runCapacitySource(out, flodni string, peerPort, trackerPort int) error {
 		tt, _, err := cl.AddTorrentSpec(spec)
 		if err != nil {
 			return err
+		}
+		if letter == "D" && g.mixed != nil {
+			d, dSpec = tt, spec
 		}
 		select {
 		case <-tt.GotInfo():
@@ -217,7 +254,11 @@ func runCapacitySource(out, flodni string, peerPort, trackerPort int) error {
 			return err
 		}
 	}
-	err = serveCapacitySource(g.ctx, out, matrix, cl.ConnStats)
+	if g.mixed != nil {
+		err = g.serveMixed(cl, d, dSpec)
+	} else {
+		err = serveCapacitySource(g.ctx, out, matrix, cl.ConnStats)
+	}
 	if errors.Is(err, context.Canceled) && sig.Err() != nil {
 		return nil
 	}

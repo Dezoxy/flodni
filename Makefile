@@ -26,7 +26,7 @@ PORT      ?= 8080
 
 STRUCTURIZR := docker run --rm -v "$(CURDIR)/$(ARCH_DIR):/w:ro"
 
-.PHONY: help go-check errcheck go-test e2e e2e-capacity e2e-matrix validate inspect check docs test view export mermaid-views mermaid-render mermaid pdf clean
+.PHONY: help go-check errcheck go-test e2e e2e-capacity e2e-matrix e2e-mixed validate inspect check docs test view export mermaid-views mermaid-render mermaid pdf clean
 .DEFAULT_GOAL := help
 
 ## help            list the targets
@@ -69,13 +69,15 @@ e2e:
 
 ## e2e-capacity    four synthetic viewers on FUSE, five baseline/outage pairs (PAIRS=1 for smoke)
 ## e2e-matrix      short viewer matrix (MATRIX_CASE=4-25-shared REPEATS=1 for smoke)
+## e2e-mixed       four viewers with scan, resume, tail seek and source interruptions (REPEATS=1 for smoke)
 PAIRS ?= 5
 MATRIX_CASE ?= all
 REPEATS ?= 5
 e2e-capacity: capacity_args = --pairs "$(PAIRS)"
 e2e-matrix: capacity_args = --matrix --case "$(MATRIX_CASE)" --repeats "$(REPEATS)"
-e2e-capacity e2e-matrix: SHELL := /bin/bash
-e2e-capacity e2e-matrix:
+e2e-mixed: capacity_args = --mixed --repeats "$(REPEATS)"
+e2e-capacity e2e-matrix e2e-mixed: SHELL := /bin/bash
+e2e-capacity e2e-matrix e2e-mixed:
 	@set -eo pipefail; \
 	context=$$(mktemp "$${TMPDIR:-/tmp}/flodni-capacity.XXXXXXXX"); \
 	trap 'rm -f -- "$$context"' EXIT; \

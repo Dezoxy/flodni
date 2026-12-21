@@ -38,17 +38,22 @@ func TestCapacityHoldProof(t *testing.T) {
 	hold := capacitySpan{now, now.Add(2 * time.Second)}
 	seek := capacitySpan{now.Add(-time.Millisecond), hold.end.Add(time.Millisecond)}
 	valid := [4]capacityViewer{{DuringHold: 3}, {DuringHold: 2}, {DuringHold: 9}, {}}
-	if err := checkCapacityHold("outage", hold, seek, valid[:]); err != nil {
-		t.Fatal(err)
-	}
-	for i := range 3 {
-		short := valid
-		short[i].DuringHold = 1
-		if checkCapacityHold("outage", hold, seek, short[:]) == nil {
-			t.Fatalf("missed insufficient progress for viewer %d", i)
+	for _, mode := range []string{"outage", "mixed-slow", "mixed-cut"} {
+		if err := checkCapacityHold(mode, hold, seek, valid[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkCapacityHold(mode, capacitySpan{now, hold.end.Add(-1)}, seek, valid[:]); err == nil {
+			t.Errorf("%s accepted a short interruption", mode)
+		}
+		for i := range 3 {
+			short := valid
+			short[i].DuringHold = 1
+			if checkCapacityHold(mode, hold, seek, short[:]) == nil {
+				t.Errorf("%s missed insufficient progress for viewer %d", mode, i)
+			}
 		}
 	}
-	for _, mode := range []string{"baseline", "outage"} {
+	for _, mode := range []string{"baseline", "outage", "mixed-baseline", "mixed-slow", "mixed-cut"} {
 		for _, bad := range []capacitySpan{{seek.start, now}, {seek.start, now.Add(time.Second)}, {now.Add(time.Second), seek.end}} {
 			if checkCapacityHold(mode, hold, bad, valid[:]) == nil {
 				t.Fatalf("%s accepted a cached, early or late seek", mode)
@@ -137,7 +142,7 @@ func TestCapacityRejectsEarlySourceHold(t *testing.T) {
 // Drive both sides of the actual file handshake with a virtual clock. The
 // source sends nothing until it sees the reader's release in either case.
 func TestCapacityHoldHandshake(t *testing.T) {
-	for _, mode := range []string{"baseline", "outage"} {
+	for _, mode := range []string{"baseline", "outage", "mixed-baseline", "mixed-slow", "mixed-cut"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				dir := t.TempDir()
@@ -160,7 +165,7 @@ func TestCapacityHoldHandshake(t *testing.T) {
 					t.Fatal(err)
 				}
 				var want time.Duration
-				if mode == "outage" {
+				if mode == "outage" || mode == "mixed-slow" || mode == "mixed-cut" {
 					want = 2 * time.Second
 				}
 				if got := hold.end.Sub(hold.start); got != want {
