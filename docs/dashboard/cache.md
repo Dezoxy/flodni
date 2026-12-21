@@ -27,6 +27,12 @@ older Core can still supply RAM statistics without the disk section.
 Expand **Cache diagnostics** for available delivery measurements, disk
 activity and volume guard details. The section stays open across polls.
 
+![Expanded Cache diagnostics showing torrent delivery, warmup, evictions and the volume guard](../screenshots/dashboard-cache.png)
+
+*Synthetic data. Core serves 24 Mbps from RAM and warm disk together
+while the engine fetch rate is zero. The disk cache tracks 172 GiB
+on a filesystem with 120 GiB available.*
+
 ## Torrent delivery
 
 **FUSE total** counts successful torrent file reads since Core started,

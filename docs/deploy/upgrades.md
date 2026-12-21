@@ -2,13 +2,13 @@
 
 [Documentation](../README.md)
 
-The first planned tag under the new name was `core-v2026.12.29`.
-The Dashboard measurement changes target `core-v2026.12.30` and image
-`ghcr.io/dezoxy/flodni-core:core-v2026.12.30`. Wait for the
-[release](https://github.com/Dezoxy/flodni/releases) and its verified
-image before changing a deployment. Upgrade Bridge and Dashboard
-independently. See the
-[planned pairing](../dashboard/install.md#planned-release-pairing).
+The first release under the new name was `core-v2026.12.29`.
+The example below uses `ghcr.io/dezoxy/flodni-core:core-v2026.12.30`,
+which added Dashboard measurements. For a different
+[release](https://github.com/Dezoxy/flodni/releases), substitute its tag,
+digest, commit and expected startup version. Verify the image before
+changing a deployment. Upgrade Bridge and Dashboard independently.
+See the [release pairing](../dashboard/install.md#release-pairing).
 
 1. Record your current image repository, tag and digest. Keep that image
    available locally along with the working deployment configuration

@@ -311,15 +311,16 @@ are in engineering days. See the
     aggregate Core request with a mounted file held open. Sustained
     playback impact remains unmeasured.
     [Release gates](dashboard/releasing.md) are implemented. The
-    [version pairing](dashboard/install.md#planned-release-pairing)
-    remains planned until publication.
+    [redesigned viewer](dashboard/install.md#release-pairing) shipped in
+    `dashboard-v2026.12.4`. Dashboard source `2026.12.5` adds a
+    [pump marker](dashboard/playback.md) when Core supplies the cursor.
 
 ## Dashboard measurements
 
-These changes target the Core and Dashboard versions in the
-[planned pairing](dashboard/install.md#planned-release-pairing). The
-status labels describe source code and test fixtures. Publication,
-deployment and live playback verification are separate steps.
+The [measurement releases](dashboard/install.md#release-pairing) were
+`core-v2026.12.30` and `dashboard-v2026.12.2`. The status labels below
+describe source code and test fixtures. Deployment and live playback
+verification remain separate steps.
 
 1. **Torrent counters.** [IMPLEMENTED] Core counts useful payload received
    before piece verification across torrents.

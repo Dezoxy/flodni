@@ -17,7 +17,7 @@ The [Dockerfile](../../dashboard/Dockerfile) cross-compiles a static Linux
 binary from the [Dashboard module](../../dashboard/go.mod). The runtime
 contains the binary, CA bundle, GPLv3 text and Go license. It runs as UID
 and GID 65534. Mount credentials only at runtime. Follow the
-[private listener guide](../../dashboard/README.md#private-listener-and-login).
+[private listener guide](install.md#private-listener-and-login).
 
 The workflow checks Dashboard changes on pull requests and pushes to
 `main`, and repeats the checks on release tags. Native AMD64 and ARM64

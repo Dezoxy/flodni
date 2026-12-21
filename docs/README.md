@@ -67,19 +67,20 @@ has stopped working.
 
 ## Use Dashboard
 
-[Dashboard](../dashboard/README.md) reads Core and Bridge data. Follow the
-[private installation guide](dashboard/install.md) for source access,
-planned release pairing and rollback.
+[Flodni Dashboard](../dashboard/README.md) reads Core and Bridge
+independently. Follow the [private installation guide](dashboard/install.md)
+or [troubleshoot a failed check](dashboard/troubleshooting.md).
 
 | Area | Pages |
 |---|---|
+| Configure access | [Listener and login](dashboard/install.md#private-listener-and-login), [optional sources](dashboard/install.md#optional-sources), [HTTP contract](dashboard/contracts.md#http-contract) |
 | Navigate | [Interface and service health](dashboard/interface.md), [overview](dashboard/overview.md) |
 | Inspect playback | [Playback](dashboard/playback.md), [session delivery and stalls](dashboard/activity.md), [live network](dashboard/live-network.md) |
 | Inspect storage | [Cache](dashboard/cache.md), [movies and TV](dashboard/movies-tv.md), [Usenet](dashboard/usenet.md) |
 | Follow imports | [Imports](dashboard/imports.md), [trends](dashboard/trends.md) |
 | Understand the data | [Contracts](dashboard/contracts.md), [Core summary](dashboard/core.md), [optional fields](dashboard/projection.md) |
 | Read API details | [Playback](dashboard/playback-api.md), [traffic](dashboard/traffic.md), [library](dashboard/library-api.md), [storage and Usenet](dashboard/storage-api.md) |
-| Test and release | [Browser tests](dashboard/browser-tests.md), [performance](dashboard/performance.md), [releases](dashboard/releasing.md), [upstream review](dashboard/upstream.md) |
+| Test and release | [Browser tests](dashboard/browser-tests.md), [performance](dashboard/performance.md), [release pairing](dashboard/install.md#release-pairing), [rollback](dashboard/install.md#diagnose-and-roll-back), [releases](dashboard/releasing.md), [upstream review](dashboard/upstream.md) |
 
 ## Develop and plan
 
