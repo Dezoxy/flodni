@@ -31,20 +31,23 @@ media scan can contribute to either count.
 | `session_age_seconds` | Whole seconds since the session opened. |
 | `last_read_offset` | Start of the last recorded data read, null before one completes. |
 | `last_read_end` | Optional exclusive end of the last recorded torrent read, in bytes. Core and Dashboard omit it unless both offsets are available and `0 <= last_read_offset <= last_read_end <= size_bytes`. |
-| `player_offset` | Byte position the read-ahead pump follows, null without a pump. |
+| `player_offset` | Player byte position saved when a primary handle releases the file. Zero before a position is saved, null without a pump. |
+| `pump_offset` | Optional live byte cursor of the torrent read-ahead pump. Core and Dashboard omit it without a pump or outside `0 <= pump_offset <= size_bytes`. Older Core builds omit it. |
 | `ahead_bytes` | Contiguous bytes available from the end of the last read in verified pieces or the RAM cache. |
 | `frontier_offset` | Exclusive file offset reached by consecutive verified pieces alone from that same point. |
 | `peers`, `seeders`, `rate_bps` | Connected peer and seeder counts and useful download bytes per second for the whole torrent. |
 
-For torrents, the two offsets describe one inner read recorded by the
-time-to-first-byte (TTFF) instrumentation. A later repair or timeout can
-discard those bytes before FUSE replies to the reader.
+For torrents, `last_read_offset` and `last_read_end` describe one inner
+read recorded by the time-to-first-byte (TTFF) instrumentation. A later
+repair or timeout can discard those bytes before FUSE replies to the
+reader.
 
 Ahead and frontier reuse the open session calculation, bounded to 1 GiB
 past the read. Piece lookup uses only the live in-memory torrent. A miss
 never loads a stored record or extends the torrent lifetime. Both fields
-are null when unavailable. The player offset measures
-a file position and does not establish a playback timestamp. Swarm fields
+are null when unavailable. The pump cursor can advance past gaps and
+does not measure contiguous coverage. Neither the saved player offset
+nor the pump cursor establishes a playback timestamp. Swarm fields
 use the same sample as the summary and are null without a matching torrent
 or when `swarm.age_seconds` exceeds 45. An unknown seeder count remains null.
 Multiple sessions can share one swarm, so summing row rates can overcount.

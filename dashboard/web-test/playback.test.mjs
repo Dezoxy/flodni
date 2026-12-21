@@ -8,7 +8,7 @@ const row = {
   source: 'torrent', title: 'Example S01E02', confirmed: true,
   size_bytes: 1000, bytes_served: 2000, first_byte_ms: 0,
   reads: 4, failed_reads: 1, stalls: 2, stalls_after_seek: 1, max_stall_ms: 245,
-  session_age_seconds: 45, ahead_bytes: 100, player_offset: 350,
+  session_age_seconds: 45, ahead_bytes: 100, player_offset: 0, pump_offset: 350,
   frontier_offset: 450, last_read_offset: 300, peers: 8, seeders: null, rate_bps: 125000,
 };
 const core = {
@@ -58,12 +58,30 @@ test('missing, restricted and empty sessions remain distinct', () => {
 test('the byte ruler uses absolute measured offsets only, including zero and EOF', () => {
   assert.deepEqual(positions(row), [30,35,45]);
   assert.deepEqual(positions({ ...row, bytes_served: 0, ahead_bytes: null }), [30,35,45]);
-  assert.deepEqual(positions({ ...row, player_offset: 0, last_read_offset: null, frontier_offset: 1000 }), [null,0,100]);
-  assert.deepEqual(positions({ ...row, player_offset: -1, last_read_offset: 1001, frontier_offset: '1' }), [null,null,null]);
+  assert.deepEqual(positions({ ...row, player_offset: 75, pump_offset: 0, last_read_offset: null, frontier_offset: 1000 }), [null,0,100]);
+  assert.deepEqual(positions({ ...row, pump_offset: -1, last_read_offset: 1001, frontier_offset: '1' }), [null,null,null]);
   assert.deepEqual(positions({ ...row, size_bytes: 0 }), [null,null,null]);
   assert.equal(formatBytes(0), '0 B');
   assert.equal(formatBytes(null), '—');
   assert.equal(formatBytes(1048576), '1.0 MiB');
+});
+
+test('the pump label and dot require a valid live torrent cursor, independent of the saved offset', () => {
+  const display = session => playback({ ...core, sessions: [session] }).rows[0];
+  const saved = { ...row, player_offset: 725 };
+  const old = { ...saved };
+  delete old.pump_offset;
+  for (const session of [old, ...[null, -1, 1001, 3.5, '20'].map(pump_offset => ({ ...saved, pump_offset })),
+    { ...saved, source: 'usenet' }, { ...saved, source: 'unknown' }]) {
+    const item = display(session);
+    assert.equal(formatBytes(item.pump_offset), '—');
+    assert.deepEqual(positions(item), [30, null, 45]);
+  }
+  for (const pump_offset of [0, 350, 1000]) {
+    const item = display({ ...saved, pump_offset });
+    assert.equal(item.pump_offset, pump_offset);
+    assert.deepEqual(positions(item), [30, pump_offset / 10, 45]);
+  }
 });
 
 test('stale or absent swarm clears network metrics independently of session reads', () => {

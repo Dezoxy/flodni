@@ -7,11 +7,11 @@ export const view = {
 const count = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
 const number = n => n === null ? '—' : n.toLocaleString();
 const time = ms => ms === null ? '—' : number(ms) + ' ms';
-const offsets = ['last_read_offset', 'player_offset', 'frontier_offset'];
+const offsets = ['last_read_offset', 'pump_offset', 'frontier_offset'];
 const network = ['peers', 'seeders', 'rate_bps'];
 const measures = [
   'size_bytes', 'bytes_served', 'reads', 'failed_reads', 'stalls', 'stalls_after_seek',
-  'max_stall_ms', 'first_byte_ms', 'ahead_bytes', 'session_age_seconds', ...offsets,
+  'max_stall_ms', 'first_byte_ms', 'ahead_bytes', 'session_age_seconds', 'player_offset', ...offsets,
 ];
 
 const messages = {
@@ -111,6 +111,7 @@ export function playback(core, elapsedMs = 0) {
       row.player_label = session.player_label;
     }
     for (const key of measures) row[key] = count(session[key]);
+    if (source !== 'torrent' || row.size_bytes === null || row.pump_offset > row.size_bytes) row.pump_offset = null;
     for (const key of network) row[key] = fresh && source === 'torrent' ? count(session[key]) : null;
     const end = count(session.last_read_end);
     if (end !== null && row.last_read_offset !== null && row.size_bytes !== null &&
