@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -24,13 +26,141 @@ func TestCapacityChecksEveryByte(t *testing.T) {
 	if err := verifyCapacityRead(data, len(data), nil, expected[0]); err != nil {
 		t.Fatal(err)
 	}
-	if verifyCapacityRead(data, len(data)-1, nil, expected[0]) == nil || verifyCapacityRead(data, len(data), io.EOF, expected[0]) == nil {
-		t.Fatal("accepted a short read or read error")
+	for _, tc := range []struct {
+		n    int
+		err  error
+		want string
+	}{
+		{0, nil, "short read"},
+		{0, io.EOF, "short read"},
+		{0, &os.PathError{Err: io.ErrUnexpectedEOF}, "short read"},
+		{0, &os.PathError{Err: syscall.EIO}, "read error"},
+		{len(data) - 1, nil, "short read"},
+		{len(data) - 1, syscall.EIO, "short read"},
+		{len(data), io.EOF, "short read"},
+		{len(data), syscall.EIO, "unexpected read status"},
+	} {
+		if got := verifyCapacityRead(data, tc.n, tc.err, expected[0]); got == nil || got.Error() != tc.want {
+			t.Errorf("n=%d err=%v returned %v, want %s", tc.n, tc.err, got, tc.want)
+		}
 	}
 	data[len(data)-1] ^= 1
-	if verifyCapacityRead(data, len(data), nil, expected[0]) == nil {
-		t.Fatal("accepted a corrupt final byte")
+	if got := verifyCapacityRead(data, len(data), nil, expected[0]); got == nil || got.Error() != "wrong bytes" {
+		t.Fatalf("corrupt final byte returned %v", got)
 	}
+}
+
+func TestCapacityTruncatedReadAt(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sample")
+	// A corrupt prefix followed by EOF must stop the reader before the
+	// first verified block can be reported to the other viewers.
+	if err := writeRandom(path, capacitySeed+1, capacityChunk-1, nil); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Stat("sample")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := capacityReader{
+		name: "sample", info: info,
+		expected: capacityDigests(0, 0, 1, false), reads: make([]capacitySpan, 1),
+	}
+	phases := newCapacityPhases("matrix", 1)
+	close(phases.start)
+	close(phases.proceed)
+	if got := r.read(t.Context(), root, dir, phases); got == nil || got.Error() != "read 1: short read" {
+		t.Fatalf("truncated ReadAt returned %v", got)
+	}
+	if len(phases.prefixDone) != 0 {
+		t.Fatal("short read signaled verified progress")
+	}
+}
+
+func TestCapacityOverloadConcurrentFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		steady bool
+		late   error
+		want   string
+	}{
+		{"first read", false, errors.New("read 1: wrong bytes"), "viewer V02: read 1: wrong bytes"},
+		{"steady", true, errors.New("read 2: short read"), "viewer V02: read 2: short read"},
+		{"close", false, errors.New("close failed"), "viewer V02: close failed"},
+		{"peer canceled", false, context.Canceled, "viewer V01: read 1: read error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				parent, stop := context.WithTimeout(t.Context(), 5*time.Second)
+				defer stop()
+				ctx, cancel := context.WithCancelCause(parent)
+				defer cancel(nil)
+				p := newCapacityPhases("matrix", 16)
+				done := make(chan error, 16)
+				inFlight := make(chan struct{})
+				for id := range 16 {
+					go func() {
+						call := 1
+						if tc.steady || id > 1 {
+							if err := p.waitForPeers(ctx); err != nil {
+								done <- err
+								return
+							}
+							call++
+						}
+						switch id {
+						case 0:
+							<-inFlight
+							err := verifyCapacityRead([]byte{0}, 0, syscall.EIO, [32]byte{})
+							done <- fmt.Errorf("viewer V01: read %d: %w", call, err)
+						case 1:
+							// The outstanding call returns only after peer cancellation.
+							close(inFlight)
+							<-ctx.Done()
+							time.Sleep(time.Second)
+							done <- fmt.Errorf("viewer V02: %w", tc.late)
+						default:
+							<-ctx.Done()
+							done <- ctx.Err()
+						}
+					}()
+				}
+				start := time.Now()
+				err := waitOverload(parent, cancel, p, done, 16)
+				if err == nil || err.Error() != tc.want || time.Since(start) != time.Second || len(done) != 0 {
+					t.Fatalf("got %v after %v with %d pending completions", err, time.Since(start), len(done))
+				}
+			})
+		})
+	}
+}
+
+func TestCapacityOverloadCleanupTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+		defer stop()
+		_, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		p := newCapacityPhases("matrix", 16)
+		done := make(chan error, 16)
+		done <- verifyCapacityRead([]byte{0}, 0, syscall.EIO, [32]byte{})
+		for range 14 {
+			done <- context.Canceled
+		}
+		// The last viewer never finishes closing. Only the time remaining
+		// on the original deadline is available for cleanup.
+		time.Sleep(4 * time.Second)
+		start := time.Now()
+		err := waitOverload(ctx, cancel, p, done, 16)
+		if err == nil || err.Error() != "capacity reader timeout" || time.Since(start) != time.Second {
+			t.Fatalf("incomplete cleanup returned %v after %v", err, time.Since(start))
+		}
+	})
 }
 
 func TestCapacityHoldProof(t *testing.T) {
@@ -76,8 +206,8 @@ func TestCapacityTiming(t *testing.T) {
 	reads[capacityPrefix].end = at(capacityPrefix*1000 + 800)
 	reads[3].end = at(3600) // Exactly 500ms is not a stall.
 	reads[4].end = at(4601)
-	reader := capacityReader{open: open, reads: reads, seek: true}
-	m := reader.measure(3, capacitySpan{at(1101), at(4500)})
+	reader := capacityReader{label: "D", open: open, reads: reads, seek: true}
+	m := reader.measure(capacitySpan{at(1101), at(4500)})
 	if m.FirstMS != 600 || m.SeekMS != 700 || m.P95MS != 1 || m.P99MS != 500 || m.Stalls != 3 || m.MaxGapMS != 1699 || m.DuringHold != 2 || m.Bytes != capacityReads*capacityChunk {
 		t.Fatalf("wrong latency or fully contained progress: %+v", m)
 	}
@@ -86,7 +216,7 @@ func TestCapacityTiming(t *testing.T) {
 	}
 	reader.seek = false
 	reader.reads = reads[:matrixReads]
-	if steady := reader.measure(3, capacitySpan{}); steady.SeekMS != 0 || steady.P99MS != 700 || steady.DuringHold != 0 {
+	if steady := reader.measure(capacitySpan{}); steady.SeekMS != 0 || steady.P99MS != 700 || steady.DuringHold != 0 {
 		t.Fatalf("matrix viewer D excluded an ordinary read: %+v", steady)
 	}
 }
@@ -113,15 +243,15 @@ func TestCapacityRejectsUnsafeFixtures(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, bad := range []string{"a", dir + "/../a", dir + "-other/a", filepath.Join(dir, "link")} {
-		if _, err := capacityPath(root, bad, nil); err == nil {
+		if _, err := capacityPath(root, bad, capacitySize, nil); err == nil {
 			t.Fatalf("accepted unsafe path %q", bad)
 		}
 	}
-	info, err := capacityPath(root, file, nil)
+	info, err := capacityPath(root, file, capacitySize, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := capacityPath(root, file, []os.FileInfo{info}); err == nil {
+	if _, err := capacityPath(root, file, capacitySize, []os.FileInfo{info}); err == nil {
 		t.Fatal("accepted a duplicate file")
 	}
 }

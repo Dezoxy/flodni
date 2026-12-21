@@ -21,7 +21,7 @@ func setMatrix(t *testing.T, viewers, layout, mbps string) {
 }
 
 func TestMatrixConfig(t *testing.T) {
-	for _, viewers := range []int{1, 2, 4, 8} {
+	for _, viewers := range []int{1, 2, 4, 8, 16, 32} {
 		for _, layout := range []string{"shared", "separate"} {
 			for _, mbps := range []int{8, 25, 80} {
 				setMatrix(t, strconv.Itoa(viewers), layout, strconv.Itoa(mbps))
@@ -37,7 +37,7 @@ func TestMatrixConfig(t *testing.T) {
 		}
 	}
 	for key, bad := range map[string][]string{
-		"CAPACITY_VIEWERS": {"", "0", "3", "16", "04", "+2", "8 "},
+		"CAPACITY_VIEWERS": {"", "0", "3", "9", "15", "17", "31", "33", "64", "04", "+2", "8 ", "016", "+32"},
 		"CAPACITY_LAYOUT":  {"", "Shared", " separate", "other"},
 		"CAPACITY_MBPS":    {"", "0", "24", "81", "08", "+25", "80\n"},
 	} {
@@ -51,18 +51,44 @@ func TestMatrixConfig(t *testing.T) {
 	}
 }
 
+func TestMatrixLabelsAndSizes(t *testing.T) {
+	for _, tc := range []struct {
+		viewers     int
+		first, last string
+		size        int64
+	}{
+		{1, "A", "A", 256<<20 + 12345},
+		{8, "A", "H", 256<<20 + 12345},
+		{16, "V01", "V16", 32<<20 + 12345},
+		{32, "V01", "V32", 32<<20 + 12345},
+	} {
+		if matrixLabel(0, tc.viewers) != tc.first || matrixLabel(tc.viewers-1, tc.viewers) != tc.last || matrixFileSize(tc.viewers) != tc.size {
+			t.Errorf("unexpected labels or fixture size for %d viewers", tc.viewers)
+		}
+	}
+}
+
 // Only materialize the prefix that the readers can reach. The rest of the
 // fixture is sparse, with the same stat size as a real source.
 func matrixFixture(t *testing.T, dir string, id int, size int64) string {
 	t.Helper()
+	return matrixViewerFixture(t, dir, id, 8, size)
+}
+
+func matrixViewerFixture(t *testing.T, dir string, id, viewers int, size int64) string {
+	t.Helper()
+	marker, length := fmt.Sprintf("%c.path", 'a'+id), int64(capacitySize)
+	if viewers > 8 {
+		marker, length = fmt.Sprintf("v%02d.path", id+1), 32<<20+12345
+	}
 	path := filepath.Join(dir, fmt.Sprintf("fixture-%d", id))
 	if err := writeRandom(path, byte(capacitySeed+id), size, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Truncate(path, capacitySize); err != nil {
+	if err := os.Truncate(path, length); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeAtomic(filepath.Join(dir, fmt.Sprintf("%c.path", 'a'+id)), path); err != nil {
+	if err := writeAtomic(filepath.Join(dir, marker), path); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -77,15 +103,21 @@ func TestMatrixReads(t *testing.T) {
 		{1, "separate", 8},
 		{4, "separate", 25},
 		{8, "shared", 80},
+		{16, "separate", 25},
+		{32, "shared", 80},
 	} {
 		t.Run(fmt.Sprintf("%d-%s-%d", tc.viewers, tc.layout, tc.mbps), func(t *testing.T) {
 			setMatrix(t, strconv.Itoa(tc.viewers), tc.layout, strconv.Itoa(tc.mbps))
 			dir := t.TempDir()
 			if tc.layout == "shared" {
-				matrixFixture(t, dir, 0, 26<<20)
+				stagger := int64(2 << 20)
+				if tc.viewers > 8 {
+					stagger = 512 << 10
+				}
+				matrixViewerFixture(t, dir, 0, tc.viewers, int64(tc.viewers-1)*stagger+(12<<20))
 			} else {
 				for id := range tc.viewers {
-					matrixFixture(t, dir, id, 12<<20)
+					matrixViewerFixture(t, dir, id, tc.viewers, 12<<20)
 				}
 			}
 			if err := writeAtomic(filepath.Join(dir, "source.ready"), "1"); err != nil {
@@ -115,7 +147,11 @@ func TestMatrixReads(t *testing.T) {
 					t.Fatalf("unexpected report %s", data)
 				}
 				for id, row := range report.Viewers {
-					if row.ID != string(rune('A'+id)) || row.Bytes != 12<<20 || row.SeekMS != 0 || row.DuringHold != 0 || row.MaxGapMS != milliseconds(interval) || row.P99MS != 0 {
+					want := string(rune('A' + id))
+					if tc.viewers > 8 {
+						want = fmt.Sprintf("V%02d", id+1)
+					}
+					if row.ID != want || row.Bytes != 12<<20 || row.SeekMS != 0 || row.DuringHold != 0 || row.MaxGapMS != milliseconds(interval) || row.P99MS != 0 {
 						t.Fatalf("viewer %d: %+v", id, row)
 					}
 				}
@@ -147,6 +183,54 @@ func TestMatrixRejectsCorruptSharedTailAndDuplicateSeparateFile(t *testing.T) {
 	setMatrix(t, "2", "separate", "25")
 	if _, err := readCapacity(t.Context(), "matrix", dir, dir); err == nil || err.Error() != "viewer B: duplicate fixture" {
 		t.Fatalf("duplicate fixture returned %v", err)
+	}
+}
+
+func TestMatrixLargeFixtures(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeAtomic(filepath.Join(dir, "source.ready"), "1"); err != nil {
+		t.Fatal(err)
+	}
+	// Only V32 reaches the final chunk of the 27.5 MiB shared window.
+	path := matrixViewerFixture(t, dir, 0, 32, 31*(512<<10)+(12<<20)-capacityChunk)
+	setMatrix(t, "32", "shared", "80")
+	synctest.Test(t, func(t *testing.T) {
+		_, err := readCapacity(t.Context(), "matrix", dir, dir)
+		if err == nil || err.Error() != "viewer V32: read 96: wrong bytes" {
+			t.Fatalf("invalid shared tail returned %v", err)
+		}
+	})
+	setMatrix(t, "16", "separate", "8")
+	if err := writeAtomic(filepath.Join(dir, "v02.path"), path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCapacity(t.Context(), "matrix", dir, dir); err == nil || err.Error() != "viewer V02: duplicate fixture" {
+		t.Fatalf("duplicate fixture returned %v", err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := matrixViewerFixture(t, dir, 1, 16, 0)
+	checkOpen := func(name string) {
+		t.Helper()
+		r := capacityReader{name: filepath.Base(name), info: info}
+		if err := r.read(t.Context(), root, dir, capacityPhases{}); err == nil || err.Error() != "fixture changed at open" {
+			t.Fatalf("changed fixture returned %v", err)
+		}
+	}
+	checkOpen(other)
+	if err := os.Truncate(path, capacitySize); err != nil {
+		t.Fatal(err)
+	}
+	checkOpen(path)
+	if _, err := readCapacity(t.Context(), "matrix", dir, dir); err == nil || err.Error() != "viewer V01: invalid fixture or size" {
+		t.Fatalf("legacy fixture size returned %v", err)
 	}
 }
 
@@ -187,7 +271,7 @@ func TestMatrixFirstReadBarrier(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = root.Close() }()
-	info, err := capacityPath(root, path, nil)
+	info, err := capacityPath(root, path, capacitySize, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +309,7 @@ func TestMatrixFirstReadBarrier(t *testing.T) {
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
-			m := r.measure(0, capacitySpan{})
+			m := r.measure(capacitySpan{})
 			if m.FirstMS != 0 || m.P99MS != 0 || m.MaxGapMS != 1000 || time.Since(start) != time.Second+r.interval {
 				t.Fatalf("barrier changed latency or pacing: %+v", m)
 			}
@@ -263,6 +347,17 @@ func TestMatrixOverlap(t *testing.T) {
 				t.Fatalf("overlap returned %v", err)
 			}
 		})
+	}
+	group := make([]capacityReader, 32)
+	for id := range group {
+		group[id] = reader(0)
+	}
+	if err := checkMatrixOverlap(group); err != nil {
+		t.Fatal(err)
+	}
+	group[31] = reader(10)
+	if err := checkMatrixOverlap(group); err == nil || err.Error() != "insufficient matrix overlap" {
+		t.Fatalf("serial V32 returned %v", err)
 	}
 	// All viewers start together, but only the middle viewer falls behind.
 	// Its second steady read straddles the other viewers' final completion.

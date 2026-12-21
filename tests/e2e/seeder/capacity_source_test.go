@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -137,6 +138,10 @@ func TestCapacitySourceAbort(t *testing.T) {
 }
 
 func TestCapacitySourceConfig(t *testing.T) {
+	t.Setenv("CAPACITY_SOAK", "") // Restore the inherited value at cleanup.
+	if err := os.Unsetenv("CAPACITY_SOAK"); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		mode, viewers, layout string
 		files                 int
@@ -150,24 +155,52 @@ func TestCapacitySourceConfig(t *testing.T) {
 		{"matrix", "4", "separate", 4, true},
 		{"matrix", "8", "separate", 8, true},
 		{"matrix", "8", "shared", 1, true},
+		{"matrix", "16", "separate", 16, true},
+		{"matrix", "16", "shared", 1, true},
+		{"matrix", "32", "separate", 32, true},
+		{"matrix", "32", "shared", 1, true},
 	} {
 		t.Run(tc.mode+tc.viewers+tc.layout, func(t *testing.T) {
 			t.Setenv("CAPACITY_CASE", tc.mode)
-			t.Setenv("CAPACITY_VIEWERS", tc.viewers)
-			t.Setenv("CAPACITY_LAYOUT", tc.layout)
-			t.Setenv("CAPACITY_MBPS", "25")
-			files, matrix, err := capacitySourceConfig()
-			if err != nil || files != tc.files || matrix != tc.matrix {
-				t.Fatalf("got %d files, matrix %t, error %v", files, matrix, err)
+			setMatrix(t, tc.viewers, tc.layout, "25")
+			cfg, err := capacitySourceConfig()
+			if err != nil || cfg.files != tc.files || (cfg.mode == "matrix") != tc.matrix || cfg.lifetime != 3*time.Minute {
+				t.Fatalf("got %+v, error %v", cfg, err)
+			}
+			if tc.matrix && strconv.Itoa(cfg.viewers) != tc.viewers {
+				t.Fatalf("lost viewer count for fixture names and sizes: %+v", cfg)
 			}
 		})
 	}
 	t.Setenv("CAPACITY_CASE", "matrix")
-	t.Setenv("CAPACITY_VIEWERS", "16")
-	t.Setenv("CAPACITY_LAYOUT", "separate")
-	t.Setenv("CAPACITY_MBPS", "25")
-	if _, _, err := capacitySourceConfig(); err == nil {
+	setMatrix(t, "64", "separate", "25")
+	if _, err := capacitySourceConfig(); err == nil {
 		t.Fatal("accepted oversized matrix")
+	}
+}
+
+func TestCapacitySourceSoak(t *testing.T) {
+	for _, tc := range []struct {
+		mode, viewers, layout, mbps, flag string
+		valid                             bool
+	}{
+		{"matrix", "4", "separate", "25", "1", true},
+		{"matrix", "4", "shared", "25", "1", false},
+		{"matrix", "4", "separate", "80", "1", false},
+		{"matrix", "16", "separate", "25", "1", false},
+		{"baseline", "4", "separate", "25", "1", false},
+		{"mixed-cut", "4", "separate", "25", "1", false},
+		{"matrix", "4", "separate", "25", "0", false},
+		{"matrix", "4", "separate", "25", "", false},
+		{"matrix", "4", "separate", "25", "true", false},
+	} {
+		t.Setenv("CAPACITY_CASE", tc.mode)
+		setMatrix(t, tc.viewers, tc.layout, tc.mbps)
+		t.Setenv("CAPACITY_SOAK", tc.flag)
+		cfg, err := capacitySourceConfig()
+		if (err == nil) != tc.valid || tc.valid && cfg.lifetime != 6*time.Hour+30*time.Minute {
+			t.Errorf("%+v returned %+v, %v", tc, cfg, err)
+		}
 	}
 }
 
@@ -202,9 +235,39 @@ func TestCapacitySourcePayload(t *testing.T) {
 		time.Sleep(250 * time.Millisecond)
 		synctest.Wait()
 		check("source.bytes", "4294967752")
+		counter := filepath.Join(out, "source.bytes")
+		before, err := os.Stat(counter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		if after, err := os.Stat(counter); err != nil || !os.SameFile(before, after) {
+			t.Fatal("rewrote unchanged payload")
+		}
 		cancel()
 		if err := <-done; !errors.Is(err, context.Canceled) {
 			t.Fatalf("source cancellation: %v", err)
+		}
+	})
+}
+
+func TestCapacitySourcePayloadRegression(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		out := t.TempDir()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		var counters torrent.ConnStats
+		counters.BytesWrittenData.Add(2)
+		done := make(chan error, 1)
+		go func() { done <- serveCapacitySource(ctx, out, true, counters.Copy) }()
+		synctest.Wait()
+		counters.BytesWrittenData.Add(-1)
+		if err := <-done; err == nil || ctx.Err() != nil {
+			t.Fatalf("expected a counter regression error, got %v", err)
+		}
+		if got, err := os.ReadFile(filepath.Join(out, "source.bytes")); err != nil || string(got) != "2" {
+			t.Fatal("lost the last valid payload")
 		}
 	})
 }
@@ -230,6 +293,7 @@ func TestCapacitySourcePayloadWriteFailure(t *testing.T) {
 				synctest.Wait()
 				if phase == "sample" {
 					failWrite()
+					counters.BytesWrittenData.Add(1)
 				} else if _, err := os.Stat(filepath.Join(out, "source.ready")); !errors.Is(err, os.ErrNotExist) {
 					t.Fatal("announced readiness without a counter")
 				}

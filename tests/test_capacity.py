@@ -36,13 +36,14 @@ def mixed_sample(case):
 
 def matrix_sample(count=4, rate=25, layout="shared"):
     row = sample()["viewers"][0]
+    names = "ABCDEFGH"[:count] if count <= 8 else [f"V{i+1:02d}" for i in range(count)]
     return {
         "case": "matrix", "mbps": rate, "layout": layout,
-        "viewers": [dict(row, id=letter, bytes=96 * 131072) for letter in "ABCDEFGH"[:count]],
+        "viewers": [dict(row, id=letter, bytes=96 * 131072) for letter in names],
     }
 
 
-def matrix_metrics():
+def matrix_metrics(*, idle=False):
     lines = [
         "flodni_readahead_cache_bytes 500", "flodni_fetch_dedup_total 13",
         'flodni_demand_fetch_attempts_total{attempt="initial"} 11',
@@ -53,7 +54,8 @@ def matrix_metrics():
         ("readahead_discarded_fills_total", "source", ("pump", "prefetch", "demand")),
         ("demand_fetches_in_flight", "kind", ("direct", "ahead", "subtitle")),
     ):
-        lines.extend(f'flodni_{name}{{{label}="{v}"}} 1' for v in values)
+        count = 0 if idle and name == "demand_fetches_in_flight" else 1
+        lines.extend(f'flodni_{name}{{{label}="{v}"}} {count}' for v in values)
     for resource in ("data_slot", "wake_lifecycle"):
         lines.append(f'flodni_engine_waiters{{resource="{resource}"}} 0')
         for result in ("acquired", "cancelled", "timeout"):
@@ -184,6 +186,10 @@ class Runner(unittest.TestCase):
         self.configs = []
         self.redials = {}
         self.mixed_case = None
+        self.read_error = None
+        self.oom_flags = {}
+        self.exited = False
+        self.cg_change = None
         self.failure = None
 
     def fake(self, stage, *args, **kwargs):
@@ -192,6 +198,15 @@ class Runner(unittest.TestCase):
             raise cap.Failure(stage)
         if stage == "environment":
             return "aarch64 6 6200000000"
+        if stage in ("core create", "source create"):
+            return ("a" if stage == "core create" else "b") * 64
+        if stage == "OOM check":
+            self.assertEqual(args[:-1], ("container", "inspect", "--format", "{{.State.OOMKilled}}"))
+            self.assertIn(args[-1], ("a" * 64, "b" * 64))
+            answer = self.oom_flags.get(args[-1][0], "false")
+            if answer is None:
+                raise cap.Failure("inspect failed")
+            return answer
         if stage == "config":
             config = json.loads(Path(args[1]).read_text())
             self.configs.append(config)
@@ -199,11 +214,15 @@ class Runner(unittest.TestCase):
             self.assertFalse(config["warm_on_add"] or config["telemetry"])
             self.assertEqual(config["read_ahead_budget_mb"], 64)
         if stage == "alive":
-            return "true\ntrue"
+            return "false\ntrue" if self.exited else "true\ntrue"
         if stage == "ready":
             return "ready"
         if stage == "source bytes":
             return next(self.samples)
+        if stage == "read" and self.read_error:
+            self.exited = self.failure == "exit after read"
+            reason, self.read_error = self.read_error, None
+            raise cap.Failure(reason)
         if stage == "read" and "CAPACITY_CASE=matrix" in args:
             env = dict(item.split("=", 1) for item in args if item.startswith("CAPACITY_"))
             return json.dumps(matrix_sample(int(env["CAPACITY_VIEWERS"]),
@@ -216,8 +235,14 @@ class Runner(unittest.TestCase):
             data = sample(case)
             data["viewers"][0]["secret"] = "private-fixture"
             return json.dumps(data)
+        if stage in ("core cgroup", "source cgroup"):
+            limit = (3 if stage == "core cgroup" else 2) << 30
+            answer = f"current 100\nlimit {limit}\noom 0\noom_kill 0\npeak 120\nswap 10"
+            if self.cg_change and self.cg_change[0] == stage:
+                answer = answer.replace(*self.cg_change[1:])
+            return answer
         if stage == "memory":
-            metrics = matrix_metrics()
+            metrics = matrix_metrics(idle=kwargs.get("idle", False))
             if self.mixed_case:
                 self.assertIn("engine_peer_redials_total", args[-1])
                 fallback = int(self.mixed_case == "mixed-cut" and self.configs[-1].get("redial_dropped_peer", False))
@@ -225,8 +250,10 @@ class Runner(unittest.TestCase):
                 if value is not None:
                     metrics += f"\nflodni_engine_peer_redials_total {value}"
                 self.mixed_case = None
+            retained = {"piece_complete", "piece_partial", "piece_free", "readahead", "readahead_pool"}
             return metrics + "\nVmRSS: 1 kB\nVmHWM: 2 kB\n" + "\n".join(
-                f'flodni_cache_buffer_bytes{{holder="{h}"}} 1' for h in cap.HOLDERS
+                f'flodni_cache_buffer_bytes{{holder="{h}"}} {int(h in retained or not kwargs.get("idle"))}'
+                for h in cap.HOLDERS
             )
         if "ls" in args:
             return "owned"
@@ -239,15 +266,16 @@ class Runner(unittest.TestCase):
         self.assertNotIn("private-fixture", output.getvalue())
         return [json.loads(line) for line in output.getvalue().splitlines()]
 
-    def matrix_run(self, *args, samples=None, expected=0):
+    def matrix_run(self, *args, samples=None, expected=0, mode="--matrix"):
         self.samples = iter(samples or ["10", "2000010"] * 105)
         output, errors = io.StringIO(), io.StringIO()
         with patch.object(cap, "docker", self.fake), patch.object(cap.time, "sleep") as pause, \
                 patch.object(cap.time, "monotonic", side_effect=[0, 1, 3] * 105), \
                 contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
-            code = cap.main(["core:test", "source:test", "--matrix", *args])
+            code = cap.main(["core:test", "source:test", mode, *args])
         self.assertEqual(code, expected, errors.getvalue())
         self.assertNotIn("private-fixture", output.getvalue() + errors.getvalue())
+        self.diagnostic = errors.getvalue()
         if not code:
             pause.assert_called_with(0.25)
         return [json.loads(line) for line in output.getvalue().splitlines()]
@@ -394,6 +422,237 @@ class Runner(unittest.TestCase):
                                         timeout=2, check=False)
                 self.assertEqual(result.returncode == 0, value == "1")
 
+    def soak_run(self, mode="smoke", *, expected=0, mutate=None, delay=0, suspend=0):
+        self.samples = iter(["1234"] * 400)  # Warm cycles need no new payload.
+        output, errors = io.StringIO(), io.StringIO()
+        elapsed = wall = reads = 0
+
+        def sleep(seconds):
+            nonlocal elapsed, wall
+            if seconds == 130:
+                seconds += delay
+                wall += suspend
+            elapsed += seconds
+            wall += seconds
+
+        def fake(stage, *args, **kwargs):
+            nonlocal reads
+            if stage == "read":
+                reads += 1
+                sleep(4)
+            if stage == "services":
+                answer = "\n".join(c * 64 + " true 2026-01-01T00:00:00Z 0 false" for c in "ab")
+            elif stage in ("idle", "source memory"):
+                gib = 3 if stage == "idle" else 2
+                answer = f"current 100\nlimit {gib << 30}\noom 0\noom_kill 0"
+                if stage == "idle":
+                    answer += ("\nstart_ticks 123\nreaders 0\nflodni_sessions_open 0\n"
+                               "flodni_playing_pumps 0\ngo_memstats_heap_inuse_bytes 2048\n"
+                               f"go_goroutines {100 + reads}\nprocess_open_fds 80\n")
+                    answer += self.fake("memory", idle=True)
+            else:
+                answer = self.fake(stage, *args, **kwargs)
+            return mutate(stage, answer) if mutate and reads else answer
+
+        with patch.object(cap, "docker", fake), patch.object(cap.time, "sleep", sleep), \
+                patch.object(cap.time, "monotonic", lambda: elapsed), patch.object(cap.time, "time", lambda: wall), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            code = cap.main(["core:test", "source:test", "--soak", mode])
+        self.assertEqual(code, expected, errors.getvalue())
+        self.assertNotIn("a" * 64, output.getvalue() + errors.getvalue())
+        lines = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(lines[-1]["event"] == "complete", expected == 0)
+        return lines
+
+    def test_soak_smoke_reuses_services_and_waits_for_each_idle_sample(self):
+        env, first, last, end = self.soak_run()
+        self.assertEqual(env["profile"], "soak-smoke")
+        self.assertEqual([first["cycle"], last["cycle"], end["cycles"]], [1, 2, 2])
+        self.assertEqual(last["idle_change"]["goroutines"], 1)
+        self.assertEqual(last["idle"]["buffer_bytes"], 5)
+        self.assertEqual(last["idle"]["piece_free_bytes"], 1)
+        self.assertEqual(last["idle"]["source_oom_kill"], 0)
+        self.assertEqual(last["idle"]["source_memory_bytes"], 100)
+        self.assertEqual(last["idle"]["heap_inuse_bytes"], 2048)
+        self.assertEqual(last["sampled_source_bytes"], 0)
+        self.assertGreaterEqual(last["timestamp"] - first["timestamp"], 130)
+        self.assertEqual(len(self.configs), 1)
+        self.assertEqual(sum("--log-driver=none" in cmd for cmd in self.commands), 2)
+        self.assertEqual(sum("CAPACITY_SOAK=1" in cmd for cmd in self.commands), 1)
+        for cmd in (c for c in self.commands if "CAPACITY_CASE=matrix" in c):
+            self.assertIn("CAPACITY_VIEWERS=4", cmd)
+            self.assertIn("CAPACITY_LAYOUT=separate", cmd)
+            self.assertIn("CAPACITY_MBPS=25", cmd)
+            self.assertEqual("CAPACITY_SOAK=1" in cmd, cmd[0] == "create")
+
+    def test_soak_six_hours_requires_repeated_batches(self):
+        lines = self.soak_run("6h")
+        self.assertEqual(lines[-1]["profile"], "soak-6h")
+        self.assertEqual(lines[-1]["cycles"], 161)
+        self.assertGreaterEqual(lines[-1]["elapsed_seconds"], 6 * 3600)
+        self.assertLess(lines[-2]["elapsed_seconds"] - 134.25, 6 * 3600)
+        for args in ({"delay": 60}, {"delay": -1}, {"suspend": 1000}):
+            self.soak_run("6h", expected=1, **args)
+
+    def test_soak_fails_closed_on_missing_evidence_restart_or_unsettled_work(self):
+        for target, old, new in (
+            ("services", "true", "false"), ("services", "2026", "2027"),
+            ("services", "0 false", "1 false"), ("idle", "ticks 123", "ticks 124"),
+            ("idle", "readers 0", "readers 1"), ("idle", "sessions_open 0", "sessions_open 1"),
+            ("idle", "playing_pumps 0", "playing_pumps 1"),
+            ("idle", 'kind="ahead"} 0', 'kind="ahead"} 1'),
+            ("idle", 'resource="data_slot"} 0', 'resource="data_slot"} 1'),
+            ("idle", "process_open_fds 80", ""), ("idle", "oom 0", "oom 1"),
+            ("source memory", "oom_kill 0", ""), ("source memory", "oom_kill 0", "oom_kill 1"),
+            ("source memory", "current 100", "current 100\ncurrent 200"),
+            ("source memory", "limit 2147483648", "limit max"),
+        ):
+            with self.subTest(field=old, replacement=new):
+                def replace(stage, s, target=target, old=old, new=new):
+                    return s.replace(old, new) if stage == target else s
+
+                self.soak_run(expected=1, mutate=replace)
+
+    def test_soak_rejects_each_active_loan_while_allowing_retained_buffers(self):
+        for holder in ("demand", "pump", "prefetch", "readahead_copy", "warmup_write"):
+            with self.subTest(holder=holder):
+                def outstanding(stage, text, holder=holder):
+                    key = f'flodni_cache_buffer_bytes{{holder="{holder}"}} '
+                    return text.replace(key + "0", key + "1") if stage == "idle" else text
+
+                self.soak_run(expected=1, mutate=outstanding)
+
+    @unittest.skipUnless(hasattr(cap.signal, "SIGHUP"), "no SIGHUP")
+    def test_soak_handles_hangup_then_restores_previous_handler(self):
+        with patch.object(cap.signal, "signal") as install:
+            self.soak_run()
+            self.assertEqual(install.call_args_list[0].args, (cap.signal.SIGHUP, cap.signal.default_int_handler))
+            install.assert_called_with(cap.signal.SIGHUP, install.return_value)
+
+    def test_soak_interruption_and_cleanup_failure_prevent_completion(self):
+        def interrupt(stage, answer):
+            if stage == "idle":
+                raise KeyboardInterrupt
+            return answer
+
+        self.soak_run(expected=1, mutate=interrupt)
+        for kind in ("container", "volume", "network"):
+            self.assertTrue(any(c[:2] == (kind, "rm") for c in self.commands))
+        self.failure = "cleanup volume"
+        self.soak_run(expected=1)
+
+    def test_overload_is_explicit_and_runs_the_requested_profiles(self):
+        events = self.matrix_run(mode="--overload")
+        self.assertEqual(len(events), 62)
+        self.assertEqual(events[0]["profile"], "overload")
+        self.assertFalse(any("--log-driver=none" in cmd for cmd in self.commands))
+        self.assertEqual(events[-1], {"event": "complete", "profile": "overload", "cases": 12, "repeats": 5})
+        self.assertEqual({(e["viewer_count"], e["mbps"], e["layout"], e["repeat"])
+                          for e in events[1:-1]}, {
+            (n, rate, layout, repeat) for n in (16, 32) for rate in (8, 25, 80)
+            for layout in ("shared", "separate") for repeat in range(1, 6)
+        })
+        _, row, _ = self.matrix_run("--case", "32-80-shared", "--repeats", "1", mode="--overload")
+        self.assertEqual([r["id"] for r in row["viewers"]], [f"V{i:02d}" for i in range(1, 33)])
+        self.assertEqual(row["sampled_source_mbps"], 8)
+        self.assertEqual(row["cgroups"]["core"]["peak_bytes"], 120)
+        self.assertEqual(row["cgroups"]["source"]["swap_bytes"], 10)
+        for mode, name in (("--matrix", "16-25-separate"), ("--overload", "8-25-shared")):
+            with self.assertRaises(SystemExit):
+                self.matrix_run("--case", name, mode=mode)
+        for bad in ("A", "V17", "V00", "V1", "V02"):
+            data = matrix_sample(16)
+            data["viewers"][0]["id"] = bad
+            with self.assertRaises(cap.Failure):
+                cap.validate(data, "matrix", (16, 25, "shared"))
+
+    def test_overload_continues_after_read_error_but_cannot_complete(self):
+        self.read_error = "read viewer V03: read 84: read error"
+        lines = self.matrix_run("--repeats", "1", mode="--overload", expected=1, samples=["10"] * 24)
+        self.assertEqual(len(lines), 13)
+        self.assertEqual([row["event"] for row in lines], ["environment", "failed"] + ["case"] * 11)
+        failed = lines[1]
+        self.assertEqual(failed["error"], "read viewer V03: read 84: read error")
+        self.assertEqual(failed["layout"], "separate")
+        self.assertEqual(failed["core"]["demand_retries"], 2)
+        self.assertEqual(failed["cgroups"]["core"]["swap_bytes"], 10)
+        self.assertEqual(failed["cgroups"]["source"]["oom_kill"], 0)
+        self.assertIn("1 failed", self.diagnostic)
+        self.assertEqual(sum(cmd[:2] == ("network", "rm") for cmd in self.commands), 12)
+
+    def test_overload_stops_on_bad_bytes_infrastructure_or_memory_pressure_failure(self):
+        for reason in ("read viewer V03: read 84: wrong bytes", "read timed out", "read exited 1",
+                       "read viewer V03: close failed",
+                       "read viewer V03: read 84: short read", "read viewer V03: read 84: unexpected read status"):
+            self.read_error = reason
+            lines = self.matrix_run("--repeats", "1", mode="--overload", expected=1)
+            self.assertEqual([row["event"] for row in lines], ["environment", "failed"])
+            self.assertEqual(lines[-1]["error"], reason)
+        for service in ("core cgroup", "source cgroup"):
+            for old, new in (("oom 0", "oom 1"), ("oom_kill 0", "oom_kill 1")):
+                for reason in (None, "read viewer V03: read 84: read error"):
+                    self.read_error = reason
+                    self.cg_change = (service, old, new)
+                    lines = self.matrix_run("--repeats", "1", mode="--overload", expected=1)
+                    self.assertEqual([row["event"] for row in lines], ["environment", "failed"])
+                    self.assertEqual(lines[-1]["cgroups"][service.split()[0]][old.split()[0]], 1)
+            for missing in ("current 100", "peak 120", "swap 10", "oom_kill 0"):
+                self.cg_change = (service, missing, "")
+                lines = self.matrix_run("--repeats", "1", mode="--overload", expected=1)
+                self.assertEqual(len(self.configs), sum(c[:2] == ("network", "rm") for c in self.commands))
+                self.assertNotEqual(lines[-1]["event"], "complete")
+
+    def test_overload_confirms_oom_before_cleanup_on_startup_or_sampling_failure(self):
+        for stage, flags, role in (
+            ("exit after read", {"a": "true"}, "core"),
+            ("ready", {"b": "true"}, "source"),
+            ("memory", {"a": "true"}, "core"),
+            ("source cgroup", {"a": None, "b": "true"}, "source"),
+            ("core cgroup", {"a": "true", "b": "true"}, "core and source"),
+        ):
+            with self.subTest(stage=stage):
+                self.commands.clear()
+                self.failure, self.oom_flags, self.exited = stage, flags, False
+                self.read_error = "read viewer V06: read 75: read error" if stage == "exit after read" else None
+                lines = self.matrix_run("--repeats", "1", mode="--overload", expected=1)
+                self.assertEqual([row["event"] for row in lines], ["environment"])
+                self.assertIn(f"OOM killed {role}", self.diagnostic)
+                if stage == "exit after read":
+                    self.assertIn("read viewer V06: read 75: read error, container exited", self.diagnostic)
+                checks = [i for i, cmd in enumerate(self.commands) if cmd[:2] == ("container", "inspect")]
+                self.assertEqual(len(checks), 2)
+                self.assertLess(checks[-1], next(i for i, cmd in enumerate(self.commands) if "rm" in cmd))
+
+    def test_overload_inconclusive_inspect_preserves_failure_and_cleanup_is_mandatory(self):
+        for flag in ("false", None, "true\nprivate-fixture"):
+            self.oom_flags = {"a": flag}
+            self.failure = "memory"
+            self.read_error = "read viewer V06: read 75: short read"
+            self.matrix_run("--repeats", "1", mode="--overload", expected=1)
+            self.assertTrue(self.diagnostic.endswith("read viewer V06: read 75: short read, memory\n"))
+        self.failure = "cleanup container"
+        self.read_error = "read viewer V06: read 75: read error"
+        lines = self.matrix_run("--repeats", "1", mode="--overload", expected=1)
+        self.assertIn("cleanup failed for container", self.diagnostic)
+        self.assertEqual([row["event"] for row in lines], ["environment"])
+
+    def test_close_failure_is_scoped_to_overload_viewers(self):
+        for viewer, known in (("V16", True), ("V17", False), ("A", False)):
+            reason = f"viewer {viewer}: close failed"
+            error = subprocess.CalledProcessError(1, "private-fixture", stderr=f"FAIL: {reason}")
+            with patch.object(cap.subprocess, "run", side_effect=error), self.assertRaises(cap.Failure) as raised:
+                cap.docker("read", "exec", "-e", "CAPACITY_CASE=matrix", "-e", "CAPACITY_VIEWERS=16")
+            self.assertEqual(str(raised.exception), "read " + reason if known else "read exited 1")
+
+    def test_overload_error_ids_are_bounded(self):
+        for count, name, known in ((32, "V32", True), (16, "V16", True), (16, "V17", False),
+                                   (32, "V33", False), (8, "V01", False), (16, "A", False)):
+            reason = f"viewer {name}: read 96: wrong bytes"
+            error = subprocess.CalledProcessError(1, "private-fixture", stderr=f"FAIL: {reason}")
+            with patch.object(cap.subprocess, "run", side_effect=error), self.assertRaises(cap.Failure) as raised:
+                cap.docker("read", "exec", "-e", "CAPACITY_CASE=matrix", "-e", f"CAPACITY_VIEWERS={count}")
+            self.assertEqual(str(raised.exception), "read " + reason if known else "read exited 1")
+
     def test_matrix_default_and_controls(self):
         events = self.matrix_run()
         self.assertEqual(events[0]["event"], "environment")
@@ -514,6 +773,8 @@ class Runner(unittest.TestCase):
     def test_known_reader_errors_match_workload(self):
         for mode, reason, known in (
             ("matrix", "viewer H: read 96: wrong bytes", True),
+            ("matrix", "viewer A: read 3: unexpected read status", True),
+            ("mixed-baseline", "cold read: read 1: unexpected read status", True),
             ("matrix", "viewer H: read 97: wrong bytes", False),
             ("matrix", "viewer Z: read 1: wrong bytes", False),
             ("baseline", "viewer H: read 1: wrong bytes", False),
