@@ -146,6 +146,19 @@ const bridge = { version: '2026.12.1', total_jobs: jobs.length, truncated: false
   ] },
 };
 
+function journalSnapshot() {
+  // Bridge keeps the legacy unknown stage on the wire for older viewers.
+  const hold = { ...jobs[1], title: 'Moonlit Cove', stage: 'unknown', reason: 'unknown',
+    outcome: 'unknown', readiness_hold: true };
+  const groups = jobs.map(({ app, protocol, stage, reason, outcome }) => ({
+    app, protocol, stage, reason: stage === 'on_hold' ? reason : 'none', outcome,
+    count: outcome === 'imported' ? 195 : 1, private: marker,
+  }));
+  groups.push({ app: 'radarr', protocol: 'torrent', stage: 'on_hold', reason: 'readiness', outcome: 'unknown', count: 32 });
+  return { ...bridge, total_jobs: 231, truncated: true, jobs: [...jobs, hold, ...Array(194).fill(jobs[1])],
+    status: { sampled_at: 1798859045, usenet: 'enabled', history_checks: true, groups, private: marker } };
+}
+
 function stub(name, fields) {
   return { path: '/' + marker + '/' + name, size: 2 * GiB, hash, linked: true, warm_policy: 'normal', ...fields };
 }
@@ -182,6 +195,7 @@ function source(name, token, lab) {
     const failed = name === 'core' && lab.failCore;
     res.writeHead(failed ? 503 : 200, { 'Content-Type': 'application/json', 'Set-Cookie': marker });
     let data = responses[route];
+    if (route === 'bridge' && lab.journal) data = journalSnapshot();
     if (route === 'core' && lab.telemetry) data = telemetryCore(lab.telemetry);
     if (route === 'core' && lab.concurrent) data = concurrentCore(lab.concurrent);
     res.end(JSON.stringify(failed ? { error: marker } : data));

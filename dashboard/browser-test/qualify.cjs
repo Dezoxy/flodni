@@ -251,6 +251,43 @@ async function library(page, lab) {
   lab.expect(['movies']);
 }
 
+async function journal(page, lab) {
+  const status = page.locator('.import-status');
+  assert.equal(await status.count(), 0, 'older Bridge has no full journal snapshot');
+  lab.journal = true;
+  await page.locator('#refresh').click();
+  await status.waitFor();
+  lab.expect(['bridge']);
+  const totals = () => status.locator('.import-totals dd').allTextContents();
+  assert.deepEqual(await totals(), ['231', '1', '196', '33', '1']);
+  assert.equal(await status.locator('time').innerText(), '2027-01-02 03:04:05 UTC');
+  assert.match(await status.innerText(), /Usenet enabled/);
+  assert.match(await status.innerText(), /History checks on/);
+  assert.equal(await status.locator('a').getAttribute('href'), '#trends');
+  const groups = status.locator('tbody tr');
+  assert.equal(await groups.count(), 6);
+  const held = groups.filter({ hasText: 'Readiness unconfirmed' });
+  assert.equal(await held.locator('td:last-child').textContent(), '32');
+  assert.equal(await page.locator('.import-count').innerText(), '200 of 231 jobs loaded');
+  await page.locator('.import-quick button[value=held]').click();
+  assert.equal(await page.locator('.import-list tbody tr').count(), 2);
+  assert.match(await page.locator('.import-list tbody').innerText(), /readiness unconfirmed/i);
+  assert.deepEqual(await totals(), ['231', '1', '196', '33', '1']);
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.ok(await held.isVisible());
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      'journal overflow at ' + width);
+  }
+  await page.setViewportSize({ width: 1440, height: 940 });
+  lab.expect([]);
+  lab.journal = false;
+  await page.locator('#refresh').click();
+  await page.locator('.import-count').filter({ hasText: /^5 jobs$/ }).waitFor();
+  assert.equal(await status.count(), 0);
+  lab.expect(['bridge']);
+}
+
 async function navigation(page, lab) {
   const search = page.getByRole('searchbox', { name: 'Search titles' });
   assert.ok((await page.locator('main').textContent()).includes('Hidden title'));
@@ -269,6 +306,7 @@ async function navigation(page, lab) {
   assert.deepEqual(await groups(), priority);
   assert.equal(await page.locator('.import-quick [aria-pressed=true]').getAttribute('value'), 'all');
   lab.expect([]);
+  await journal(page, lab);
 
   const sidebar = page.locator('#sidebar');
   const openWidth = (await sidebar.boundingBox()).width;

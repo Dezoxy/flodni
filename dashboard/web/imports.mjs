@@ -10,6 +10,10 @@ const outcomes = {
   unknown: 'Unconfirmed', unavailable: 'Unavailable',
 };
 const labels = { ...outcomes, pending: 'Pending', unstaged: 'Not staged' };
+const holdReasons = {
+  readiness: 'Readiness unconfirmed', temporary: 'Temporary Core or staging failure',
+  interrupted: 'Interrupted by restart', unknown: 'Reason unavailable',
+};
 const quickFilters = {
   all: 'All', failed: 'Failed or mixed', held: 'On hold', active: 'In progress',
   unresolved: 'Unresolved', imported: 'Imported',
@@ -64,6 +68,10 @@ const issues = {
   'Invalid Bridge response': 'Check that Dashboard and Bridge support the same snapshot format.',
 };
 
+function validHold(protocol, reason) {
+  return protocol === 'torrent' ? reason === 'readiness' : ['temporary', 'interrupted', 'unknown'].includes(reason);
+}
+
 function validJob(job) {
   if (!job || ![job.app, job.protocol, job.stage, job.outcome, job.title, job.detail]
     .every(value => typeof value === 'string')) return false;
@@ -77,10 +85,36 @@ function validJob(job) {
     return job.protocol === 'usenet' && job.stage === 'failed' && /^[a-z_.]{0,80}$/.test(job.detail);
   }
   if (job.detail !== '') return false;
-  if (job.stage === 'on_hold') {
-    return job.protocol === 'usenet' && ['temporary', 'interrupted', 'unknown'].includes(job.reason);
-  }
+  if (job.stage === 'on_hold') return validHold(job.protocol, job.reason);
   return job.reason === (['in_progress', 'staged'].includes(job.stage) ? 'none' : 'unknown');
+}
+
+// Keep optional journal totals independent of the capped list of titles.
+// The fixed combinations in projection_status.go allow at most 56 groups.
+function journalStatus(status, remaining) {
+  if (!status || !Array.isArray(status.groups) || status.groups.length > 56) return;
+  const { sampled_at, usenet, history_checks } = status;
+  if (!Number.isSafeInteger(sampled_at) || sampled_at < 1 || sampled_at > 253402300799 ||
+      !['enabled', 'disabled', 'unavailable'].includes(usenet) || typeof history_checks !== 'boolean') return;
+  const seen = new Set();
+  const groups = [];
+  for (const row of status.groups) {
+    if (!row) return;
+    const { app, protocol, stage, reason, outcome, count } = row;
+    const fields = [app, protocol, stage, reason, outcome];
+    if (!fields.every(field => typeof field === 'string') ||
+        !(app === 'unknown' || Object.hasOwn(apps, app)) || !Object.hasOwn(protocols, protocol) ||
+        (protocol === 'usenet' && usenet !== 'enabled') || !Object.hasOwn(stages, stage) ||
+        (stage === 'on_hold' ? !validHold(protocol, reason) : reason !== 'none') ||
+        (outcome !== 'unknown' && (!history_checks || app === 'unknown' || stage !== 'staged' || !Object.hasOwn(outcomes, outcome))) ||
+        !Number.isSafeInteger(count) || count < 1 || count > remaining) return;
+    const key = fields.join('/');
+    if (seen.has(key)) return;
+    seen.add(key);
+    remaining -= count;
+    groups.push({ app, protocol, stage, reason, outcome, count });
+  }
+  if (!remaining) return { sampled_at, usenet, history_checks, groups };
 }
 
 function validSnapshot(data) {
@@ -108,7 +142,10 @@ export async function loadImports(signal, request = fetch) {
     const { version, total_jobs, truncated } = data;
     const jobs = data.jobs.map(({ title, app, protocol, stage, outcome, reason, detail }) =>
       ({ title, app, protocol, stage, outcome, reason, detail }));
-    return { version, total_jobs, truncated, jobs };
+    const result = { version, total_jobs, truncated, jobs };
+    const status = journalStatus(data.status, total_jobs);
+    if (status) result.status = status;
+    return result;
   } catch (error) {
     if (signal.aborted) return;
     if (error.name === 'TimeoutError') return { error: 'Bridge timed out' };
@@ -142,7 +179,8 @@ export function jobStatus(job) {
       : Object.hasOwn(rejections, job.detail) ? rejections[job.detail] : 'NZB rejected. No detail available.';
   }
   if (job.stage === 'on_hold') {
-    if (job.reason === 'temporary') note = 'Temporary failure. Check Core and staging.';
+    if (job.reason === 'readiness') note = 'Readiness unconfirmed. Review this torrent in the client queue.';
+    else if (job.reason === 'temporary') note = 'Temporary failure. Check Core and staging.';
     else if (job.reason === 'interrupted') note = 'Interrupted by a restart. Review the held job.';
     else note = 'Hold reason unavailable. Check the client queue.';
   }
@@ -177,6 +215,63 @@ function element(tag, className = '', text = '') {
   node.className = className;
   node.textContent = text;
   return node;
+}
+
+function statusTable(groups) {
+  const table = element('table', 'import-breakdown');
+  table.setAttribute('aria-label', 'All Bridge jobs by application, protocol, stage and import outcome');
+  const headings = ['Application', 'Protocol', 'Job stage', 'Hold reason', 'Library import', 'Jobs'];
+  const header = table.createTHead().insertRow();
+  for (const text of headings) header.append(element('th', '', text));
+  const body = table.createTBody();
+  for (const group of groups) {
+    const row = body.insertRow();
+    const app = element('th', '', apps[group.app] ?? 'Unknown');
+    app.scope = 'row';
+    row.append(app);
+    const fields = [protocols[group.protocol], stages[group.stage], holdReasons[group.reason] ?? '—',
+      group.outcome === 'unknown' ? 'Unknown' : outcomes[group.outcome], group.count.toLocaleString()];
+    fields.forEach((value, i) => {
+      const cell = row.insertCell();
+      cell.dataset.label = headings[i + 1];
+      cell.textContent = value;
+    });
+  }
+  return table;
+}
+
+function journalPanel({ status, total_jobs }) {
+  const panel = element('section', 'panel import-status');
+  const head = element('header', 'panel-head');
+  const iso = new Date(status.sampled_at * 1000).toISOString();
+  const time = element('time', 'muted', iso.slice(0, 19).replace('T', ' ') + ' UTC');
+  time.dateTime = iso;
+  head.append(element('h2', '', 'All Bridge jobs'), time);
+  const totals = element('dl', 'import-totals');
+  const counts = { total: total_jobs, in_progress: 0, staged: 0, on_hold: 0, failed: 0 };
+  for (const group of status.groups) counts[group.stage] = (counts[group.stage] ?? 0) + group.count;
+  for (const [stage, count] of Object.entries(counts)) {
+    const item = element('div');
+    item.dataset.stage = stage;
+    item.append(element('dt', '', stages[stage] ?? 'Total jobs'), element('dd', '', count.toLocaleString()));
+    totals.append(item);
+  }
+  const flags = element('div', 'import-flags');
+  const trends = element('a', '', '30-day import trends');
+  trends.href = '#trends';
+  flags.append(element('span', '', 'Usenet ' + status.usenet),
+    element('span', '', 'History checks ' + (status.history_checks ? 'on' : 'off')), trends);
+  panel.append(head, totals, flags);
+  if (status.groups.length) {
+    const details = element('details');
+    details.open = true;
+    const evidence = status.history_checks ? 'Library import reflects recent client history.' :
+      'Library import stays unknown while history checks are off.';
+    details.append(element('summary', '', 'Job breakdown'),
+      element('p', 'muted', 'Staged means links are ready. ' + evidence), statusTable(status.groups));
+    panel.append(details);
+  }
+  return panel;
 }
 
 function jobRow(job) {
@@ -287,7 +382,7 @@ async function render(container, { signal }) {
   const top = element('header', 'panel-head');
   const count = element('span', 'import-count muted');
   count.setAttribute('role', 'status');
-  top.append(element('h2', '', 'Current jobs'), count);
+  top.append(element('h2', '', snapshot.status ? 'Loaded jobs' : 'Current jobs'), count);
   panel.append(top);
   let message;
   if (snapshot.error) {
@@ -295,14 +390,15 @@ async function render(container, { signal }) {
     message = snapshot.error + '. ' + guidance;
     panel.append(element('p', 'import-message', message));
   } else {
+    if (snapshot.truncated) panel.append(element('p', 'import-limit muted', 'Search and filters cover only the 200 loaded jobs.'));
     if (snapshot.jobs.length) showJobs(panel, snapshot, count);
     else panel.append(element('p', 'import-message muted', 'Bridge has no current jobs.'));
     const info = element('div', 'import-foot muted');
     info.append(element('span', '', 'Bridge ' + snapshot.version));
-    if (snapshot.truncated) info.append(element('span', '', 'Filters cover only loaded jobs.'));
     panel.append(info);
     message = 'Bridge. ' + jobCount(snapshot, snapshot.jobs.length) + '.';
   }
-  container.replaceChildren(panel);
+  if (snapshot.status) container.replaceChildren(journalPanel(snapshot), panel);
+  else container.replaceChildren(panel);
   return message;
 }

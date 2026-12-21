@@ -216,14 +216,25 @@ func bridgeFields(in fields, out output, secrets []string) bool {
 		if !validJob(job) {
 			return false
 		}
+		// Bridge keeps the legacy unknown stage for older Dashboard readers.
+		if held, _ := read[bool](row["readiness_hold"]); held && job["protocol"] == "torrent" && job["stage"] == "unknown" {
+			job["stage"], job["reason"] = "on_hold", "readiness"
+		}
 		job["title"] = safeTitle(job["title"], secrets)
 		jobs[i] = job
 	}
 	out["jobs"], out["truncated"] = jobs, truncated
+	if status := statusProjection(object(in["status"]), total); status != nil {
+		out["status"] = status
+	}
 	if history := historyProjection(object(in["history"])); history != nil {
 		out["history"] = history
 	}
 	return true
+}
+
+func stagedOutcome(outcome string) bool {
+	return oneOf(outcome, "imported", "failed", "mixed", "partial", "unknown", "unavailable")
 }
 
 func validJob(job map[string]string) bool {
@@ -244,7 +255,7 @@ func validJob(job map[string]string) bool {
 	case "in_progress":
 		return reason == "none"
 	case "staged":
-		return reason == "none" && oneOf(job["outcome"], "imported", "failed", "mixed", "partial", "unknown", "unavailable")
+		return reason == "none" && stagedOutcome(job["outcome"])
 	case "on_hold":
 		return job["protocol"] == "usenet" && oneOf(reason, "temporary", "interrupted", "unknown")
 	case "failed", "unknown":

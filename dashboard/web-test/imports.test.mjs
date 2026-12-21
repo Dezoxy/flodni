@@ -13,6 +13,58 @@ const film = {
 };
 const snapshot = { version: '2026.12.1', jobs: [show, film], truncated: false, total_jobs: 2 };
 const load = data => loadImports(new AbortController().signal, async () => Response.json(data));
+const group = { app: 'sonarr', protocol: 'torrent', stage: 'staged', reason: 'none', outcome: 'unknown', count: 1 };
+const held = { ...group, stage: 'on_hold', reason: 'readiness' };
+const status = { sampled_at: 1798859045, usenet: 'enabled', history_checks: true,
+  groups: [group, { ...group, app: 'radarr', protocol: 'usenet', stage: 'failed' }] };
+
+test('full journal groups include jobs past the title limit and discard unexpected fields', async () => {
+  const groups = [{ ...group, count: 200 }, { ...held, count: 31 }];
+  const partial = { ...snapshot, truncated: true, total_jobs: 231, jobs: Array(200).fill(show) };
+  const result = await load({ ...partial, status: { ...status, title: 'private',
+    groups: groups.map(row => ({ ...row, message: 'private' })) } });
+  assert.deepEqual(result, { ...partial, status: { ...status, groups } });
+  assert.equal(jobCount(result, 200), '200 of 231 jobs loaded');
+  for (const usenet of ['disabled', 'unavailable']) {
+    const empty = { ...snapshot, jobs: [], total_jobs: 0, status: { ...status, usenet, history_checks: false, groups: [] } };
+    assert.deepEqual(await load(empty), empty);
+  }
+});
+
+test('torrent readiness holds remain distinct from Usenet holds in both lists', async () => {
+  const job = { ...show, stage: 'on_hold', reason: 'readiness' };
+  const data = { ...snapshot, jobs: [job, film], status: { ...status, groups: [held, status.groups[1]] } };
+  assert.deepEqual(await load(data), data);
+  assert.deepEqual(filterJobs(data.jobs, { group: 'held' }), [job]);
+  assert.match(jobStatus(job).note, /readiness unconfirmed/i);
+  for (const patch of [{ reason: 'unknown' }, { reason: 'temporary' }, { protocol: 'usenet' },
+    { detail: 'private' }, { outcome: 'imported' }]) {
+    assert.deepEqual(await load({ ...snapshot, jobs: [{ ...job, ...patch }, film] }), { error: 'Invalid Bridge response' });
+  }
+  for (const reason of ['temporary', 'interrupted', 'unknown']) {
+    const groups = [held, { ...held, protocol: 'usenet', app: 'unknown', reason }];
+    const jobs = [job, { ...film, stage: 'on_hold', reason, detail: '' }];
+    const result = await load({ ...snapshot, jobs, status: { ...status, groups } });
+    assert.deepEqual(result.status.groups, groups);
+  }
+});
+
+test('invalid optional status is discarded without hiding usable jobs', async () => {
+  const invalidGroups = [
+    { stage: 'constructor' }, { app: 'toString' }, { protocol: 'private' }, { app: ['sonarr'] },
+    { reason: 'rejected' }, { outcome: 'private' }, { stage: 'failed', outcome: 'imported' },
+    { stage: 'on_hold', reason: 'temporary' }, { stage: 'on_hold', reason: 'readiness', protocol: 'usenet' },
+    { app: 'unknown', outcome: 'failed' }, { count: 0 }, { count: 1.5 }, { count: '1' }, { count: 2 ** 53 },
+  ].map(patch => ({ groups: [{ ...group, ...patch }, status.groups[1]] }));
+  for (const patch of [
+    { sampled_at: 0 }, { sampled_at: 253402300800 }, { sampled_at: '1' }, { usenet: 'private' },
+    { history_checks: 'yes' }, { groups: null }, { groups: [group] }, { groups: [group, group] },
+    { groups: [null, group] }, { usenet: 'disabled' }, { usenet: 'unavailable' },
+    { history_checks: false, groups: [{ ...group, outcome: 'mixed' }, status.groups[1]] }, ...invalidGroups,
+  ]) {
+    assert.deepEqual(await load({ ...snapshot, status: { ...status, ...patch } }), snapshot);
+  }
+});
 
 test('Imports registers under Library and requests one private snapshot per render', async () => {
   assert.deepEqual([view.id, view.group, view.title], ['imports', 'Library', 'Imports']);

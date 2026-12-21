@@ -59,6 +59,26 @@ or unknown targets return 404, missing or invalid credentials return 401,
 browser headers return 403 and unsupported methods return 405.
 [Loopback tests](../../bridge/tests/test_dashboard_api.py) use synthetic jobs.
 
+## Current journal status
+
+The optional `status` object summarizes **all** current jobs, including
+those outside the 200 titles. Older releases omit it. Each journal is
+sampled under its own lock. The timestamp does not imply a transaction
+across the two stores.
+
+- `sampled_at` is the Bridge snapshot time in Unix seconds.
+- `usenet` is `enabled`, `unavailable` or `disabled` on Bridge.
+- `history_checks` reports whether client history checks are enabled.
+- `groups` contains a positive `count` for each observed combination of
+  `app`, `protocol`, `stage`, `reason` and `outcome`. The counts sum to
+  `total_jobs`. Unknown applications can appear as `unknown`.
+  Only held groups have a reason other than `none`. Torrent holds use
+  `readiness`. Usenet holds use `temporary`, `interrupted` or `unknown`.
+
+A torrent awaiting readiness confirmation carries `readiness_hold: true`
+in the title list. Its base stage and reason stay `unknown` so older
+Dashboard releases can still read the snapshot.
+
 ## Dashboard history
 
 The optional `history` object reads existing

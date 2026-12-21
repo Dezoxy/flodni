@@ -12,6 +12,13 @@ Opening Imports or using **Refresh view** requests `GET /api/bridge` once.
 If Bridge returns 200 of 231 jobs, the heading reports exactly that.
 Search, quick filter counts and filters cover only the 200 loaded jobs.
 
+When Bridge supplies [journal status](../bridge/dashboard.md#current-journal-status),
+the aggregate counts include **all** current jobs. Check the UTC time,
+Bridge Usenet availability and client history setting alongside the
+groups. Filtering titles leaves these totals unchanged. Without this
+extension, Dashboard cannot infer full counts from a truncated list.
+See [Import trends](trends.md) for historical outcomes.
+
 **All** lists jobs in the following order. Within each group, jobs keep
 their Bridge order. Choose a quick filter to isolate one group.
 
@@ -34,7 +41,8 @@ filters. Filtering sends no requests.
   be staged with an unconfirmed, unavailable or failed client outcome.
   Partial results cover some targets. Mixed results include both imports
   and failures.
-- **On hold** distinguishes temporary errors and restarts. A failed
+- **On hold** distinguishes torrents waiting for readiness confirmation
+  from Usenet jobs paused by temporary errors or restarts. A failed
   NZB can show a specific rejection reason. Only an explicit missing
   article result supports that diagnosis.
 - **No current jobs** requires a successful empty snapshot. HTTP 404

@@ -144,13 +144,17 @@ Show when `truncated` is true. The `jobs` array holds at most 200 rows.
 | `title` | Sanitized release text up to 160 UTF-8 bytes, with `Hidden title` for unsafe names. |
 | `stage` | `in_progress`, `on_hold`, `staged`, `failed`, `unknown`. |
 | `outcome` | `imported`, `failed`, `mixed`, `partial`, `unknown`, `unavailable`. |
-| `reason` | `none`, `temporary`, `interrupted`, `rejected`, `unknown`. |
+| `reason` | `none`, `readiness`, `temporary`, `interrupted`, `rejected`, `unknown`. |
 | `detail` | A fixed NZB rejection code, optionally followed by a dot and a matching detail code. Empty when absent or inapplicable. |
 
 Staging prepares links. Only fresh
 [client history](../bridge/history.md#client-history-checks) for the same
 staged job can establish an import outcome. Keep job counts separate from
 submission totals and individual episode history rows.
+
+Optional [journal status](../bridge/dashboard.md#current-journal-status)
+provides the full grouped counts independently of the title limit.
+Only a torrent on hold can have the `readiness` reason.
 
 Optional [history](../bridge/dashboard.md#dashboard-history) includes
 up to 120 daily rows by application and protocol across 30 UTC dates,

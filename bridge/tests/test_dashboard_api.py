@@ -161,13 +161,41 @@ class DashboardChecks(LocalBridgeTest):
             patch.object(b, "count", side_effect=AssertionError) as count,
             patch.object(b, "save_journal", side_effect=AssertionError) as save,
         ):
-            snapshot = self.read()
+            with (
+                patch.object(b.time, "time", return_value=1800000000.75),
+                patch.object(history, "outcome", wraps=history.outcome) as lookup,
+            ):
+                snapshot = self.read()
+                lookup.assert_called_once_with(job, evict=False)
             self.assertEqual(
                 snapshot,
                 {
                     "version": version,
                     "total_jobs": 2,
                     "truncated": False,
+                    "status": {
+                        "sampled_at": 1800000000,
+                        "usenet": "enabled",
+                        "history_checks": True,
+                        "groups": [
+                            {
+                                "app": "radarr",
+                                "protocol": "usenet",
+                                "stage": "on_hold",
+                                "reason": "temporary",
+                                "outcome": "unknown",
+                                "count": 1,
+                            },
+                            {
+                                "app": "sonarr",
+                                "protocol": "torrent",
+                                "stage": "staged",
+                                "reason": "none",
+                                "outcome": "imported",
+                                "count": 1,
+                            },
+                        ],
+                    },
                     "jobs": [
                         {
                             "app": "sonarr",
@@ -191,7 +219,9 @@ class DashboardChecks(LocalBridgeTest):
                 },
             )
             history._cache[id(job)] = (job, time.monotonic() - 301, "imported")
-            self.assertEqual(self.read()["jobs"][0]["outcome"], "unknown")
+            expired = self.read()
+            self.assertEqual(expired["jobs"][0]["outcome"], "unknown")
+            self.assertEqual(expired["status"]["groups"][1]["outcome"], "unknown")
             self.assertIn(id(job), history._cache)
             history._cache[id(job)] = (job, time.monotonic(), "raw-error")
             self.assertEqual(self.read()["jobs"][0]["outcome"], "unknown")
@@ -341,3 +371,87 @@ class DashboardChecks(LocalBridgeTest):
                 with lock:
                     status, _, body = self.request()
                     self.assertEqual((status, body), (503, "Status unavailable"))
+
+    def test_status_flags_without_a_usenet_backend(self):
+        self.news = None
+        with self.listener():
+            for enabled, expected in (("0", "disabled"), ("1", "unavailable")):
+                with patch.dict(os.environ, FLODNI_USENET_ENABLED=enabled):
+                    status = self.read()["status"]
+                    self.assertEqual(status["usenet"], expected)
+                    self.assertIs(status["history_checks"], False)
+                    self.assertEqual(status["groups"], [])
+
+    def test_status_counts_the_complete_journals_without_exporting_older_rows(self):
+        b = self.bridge
+        private = "private-marker"
+        self.store.torrents["old"] = {"category": private, "state": private}
+        held = {
+            "category": "sonarr-cloud",
+            "state": "stoppedDL",
+            "name": "Test",
+            "message": private,
+        }
+        self.store.torrents["old-hold"] = held.copy()
+        for i in range(200):
+            self.store.torrents[i] = {"category": "radarr-cloud", "state": "checkingDL"}
+            self.news.jobs[i] = {
+                "category": "radarr-usenet",
+                "status": "Failed",
+                "fail_message": b.USENET_REJECTED,
+            }
+        self.store.torrents["new-hold"] = held
+        for i, message in enumerate(
+            (b.USENET_INTERRUPTED, b.USENET_TEMPORARY, private)
+        ):
+            self.news.jobs[200 + i] = {
+                "category": "sonarr-usenet",
+                "status": "Paused",
+                "fail_message": message,
+            }
+        with self.listener():
+            snapshot = self.read()
+        self.assertNotIn(private, json.dumps(snapshot))
+        self.assertEqual(len(snapshot["jobs"]), 200)
+        self.assertTrue(snapshot["truncated"])
+        self.assertEqual(snapshot["total_jobs"], 406)
+        self.assertEqual(
+            snapshot["jobs"][0],
+            {
+                "app": "sonarr",
+                "protocol": "torrent",
+                "stage": "unknown",
+                "reason": "unknown",
+                "outcome": "unknown",
+                "title": "Test",
+                "detail": "",
+                "readiness_hold": True,
+            },
+        )
+        self.assertTrue(
+            all("readiness_hold" not in job for job in snapshot["jobs"][1:])
+        )
+        groups = snapshot["status"]["groups"]
+        self.assertEqual(sum(row["count"] for row in groups), snapshot["total_jobs"])
+        self.assertCountEqual(
+            [
+                (
+                    row["app"],
+                    row["protocol"],
+                    row["stage"],
+                    row["reason"],
+                    row["outcome"],
+                    row["count"],
+                )
+                for row in groups
+            ],
+            [
+                ("unknown", "torrent", "unknown", "none", "unknown", 1),
+                ("sonarr", "torrent", "on_hold", "readiness", "unknown", 2),
+                ("radarr", "torrent", "in_progress", "none", "unknown", 200),
+                ("radarr", "usenet", "failed", "none", "unknown", 200),
+                ("sonarr", "usenet", "on_hold", "interrupted", "unknown", 1),
+                ("sonarr", "usenet", "on_hold", "temporary", "unknown", 1),
+                ("sonarr", "usenet", "on_hold", "unknown", "unknown", 1),
+            ],
+        )
