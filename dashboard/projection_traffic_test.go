@@ -117,3 +117,42 @@ func TestProjectionFilesystemRequiresVerifiedVolumeAndPositiveCapacity(t *testin
 	full := `"cache":` + withFields(cacheDTO, strings.Replace(empty, `"capacity_bytes":0`, `"capacity_bytes":1`, 1))
 	checkProjection(t, coreJSON, full, full)
 }
+
+func TestProjectionRouteHistory(t *testing.T) {
+	// All three delivery totals are independently rounded down. The older
+	// interval exercises the maximum three-byte discrepancy on both splits.
+	const recent = `[125,2500,8,1,2,0,9,10,11,12,10,2,13,0,0,1,0]`
+	const older = `[2625,10000,7,7,1,1,0,0,0,0,0,0,0,1,1,1,1]`
+	base := strings.Replace(trafficDTO, trafficRow, `[2625,10000,0,0,15,1,1],`+trafficRow, 1)
+	withRoutes := func(rows string) string {
+		return withFields(base, `"route_history":[`+rows+`]`)
+	}
+	for _, rows := range []string{
+		older + "," + recent, "null," + recent,
+		older + "," + strings.Replace(recent, ",13,", ",9007199254740991,", 1),
+	} {
+		full := withRoutes(rows)
+		checkProjection(t, coreJSON, full, full)
+	}
+	for _, rows := range []string{"", recent, older + ",null", older + "," + older + "," + recent,
+		older + `,[125,2500,8,1,2,0,9,10,11,12,10,2,13,0,0,1]`,
+		older + `,[125,2500,8,1,2,0,9,10,11,12,10,2,13,0,0,1,0,0]`,
+	} {
+		checkProjection(t, coreJSON, withRoutes(rows), base)
+	}
+	for _, tc := range []struct{ old, bad string }{
+		{"2625,", "2626,"}, {",10000,", ",10001,"},
+		{",7,7,", ",6,7,"}, {",7,7,", ",9,7,"},
+		{",1,1,0,0,", ",1,0,0,0,"}, {",1,1,1,1]", ",1,1,1,0]"},
+		{",8,1,2,", ",9,1,2,"}, {",8,1,2,", ",8,2,2,"}, {",8,1,2,", ",8,1,1,"},
+		{",2,0,9,", ",2,1,9,"}, {",0,0,1,0]", ",0,0,2,0]"},
+		{",12,10,2,", ",11,10,2,"},
+		{",13,", ",null,"}, {",13,", ",-1,"}, {",13,", ",0.1,"}, {",13,", `,"private",`},
+		{",13,", ",9007199254740992,"},
+	} {
+		t.Run(tc.bad, func(t *testing.T) {
+			bad := strings.Replace(older+","+recent, tc.old, tc.bad, 1)
+			checkProjection(t, coreJSON, withRoutes(bad), base)
+		})
+	}
+}

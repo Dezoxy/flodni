@@ -112,3 +112,27 @@ func TestConditionalFillRelease(t *testing.T) {
 		t.Fatal("abandoned fill left tracking state")
 	}
 }
+
+func TestTrafficCountsAcceptedFillsAndBudgetEvictions(t *testing.T) {
+	c := newTestCache(t, testBase)
+	beforeFill, beforeEvict := TrafficTotals()
+	data := pattern(testBase, 1)
+	write := c.BeginWrite("a", 0, testBase, nil)
+	defer write.Release()
+	if !write.Store(data[:200]) || !write.Store(data[:700]) || !write.Store(data[:700]) {
+		t.Fatal("progressive publication failed")
+	}
+	c.Drop("a", 0, 1)
+	if write.Store(data) {
+		t.Fatal("invalidated publication succeeded")
+	}
+	c.Put("b", 0, 699, data[:700])
+	fill, ok := c.PrepareFill("c", 0, testBase)
+	if !ok || !fill.Publish(t.Context(), data) {
+		t.Fatal("conditional publication failed")
+	}
+	gotFill, gotEvict := TrafficTotals()
+	if gotFill-beforeFill != 700+700+testBase || gotEvict-beforeEvict != 700 {
+		t.Fatalf("filled %d, evicted %d", gotFill-beforeFill, gotEvict-beforeEvict)
+	}
+}

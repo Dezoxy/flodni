@@ -63,6 +63,10 @@ func TestFilePiecesConcurrentClose(t *testing.T) {
 		}
 	}
 	check(filePieces(wrapper, 1, 0, 2))
+	check(filePiecesBounded(live.Files()[1], 0, 2, 2))
+	if filePiecesBounded(live.Files()[1], 0, 2, 1) != nil {
+		t.Error("two-piece snapshot exceeded the bound")
+	}
 	if live.Files()[0].Offset() != 0 {
 		t.Error("observation reordered engine files")
 	}

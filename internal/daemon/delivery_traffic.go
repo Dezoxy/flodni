@@ -12,6 +12,8 @@ type deliveryStats struct {
 	TorrentBytes, UsenetBytes                  int64
 	RAMBytes, WarmupHeadBytes, WarmupTailBytes int64
 	FetchBytes, UnknownBytes                   int64
+	UsenetRAMBytes, UsenetDiskBytes            int64
+	UsenetNetworkBytes, UsenetUnknownBytes     int64
 }
 
 const srcUnknown = srcFetchBlock + 1
@@ -20,7 +22,9 @@ type torrentDelivery [srcUnknown + 1]atomic.Int64
 
 var (
 	deliveredTorrent torrentDelivery
-	deliveredUsenet  atomic.Int64
+	deliveredUsenet  struct {
+		ram, disk, network, unknown atomic.Int64
+	}
 )
 
 func (d *torrentDelivery) snapshot() deliveryStats {
@@ -38,7 +42,11 @@ func (d *torrentDelivery) snapshot() deliveryStats {
 
 func deliverySnapshot() deliveryStats {
 	s := deliveredTorrent.snapshot()
-	s.UsenetBytes = deliveredUsenet.Load()
+	s.UsenetRAMBytes = deliveredUsenet.ram.Load()
+	s.UsenetDiskBytes = deliveredUsenet.disk.Load()
+	s.UsenetNetworkBytes = deliveredUsenet.network.Load()
+	s.UsenetUnknownBytes = deliveredUsenet.unknown.Load()
+	s.UsenetBytes = s.UsenetRAMBytes + s.UsenetDiskBytes + s.UsenetNetworkBytes + s.UsenetUnknownBytes
 	return s
 }
 

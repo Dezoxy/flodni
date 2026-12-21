@@ -64,3 +64,55 @@ Core normally keeps individual observations for five minutes and combines
 older contiguous intervals into roughly one-minute windows. It uses byte
 deltas and elapsed time across each window and preserves sampling gaps.
 Restarting Core clears the history.
+
+## Route history
+
+Core can also publish `traffic.route_history`. It uses the same sampling
+windows as `traffic.history`. Read the two arrays by index. The last row
+describes current rates. Older Core versions omit this extension. A null
+row marks a gap in attribution. Missing rates must never be treated as
+measured zeros.
+
+Each non-null row holds 17 integers. Times are milliseconds. All rates
+are whole bytes per second, rounded down separately after combining
+byte deltas over the interval.
+
+| Index | Measurement |
+|---|---|
+| 0, 1 | End age and interval, matching the corresponding history row |
+| 2, 3 | Torrent and Usenet delivery to FUSE |
+| 4, 5 | Engine fetch and unattributed torrent delivery |
+| 6, 7 | RAM cache fills and budget evictions |
+| 8 | Warmup head and tail writes |
+| 9 | Engine demand reads |
+| 10, 11 | Demand bytes verified at read start and demand bytes without a snapshot |
+| 12 | Engine read-ahead |
+| 13, 14, 15, 16 | Usenet delivery from RAM, disk, network and unknown sources |
+
+Use the RAM and disk delivery values in the seven-field history row
+alongside the engine fetch and unattributed values for torrent delivery.
+The four Usenet components belong to Usenet delivery alone. Only bytes
+returned by successful FUSE replies count toward either total. Shared
+article transfers and encrypted reads can leave the Usenet source unknown.
+
+Demand and read-ahead measure work at the engine. A fetched byte can be
+cached, served more than once or discarded. A verified byte belongs to a
+piece already complete when demand started. An incomplete piece may still
+contain some cached bytes. Concurrent transfers and evictions mean that
+these observations cannot identify which request caused a download.
+
+The verification snapshot covers at most 256 pieces per demand read.
+When a lookup is busy or a bounded snapshot is unavailable, the read adds
+to demand and the unobserved subset. No telemetry lookup opens a file or
+wakes a torrent. Read-ahead includes pump reads, gap repairs, prefetches
+and the additional bytes after a demand fetch's requested prefix.
+Cancelled reads returning no bytes add no demand. Separate SSD warmup
+jobs fall outside these demand and read-ahead counters.
+
+RAM fills count published payload. A progressive fill counts only growth
+beyond its previous largest published prefix. Budget evictions count the
+payload removed under memory pressure. Invalidations, replacements and
+idle cleanup do not count as budget evictions. Warmup writes count logical
+payload written to the head and tail windows, including rewrites. They
+exclude staging copies, filesystem overhead and metadata. Fill and write
+rates can include previously downloaded data.

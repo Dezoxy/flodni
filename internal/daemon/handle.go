@@ -589,6 +589,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 								limit = fetchEnd - goOff + 1
 							}
 							n, err := nativeBridge.FetchBlock(goHash, goFileID, goOff, (*bufPtr)[:limit])
+							countEngineReadAhead(n)
 							if err != nil || n <= 0 {
 								return
 							}
@@ -679,6 +680,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 								limit = fetchEnd - goOff + 1
 							}
 							n, err := nativeBridge.FetchBlock(goHash, goFileID, goOff, (*bufPtr)[:limit])
+							countEngineReadAhead(n)
 							if err != nil || n <= 0 {
 								return
 							}
@@ -1096,18 +1098,28 @@ pumpSlotResolved:
 			if !probe {
 				write = raCache.BeginWrite(h.path, off, off+limit, h.ram)
 			}
-			discarded := false
+			// Only the serial fill callbacks advance this cumulative prefix.
+			// The head is accounted separately when FetchAhead returns.
+			progress := struct {
+				counted   int
+				discarded bool
+			}{counted: min(target, len(buf))}
 			startDemand(demandAhead, priorAttempts+attempt)
+			pm := demandSnapshot(fetchSource, off, progress.counted)
 			nFetch, err := nativeBridge.FetchAhead(fuseCtx, fetchSource.hash, fetchSource.fileID, off, buf, dest[:target],
 				func(total int, done bool, _ error) {
+					if total > progress.counted {
+						countEngineReadAhead(total - progress.counted)
+						progress.counted = total
+					}
 					if done {
 						defer fetchMetrics.inFlight[demandAhead].Add(-1)
 						defer releaseFlight()
 						defer write.Release()
 						defer returnReadBuffer(loanDemand, bufPtr)
 					}
-					if total > 0 && !probe && !write.Store(buf[:total]) && !discarded {
-						discarded = true
+					if total > 0 && !probe && !write.Store(buf[:total]) && !progress.discarded {
+						progress.discarded = true
 						fetchMetrics.discarded[loanDemand].Add(1)
 					}
 					if !done {
@@ -1117,6 +1129,7 @@ pumpSlotResolved:
 						writeWarmupFromFetch(h, off, buf[:total])
 					}
 				})
+			countEngineDemand(pm, off, nFetch)
 			if fuseCtx.Err() != nil {
 				h.noteLiveReadTimeout(fuseCtx, nFetch, err)
 				return nil, syscall.EINTR

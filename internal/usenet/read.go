@@ -126,8 +126,22 @@ func (ends verifiedBoundaries) ReadAt(buf []byte, off int64) (int, error) {
 // ReadAt skips whole volumes locally. Check every fetched article before
 // copying and stop at the span's end even when the article includes a footer.
 func (l *Library) ReadAt(ctx context.Context, file *File, p []byte, off int64) (int, error) {
+	n, _, err := l.ReadAtWithSources(ctx, file, p, off)
+	return n, err
+}
+
+// ReadSources attributes only the bytes copied into one caller's buffer.
+// Shared downloads and encrypted reads cannot be assigned a single source.
+type ReadSources struct {
+	RAMBytes, DiskBytes, NetworkBytes, UnknownBytes int64
+}
+
+// ReadAtWithSources includes any partial result. The caller decides whether
+// it can return those bytes to the reader.
+func (l *Library) ReadAtWithSources(ctx context.Context, file *File, p []byte, off int64) (int, ReadSources, error) {
+	var sources ReadSources
 	if off < 0 || file == nil || len(file.spans) == 0 {
-		return 0, os.ErrInvalid
+		return 0, sources, os.ErrInvalid
 	}
 	if len(p) > 0 {
 		defer l.HoldWindowWarmup()()
@@ -135,16 +149,27 @@ func (l *Library) ReadAt(ctx context.Context, file *File, p []byte, off int64) (
 	if file.crypt != nil {
 		n, err := l.readEncryptedAt(ctx, file, p, off)
 		noteServed(sourceUnknown, n)
-		return n, err
+		sources.UnknownBytes = int64(n)
+		return n, sources, err
 	}
 	n := 0
 	err := l.readFilePayload(ctx, file, off, int64(len(p)), func(data []byte, source payloadSource) error {
 		copied := copy(p[n:], data)
 		n += copied
+		switch source {
+		case sourceRAM:
+			sources.RAMBytes += int64(copied)
+		case sourceDisk:
+			sources.DiskBytes += int64(copied)
+		case sourceNetwork:
+			sources.NetworkBytes += int64(copied)
+		default:
+			sources.UnknownBytes += int64(copied)
+		}
 		noteServed(source, copied)
 		return nil
 	})
-	return n, err
+	return n, sources, err
 }
 
 func (l *Library) playbackArticle(ctx context.Context, id string) (Article, payloadSource, error) {

@@ -36,6 +36,9 @@ the same after the refreshed content appears.
   Selecting the readers opens stage details that stay open after refresh.
   The suite checks route widths, delivery shares, desktop and mobile
   labels and the change from measured zero to expired rates.
+  A second sample adds cache writes, verified demand and Usenet sources.
+  Selecting an older interval checks a gap in attribution and keeps that
+  selection during live updates.
 - `#playback` filters confirmed and unconfirmed sessions. It checks stall
   and seek counts, pump position and frontier. Missing offsets have no
   position marker. A measured zero remains visible. A separate sample with

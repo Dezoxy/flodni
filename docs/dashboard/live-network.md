@@ -21,7 +21,9 @@ idle. The Usenet rate appears only when the diagram includes that branch.
   and verified Usenet article payloads. Download and delivery can differ.
 - **RAM cache** and **Warmup disk** show torrent bytes delivered through
   read-ahead and warmup windows. Select RAM for occupancy, budget and
-  entry count. **Engine fetch** can include data cached by the engine.
+  entry count. Incoming cache lines show RAM fills and warmup writes when
+  Core provides [route history](traffic.md#route-history). A write can
+  reuse cached data. **Engine fetch** can include data cached by the engine.
 - **FUSE** shows the combined rate of successful replies. The breakdown
   includes Usenet delivery. The torrent total appears below the stage
   details. Scans and rereads count.
@@ -46,6 +48,29 @@ Percentages can differ from 100% because of rounding or unattributed
 bytes. With zero total delivery there is no percentage. A solid grey
 line means zero. A dashed line indicates a logical connection. A dotted
 line or a dash in a value means the rate is unavailable.
+
+## Cache and engine activity
+
+With route telemetry, compare RAM fills and warmup writes on their own
+scale. These rates measure payload published or written, including data
+that was already cached. RAM evictions cover budget pressure only.
+
+Demand measures returned engine reads. Read-ahead measures additional
+work done for future reads. **Verified at start** shows how much demand
+was already in verified pieces when each read began. The percentage uses
+all demand, including bytes for which no snapshot was available. Review
+the unobserved rate before interpreting a low percentage. A dash means
+there was no demand or all demand was unobserved. None of these figures
+measures the bandwidth of a particular player.
+
+Usenet delivery separates successful replies by RAM, disk, network and
+unknown sources. A shared download or encrypted read can have an unknown
+source. Unattributed torrent bytes also remain separate.
+
+Open **Route history** to inspect a snapshot of earlier intervals. The
+live graph keeps updating while you inspect a sample. Close and reopen
+the history to capture the latest intervals. A gap in attribution leaves
+the original download and delivery measurements available.
 
 Select a stage with a pointer or focus it with Tab and press Enter or
 Space. Its details expand below the diagram. Use the details heading

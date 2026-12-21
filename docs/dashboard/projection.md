@@ -29,6 +29,11 @@ of `traffic`. Rates require a sample no more than six seconds old and a
 matching final history row. Invalid history drops the rate group. A
 baseline can still carry counters before any rate is known.
 
+The optional [route history](traffic.md#route-history) must match the
+base history in length and sample times. A malformed extension value
+leaves the original rates and history available. Duplicate keys still
+invalidate their containing object.
+
 The [activity projection](../../dashboard/projection_activity.go) checks
 [delivery rates and recent stalls](activity.md) independently for each
 visible row. It accepts [Plex details](playback-api.md#optional-plex-sessions)

@@ -187,6 +187,11 @@ var warmupWritePool = sync.Pool{
 }
 
 var writeBufferBytes atomic.Int64
+var writtenBytes atomic.Uint64
+
+// WrittenBytes counts successful head and tail payload writes across the
+// process, including rewrites but excluding staging copies and sidecars.
+func WrittenBytes() uint64 { return writtenBytes.Load() }
 
 // WriteBufferBytes includes loans while filling, queued and being written.
 // Idle sync.Pool entries are invisible and may be dropped by the collector.
@@ -1037,6 +1042,7 @@ func (d *DiskWarmupCache) writeHeadWith(path string, off int64, data []byte, wri
 		return
 	}
 
+	writtenBytes.Add(uint64(n))
 	// The file demonstrably exists now, so no stale negative-cache entry may outlive it.
 	d.missing.Delete(path)
 
@@ -1390,9 +1396,12 @@ func (d *DiskWarmupCache) writeTailWith(hash string, fileID int, data []byte, ab
 	tr.mu.Lock()
 	spans := tr.ranges
 	tr.mu.Unlock()
-	ch, n, _ := write(path, ch, clipped, relOffset, spans)
+	ch, n, err := write(path, ch, clipped, relOffset, spans)
 	if n <= 0 {
 		return
+	}
+	if err == nil {
+		writtenBytes.Add(uint64(n))
 	}
 	tr.add(relOffset, relOffset+int64(n))
 	d.sizeCache.Store(path, sizeEntry{size: relOffset + int64(n), updatedAt: time.Now()})

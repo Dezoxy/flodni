@@ -996,7 +996,11 @@ func TestRollingCatchupMeasuresStagedTailAllocation(t *testing.T) {
 		return false
 	}
 	req.Protect = func(k FileKey) bool { return k.Hash == baseHash }
+	before := WrittenBytes()
 	res, err := d.FillWindows(req)
+	if n := WrittenBytes() - before; n != uint64(4*tailPage) {
+		t.Fatalf("written bytes = %d, want only the head and competing write", n)
+	}
 	if !errors.Is(err, ErrNoRoom) || res.Evicted != 0 || res.HeadBytes != tailPage || res.TailBytes != 0 ||
 		d.TrackedBytes() != quota-2*tailPage {
 		t.Fatalf("tail allocation exceeded available room: res=%+v err=%v tracked=%d ledger=%v", res, err, d.TrackedBytes(), d.ledger)
@@ -1276,5 +1280,27 @@ func TestRollingCatchupSettlesPendingWritesBeforeEviction(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTrafficCountsLogicalWindowWrites(t *testing.T) {
+	s := newSwarm(4 * tailPage).allArrive()
+	d := fillEnv(t, s)
+	FileSize, TailWarmupSize = tailPage, tailPage
+	before := WrittenBytes()
+	key := fillKey
+	d.writeHeadLocked(d.filePath(key.Hash, key.FileIdx), 1, s.data[:10]) // leaves a hole
+	d.writeHeadLocked(d.filePath(key.Hash, key.FileIdx), 0, s.data[:10])
+	d.writeTail(key.Hash, key.FileIdx, append(s.data[4*tailPage-10:], make([]byte, 5)...), 4*tailPage-10, 4*tailPage)
+	if n := WrittenBytes() - before; n != 20 {
+		t.Fatalf("ordinary writes = %d, want 10 head and 10 clipped tail bytes", n)
+	}
+	req := fillReq()
+	req.FileSize, req.Trigger = 4*tailPage, TriggerCatchup
+	if _, err := d.FillWindows(req); err != nil {
+		t.Fatal(err)
+	}
+	if n := WrittenBytes() - before; n != uint64(2*tailPage) {
+		t.Fatalf("including explicit fill = %d, want two windows without staging copies", n)
 	}
 }

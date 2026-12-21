@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { snapshot, liveFlow, watchNetwork, keyRates, routeReading } from '../web/live-network.mjs';
+import { snapshot, liveFlow, watchNetwork, keyRates, routeReading, verifiedReading } from '../web/live-network.mjs';
 
 const traffic = {
   age_ms: 100, interval_ms: 2000, torrent_bps: 0, usenet_bps: 41,
@@ -14,6 +14,82 @@ const legacy = {
   usenet: { enabled: true, ready: true, connections: 8 },
 };
 const core = { ...legacy, traffic, io };
+const latest = [100, 2000, 0, 41, 42, 5, 7];
+const routes = [100, 2000, 12, 30, 0, 0, 60, 11, 20, 40, 30, 5, 28, 15, 8, 6, 1];
+function extended(patch = {}, elapsed = 0) {
+  const history = [[4100, 2000, 1, 2, 45, 5, 7], [2100, 2000, 2, 3, 10, 0, 0], latest];
+  const route_history = [[4100, 2000, 15, 30, 1, 2, ...routes.slice(6)], null, routes];
+  return liveFlow(snapshot({ ...core, traffic: { ...traffic, history, route_history, ...patch } }), elapsed);
+}
+
+test('aligned route samples keep current cache work, engine demand and successful delivery separate', () => {
+  const flow = extended({}, 5900);
+  assert.deepEqual(flow.rates, {
+    ...liveFlow(snapshot(core), 0).rates, torrentUnknown: 0, ramFill: 60, ramEviction: 11,
+    warmupWrite: 20, demand: 40, verified: 30, unobserved: 5, readAhead: 28,
+    usenetRam: 15, usenetDisk: 8, usenetNetwork: 6, usenetUnknown: 1,
+  });
+  assert.deepEqual(routeReading(flow, 'ramFill'), { width: 9.75, rate: '480 bps', percent: '75%' });
+  assert.deepEqual(routeReading(flow, 'warmupWrite'), { width: 5.25, rate: '160 bps', percent: '25%' });
+  assert.equal(verifiedReading(flow.rates), '240 bps · 75%');
+  assert.equal(verifiedReading({ demand: 0, verified: 0, unobserved: 0 }), '0 bps · —');
+  assert.equal(verifiedReading({ demand: 10, verified: 0, unobserved: 10 }), '0 bps · —');
+  assert.equal(verifiedReading({ demand: 10, verified: 0, unobserved: 9 }), '0 bps · 0%');
+});
+
+test('historical windows retain attribution gaps, explicit unknown sources and independent rounding', () => {
+  const { history } = extended();
+  assert.equal(history.length, 3);
+  assert.equal(history[0].rates.torrentUnknown, 2);
+  assert.deepEqual(routeReading(history[0], 'torrentUnknown'), { width: 3.4, rate: '16 bps', percent: '4%' });
+  assert.equal(history[0].rates.fetch, 1);
+  assert.deepEqual(history[1], { age: 2100, interval: 2000,
+    rates: { torrent: 2, usenet: 3, delivery: 10, ram: 0, disk: 0 } });
+  assert.equal(history[2].rates.fetch, 0);
+  const rounded = [100, 2000, 12, 29, 0, 0, ...routes.slice(6, 13), 15, 8, 3, 0];
+  const flow = extended({ history: [[100, 2000, 0, 41, 42, 2, 7]], ram_bps: 2,
+    usenet_delivery_bps: 29, route_history: [rounded] });
+  assert.equal(flow.rates.usenetUnknown, 0);
+  assert.equal(flow.rates.torrentUnknown, 0);
+});
+
+test('route history accepts 256 bounded intervals and rejects an extra row', () => {
+  const history = Array.from({ length: 256 }, (_, i) => latest.with(0, 100 + (255 - i) * 2000));
+  const route_history = history.map(([age]) => routes.with(0, age));
+  assert.equal(extended({ history, route_history }).history.length, 256);
+  history.unshift(latest.with(0, 3599999).with(1, 65999));
+  route_history.unshift(null);
+  assert.equal(extended({ history, route_history }).history.length, 0);
+  assert.equal(extended({ history: [history[0], latest], route_history: [null, routes] }).history.length, 2);
+});
+
+test('invalid optional rows clear only route metrics and never reuse older samples', () => {
+  const change = (i, n) => routes.with(i, n);
+  const invalid = [null, [], [...routes, 0], routes.slice(1), change(0, 99), change(1, 1999),
+    change(6, 'private'), change(7, -1), change(8, null), change(9, 2 ** 53), change(10, 36),
+    change(11, 11), change(12, 0.1), change(13, 16), change(14, 4), change(5, 1),
+    change(2, 13), change(3, 28), change(4, 1)];
+  for (const row of invalid) {
+    const flow = extended({ history: [latest], route_history: [row] });
+    assert.deepEqual(flow.history, []);
+    assert.deepEqual(flow.rates, liveFlow(snapshot(core), 0).rates);
+    assert.doesNotMatch(JSON.stringify(flow), /private/);
+  }
+  for (const patch of [{ route_history: undefined }, { route_history: [] }, { route_history: [routes] },
+    { torrent_delivery_bps: 13 }, { usenet_delivery_bps: 29 }, { fetch_bps: 1 },
+    { history: [latest], route_history: [routes, routes] },
+    { history: [latest.with(2, 1)], route_history: [routes] },
+    { history: [latest.with(0, 2099), latest], route_history: [null, routes] },
+    { history: [latest.with(0, 3600000), latest], route_history: [null, routes] },
+    { history: [latest.with(0, 2100).with(1, 66000), latest], route_history: [null, routes] }]) {
+    assert.deepEqual(extended(patch).history, []);
+  }
+  for (const flow of [extended({}, 5901), liveFlow(snapshot(core), 0), liveFlow(snapshot(legacy), 0)]) {
+    assert.deepEqual(flow.history, []);
+    assert.equal(routeReading(flow, 'ramFill').rate, '—');
+    assert.equal(routeReading(flow, 'warmupWrite').rate, '—');
+  }
+});
 
 test('headline rates separate downloads from delivery and respect the optional Usenet branch', () => {
   const rates = (input, elapsed = 0) => keyRates(liveFlow(snapshot(input), elapsed));

@@ -39,11 +39,14 @@ func TestDashboardTrafficFields(t *testing.T) {
 	sample := dashboardIOFrom(100, deliveryStats{
 		TorrentBytes: 80, UsenetBytes: 20, RAMBytes: 25, WarmupHeadBytes: 5, WarmupTailBytes: 10,
 		FetchBytes: 30, UnknownBytes: 10,
+		UsenetRAMBytes: 3, UsenetDiskBytes: 5, UsenetNetworkBytes: 8, UsenetUnknownBytes: 4,
 	}, usenet.TrafficStats{
 		DownloadedBytes: 125, DownloadedArticles: 7, ConnectedSockets: 4, ActiveTransfers: 2,
 		DiskHits: 11, DiskMisses: 12, RAMHits: 13, RAMMisses: 14,
 		ServedBytes: 90, ServedDiskBytes: 15, ServedRAMBytes: 16, ServedNetworkBytes: 17,
 	})
+	sample.routes.ramFill, sample.routes.ramEvicted, sample.routes.diskWrite = 50, 25, 75
+	sample.routes.demand, sample.routes.verified, sample.routes.unobserved, sample.routes.readAhead = 100, 40, 35, 45
 	processTraffic.observe(now, sample)
 	got = getDashboard(t)
 	wantIO := map[string]any{
@@ -59,6 +62,8 @@ func TestDashboardTrafficFields(t *testing.T) {
 		"age_ms": age, "interval_ms": 2500.0, "torrent_bps": 40.0, "usenet_bps": 50.0, "delivery_bps": 40.0,
 		"torrent_delivery_bps": 32.0, "usenet_delivery_bps": 8.0, "ram_bps": 10.0, "disk_bps": 6.0, "fetch_bps": 12.0,
 		"history": []any{[]any{age, 2500.0, 40.0, 50.0, 40.0, 10.0, 6.0}},
+		"route_history": []any{[]any{age, 2500.0, 32.0, 8.0, 12.0, 4.0, 20.0, 10.0, 30.0,
+			40.0, 16.0, 14.0, 18.0, 1.0, 2.0, 3.0, 1.0}},
 	}
 	if age < 0 || age > 6000 || !reflect.DeepEqual(got["io"], wantIO) || !reflect.DeepEqual(rates, wantRates) {
 		t.Fatalf("unexpected fields: io=%v traffic=%v", got["io"], rates)
@@ -96,6 +101,11 @@ func TestDashboardTrafficDelivery(t *testing.T) {
 	}
 	io := got["io"].(map[string]any)
 	rates := got["traffic"].(map[string]any)
+	route := rates["route_history"].([]any)[0].([]any)
+	if route[2] != float64(257*512) || route[3] != 2.0 || route[4] != float64(256*512) ||
+		route[6] == 0.0 || route[9] != float64(256*512) || route[16] != 2.0 {
+		t.Fatalf("incorrect sampled route rates: %v", route)
+	}
 	if io["torrent_delivery_bytes"] != float64(before.TorrentDeliveryBytes+257*1024) ||
 		io["usenet_delivery_bytes"] != float64(before.UsenetDeliveryBytes+4) ||
 		io["usenet_served_bytes"] != float64(before.UsenetServedBytes+4) ||

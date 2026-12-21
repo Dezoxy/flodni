@@ -23,6 +23,13 @@ type trafficCounters struct {
 	Torrent, Usenet                 uint64
 	TorrentDelivery, UsenetDelivery uint64
 	RAM, Disk, Fetch                uint64
+	routes                          routeCounters
+}
+
+type routeCounters struct {
+	unknown, ramFill, ramEvicted, diskWrite             uint64
+	demand, verified, unobserved, readAhead             uint64
+	usenetRAM, usenetDisk, usenetNetwork, usenetUnknown uint64
 }
 
 // All rates are bytes per second. Each history row holds end age, duration
@@ -39,6 +46,10 @@ type dashboardTraffic struct {
 	DiskBps            int64      `json:"disk_bps"`
 	FetchBps           int64      `json:"fetch_bps"`
 	History            [][7]int64 `json:"history"`
+
+	// Aligned with History. A null records lost attribution in an older
+	// interval. Omit the extension if the latest interval is unavailable.
+	RouteHistory []*[17]int64 `json:"route_history,omitempty"`
 }
 
 type trafficObservation struct {
@@ -48,11 +59,12 @@ type trafficObservation struct {
 
 type trafficWindow struct {
 	from, to trafficObservation
+	routeGap bool // a reset inside an archived window can be invisible at the endpoints
 }
 
 // rates uses the actual interval, even when the ticker runs late. Reject a
 // reset or a rate outside the dashboard's exact integer range as a gap.
-func (w trafficWindow) rates() (dashboardTraffic, bool) {
+func (w trafficWindow) rates() (dashboardTraffic, *[17]int64, bool) {
 	elapsed := w.to.at.Sub(w.from.at)
 	valid := true
 	rate := func(before, after uint64) int64 {
@@ -87,7 +99,35 @@ func (w trafficWindow) rates() (dashboardTraffic, bool) {
 	// even when both individual deltas are tiny.
 	total, carry := bits.Add64(b.TorrentDelivery-a.TorrentDelivery, b.UsenetDelivery-a.UsenetDelivery, 0)
 	out.DeliveryBps = rate(0, total)
-	return out, valid && carry == 0
+	if !valid || carry != 0 {
+		return out, nil, false
+	}
+	if w.routeGap {
+		return out, nil, true
+	}
+
+	// A route-only reset must not interrupt the original history. Validate
+	// the component deltas before their rates are rounded independently.
+	p, q := a.routes, b.routes
+	route := &[17]int64{
+		0, out.IntervalMS, out.TorrentDeliveryBps, out.UsenetDeliveryBps, out.FetchBps,
+		rate(p.unknown, q.unknown), rate(p.ramFill, q.ramFill), rate(p.ramEvicted, q.ramEvicted),
+		rate(p.diskWrite, q.diskWrite), rate(p.demand, q.demand), rate(p.verified, q.verified),
+		rate(p.unobserved, q.unobserved), rate(p.readAhead, q.readAhead), rate(p.usenetRAM, q.usenetRAM),
+		rate(p.usenetDisk, q.usenetDisk), rate(p.usenetNetwork, q.usenetNetwork), rate(p.usenetUnknown, q.usenetUnknown),
+	}
+	if !valid {
+		return out, nil, true
+	}
+	// The rate bound and maximum 66-second window keep these sums in range.
+	torrent := (b.RAM - a.RAM) + (b.Disk - a.Disk) + (b.Fetch - a.Fetch) + (q.unknown - p.unknown)
+	usenet := (q.usenetRAM - p.usenetRAM) + (q.usenetDisk - p.usenetDisk) +
+		(q.usenetNetwork - p.usenetNetwork) + (q.usenetUnknown - p.usenetUnknown)
+	if torrent != b.TorrentDelivery-a.TorrentDelivery || usenet != b.UsenetDelivery-a.UsenetDelivery ||
+		q.demand-p.demand < (q.verified-p.verified)+(q.unobserved-p.unobserved) {
+		return out, nil, true
+	}
+	return out, route, true
 }
 
 type trafficRing struct {
@@ -147,9 +187,11 @@ func (h *trafficHistory) observe(now time.Time, counters trafficCounters) {
 	if elapsed > trafficStaleAfter {
 		return
 	}
-	if _, ok := w.rates(); !ok {
+	_, route, ok := w.rates()
+	if !ok {
 		return
 	}
+	w.routeGap = route == nil
 	h.current = true
 	for h.detail.n > 0 && (h.detail.n == len(h.detail.rows) || now.Sub(h.detail.at(0).to.at) >= trafficDetailWindow) {
 		h.archive(*h.detail.at(0))
@@ -165,6 +207,7 @@ func (h *trafficHistory) archive(w trafficWindow) {
 		last := h.older.at(h.older.n - 1)
 		if last.to.at.Equal(w.from.at) && last.to.at.Sub(last.from.at) < time.Minute {
 			last.to = w.to
+			last.routeGap = last.routeGap || w.routeGap
 			return
 		}
 	}
@@ -178,9 +221,12 @@ func (h *trafficHistory) snapshot(now time.Time) *dashboardTraffic {
 	if !h.current || age < 0 || age > trafficStaleAfter {
 		return nil
 	}
-	out, _ := h.detail.at(h.detail.n - 1).rates()
+	out, currentRoute, _ := h.detail.at(h.detail.n - 1).rates()
 	out.AgeMS = age.Milliseconds()
 	out.History = make([][7]int64, 0, h.older.n+h.detail.n)
+	if currentRoute != nil {
+		out.RouteHistory = make([]*[17]int64, 0, cap(out.History))
+	}
 	for _, ring := range []*trafficRing{&h.older, &h.detail} {
 		for i := 0; i < ring.n; i++ {
 			w := ring.at(i)
@@ -188,8 +234,14 @@ func (h *trafficHistory) snapshot(now time.Time) *dashboardTraffic {
 			if age >= trafficRetention {
 				continue
 			}
-			r, ok := w.rates()
+			r, route, ok := w.rates()
 			if ok {
+				if out.RouteHistory != nil {
+					if route != nil {
+						route[0] = age.Milliseconds()
+					}
+					out.RouteHistory = append(out.RouteHistory, route)
+				}
 				out.History = append(out.History, [7]int64{age.Milliseconds(), r.IntervalMS,
 					r.TorrentBps, r.UsenetBps, r.DeliveryBps, r.RAMBps, r.DiskBps})
 			}

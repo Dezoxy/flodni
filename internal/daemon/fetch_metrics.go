@@ -57,14 +57,20 @@ func startDemand(kind, attempt int) {
 func fetchDemand(ctx context.Context, kind, attempt int, source subtitleFileKey, off int64, dst []byte) (int, error) {
 	startDemand(kind, attempt)
 	defer fetchMetrics.inFlight[kind].Add(-1)
-	return nativeBridge.FetchDemand(ctx, source.hash, source.fileID, source.size, off, dst)
+	pm := demandSnapshot(source, off, len(dst))
+	n, err := nativeBridge.FetchDemand(ctx, source.hash, source.fileID, source.size, off, dst)
+	countEngineDemand(pm, off, n)
+	return n, err
 }
 
 // An SSD tail miss uses the caller's destination and leaves the head pump alone.
 func fetchTailDemand(ctx context.Context, source subtitleFileKey, off int64, dst []byte) (int, error) {
 	startDemand(demandDirect, 0)
 	defer fetchMetrics.inFlight[demandDirect].Add(-1)
-	return nativeBridge.FetchBlockContext(ctx, source.hash, source.fileID, off, dst)
+	pm := demandSnapshot(source, off, len(dst))
+	n, err := nativeBridge.FetchBlockContext(ctx, source.hash, source.fileID, off, dst)
+	countEngineDemand(pm, off, n)
+	return n, err
 }
 
 var dataSlotWaits torr.WaitMetrics
