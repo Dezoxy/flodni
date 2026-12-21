@@ -120,7 +120,7 @@ example file or request log.
 | `LINK_ROOT`, `CLOUD_ROOT` | `/media/cloud-downloads` and `/cloud/virtual`. Set the same values in the importer's environment if you override them. |
 | `BRIDGE_PUBLIC_TRACKERS` | Empty. Optional newline-separated public UDP tracker URLs. |
 | `BRIDGE_CLIENT_HISTORY` | `0` by default. Set to `1` for [client history checks](#client-history-checks). Other values prevent server startup. |
-| `BRIDGE_TORRENT_READINESS` | `0` by default. Set to `observe` for [torrent mapping observations](#torrent-mapping-observations). Other values prevent server startup. |
+| `BRIDGE_TORRENT_READINESS` | `0` by default. Use `observe` for [mapping checks](#torrent-mapping-observations) or `mounted` for [Core header checks](#mounted-torrent-observations). Other values prevent server startup. |
 | `FLODNI_USENET_ENABLED` | Set to `1` to enable SAB file uploads. |
 | `FLODNI_USENET_CONNECTIONS` | When enabled, match the reader's connection count. |
 | `FLODNI_USENET_CATALOG_QUOTA_BYTES` | When enabled, match the reader's catalog limit in bytes. |
@@ -220,13 +220,44 @@ For packs, Bridge checks only the files Core returned. It cannot detect
 an omitted episode from a season request alone or independently verify
 the reported indices and sizes against the mount.
 
-Bridge makes no extra requests and opens no media. The result cannot
-delay publication, undo a Core stub change, confirm an import or predict
-playback. A staged job still reports `stoppedUP` with progress 1 even
-when a file is unreadable. There is no enforcement or readiness retry.
-To disable observations, unset the variable and restart after draining
-filings. The journal format is unchanged. An interrupted `metaDL` job
-still becomes an error on restart.
+The `observe` setting adds no requests. Bridge opens no media in any
+mode. Both observation modes run after publication. A staged job still
+reports `stoppedUP` with progress 1 even when a file is unreadable.
+Neither mode protects a previous stub, confirms an import or predicts
+playback. There is no enforcement or readiness retry. To disable
+observations, unset the variable and restart after draining filings.
+The journal format is unchanged. An interrupted `metaDL` job still
+becomes an error on restart.
+
+#### Mounted torrent observations
+
+Set `BRIDGE_TORRENT_READINESS=mounted` to have Core check headers after
+the mapping passes. This requires Core's `torrent_import_readiness`
+setting and an existing scoped token with `library` permission. Bridge
+uses the same token file as the add request. It needs no mount access
+or additional scope. A missing token, disabled endpoint or older Core
+leaves the observation inconclusive.
+
+Two background workers share eight job slots, separate from filing.
+Each turn sends one `POST /api/library/readiness` with the full hash,
+Core file index, size and original relative virtual path. Each job has
+one file in flight at a time. After a successful sample, a pack goes
+to the back of the queue. Bridge uses a seven-second socket timeout
+and checks the elapsed time while reading the reply, capped at 1 KiB.
+It follows no redirects. A slow connection can occupy a worker.
+
+Bridge logs `sampled` only if Core sampled every selected file.
+Core uses verified local data through its own mount. The first
+inconclusive file stops the pass with `inconclusive_busy`,
+`inconclusive_timeout`, `inconclusive_mismatch` or
+`inconclusive_unavailable`. A full Bridge queue also gives
+`inconclusive_busy`. These results cannot establish swarm failure.
+Removing a job discards remaining checks and late results, including
+after a new grab of the same hash. In-flight requests can still finish
+on Core. Pending observations are lost on restart.
+
+Before switching to an earlier Bridge, unset `BRIDGE_TORRENT_READINESS`
+or set it to `0`. Earlier builds can reject `mounted` at startup.
 
 #### Radarr movie title warnings
 

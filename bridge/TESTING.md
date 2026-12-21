@@ -60,8 +60,11 @@ The fixture can return bytes, report a different size or raise a timeout.
 This tests how Bridge interprets evidence. It does not impose a deadline
 on a blocked system call. The running observer never supplies a reader.
 A successful sample says nothing about the tail or the rest of the file.
-Real mount access, isolation from playback accounting and restart-safe
-completion holds remain future work.
+
+The [mounted observer tests](tests/test_mounted_observer.py) exercise
+Bridge scheduling and the HTTP contract with simulated Core responses.
+Core owns the actual [mounted check](../README.md#mounted-torrent-header-check).
+Observations leave completion unchanged.
 
 ## Application imports and mounted reads
 
