@@ -3845,17 +3845,22 @@ def dashboard_title(job, credentials):
     return title
 
 
-def dashboard_job(job, torrent, rejection, history, credentials):
+def dashboard_group(job, torrent, history):
+    """Fixed labels for a whole journal. Read each cached outcome only once."""
+    category = job.get("category")
     if torrent:
-        app = CATEGORIES[job["category"]]
+        app = CATEGORIES.get(category, "unknown")
         stage = {
             "metaDL": "in_progress",
             "checkingDL": "in_progress",
+            "stoppedDL": "on_hold",
             "stoppedUP": "staged",
             "error": "failed",
         }.get(job.get("state"), "unknown")
     else:
-        app = {"sonarr-usenet": "sonarr", "radarr-usenet": "radarr"}[job["category"]]
+        app = {"sonarr-usenet": "sonarr", "radarr-usenet": "radarr"}.get(
+            category, "unknown"
+        )
         stage = {
             "Queued": "in_progress",
             "Paused": "on_hold",
@@ -3863,31 +3868,51 @@ def dashboard_job(job, torrent, rejection, history, credentials):
             "Failed": "failed",
         }.get(job.get("status"), "unknown")
     outcome = "unknown"
-    if stage == "staged" and history is not None:
+    if stage == "staged" and history is not None and app != "unknown":
         cached = history.outcome(job, evict=False)
         if cached in CLIENT_OUTCOMES:
             outcome = cached
-    reason = "none" if stage in ("in_progress", "staged") else "unknown"
-    detail = ""
+    reason = "none"
     if stage == "on_hold":
-        reason = {
-            USENET_TEMPORARY: "temporary",
-            USENET_INTERRUPTED: "interrupted",
-        }.get(job.get("fail_message"), "unknown")
-    elif (
-        not torrent and stage == "failed" and job.get("fail_message") == USENET_REJECTED
+        reason = (
+            "readiness"
+            if torrent
+            else {
+                USENET_TEMPORARY: "temporary",
+                USENET_INTERRUPTED: "interrupted",
+            }.get(job.get("fail_message"), "unknown")
+        )
+    return app, "torrent" if torrent else "usenet", stage, reason, outcome
+
+
+def dashboard_job(job, group, rejection, credentials):
+    app, protocol, stage, reason, outcome = group
+    if app == "unknown":
+        raise ValueError("invalid dashboard job category")
+    detail = ""
+    if (
+        stage == "failed"
+        and protocol == "usenet"
+        and job.get("fail_message") == USENET_REJECTED
     ):
         reason = "rejected"
         detail = DASHBOARD_DETAILS.get(rejection, "")
-    return {
+    elif stage in ("unknown", "failed"):
+        reason = "unknown"
+    row = {
         "app": app,
-        "protocol": "torrent" if torrent else "usenet",
+        "protocol": protocol,
         "title": dashboard_title(job, credentials),
         "stage": stage,
         "outcome": outcome,
         "reason": reason,
         "detail": detail,
     }
+    # Earlier Dashboard versions reject the entire snapshot if a torrent
+    # row uses the Usenet-only on_hold stage.
+    if reason == "readiness":
+        row.update(stage="unknown", reason="unknown", readiness_hold=True)
+    return row
 
 
 DASHBOARD_EVENTS = SUBMISSIONS | CLIENT_EVENTS | {"failed", "held", "rejected"}
@@ -3947,8 +3972,8 @@ def dashboard_history(counts):
 
 
 def dashboard_snapshot(server, history):
-    """Bound work under each lock. Reserve half the result for each busy journal."""
-    total = 0
+    """Count all jobs but only screen titles for the bounded detail lists."""
+    groups = Counter()
     torrents, news = [], []
     for source, rows in ((server.store, torrents), (server.usenet, news)):
         if source is None:
@@ -3958,20 +3983,46 @@ def dashboard_snapshot(server, history):
         try:
             torrent = source is server.store
             jobs = source.torrents if torrent else source.jobs
-            total += len(jobs)
-            for uid, job in islice(reversed(jobs.items()), DASHBOARD_LIMIT):
-                rejection = "" if torrent else source.rejection_messages.get(uid, "")
-                rows.append(
-                    dashboard_job(job, torrent, rejection, history, server.credentials)
-                )
+            for uid, job in reversed(jobs.items()):
+                group = dashboard_group(job, torrent, history)
+                groups[group] += 1
+                if len(rows) < DASHBOARD_LIMIT:
+                    rejection = (
+                        "" if torrent else source.rejection_messages.get(uid, "")
+                    )
+                    rows.append(
+                        dashboard_job(job, group, rejection, server.credentials)
+                    )
         finally:
             source.lock.release()
+    total = groups.total()
+    usenet = (
+        "enabled"
+        if server.usenet is not None
+        else ("unavailable" if usenet_enabled() else "disabled")
+    )
     take = min(len(torrents), DASHBOARD_LIMIT - min(len(news), DASHBOARD_LIMIT // 2))
     return {
         "version": server.bridge_version,
         "jobs": torrents[:take] + news[: DASHBOARD_LIMIT - take],
         "total_jobs": total,
         "truncated": total > DASHBOARD_LIMIT,
+        "status": {
+            "sampled_at": int(time.time()),
+            "usenet": usenet,
+            "history_checks": history is not None,
+            "groups": [
+                {
+                    "app": app,
+                    "protocol": protocol,
+                    "stage": stage,
+                    "reason": reason,
+                    "outcome": outcome,
+                    "count": n,
+                }
+                for (app, protocol, stage, reason, outcome), n in sorted(groups.items())
+            ],
+        },
     }
 
 

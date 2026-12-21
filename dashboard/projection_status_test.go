@@ -1,0 +1,127 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+const statusGroup = `{"app":"sonarr","protocol":"usenet","stage":"failed","reason":"none","outcome":"unknown","count":1}`
+const statusFields = `"status":{"sampled_at":1800000000,"usenet":"enabled","history_checks":true,"groups":[`
+const bridgeStatus = statusFields + statusGroup + `]}`
+
+func TestBridgeStatusProjection(t *testing.T) {
+	checkProjection(t, bridgeJSON, bridgeStatus, bridgeStatus)
+	extra := strings.NewReplacer(`"sampled_at"`, `"url":"private","sampled_at"`, `"count"`, `"title":"private","count"`).Replace(bridgeStatus)
+	checkProjection(t, bridgeJSON, extra, bridgeStatus)
+	checkProjection(t, bridgeJSON, "", "")
+	checkProjection(t, coreJSON, bridgeStatus, "")
+	for _, second := range []string{"1", "253402300799"} {
+		boundary := strings.Replace(bridgeStatus, "1800000000", second, 1)
+		checkProjection(t, bridgeJSON, boundary, boundary)
+	}
+
+	for _, tc := range []struct{ old, invalid string }{
+		{"1800000000", "0"}, {"1800000000", "253402300800"}, {"1800000000", "1.5"},
+		{`"enabled"`, `"private"`}, {`"enabled"`, `"disabled"`}, {`"enabled"`, `"unavailable"`},
+		{`"history_checks":true`, `"checks":true`}, {"true", "1"}, {"true", `false,"history_checks":true`},
+		{"sonarr", "private"}, {`"protocol":"usenet"`, `"protocol":"private"`},
+		{"failed", "private"}, {"failed", "on_hold"}, {"none", "rejected"}, {"unknown", "imported"},
+		{`"count":1`, `"count":0`}, {`"count":1`, `"count":2`}, {`"count":1`, `"count":1.5`},
+		{`"count":1`, `"count":1,"count":1`}, {statusGroup, ""}, {statusGroup, "null"},
+		{"[" + statusGroup + "]", "null"},
+	} {
+		checkProjection(t, bridgeJSON, strings.Replace(bridgeStatus, tc.old, tc.invalid, 1), "")
+	}
+}
+
+func TestBridgeStatusCompleteJournal(t *testing.T) {
+	const held = `{"app":"radarr","protocol":"torrent","stage":"on_hold","reason":"readiness","outcome":"unknown","count":4}`
+	const staged = `{"app":"sonarr","protocol":"usenet","stage":"staged","reason":"none","outcome":"imported","count":1}`
+	const other = `{"app":"unknown","protocol":"usenet","stage":"on_hold","reason":"interrupted","outcome":"unknown","count":1}`
+	rows := strings.Repeat(jobJSON+",", 199) + jobJSON
+	base := fmt.Sprintf(`{"version":"2026.12.1","total_jobs":206,"truncated":true,"jobs":[%s]}`, rows)
+	visible := strings.Replace(statusGroup, `"count":1`, `"count":200`, 1)
+	full := statusFields + strings.Join([]string{visible, held, staged, other}, ",") + "]}"
+	check := func(body, extra string, want bool) {
+		t.Helper()
+		got, ok := project([]byte(withFields(body, extra)), true, nil)
+		out := object(got)
+		if !ok || (out["status"] != nil) != want || out["jobs"] == nil {
+			t.Error("unexpected status or missing jobs")
+		}
+	}
+	check(base, full, true)
+	for _, bad := range []string{
+		strings.Replace(full, "readiness", "temporary", 1),
+		strings.Replace(full, "interrupted", "readiness", 1),
+		strings.Replace(full, "true", "false", 1),
+		strings.Replace(full, `"app":"sonarr","protocol":"usenet","stage":"staged"`, `"app":"unknown","protocol":"usenet","stage":"staged"`, 1),
+		strings.Replace(full, other, staged, 1),
+		strings.Replace(full, "imported", "private", 1),
+		strings.Replace(full, "200", "199", 1),
+	} {
+		check(base, bad, false)
+	}
+	for _, mode := range []string{"disabled", "unavailable"} {
+		empty := strings.NewReplacer("enabled", mode, "true", "false").Replace(statusFields) + "]}"
+		check(`{"version":"2026.12.1","total_jobs":0,"truncated":false,"jobs":[]}`, empty, true)
+	}
+}
+
+func TestBridgeStatusGroupLimit(t *testing.T) {
+	var groups []string
+	for _, app := range []string{"sonarr", "radarr", "unknown"} {
+		for _, protocol := range []string{"torrent", "usenet"} {
+			add := func(stage, reason, outcome string) {
+				groups = append(groups, fmt.Sprintf(`{"app":%q,"protocol":%q,"stage":%q,"reason":%q,"outcome":%q,"count":1}`,
+					app, protocol, stage, reason, outcome))
+			}
+			for _, stage := range []string{"in_progress", "staged", "failed", "unknown"} {
+				add(stage, "none", "unknown")
+			}
+			if app != "unknown" {
+				for _, outcome := range []string{"imported", "failed", "mixed", "partial", "unavailable"} {
+					add("staged", "none", outcome)
+				}
+			}
+			if protocol == "torrent" {
+				add("on_hold", "readiness", "unknown")
+			} else {
+				for _, reason := range []string{"temporary", "interrupted", "unknown"} {
+					add("on_hold", reason, "unknown")
+				}
+			}
+		}
+	}
+	projectGroups := func(rows []string) output {
+		raw := "{" + statusFields + strings.Join(rows, ",") + "]}}"
+		return statusProjection(object(object([]byte(raw))["status"]), int64(len(rows)))
+	}
+	if len(groups) != 56 || projectGroups(groups) == nil || projectGroups(append(groups, groups[0])) != nil {
+		t.Error("unexpected status group limit")
+	}
+}
+
+func TestBridgeReadinessHold(t *testing.T) {
+	const job = `{"app":"radarr","protocol":"torrent","title":"Example","stage":"unknown","outcome":"unknown","reason":"unknown","detail":""}`
+	for _, tc := range []struct{ row, marker, stage, reason string }{
+		{job, "true", "on_hold", "readiness"},
+		{job, "", "unknown", "unknown"},
+		{job, "false", "unknown", "unknown"},
+		{job, `"true"`, "unknown", "unknown"},
+		{strings.Replace(job, "torrent", "usenet", 1), "true", "unknown", "unknown"},
+		{strings.Replace(job, "unknown", "failed", 1), "true", "failed", "unknown"},
+		{jobJSON, "true", "failed", "rejected"},
+	} {
+		row := tc.row
+		if tc.marker != "" {
+			row = withFields(row, `"readiness_hold":`+tc.marker)
+		}
+		got, ok := project([]byte(strings.Replace(bridgeJSON, jobJSON, row, 1)), true, nil)
+		jobs, valid := read[[]map[string]string](object(got)["jobs"])
+		if !ok || !valid || len(jobs) != 1 || jobs[0]["stage"] != tc.stage || jobs[0]["reason"] != tc.reason || len(jobs[0]) != 7 {
+			t.Error("unexpected projected readiness hold")
+		}
+	}
+}

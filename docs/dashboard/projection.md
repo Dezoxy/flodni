@@ -68,6 +68,12 @@ data. A missing block cannot establish that a component is disabled.
 
 ## Bridge
 
+The optional [journal status](../bridge/dashboard.md#current-journal-status)
+covers both complete journals. Dashboard validates fixed labels and
+counts against the total before displaying the groups. Invalid status
+leaves individual jobs available. A torrent readiness hold becomes
+`on_hold` with reason `readiness` in the projected list.
+
 The [history projection](../../dashboard/projection_history.go) adds
 optional [Bridge history](../bridge/dashboard.md#dashboard-history) to
 `GET /api/bridge`. It accepts at most 120 rows across 30 UTC dates ending

@@ -444,9 +444,10 @@ class ReadinessEnforcementChecks(LocalBridgeTest):
         self.assertIn(
             "On hold", next(iter(self.bridge.status_snapshot(self.store, None)))
         )
-        self.assertEqual(
-            self.bridge.dashboard_job(held, True, None, None, ())["stage"], "unknown"
-        )
+        group = self.bridge.dashboard_group(held, True, None)
+        row = self.bridge.dashboard_job(held, group, None, ())
+        self.assertEqual(row["stage"], "unknown")
+        self.assertIs(row["readiness_hold"], True)
         with self.bridge.open_directory(self.root) as state:
             self.assertFalse(
                 any(

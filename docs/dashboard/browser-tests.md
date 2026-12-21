@@ -64,6 +64,8 @@ the same after the refreshed content appears.
   of viewer responses.
 - `#imports` orders Bridge jobs by priority and hides an unsafe title.
   The suite combines quick filters with local search and resets both.
+  It checks complete journal totals alongside a capped title list and
+  identifies a torrent waiting for readiness confirmation.
 - `#service-health` checks all three versions and opens the recent checks.
   A pending check becomes a Core failure while Bridge stays online.
   A manual refresh recovers after the fault clears.

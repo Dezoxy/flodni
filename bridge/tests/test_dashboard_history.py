@@ -111,6 +111,10 @@ class DashboardHistoryChecks(LocalBridgeTest):
         self.store.torrents["row"] = self.store.new_job(
             "f" * 40, "Film", "radarr-cloud"
         )
+        # Samples from separate HTTP requests may span a second.
+        self.enterContext(
+            patch.object(self.bridge.time, "time", return_value=1800000000)
+        )
         with patch.object(self.bridge.Bridge, "counts", None):
             baseline = self.read()
             self.assertNotIn("history", baseline)
@@ -185,6 +189,21 @@ class DashboardHistoryChecks(LocalBridgeTest):
                 + " (Flodni HTTP 422, nzb_no_supported_video, opaque_or_ambiguous)"
             )
         snapshot = self.read()
+        # Even 66 groups (three applications including unknown, ten
+        # torrent and twelve Usenet combinations) at maximum field
+        # widths fit alongside 200 titles and all 120 daily records.
+        largest_group = {
+            "app": "unknown",
+            "protocol": "torrent",
+            "stage": "in_progress",
+            "reason": "interrupted",
+            "outcome": "unavailable",
+            "count": largest,
+        }
+        snapshot["status"]["groups"] = [largest_group] * 66
+        self.assertLessEqual(
+            len(json.dumps(snapshot, ensure_ascii=False).encode()), 256 << 10
+        )
         self.assertEqual(len(snapshot["jobs"]), 200)
         self.assertEqual(
             snapshot["jobs"][0]["detail"], "nzb_no_supported_video.opaque_or_ambiguous"
