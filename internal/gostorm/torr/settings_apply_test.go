@@ -24,7 +24,7 @@ func newSettingsFixture(t *testing.T) *settingsFixture {
 	f := &settingsFixture{storage: torrstor.NewStorage(128 * mib)}
 	base := sets.DefaultBTSets()
 	oldBts, oldSets := bts, sets.BTsets
-	oldStore, oldDef := storeSettings, storeDefaults
+	oldStore, oldDef, oldCommit := storeSettings, storeDefaults, commitSettings
 	oldDrop, oldDisc, oldConn, oldWait := dropAllTorrentFn, disconnectFn, connectFn, settleWait
 	oldProbe := playbackProbe.Load()
 
@@ -33,6 +33,7 @@ func newSettingsFixture(t *testing.T) *settingsFixture {
 	bts.storage = f.storage
 	storeSettings = func(s *sets.BTSets) { sets.Normalize(s); sets.BTsets = s }
 	storeDefaults = func() { sets.BTsets = sets.DefaultBTSets() }
+	commitSettings = func(s *sets.BTSets) error { storeSettings(s); return nil }
 	dropAllTorrentFn = func() { f.drops++ }
 	disconnectFn = func() { f.disconnects++ }
 	connectFn = func() error { f.connects++; return nil }
@@ -40,7 +41,7 @@ func newSettingsFixture(t *testing.T) *settingsFixture {
 	SetPlaybackProbe(func() int { return f.playing })
 	t.Cleanup(func() {
 		bts, sets.BTsets = oldBts, oldSets
-		storeSettings, storeDefaults = oldStore, oldDef
+		storeSettings, storeDefaults, commitSettings = oldStore, oldDef, oldCommit
 		dropAllTorrentFn, disconnectFn, connectFn, settleWait = oldDrop, oldDisc, oldConn, oldWait
 		playbackProbe.Store(oldProbe)
 	})
@@ -179,5 +180,92 @@ func TestDefaultsRebuildOnlyWhenAClientFieldDiffers(t *testing.T) {
 	}
 	if err := SetDefSettings(true); err != nil || f.connects != 1 {
 		t.Fatalf("forced reset: err=%v connects=%d", err, f.connects)
+	}
+}
+
+func TestUpdateSettingsMergesCurrentValuesUnderLock(t *testing.T) {
+	f := newSettingsFixture(t)
+	f.playing = 1
+	sets.BTsets.BlockListURL = "private"
+	sets.BTsets.SslKey = "private"
+	sets.BTsets.DisableUPNP = true
+	before := sets.Snapshot()
+	edit := func(next *sets.BTSets) error {
+		if settingsMu.TryLock() {
+			settingsMu.Unlock()
+			t.Fatal("snapshot edit outside the settings lock")
+		}
+		next.DisableDHT = true
+		return nil
+	}
+	var refused *RestartRefused
+	if err := UpdateSettings(false, edit); !errors.As(err, &refused) || f.rebuilt() || sets.Snapshot() != before {
+		t.Fatal("unforced rebuild must refuse atomically")
+	}
+	if err := UpdateSettings(true, edit); err != nil {
+		t.Fatal(err)
+	}
+	before.DisableDHT = true
+	if f.connects != 1 || sets.Snapshot() != before {
+		t.Fatal("forced edit lost a hidden value or missed the restart")
+	}
+	if err := UpdateSettings(false, func(next *sets.BTSets) error {
+		next.CacheSize = 256 * mib
+		return nil
+	}); err != nil || f.connects != 1 || f.storage.Capacity() != 256*mib {
+		t.Fatal("hot edit was not applied in place")
+	}
+}
+
+func TestUpdateSettingsRefusedDoesNotStore(t *testing.T) {
+	f := newSettingsFixture(t)
+	before := sets.Snapshot()
+	rejected := errors.New("invalid edit")
+	err := UpdateSettings(true, func(next *sets.BTSets) error {
+		next.EnableIPv6 = false
+		return rejected
+	})
+	if !errors.Is(err, rejected) || f.rebuilt() || sets.Snapshot() != before {
+		t.Fatal("rejected edit must not reach storage or restart")
+	}
+	prev := sets.ReadOnly
+	t.Cleanup(func() { sets.ReadOnly = prev })
+	sets.ReadOnly = true
+	if err := UpdateSettings(true, func(*sets.BTSets) error { return nil }); err == nil {
+		t.Fatal("read-only storage reported success")
+	}
+}
+
+func TestUpdateSettingsReportsReconnectFailure(t *testing.T) {
+	f := newSettingsFixture(t)
+	failure := errors.New("connect failed")
+	connectFn = func() error { f.connects++; return failure }
+	err := UpdateSettings(true, func(next *sets.BTSets) error {
+		next.DisableDHT = true
+		return nil
+	})
+	if !errors.Is(err, failure) || f.connects != 1 || !sets.Snapshot().DisableDHT {
+		t.Fatal("the edit is stored but its failed restart must be reported")
+	}
+	if err := SetSettings(changed(func(s *sets.BTSets) { s.DisableDHT = false }), true); err != nil {
+		t.Fatal("legacy settings changed their reconnect response")
+	}
+}
+
+func TestUpdateSettingsFailedCommitKeepsLiveEngine(t *testing.T) {
+	f := newSettingsFixture(t)
+	f.playing = 1
+	before := sets.Snapshot()
+	failure := errors.New("commit failed")
+	commitSettings = func(*sets.BTSets) error { return failure }
+	for _, rebuild := range []bool{false, true} {
+		err := UpdateSettings(true, func(next *sets.BTSets) error {
+			next.CacheSize *= 2
+			next.DisableDHT = rebuild
+			return nil
+		})
+		if !errors.Is(err, failure) || sets.Snapshot() != before || f.rebuilt() || f.storage.Capacity() != before.CacheSize {
+			t.Fatal("a failed commit must not apply hot settings or interrupt playback")
+		}
 	}
 }

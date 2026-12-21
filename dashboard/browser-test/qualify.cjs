@@ -531,6 +531,7 @@ async function telemetry(page, lab) {
   async function navigate(id) {
     await page.locator('#views a[href="#' + id + '"]').click();
     await loaded(page, id);
+    assert.equal(await page.locator('a[href="#settings"]').count(), 0);
     lab.expect(routes[id].api, assets(id));
     assert.ok(lab.safe(await page.content()), 'private DOM marker');
     await page.setViewportSize({ width: 320, height: 844 });
@@ -727,11 +728,117 @@ async function viewerRates(page, lab, id) {
   if (!playback) assert.ok(await page.locator('.net-viewers').isHidden());
 }
 
+const adminReads = ['/api/admin/access', '/api/admin/config'];
+const adminWrites = ['/api/admin/config', '/api/admin/engine', '/api/admin/restart'];
+
+async function settings(page, lab) {
+  const link = page.locator('#views a[href="#settings"]');
+  const config = page.locator('#flodni-form button[type=submit]');
+  const engine = page.locator('#gostorm-form button[type=submit]');
+  const search = page.locator('#setting-search');
+  const field = name => page.locator('[name="' + name + '"]');
+  const admin = lab.admin;
+  // A deep link must resolve to the viewer when the assertion is missing
+  // or Core rejects it. Only the second request may even reach Core.
+  for (const identity of [null, 'denied']) {
+    admin.identity = identity;
+    if (identity) await page.reload();
+    else await page.goto(lab.origin + '/#settings');
+    await loaded(page, 'overview');
+    assert.equal(await link.count(), 0);
+    assert.equal(await config.count(), 0);
+    assert.deepEqual(admin.calls, identity ? ['access'] : []);
+    assert.deepEqual(lab.traffic.filter(r => r.path.startsWith('/api/admin/')),
+      [{ path: '/api/admin/access', status: 403 }]);
+    assert.deepEqual(lab.sources, ['core']);
+    lab.traffic.length = lab.sources.length = admin.calls.length = 0;
+  }
+  admin.identity = 'approved';
+  await page.reload();
+  await page.waitForSelector('#gostorm-form button[type=submit]:enabled');
+  await page.waitForSelector('#flodni-form button[type=submit]:enabled');
+  assert.equal(await link.getAttribute('aria-current'), 'page');
+  assert.deepEqual(admin.calls.slice().sort(), ['access', 'config', 'engine:get']);
+  assert.equal(await field('plex_token').inputValue(), '');
+  assert.equal(await field('disk_warmup_quota_gb').inputValue(), '15');
+  assert.equal(await field('disableDHT').isChecked(), false);
+  assert.match(await page.locator('#readahead-metric').innerText(), /96 MB .*256 MB/);
+
+  await search.fill('network PeersListenPort');
+  assert.equal(await page.locator('#search-results button').count(), 1);
+  await search.press('Enter');
+  await page.waitForSelector('[name=peersListenPort]:focus');
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= width,
+      'settings overflow at ' + width);
+  }
+  await page.locator('[data-mode=simple]').click();
+  assert.ok(await field('peersListenPort').isHidden());
+  await search.fill('ssd quota');
+  await page.locator('#search-results button').click();
+  await field('disk_warmup_quota_gb').fill('37');
+  await config.click();
+  await page.locator('#flodni-status', { hasText: 'Config saved. Restart Core to apply.' }).waitFor();
+  assert.equal(admin.config.disk_warmup_quota_gb, 37);
+  assert.equal(admin.config.plex.token, '');
+  assert.equal(admin.config.dynamic_cache_quota, true);
+
+  const prompts = [];
+  let consent = false;
+  page.on('dialog', async dialog => {
+    prompts.push(dialog.message());
+    if (consent) await dialog.accept();
+    else await dialog.dismiss();
+  });
+  await field('responsiveMode').uncheck();
+  assert.ok(await field('adaptiveShield').isDisabled());
+  await engine.click();
+  await page.locator('#gostorm-status', { hasText: 'Engine settings applied live.' }).waitFor();
+  assert.equal(admin.engine.AdaptiveShield, false);
+  assert.equal(admin.engine.CacheSize, 128 * 1048576 + 8);
+  assert.deepEqual(prompts, []);
+  admin.conflict = true;
+  await field('useDisk').uncheck();
+  await engine.click();
+  await page.locator('#gostorm-status', { hasText: 'Apply cancelled.' }).waitFor();
+  assert.match(prompts.shift(), /active playback/);
+  assert.deepEqual(admin.forced, [false, false]);
+  assert.equal(admin.engine.UseDisk, true);
+  consent = true;
+  await engine.click();
+  await page.locator('#gostorm-status', { hasText: 'Engine settings applied. Engine restarted.' }).waitFor();
+  assert.match(prompts.shift(), /active playback/);
+  assert.deepEqual(admin.forced, [false, false, false, true]);
+  assert.equal(admin.engine.UseDisk, false);
+
+  await page.locator('#btn-restart').click();
+  await page.locator('#restart-status', { hasText: 'Core is back online.' }).waitFor();
+  assert.match(prompts.shift(), /Restart Core/);
+  assert.deepEqual(prompts, []);
+  assert.equal(admin.calls.filter(call => call === 'restart').length, 1);
+  assert.ok(lab.safe(await page.content()), 'private DOM marker');
+  await page.waitForSelector('#btn-restart:enabled');
+  admin.identity = 'denied';
+  await field('disk_warmup_quota_gb').fill('50');
+  await config.click();
+  await page.locator('main').getByText(/Settings access denied/).waitFor();
+  assert.equal(admin.config.disk_warmup_quota_gb, 37);
+  assert.equal(await link.count(), 0);
+  assert.equal(await page.locator('main form').count(), 0);
+  assert.ok(lab.safe(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))));
+  assert.deepEqual(lab.traffic.filter(r => r.status >= 400).map(r => r.status), [409, 409, 403]);
+  assert.deepEqual(lab.sources, []);
+  lab.traffic.length = 0;
+  lab.expect([]);
+}
+
 async function visit(browser, lab, id) {
   const mobilePoll = Boolean(lab.viewers) || (!lab.telemetry && ['overview', 'playback', 'cache'].includes(id));
   const context = await browser.newContext({
     httpCredentials: lab.credentials, ignoreHTTPSErrors: true, serviceWorkers: 'block',
-    isMobile: mobilePoll || id === 'imports', hasTouch: mobilePoll || id === 'imports',
+    isMobile: mobilePoll || id === 'imports' || id === 'settings',
+    hasTouch: mobilePoll || id === 'imports' || id === 'settings',
     viewport: { width: 1440, height: 940 }, colorScheme: 'light', reducedMotion: 'reduce',
   });
   const errors = [];
@@ -739,7 +846,10 @@ async function visit(browser, lab, id) {
     await context.route('**/*', route => {
       const request = route.request();
       const url = new URL(request.url());
-      if (url.origin === lab.origin && request.method() === 'GET' && !url.search && paths.includes(url.pathname)) {
+      const allowed = request.method() === 'GET'
+        ? paths.includes(url.pathname) || (lab.admin && [...assets('settings'), ...adminReads].includes(url.pathname))
+        : lab.admin && request.method() === 'POST' && adminWrites.includes(url.pathname);
+      if (url.origin === lab.origin && !url.search && allowed) {
         return route.continue();
       }
       errors.push('unexpected browser request');
@@ -758,9 +868,17 @@ async function visit(browser, lab, id) {
       // Chrome and WebKit can report the deliberately failed HTTP response.
       if (lab.failCore && message.location().url === lab.origin + '/api/core' &&
           /^Failed to load resource: .*502/.test(message.text())) return;
+      if (lab.admin && message.location().url.startsWith(lab.origin + '/api/admin/') &&
+          /^Failed to load resource: .*(403|409)/.test(message.text())) return;
       errors.push('browser console error');
     });
 
+    if (id === 'settings') {
+      await settings(page, lab);
+      assert.deepEqual(errors, []);
+      console.log('settings passed');
+      return;
+    }
     const polling = ['overview', 'live-network', 'playback', 'cache', 'usenet'].includes(id);
     // Keep timed requests out of the interaction checks, including navigation
     // from Imports to Live network. Advance the clock explicitly below.
@@ -771,6 +889,7 @@ async function visit(browser, lab, id) {
     }
     await page.goto(lab.origin + (id === 'overview' ? '/' : '/#' + id));
     await loaded(page, id);
+    assert.equal(await page.locator('a[href="#settings"]').count(), 0);
     lab.expect(routes[id].api, [...shell, ...assets(id)]);
     assert.ok(lab.safe(await page.content()), 'private DOM marker');
     await page.getByText('Dark', { exact: true }).click();
@@ -850,6 +969,10 @@ async function qualify() {
         lab.telemetry = { active: false, age: 0 };
         await visit(browser, lab, 'overview');
         lab.telemetry = null;
+        await withDashboard(binary, async admin => {
+          await admin.checkBoundary([...assets('settings'), ...adminReads, ...adminWrites]);
+          await visit(browser, admin, 'settings');
+        }, { admin: true });
       } finally {
         await browser.close();
       }

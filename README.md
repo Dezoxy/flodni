@@ -38,7 +38,7 @@ Uncached ranges still need an available source.
 |---|---|---|
 | [Core](docs/getting-started/overview.md) | One Go binary for the torrent engine, optional Usenet reader, filesystem and control API. | Yes |
 | [Bridge](bridge/README.md) | Accept Sonarr and Radarr jobs and stage links to files on the mount. | No |
-| [Dashboard](dashboard/README.md) | Monitor Core and Bridge in [nine read-only views](dashboard/README.md#views) behind a private HTTPS proxy. | No |
+| [Dashboard](dashboard/README.md) | Monitor Core and Bridge in [nine views](dashboard/README.md#views) and manage [settings](docs/dashboard/administration.md) with proxy authorization. | No |
 
 Playback goes directly through Core. Manage settings in its
 [panel](docs/deploy/authentication.md#finding-a-setting-in-the-control-panel)

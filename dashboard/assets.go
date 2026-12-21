@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	_ "embed"
 	"net/http"
 )
@@ -46,6 +47,10 @@ var (
 	importsCSS []byte
 	//go:embed web/imports.mjs
 	importsJS []byte
+	//go:embed web/settings.css
+	settingsCSS []byte
+	//go:embed web/settings.mjs
+	settingsJS []byte
 )
 
 func registerAssets(mux *http.ServeMux) {
@@ -55,7 +60,13 @@ func registerAssets(mux *http.ServeMux) {
 			_, _ = w.Write(body)
 		})
 	}
-	asset("/{$}", "text/html", indexHTML)
+	page := indexHTML
+	if adminConfigured() {
+		// Discovery only. A successful access check admits the view, and
+		// every settings request requires independent authorization.
+		page = bytes.Replace(page, []byte("<html "), []byte(`<html data-admin="enabled" `), 1)
+	}
+	asset("/{$}", "text/html", page)
 	asset("/style.css", "text/css", shellCSS)
 	asset("/app.mjs", "text/javascript", shellJS)
 	asset("/overview.css", "text/css", overviewCSS)
@@ -74,4 +85,6 @@ func registerAssets(mux *http.ServeMux) {
 	asset("/movies-tv.mjs", "text/javascript", moviesTVJS)
 	asset("/imports.css", "text/css", importsCSS)
 	asset("/imports.mjs", "text/javascript", importsJS)
+	asset("/settings.css", "text/css", settingsCSS)
+	asset("/settings.mjs", "text/javascript", settingsJS)
 }

@@ -116,7 +116,7 @@ func (v *XPathDBRouter) Clear(xPath string) {
 // database, or it would cache a record that was never written.
 func (v *XPathDBRouter) trySet(xPath, name string, value []byte) error {
 	db := v.getDBForXPath(xPath)
-	return tryWrite(db, func(c committer) error { return c.trySet(xPath, name, value) }, func(db GoStormDB) { db.Set(xPath, name, value) })
+	return tryWriteSet(db, xPath, name, value)
 }
 
 func (v *XPathDBRouter) tryRem(xPath, name string) error {

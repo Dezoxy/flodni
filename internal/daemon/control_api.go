@@ -20,10 +20,17 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		// The tokens are never returned; plex_token_source tells the panel whether a
 		// Plex token is in use and where it comes from ("env", "file" or "").
+		cfg := gc().Redacted()
+		if r.Pattern == dashboardAdminConfig {
+			// The Dashboard never edits the proxy policy or token store.
+			// Scoped saves preserve both settings from disk.
+			cfg.AuthJWT = nil
+			cfg.AuthTokensFile = ""
+		}
 		_ = json.NewEncoder(w).Encode(struct {
 			config.Config
 			PlexTokenSource string `json:"plex_token_source"`
-		}{gc().Redacted(), gc().PlexTokenSource()})
+		}{cfg, gc().PlexTokenSource()})
 		return
 	}
 	if r.Method == "POST" {

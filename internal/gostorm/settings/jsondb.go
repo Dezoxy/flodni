@@ -45,15 +45,19 @@ func (v *JsonDB) CloseDB() {
 }
 
 func (v *JsonDB) Set(xPath, name string, value []byte) {
+	_ = v.trySet(xPath, name, value)
+}
+
+func (v *JsonDB) trySet(xPath, name string, value []byte) error {
 	jsonObj := map[string]interface{}{}
 	if err := json.Unmarshal(value, &jsonObj); err != nil {
 		v.log(fmt.Sprintf("Set: error writing entry %s->%s", xPath, name), err)
-		return
+		return err
 	}
 	filename, err := v.xPathToFilename(xPath)
 	if err != nil {
 		v.log(fmt.Sprintf("Set: error writing entry %s->%s", xPath, name), err)
-		return
+		return err
 	}
 	v.lock(filename)
 	defer v.unlock(filename)
@@ -62,12 +66,17 @@ func (v *JsonDB) Set(xPath, name string, value []byte) {
 		// Never rebuild the file from an unreadable read: that would drop every other
 		// entry it holds.
 		v.log(fmt.Sprintf("Set: refusing to overwrite unreadable %s for %s->%s", filename, xPath, name), err)
-		return
+		return err
+	}
+	if root == nil {
+		return errors.New("invalid JSON settings root")
 	}
 	root[name] = jsonObj
 	if err := v.writeMapAsJsonFile(filename, root); err != nil {
 		v.log(fmt.Sprintf("Set: error writing entry %s->%s", xPath, name), err)
+		return err
 	}
+	return nil
 }
 
 func (v *JsonDB) Get(xPath, name string) []byte {
@@ -199,7 +208,7 @@ func (v *JsonDB) readJsonFileAsMap(filename string) (map[string]interface{}, err
 		return jsonData, nil
 	}
 	if err := json.Unmarshal(fileData, &jsonData); err != nil {
-		v.log(fmt.Sprintf("readJsonFileAsMap(%s) invalid JSON: %s", filename, fileData), err)
+		v.log(fmt.Sprintf("readJsonFileAsMap(%s) invalid JSON", filename), err)
 		return nil, err
 	}
 	return jsonData, nil

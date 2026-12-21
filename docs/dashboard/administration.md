@@ -1,0 +1,83 @@
+# Dashboard administration
+
+[Documentation](../README.md) · [Install Dashboard](install.md)
+
+The normal Dashboard login grants read access. **Settings** also requires
+an identity-aware proxy and a verified identity on Core's admin list.
+The [access decision](../architecture/decisions/0026-dashboard-administration.md)
+explains the split. Dashboard holds no Core administrator token.
+
+## Enable Settings
+
+1. Configure [scoped authentication](../deploy/authentication.md) on
+   Core. Keep the existing Dashboard source token restricted to `read`.
+   Configure [proxy identity](../deploy/authentication.md#proxy-signed-identity-idp-mode)
+   with the Dashboard application's audience and a nonempty
+   `auth_jwt.allowed_emails` list containing only administrators.
+   Restart Core after changing the list or identity settings.
+2. Keep the Core listener private. Configure the proxy to overwrite any
+   client-supplied assertion with its signed identity header. Preserve
+   Dashboard's Basic authorization and the browser's host, origin and
+   fetch metadata. Protect both internal hops. Assertions and settings
+   bodies can contain sensitive data. Disable request and response
+   logging, including headers and bodies, and disable proxy caching.
+3. Set both variables on Dashboard, using the public HTTPS origin with
+   no trailing slash, lowercase host and no default port. Match the Core
+   assertion header. Dashboard accepts `Cf-Access-Jwt-Assertion` or a
+   custom `X-` header ending in `-Jwt` or `-Assertion`. Forwarding headers
+   are excluded. Use a short name with letters, digits and hyphens.
+   Restart Dashboard. Leave both unset for a viewer-only installation.
+
+   ```sh
+   DASHBOARD_ADMIN_ORIGIN=https://dashboard.example
+   DASHBOARD_ADMIN_ASSERTION_HEADER=Cf-Access-Jwt-Assertion
+   ```
+
+4. In addition to the [viewer routes](contracts.md#http-contract),
+   forward only the following exact paths and methods. Dashboard calls
+   the corresponding fixed paths under `/api/dashboard/admin/` on Core.
+
+   | Dashboard path | Methods | Purpose |
+   |---|---|---|
+   | `/api/admin/access` | GET | Check access without reading settings |
+   | `/api/admin/config` | GET, POST | Load redacted Core settings or save changes |
+   | `/api/admin/engine` | POST | Get or set torrent engine settings |
+   | `/api/admin/restart` | POST | Request a Core restart |
+
+5. Check with an ordinary viewer and an allowed administrator. Both
+   should see monitoring views. Only the administrator should be able
+   to load settings. An access check alone never authorizes a later
+   operation. Core checks the signed assertion on every request.
+   Keep the private service APIs outside this proxy.
+
+Writes require a matching HTTPS Origin, same-origin fetch metadata
+and JSON. Pass the original browser metadata through the proxy.
+Dashboard limits the signed assertion to 16 KiB, settings requests and
+responses to 1 MiB and the Core request to five seconds. Core login
+failures become a denial at Dashboard. The proxy must never replay a
+failed write automatically.
+
+## Operate safely
+
+Open **System → Settings**. Desktop layouts place Core and GoStorm side
+by side. On small screens, scroll past Core for the engine settings.
+Choose **Advanced** to see additional network options. **Find a setting**
+matches labels, sections and keys. Use the arrow keys to browse results,
+Enter to focus a field and Escape to clear the search.
+
+The two forms cover all 37 previously visible controls. The engine
+exposes only the 20 editable fields. It keeps private settings such as
+the blocklist URL and certificate paths on the server. Each
+form must load successfully before it can save. Core owns the SSD warmup
+quota. Leave the Plex token blank to retain the stored credential.
+Changing the Plex server address can require a replacement token.
+
+A restart can interrupt playback. Review the confirmation before
+restarting Core or forcing a torrent engine change during a stream.
+If saving times out, reload and inspect the stored settings before
+trying again. Keep a private recovery path with scoped service tokens.
+
+To disable administration, remove both Dashboard admin variables,
+restart Dashboard and remove the extra proxy routes. Removing a person
+from the admin list requires restarting Core. A missing assertion,
+an empty list or a failed verification must leave administration closed.

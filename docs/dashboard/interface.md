@@ -3,8 +3,9 @@
 **Implemented in source.** The [viewer](../../dashboard/web/app.mjs)
 opens at `/` behind Dashboard authentication. The binary serves the shell
 and [embedded assets](../../dashboard/assets.go) on exact paths. Only the
-selected view loads its own assets and requests data. The viewer has no
-management actions.
+selected view loads its own assets and requests data. A configured
+Dashboard also checks administrator access on load. The Settings link
+appears only after successful verification.
 
 ## Using the page
 
@@ -21,6 +22,7 @@ Open `/` for Overview. Each fragment selects a view in the browser.
 | Library | [Movies and TV](movies-tv.md) | `/#movies-tv` | Selected Core list only |
 | Library | [Imports](imports.md) | `/#imports` | Current Bridge jobs |
 | System | Service health | `/#service-health` | Dashboard version and both summaries |
+| System | [Settings](administration.md) | `/#settings` | Core and engine settings for authorized administrators |
 
 - Overview, Live network, Playback, Cache and Usenet request Core every
   two seconds while visible. A pending check skips the next tick. Hiding
@@ -59,8 +61,9 @@ Open `/` for Overview. Each fragment selects a view in the browser.
   space is tight. Recent checks keeps all four columns visible, including
   the check time.
 - **Auto** follows the system appearance. **Light** and **Dark** override
-  it. The only preference saved is `flodni-dashboard-theme` in local
-  storage. If storage is disabled the selection lasts for this page.
+  it. Local storage keeps `flodni-dashboard-theme` and an administrator's
+  Simple or Advanced preference in `flodni-dashboard-settings-mode`.
+  If storage is disabled the selection lasts for this page.
 
 ## Reading a failed check
 

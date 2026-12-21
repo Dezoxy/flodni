@@ -10,6 +10,11 @@ control GET /metrics/prometheus - metrics
 control GET /metrics/ttff - metrics
 control GET /api/sessions - read
 control GET /api/dashboard/v1 - read
+control GET /api/dashboard/admin/access - admin
+control GET /api/dashboard/admin/config - admin
+control POST /api/dashboard/admin/config - admin
+control POST /api/dashboard/admin/engine - admin
+control POST /api/dashboard/admin/restart - admin
 control GET /api/torrents/health - read
 control GET /api/startup - read
 control GET /api/library/list - read

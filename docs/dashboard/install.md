@@ -129,7 +129,9 @@ logs and the repository.
   `Authorization` header and any `Origin`, `Referer` and `Sec-Fetch-Site`
   headers. Dashboard checks the browser origin against `https://` plus
   that host. Basic credentials are readable on the internal HTTP hop.
-- Forward only exact GET paths without queries. Allow `/api/version` and
+- For [administration](administration.md), allow only the additional
+  routes and methods listed there. For viewer access, forward only
+  exact GET paths without queries. Allow `/api/version` and
   the configured `/api/core` and `/api/bridge` routes. Restrict `/healthz`
   to the proxy's private health checker. Allow `/` and the exact local
   [asset paths](contracts.md#http-contract) for your version.

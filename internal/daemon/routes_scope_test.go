@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"flodni/internal/apiauth"
@@ -64,6 +65,12 @@ func TestControlMuxServesEveryRow(t *testing.T) {
 		before := len(*reached)
 		rec := httptest.NewRecorder()
 		routes.ServeHTTP(rec, req)
+		if strings.HasPrefix(row.Pattern, "/api/dashboard/admin/") {
+			if len(*reached) != before || rec.Code != http.StatusForbidden {
+				t.Errorf("%s %s: an ungated mux must refuse Dashboard administration", row.Method, row.Pattern)
+			}
+			continue
+		}
 		if len(*reached) != before+1 || rec.Code != http.StatusNoContent {
 			t.Errorf("%s %s: stub not reached (status %d)", row.Method, row.Pattern, rec.Code)
 		}

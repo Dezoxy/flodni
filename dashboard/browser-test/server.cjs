@@ -222,13 +222,77 @@ async function listen(server) {
 
 const responses = { core, bridge, movies, tv };
 
+const config = {
+  read_ahead_budget_mb: 256, master_concurrency_limit: 20, streaming_threshold_kb: 128,
+  physical_source_path: '', fuse_mount_path: '', hide_embedded_subtitles: true,
+  persist_subtitle_plans: false, prepare_subtitle_plans_on_add: false, gostorm_url: '',
+  metrics_port: 0, log_level: 'INFO', warm_catchup_evict_never_played: true, disk_warmup_quota_gb: 15,
+  plex: { url: 'https://example.com', token: '', library_id: 0, tv_library_id: 2 },
+  plex_token_source: 'file', api_token: '', dynamic_cache_quota: true, auth_tokens_file: '',
+};
+const engine = {
+  CacheSize: 128 * MiB + 8, ReaderReadAHead: 75, UseDisk: true, TorrentsSavePath: '',
+  DownloadRateLimit: 50, UploadRateLimit: 0, ConnectionsLimit: 20, PeersListenPort: 0,
+  TorrentDisconnectTimeout: 40, RetrackersMode: 0, ResponsiveMode: true, AdaptiveShield: true,
+  EnableIPv6: false, DisableDHT: true, DisablePEX: false, DisableTCP: false,
+  DisableUTP: true, DisableUpload: true, ForceEncrypt: true, EnableDebug: false,
+};
+
+const assertion = identity => 'synthetic.' + identity + '.signature';
+
+async function administration(req, res, lab) {
+  const admin = lab.admin;
+  const route = req.url.slice('/api/dashboard/admin/'.length);
+  const post = req.method === 'POST';
+  const signed = req.headers['cf-access-jwt-assertion'];
+  assert.equal(signed, assertion(admin.identity));
+  for (const header of ['authorization', 'cookie', 'referer', 'x-forwarded-for']) {
+    assert.ok(!(header in req.headers));
+  }
+  assert.ok(post ? ['engine', 'config', 'restart'].includes(route)
+    : req.method === 'GET' && ['access', 'config'].includes(route));
+  res.setHeader('Set-Cookie', marker);
+  res.setHeader('Content-Type', 'application/json');
+  if (post) {
+    assert.equal(req.headers.origin, 'https://' + req.headers.host);
+    assert.equal(req.headers['sec-fetch-site'], 'same-origin');
+    assert.equal(req.headers['content-type'], 'application/json');
+  }
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const data = post ? JSON.parse(Buffer.concat(chunks)) : null;
+  admin.calls.push(route === 'engine' ? 'engine:' + data.action : route);
+  if (signed !== assertion('approved')) return res.writeHead(403).end(marker);
+  if (route === 'access') return res.writeHead(204).end();
+  if (route === 'restart') return res.end('{"ok":true}');
+  if (route === 'config') {
+    if (!post) return res.end(JSON.stringify(admin.config));
+    assert.ok(!('plex_token_source' in data));
+    admin.config = { ...data, plex_token_source: 'file' };
+    return res.end();
+  }
+  if (data.action === 'get') return res.end(JSON.stringify(admin.engine));
+  assert.equal(data.action, 'set');
+  admin.forced.push(data.force === true);
+  if (admin.conflict && data.force !== true) return res.writeHead(409).end(marker);
+  admin.engine = data.sets;
+  res.end();
+}
+
 function source(name, token, lab) {
   return http.createServer((req, res) => {
+    if (lab.admin && name === 'core' && req.url.startsWith('/api/dashboard/admin/')) {
+      administration(req, res, lab).catch(() => {
+        lab.errors.push('unexpected Core administration request');
+        res.writeHead(500).end();
+      });
+      return;
+    }
     let route = req.url === '/api/dashboard/v1' ? name : null;
     if (name === 'core' && req.url === '/api/library/list?type=movies') route = 'movies';
     if (name === 'core' && req.url === '/api/library/list?type=tv') route = 'tv';
     if (!route || req.method !== 'GET' || req.headers.authorization !== 'Bearer ' + token ||
-        ['cookie', 'origin', 'referer', 'x-forwarded-for', 'sec-fetch-site'].some(h => h in req.headers)) {
+        ['cookie', 'origin', 'referer', 'x-forwarded-for', 'sec-fetch-site', 'cf-access-jwt-assertion'].some(h => h in req.headers)) {
       lab.errors.push('unexpected upstream request');
       res.writeHead(403).end();
       return;
@@ -248,7 +312,10 @@ function source(name, token, lab) {
 // Preserve the HTTPS Host and browser origin headers on the loopback hop.
 function proxy(tls, port, lab) {
   return https.createServer(tls, (req, res) => {
-    const hop = http.request({ host, port, path: req.url, method: req.method, headers: req.headers }, upstream => {
+    const headers = { ...req.headers };
+    delete headers['cf-access-jwt-assertion'];
+    if (lab.admin?.identity) headers['cf-access-jwt-assertion'] = assertion(lab.admin.identity);
+    const hop = http.request({ host, port, path: req.url, method: req.method, headers }, upstream => {
       const chunks = [];
       upstream.on('data', chunk => chunks.push(chunk));
       upstream.on('end', () => {
@@ -270,7 +337,7 @@ function proxy(tls, port, lab) {
   });
 }
 
-async function withDashboard(binary, run) {
+async function withDashboard(binary, run, { admin = false } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'dashboard-check-'));
   const servers = [];
   let child;
@@ -313,12 +380,18 @@ async function withDashboard(binary, run) {
     const port = await listen(reserve);
     await new Promise(resolve => reserve.close(resolve));
     env.DASHBOARD_LISTEN = host + ':' + port;
-    // Never inherit a developer's Dashboard configuration or credentials.
-    child = spawn(path.resolve(binary), [], { env, cwd: temp, stdio: 'ignore' });
-    await once(child, 'spawn');
     const server = proxy(tls, port, lab);
     servers.push(server);
     lab.origin = 'https://' + host + ':' + await listen(server);
+    if (admin) {
+      env.DASHBOARD_ADMIN_ORIGIN = lab.origin;
+      env.DASHBOARD_ADMIN_ASSERTION_HEADER = 'Cf-Access-Jwt-Assertion';
+      sensitive.push(assertion('approved'), assertion('denied'));
+      lab.admin = { identity: null, calls: [], forced: [], config, engine };
+    }
+    // Never inherit a developer's Dashboard configuration or credentials.
+    child = spawn(path.resolve(binary), [], { env, cwd: temp, stdio: 'ignore' });
+    await once(child, 'spawn');
     lab.credentials = { origin: lab.origin, username: 'viewer', password };
     const check = (route, headers = {}) => new Promise((resolve, reject) => {
       https.get(lab.origin + route, { ca: tls.cert, headers }, res => {

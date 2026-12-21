@@ -74,6 +74,11 @@ the same after the refreshed content appears.
   A pending check becomes a Core failure while Bridge stays online.
   A manual refresh recovers after the fault clears.
 
+The Settings scenario uses a simulated proxy and Core. It exercises
+administrator navigation, search, separate saves, the SSD quota, a
+restart conflict, recovery and loss of permission. Core verifies signed
+assertions separately in its Go tests.
+
 Another synthetic Core fixture exercises the optional measurements.
 It keeps file delivery active while both downloads are idle, then starts
 both downloads. The browser checks the three rates, chart ranges, gaps,
