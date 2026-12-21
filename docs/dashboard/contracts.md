@@ -94,11 +94,11 @@ Show when `truncated` is true. The `jobs` array holds at most 200 rows.
 | `detail` | A fixed NZB rejection code, optionally followed by a dot and a matching detail code. Empty when absent or inapplicable. |
 
 Staging prepares links. Only fresh
-[client history](../../bridge/README.md#client-history-checks) for the same
+[client history](../bridge/history.md#client-history-checks) for the same
 staged job can establish an import outcome. Keep job counts separate from
 submission totals and individual episode history rows.
 
-Optional [history](../../bridge/README.md#dashboard-history) includes
+Optional [history](../bridge/dashboard.md#dashboard-history) includes
 up to 120 daily rows across 30 UTC dates by application and protocol.
 Only `ok` history supports [totals](trends.md). Busy, degraded or missing
 history leaves current jobs usable. Historical counters contain no

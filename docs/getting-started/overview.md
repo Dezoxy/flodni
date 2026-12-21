@@ -13,7 +13,7 @@ and control API. Your other tools handle search and release selection.
 [Flodni Bridge](../../bridge/README.md) is an optional Python service for Sonarr
 and Radarr. It accepts their download jobs and stages links into the
 mount. Optional
-[torrent readiness checks](../../bridge/README.md#torrent-readiness-enforcement)
+[torrent readiness checks](../bridge/readiness.md#torrent-readiness-enforcement)
 can delay completion until Core samples every selected video header.
 Playback goes directly through Flodni. You can upgrade the bridge without
 restarting the filesystem.

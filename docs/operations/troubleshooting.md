@@ -49,7 +49,7 @@ For separate containers, check
 [mount propagation](../deploy/least-privilege.md#the-narrower-option).
 Compare the [stub list](../library/stubs.md#listing-stubs) with what the
 player sees. For Sonarr or Radarr, also check
-[Bridge staging](../../bridge/README.md#check-staging).
+[Bridge staging](../bridge/staging.md#check-staging).
 
 ## A torrent file opens slowly or playback stalls
 

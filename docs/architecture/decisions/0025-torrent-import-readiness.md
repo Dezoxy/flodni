@@ -7,7 +7,7 @@ Date: 2026-12-21
 Accepted
 
 This record describes the design. The
-[Bridge guide](../../../bridge/README.md) lists the available modes.
+[Bridge readiness guide](../../bridge/readiness.md) lists the available modes.
 
 ## Context
 

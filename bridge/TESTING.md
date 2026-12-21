@@ -1,5 +1,8 @@
 # Testing Flodni Bridge
 
+[Bridge](README.md) · [Documentation](../docs/README.md) ·
+[Versions and compatibility](../docs/bridge/compatibility.md)
+
 Run from the repository root in a disposable development environment.
 Use Docker locally and keep production paths, jobs and credentials out
 of these tests. The image builds need dependencies. The test services
@@ -49,6 +52,9 @@ python3 bridge/coverage_gate.py "$work/coverage.json"
 ```
 
 ### Torrent readiness
+
+See [readiness modes](../docs/bridge/readiness.md) for what each check
+establishes before staging.
 
 Run the focused Python checks from the repository root.
 
@@ -133,6 +139,9 @@ removing a combined episode job. Check for these jobs and reconcile
 staging against both journals.
 
 ### Episode associations
+
+See [Sonarr episode matching](../docs/bridge/matching.md#sonarr-episode-matching)
+for how Bridge associates files with episodes.
 
 The Sonarr fixture upgrades a two-episode file with a season pack that
 keeps those episodes together and adds a third episode. The uploaded

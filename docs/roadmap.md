@@ -130,7 +130,7 @@ are in engineering days. See the
    and byte offsets.
 4. **Movie title conflicts.** [IMPLEMENTED] Bridge checks Radarr torrent
    release titles and unambiguous video filenames before naming and staging.
-   [Fixed warnings](../bridge/README.md#radarr-movie-title-warnings) leave
+   [Fixed warnings](bridge/matching.md#radarr-movie-title-warnings) leave
    the import unchanged. Synthetic tests cover aliases, years, unclear
    names, log privacy and warning order.
    [Upstream filename check](https://github.com/MrRobotoGit/tiramisu/pull/44)
@@ -141,7 +141,7 @@ are in engineering days. See the
    cover ambiguous and unsafe names before provider access, RAR ordering
    and exact reads across articles and volumes.
 6. **Bridge status page.** [IMPLEMENTED] The optional
-   [read-only page](../bridge/README.md#read-only-status-page) shows current
+   [read-only page](bridge/status.md#read-only-status-page) shows current
    jobs, hold reasons and cached client history on a separate authenticated
    listener. Saved totals cover 30 UTC days, counting final job outcomes
    and matching history rows separately. The page and history checks are
@@ -220,14 +220,14 @@ are in engineering days. See the
     cover a short final piece, stale candidates, partial refetches and
     reader protection. Reusable buffers can remain allocated after eviction.
 13. **Bound concurrent torrent filing jobs.** [IMPLEMENTED]
-    [Bridge filing](../bridge/README.md#privacy-and-admission) runs at most
+    [Bridge filing](bridge/admission.md#privacy-and-admission) runs at most
     four jobs and holds at most eight including queued work. Admission is
     atomic per request. A re-grab waits for a running call on the same hash.
     Synthetic tests cover duplicate submissions, saturation and retries
     after worker failure. The [application tests](../bridge/integration/README.md)
     check explicit retries and blocklists in Sonarr and Radarr.
 14. **Report Bridge journal and staging discrepancies.** [FINISHED]
-    The read-only [Bridge check](../bridge/README.md#check-staging) reports
+    The read-only [Bridge check](bridge/staging.md#check-staging) reports
     aggregate counts for missing and unreferenced staging entries and flags
     incomplete scans. Usenet records folders without filenames, so only
     torrent links can be compared individually.
@@ -236,11 +236,11 @@ are in engineering days. See the
     They check that journals and staging stay unchanged and media links
     are never followed.
 15. **Count Bridge posts, jobs and client history separately.** [IMPLEMENTED]
-    [Daily Bridge counts](../bridge/README.md#daily-bridge-counts) cover
+    [Daily Bridge counts](bridge/history.md#daily-bridge-counts) cover
     submissions, duplicate items and posts, observed retries, committed jobs,
     filing outcomes and client polls. The read-only `--stats` command shows
     up to 30 UTC days of local aggregates. Optional
-    [client history checks](../bridge/README.md#client-history-checks) count
+    [client history checks](bridge/history.md#client-history-checks) count
     final job outcomes and matching history rows separately after removal.
     [Synthetic tests](../bridge/tests/test_counts.py) cover duplicate posts,
     absent and delayed polling and retries. The
@@ -288,7 +288,7 @@ are in engineering days. See the
     [Imports](dashboard/imports.md) shows up to 200 current jobs with
     fixed reasons. [Import trends](dashboard/trends.md) separates posts,
     jobs, staging, client outcomes and history rows over 30 UTC dates.
-    The [Bridge status page](../bridge/README.md#read-only-status-page)
+    The [Bridge status page](bridge/status.md#read-only-status-page)
     still works independently.
 24. **Usenet diagnostics and failure trends.** [IMPLEMENTED]
     [Usenet](dashboard/usenet.md) shows local readiness, catalog and
@@ -380,15 +380,16 @@ deployment and live playback verification are separate steps.
 3. **First release.** [FINISHED] Published `bridge-v2026.12.0` on 2026-12-17.
    [Release](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.0).
 4. **Torrent import readiness.** [IMPLEMENTED] Optional
-   [Bridge enforcement](../bridge/README.md#torrent-readiness-enforcement)
+   [Bridge enforcement](bridge/readiness.md#torrent-readiness-enforcement)
    waits for a
    [mounted header check](reference/file-lifecycle.md#mounted-torrent-header-check)
    on every selected video before staging. Core uses verified local data.
    Cold files can remain on hold. The
-   [isolated tests](../bridge/README.md#versions-and-compatibility) cover
+   [isolated tests](bridge/compatibility.md#versions-and-compatibility) cover
    real FUSE reads separately from application imports with simulated Core
-   responses. The planned pairing is `bridge-v2026.12.4` with
-   `core-v2026.12.32`. Both sides default to off.
+   responses. The planned releases `bridge-v2026.12.4` and
+   `core-v2026.12.32` [shipped on 2026-12-21](development/releases.md).
+   Both sides default to off.
 
 ## Embedded Usenet
 

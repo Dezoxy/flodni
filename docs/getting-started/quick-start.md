@@ -97,6 +97,6 @@ For a lasting installation, start with these changes to the demo.
    Point the player at the virtual files. The real directory holds stubs.
 4. [File a torrent](../library/filing.md) or
    [configure Usenet](../deploy/usenet.md). For Sonarr or Radarr, follow
-   the [Bridge setup](../../bridge/README.md#connect-the-services).
+   the [Bridge setup](../bridge/setup.md#connect-the-services).
    Open a video and check the [session log](../operations/logging.md)
    for the first read.
