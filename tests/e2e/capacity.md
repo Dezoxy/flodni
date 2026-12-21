@@ -147,11 +147,92 @@ deadline. They do not predict behavior on a deployment. A read failure
 still exits nonzero and leaves the repeat incomplete in either profile.
 
 Each case also includes the memory and Core measurements from the matrix.
-The sampled source rate is specific to the matrix. Each complete repeat
+Only the matrix workloads sample the source rate. Each complete repeat
 compares A, B and C separately against that repeat's mixed baseline for
 both interruptions. Require a zero exit and a final `complete` event.
 
-### Independent privacy checks
+## Overload matrix
+
+Run `make e2e-overload` for five fresh repeats of 12 cases (60 stacks).
+The separate and shared layouts each run 16 and 32 viewers at 8, 25 and
+80 Mbps per viewer. These runs use the short matrix's 96 reads, overlap
+check and timing rules. To bound scratch space, each file is 32 MiB plus
+12,345 bytes and shared starting offsets are spaced 512 KiB apart. The
+largest case writes just over 1 GiB of synthetic files. The smaller files
+and closer offsets change cache sharing and how soon read-ahead reaches
+EOF. Compare results within this profile.
+
+```bash
+make e2e-overload MATRIX_CASE=16-25-separate REPEATS=1
+python3 tests/e2e/capacity.py flodni:capacity flodni-e2e-seeder:capacity \
+  --overload --case 16-25-separate --repeats 1
+```
+
+This profile requires cgroup v2 with memory and swap accounting. Alongside
+the matrix results, `cgroups` records current and peak memory, current swap
+and OOM and OOM-kill counts for both containers. Core's cgroup includes the
+reader while it runs. The peak covers container lifetime. Current samples
+follow the reader's exit and can miss pressure during a read.
+
+On a reader error, the runner collects Core counters and memory evidence
+while both services are alive. A `failed` event identifies the repeat,
+workload and fixed error. Only a zero-byte, non-EOF read error with complete
+evidence, no OOMs and successful cleanup allows the remaining cases to run.
+The command still exits nonzero and omits `complete`. Wrong bytes, short
+reads, unexpected read status, close failures, OOMs, incomplete evidence
+and infrastructure errors stop the run.
+
+If a service dies before the runner can collect counters, the overload
+runner checks Docker's `OOMKilled` flag before cleanup. A confirmed OOM
+adds the affected role (`core` or `source`) to the fatal diagnostic.
+An inconclusive inspection leaves the original failure in place. Cleanup
+must succeed even when a case fails.
+
+## Six-hour soak
+
+Run `make e2e-soak` on a host that can stay awake for six hours plus setup,
+the last cycle and cleanup. This requires cgroup v2 memory accounting.
+Use `make e2e-soak SOAK=smoke` for two cycles (about five minutes). The
+`soak-smoke` profile checks the harness and cannot qualify a six-hour run.
+
+```bash
+python3 tests/e2e/capacity.py flodni:capacity flodni-e2e-seeder:capacity --soak 6h
+python3 tests/e2e/capacity.py flodni:capacity flodni-e2e-seeder:capacity --soak smoke
+```
+
+One fresh stack serves repeated four-viewer matrix batches on separate
+files at 25 Mbps per viewer. Only the seeder gets `CAPACITY_SOAK=1` to
+extend its lifetime. Both containers disable Docker logging. Core file logs
+stay in disposable storage. A hangup on systems with SIGHUP triggers the
+same cleanup as SIGTERM. Each batch starts a new reader and verifies
+the same 12 MiB per viewer. Caches and counters persist between batches.
+A zero source payload delta is valid once the files are warm.
+
+Each cycle waits 130 seconds after the reader exits, covering the default
+60-second session idle period and 60-second cleanup tick. The idle sample
+requires no reader process, open sessions, playing pumps, demand fetches
+or engine waiters. Active loans and unfinished copies must also be zero
+in `idle.demand_bytes`, `idle.pump_bytes`, `idle.prefetch_bytes`,
+`idle.readahead_copy_bytes` and `idle.warmup_write_bytes`. The runner checks
+the Core process start time, container identities and start times,
+restart counts, memory limits and OOM counters. Missing evidence, a restart
+or an OOM fails the run. The idle wait must take 130–145 seconds and each
+cycle at most five minutes.
+More than ten seconds of divergence between wall and monotonic elapsed
+time also fails the run. The full profile finishes a complete cycle at
+or after six hours and emits `complete` only after successful cleanup.
+
+Each `cycle` event includes a Unix timestamp in seconds, elapsed and idle
+seconds, the matrix measurements and an `idle` snapshot. Inspect Core RSS
+and peak RSS, heap spans in use, goroutines, open file descriptors, cache
+buffer backing bytes by holder and in total, and both containers' memory
+and OOM counts. `idle_change` compares each sample to the first cycle's
+idle values. Look for sustained growth across comparable samples. Buffers
+can remain cached, gauges can straddle ownership transfers and heap use
+can vary with garbage collection. The test sets no leak threshold and
+does not simulate six hours of continuous streaming.
+
+## Independent privacy checks
 
 The capacity workloads use private torrents on an internal network.
 They do not monitor DHT, peer exchange or public tracker traffic.

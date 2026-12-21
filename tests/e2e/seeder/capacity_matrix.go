@@ -2,15 +2,32 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
+	"slices"
 	"strconv"
 )
+
+// Shared layouts use the full viewer count to name and size their single file.
+func matrixLabel(id, viewers int) string {
+	if viewers > 8 {
+		return fmt.Sprintf("V%02d", id+1)
+	}
+	return string(rune('A' + id))
+}
+
+func matrixFileSize(viewers int) int64 {
+	if viewers > 8 {
+		return 32<<20 + 12345
+	}
+	return capacitySize
+}
 
 // Both helpers must agree on one canonical workload before touching fixtures.
 func matrixConfig() (viewers int, layout string, mbps int, err error) {
 	v := os.Getenv("CAPACITY_VIEWERS")
 	viewers, err = strconv.Atoi(v)
-	if err != nil || strconv.Itoa(viewers) != v || (viewers != 1 && viewers != 2 && viewers != 4 && viewers != 8) {
+	if err != nil || strconv.Itoa(viewers) != v || !slices.Contains([]int{1, 2, 4, 8, 16, 32}, viewers) {
 		return 0, "", 0, errors.New("invalid CAPACITY_VIEWERS")
 	}
 	layout = os.Getenv("CAPACITY_LAYOUT")

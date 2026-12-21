@@ -1,4 +1,4 @@
-"""Run isolated outage pairs, mixed workloads or a short capacity matrix. No host media mounts."""
+"""Run isolated synthetic capacity tests. No host media mounts."""
 
 import argparse
 import json
@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 CONFIG = {
@@ -22,21 +23,37 @@ HOLDERS = {
     "readahead_copy", "demand", "pump", "prefetch", "warmup_write",
 }
 MIXED = ("mixed-baseline", "mixed-slow", "mixed-cut")
-MATRIX = {
-    f"{n}-{rate}-{layout}": (n, rate, layout)
-    for n in (1, 2, 4, 8) for rate in (8, 25, 80) for layout in ("separate", "shared")
-    if n > 1 or layout == "separate"
-}
+
+
+def workloads(counts):
+    return {
+        f"{n}-{rate}-{layout}": (n, rate, layout)
+        for n in counts for rate in (8, 25, 80) for layout in ("separate", "shared")
+        if n > 1 or layout == "separate"
+    }
+
+
+def viewer_ids(count):
+    return tuple("ABCDEFGH"[:count]) if count <= 8 else tuple(f"V{i:02d}" for i in range(1, count + 1))
+
+
+MATRIX = workloads((1, 2, 4, 8))
+OVERLOAD = workloads((16, 32))
 # PID 1 is tini. Take one snapshot of the daemon after the reader exits.
 MEMORY = r"""
+readers=0
 for proc in /proc/[0-9]*; do
-    if [[ $(readlink "$proc/exe") == /usr/local/bin/flodni ]]; then
-        grep -E '^Vm(HWM|RSS):' "$proc/status"
-    fi
+    case "$(readlink "$proc/exe")" in
+        /tmp/capacity*) readers=$((readers+1)) ;;
+        /usr/local/bin/flodni)
+            awk '{print "start_ticks", $22}' "$proc/stat"
+            grep -E '^Vm(HWM|RSS):' "$proc/status" ;;
+    esac
 done
+echo "readers $readers"
 exec 3<>/dev/tcp/127.0.0.1/9080
 printf 'GET /metrics/prometheus HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
-grep -E '^flodni_(cache_buffer_bytes|readahead_cache_bytes|readahead_evictions_total|readahead_discarded_fills_total|fetch_dedup_total|demand_fetch_attempts_total|demand_fetches_in_flight|engine_waiters|engine_waits_total|engine_wait_seconds_total|engine_peer_redials_total)(\{| )' <&3
+grep -E '^(process_open_fds|go_goroutines|go_memstats_heap_inuse_bytes|flodni_(sessions_open|playing_pumps|cache_buffer_bytes|readahead_cache_bytes|readahead_evictions_total|readahead_discarded_fills_total|fetch_dedup_total|demand_fetch_attempts_total|demand_fetches_in_flight|engine_waiters|engine_waits_total|engine_wait_seconds_total|engine_peer_redials_total))(\{| )' <&3
 """
 
 
@@ -67,16 +84,21 @@ def docker(stage, *args, timeout=20):
             r"background scan outside viewer window|viewer D: receipt marker failed|"
             r"(?:(?:cold|reopen) read|background scan): (?:open failed|fixture changed at open)|"
             r"(?:(?:cold|reopen) read: read 1|background scan: read [1-8]): "
-            r"(?:read error|short read|wrong bytes)", reason,
+            r"(?:read error|short read|wrong bytes|unexpected read status)", reason,
         ):
             raise Failure("read " + reason) from None
         viewer = "[A-H]" if matrix else "[A-D]"
+        for count in (16, 32):
+            if matrix and f"CAPACITY_VIEWERS={count}" in args:
+                viewer = "(?:" + "|".join(viewer_ids(count)) + ")"
+                if stage == "read" and re.fullmatch(rf"viewer {viewer}: close failed", reason):
+                    raise Failure("read " + reason) from None
         ordinal = "[1-9]|[1-8][0-9]|9[0-6]" if matrix else "[1-9][0-9]?|1[0-8][0-9]|19[0-2]"
         if stage == "read" and re.fullmatch(
             r"capacity reader timeout|source ready timeout|virtual mount unavailable|"
             r"source hold too short|source hold check failed|release marker failed|"
             rf"viewer {viewer}: (?:read (?:{ordinal}): "
-            r"(?:read error|short read|wrong bytes)|open failed|fixture changed at open|"
+            r"(?:read error|short read|wrong bytes|unexpected read status)|open failed|fixture changed at open|"
             r"fixture path unavailable|invalid fixture path|invalid fixture or size|duplicate fixture)|"
             r"viewer [A-C]: insufficient reads during outage|"
             r"viewer D: (?:seek completed before release|seek did not span source hold|"
@@ -90,7 +112,7 @@ def docker(stage, *args, timeout=20):
         raise Failure(stage + " unavailable") from None
 
 
-def memory(text):
+def memory(text, *, holders=False):
     values = {}
     for key, value in re.findall(r"^Vm(HWM|RSS):\s+(\d+) kB$", text, re.MULTILINE):
         require(key not in values, "ambiguous Core process")
@@ -98,8 +120,11 @@ def memory(text):
     require(values.get("HWM", 0) >= values.get("RSS", 0) > 0, "Core RSS")
     samples = re.findall(r'^flodni_cache_buffer_bytes\{holder="(\w+)"\} (\d+)$', text, re.MULTILINE)
     require(len(samples) == len(HOLDERS) and set(dict(samples)) == HOLDERS, "buffer metrics")
-    return {"rss_bytes": values["RSS"], "peak_rss_bytes": values["HWM"],
-            "buffer_bytes": sum(int(n) for _, n in samples)}
+    result = {"rss_bytes": values["RSS"], "peak_rss_bytes": values["HWM"],
+              "buffer_bytes": sum(int(n) for _, n in samples)}
+    if holders:
+        result.update({name + "_bytes": int(n) for name, n in samples})
+    return result
 
 
 def unique_fields(pairs):
@@ -203,7 +228,7 @@ def validate(data, case, matrix=None):
             result["scan_bytes"] = data["scan_bytes"]
     rows = data.get("viewers")
     require(isinstance(rows, list) and len(rows) == count, "viewer count")
-    letters = tuple("ABCDEFGH"[:count])
+    letters = viewer_ids(count)
     viewers = {}
     for expected, row in zip(letters, rows):
         require(isinstance(row, dict), "viewer row")
@@ -276,7 +301,25 @@ def alive(core, source):
     require(state.split() == ["true", "true"], "container exited")
 
 
-def run_case(core_image, source_image, case, matrix=None, *, redial=False):
+def overload_oom_roles(created):
+    # A stopped service no longer exposes its cgroup. Only inspect immutable
+    # IDs returned by this case's create calls, before cleanup removes them.
+    killed = []
+    for role, container in created.items():
+        if not re.fullmatch(r"[a-f0-9]{64}", container):
+            continue
+        try:
+            flag = docker("OOM check", "container", "inspect", "--format", "{{.State.OOMKilled}}",
+                          container, timeout=5)
+        except Failure:
+            continue  # Inconclusive. Preserve the original failure.
+        if flag == "true":
+            killed.append(role)
+    return killed
+
+
+@contextmanager
+def stack(core_image, source_image, case, matrix=None, *, redial=False, soak=False):
     env = ("-e", "CAPACITY_CASE=" + case)
     if matrix:
         count, rate, layout = matrix
@@ -285,18 +328,24 @@ def run_case(core_image, source_image, case, matrix=None, *, redial=False):
     network = "flodni-capacity-" + uuid.uuid4().hex
     label = "flodni.capacity=" + network
     core, source = network + "-core", network + "-source"
+    created = {}
     try:
         docker("network", "network", "create", "--internal", "--label", label, network)
         shared = docker("volume", "volume", "create", "--label", label)
         common = ("create", "--pull=never", "--label", label, "--network", network,
                   "-v", shared + ":/e2e")
+        if soak:
+            common += ("--log-driver=none",)
         # A concurrent health probe would appear as a second daemon in /proc.
-        docker("core create", *common, "--name", core, "--network-alias", "flodni", "--no-healthcheck",
-               "--cpus=3", "--memory=3g", "--device", "/dev/fuse", "--cap-add", "SYS_ADMIN",
-               "--security-opt", "apparmor:unconfined", "-v", "/state", core_image)
-        docker("source create", *common, "--name", source, "--network-alias", "seeder",
-               "--cpus=2", "--memory=2g", *(env if matrix or case in MIXED else ()), source_image,
-               "-mode", "capacity-source", "-out", "/e2e")
+        created["core"] = docker(
+            "core create", *common, "--name", core, "--network-alias", "flodni", "--no-healthcheck",
+            "--cpus=3", "--memory=3g", "--device", "/dev/fuse", "--cap-add", "SYS_ADMIN",
+            "--security-opt", "apparmor:unconfined", "-v", "/state", core_image)
+        created["source"] = docker(
+            "source create", *common, "--name", source, "--network-alias", "seeder",
+            "--cpus=2", "--memory=2g", *(env if matrix or case in MIXED else ()),
+            *(("-e", "CAPACITY_SOAK=1") if soak else ()), source_image,
+            "-mode", "capacity-source", "-out", "/e2e")
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.json"
             settings = CONFIG.copy()
@@ -317,42 +366,73 @@ def run_case(core_image, source_image, case, matrix=None, *, redial=False):
                 break
             require(time.monotonic() < deadline, "source readiness timed out")
             time.sleep(1)
-        if matrix:
-            before = source_bytes(core)
-            start = time.monotonic()
+        yield core, source, env
+    except Failure as exc:
+        if matrix in OVERLOAD.values():
+            killed = overload_oom_roles(created)
+            if killed:
+                raise Failure(f"{exc}, OOM killed {' and '.join(killed)}") from None
+        raise
+    finally:
+        cleanup(label)
+
+
+def run_case(core_image, source_image, case, matrix=None, *, redial=False):
+    with stack(core_image, source_image, case, matrix, redial=redial) as resources:
+        return read_batch(*resources, case, matrix, redial=redial)
+
+
+def read_batch(core, source, env, case, matrix, *, redial=False):
+    if matrix:
+        before = source_bytes(core)
+        start = time.monotonic()
+    try:
         raw = docker("read", "exec", *env, core, "timeout",
                      "-k", "5", "120", "/tmp/capacity", "-mode", "capacity-read",
                      "-out", "/e2e", timeout=135)
-        if matrix:
-            time.sleep(0.25)  # Allow one final source counter update.
-            after = source_bytes(core)
-            rate_sample = source_rate(before, after, time.monotonic() - start)
-        if case in MIXED:
-            # The seeder may observe the final upload after the reader exits.
-            docker("served", "exec", core, "sh", "-ec",
-                   'i=0; while [ ! -f /e2e/source.served ] && [ "$i" -lt 20 ]; do '
-                   'sleep 0.1; i=$((i + 1)); done; '
-                   'test "$(cat /e2e/source.served)" = 1 && test "$(wc -c </e2e/source.served)" -eq 1',
-                   timeout=6)
-        alive(core, source)
-        if not matrix:
-            docker("proof", "exec", core, "sh", "-ec",
-                   'test "$(cat /e2e/source.held)" = 1 && test "$(cat /e2e/source.resumed)" = 1')
+    except Failure as exc:
+        if matrix not in OVERLOAD.values():
+            raise
+        # The CLI wrapper exposes only fixed diagnostics. Partial reader
+        # output is never accepted as a completed batch.
+        count, rate, layout = matrix
+        result = {"case": case, "viewer_count": count, "mbps": rate, "layout": layout, "error": str(exc)}
         try:
-            result = validate(json.loads(raw, object_pairs_hook=unique_fields), case, matrix)
-        except (ValueError, RecursionError, OverflowError):
-            raise Failure("reader JSON") from None
-        snapshot = docker("memory", "exec", core, "bash", "-ec", MEMORY)
-        result.update(memory(snapshot))
-        if matrix:
-            result.update(rate_sample)
-            result["core"] = matrix_stats(snapshot)
-        elif case in MIXED:
-            count = mixed_redials(snapshot, case, redial)
-            result["core"] = dict(matrix_stats(snapshot), peer_redials=count)
-        return result
-    finally:
-        cleanup(label)
+            alive(core, source)
+            return overload_sample(core, source, result)
+        except Failure as snapshot_error:
+            raise Failure(f"{exc}, {snapshot_error}") from None
+    if matrix:
+        time.sleep(0.25)  # Allow one final source counter update.
+        after = source_bytes(core)
+        rate_sample = source_rate(before, after, time.monotonic() - start)
+    if case in MIXED:
+        # The seeder may observe the final upload after the reader exits.
+        docker("served", "exec", core, "sh", "-ec",
+               'i=0; while [ ! -f /e2e/source.served ] && [ "$i" -lt 20 ]; do '
+               'sleep 0.1; i=$((i + 1)); done; '
+               'test "$(cat /e2e/source.served)" = 1 && test "$(wc -c </e2e/source.served)" -eq 1',
+               timeout=6)
+    alive(core, source)
+    if not matrix:
+        docker("proof", "exec", core, "sh", "-ec",
+               'test "$(cat /e2e/source.held)" = 1 && test "$(cat /e2e/source.resumed)" = 1')
+    try:
+        result = validate(json.loads(raw, object_pairs_hook=unique_fields), case, matrix)
+    except (ValueError, RecursionError, OverflowError):
+        raise Failure("reader JSON") from None
+    if matrix in OVERLOAD.values():
+        result.update(rate_sample)
+        return overload_sample(core, source, result)
+    snapshot = docker("memory", "exec", core, "bash", "-ec", MEMORY)
+    result.update(memory(snapshot))
+    if matrix:
+        result.update(rate_sample)
+        result["core"] = matrix_stats(snapshot)
+    elif case in MIXED:
+        count = mixed_redials(snapshot, case, redial)
+        result["core"] = dict(matrix_stats(snapshot), peer_redials=count)
+    return result
 
 
 def emit(event, **fields):
@@ -369,17 +449,130 @@ def environment(core, source, **workload):
          budget_mib=64, **workload)
 
 
-def run_matrix(core, source, selection, repeats):
-    cases = MATRIX if selection == "all" else {selection: MATRIX[selection]}
-    environment(core, source, cases=len(cases), repeats=repeats)
+def run_matrix(core, source, selection, repeats, *, overload=False):
+    options = OVERLOAD if overload else MATRIX
+    cases = options if selection == "all" else {selection: options[selection]}
+    profile = {"profile": "overload"} if overload else {}
+    environment(core, source, cases=len(cases), repeats=repeats, **profile)
+    failed = 0
     for repeat in range(1, repeats + 1):
         for name, workload in cases.items():
             try:
                 result = run_case(core, source, "matrix", workload)
             except Failure as exc:
                 raise Failure(f"repeat {repeat} {name} {exc}") from None
-            emit("case", repeat=repeat, **result)
-    emit("complete", cases=len(cases), repeats=repeats)
+            if overload:
+                oom = any(c["oom"] or c["oom_kill"] for c in result["cgroups"].values())
+                if oom or "error" in result:
+                    reason = result.setdefault("error", "overload OOM")
+                    emit("failed", repeat=repeat, **profile, **result)
+                    if oom or not re.fullmatch(r"read viewer V[0-9]{2}: read [0-9]{1,2}: read error", reason):
+                        raise Failure(f"repeat {repeat} {name} {reason}")
+                    failed += 1
+                    continue
+            emit("case", repeat=repeat, **profile, **result)
+    require(failed == 0, f"{failed} failed overload cases")
+    emit("complete", cases=len(cases), repeats=repeats, **profile)
+
+
+# Read the container's own cgroup v2. Reject a host view or absent limits.
+CGROUP = """
+cd /sys/fs/cgroup
+echo "current $(cat memory.current)"
+echo "limit $(cat memory.max)"
+grep -E '^(oom|oom_kill) ' memory.events
+"""
+
+
+def gauge(text, key):
+    values = [line.split(" ", 1)[1] for line in text.splitlines() if line.startswith(key + " ")]
+    require(len(values) == 1 and re.fullmatch(r"[0-9]{1,19}", values[0]), "missing or invalid metric " + key)
+    return int(values[0])
+
+
+def cgroup_memory(text, gib):
+    current = gauge(text, "current")
+    require(gauge(text, "limit") == gib << 30 and current > 0, "cgroup memory")
+    return {"current_bytes": current, "oom": gauge(text, "oom"), "oom_kill": gauge(text, "oom_kill")}
+
+
+def overload_sample(core, source, result):
+    snapshot = docker("memory", "exec", core, "bash", "-ec", MEMORY)
+    result.update(memory(snapshot))
+    result["core"] = matrix_stats(snapshot)
+    result["cgroups"] = {}
+    for name, container, gib in (("core", core, 3), ("source", source, 2)):
+        script = CGROUP + """
+echo "peak $(cat memory.peak)"
+echo "swap $(cat memory.swap.current)"
+"""
+        text = docker(name + " cgroup", "exec", container, "bash", "-ec", script)
+        usage = cgroup_memory(text, gib)
+        usage.update(peak_bytes=gauge(text, "peak"), swap_bytes=gauge(text, "swap"))
+        require(usage["peak_bytes"] >= usage["current_bytes"], "cgroup peak")
+        result["cgroups"][name] = usage
+    return result
+
+
+def idle_sample(core, source):
+    text = docker("idle", "exec", core, "bash", "-ec", CGROUP + MEMORY)
+    seeder = docker("source memory", "exec", source, "bash", "-ec", CGROUP)
+    services = docker("services", "inspect", "--format",
+                      "{{.Id}} {{.State.Running}} {{.State.StartedAt}} {{.RestartCount}} {{.State.OOMKilled}}",
+                      core, source).splitlines()
+    require(len(set(services)) == len(services) == 2 and all(
+        re.fullmatch(r"[a-f0-9]{64} true [0-9T:.Z-]+ 0 false", row) for row in services
+    ), "soak services")
+    start = gauge(text, "start_ticks")
+    require(start > 0, "soak process")
+    for key in ("readers", "flodni_sessions_open", "flodni_playing_pumps"):
+        require(gauge(text, key) == 0, "soak busy " + key)
+    stats = matrix_stats(text)
+    for key in ("demand_in_flight", "data_slot_waiters", "wake_lifecycle_waiters"):
+        require(stats[key] == 0, "soak busy " + key)
+    sample = dict(memory(text, holders=True), heap_inuse_bytes=gauge(text, "go_memstats_heap_inuse_bytes"),
+                  goroutines=gauge(text, "go_goroutines"), fds=gauge(text, "process_open_fds"))
+    for holder in ("demand", "pump", "prefetch", "readahead_copy", "warmup_write"):
+        require(sample[holder + "_bytes"] == 0, "soak outstanding buffer " + holder)
+    for name, usage in (("core", cgroup_memory(text, 3)), ("source", cgroup_memory(seeder, 2))):
+        require(usage["oom"] == usage["oom_kill"] == 0, "soak OOM")
+        sample[name + "_memory_bytes"] = usage["current_bytes"]
+        sample[name + "_oom"] = usage["oom"]
+        sample[name + "_oom_kill"] = usage["oom_kill"]
+    require(min(sample["heap_inuse_bytes"], sample["goroutines"], sample["fds"]) > 0, "soak process metrics")
+    return (services, start), sample
+
+
+def run_soak(core, source, mode):
+    profile = "soak-" + mode
+    workload = MATRIX["4-25-separate"]
+    environment(core, source, profile=profile, target_mbps=25, idle_seconds=130)
+    with stack(core, source, "matrix", workload, soak=True) as (daemon, seeder, env):
+        identity, _ = idle_sample(daemon, seeder)
+        started, wall = time.monotonic(), time.time()
+        cycle = elapsed = total = 0
+        baseline = None
+        while cycle < 2 or (mode == "6h" and elapsed < 6 * 3600):
+            cycle += 1
+            result = read_batch(daemon, seeder, env, "matrix", workload)
+            require(result["source_total_bytes"] - result["sampled_source_bytes"] >= total, "source reset")
+            total = result["source_total_bytes"]
+            # Default session idle close and cleanup tick are each 60s.
+            closed = time.monotonic()
+            time.sleep(130)
+            idle_seconds = time.monotonic() - closed
+            require(130 <= idle_seconds <= 145, "soak idle interval")
+            current, idle = idle_sample(daemon, seeder)
+            require(current == identity, "soak restart")
+            now, timestamp = time.monotonic() - started, time.time()
+            require(130 <= now - elapsed <= 300 and abs(timestamp - wall - now) <= 10, "soak timing")
+            elapsed = now
+            if baseline is None:
+                baseline = idle
+            change = {key: value - baseline[key] for key, value in idle.items() if "_oom" not in key}
+            emit("cycle", profile=profile, cycle=cycle, timestamp=timestamp, elapsed_seconds=elapsed,
+                 idle_seconds=idle_seconds, idle=idle, idle_change=change, **result)
+    emit("complete", profile=profile, cycles=cycle, elapsed_seconds=elapsed)
 
 
 def run_mixed(core, source, repeats, *, redial):
@@ -422,18 +615,30 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--pairs", type=int, choices=(1, 5), default=5)
     mode.add_argument("--matrix", action="store_true")
+    mode.add_argument("--overload", action="store_true")
+    mode.add_argument("--soak", choices=("smoke", "6h"), nargs="?", const="6h")
     mode.add_argument("--mixed", action="store_true", help="mixed workload with dropped-peer redial enabled")
     mode.add_argument("--mixed-default", action="store_true", help="diagnose the same workload with redial off")
-    parser.add_argument("--case", choices=("all", *MATRIX))
+    parser.add_argument("--case", choices=("all", *MATRIX, *OVERLOAD))
     parser.add_argument("--repeats", type=int, choices=(1, 5))
     args = parser.parse_args(argv)
-    if args.case and not args.matrix:
-        parser.error("--case requires --matrix")
-    if args.repeats and not (args.matrix or args.mixed or args.mixed_default):
-        parser.error("--repeats requires --matrix, --mixed or --mixed-default")
+    if args.case and not (args.matrix or args.overload):
+        parser.error("--case requires --matrix or --overload")
+    if args.case and args.case != "all" and args.case not in (OVERLOAD if args.overload else MATRIX):
+        parser.error("--case does not match the selected workload")
+    if args.repeats and not (args.matrix or args.overload or args.mixed or args.mixed_default):
+        parser.error("--repeats requires --matrix, --overload, --mixed or --mixed-default")
     try:
-        if args.matrix:
-            run_matrix(args.core, args.seeder, args.case or "all", args.repeats or 5)
+        if args.matrix or args.overload:
+            run_matrix(args.core, args.seeder, args.case or "all", args.repeats or 5, overload=args.overload)
+        elif args.soak:
+            if hasattr(signal, "SIGHUP"):
+                previous = signal.signal(signal.SIGHUP, signal.default_int_handler)
+            try:
+                run_soak(args.core, args.seeder, args.soak)
+            finally:
+                if hasattr(signal, "SIGHUP"):
+                    signal.signal(signal.SIGHUP, previous)
         elif args.mixed or args.mixed_default:
             run_mixed(args.core, args.seeder, args.repeats or 5, redial=args.mixed)
         else:

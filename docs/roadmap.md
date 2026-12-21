@@ -80,18 +80,23 @@ are in engineering days. See the
    Other viewers must progress and the interrupted viewer must recover.
    Private peer discovery tests and the tracker canary run separately.
 
-   [DESIGNED] Extend the Linux [FUSE suite](../tests/e2e/run.sh) to 16
-   and 32 viewers at the same rates on shared and separate files.
-   Include other background jobs. Record hardware, limits and source
-   throughput. Repeat each short case at least five times. Run separate
-   overload and 6–24 hour soak tests.
+   [IMPLEMENTED] The manual
+   [overload matrix](../tests/e2e/capacity.md#overload-matrix) runs 16 and
+   32 viewers at the same rates on separate and shared files with five
+   fresh repeats. It records container memory pressure alongside Core
+   counters. The [six-hour soak](../tests/e2e/capacity.md#six-hour-soak)
+   repeats four-viewer batches on one stack and measures idle growth after
+   each batch. These are test harnesses. A smoke run cannot establish
+   sustained capacity.
+
+   [DESIGNED] Include other background jobs and extend soak testing up to
+   24 hours. Evaluate the measurements on the intended hardware.
 
    Aim for first-byte p95 below 250 ms warm and 3 s cold, and steady read
    p99 below 500 ms. During an unrelated outage, aim for less than a 20%
    rise in each healthy viewer's p95 read latency against the same load.
-   These targets establish no capacity or SLA. Extend the short check's
-   byte comparisons and per-viewer measures across the matrix. Track peak
-   RSS, retained buffers and memory after each run. Require bounded memory under
+   These targets establish no capacity or SLA. Track peak RSS, retained
+   buffers and memory after each run. Require bounded memory under
    load, no growth across idle periods after repeated runs and cleanup of
    readers, fetches and helpers.
 

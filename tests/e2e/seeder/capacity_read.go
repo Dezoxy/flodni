@@ -49,7 +49,7 @@ type capacityReport struct {
 }
 
 // Prepare a digest per read before starting any viewer. Keeping the expected
-// byte streams resident would inflate the Core container by up to 96 MiB.
+// byte streams resident would inflate the Core container by up to 384 MiB.
 func capacityDigests(id int, offset int64, count int, seek bool) [][sha256.Size]byte {
 	source := rand.NewChaCha8([32]byte{capacitySeed + byte(id)})
 	_, _ = io.CopyN(io.Discard, source, offset)
@@ -66,12 +66,20 @@ func capacityDigests(id int, offset int64, count int, seek bool) [][sha256.Size]
 	return expected
 }
 
+var errCapacityRead = errors.New("read error")
+
 func verifyCapacityRead(buf []byte, n int, err error, want [sha256.Size]byte) error {
+	// Only a zero-byte I/O failure can be reported as overload. ReadAt
+	// returns EOF on truncation, including when no bytes were returned.
 	switch {
-	case err != nil:
-		return errors.New("read error")
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return errors.New("short read")
+	case n == 0 && err != nil:
+		return errCapacityRead
 	case n != len(buf):
 		return errors.New("short read")
+	case err != nil:
+		return errors.New("unexpected read status")
 	case sha256.Sum256(buf) != want:
 		return errors.New("wrong bytes")
 	}
@@ -80,9 +88,9 @@ func verifyCapacityRead(buf []byte, n int, err error, want [sha256.Size]byte) er
 
 func milliseconds(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
 
-func (reader *capacityReader) measure(id int, hold capacitySpan) capacityViewer {
+func (reader *capacityReader) measure(hold capacitySpan) capacityViewer {
 	open, reads := reader.open, reader.reads
-	m := capacityViewer{ID: string(rune('A' + id)), Bytes: len(reads) * capacityChunk}
+	m := capacityViewer{ID: reader.label, Bytes: len(reads) * capacityChunk}
 	var steady []time.Duration
 	for i, r := range reads {
 		delay := r.end.Sub(r.start)
@@ -133,13 +141,13 @@ func checkCapacityHold(mode string, hold, seek capacitySpan, viewers []capacityV
 
 // Use the same confined root for stat and open. A symlink cannot redirect a
 // viewer outside the mount even if a component changes after validation.
-func capacityPath(root *os.Root, path string, seen []os.FileInfo) (os.FileInfo, error) {
+func capacityPath(root *os.Root, path string, size int64, seen []os.FileInfo) (os.FileInfo, error) {
 	name, err := filepath.Rel(root.Name(), path)
 	if err != nil || !filepath.IsAbs(path) || filepath.Clean(path) != path || !filepath.IsLocal(name) {
 		return nil, errors.New("invalid fixture path")
 	}
 	info, err := root.Stat(name)
-	if err != nil || !info.Mode().IsRegular() || info.Size() != capacitySize {
+	if err != nil || !info.Mode().IsRegular() || info.Size() != size {
 		return nil, errors.New("invalid fixture or size")
 	}
 	for _, other := range seen {
@@ -163,6 +171,7 @@ func beginCapacitySeek(out string) error {
 }
 
 type capacityReader struct {
+	label    string
 	name     string
 	info     os.FileInfo
 	offset   int64
@@ -177,6 +186,7 @@ type capacityReader struct {
 type capacityPhases struct {
 	start, prefixDone, proceed, seeking, seekDone chan struct{}
 	matrix                                        bool
+	overload                                      bool
 	cut                                           bool
 }
 
@@ -184,7 +194,7 @@ func newCapacityPhases(mode string, viewers int) capacityPhases {
 	p := capacityPhases{
 		start: make(chan struct{}), prefixDone: make(chan struct{}, viewers),
 		proceed: make(chan struct{}), matrix: mode == "matrix",
-		cut: mode == "mixed-cut",
+		overload: mode == "matrix" && viewers > 8, cut: mode == "mixed-cut",
 	}
 	if !p.matrix {
 		p.seeking, p.seekDone = make(chan struct{}), make(chan struct{})
@@ -202,7 +212,7 @@ func (p capacityPhases) waitForPeers(ctx context.Context) error {
 	}
 }
 
-func (r *capacityReader) read(ctx context.Context, root *os.Root, out string, p capacityPhases) error {
+func (r *capacityReader) read(ctx context.Context, root *os.Root, out string, p capacityPhases) (err error) {
 	buf := make([]byte, capacityChunk)
 	if p.start != nil {
 		<-p.start
@@ -212,8 +222,13 @@ func (r *capacityReader) read(ctx context.Context, root *os.Root, out string, p 
 	if err != nil {
 		return errors.New("open failed")
 	}
-	defer func() { _ = f.Close() }()
-	if info, err := f.Stat(); err != nil || !os.SameFile(info, r.info) || info.Size() != capacitySize {
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && p.overload &&
+			(err == nil || errors.Is(err, errCapacityRead) || errors.Is(err, context.Canceled)) {
+			err = errors.New("close failed")
+		}
+	}()
+	if info, err := f.Stat(); err != nil || !os.SameFile(info, r.info) || info.Size() != r.info.Size() {
 		return errors.New("fixture changed at open")
 	}
 	var next time.Time
@@ -350,24 +365,30 @@ func capacityReaders(root *os.Root, out string, report capacityReport) ([]capaci
 		count, mbps = matrixReads, report.Mbps
 	}
 	readers := make([]capacityReader, len(report.Viewers))
+	size := matrixFileSize(len(readers))
+	stagger := int64(2 << 20)
+	if len(readers) > 8 {
+		stagger = 512 << 10
+	}
 	var seen []os.FileInfo
 	for id := range readers {
 		r := &readers[id]
+		r.label = matrixLabel(id, len(readers))
 		fixture := id
 		if report.Layout == "shared" && id > 0 {
-			// Pin every open to A's original identity, even if a.path changes.
+			// Pin every open to the first viewer's original identity.
 			fixture = 0
 			r.name, r.info = readers[0].name, readers[0].info
-			r.offset = int64(id) * (2 << 20)
+			r.offset = int64(id) * stagger
 		} else {
-			path, err := os.ReadFile(filepath.Join(out, fmt.Sprintf("%c.path", 'a'+id)))
+			path, err := os.ReadFile(filepath.Join(out, strings.ToLower(r.label)+".path"))
 			if err != nil {
-				return nil, fmt.Errorf("viewer %c: fixture path unavailable", 'A'+id)
+				return nil, fmt.Errorf("viewer %s: fixture path unavailable", r.label)
 			}
 			full := strings.TrimSpace(string(path))
-			info, err := capacityPath(root, full, seen)
+			info, err := capacityPath(root, full, size, seen)
 			if err != nil {
-				return nil, fmt.Errorf("viewer %c: %w", 'A'+id, err)
+				return nil, fmt.Errorf("viewer %s: %w", r.label, err)
 			}
 			seen = append(seen, info)
 			r.name, r.info = strings.TrimPrefix(full, root.Name()+"/"), info
@@ -386,6 +407,40 @@ func capacityReaders(root *os.Root, out string, report capacityReport) ([]capaci
 		r.reads = make([]capacitySpan, count)
 	}
 	return readers, nil
+}
+
+// Cancel peers on the first failure, including before the first-read barrier.
+// A recoverable read error is safe to report only after every in-flight call
+// and close has returned. Keep the original deadline while draining results.
+func waitOverload(parent context.Context, cancel context.CancelCauseFunc, p capacityPhases, done <-chan error, viewers int) error {
+	var failure error
+	arrived := 0
+	for remaining := viewers; remaining > 0; {
+		select {
+		case <-parent.Done():
+			return errors.New("capacity reader timeout")
+		case <-p.prefixDone:
+			arrived++
+			if arrived == viewers {
+				close(p.proceed)
+			}
+		case err := <-done:
+			remaining--
+			if err == nil || (failure != nil && errors.Is(err, context.Canceled)) {
+				continue
+			}
+			if failure == nil {
+				cancel(err)
+				failure = err
+			} else if errors.Is(failure, errCapacityRead) && !errors.Is(err, errCapacityRead) {
+				failure = err
+			}
+		}
+	}
+	if parent.Err() != nil {
+		return errors.New("capacity reader timeout")
+	}
+	return failure
 }
 
 func readCapacity(ctx context.Context, mode, out, mount string) (capacityReport, error) {
@@ -418,32 +473,43 @@ func readCapacity(ctx context.Context, mode, out, mount string) (capacityReport,
 		}
 		scanDone = make(chan capacitySpan, 1)
 	}
-	ctx, cancel := context.WithCancelCause(ctx)
+	parent := ctx
+	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	phases := newCapacityPhases(mode, viewers)
 	var ready sync.WaitGroup
 	ready.Add(len(readers))
-	done := make(chan struct{}, viewers)
+	done := make(chan error, viewers)
 	for id := range readers {
 		go func() {
 			ready.Done()
-			if err := readers[id].read(ctx, root, out, phases); err != nil {
-				cancel(fmt.Errorf("viewer %c: %w", 'A'+id, err))
-				return
+			err := readers[id].read(ctx, root, out, phases)
+			if err != nil {
+				err = fmt.Errorf("viewer %s: %w", readers[id].label, err)
+				if !phases.overload {
+					cancel(err)
+					return
+				}
 			}
-			done <- struct{}{}
+			done <- err
 		}()
 	}
 	ready.Wait()
 	close(phases.start)
-	for range readers {
-		select {
-		case <-ctx.Done():
-			return report, context.Cause(ctx)
-		case <-phases.prefixDone:
+	if phases.overload {
+		if err := waitOverload(parent, cancel, phases, done, viewers); err != nil {
+			return report, err
 		}
+	} else {
+		for range readers {
+			select {
+			case <-ctx.Done():
+				return report, context.Cause(ctx)
+			case <-phases.prefixDone:
+			}
+		}
+		close(phases.proceed)
 	}
-	close(phases.proceed)
 	var hold capacitySpan
 	if !phases.matrix {
 		select {
@@ -467,15 +533,20 @@ func readCapacity(ctx context.Context, mode, out, mount string) (capacityReport,
 		}
 		report.HoldMS = new(milliseconds(hold.end.Sub(hold.start)))
 	}
-	for range readers {
-		select {
-		case <-ctx.Done():
-			return report, context.Cause(ctx)
-		case <-done:
+	if !phases.overload {
+		for range readers {
+			select {
+			case <-ctx.Done():
+				return report, context.Cause(ctx)
+			case err := <-done:
+				if err != nil {
+					return report, err
+				}
+			}
 		}
 	}
 	for i := range readers {
-		report.Viewers[i] = readers[i].measure(i, hold)
+		report.Viewers[i] = readers[i].measure(hold)
 	}
 	if phases.matrix {
 		return report, checkMatrixOverlap(readers)

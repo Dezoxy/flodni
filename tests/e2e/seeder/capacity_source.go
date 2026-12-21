@@ -149,28 +149,43 @@ func (g *capacityGate) hold() error {
 	}
 }
 
-func capacitySourceConfig() (files int, matrix bool, err error) {
-	if os.Getenv("CAPACITY_CASE") != "matrix" {
-		return 4, false, nil
+type capacitySourcePlan struct {
+	mode           string
+	files, viewers int
+	lifetime       time.Duration
+}
+
+func capacitySourceConfig() (capacitySourcePlan, error) {
+	cfg := capacitySourcePlan{mode: os.Getenv("CAPACITY_CASE"), files: 4, viewers: 4, lifetime: 3 * time.Minute}
+	allowSoak := false
+	if cfg.mode == "matrix" {
+		viewers, layout, mbps, err := matrixConfig()
+		if err != nil {
+			return capacitySourcePlan{}, err
+		}
+		cfg.viewers, cfg.files = viewers, viewers
+		if layout == "shared" {
+			cfg.files = 1
+		}
+		allowSoak = viewers == 4 && layout == "separate" && mbps == 25
 	}
-	viewers, layout, _, err := matrixConfig()
-	if err != nil {
-		return 0, false, err
+	if flag, set := os.LookupEnv("CAPACITY_SOAK"); set {
+		if flag != "1" || !allowSoak {
+			return capacitySourcePlan{}, errors.New("invalid CAPACITY_SOAK workload or flag")
+		}
+		cfg.lifetime = 6*time.Hour + 30*time.Minute
 	}
-	if layout == "shared" {
-		return 1, true, nil
-	}
-	return viewers, true, nil
+	return cfg, nil
 }
 
 func runCapacitySource(out, flodni string, peerPort, trackerPort int) error {
-	files, matrix, err := capacitySourceConfig()
+	cfg, err := capacitySourceConfig()
 	if err != nil {
 		return err
 	}
 	sig, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	ctx, cancel := context.WithTimeout(sig, 3*time.Minute)
+	ctx, cancel := context.WithTimeout(sig, cfg.lifetime)
 	defer cancel()
 
 	dataDir, err := os.MkdirTemp("", "capacity-data")
@@ -194,17 +209,17 @@ func runCapacitySource(out, flodni string, peerPort, trackerPort int) error {
 	g := newCapacityGate(ctx, out)
 	defer g.cancel(nil) // unblock storage before closing the client on every exit
 
-	mode := os.Getenv("CAPACITY_CASE")
+	matrix := cfg.mode == "matrix"
 	var d *torrent.Torrent
 	var dSpec *torrent.TorrentSpec
-	if mixedCase(mode) {
-		g.mixed = &mixedSource{cut: mode == "mixed-cut"}
+	if mixedCase(cfg.mode) {
+		g.mixed = &mixedSource{cut: cfg.mode == "mixed-cut"}
 	}
-	titles := make([]*metainfo.MetaInfo, files)
+	titles := make([]*metainfo.MetaInfo, cfg.files)
 	for i := range titles {
-		letter := string(rune('A' + i))
+		letter := matrixLabel(i, cfg.viewers)
 		path := filepath.Join(dataDir, capacityRelease(letter)+".mkv")
-		if err := writeRandom(path, byte(capacitySeed+i), capacitySize, nil); err != nil {
+		if err := writeRandom(path, byte(capacitySeed+i), matrixFileSize(cfg.viewers), nil); err != nil {
 			return err
 		}
 		if letter == "D" && g.mixed != nil {
@@ -249,7 +264,7 @@ func runCapacitySource(out, flodni string, peerPort, trackerPort int) error {
 		}
 	}
 	for i, mi := range titles {
-		letter := string(rune('A' + i))
+		letter := matrixLabel(i, cfg.viewers)
 		if err := fileCapacityMovie(g.ctx, out, flodni, letter, mi); err != nil {
 			return err
 		}
@@ -267,13 +282,18 @@ func runCapacitySource(out, flodni string, peerPort, trackerPort int) error {
 
 func serveCapacitySource(ctx context.Context, out string, matrix bool, stats func() torrent.ConnStats) error {
 	counter := filepath.Join(out, "source.bytes")
+	last := int64(-1)
 	sample := func() error {
 		// Client-wide piece payload includes repeats and buffered writes.
 		snapshot := stats()
 		n := snapshot.BytesWrittenData.Int64()
-		if n < 0 {
-			return errors.New("negative source payload count")
+		if n < 0 || n < last {
+			return errors.New("invalid source payload count")
 		}
+		if n == last {
+			return nil
+		}
+		last = n
 		return writeAtomic(counter, strconv.FormatInt(n, 10))
 	}
 	if matrix {
