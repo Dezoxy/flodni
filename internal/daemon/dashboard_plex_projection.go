@@ -2,16 +2,19 @@ package daemon
 
 import "encoding/json"
 
-// Only the projection survives a poll. Ignore users, addresses, identifiers,
-// stream keys and session keys entirely.
+// Library IDs are private lookup keys. Ignore users, addresses, stream keys
+// and session keys entirely.
 type dashboardPlexVideo struct {
+	RatingKey  dashboardPlexID
 	Title      string
 	ViewOffset *int64
 	Duration   *int64
 	Player     json.RawMessage
 	Media      []struct {
+		ID                                      dashboardPlexID
 		VideoCodec, AudioCodec, VideoResolution string
 		Part                                    []struct {
+			ID             dashboardPlexID
 			File, Decision string
 		}
 	}
@@ -42,6 +45,11 @@ func (v dashboardPlexVideo) project() (dashboardPlexPlayback, bool) {
 	}
 	if v.ViewOffset != nil && *v.ViewOffset >= 0 && (row.DurationMS == nil || *v.ViewOffset <= *row.DurationMS) {
 		row.PositionMS = v.ViewOffset
+	}
+	// Plex can label a remux as a transcoded part even when both streams
+	// are copied. A partial decision cannot rule out a transcode.
+	if v.TranscodeSession.VideoDecision == "copy" && v.TranscodeSession.AudioDecision == "copy" {
+		row.Decision = "copy"
 	}
 	for _, decision := range []string{v.TranscodeSession.VideoDecision, v.TranscodeSession.AudioDecision} {
 		if decision == "transcode" {

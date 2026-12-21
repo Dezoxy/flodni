@@ -117,6 +117,14 @@ open file can be matched. The request has a two-second timeout, refuses
 redirects and accepts at most 1 MiB. A summary request only reads local
 state. No client calls Plex through Dashboard.
 
+For Direct Stream and transcode sessions, Plex can omit the file path.
+In that case Core can request `GET /library/metadata/{ratingKey}` from
+the same server. Each poll allows up to eight library requests within
+a shared two-second timeout. The library item, media and part IDs must
+identify one file. Core caches the path for up to 30 seconds and checks it
+against open files on each poll. Playback time and client details come
+from the current session. A failed lookup leaves that session unmatched.
+
 Core compares exact virtual paths under the mounted root. For a different
 Plex namespace, configure `plex_path_map`. A mapped library link may
 point to a virtual path. Core reads the link without opening the media.
