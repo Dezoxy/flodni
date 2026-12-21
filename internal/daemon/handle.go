@@ -51,6 +51,8 @@ type MkvHandle struct {
 	url, path        string
 	size             int64
 	lastOff          int64
+	requestEnd       int64         // exclusive end paired with lastOff under mu, independent of completion order
+	predictions      [4]prediction // most recent predictive targets, guarded by mu
 	lastLen          int
 	lastTime         time.Time
 	lastActivityTime time.Time
@@ -443,8 +445,14 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			}
 		}
 	}
+	h.requestEnd = off + min(int64(len(dest)), h.size-off)
 	prevOff := atomic.SwapInt64(&h.lastOff, off)
+	repair := pump.repairFor(h)
+	cancelRepair := repair != nil && (off < prevOff || h.requestEnd > repair.gap || off-prevOff > int64(len(dest))+gc().SequentialTolerance)
 	h.mu.Unlock()
+	if cancelRepair {
+		repair.cancel()
+	}
 
 	followFrom := prevOff
 	if landing > 0 && prevOff <= resumeHeaderLimit && off > resumeHeaderLimit {
@@ -723,49 +731,8 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		chunkSize := raCache.ChunkSize(h.path)
 		nextChunkStart := (off/chunkSize + 1) * chunkSize
 
-		if !coldDemand && !probe && !isScanRead(h) && (!h.hasSlot.Load() || (nextChunkStart-off < chunkSize/4)) && !raCache.Exists(h.path, nextChunkStart) &&
-			!budgetBlocksFetch(h.path, nextChunkStart, chunkSize, h.size) {
-			prefetchKey := fmt.Sprintf("%s:%d", h.path, nextChunkStart)
-			if _, loaded := app.inFlightPrefetches.LoadOrStore(prefetchKey, true); !loaded {
-				goStart, goKey, goHash, goFileID := nextChunkStart, prefetchKey, h.hash, h.fileID
-				fetchEnd := goStart + chunkSize - 1
-				if fetchEnd >= h.size {
-					fetchEnd = h.size - 1
-				}
-				// Non-blocking slot check before spawning: avoids creating a goroutine that just
-				// blocks up to 500ms waiting on a saturated semaphore during a Plex scan burst
-				// (same reasoning as the WarmLanding sites above).
-				if fetchEnd <= goStart {
-					app.inFlightPrefetches.Delete(prefetchKey)
-				} else {
-					select {
-					case masterDataSemaphore <- struct{}{}:
-						safeGo(func() {
-							defer app.inFlightPrefetches.Delete(goKey)
-							defer func() { <-masterDataSemaphore }()
-
-							if goHash != "" {
-								bufPtr := readBufferPool.Get().(*[]byte)
-								defer readBufferPool.Put(bufPtr)
-
-								limit := int64(len(*bufPtr))
-								if fetchEnd-goStart+1 < limit {
-									limit = fetchEnd - goStart + 1
-								}
-
-								n, err := nativeBridge.FetchBlock(goHash, goFileID, goStart, (*bufPtr)[:limit])
-								if err == nil && n > 0 {
-									raCache.Put(h.path, goStart, goStart+int64(n)-1, (*bufPtr)[:n])
-									noteFillAttributed(h.path, goStart, int64(n), h.size)
-								}
-							}
-							// HTTP Fallback REMOVED
-						})
-					default:
-						app.inFlightPrefetches.Delete(prefetchKey)
-					}
-				}
-			}
+		if !coldDemand && !probe && (!h.hasSlot.Load() || nextChunkStart-off < chunkSize/4) {
+			h.predictChunk(nextChunkStart, chunkSize, false)
 		}
 
 		h.mu.Lock()
@@ -1143,65 +1110,8 @@ DATA_READY:
 		nextChunkStart := (currentChunkIndex + 1) * chunkSize
 		distanceToNext := nextChunkStart - off
 
-		maxCached := raCache.MaxCachedOffset(h.path)
-		isLagging := maxCached < nextChunkStart
-
-		if isStreaming && !probe && (!h.hasSlot.Load() || isLagging) && !budgetBlocksFetch(h.path, nextChunkStart, chunkSize, h.size) {
-			if distanceToNext < chunkSize/4 {
-				prefetchKey := fmt.Sprintf("%s:%d", h.path, nextChunkStart)
-				if _, loaded := app.inFlightPrefetches.LoadOrStore(prefetchKey, true); !loaded {
-					goStart, goSize, goKey, goHash, goFileID := nextChunkStart, chunkSize, prefetchKey, h.hash, h.fileID
-					safeGo(func() {
-						defer app.inFlightPrefetches.Delete(goKey)
-
-						// Check if already in cache to avoid useless work
-						if raCache.Exists(h.path, goStart) {
-							return // Already cached
-						}
-
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						defer cancel()
-						if err := globalRateLimiter.Acquire(ctx); err != nil {
-							return
-						}
-
-						fetchEnd := goStart + goSize - 1
-						if fetchEnd >= h.size {
-							fetchEnd = h.size - 1
-						}
-						if fetchEnd <= goStart {
-							return
-						}
-
-						select {
-						case masterDataSemaphore <- struct{}{}:
-							defer func() { <-masterDataSemaphore }()
-						default:
-							return // Skip if pool is saturated
-						}
-
-						// Zero-Network Native Prefetch (V227 Phase 7)
-						if goHash != "" {
-							bufPtr := readBufferPool.Get().(*[]byte)
-							defer readBufferPool.Put(bufPtr)
-
-							limit := int64(len(*bufPtr))
-							if fetchEnd-goStart+1 < limit {
-								limit = fetchEnd - goStart + 1
-							}
-
-							n, err := nativeBridge.FetchBlock(goHash, goFileID, goStart, (*bufPtr)[:limit])
-							if err == nil && n > 0 {
-								raCache.Put(h.path, goStart, goStart+int64(n)-1, (*bufPtr)[:n])
-								noteFillAttributed(h.path, goStart, int64(n), h.size)
-							}
-							return
-						}
-
-						// HTTP Fallback REMOVED
-					})
-				}
-			}
+		if isStreaming && !probe && distanceToNext < chunkSize/4 {
+			h.predictChunk(nextChunkStart, chunkSize, true)
 		}
 
 		return fuse.ReadResultData(dest[:n]), 0
@@ -1281,6 +1191,12 @@ func (h *MkvHandle) releaseResources() syscall.Errno {
 	// without slot, replaced pump) would otherwise leak this entry, and both the live
 	// handle checks (anyLiveHandleFor*) and cleanup's activePaths trust the map.
 	app.activeHandles.Delete(h)
+	h.mu.Lock()
+	repair := h.pumpState.repairFor(h)
+	h.mu.Unlock()
+	if repair != nil {
+		repair.cancel()
+	}
 	h.dropFile() // quota eviction may take the file again
 	if h.cold != nil {
 		h.cold.unregister()

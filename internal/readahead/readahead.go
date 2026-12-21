@@ -3,6 +3,7 @@
 package readahead
 
 import (
+	"context"
 	torrstor "flodni/internal/gostorm/torr/storage/torrstor"
 	"fmt"
 	"github.com/cespare/xxhash/v2"
@@ -137,6 +138,7 @@ type raShard struct {
 	mu      sync.RWMutex
 	buffers map[string]*raBuffer
 	total   int64
+	fills   map[*Fill]struct{} // only outstanding speculative reads
 }
 
 func New(cfg Config) *Cache {
@@ -155,6 +157,7 @@ func New(cfg Config) *Cache {
 	for i := range c.shards {
 		c.shards[i] = &raShard{
 			buffers: make(map[string]*raBuffer),
+			fills:   make(map[*Fill]struct{}),
 		}
 	}
 	return c
@@ -381,7 +384,63 @@ func (c *Cache) CopyTo(p string, off, end int64, dest []byte) int {
 	return 0
 }
 
+// Fill guards one speculative chunk read against a newer write or an invalidation.
+// It holds no lock or reference to a pooled buffer during the read.
+type Fill struct {
+	cache                    *Cache
+	path                     string
+	start, limit, chunk, seq int64
+}
+
+// PrepareFill accepts an aligned, incomplete chunk [start, limit). A demand
+// window can extend beyond the chunk. Never truncate it for speculative data.
+// On success, defer Release in case the read ends before Publish.
+func (c *Cache) PrepareFill(path string, start, limit int64) (*Fill, bool) {
+	chunk := c.ChunkSize(path)
+	if chunk <= 0 || start < 0 || start%chunk != 0 || limit <= start || limit-start > chunk {
+		return nil, false
+	}
+	s := c.getShard(path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var seq int64
+	if old := s.buffers[c.chunkKey(path, start)]; old != nil {
+		if old.start < start || old.end >= limit || old.start == start && old.end == limit-1 {
+			return nil, false
+		}
+		seq = old.seq
+	}
+	f := &Fill{cache: c, path: path, start: start, limit: limit, chunk: chunk, seq: seq}
+	s.fills[f] = struct{}{}
+	return f, true
+}
+
+// Release abandons an outstanding fill. Safe after Publish or Drop.
+func (f *Fill) Release() {
+	s := f.cache.getShard(f.path)
+	s.mu.Lock()
+	delete(s.fills, f)
+	s.mu.Unlock()
+}
+
+// Publish consumes the fill and installs the whole requested range only if
+// the key still matches and the read is still wanted after copying the bytes.
+func (f *Fill) Publish(ctx context.Context, data []byte) bool {
+	if f == nil || f.cache == nil {
+		return false
+	}
+	if int64(len(data)) != f.limit-f.start {
+		f.Release()
+		return false
+	}
+	return f.cache.put(f.path, f.start, f.limit-1, data, f, ctx.Done())
+}
+
 func (c *Cache) Put(p string, start, end int64, d []byte) {
+	c.put(p, start, end, d, nil, nil)
+}
+
+func (c *Cache) put(p string, start, end int64, d []byte, fill *Fill, done <-chan struct{}) bool {
 	shard := c.getShard(p)
 	key := c.chunkKey(p, start)
 	dataSize := int64(len(d))
@@ -418,6 +477,23 @@ func (c *Cache) Put(p string, start, end int64, d []byte) {
 	responsiveOnly := torrstor.IsResponsive()
 
 	shard.mu.Lock()
+	if fill != nil {
+		_, active := shard.fills[fill]
+		delete(shard.fills, fill)
+		old := shard.buffers[key]
+		canceled := false
+		select {
+		case <-done:
+			canceled = true
+		default:
+		}
+		if canceled || !active || c.ChunkSize(p) != fill.chunk ||
+			(old == nil && fill.seq != 0) || (old != nil && old.seq != fill.seq) {
+			shard.mu.Unlock()
+			c.recycle(dataCopy)
+			return false
+		}
+	}
 	// Account for an overwrite; the new chunk gets a fresh write sequence.
 	if old, ok := shard.buffers[key]; ok {
 		shard.total -= int64(len(old.data))
@@ -433,6 +509,7 @@ func (c *Cache) Put(p string, start, end int64, d []byte) {
 	if newUsed > globalLimit {
 		c.evictOverBudget(fresh, globalLimit)
 	}
+	return true
 }
 
 // pathStat is what one eviction scan learns about a path.
@@ -543,6 +620,14 @@ func (c *Cache) Drop(path string, off, end int64) (chunks int, bytes int64) {
 	s := c.getShard(path)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Even an empty key can have a read in flight. Forget tickets only
+	// for this path, so an unrelated open on the same shard cannot
+	// cancel a player's repair. Later reads receive distinct tickets.
+	for f := range s.fills {
+		if f.path == path {
+			delete(s.fills, f)
+		}
+	}
 	for key, b := range s.buffers {
 		if b.path != path || b.end < off || b.start >= end {
 			continue

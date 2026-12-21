@@ -13,6 +13,7 @@ import (
 	"flodni/internal/warmup"
 	"fmt"
 	"github.com/cespare/xxhash/v2"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -518,6 +519,10 @@ func forceCloseVirtualFile(fullPath string) {
 		}
 		return true
 	})
+	// A speculative fill can already be copying bytes after checking its
+	// handle. Drop after unregistering: under the shard lock this both
+	// removes published chunks and fences outstanding fills of empty keys.
+	raCache.Drop(fullPath, 0, math.MaxInt64)
 }
 
 // invalidateSyncRemovedPath drops FUSE-layer state for a stub removed out-of-band by the
@@ -826,7 +831,7 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 		h.fileID = fileIdx
 		h.holdFile(finalHash, fileIdx) // before the handle can read: quota eviction skips the file while it is open
 		// media.stop only knows the path; keep what EnsureTail needs to reach the file.
-		tailFillTargets.Store(n.vMeta.Path, tailFillTarget{hash: finalHash, fileID: fileIdx, size: n.vMeta.Size})
+		h.rememberOpenTarget()
 		coldHeadReady := headReady
 		if !coldHeadReady && warmup.DiskWarmup != nil && (finalHash != hashStr || fileIdx != urlFileIdx) {
 			coldHeadReady = warmup.DiskWarmup.HeadReady(finalHash, fileIdx) // the resolved pair, not the stub's
@@ -853,6 +858,17 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 	}
 
 	return h, storeOpenHandle(h), 0
+}
+
+// A replacement can reuse the same mount path. Serialize with cold
+// resolution so a second open cannot race past the invalidation.
+func (h *MkvHandle) rememberOpenTarget() {
+	target := tailFillTarget{hash: h.hash, fileID: h.fileID, size: h.size}
+	coldOpens.mu.Lock()
+	defer coldOpens.mu.Unlock()
+	if old, ok := tailFillTargets.Swap(h.path, target); ok && old != target {
+		raCache.Drop(h.path, 0, math.MaxInt64)
+	}
 }
 
 func (n *VirtualMkvNode) openCold(ctx context.Context, hash string, index int) (fs.FileHandle, uint32, syscall.Errno) {

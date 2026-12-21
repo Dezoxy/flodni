@@ -24,10 +24,11 @@ type NativePumpState struct {
 	reader           streamReader
 	path             string
 	refCount         int32
-	playerOff        int64        // last known player position, saved on handle release
-	pumpOff          atomic.Int64 // where the pump fetches next; read by /api/sessions
-	interruptPending atomic.Bool  // prevents cascade: only the first handle per seek fires Interrupt()
-	resumeTarget     atomic.Int64 // negative saved offset while awaiting playback, positive correction, zero inactive
+	playerOff        int64                   // last known player position, saved on handle release
+	pumpOff          atomic.Int64            // where the pump fetches next; read by /api/sessions
+	gapRead          atomic.Pointer[gapRead] // repair owned by this pump generation
+	interruptPending atomic.Bool             // prevents cascade: only the first handle per seek fires Interrupt()
+	resumeTarget     atomic.Int64            // negative saved offset while awaiting playback, positive correction, zero inactive
 
 	// Fill pacing (pump_pace.go). startedAt is the pump's start on the pacer's clock, in
 	// Unix nanoseconds (0 = not set); startOff is where it started, the anchor of its lead
@@ -448,6 +449,7 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 	offset := (startOffset / chunkSize) * chunkSize
 	sharedState.startOff.Store(offset)
 	sharedState.startedAt.Store(fillPace.clock.Now().UnixNano())
+	var gaps pumpGap
 
 	for {
 		select {
@@ -602,6 +604,9 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 			}
 		}
 
+		if playbackConfirmedOrInferred && gaps.repair(ctx, h, sharedState, offset, chunkSize, playerOff, share) {
+			continue
+		}
 		stop, nextOffset := h.pumpChunkWithBudget(pumpReader, offset, chunkSize, playerOff, playing, share)
 		if stop {
 			// Transient errors (seek interrupt, reconnect, piece timeout): retry until genuine EOF.
@@ -1342,6 +1347,9 @@ func becomePrimary(h *MkvHandle, reason string, off int64, reads int32) bool {
 		other, ok := key.(*MkvHandle)
 		if ok && other != h && other.path == h.path && other.isPrimaryHandle.CompareAndSwap(true, false) {
 			other.seqAdvances.Store(0)
+			if repair := pumpStateFor(h.path).repairFor(other); repair != nil {
+				repair.cancel()
+			}
 			hadPrimary = true
 		}
 		return true
