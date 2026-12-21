@@ -200,30 +200,35 @@ func TestAttachmentDispositionOfDotNames(t *testing.T) {
 // The safe headers must survive every ServeContent exit, not only the plain 200.
 func TestServeFileContentHeadersOnEveryStatus(t *testing.T) {
 	body := []byte("0123456789abcdef")
-	for _, name := range []string{"a.html", "a.mkv"} {
-		media := name == "a.mkv"
+	for _, file := range []struct {
+		name, contentType, disposition string
+	}{
+		{"a.html", "application/octet-stream", "attachment; filename=a.html"},
+		{"a.mkv", "video/x-matroska", ""},
+	} {
 		for _, c := range []struct {
-			label  string
-			method string
-			hdr    map[string]string
-			etag   bool
-			status int
+			label, method, byteRange   string
+			status                     int
+			length, contentRange, body string
 		}{
-			{"304", http.MethodGet, map[string]string{"If-None-Match": `"v1"`}, true, http.StatusNotModified},
-			{"416", http.MethodGet, map[string]string{"Range": "bytes=100-200"}, false, http.StatusRequestedRangeNotSatisfiable},
-			{"HEAD", http.MethodHead, nil, false, http.StatusOK},
-			{"multipart 206", http.MethodGet, map[string]string{"Range": "bytes=0-1,4-5"}, false, http.StatusPartialContent},
+			{"304", http.MethodGet, "", http.StatusNotModified, "", "", ""},
+			{"416", http.MethodGet, "bytes=100-200", http.StatusRequestedRangeNotSatisfiable, "", "", ""},
+			{"HEAD", http.MethodHead, "", http.StatusOK, "16", "", ""},
+			{"ranged HEAD", http.MethodHead, "bytes=4-9", http.StatusPartialContent, "6", "bytes 4-9/16", ""},
+			{"ranged GET", http.MethodGet, "bytes=4-9", http.StatusPartialContent, "6", "bytes 4-9/16", "456789"},
+			{"multipart 206", http.MethodGet, "bytes=0-1,4-5", http.StatusPartialContent, "", "", ""},
 		} {
-			t.Run(name+"/"+c.label, func(t *testing.T) {
+			t.Run(file.name+"/"+c.label, func(t *testing.T) {
 				req := httptest.NewRequest(c.method, "/stream/x", nil)
-				for k, v := range c.hdr {
-					req.Header.Set(k, v)
+				if c.byteRange != "" {
+					req.Header.Set("Range", c.byteRange)
 				}
 				rec := httptest.NewRecorder()
-				if c.etag {
+				if c.status == http.StatusNotModified {
+					req.Header.Set("If-None-Match", `"v1"`)
 					rec.Header().Set("ETag", `"v1"`)
 				}
-				serveFileContent(rec, req, name, time.Unix(0, 0), bytes.NewReader(body))
+				serveFileContent(rec, req, file.name, time.Unix(0, 0), bytes.NewReader(body))
 				resp := rec.Result()
 				if resp.StatusCode != c.status {
 					t.Fatalf("status = %d, want %d", resp.StatusCode, c.status)
@@ -231,8 +236,23 @@ func TestServeFileContentHeadersOnEveryStatus(t *testing.T) {
 				if resp.Header.Get("X-Content-Type-Options") != "nosniff" || resp.Header.Get("Content-Security-Policy") != "sandbox" {
 					t.Errorf("safe headers lost: %v", resp.Header)
 				}
-				if got := resp.Header.Get("Content-Disposition") != ""; got == media {
-					t.Errorf("Content-Disposition present = %v, want %v", got, !media)
+				if got := resp.Header.Get("Content-Disposition"); got != file.disposition {
+					t.Errorf("Content-Disposition = %q, want %q", got, file.disposition)
+				}
+				if c.length != "" {
+					for key, want := range map[string]string{
+						"Content-Type":   file.contentType,
+						"Content-Length": c.length,
+						"Content-Range":  c.contentRange,
+						"Accept-Ranges":  "bytes",
+					} {
+						if got := resp.Header.Get(key); got != want {
+							t.Errorf("%s = %q, want %q", key, got, want)
+						}
+					}
+					if got := rec.Body.String(); got != c.body {
+						t.Errorf("body = %q, want %q", got, c.body)
+					}
 				}
 				if c.label == "multipart 206" && !strings.HasPrefix(resp.Header.Get("Content-Type"), "multipart/byteranges") {
 					t.Errorf("Content-Type = %q, want multipart/byteranges", resp.Header.Get("Content-Type"))
