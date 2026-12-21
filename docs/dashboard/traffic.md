@@ -102,9 +102,11 @@ contain some cached bytes. Concurrent transfers and evictions mean that
 these observations cannot identify which request caused a download.
 
 The verification snapshot covers at most 256 pieces per demand read.
-When a lookup is busy or a bounded snapshot is unavailable, the read adds
-to demand and the unobserved subset. No telemetry lookup opens a file or
-wakes a torrent. Read-ahead includes pump reads, gap repairs, prefetches
+Busy registry locks and missing file mappings leave demand unobserved.
+The engine metadata and piece bitmap still use normal client read locks.
+The piece limit bounds lookup work, though a writer can delay the read.
+No telemetry lookup opens a file or wakes a torrent.
+Read-ahead includes pump reads, gap repairs, prefetches
 and the additional bytes after a demand fetch's requested prefix.
 Cancelled reads returning no bytes add no demand. Separate SSD warmup
 jobs fall outside these demand and read-ahead counters.
