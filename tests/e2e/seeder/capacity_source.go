@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -125,7 +126,25 @@ func (g *capacityGate) hold() error {
 	}
 }
 
+func capacitySourceConfig() (files int, matrix bool, err error) {
+	if os.Getenv("CAPACITY_CASE") != "matrix" {
+		return 4, false, nil
+	}
+	viewers, layout, _, err := matrixConfig()
+	if err != nil {
+		return 0, false, err
+	}
+	if layout == "shared" {
+		return 1, true, nil
+	}
+	return viewers, true, nil
+}
+
 func runCapacitySource(out, flodni string, peerPort, trackerPort int) error {
+	files, matrix, err := capacitySourceConfig()
+	if err != nil {
+		return err
+	}
 	sig, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	ctx, cancel := context.WithTimeout(sig, 3*time.Minute)
@@ -152,7 +171,7 @@ func runCapacitySource(out, flodni string, peerPort, trackerPort int) error {
 	g := newCapacityGate(ctx, out)
 	defer g.cancel(nil) // unblock storage before closing the client on every exit
 
-	var titles [4]*metainfo.MetaInfo
+	titles := make([]*metainfo.MetaInfo, files)
 	for i := range titles {
 		letter := string(rune('A' + i))
 		path := filepath.Join(dataDir, capacityRelease(letter)+".mkv")
@@ -168,7 +187,7 @@ func runCapacitySource(out, flodni string, peerPort, trackerPort int) error {
 		if err != nil {
 			return err
 		}
-		if letter == "D" {
+		if !matrix && letter == "D" {
 			spec.Storage = capacityStorage{base, g}
 		}
 		tt, _, err := cl.AddTorrentSpec(spec)
@@ -186,7 +205,7 @@ func runCapacitySource(out, flodni string, peerPort, trackerPort int) error {
 		}
 	}
 
-	g.armed.Store(true)
+	g.armed.Store(!matrix)
 	for _, u := range []string{":8090/echo", ":9080/control"} {
 		if err := waitHTTP(g.ctx, "http://"+flodni+u, 2*time.Minute); err != nil {
 			return err
@@ -198,14 +217,48 @@ func runCapacitySource(out, flodni string, peerPort, trackerPort int) error {
 			return err
 		}
 	}
+	err = serveCapacitySource(g.ctx, out, matrix, cl.ConnStats)
+	if errors.Is(err, context.Canceled) && sig.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+func serveCapacitySource(ctx context.Context, out string, matrix bool, stats func() torrent.ConnStats) error {
+	counter := filepath.Join(out, "source.bytes")
+	sample := func() error {
+		// Client-wide piece payload includes repeats and buffered writes.
+		snapshot := stats()
+		n := snapshot.BytesWrittenData.Int64()
+		if n < 0 {
+			return errors.New("negative source payload count")
+		}
+		return writeAtomic(counter, strconv.FormatInt(n, 10))
+	}
+	if matrix {
+		if err := sample(); err != nil {
+			return err
+		}
+	}
 	if err := writeAtomic(filepath.Join(out, "source.ready"), "1"); err != nil {
 		return err
 	}
-	<-g.ctx.Done()
-	if errors.Is(context.Cause(g.ctx), context.Canceled) && sig.Err() != nil {
-		return nil
+	if !matrix {
+		<-ctx.Done()
+		return context.Cause(ctx)
 	}
-	return context.Cause(g.ctx)
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-tick.C:
+			if err := sample(); err != nil {
+				return err
+			}
+		}
+	}
 }
 
 func capacityRelease(letter string) string {

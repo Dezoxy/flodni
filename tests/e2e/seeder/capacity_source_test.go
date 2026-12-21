@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
 )
@@ -133,4 +134,143 @@ func TestCapacitySourceAbort(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestCapacitySourceConfig(t *testing.T) {
+	for _, tc := range []struct {
+		mode, viewers, layout string
+		files                 int
+		matrix                bool
+	}{
+		{"", "", "", 4, false},
+		{"baseline", "", "", 4, false},
+		{"outage", "", "", 4, false},
+		{"matrix", "1", "separate", 1, true},
+		{"matrix", "2", "separate", 2, true},
+		{"matrix", "4", "separate", 4, true},
+		{"matrix", "8", "separate", 8, true},
+		{"matrix", "8", "shared", 1, true},
+	} {
+		t.Run(tc.mode+tc.viewers+tc.layout, func(t *testing.T) {
+			t.Setenv("CAPACITY_CASE", tc.mode)
+			t.Setenv("CAPACITY_VIEWERS", tc.viewers)
+			t.Setenv("CAPACITY_LAYOUT", tc.layout)
+			t.Setenv("CAPACITY_MBPS", "25")
+			files, matrix, err := capacitySourceConfig()
+			if err != nil || files != tc.files || matrix != tc.matrix {
+				t.Fatalf("got %d files, matrix %t, error %v", files, matrix, err)
+			}
+		})
+	}
+	t.Setenv("CAPACITY_CASE", "matrix")
+	t.Setenv("CAPACITY_VIEWERS", "16")
+	t.Setenv("CAPACITY_LAYOUT", "separate")
+	t.Setenv("CAPACITY_MBPS", "25")
+	if _, _, err := capacitySourceConfig(); err == nil {
+		t.Fatal("accepted oversized matrix")
+	}
+}
+
+func TestCapacitySourcePayload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		out := t.TempDir()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var counters torrent.ConnStats
+		counters.BytesWritten.Add(500)
+		counters.BytesReadData.Add(100)
+		done := make(chan error, 1)
+		go func() { done <- serveCapacitySource(ctx, out, true, counters.Copy) }()
+		synctest.Wait()
+		check := func(name, want string) {
+			t.Helper()
+			got, err := os.ReadFile(filepath.Join(out, name))
+			if err != nil || string(got) != want {
+				t.Fatalf("%s = %q, %v, want %q", name, got, err, want)
+			}
+		}
+		check("source.ready", "1")
+		check("source.bytes", "0")
+		counters.BytesWrittenData.Add(456)
+		time.Sleep(249 * time.Millisecond)
+		synctest.Wait()
+		check("source.bytes", "0")
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		check("source.bytes", "456")
+		counters.BytesWrittenData.Add(1 << 32)
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		check("source.bytes", "4294967752")
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("source cancellation: %v", err)
+		}
+	})
+}
+
+func TestCapacitySourcePayloadWriteFailure(t *testing.T) {
+	for _, phase := range []string{"initial", "sample"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				out := t.TempDir()
+				failWrite := func() {
+					if err := os.Mkdir(filepath.Join(out, "source.bytes.tmp"), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if phase == "initial" {
+					failWrite()
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				var counters torrent.ConnStats
+				go func() { done <- serveCapacitySource(ctx, out, true, counters.Copy) }()
+				synctest.Wait()
+				if phase == "sample" {
+					failWrite()
+				} else if _, err := os.Stat(filepath.Join(out, "source.ready")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("announced readiness without a counter")
+				}
+				if err := <-done; err == nil || ctx.Err() != nil {
+					t.Fatalf("expected a counter write error, got %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestCapacitySourcePairSkipsPayload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		out := t.TempDir()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := serveCapacitySource(ctx, out, false, nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("source deadline: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(out, "source.ready")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(out, "source.bytes")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("paired source published matrix evidence")
+		}
+	})
+}
+
+func TestCapacitySourcePayloadBeforeReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		out := t.TempDir()
+		var counters torrent.ConnStats
+		counters.BytesWrittenData.Add(8192)
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		if err := serveCapacitySource(ctx, out, true, counters.Copy); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("source deadline: %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(out, "source.bytes"))
+		if err != nil || string(got) != "8192" {
+			t.Fatalf("payload before first tick = %q, %v, want 8192", got, err)
+		}
+	})
 }

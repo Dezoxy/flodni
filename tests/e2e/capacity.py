@@ -1,4 +1,4 @@
-"""Run fresh, isolated four-viewer baseline/outage pairs. No host media mounts."""
+"""Run isolated four-viewer outage pairs or a short capacity matrix. No host media mounts."""
 
 import argparse
 import json
@@ -21,6 +21,11 @@ HOLDERS = {
     "piece_complete", "piece_partial", "piece_free", "readahead", "readahead_pool",
     "readahead_copy", "demand", "pump", "prefetch", "warmup_write",
 }
+MATRIX = {
+    f"{n}-{rate}-{layout}": (n, rate, layout)
+    for n in (1, 2, 4, 8) for rate in (8, 25, 80) for layout in ("separate", "shared")
+    if n > 1 or layout == "separate"
+}
 # PID 1 is tini. Take one snapshot of the daemon after the reader exits.
 MEMORY = r"""
 for proc in /proc/[0-9]*; do
@@ -30,7 +35,7 @@ for proc in /proc/[0-9]*; do
 done
 exec 3<>/dev/tcp/127.0.0.1/9080
 printf 'GET /metrics/prometheus HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
-grep '^flodni_cache_buffer_bytes{' <&3
+grep -E '^flodni_(cache_buffer_bytes|readahead_cache_bytes|readahead_evictions_total|readahead_discarded_fills_total|fetch_dedup_total|demand_fetch_attempts_total|demand_fetches_in_flight|engine_waiters|engine_waits_total|engine_wait_seconds_total)(\{| )' <&3
 """
 
 
@@ -54,10 +59,15 @@ def docker(stage, *args, timeout=20):
         # Match the entire fixed message after Go's logger prefix. Never
         # replay the log, an arbitrary viewer ID or an unbounded read number.
         reason = (exc.stderr or "").strip().rpartition("FAIL: ")[2]
+        matrix = "CAPACITY_CASE=matrix" in args
+        if stage == "read" and matrix and reason == "insufficient matrix overlap":
+            raise Failure("read insufficient matrix overlap") from None
+        viewer = "[A-H]" if matrix else "[A-D]"
+        ordinal = "[1-9]|[1-8][0-9]|9[0-6]" if matrix else "[1-9][0-9]?|1[0-8][0-9]|19[0-2]"
         if stage == "read" and re.fullmatch(
             r"capacity reader timeout|source ready timeout|virtual mount unavailable|"
             r"source hold too short|source hold check failed|release marker failed|"
-            r"viewer [A-D]: (?:read (?:[1-9][0-9]?|1[0-8][0-9]|19[0-2]): "
+            rf"viewer {viewer}: (?:read (?:{ordinal}): "
             r"(?:read error|short read|wrong bytes)|open failed|fixture changed at open|"
             r"fixture path unavailable|invalid fixture path|invalid fixture or size|duplicate fixture)|"
             r"viewer [A-C]: insufficient reads during outage|"
@@ -90,18 +100,80 @@ def unique_fields(pairs):
     return data
 
 
-def validate(data, case):
+def matrix_stats(text):
+    samples = unique_fields([line.partition(" ")[::2] for line in text.splitlines()
+                             if line.startswith("flodni_")])
+
+    def counter(name):
+        raw = samples.get("flodni_" + name, "")
+        require(re.fullmatch(r"[0-9]{1,19}", raw), "Core counter")
+        return int(raw)
+
+    stats = {
+        "readahead_bytes": counter("readahead_cache_bytes"),
+        "deduplicated_fetches": counter("fetch_dedup_total"),
+        "demand_initial": counter('demand_fetch_attempts_total{attempt="initial"}'),
+        "demand_retries": counter('demand_fetch_attempts_total{attempt="retry"}'),
+        "evictions": sum(counter(f'readahead_evictions_total{{reason="{r}"}}')
+                         for r in ("idle", "ahead", "behind")),
+        "discarded_fills": sum(counter(f'readahead_discarded_fills_total{{source="{s}"}}')
+                               for s in ("pump", "prefetch", "demand")),
+        "demand_in_flight": sum(counter(f'demand_fetches_in_flight{{kind="{k}"}}')
+                                for k in ("direct", "ahead", "subtitle")),
+    }
+    for resource in ("data_slot", "wake_lifecycle"):
+        stats[resource + "_waiters"] = counter(f'engine_waiters{{resource="{resource}"}}')
+        waits, seconds = 0, 0.0
+        for outcome in ("acquired", "cancelled", "timeout"):
+            labels = f'{{resource="{resource}",result="{outcome}"}}'
+            waits += counter("engine_waits_total" + labels)
+            raw = samples.get("flodni_engine_wait_seconds_total" + labels, "")
+            require(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?", raw), "Core wait time")
+            seconds += float(raw)
+        require(math.isfinite(seconds), "Core wait time")
+        stats[resource + "_waits"] = waits
+        stats[resource + "_wait_seconds"] = seconds
+    return stats
+
+
+def source_bytes(core):
+    raw = docker("source bytes", "exec", core, "cat", "/e2e/source.bytes")
+    require(re.fullmatch(r"[0-9]{1,19}", raw), "source byte counter")
+    return int(raw)
+
+
+def source_rate(before, after, duration):
+    require(0 <= before <= after and after > 0 and math.isfinite(duration) and duration > 0,
+            "source samples")
+    return {"source_total_bytes": after, "sampled_source_bytes": after - before,
+            "source_sample_seconds": duration, "sampled_source_mbps": (after - before) * 8 / duration / 1e6}
+
+
+def validate(data, case, matrix=None):
     require(isinstance(data, dict) and data.get("case") == case, "reader case")
-    hold = data.get("hold_ms")
-    require(type(hold) in (float, int) and math.isfinite(hold)
-            and hold >= (2000 if case == "outage" else 0), "hold evidence")
+    result = {"case": case}
+    if matrix:
+        count, rate, layout = matrix
+        require(data.keys() == {"case", "layout", "mbps", "viewers"}, "matrix fields")
+        require(type(data.get("mbps")) is int and data["mbps"] == rate
+                and data.get("layout") == layout, "matrix workload")
+        result.update(viewer_count=count, mbps=rate, layout=layout)
+        reads = 96
+    else:
+        count, reads = 4, 192
+        hold = data.get("hold_ms")
+        require(type(hold) in (float, int) and math.isfinite(hold)
+                and hold >= (2000 if case == "outage" else 0), "hold evidence")
+        result["hold_ms"] = hold
     rows = data.get("viewers")
-    require(isinstance(rows, list) and len(rows) == 4, "viewer count")
+    require(isinstance(rows, list) and len(rows) == count, "viewer count")
+    letters = tuple("ABCDEFGH"[:count])
     viewers = {}
-    for row in rows:
+    for expected, row in zip(letters, rows):
         require(isinstance(row, dict), "viewer row")
         key = row.get("id")
-        require(key in ("A", "B", "C", "D") and key not in viewers, "viewer identity")
+        require(key in letters and key not in viewers and (not matrix or key == expected),
+                "viewer identity")
         # Whitelist the output fields. Never replay a raw helper result.
         clean = {"id": key}
         for field in ("bytes", "stalls", "during_hold"):
@@ -112,16 +184,21 @@ def validate(data, case):
             n = row.get(field)
             require(type(n) in (int, float) and math.isfinite(n) and n >= 0, "viewer " + field)
             clean[field] = n
-        require(clean["bytes"] == 192 * 131072 and clean["mbps"] > 0, "short or stalled reader")
-        require(clean["p95_ms"] <= clean["p99_ms"] and clean["during_hold"] <= 192,
+        require(clean["bytes"] == reads * 131072 and clean["mbps"] > 0, "short or stalled reader")
+        require(clean["p95_ms"] <= clean["p99_ms"] and clean["during_hold"] <= reads,
                 "reader statistics")
-        if key == "D":
+        if matrix:
+            require(row.keys() == clean.keys(), "matrix viewer fields")
+            require(clean["seek_ms"] == clean["during_hold"] == 0 and clean["stalls"] <= reads,
+                    "matrix statistics")
+        elif key == "D":
             require(clean["seek_ms"] > 0 and clean["seek_ms"] >= hold and
                     clean["during_hold"] == 0, "missing or unblocked seek")
         elif case == "outage":
             require(clean["during_hold"] >= 2, f"viewer {key} insufficient reads during outage")
         viewers[key] = clean
-    return {"case": case, "hold_ms": hold, "viewers": [viewers[k] for k in "ABCD"]}
+    result["viewers"] = [viewers[k] for k in letters]
+    return result
 
 
 def compare(base, outage):
@@ -161,7 +238,12 @@ def alive(core, source):
     require(state.split() == ["true", "true"], "container exited")
 
 
-def run_case(core_image, source_image, case):
+def run_case(core_image, source_image, case, matrix=None):
+    env = ("-e", "CAPACITY_CASE=" + case)
+    if matrix:
+        count, rate, layout = matrix
+        env += ("-e", f"CAPACITY_VIEWERS={count}", "-e", f"CAPACITY_MBPS={rate}",
+                "-e", "CAPACITY_LAYOUT=" + layout)
     network = "flodni-capacity-" + uuid.uuid4().hex
     label = "flodni.capacity=" + network
     core, source = network + "-core", network + "-source"
@@ -175,7 +257,8 @@ def run_case(core_image, source_image, case):
                "--cpus=3", "--memory=3g", "--device", "/dev/fuse", "--cap-add", "SYS_ADMIN",
                "--security-opt", "apparmor:unconfined", "-v", "/state", core_image)
         docker("source create", *common, "--name", source, "--network-alias", "seeder",
-               "--cpus=2", "--memory=2g", source_image, "-mode", "capacity-source", "-out", "/e2e")
+               "--cpus=2", "--memory=2g", *(env if matrix else ()), source_image,
+               "-mode", "capacity-source", "-out", "/e2e")
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.json"
             config.write_text(json.dumps(CONFIG), encoding="utf-8")
@@ -193,17 +276,28 @@ def run_case(core_image, source_image, case):
                 break
             require(time.monotonic() < deadline, "source readiness timed out")
             time.sleep(1)
-        raw = docker("read", "exec", "-e", "CAPACITY_CASE=" + case, core, "timeout",
+        if matrix:
+            before = source_bytes(core)
+            start = time.monotonic()
+        raw = docker("read", "exec", *env, core, "timeout",
                      "-k", "5", "120", "/tmp/capacity", "-mode", "capacity-read",
                      "-out", "/e2e", timeout=135)
+        if matrix:
+            time.sleep(0.25)  # Allow one final source counter update.
+            after = source_bytes(core)
+            rate_sample = source_rate(before, after, time.monotonic() - start)
         alive(core, source)
-        docker("proof", "exec", core, "sh", "-ec",
-               'test "$(cat /e2e/source.held)" = 1 && test "$(cat /e2e/source.resumed)" = 1')
+        if not matrix:
+            docker("proof", "exec", core, "sh", "-ec",
+                   'test "$(cat /e2e/source.held)" = 1 && test "$(cat /e2e/source.resumed)" = 1')
         try:
-            result = validate(json.loads(raw, object_pairs_hook=unique_fields), case)
+            result = validate(json.loads(raw, object_pairs_hook=unique_fields), case, matrix)
         except (ValueError, RecursionError, OverflowError):
             raise Failure("reader JSON") from None
-        result.update(memory(docker("memory", "exec", core, "bash", "-ec", MEMORY)))
+        snapshot = docker("memory", "exec", core, "bash", "-ec", MEMORY)
+        result.update(memory(snapshot))
+        if matrix:
+            result.update(rate_sample, core=matrix_stats(snapshot))
         return result
     finally:
         cleanup(label)
@@ -213,14 +307,31 @@ def emit(event, **fields):
     print(json.dumps({"event": event, **fields}, allow_nan=False), flush=True)
 
 
-def run(core, source, pairs):
+def environment(core, source, **workload):
     require(not core.startswith("-") and not source.startswith("-"), "invalid image")
     info = docker("environment", "info", "--format", "{{.Architecture}} {{.NCPU}} {{.MemTotal}}")
     require(re.fullmatch(r"[a-zA-Z0-9_-]+ \d+ \d+", info), "Docker resources")
     arch, cpus, ram = info.split()
     emit("environment", architecture=arch, cpus=int(cpus), memory_bytes=int(ram),
          core_cpus=3, core_memory_gib=3, seeder_cpus=2, seeder_memory_gib=2,
-         budget_mib=64, target_mbps=25, pairs=pairs)
+         budget_mib=64, **workload)
+
+
+def run_matrix(core, source, selection, repeats):
+    cases = MATRIX if selection == "all" else {selection: MATRIX[selection]}
+    environment(core, source, cases=len(cases), repeats=repeats)
+    for repeat in range(1, repeats + 1):
+        for name, workload in cases.items():
+            try:
+                result = run_case(core, source, "matrix", workload)
+            except Failure as exc:
+                raise Failure(f"repeat {repeat} {name} {exc}") from None
+            emit("case", repeat=repeat, **result)
+    emit("complete", cases=len(cases), repeats=repeats)
+
+
+def run(core, source, pairs):
+    environment(core, source, target_mbps=25, pairs=pairs)
     for pair in range(1, pairs + 1):
         outcomes = []
         for case in ("baseline", "outage"):
@@ -238,10 +349,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("core")
     parser.add_argument("seeder")
-    parser.add_argument("--pairs", type=int, choices=(1, 5), default=5)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pairs", type=int, choices=(1, 5), default=5)
+    mode.add_argument("--matrix", action="store_true")
+    parser.add_argument("--case", choices=("all", *MATRIX))
+    parser.add_argument("--repeats", type=int, choices=(1, 5))
     args = parser.parse_args(argv)
+    if not args.matrix and (args.case or args.repeats):
+        parser.error("--case and --repeats require --matrix")
     try:
-        run(args.core, args.seeder, args.pairs)
+        if args.matrix:
+            run_matrix(args.core, args.seeder, args.case or "all", args.repeats or 5)
+        else:
+            run(args.core, args.seeder, args.pairs)
     except Failure as exc:
         print(f"capacity failed: {exc}", file=sys.stderr)
         return 1
