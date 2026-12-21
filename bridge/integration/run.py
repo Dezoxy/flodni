@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise real Arr grabs and completed imports against a synthetic Flodni."""
 
+import argparse
 import contextlib
 import hashlib
 import json
@@ -15,7 +16,10 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from xml.etree import ElementTree as XML
 
-from upstream import nzb, torrent_info
+if __package__:
+    from .upstream import nzb, torrent_info
+else:
+    from upstream import nzb, torrent_info
 
 BRIDGE = Path(__file__).resolve().parents[1]
 
@@ -79,6 +83,17 @@ CLIENT_FIELDS = CLIENT_JOBS + (
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def fresh_header_samples(lines, app, count):
+    # The fixture holds only the final physical video. Earlier successful
+    # headers expire with each unavailable result and must be sampled again.
+    prefix = f"{app} header "
+    events = [line for line in lines if line.startswith(prefix)]
+    return events[-(count + 1) :] == [
+        f"{prefix}{count} unavailable",
+        *(f"{prefix}{index} sampled" for index in range(1, count + 1)),
+    ]
 
 
 def count_differences(expected, observed):
@@ -385,8 +400,13 @@ fi"""
             )
         self.api("release", matches[0])
 
-    def refresh_downloads(self):
-        self.api("command", {"name": "RefreshMonitoredDownloads"})
+    def refresh_downloads(self, *, confirm=False):
+        command = self.api("command", {"name": "RefreshMonitoredDownloads"})
+        if confirm:
+            wait(
+                f"{self.name} download refresh",
+                lambda: self.api(f"command/{command['id']}")["status"] == "completed",
+            )
 
     def history_rows(self, release):
         history = self.api("history?pageSize=100")["records"]
@@ -403,7 +423,8 @@ fi"""
 
 
 class Harness:
-    def __init__(self, root, cleanup):
+    def __init__(self, root, cleanup, *, enforce=False):
+        self.enforce = enforce
         self.root = root
         self.cleanup = cleanup
         self.expected_history = defaultdict(Counter)
@@ -541,6 +562,7 @@ exec /usr/local/bin/cloud-import-real "$@"
             "FLODNI_URL=http://upstream:9080",
             "-e",
             "BRIDGE_CLIENT_HISTORY=1",
+            *(["-e", "BRIDGE_TORRENT_READINESS=enforce"] if self.enforce else []),
             "-e",
             "FLODNI_USENET_ENABLED=1",
             "-e",
@@ -591,10 +613,9 @@ exec /usr/local/bin/cloud-import-real "$@"
                 "anullsrc=r=8000:cl=stereo",
                 "-t",
                 "1320",
+                # PCM puts the generated file above Core's video size floor.
                 "-c:a",
-                "aac",
-                "-b:a",
-                "16k",
+                *(["pcm_s16le"] if self.enforce else ["aac", "-b:a", "16k"]),
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
@@ -624,12 +645,15 @@ exec /usr/local/bin/cloud-import-real "$@"
         fixture["files"] = []
         if not reject:
             video = self.video(key, color)
-            if episodes:
+            if self.enforce and protocol == "torrent":
+                fixture["hold"] = True
+            if episodes or "hold" in fixture:
                 # The engine's sorted file index differs from metainfo order.
                 fixture["source_files"] = [
                     (name, video.stat().st_size) for name in reversed(names)
                 ]
                 info_hash = hashlib.sha1(torrent_info(fixture)).hexdigest()
+            if episodes:
                 season_dir = "tv/Synthetic_Series (2020)/Season.01"
                 fixture["file_metadata"] = {}
                 for index, episode in enumerate(episodes, 1):
@@ -643,6 +667,14 @@ exec /usr/local/bin/cloud-import-real "$@"
                     }
                 prefix = season_dir
                 names = [Path(path).name for path in fixture["file_metadata"]]
+            elif "hold" in fixture:
+                prefix = "movies"
+                name = f"Synthetic_Film_2020_1080p_{info_hash[-8:]}.mkv"
+                names = [name]
+                path = f"{prefix}/{name}"
+                fixture["file_metadata"] = {
+                    path: {"path": f"/stubs/{path}", "file_index": 1}
+                }
             for name in names:
                 path = self.media / prefix / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -716,7 +748,7 @@ exec /usr/local/bin/cloud-import-real "$@"
                 row["sourceTitle"] != fixture["title"]
                 for row in app.api("blocklist?pageSize=100")["records"]
             ),
-            "saturation blocklisted the release",
+            "application blocklisted the release",
         )
 
     def client_counts(self):
@@ -779,8 +811,90 @@ exec /usr/local/bin/cloud-import-real "$@"
         wait(f"{category} Bridge client history counts", settled)
         print(f"{category}: one {outcome} job for {targets} targets", flush=True)
 
+    @staticmethod
+    def queued(app, fixture, digest, targets):
+        history = app.history_rows(fixture["title"])
+        require(
+            len(history) <= targets
+            and all(
+                row["downloadId"].lower() == digest and row["eventType"] == "grabbed"
+                for row in history
+            ),
+            "held job was grabbed again, imported or failed",
+        )
+        records = app.api("queue?pageSize=100")["records"]
+        rows = [
+            row for row in records if (row.get("downloadId") or "").lower() == digest
+        ]
+        require(
+            all(
+                row["status"] in ("queued", "downloading", "paused")
+                and row.get("trackedDownloadState") == "downloading"
+                for row in rows
+            ),
+            "held torrent is no longer pending in the application",
+        )
+        size = sum(length for _, length in fixture["files"])
+        return (
+            len(rows) == len(history) == targets
+            and size > 0
+            and all(
+                row["status"] == "queued"
+                and row.get("size") == row.get("sizeleft") == size
+                for row in rows
+            )
+        )
+
+    def verify_hold(self, app, fixture, targets, before):
+        digest = hashlib.sha1(torrent_info(fixture)).hexdigest()
+        marker = f"{app.name} header {len(fixture['files'])} unavailable"
+        wait(
+            f"{app.name} simulated unavailable header",
+            lambda: (
+                marker in docker("logs", f"{self.name}-upstream").stdout.splitlines()
+            ),
+        )
+
+        # A cached pre-filing queue row cannot prove that the client accepts
+        # checkingDL. Wait for a refresh started after the simulated refusal.
+        def refreshed():
+            app.refresh_downloads(confirm=True)
+            return self.queued(app, fixture, digest, targets)
+
+        wait(f"{app.name} queued download with all selected bytes remaining", refreshed)
+        script = Path(__file__).with_name("filing_load.py").read_text()
+        docker(
+            "exec",
+            "-i",
+            f"{self.name}-bridge",
+            "python3",
+            "-",
+            "held",
+            digest,
+            str(sum(size for _, size in fixture["files"])),
+            body=script,
+        )
+        category = self.staging / f"{app.name}-cloud"
+        require(
+            (not category.exists() or not any(category.iterdir()))
+            and {path: path.readlink() for path in self.library_files(app.name)}
+            == before,
+            "unavailable header exposed staging or changed the library",
+        )
+        self.check_blocklist(app, fixture)
+        self.release(fixture | {"hold": False})
+        print(
+            f"{app.name}: held in queue without staging, allowing header recovery",
+            flush=True,
+        )
+
     def verify_import(self, app, fixture, search, *, targets=1):
+        before = None
+        if fixture.get("hold"):
+            before = {path: path.readlink() for path in self.library_files(app.name)}
         app.grab(fixture, search)
+        if before is not None:
+            self.verify_hold(app, fixture, targets, before)
         expected = {VIRTUAL + "/" + path for path, _ in fixture["files"]}
 
         def imported():
@@ -800,6 +914,12 @@ exec /usr/local/bin/cloud-import-real "$@"
         )
         if fixture["protocol"] == "torrent":
             self.check_blocklist(app, fixture)
+        if fixture.get("hold"):
+            logs = docker("logs", f"{self.name}-upstream").stdout.splitlines()
+            require(
+                fresh_header_samples(logs, app.name, len(fixture["files"])),
+                "import without a fresh ordered sample of every physical video",
+            )
         for path in files:
             require(path.is_symlink(), "Arr did not install a library symlink")
             target = str(path.readlink()).removeprefix(VIRTUAL + "/")
@@ -874,8 +994,9 @@ exec /usr/local/bin/cloud-import-real "$@"
             ["Synthetic.Film.2020.720p.WEB-DL-GROUP.mkv"],
             "black",
         )
-        self.fillers("add")
-        self.verify_saturation(radarr, first, "movieId=1")
+        if not self.enforce:
+            self.fillers("add")
+            self.verify_saturation(radarr, first, "movieId=1")
         pack = self.stage_release(
             "season-pack",
             "sonarr",
@@ -888,8 +1009,9 @@ exec /usr/local/bin/cloud-import-real "$@"
             "white",
             episodes=(1, 3),
         )
-        self.verify_saturation(sonarr, pack, "seriesId=1&seasonNumber=1")
-        self.fillers("remove")
+        if not self.enforce:
+            self.verify_saturation(sonarr, pack, "seriesId=1&seasonNumber=1")
+            self.fillers("remove")
         self.verify_import(sonarr, pack, "seriesId=1&seasonNumber=1", targets=3)
         episodes = sonarr.api("episode?seriesId=1")
         packed_files = {
@@ -906,6 +1028,10 @@ exec /usr/local/bin/cloud-import-real "$@"
             "sonarr: multi-episode import replaced by three season-pack episodes",
             flush=True,
         )
+        if self.enforce:
+            self.release(first)
+            self.verify_import(radarr, first, "movieId=1")
+            return
         rejection = self.stage_release(
             "episode-rejection",
             "sonarr",
@@ -949,8 +1075,15 @@ exec /usr/local/bin/cloud-import-real "$@"
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--enforce",
+        action="store_true",
+        help="Hold and recover torrent imports against simulated Core headers",
+    )
+    args = parser.parse_args()
     with (
         tempfile.TemporaryDirectory(prefix="flodni-bridge-integration-") as directory,
         contextlib.ExitStack() as cleanup,
     ):
-        Harness(Path(directory).resolve(), cleanup).run()
+        Harness(Path(directory).resolve(), cleanup, enforce=args.enforce).run()

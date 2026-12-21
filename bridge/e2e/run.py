@@ -266,16 +266,22 @@ class Stack:
             )
         )
         (provider / "provider.json").chmod(0o600)
-        (provider / "config.json").write_text(
-            json.dumps(
-                {
-                    "auth_tokens_file": "/fixtures-secrets/tokens.json",
-                    "pump_on_open": False,
-                    "physical_source_path": "/mnt/flodni-real",
-                    "fuse_mount_path": MOUNT,
-                }
+        config = {
+            "auth_tokens_file": "/fixtures-secrets/tokens.json",
+            "pump_on_open": False,
+            "physical_source_path": "/mnt/flodni-real",
+            "fuse_mount_path": MOUNT,
+        }
+        if self.args.enforce:
+            config.update(
+                torrent_import_readiness=True,
+                warm_on_add=True,
+                warmup_dir="/state/warmup",
+                warmup_head_size_mb=16,
+                warmup_tail_size_mb=4,
+                disk_warmup_quota_gb=1,
             )
-        )
+        (provider / "config.json").write_text(json.dumps(config))
         command(
             "openssl",
             "req",
@@ -433,6 +439,11 @@ class Stack:
                 "FLODNI_USENET_CATALOG_QUOTA_BYTES=134217728",
                 "-e",
                 "BRIDGE_PUBLIC_TRACKERS=udp://fixtures:6970/announce",
+                *(
+                    ["-e", "BRIDGE_TORRENT_READINESS=enforce"]
+                    if self.args.enforce
+                    else []
+                ),
             ],
         )
         wait_for(
@@ -537,9 +548,72 @@ class Stack:
                 )
                 if job["progress"] == 1:
                     return job
+                if self.args.enforce:
+                    require(
+                        job["hash"] == info_hash
+                        and job["progress"] == 0
+                        and job["state"] != "stoppedUP"
+                        and job["completion_on"] < 0
+                        and job["content_path"] == job["save_path"] == "",
+                        "Unexpected pending torrent state or import path",
+                    )
             return None
 
         return wait_for("completed qBittorrent job", completed, timeout=160)
+
+    def verify_torrent_readiness(self, info_hash, size):
+        # This fresh stack has exactly one torrent. Check both logs before
+        # the fixture makes its own requests with the same scoped token.
+        try:
+            bridge = docker("logs", "--tail", "200", self.name("bridge"), timeout=5)
+            core = docker("logs", "--tail", "200", self.name("flodni"), timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            raise RuntimeError("Torrent readiness evidence unavailable") from None
+        require(
+            any(
+                re.fullmatch(
+                    rb"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d Torrent readiness verified", line
+                )
+                for line in bridge.splitlines()
+            ),
+            "Missing Bridge readiness evidence",
+        )
+        require(
+            any(
+                line.startswith(b"[GoProxy] ")
+                and line.endswith(
+                    b'[Control] token "bridge-e2e" POST "/api/library/readiness"'
+                )
+                for line in core.splitlines()
+            ),
+            "Missing Core readiness evidence",
+        )
+
+        # Core sorts this fixture's uppercase video before a-readme.txt
+        # and numbers from one. The client's video list starts at zero.
+        target = {
+            "hash": info_hash,
+            "size": size,
+            "file_index": 1,
+            "fuse_path": f"movies/Flodni_E2E_2026_1080p_{info_hash[-8:]}.mkv",
+        }
+        changed_hash = ("0" if info_hash[0] != "0" else "1") + info_hash[1:]
+        for change, expected in (
+            ({}, "sampled"),
+            ({"hash": changed_hash}, "mismatch"),
+            ({"file_index": 2}, "mismatch"),
+        ):
+            reply = self.call(
+                "/api/library/readiness", method="POST", target=target | change
+            )
+            require(
+                json.loads(reply["body"]) == {"outcome": expected},
+                "Unexpected Core readiness verdict",
+            )
+        print(
+            "PASS Bridge readiness evidence and independent Core identity checks",
+            flush=True,
+        )
 
     def torrent_source(self, job, info_hash):
         # Pin the fixture independently of the link and the client file listing.
@@ -867,11 +941,20 @@ class Stack:
         self.execute("fixtures", "python3", "-B", "/fixtures.py", "check-canary")
         info_hash = self.seed_torrent()
         torrent_job = self.submit_torrent(info_hash)
+        if self.args.enforce:
+            _, size = self.torrent_reference()
+            self.verify_torrent_readiness(info_hash, size)
         self.assert_canary_silent()
         torrent_source = self.observe_staged_torrent(torrent_job, info_hash)
         torrent_target = self.import_media(torrent_source, torrent_dest)
         self.assert_missing(torrent_source)
         self.compare_torrent(torrent_dest)
+        if self.args.enforce:
+            self.assert_canary_silent()
+            print(
+                "PASS enforced torrent publication, import and byte ranges", flush=True
+            )
+            return
         original = self.submit_nzb("original", "Completed")
         original_source = self.nzb_source(original)
         original_target = self.import_media(original_source, nzb_dest)
@@ -986,7 +1069,13 @@ def main():
     parser.add_argument("--core", default="flodni:ci")
     parser.add_argument("--seeder", default="flodni-e2e-seeder:ci")
     parser.add_argument("--bridge", default="flodni-bridge:ci")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--enforce",
+        action="store_true",
+        help="Qualify torrent readiness on a fresh current-image stack",
+    )
+    mode.add_argument(
         "--previous-bridge",
         help="Optional compatible older image for the replacement test",
     )

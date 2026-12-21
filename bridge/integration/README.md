@@ -56,6 +56,37 @@ timing, though the original failure log lacked enough detail to prove
 its cause. Delaying the transfer also covers automatic client refreshes.
 The production helper and history rules are unchanged.
 
+## Enforced torrent imports
+
+Run `python3 -B bridge/integration/run.py --enforce` to start a separate
+stack with `BRIDGE_TORRENT_READINESS=enforce`. This run uses the same
+pinned applications. It generates PCM audio so the short test videos
+exceed Core's size floor. The simulated Core checks the full torrent
+hash, file index, size and virtual path for each offset-zero sample.
+It returns `unavailable` for the final physical video until the runner
+has observed the hold.
+
+Sonarr starts with an imported episode pair. The new pack contains that
+pair in one file and a third episode in a second file. Radarr grabs one
+movie. For each torrent the runner waits for a client queue refresh and
+checks the matching download ID, grab history, blocklist, library and
+staging area. Bridge must show a single `checkingDL` job at zero progress
+with empty paths and file list. Both reported sizes must equal the
+combined length of the physical videos. Each matching application row
+must show `queued` with that full length in both `size` and `sizeleft`,
+including all three Sonarr rows for the same pack. The runner refreshes
+again if the queue still reports stale sizes. The fixture then permits
+`sampled` for all matching files. The runner requires fresh samples in
+file order after the last unavailable result, waits for the same grab to
+import, checks the symlinks and bytes, and verifies cleanup and history.
+
+Only the readiness responses are simulated for this hold. The generated
+files remain readable. The [mounted test](../e2e/README.md) exercises
+the actual Core helper and FUSE separately. The default application run
+retains the saturation, rejection and upgrade cases below.
+
+## Default application run
+
 After the initial Sonarr NZB import, the runner submits eight synthetic
 magnets without grab history. Four workers wait for history while the
 remaining four jobs fill the queue. Both applications try their torrent

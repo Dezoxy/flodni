@@ -115,6 +115,118 @@ class StagedTorrentChecks(unittest.TestCase):
             call("fixtures", "cat", "/tmp/fixture-canary"),
         )
 
+    def test_enforcement_requires_bridge_and_core_evidence_before_direct_check(self):
+        verified = b"2026-01-01 00:00:00 Torrent readiness verified\n"
+        posted = b'[GoProxy] 2026/01/01 00:00:00 [Control] token "bridge-e2e" POST "/api/library/readiness"\n'
+        endpoint = "/api/library/readiness"
+        target = {
+            "hash": self.key,
+            "size": 32768,
+            "file_index": 1,
+            "fuse_path": f"movies/{self.name}",
+        }
+        with patch.object(self.stack, "call") as request:
+            for logs in ([b"private", posted], [verified, b"private"]):
+                self.logs.side_effect = logs
+                with self.assertRaisesRegex(
+                    RuntimeError, "^Missing .*readiness evidence$"
+                ):
+                    self.stack.verify_torrent_readiness(self.key, 32768)
+            request.assert_not_called()
+            self.logs.side_effect = [verified, posted]
+            request.side_effect = [
+                {"body": json.dumps({"outcome": outcome})}
+                for outcome in ("sampled", "mismatch", "mismatch")
+            ]
+            self.stack.verify_torrent_readiness(self.key, 32768)
+            self.assertEqual(
+                request.call_args_list,
+                [
+                    call(endpoint, method="POST", target=target),
+                    call(
+                        endpoint,
+                        method="POST",
+                        target=target | {"hash": "0" + self.key[1:]},
+                    ),
+                    call(endpoint, method="POST", target=target | {"file_index": 2}),
+                ],
+            )
+
+    def test_enforcement_refuses_ambiguous_or_false_samples(self):
+        for outcomes in (
+            ("timeout",),
+            ("unavailable",),
+            ("sampled", "sampled"),
+            ("sampled", "mismatch", "sampled"),
+        ):
+            self.logs.side_effect = [
+                b"2026-01-01 00:00:00 Torrent readiness verified\n",
+                b'[GoProxy] 2026/01/01 00:00:00 [Control] token "bridge-e2e" POST "/api/library/readiness"\n',
+            ]
+            with (
+                self.subTest(outcomes=outcomes),
+                patch.object(
+                    self.stack,
+                    "call",
+                    side_effect=[
+                        {"body": json.dumps({"outcome": outcome})}
+                        for outcome in outcomes
+                    ],
+                ),
+                self.assertRaises(RuntimeError),
+            ):
+                self.stack.verify_torrent_readiness(self.key, 32768)
+
+    def test_enforcement_never_exposes_unfinished_torrent(self):
+        self.stack.args.enforce = True
+        self.job["message"] = ""
+        pending = {
+            "message": "",
+            "hash": self.key,
+            "state": "metaDL",
+            "progress": 0,
+            "save_path": "",
+            "content_path": "",
+            "completion_on": -1,
+        }
+        self.qb.return_value = "Ok."
+        for change in (
+            {"progress": 0.5},
+            {"state": "stoppedUP"},
+            {"save_path": self.folder},
+            {"content_path": self.source},
+            {"completion_on": 1},
+            {"hash": "1" * 40},
+        ):
+            with (
+                self.subTest(change=change),
+                patch.object(
+                    self.stack,
+                    "torrent_info",
+                    side_effect=[[pending | change], [self.job]],
+                ),
+                patch.object(run.time, "sleep"),
+                self.assertRaises(RuntimeError),
+            ):
+                self.stack.submit_torrent(self.key)
+        with (
+            patch.object(
+                self.stack, "torrent_info", side_effect=[[pending], [self.job]]
+            ),
+            patch.object(run.time, "sleep"),
+        ):
+            self.assertEqual(self.stack.submit_torrent(self.key), self.job)
+
+    def test_enforcement_cannot_run_against_previous_version(self):
+        with (
+            patch("sys.argv", ["run.py", "--enforce", "--previous-bridge", "old"]),
+            contextlib.redirect_stderr(io.StringIO()) as errors,
+            self.assertRaises(SystemExit),
+        ):
+            run.main()
+        self.assertIn("not allowed with argument", errors.getvalue())
+        self.logs.assert_not_called()
+
     def test_wrong_job_or_file_never_touches_staging(self):
         for update in (
             {"hash": "f" * 32 + self.key[-8:]},
@@ -185,7 +297,9 @@ class StagedTorrentChecks(unittest.TestCase):
 
 class CoreReadinessChecks(unittest.TestCase):
     def setUp(self):
-        self.stack = run.Stack(SimpleNamespace(core="synthetic"), Path("."))
+        self.stack = run.Stack(
+            SimpleNamespace(core="synthetic", enforce=False), Path(".")
+        )
         self.stack.core_state = self.stack.core_source = "test"
         self.stack.stage = self.stack.library = "test"
 
