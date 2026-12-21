@@ -1,5 +1,7 @@
 # Optional Dashboard fields
 
+[Dashboard](../../dashboard/README.md) · [Documentation](../README.md)
+
 **Implemented in the Dashboard source client.** The
 [projection](../../dashboard/sources_projection.go) rebuilds the response
 from allowed fields. It accepts older snapshots without these additions.
@@ -12,9 +14,14 @@ Dashboard 2026.12.2 accepts a Core Git tag in the source `version` field
 and returns the [binary version](core.md) through `GET /api/core`. For
 example, `core-v2026.12.30` becomes `v2026.12.30` before Overview and
 Service health read it. Existing `vYYYY.M.N` and `YYYY.M.N` versions pass
-through unchanged. Development builds still appear as `dev`. Malformed
-tags and other product prefixes fail validation. Bridge continues to
-require an unprefixed version.
+through unchanged. Development builds report `dev` without a revision
+hash. Malformed tags and other product prefixes fail validation. Bridge
+continues to require an unprefixed version.
+
+Unknown swarm samples and seeder counts stay null. Optional session data
+requires both `sessions_visible` and `sessions`. The array can contain up to
+64 rows and cannot exceed `open_sessions`. A hidden list must be empty even
+when the total is positive. Unsafe titles become `Hidden title`.
 
 The [traffic projection](../../dashboard/projection_traffic.go) accepts
 [process counters and connection counts](traffic.md) in `io` independently

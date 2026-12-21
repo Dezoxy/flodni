@@ -1,5 +1,7 @@
 # Install Flodni Dashboard privately
 
+[Dashboard](../../dashboard/README.md) · [Documentation](../README.md)
+
 **Operator example.** Run Dashboard as a separate unprivileged container on
 a Linux Docker host with Compose. The
 [example](../../dashboard/compose.example.yaml) starts only Dashboard. It
@@ -7,20 +9,26 @@ publishes no ports and mounts only the viewer password. Add a separate
 file for each source you want to enable.
 Dashboard needs no media, state directory, Docker socket or FUSE device.
 
-## Planned release pairing
+<a name="planned-release-pairing"></a>
 
-The planned measurement update pairs Core `core-v2026.12.30` and
-Dashboard `dashboard-v2026.12.2`. Bridge stays at `bridge-v2026.12.3`.
+## Release pairing
+
+The published measurement update paired Core `core-v2026.12.30` and
+Dashboard `dashboard-v2026.12.2` with Bridge `bridge-v2026.12.3`.
+It added [aggregate traffic](traffic.md) and [session activity](activity.md).
 Follow the [Core image migration](../deploy/upgrades.md#core-image-migration)
 when moving from the former package. Core reports `v2026.12.30` to
 Dashboard.
 
-The planned `dashboard-v2026.12.5` release includes the redesign of all
-nine views and [navigation](interface.md). Playback separates concurrent
-streams into rows on desktop and cards on mobile. It shows the live pump
-marker when Core supplies [`pump_offset`](playback-api.md#reading-a-row).
-With older Core builds, Pump position shows a dash and the marker is
-absent. No Core or Bridge upgrade is needed to run Dashboard.
+[Dashboard 2026.12.4](https://github.com/Dezoxy/flodni/releases/tag/dashboard-v2026.12.4)
+shipped the redesign of all nine views and [navigation](interface.md).
+Playback separates concurrent streams into rows on desktop and cards on
+mobile. No Core or Bridge upgrade is needed to run Dashboard.
+
+**Source only.** [PR #482](https://github.com/Dezoxy/flodni/pull/482)
+adds the live pump marker to Dashboard `2026.12.5`. It appears when Core
+supplies [`pump_offset`](playback-api.md#reading-a-row). With older Core
+builds, Pump position shows a dash and the marker is absent.
 
 The optional Dashboard image uses `ghcr.io/dezoxy/flodni-dashboard`.
 Each service has its own release process. The Dashboard
@@ -35,14 +43,30 @@ measurements for both download sources, delivery and the one-hour chart.
 Older viewers can omit these fields. Core restarts clear sample history.
 Allow two samples for rates to appear. A quiet interval can show zero.
 
-After the upgrade, check [Service health](interface.md) for Dashboard
-`2026.12.5` and confirm the expected versions of the connected sources.
+After the upgrade, check [Service health](interface.md) for the installed
+Dashboard version and the expected versions of the connected sources.
 A successful version check alone cannot confirm playback.
 With an existing read, check [Playback](playback.md) for delivery and
 [Overview](overview.md) for history. Cache hits can serve data without
 a matching download. Only a verified cache filesystem can report space.
 The faster refresh cadence adds one Core request per visible monitoring
 tab every two seconds when the previous request has finished.
+
+## Private listener and login
+
+1. Set `DASHBOARD_PASSWORD_FILE` to a protected file outside the repository.
+   Use a unique random password for Dashboard alone. Supply one nonblank
+   line of printable UTF-8, optionally ending in LF or CRLF. Spaces are
+   significant. The service reads the file at startup. Restart Dashboard
+   after rotation. An unreadable or invalid password file stops startup.
+2. Run the binary without arguments. `DASHBOARD_LISTEN` defaults to
+   `127.0.0.1:8091`. Override the address only on a private network
+   restricted to your proxy. A failed bind stops startup. Never publish
+   this plain HTTP port. Basic credentials are readable on this hop.
+3. Configure the [private HTTPS proxy](#configure-the-private-https-proxy)
+   before connecting a browser. Keep this origin exclusive to Dashboard.
+4. Sign in with HTTP Basic as `viewer`. Dashboard sets no cookies. Browsers
+   may remember these credentials. Close the private session after use.
 
 ## Prepare the host
 
@@ -77,10 +101,10 @@ configuration. Give each a unique private DNS alias on this network.
 
 On a rootful Linux host without user namespace remapping, install each
 secret from a protected file with mode `0400` and owner `65534:65534`.
-Keep the parent directory root-only. Use an independent random viewer
-password, one nonblank printable UTF-8 line. Provision the same password
-in the viewer's password manager. The following commands assume root
-and a private provisioning directory outside the checkout.
+Keep the parent directory root-only. Provision the same
+[viewer password](#private-listener-and-login) in the viewer's password
+manager. The following commands assume root and a private provisioning
+directory outside the checkout.
 
 ```sh
 install -d -m 0700 /etc/flodni-dashboard
@@ -108,22 +132,43 @@ logs and the repository.
 - Forward only exact GET paths without queries. Allow `/api/version` and
   the configured `/api/core` and `/api/bridge` routes. Restrict `/healthz`
   to the proxy's private health checker. Allow `/` and the exact local
-  [asset paths](../../dashboard/README.md#http-contract) for your version.
+  [asset paths](contracts.md#http-contract) for your version.
   With Core configured, allow `/api/movies` and `/api/tv` for the
   [library](library-api.md). Keep Core's `/control` settings panel, both
   source listeners and `/api/dashboard/v1` outside the viewer proxy.
 - Disable access logs, request and response capture, caching, CORS and
-  external scripts, fonts or artwork. Rate-limit logins and bound request
-  times. Keep headers, URLs, media titles and player labels out of
-  diagnostics.
+  external scripts, fonts or artwork. Rate-limit logins and set connection
+  and request timeouts. Keep headers, queries, URLs, media titles and player
+  labels out of diagnostics.
 
-## Choose sources
+<a name="choose-sources"></a>
 
-The base file works alone for a health and login check. For each enabled
-source, use an origin without credentials, path, query or fragment.
-The HTTP examples assume isolated hops. Otherwise use HTTPS with a
-certificate trusted by the image. Never use `localhost` to reach a sibling
-container. Tokens are bare values with at most one final LF.
+## Optional sources
+
+The base file works alone for a health and login check.
+Configure each source with both settings or leave both unset.
+
+| Origin | Credential file | Required access |
+| --- | --- | --- |
+| `DASHBOARD_CORE_URL` | `DASHBOARD_CORE_TOKEN_FILE` | Dedicated Core bearer token with the `read` scope only |
+| `DASHBOARD_BRIDGE_URL` | `DASHBOARD_BRIDGE_TOKEN_FILE` | Dedicated Bridge dashboard bearer token on its private status listener |
+
+Use a distinct trusted HTTP or HTTPS origin per service, with an optional
+port and no credentials, path, query or fragment. A trailing slash is
+accepted. Use HTTPS unless the network hop is isolated. Disable header
+and body logging on these routes. Titles can reveal viewing habits.
+
+Mount separate, protected files outside the repository. Supply the bare
+token with at most one final LF. Use Core's `flodni auth new-token` format
+(`fl_` and 43 base64url characters). Scope enforcement belongs to Core.
+Bridge expects 32 to 4096 visible ASCII characters with no spaces. Never
+reuse the viewer password or another source token. Missing pairs, invalid
+origins, invalid token formats and reused credentials stop startup. Restart
+Dashboard after rotation. Startup makes no source requests.
+
+Use a certificate trusted by the image for HTTPS. Never use `localhost`
+to reach a sibling container. See the
+[request limits](contracts.md#source-requests) for summaries and library lists.
 
 ### Core
 
@@ -204,10 +249,9 @@ a separate Dashboard container.
 Provision a separate status viewer password at
 `KEY_DIR/bridge-ui-password` and a unique random token at
 `KEY_DIR/bridge-dashboard-token` on Bridge. The default `KEY_DIR` is
-`/run/secrets`. Use 32 to 4096 printable ASCII characters without spaces.
-Bridge validates both at startup. Provide Dashboard with a copy of only
-that bearer token. Keep the source configuration changes and restarts in
-their own maintenance windows.
+`/run/secrets`. Bridge validates both at startup. Provide Dashboard with
+a copy of only that bearer token. Keep the source configuration changes
+and restarts in their own maintenance windows.
 
 ```sh
 export DASHBOARD_BRIDGE_URL=http://flodni-bridge:8081
@@ -268,8 +312,8 @@ dashboard_compose -f compose.core.yaml -f compose.bridge.yaml up -d
 ```
 
 Check for `200` and `ok` on the private health check. That confirms only
-the HTTP listener. Startup makes no source requests. From a private client
-check the HTTPS origin with curl. Leave the password prompt interactive.
+the HTTP listener. From a private client check the HTTPS origin with curl.
+Leave the password prompt interactive.
 Expect `401`, then the installed version, then `200` for each enabled source.
 Run only the source checks you configured. Open the private origin and
 sign in as `viewer` using HTTP Basic. [Overview](overview.md) opens first
@@ -293,12 +337,12 @@ curl -sS --user viewer -o /dev/null -w '%{http_code}\n' "$origin/api/bridge"
   replacing a mounted file so it reads the new inode.
 - A `403` can indicate a rewritten host or browser origin. A `404` can mean
   a disabled source, unsupported path or unexpected query. HEAD returns
-  `405`. See the [HTTP contract](../../dashboard/README.md#http-contract).
+  `405`. See the [HTTP contract](contracts.md#http-contract).
 - A fixed `502` can indicate private DNS failure, a refused credential,
-  a redirect, an incompatible source or a busy service. Each summary
-  source permits four concurrent requests, a five-second timeout, 16 KiB
-  of headers and a 256 KiB body. Check the source's listener, host
-  allowlist and scope. The other source can remain available.
+  a redirect, an incompatible source or a busy service. Check the source's
+  listener, host allowlist, scope and
+  [request limits](contracts.md#source-requests). The other source can
+  remain available.
 - To roll back, restore the previous qualified digest, compatible files
   and credential references. Stage that digest and repeat the same
   validation and start commands with `up -d --force-recreate`. Verify

@@ -1,7 +1,7 @@
 # Dashboard library API
 
 **Implemented in source.** With
-[Core configured](../../dashboard/README.md#optional-sources), Dashboard
+[Core configured](install.md#optional-sources), Dashboard
 serves two read-only routes behind its viewer login.
 
 | Viewer request | Fixed Core request |

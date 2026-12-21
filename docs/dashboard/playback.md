@@ -6,6 +6,12 @@
 from Core's open torrent sessions and Usenet file handles.
 No media reads, device lookups or provider requests are needed.
 
+![Expanded confirmed torrent showing the last read, pump position and piece frontier](../screenshots/dashboard-playback.png)
+
+*Synthetic data in Dashboard source `2026.12.5`. The pump is at 4 GiB,
+while consecutive verified pieces end at 3 GiB. Published version
+`2026.12.4` has no pump marker.*
+
 ## Reading the sample
 
 **Open sessions** counts all open registry entries, including media scans.
