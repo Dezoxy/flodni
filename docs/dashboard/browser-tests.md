@@ -17,7 +17,9 @@ For views that poll Core, the browser clock pauses before navigation.
 After checking interactions, the suite advances the clock two seconds
 and expects one new Core request and no Bridge request. It also checks
 that Usenet keeps the warmup counters open, keyboard focus in place and
-the selected chart period unchanged.
+the selected chart period unchanged. On Overview, Playback and Cache,
+the suite scrolls down at 390 × 700 and checks that the position stays
+the same after the refreshed content appears.
 
 - `/` opens Overview by default. It counts open and confirmed sessions
   from the initial Core response.
