@@ -441,10 +441,10 @@ class ReadinessEnforcementChecks(LocalBridgeTest):
         self.assertTrue(self.store.claim([(HASH, "Retry", None, None)], "sonarr-cloud"))
         self.assertEqual(self.store.get(HASH), held)
         self.add.assert_called_once()
-        self.assertIn(
-            "On hold", next(iter(self.bridge.status_snapshot(self.store, None)))
-        )
         group = self.bridge.dashboard_group(held, True, None)
+        self.assertEqual(
+            group, ("sonarr", "torrent", "on_hold", "readiness", "unknown")
+        )
         row = self.bridge.dashboard_job(held, group, None, ())
         self.assertEqual(row["stage"], "unknown")
         self.assertIs(row["readiness_hold"], True)

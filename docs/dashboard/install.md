@@ -151,7 +151,7 @@ Configure each source with both settings or leave both unset.
 | Origin | Credential file | Required access |
 | --- | --- | --- |
 | `DASHBOARD_CORE_URL` | `DASHBOARD_CORE_TOKEN_FILE` | Dedicated Core bearer token with the `read` scope only |
-| `DASHBOARD_BRIDGE_URL` | `DASHBOARD_BRIDGE_TOKEN_FILE` | Dedicated Bridge dashboard bearer token on its private status listener |
+| `DASHBOARD_BRIDGE_URL` | `DASHBOARD_BRIDGE_TOKEN_FILE` | Dedicated Bridge bearer token on its private Dashboard API listener |
 
 Use a distinct trusted HTTP or HTTPS origin per service, with an optional
 port and no credentials, path, query or fragment. A trailing slash is
@@ -244,19 +244,21 @@ services:
 
 ### Optional Bridge
 
+**Every Dashboard viewer can see release titles.** If replacing the old
+Bridge page, [review access and migrate](../bridge/status.md) first.
+The current Bridge API requires no Bridge viewer password.
+
 Enable the [Bridge dashboard API](../bridge/dashboard.md#dashboard-api)
-on Bridge's private status listener. Set `BRIDGE_UI_PORT=8081` if distinct
+on a private listener. Set `BRIDGE_UI_PORT=8081` if distinct
 from its download port, `BRIDGE_UI_BIND` to Bridge's reserved private IPv4
 address on this network and `BRIDGE_DASHBOARD_API=1`. Give Bridge the alias
 `flodni-bridge`. Keep the listener unpublished. Loopback alone cannot serve
 a separate Dashboard container.
 
-Provision a separate status viewer password at
-`KEY_DIR/bridge-ui-password` and a unique random token at
-`KEY_DIR/bridge-dashboard-token` on Bridge. The default `KEY_DIR` is
-`/run/secrets`. Bridge validates both at startup. Provide Dashboard with
-a copy of only that bearer token. Keep the source configuration changes
-and restarts in their own maintenance windows.
+Mount a unique random token at `KEY_DIR/bridge-dashboard-token` on
+Bridge. The default `KEY_DIR` is `/run/secrets`. Bridge validates the
+token at startup. Give Dashboard a read-only copy of that token. Keep the
+source configuration changes and restarts in their own maintenance windows.
 
 ```sh
 export DASHBOARD_BRIDGE_URL=http://flodni-bridge:8081
@@ -270,7 +272,7 @@ Save this as `compose.bridge.yaml`.
 services:
   flodni-dashboard:
     environment:
-      DASHBOARD_BRIDGE_URL: "${DASHBOARD_BRIDGE_URL:?set the private Bridge status origin}"
+      DASHBOARD_BRIDGE_URL: "${DASHBOARD_BRIDGE_URL:?set the private Bridge API origin}"
       DASHBOARD_BRIDGE_TOKEN_FILE: /run/secrets/bridge-token
     volumes:
       - type: bind

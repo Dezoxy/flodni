@@ -118,7 +118,7 @@ jobs:
           docker run --rm --network none --read-only --entrypoint sh flodni-bridge:ci -ec '
             test "$(id -u)" != 0
             test -x /usr/local/bin/cloud-import
-            test -r /app/status.html
+            test ! -e /app/status.html
             test -r /usr/share/common-licenses/GPL-3
             for path in /state /media/cloud-downloads; do
               test "$(stat -c %u:%g:%a "$path")" = 65534:65534:700

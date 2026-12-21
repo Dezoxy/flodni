@@ -6,6 +6,10 @@ The bridge reports its own [build version](../../bridge/VERSION) with
 `--version`. The versions advertised by its qBittorrent and SABnzbd endpoints
 describe protocol compatibility and stay independent of that build.
 
+**Source change.** The current Bridge tree retires the standalone HTML
+page. Check [migration requirements](status.md) before upgrading. The
+readiness pairing below predates that change.
+
 The torrent readiness pairing is
 [`bridge-v2026.12.4`](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.4)
 with

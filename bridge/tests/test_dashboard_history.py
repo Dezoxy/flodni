@@ -8,8 +8,7 @@ from datetime import date, timedelta
 from unittest.mock import patch
 
 from test_bridge import LocalBridgeTest
-from test_dashboard_api import PATH
-from test_status_page import free_port
+from test_dashboard_api import PATH, free_port
 
 
 class DashboardHistoryChecks(LocalBridgeTest):
@@ -27,7 +26,6 @@ class DashboardHistoryChecks(LocalBridgeTest):
         os.environ.update(BRIDGE_UI_PORT=str(self.port), BRIDGE_DASHBOARD_API="1")
         self.token = "T" * 32
         (self.root / "bridge-dashboard-token").write_text(self.token)
-        (self.root / "bridge-ui-password").write_text("synthetic-viewer")
         self.enterContext(b.status_listener(self.store, self.news, "synthetic-api"))
 
     def read(self):
@@ -217,3 +215,73 @@ class DashboardHistoryChecks(LocalBridgeTest):
                 {"failed"} if row["protocol"] == "torrent" else {"rejected", "held"}
             )
             self.assertEqual(row["counts"], dict.fromkeys(expected, largest))
+
+    def test_cached_season_pack_is_one_current_job_and_never_a_final_check(self):
+        bridge = self.bridge
+        counts = self.counts
+        job = {
+            "category": "sonarr-cloud",
+            "state": "stoppedUP",
+            "hash": "a" * 40,
+            "name": "<private>",
+        }
+        self.store.torrents.update({"pack": job, "new": dict(job)})
+        observer = bridge.ClientHistoryObserver(
+            lambda offset, limit: [job], bridge.count_client_history
+        )
+        self.addCleanup(observer.close)
+        bridge.Bridge.history = observer
+        with patch.object(
+            bridge,
+            "client_history",
+            return_value=bridge._history_result("imported", grabbed=3, imported=3),
+        ):
+            self.assertTrue(observer._batch())
+            observer._poll()
+        with (
+            patch.object(bridge.HTTP, "open", side_effect=AssertionError) as http,
+            patch.object(
+                bridge, "client_history", side_effect=AssertionError
+            ) as lookup,
+        ):
+            for _ in range(2):
+                snapshot = self.read()
+                status = snapshot["status"]
+                self.assertTrue(status["history_checks"])
+                self.assertCountEqual(
+                    [(group["outcome"], group["count"]) for group in status["groups"]],
+                    [("imported", 1), ("unknown", 1)],
+                )
+                self.assertEqual(snapshot["history"]["rows"], [])
+                self.assertNotIn("<private>", json.dumps(snapshot))
+                self.assertNotIn(job["hash"], json.dumps(snapshot))
+                self.assertEqual(counts.days, {})
+            with patch.object(observer, "_max_age", 0):
+                groups = self.read()["status"]["groups"]
+                self.assertEqual(len(groups), 1)
+                self.assertEqual(
+                    (groups[0]["outcome"], groups[0]["count"]), ("unknown", 2)
+                )
+            http.assert_not_called()
+            lookup.assert_not_called()
+
+    def test_only_staged_jobs_use_allowlisted_outcomes(self):
+        bridge = self.bridge
+        states = ("Completed", "Queued", "Paused", "Failed")
+        for i, state in enumerate(states):
+            self.news.jobs[i] = {"category": "radarr-usenet", "status": state}
+        with (
+            patch.object(bridge.Bridge, "history") as history,
+        ):
+            for value in (*bridge.CLIENT_OUTCOMES, "<private>"):
+                history.outcome.return_value = value
+                snapshot = self.read()
+                history.outcome.assert_called_once_with(self.news.jobs[0], evict=False)
+                history.outcome.reset_mock()
+                expected = value if value in bridge.CLIENT_OUTCOMES else "unknown"
+                for group in snapshot["status"]["groups"]:
+                    self.assertEqual(
+                        group["outcome"],
+                        expected if group["stage"] == "staged" else "unknown",
+                    )
+                self.assertNotIn("<private>", json.dumps(snapshot))

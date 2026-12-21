@@ -1,17 +1,26 @@
 """Private dashboard API using synthetic journals and loopback requests."""
 
+import base64
 import contextlib
 import http.client
+import io
 import json
 import os
+import socket
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
 
 from test_bridge import BRIDGE_DIR, LocalBridgeTest
-from test_status_page import basic, free_port
 
 PATH = "/api/dashboard/v1"
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 class DashboardChecks(LocalBridgeTest):
@@ -21,9 +30,8 @@ class DashboardChecks(LocalBridgeTest):
         self.news = self.bridge.Usenet("a" * 32)
         self.port = free_port()
         os.environ.update(BRIDGE_UI_PORT=str(self.port), BRIDGE_DASHBOARD_API="1")
-        self.viewer = "viewer-" + "v" * 32
         self.password = "download-" + "d" * 32
-        (self.root / "bridge-ui-password").write_text(self.viewer)
+        (self.root / "cloud-bridge-password").write_text(self.password)
         self.secret = self.root / "bridge-dashboard-token"
         self.token = "T" * 31 + "!"
         self.secret.write_text(self.token + "\n")
@@ -44,6 +52,21 @@ class DashboardChecks(LocalBridgeTest):
                 if not port:
                     self.assertEqual(response.headers["Cache-Control"], "no-store")
                     self.assertNotIn("Set-Cookie", response.headers)
+                    self.assertEqual(response.headers["Referrer-Policy"], "no-referrer")
+                    self.assertEqual(
+                        response.headers["X-Content-Type-Options"], "nosniff"
+                    )
+                    self.assertIn(
+                        "default-src 'none'",
+                        response.headers["Content-Security-Policy"],
+                    )
+                    self.assertIn(
+                        "frame-ancestors 'none'",
+                        response.headers["Content-Security-Policy"],
+                    )
+                    self.assertNotIn(
+                        "unsafe-inline", response.headers["Content-Security-Policy"]
+                    )
                     self.assertNotIn("Access-Control-Allow-Origin", response.headers)
                 return response.status, response.headers, response.read().decode()
 
@@ -53,12 +76,28 @@ class DashboardChecks(LocalBridgeTest):
         self.assertEqual(headers.get_content_type(), "application/json")
         return json.loads(body)
 
-    def test_opt_in_and_startup_validation(self):
+    def test_disabled_api_ignores_legacy_settings_and_does_not_listen(self):
         self.secret.unlink()
         del os.environ["BRIDGE_DASHBOARD_API"]
-        with self.listener():
-            self.assertEqual(self.request()[0], 404)
-        os.environ["BRIDGE_DASHBOARD_API"] = "1"
+        with patch("builtins.print"):
+            self.bridge.main(["--version"])
+        with patch.object(self.bridge, "StatusServer") as constructor:
+            with self.listener() as listener:
+                self.assertIsNone(listener)
+            os.environ.update(BRIDGE_DASHBOARD_API="0", BRIDGE_UI_BIND="invalid")
+            with self.listener() as listener:
+                self.assertIsNone(listener)
+            constructor.assert_not_called()
+
+    def test_retired_password_is_never_read(self):
+        (self.root / "bridge-ui-password").mkdir()
+        with self.listener() as listener:
+            self.assertEqual(listener.server_address, ("127.0.0.1", self.port))
+            self.assertEqual(self.read()["total_jobs"], 0)
+        self.assertEqual(listener.socket.fileno(), -1)
+
+    def test_opt_in_and_startup_validation(self):
+        self.secret.unlink()
 
         def refused():
             with (
@@ -78,8 +117,6 @@ class DashboardChecks(LocalBridgeTest):
             self.token + "ö",
             self.token + "\x7f",
             self.password,
-            self.viewer,
-            basic("viewer:" + self.viewer).split()[1],
             self.news.key,
             "x" * 4097,
         ):
@@ -103,15 +140,28 @@ class DashboardChecks(LocalBridgeTest):
         refused()
 
     def test_target_method_and_authentication_are_exclusive(self):
-        viewer = ("Authorization", basic("viewer:" + self.viewer))
+        viewer = (
+            "Authorization",
+            "Basic " + base64.b64encode(b"viewer:retired").decode(),
+        )
         api = self.serve(self.bridge.Bridge)
         port = int(api.rsplit(":", 1)[1])
-        with self.listener():
+        output = io.StringIO()
+        with (
+            contextlib.redirect_stderr(output),
+            patch.object(
+                self.bridge, "dashboard_snapshot", side_effect=AssertionError
+            ) as snapshot,
+            patch.object(
+                self.bridge, "dashboard_history", side_effect=AssertionError
+            ) as history,
+            self.listener(),
+        ):
             for credentials in (
                 [],
                 [viewer],
                 [("Cookie", "SID=private")],
-                [("Authorization", "Bearer " + self.viewer)],
+                [("Authorization", "Bearer retired")],
                 [("Authorization", "Bearer " + self.password)],
                 [self.auth, self.auth],
                 [viewer, self.auth],
@@ -119,7 +169,7 @@ class DashboardChecks(LocalBridgeTest):
             ):
                 status, headers, body = self.request(headers=credentials)
                 self.assertEqual((status, body), (401, "Authentication required"))
-                self.assertIn("Bearer", headers["WWW-Authenticate"])
+                self.assertEqual(headers["WWW-Authenticate"], "Bearer")
             for header in (
                 ("Origin", "https://foreign.invalid"),
                 ("Sec-Fetch-Site", "cross-site"),
@@ -127,16 +177,43 @@ class DashboardChecks(LocalBridgeTest):
                 self.assertEqual(self.request(headers=[self.auth, header])[0], 403)
             for target in (PATH + "?", PATH + "?key=private", PATH + "/", "/" + PATH):
                 self.assertEqual(self.request(target)[0], 404)
-            for method in ("HEAD", "POST", "PUT", "DELETE", "OPTIONS"):
-                status, headers, _ = self.request(method=method)
+            for method in (
+                "HEAD",
+                "POST",
+                "PUT",
+                "DELETE",
+                "OPTIONS",
+                "PATCH",
+                "PRIVATE",
+            ):
+                status, headers, body = self.request(method=method)
                 self.assertEqual((status, headers["Allow"]), (405, "GET"))
-            self.assertEqual(self.request("/")[0], 401)
+                self.assertEqual(body, "" if method == "HEAD" else "Method not allowed")
+            for path in (
+                "/",
+                "/?",
+                "/?private",
+                "//",
+                "/status.html",
+                "/health",
+                "/api",
+                "/api/v2/auth/login",
+                "/api/v2/torrents/delete",
+            ):
+                for credentials in ([], [viewer], [self.auth]):
+                    status, headers, body = self.request(path, headers=credentials)
+                    self.assertEqual((status, body), (404, "Not found"))
+                    self.assertNotIn("WWW-Authenticate", headers)
+                    self.assertEqual(headers.get_content_type(), "text/plain")
             self.assertEqual(self.request(port=port)[0], 404)
             self.assertEqual(self.request("/api/v2/torrents/info", port=port)[0], 403)
             self.assertFalse(self.bridge.Bridge.sessions)
+            snapshot.assert_not_called()
+            history.assert_not_called()
+        self.assertEqual(output.getvalue(), "")
         self.bridge.log.assert_not_called()
 
-    def test_fixed_schema_uses_only_cached_evidence_and_keeps_viewer_aggregate(self):
+    def test_fixed_schema_uses_only_cached_evidence(self):
         b = self.bridge
         version = (BRIDGE_DIR / "VERSION").read_text().strip()
         job = self.store.new_job("f" * 40, "Épisode.S01E02", "sonarr-cloud")
@@ -225,12 +302,6 @@ class DashboardChecks(LocalBridgeTest):
             self.assertIn(id(job), history._cache)
             history._cache[id(job)] = (job, time.monotonic(), "raw-error")
             self.assertEqual(self.read()["jobs"][0]["outcome"], "unknown")
-            page = self.request(
-                "/", headers=[("Authorization", basic("viewer:" + self.viewer))]
-            )
-            self.assertEqual(page[0], 200)
-            self.assertNotIn("Épisode", page[2])
-            self.assertNotIn("Film", page[2])
             for mock in (upstream, client, count, save):
                 mock.assert_not_called()
 
@@ -250,7 +321,7 @@ class DashboardChecks(LocalBridgeTest):
             "Film.token=private",
             "Film_password_sensitive",
             self.token,
-            self.viewer,
+            self.password,
             "A" * 5000,
             None,
         )
@@ -453,5 +524,165 @@ class DashboardChecks(LocalBridgeTest):
                 ("sonarr", "usenet", "on_hold", "interrupted", "unknown", 1),
                 ("sonarr", "usenet", "on_hold", "temporary", "unknown", 1),
                 ("sonarr", "usenet", "on_hold", "unknown", "unknown", 1),
+            ],
+        )
+
+    def test_malformed_requests_and_idle_connections_do_not_hold_the_reader(self):
+        with patch.object(self.bridge.StatusHandler, "timeout", 0.2), self.listener():
+            with socket.create_connection(("127.0.0.1", self.port), timeout=2) as idle:
+                idle.sendall(b"GET / HTTP/1.1\r\n")
+                self.assertEqual(idle.recv(1024), b"")
+            with socket.create_connection(("127.0.0.1", self.port), timeout=2) as conn:
+                conn.sendall(b"GET /private HTTP/2.0\r\n\r\n")
+                with conn.makefile("rb") as stream:
+                    response = stream.read()
+                self.assertIn(b"400 Bad Request", response)
+                self.assertIn(b"Cache-Control: no-store", response)
+                self.assertNotIn(b"private", response)
+            self.assertEqual(self.read()["jobs"], [])
+
+    def test_status_port_cannot_match_padded_api_port(self):
+        with (
+            patch.object(self.bridge, "PORT", f"0{self.port}"),
+            self.assertRaisesRegex(ValueError, "^invalid status port$"),
+        ):
+            self.bridge.status_address()
+
+    def test_invalid_configuration_fails_before_listening(self):
+        bridge = self.bridge
+        for port in ("", "0", "65536", "08080", str(bridge.PORT), "private"):
+            with (
+                patch.dict(os.environ, {"BRIDGE_UI_PORT": port}),
+                self.assertRaisesRegex(
+                    SystemExit, "^Bridge status configuration unavailable$"
+                ),
+                self.listener(),
+            ):
+                self.fail("invalid port")
+        for host in ("", "public.invalid", "8.8.8.8", "169.254.0.1", "224.0.0.1"):
+            with (
+                patch.dict(os.environ, {"BRIDGE_UI_BIND": host}),
+                self.assertRaisesRegex(
+                    SystemExit, "^Bridge status configuration unavailable$"
+                ),
+                self.listener(),
+            ):
+                self.fail("invalid bind")
+        for host in ("10.0.0.2", "192.168.3.2", "172.16.0.7", "0.0.0.0"):
+            with patch.dict(os.environ, {"BRIDGE_UI_BIND": host}):
+                self.assertEqual(bridge.status_address(), (host, self.port))
+
+    def test_server_unwind_and_listener_failures_release_resources(self):
+        bridge = self.bridge
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", self.port))
+            occupied.listen()
+            with (
+                patch.object(bridge, "BridgeServer") as server,
+                self.assertRaisesRegex(
+                    SystemExit, "^Bridge status listener unavailable$"
+                ),
+            ):
+                bridge.main([])
+            bridge.log.assert_not_called()
+            server.return_value.serve_forever.assert_not_called()
+            server.return_value.server_close.assert_called_once()
+        with (
+            patch.object(bridge, "BridgeServer"),
+            patch.object(
+                threading.Thread, "start", side_effect=RuntimeError("private")
+            ),
+            self.assertRaisesRegex(SystemExit, "^Bridge status listener unavailable$"),
+        ):
+            bridge.main([])
+        with (
+            patch.object(bridge, "BridgeServer") as server,
+            patch.object(bridge, "PORT", "08080"),
+            patch.object(bridge.fcntl, "flock", wraps=bridge.fcntl.flock) as lock,
+        ):
+            server.return_value.serve_forever.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                bridge.main([])
+            self.addCleanup(os.close, lock.call_args.args[0])
+            bridge.log.assert_called_once_with("Bridge listening on port 8080")
+            server.return_value.server_close.assert_called_once()
+        with self.assertRaises(OSError):
+            self.read()
+
+    def test_snapshot_failure_is_sanitized(self):
+        with (
+            patch.object(
+                self.bridge, "dashboard_snapshot", side_effect=ValueError("private")
+            ),
+            self.listener(),
+        ):
+            status, _, body = self.request()
+            self.assertEqual((status, body), (503, "Status unavailable"))
+
+    def test_title_filter_includes_each_active_credential(self):
+        self.password = "synthetic-download"
+        self.news.key = "synthetic-news"
+        for filename, value in (
+            ("sonarr-key", "synthetic-series"),
+            ("radarr-key", "synthetic-films"),
+            ("flodni-token", "synthetic-core"),
+        ):
+            (self.root / filename).write_text(value)
+        with self.listener():
+            for name in (
+                self.password,
+                self.news.key,
+                "synthetic-series",
+                "synthetic-films",
+                "synthetic-core",
+            ):
+                self.store.torrents[0] = {
+                    "category": "sonarr-cloud",
+                    "name": f"Episode.{name}",
+                }
+                self.assertEqual(self.read()["jobs"][0]["title"], "Hidden title")
+
+    def test_large_journal_groups_all_stages_and_encodes_after_unlocking(self):
+        for index in range(5000):
+            self.store.torrents[index] = {
+                "category": "sonarr-cloud",
+                "state": "stoppedUP",
+                "name": "<private>",
+                "hash": "c" * 40,
+            }
+        self.store.torrents["pending"] = {"category": "radarr-cloud", "state": "metaDL"}
+        self.store.torrents["bad"] = {"category": "radarr-cloud", "state": "error"}
+        for state in ("Queued", "Completed", "Failed", "Paused"):
+            self.news.jobs[state] = {"category": "sonarr-usenet", "status": state}
+
+        encode = json.dumps
+
+        def unlocked(*args, **kwargs):
+            self.assertFalse(self.store.lock.locked())
+            self.assertFalse(self.news.lock.locked())
+            return encode(*args, **kwargs)
+
+        with (
+            patch.object(self.bridge.json, "dumps", side_effect=unlocked),
+            self.listener(),
+        ):
+            snapshot = self.read()
+        self.assertEqual(len(snapshot["jobs"]), 200)
+        self.assertEqual(snapshot["total_jobs"], 5006)
+        self.assertNotIn("<private>", encode(snapshot))
+        self.assertNotIn("c" * 40, encode(snapshot))
+        self.assertCountEqual(
+            [
+                (group["protocol"], group["stage"], group["count"])
+                for group in snapshot["status"]["groups"]
+            ],
+            [
+                ("torrent", "in_progress", 1),
+                ("torrent", "staged", 5000),
+                ("torrent", "failed", 1),
+                ("usenet", "in_progress", 1),
+                ("usenet", "staged", 1),
+                ("usenet", "failed", 1),
+                ("usenet", "on_hold", 1),
             ],
         )

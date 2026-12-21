@@ -184,14 +184,12 @@ are in engineering days. See the
    counter or byte count and a complete yEnc part counter. Synthetic tests
    cover ambiguous and unsafe names before provider access, RAR ordering
    and exact reads across articles and volumes.
-6. **Bridge status page.** [IMPLEMENTED] The optional
-   [read-only page](bridge/status.md#read-only-status-page) shows current
-   jobs, hold reasons and cached client history on a separate authenticated
-   listener. Saved totals cover 30 UTC days, counting final job outcomes
-   and matching history rows separately. The page and history checks are
-   off by default. [Loopback tests](../bridge/tests/test_status_page.py)
-   cover privacy, expiry, disabled checks and the distinction between
-   staging and import.
+6. **Bridge status page.** [RETIRED] The separate page grouped current
+   jobs and showed 30 UTC days of client history.
+   [Move monitoring to Dashboard](bridge/status.md). The optional
+   [Bridge API](bridge/dashboard.md) now serves only the private snapshot.
+   [Loopback tests](../bridge/tests/test_dashboard_api.py) cover access
+   and journal status.
 7. **Obfuscated file identification.** [IMPLEMENTED] The
    [opt-in PAR2 check](deploy/usenet.md#identify-an-obfuscated-direct-post)
    matches one extensionless direct post by size and verified prefix. It
@@ -329,11 +327,10 @@ are in engineering days. See the
     allocation, warm heads and tails, queues and reservations. Core can
     sample a verified filesystem independently of Dashboard refreshes.
 23. **Bridge status and import analytics.** [IMPLEMENTED]
-    [Imports](dashboard/imports.md) shows up to 200 current jobs with
-    fixed reasons. [Import trends](dashboard/trends.md) separates posts,
-    jobs, staging, client outcomes and history rows over 30 UTC dates.
-    The [Bridge status page](bridge/status.md#read-only-status-page)
-    still works independently.
+    [Imports](dashboard/imports.md) shows grouped totals for all current
+    jobs and up to 200 titles with fixed reasons.
+    [Import trends](dashboard/trends.md) separates posts, jobs, staging,
+    client outcomes and history rows over 30 UTC dates.
 24. **Usenet diagnostics and failure trends.** [IMPLEMENTED]
     [Usenet](dashboard/usenet.md) shows local readiness, catalog and
     window pressure, warmup and five categories of daily events. Detailed

@@ -13,7 +13,6 @@ example file or request log.
 | `sonarr-key`, `radarr-key` | Application API keys for torrent grab history, metadata and optional client history checks for both protocols. |
 | `flodni-token` | Dedicated Flodni bearer token. Required for Usenet. |
 | `cloud-bridge-usenet-key` | Separate 32-character hexadecimal API key for the optional SAB listener. |
-| `bridge-ui-password` | Dedicated password for the optional status page. Use a unique printable password on one line. |
 | `bridge-dashboard-token` | Separate bearer token for the optional [dashboard API](dashboard.md#dashboard-api). |
 
 ## Environment
@@ -23,9 +22,9 @@ example file or request log.
 | `FLODNI_URL`, `GOSTORM_URL` | `http://flodni:9080` and `http://flodni:8090` |
 | `SONARR_URL`, `RADARR_URL` | `http://sonarr:8989` and `http://radarr:7878` |
 | `PORT` | `8080` |
-| `BRIDGE_UI_PORT` | Unset disables the status listener. Set a decimal port from 1 through 65535 distinct from `PORT`. |
+| `BRIDGE_UI_PORT` | Required only when the Dashboard API is enabled. Use a decimal port from 1 through 65535 without leading zeros, distinct from `PORT`. |
 | `BRIDGE_UI_BIND` | `127.0.0.1` by default. Accepts loopback, private IPv4 addresses or an explicit `0.0.0.0` for an isolated container network. |
-| `BRIDGE_DASHBOARD_API` | `0` by default. Set to `1` to enable the [dashboard API](dashboard.md#dashboard-api) on the private status listener. |
+| `BRIDGE_DASHBOARD_API` | `0` by default, with no API listener. Set to `1` to enable the [private Dashboard API](dashboard.md). Other values prevent startup. |
 | `STATE_DIR`, `KEY_DIR` | `/state` and `/run/secrets` |
 | `FLODNI_TOKEN_FILE` | `/run/secrets/flodni-token`, independent of `KEY_DIR` |
 | `LINK_ROOT`, `CLOUD_ROOT` | `/media/cloud-downloads` and `/cloud/virtual`. Set the same values in the importer's environment if you override them. |

@@ -3,8 +3,8 @@
 [Bridge](../../bridge/README.md) · [Documentation](../README.md)
 
 Check the job in Sonarr or Radarr and compare it with the optional
-[Bridge status page](status.md). Keep job titles, paths, credentials,
-journal contents and tracker URLs out of public reports.
+[Dashboard Imports view](../dashboard/imports.md). Keep job titles, paths,
+credentials, journal contents and tracker URLs out of public reports.
 
 ## Bridge exits at startup
 
@@ -14,15 +14,22 @@ If another instance owns the lock, check which instance should be active.
 Never start two writers against the same journals.
 
 Check the [secret files and environment](configuration.md). Even an
-NZB-only setup needs `cloud-bridge-password`. If you enabled the status
-listener, verify that it has a separate password and can bind to a port
-distinct from the download API. See [recovery precautions](operations.md)
-before changing the installation.
+NZB-only setup needs `cloud-bridge-password`. If you enabled the
+[Dashboard API](dashboard.md), verify the dedicated bearer token and
+check that the listener can bind to a port distinct from the download
+API. See [recovery precautions](operations.md) before making changes.
+
+## The old status address no longer works
+
+Bridge no longer serves a page at `GET /`. The private listener opens
+only with `BRIDGE_DASHBOARD_API=1`. Follow the [migration guide](status.md)
+to check viewer access and connect Dashboard. A working title list
+without grouped totals can indicate a version mismatch.
 
 ## The client connection test fails
 
 Check the service address, port and protocol in [setup](setup.md).
-The download API uses port `8080` by default. The private status listener
+The download API uses port `8080` by default. The private API listener
 cannot accept downloads. A successful `GET /health` confirms only that
 the HTTP listener responds.
 

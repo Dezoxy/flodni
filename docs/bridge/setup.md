@@ -4,9 +4,9 @@
 
 Use a private network shared with Flodni and the media applications.
 The download API listens on HTTP port 8080. Keep it off the public
-internet and restrict it to service clients. For browser access, use the
-separate [read-only status page](status.md#read-only-status-page).
-It needs no FUSE device, privileged container or news credentials.
+internet and restrict it to service clients. Use
+[Dashboard](status.md) for optional browser access.
+Bridge needs no FUSE device, privileged container or news credentials.
 Run with a read-only root filesystem, all Linux capabilities dropped
 and `no-new-privileges` enabled. Set container memory and process
 limits after measuring peak usage with the intended upload sizes.

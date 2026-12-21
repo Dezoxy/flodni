@@ -46,7 +46,6 @@ from datetime import UTC, date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import islice
 from pathlib import Path
-from string import Template
 from typing import ClassVar
 
 FLODNI_URL = os.environ.get("FLODNI_URL", "http://flodni:9080")
@@ -958,7 +957,7 @@ def _history_eligible(job, *, final=False):
 
 
 class ClientHistoryObserver:
-    """One optional worker. Polls update only the UI, removals alone contribute counts.
+    """One optional worker. Polls update cached outcomes, only removals add counts.
 
     staged_jobs(offset, limit) must return original journal row references after
     releasing the journal locks. Call removed once outside those locks after a
@@ -3640,162 +3639,7 @@ class Bridge(BaseHTTPRequestHandler):
         return self.reply("Ok.")
 
 
-# --- optional read-only status listener ------------------------------------------------
-
-TORRENT_STAGES = {
-    "metaDL": "In progress",
-    "checkingDL": "In progress",
-    "stoppedDL": "On hold",
-    "stoppedUP": "Staged",
-    "error": "Failed",
-}
-USENET_STAGES = {
-    "Queued": "In progress",
-    "Paused": "On hold",
-    "Completed": "Staged",
-    "Failed": "Failed",
-}
-HOLD_REASONS = {
-    USENET_TEMPORARY: "Temporary Flodni or staging failure",
-    USENET_INTERRUPTED: "Interrupted by restart",
-}
-
-
-STATUS_OUTCOMES = {name: name.capitalize() for name in CLIENT_OUTCOMES}
-
-
-def status_snapshot(store, usenet, history=None):
-    """Count fixed labels only. Never copy titles, paths or arbitrary messages."""
-    groups = Counter()
-    for source in (store, usenet):
-        if source is None:
-            continue
-        if not source.lock.acquire(timeout=0.25):
-            return None
-        try:
-            torrent = source is store
-            jobs = store.torrents if torrent else usenet.jobs
-            for job in jobs.values():
-                category = job.get("category")
-                if torrent:
-                    app = CATEGORIES.get(category, "unknown").capitalize()
-                    stage = TORRENT_STAGES.get(job.get("state"), "Unknown")
-                    protocol = "Torrent"
-                else:
-                    app = {"sonarr-usenet": "Sonarr", "radarr-usenet": "Radarr"}.get(
-                        category, "Unknown"
-                    )
-                    stage = USENET_STAGES.get(job.get("status"), "Unknown")
-                    protocol = "Usenet"
-                reason = "—"
-                if stage == "On hold":
-                    reason = (
-                        "Readiness unconfirmed"
-                        if torrent
-                        else HOLD_REASONS.get(
-                            job.get("fail_message"), "Reason unavailable"
-                        )
-                    )
-                # Only the original staged row can have fresh cached evidence.
-                imported = "Unknown"
-                if history is not None and stage == "Staged" and app != "Unknown":
-                    imported = STATUS_OUTCOMES.get(history.outcome(job), "Unknown")
-                groups[app, protocol, stage, reason, imported] += 1
-        finally:
-            source.lock.release()
-    return groups
-
-
-def status_counts(counts):
-    """Read final checks independently of both journals, without any disk I/O."""
-    if counts is None or not counts.lock.acquire(timeout=0.1):
-        return None
-    try:
-        if counts.degraded:
-            return None
-        totals = Counter()
-        for day in retained_days(counts.days, stats_day()).values():
-            for category, row in day.items():
-                if not valid_counts(category, row):
-                    return None
-                for field in CLIENT_EVENTS:
-                    totals[field] += row.get(field, 0)
-        return totals
-    except STATS_ERRORS:
-        return None
-    finally:
-        counts.lock.release()
-
-
-def render_saved_history(counts):
-    if counts is None:
-        return '<p class="notice">Saved counts unavailable. Refresh to try again.</p>'
-    jobs = sum(counts[field] for field in CLIENT_OUTCOMES.values())
-    if not jobs:
-        return '<p class="notice">No final checks recorded in this period.</p>'
-
-    def metrics(fields):
-        return "".join(
-            f"<div><dt>{label.capitalize()}</dt><dd>{counts[field]:,}</dd></div>"
-            for label, field in fields.items()
-        )
-
-    overflow = counts["client_overflow_jobs"]
-    note = ""
-    if overflow:
-        noun = "check" if overflow == 1 else "checks"
-        note = f"<p>Unavailable includes {overflow:,} dropped {noun}.</p>"
-    return (
-        '<div class="history-grid">'
-        f"<div><h3>{jobs:,} final {'job' if jobs == 1 else 'jobs'}</h3>"
-        f"<dl>{metrics(CLIENT_OUTCOMES)}</dl>{note}</div>"
-        "<div><h3>Matching history rows</h3>"
-        f"<dl>{metrics(CLIENT_ROWS)}</dl>"
-        "<p>A season pack can have several rows per job.</p></div></div>"
-    )
-
-
-def render_status(
-    template, groups, usenet_available, history_enabled=False, counts=None
-):
-    """Render the bounded set of aggregate rows after releasing all locks."""
-    totals = Counter()
-    rows = []
-    for (app, protocol, stage, reason, imported), count in sorted(groups.items()):
-        totals[stage] += count
-        rows.append(
-            f'<tr><th scope="row">{app}</th><td>{protocol}</td>'
-            f'<td><span class="badge" data-stage="{stage}">{stage}</span></td>'
-            f"<td>{reason}</td><td>{imported}</td><td>{count:,}</td></tr>"
-        )
-    if not rows:
-        rows.append(
-            '<tr><td class="empty" colspan="6">No jobs in the current journals.</td></tr>'
-        )
-    news = (
-        "Usenet enabled"
-        if usenet_available
-        else ("Usenet unavailable" if usenet_enabled() else "Usenet disabled")
-    )
-    return template.substitute(
-        snapshot=time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
-        usenet=news,
-        checks="History checks on" if history_enabled else "History checks off",
-        check_style="enabled" if history_enabled else "disabled",
-        evidence=(
-            "Import reflects recent client history."
-            if history_enabled
-            else "Import stays unknown while checks are off."
-        ),
-        history=render_saved_history(counts),
-        total=f"{totals.total():,}",
-        active=f"{totals['In progress']:,}",
-        staged=f"{totals['Staged']:,}",
-        held=f"{totals['On hold']:,}",
-        failed=f"{totals['Failed']:,}",
-        rows="".join(rows),
-    )
-
+# --- optional read-only Dashboard API -------------------------------------------------
 
 DASHBOARD_LIMIT = 200
 DASHBOARD_DETAILS = {
@@ -4032,21 +3876,14 @@ class StatusHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass  # The request line and headers are private.
 
-    def reply(self, status, text, *, dashboard=False):
+    def reply(self, status, text):
         data = text.encode()
         self.send_response_only(status)
         if status == 401:
-            self.send_header(
-                "WWW-Authenticate",
-                "Bearer"
-                if dashboard
-                else 'Basic realm="Flodni Bridge", charset="UTF-8"',
-            )
+            self.send_header("WWW-Authenticate", "Bearer")
         if status == 405:
             self.send_header("Allow", "GET")
-        kind = "application/json" if dashboard else "text/html"
-        if status != 200:
-            kind = "text/plain"
+        kind = "application/json" if status == 200 else "text/plain"
         self.send_header("Content-Type", kind + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
@@ -4054,7 +3891,7 @@ class StatusHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; "
+            "default-src 'none'; frame-ancestors 'none'; "
             "base-uri 'none'; form-action 'none'",
         )
         self.end_headers()
@@ -4070,44 +3907,26 @@ class StatusHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         # The base handler normalizes leading double slashes in self.path.
         target = self.requestline.split()[1]
-        dashboard = (
-            target == "/api/dashboard/v1" and self.server.dashboard_token is not None
-        )
-        if not dashboard and target != "/":
+        if target != "/api/dashboard/v1":
             return self.reply(404, "Not found")
         headers = self.headers.get_all("Authorization", [])
         scheme, _, token = (
             headers[0].partition(" ") if len(headers) == 1 else ("", "", "")
         )
-        expected = self.server.dashboard_token if dashboard else self.server.credential
-        if scheme.lower() != (
-            "bearer" if dashboard else "basic"
-        ) or not secrets.compare_digest(token.encode(), expected):
-            return self.reply(401, "Authentication required", dashboard=dashboard)
-        if dashboard and ("Origin" in self.headers or "Sec-Fetch-Site" in self.headers):
+        if scheme.lower() != "bearer" or not secrets.compare_digest(
+            token.encode(), self.server.dashboard_token
+        ):
+            return self.reply(401, "Authentication required")
+        if "Origin" in self.headers or "Sec-Fetch-Site" in self.headers:
             return self.reply(403, "Forbidden")
         try:
-            history = Bridge.history
-            if dashboard:
-                snapshot = dashboard_snapshot(self.server, history)
-                if snapshot is None:
-                    return self.reply(503, "Status unavailable")
-                counts = Bridge.counts
-                if counts is not None:
-                    snapshot["history"] = dashboard_history(counts)
-                return self.reply(
-                    200, json.dumps(snapshot, ensure_ascii=False), dashboard=True
-                )
-            groups = status_snapshot(self.server.store, self.server.usenet, history)
-            if groups is None:
+            snapshot = dashboard_snapshot(self.server, Bridge.history)
+            if snapshot is None:
                 return self.reply(503, "Status unavailable")
-            text = render_status(
-                self.server.template,
-                groups,
-                self.server.usenet is not None,
-                history is not None,
-                status_counts(Bridge.counts),
-            )
+            counts = Bridge.counts
+            if counts is not None:
+                snapshot["history"] = dashboard_history(counts)
+            text = json.dumps(snapshot, ensure_ascii=False)
         except (KeyError, TypeError, ValueError):
             return self.reply(503, "Status unavailable")
         return self.reply(200, text)
@@ -4142,15 +3961,11 @@ def status_address():
     return str(host), int(port)
 
 
-def dashboard_config(password, api_password, usenet):
+def dashboard_config(api_password, usenet):
     token = (KEY_DIR / "bridge-dashboard-token").read_bytes().removesuffix(b"\n")
     if not re.fullmatch(rb"[!-~]{32,4096}", token):
         raise ValueError("invalid dashboard token")
-    credentials = {
-        password,
-        api_password,
-        base64.b64encode(("viewer:" + password).encode()).decode(),
-    }
+    credentials = {api_password}
     if usenet is not None:
         credentials.add(usenet.key)
     for path in (
@@ -4174,36 +3989,14 @@ def dashboard_config(password, api_password, usenet):
 @contextlib.contextmanager
 def status_listener(store, usenet, api_password):
     dashboard = os.environ.get("BRIDGE_DASHBOARD_API", "0")
-    if (
-        dashboard not in ("0", "1")
-        or dashboard == "1"
-        and "BRIDGE_UI_PORT" not in os.environ
-    ):
-        sys.exit("Bridge status configuration unavailable")
-    if "BRIDGE_UI_PORT" not in os.environ:
+    if dashboard == "0":
         yield None
         return
+    if dashboard != "1":
+        sys.exit("Bridge status configuration unavailable")
     try:
         address = status_address()
-        password = (KEY_DIR / "bridge-ui-password").read_text().strip()
-        if (
-            not password
-            or not password.isprintable()
-            or len(password.encode()) > 4096
-            or password == api_password
-            or usenet is not None
-            and password == usenet.key
-        ):
-            raise ValueError("invalid status password")
-        config = (
-            dashboard_config(password, api_password, usenet)
-            if dashboard == "1"
-            else None
-        )
-        template = Template(Path(__file__).with_name("status.html").read_text())
-        if "rows" not in template.get_identifiers():
-            raise ValueError("invalid status template")
-        render_status(template, Counter(), usenet is not None)
+        config = dashboard_config(api_password, usenet)
     except (OSError, KeyError, ValueError):
         sys.exit("Bridge status configuration unavailable")
     try:
@@ -4211,13 +4004,9 @@ def status_listener(store, usenet, api_password):
     except OSError:
         sys.exit("Bridge status listener unavailable")
     with server:
-        server.credential = base64.b64encode(("viewer:" + password).encode())
-        server.dashboard_token = None
-        if config is not None:
-            server.dashboard_token, server.credentials, server.bridge_version = config
+        server.dashboard_token, server.credentials, server.bridge_version = config
         server.store = store
         server.usenet = usenet
-        server.template = template
         worker = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True)
         try:
             worker.start()

@@ -45,8 +45,9 @@ other service's result. Each source works independently.
 - **Unavailable (502)** — Retry after other requests finish. Check the
   private origin, reachability and support for `GET /api/dashboard/v1`.
   Core needs a dedicated `read` token. Bridge needs its
-  [Dashboard API](../bridge/dashboard.md) enabled on the status listener
-  and its own Dashboard token.
+  [Dashboard API](../bridge/dashboard.md) enabled on a private listener
+  and its own Dashboard token. Setting `BRIDGE_UI_PORT` alone leaves
+  the listener off. See the [migration guide](../bridge/status.md).
 - **Movies or TV fails while Core is online** — Retry one list at a time.
   Both share one request slot. Review the
   [library limits](library-api.md#limits-and-failures) for large lists.

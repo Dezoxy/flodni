@@ -23,7 +23,7 @@ Manage settings separately in Core's
 | `DASHBOARD_LISTEN` | Defaults to `127.0.0.1:8091`. Restrict any other bind to the private proxy network. |
 | `DASHBOARD_PASSWORD_FILE` | Viewer password for Dashboard alone. |
 | `DASHBOARD_CORE_URL`, `DASHBOARD_CORE_TOKEN_FILE` | Optional pair for the Core control origin and dedicated bearer token with only the [`read` scope](../deploy/authentication.md#the-scopes). |
-| `DASHBOARD_BRIDGE_URL`, `DASHBOARD_BRIDGE_TOKEN_FILE` | Optional pair for the private Bridge status origin and its separate dashboard bearer token. |
+| `DASHBOARD_BRIDGE_URL`, `DASHBOARD_BRIDGE_TOKEN_FILE` | Optional pair for the private Bridge Dashboard API origin and its separate dashboard bearer token. |
 
 ## HTTP contract
 
@@ -42,7 +42,7 @@ Manage settings separately in Core's
 | `GET /imports.css`, `GET /imports.mjs` | Viewer | Imports assets |
 | `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.5"}` |
 | `GET /api/core` | Viewer | Core version, uptime, session count, swarm, memory and optional traffic, playback, cache and Usenet details |
-| `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs and optional daily history |
+| `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs, optional grouped totals and daily history |
 | `GET /api/movies` | Viewer | Movie stubs from Core `GET /api/library/list?type=movies` |
 | `GET /api/tv` | Viewer | Episode stubs from Core `GET /api/library/list?type=tv` |
 
@@ -134,6 +134,11 @@ tracker URLs, file paths, hashes, job IDs and addresses stay private.
   disabled.
 
 ## Bridge snapshot
+
+Dashboard reads the [private Bridge API](../bridge/dashboard.md) using
+its dedicated bearer token. All Dashboard viewers can see release titles.
+Review [migration guidance](../bridge/status.md) before replacing the
+former counts-only page.
 
 `version` identifies the Bridge build. `total_jobs` counts current jobs.
 Show when `truncated` is true. The `jobs` array holds at most 200 rows.

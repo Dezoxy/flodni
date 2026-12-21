@@ -22,7 +22,7 @@ digest. Drain active filings before changing modes and restart Bridge each time.
    warms the cache, so a cold job can exhaust every retry and stay paused.
 4. Verify importer paths, recovery and rollback on an isolated setup.
    Only then consider `BRIDGE_TORRENT_READINESS=enforce`. Monitor the
-   client queues and Bridge status page for holds.
+   client queues and [Dashboard Imports](../dashboard/imports.md) for holds.
 
 ## Torrent mapping observations
 
@@ -113,9 +113,9 @@ Usenet jobs keep their previous behavior.
   An uncertain add, duplicate JSON field in the add response, missing or
   invalid mapping or restart before the mapping was saved goes directly
   on hold. Holds retain the known size and free readiness capacity.
-  The status page shows **On hold**.
-  Dashboard shows `in_progress` while checking and `unknown` on hold.
-  Its current schema reserves `on_hold` for Usenet.
+  Dashboard shows **In progress** while checking and **On hold** when
+  readiness remains unconfirmed. Older builds can show **Unknown** for
+  [torrent holds](dashboard.md#current-journal-status).
 
 Bridge checks the job identity and deadlines again immediately before
 replacing the journal, then logs `Torrent readiness verified` only after
