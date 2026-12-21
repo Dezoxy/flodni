@@ -203,7 +203,7 @@ func scanSubtitlePlan(reader io.ReaderAt, size int64, extended *bool) (*mkvfilte
 }
 
 // subtitleProbe prepares resolved files from exact, verified engine ranges.
-// An unresolved handle can only use its raw sample and path-keyed RAM cache.
+// An unresolved handle can only use its raw sample and matching RAM bytes.
 type subtitleProbe struct {
 	ctx       context.Context
 	h         *MkvHandle
@@ -227,7 +227,7 @@ func (r subtitleProbe) ReadAt(p []byte, off int64) (int, error) {
 		if start := off - r.sampleOff; start >= 0 && start <= int64(len(r.sample))-int64(len(p)) {
 			return copy(p, r.sample[start:]), nil
 		}
-		if n := raCache.CopyTo(r.h.path, off, off+int64(len(p))-1, p); n == len(p) {
+		if n := raCache.CopySourceTo(r.h.path, off, off+int64(len(p))-1, p, r.h.ram); n == len(p) {
 			return n, nil
 		}
 	}

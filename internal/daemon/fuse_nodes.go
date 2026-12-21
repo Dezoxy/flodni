@@ -6,6 +6,7 @@ import (
 	"flodni/internal/gostorm/native"
 	"flodni/internal/gostorm/web"
 	"flodni/internal/library"
+	"flodni/internal/readahead"
 	"flodni/internal/redact"
 	"flodni/internal/registry"
 	"flodni/internal/usenet"
@@ -527,10 +528,9 @@ func forceCloseVirtualFile(fullPath string) {
 		}
 		return true
 	})
-	// A speculative fill can already be copying bytes after checking its
-	// handle. Drop after unregistering: under the shard lock this both
-	// removes published chunks and fences outstanding fills of empty keys.
-	raCache.Drop(fullPath, 0, math.MaxInt64)
+	// Retire the source after unregistering. This also fences opens
+	// still waiting for metadata and work scheduled before the removal.
+	raCache.Retire(fullPath)
 }
 
 // invalidateSyncRemovedPath drops FUSE-layer state for a stub removed out-of-band by the
@@ -662,15 +662,22 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 		logger.Info(fmt.Sprintf("=== OPEN VIRTUAL === path=%s", n.vMeta.Path), "path", n.vMeta.Path)
 	}
 	hashStr, urlFileIdx := vfs.ExtractHashAndIndex(n.vMeta.URL)
+	source := raCache.OpenSource(n.vMeta.Path, hashStr, urlFileIdx, n.vMeta.Size)
 	// A refused or unresolved Open must not leave a play for a later reader.
 	defer func() {
 		if errno != 0 {
-			app.earlyPlex.invalidate(n.vMeta.Path, time.Now())
+			if !source.Stale() {
+				app.earlyPlex.invalidate(n.vMeta.Path, time.Now())
+			}
+			source.Release()
 		}
 	}()
 	if hashStr != "" && coldRelease(hashStr) {
+		if source.Stale() {
+			return nil, 0, syscall.EIO
+		}
 		app.earlyPlex.invalidate(n.vMeta.Path, time.Now())
-		return n.openCold(ctx, hashStr, urlFileIdx)
+		return n.openCold(ctx, hashStr, urlFileIdx, source)
 	}
 
 	// PROACTIVE CLEANUP TRIGGER (V246): must be sync before any Read() can arrive.
@@ -770,8 +777,22 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 		}
 	}
 
-	// Registered only once activation succeeded: a session for an Open that is
-	// about to fail outlives the call and is never closed.
+	// Use warmup IDs directly when available, skipping the resolveTargetFile retry loop.
+	finalHash, fileIdx, headReady, err := openTarget(n.vMeta.URL, n.vMeta.Size, n.vMeta.Path, hashStr, urlFileIdx, headReady)
+	if errors.Is(err, library.ErrStubMismatch) || (err != nil && source.Stale()) {
+		return nil, 0, syscall.EIO // a stale stub no file of the torrent matches: never guess
+	}
+	isNative := (err == nil)
+	if !isNative && gc().LogLevel == "DEBUG" {
+		logger.Info(fmt.Sprintf("[NativeBridge] Resolution failed for %s: %v. Access will rely on cache/retry.", filepath.Base(n.vMeta.Path), err), "file", filepath.Base(n.vMeta.Path), "err", err)
+	}
+
+	if isNative && !rememberOpenTarget(source, n.vMeta.Path, finalHash, fileIdx, n.vMeta.Size, false) {
+		return nil, 0, syscall.EIO
+	}
+
+	// Register only after activation and source validation. A failed Open
+	// has no Release, and this path may now belong to another session.
 	ttffRegister(n.vMeta.Path, n.vMeta.Size, hashStr, urlFileIdx, headReady, tailReady)
 	if caller, ok := fuse.FromContext(ctx); ok {
 		noteReaderCaller(n.vMeta.Path, caller.Pid, caller.Uid)
@@ -809,17 +830,8 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 
 	now := time.Now()
 
-	// Use warmup IDs directly when available, skipping the resolveTargetFile retry loop.
-	finalHash, fileIdx, headReady, err := openTarget(n.vMeta.URL, n.vMeta.Size, n.vMeta.Path, hashStr, urlFileIdx, headReady)
-	if errors.Is(err, library.ErrStubMismatch) {
-		return nil, 0, syscall.EIO // a stale stub no file of the torrent matches: never guess
-	}
-	isNative := (err == nil)
-	if !isNative && gc().LogLevel == "DEBUG" {
-		logger.Info(fmt.Sprintf("[NativeBridge] Resolution failed for %s: %v. Access will rely on cache/retry.", filepath.Base(n.vMeta.Path), err), "file", filepath.Base(n.vMeta.Path), "err", err)
-	}
-
 	h := &MkvHandle{
+		ram:              source,
 		url:              n.vMeta.URL,
 		magnet:           magnetCandidate, // Store for potential re-wake
 		wake:             wake,
@@ -843,8 +855,6 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 		h.hash = finalHash
 		h.fileID = fileIdx
 		h.holdFile(finalHash, fileIdx) // before the handle can read: quota eviction skips the file while it is open
-		// media.stop only knows the path; keep what EnsureTail needs to reach the file.
-		h.rememberOpenTarget()
 		coldHeadReady := headReady
 		if !coldHeadReady && warmup.DiskWarmup != nil && (finalHash != hashStr || fileIdx != urlFileIdx) {
 			coldHeadReady = warmup.DiskWarmup.HeadReady(finalHash, fileIdx) // the resolved pair, not the stub's
@@ -891,16 +901,21 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 
 // A replacement can reuse the same mount path. Serialize with cold
 // resolution so a second open cannot race past the invalidation.
-func (h *MkvHandle) rememberOpenTarget() {
-	target := tailFillTarget{hash: h.hash, fileID: h.fileID, size: h.size}
+func rememberOpenTarget(source *readahead.Source, path, hash string, fileID int, size int64, cold bool) bool {
+	target := tailFillTarget{hash: hash, fileID: fileID, size: size}
 	coldOpens.mu.Lock()
 	defer coldOpens.mu.Unlock()
-	if old, ok := tailFillTargets.Swap(h.path, target); ok && old != target {
-		raCache.Drop(h.path, 0, math.MaxInt64)
+	if !source.Bind(hash, fileID, size) {
+		return false
 	}
+	// media.stop only knows the path. Keep the resolved file for EnsureTail.
+	if old, ok := tailFillTargets.Swap(path, target); (ok && old != target) || (!ok && cold) {
+		raCache.Drop(path, 0, math.MaxInt64)
+	}
+	return true
 }
 
-func (n *VirtualMkvNode) openCold(ctx context.Context, hash string, index int) (fs.FileHandle, uint32, syscall.Errno) {
+func (n *VirtualMkvNode) openCold(ctx context.Context, hash string, index int, source *readahead.Source) (fs.FileHandle, uint32, syscall.Errno) {
 	if ctx.Err() != nil {
 		return nil, 0, syscall.EINTR
 	}
@@ -912,6 +927,7 @@ func (n *VirtualMkvNode) openCold(ctx context.Context, hash string, index int) (
 		wake = nativeBridge.Wake
 	}
 	h := &MkvHandle{
+		ram: source,
 		url: m.URL, path: m.Path, size: m.Size, magnet: "magnet:?xt=urn:btih:" + hash, wake: wake,
 		openID: plexHandleSeq.Add(1), openHash: hash,
 		openedAt: now, lastTime: now, lastActivityTime: now, lastOff: -1, usesWarmup: true,

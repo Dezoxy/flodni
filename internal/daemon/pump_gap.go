@@ -47,13 +47,13 @@ func (h *MkvHandle) reserveChunk(start, chunk int64, afterMiss bool) (speculativ
 		return r, false
 	}
 	key := fmt.Sprintf("%s:%d", h.path, start)
-	if _, busy := app.inFlightFetches.Load(key); busy {
+	if _, busy := app.inFlightFetches.Load(h.demandKey(key)); busy {
 		return r, false
 	}
 	if _, busy := app.inFlightPrefetches.LoadOrStore(key, true); busy {
 		return r, false
 	}
-	fill, ok := raCache.PrepareFill(h.path, start, limit)
+	fill, ok := raCache.PrepareSourceFill(h.path, start, limit, h.ram)
 	if !ok {
 		app.inFlightPrefetches.Delete(key)
 		return r, false
@@ -78,7 +78,7 @@ func (r speculativeChunk) current() bool {
 	if target, ok := tailFillTargets.Load(h.path); ok && target != (tailFillTarget{hash: r.hash, fileID: r.fileID, size: h.size}) {
 		return false
 	}
-	_, demand := app.inFlightFetches.Load(r.key)
+	_, demand := app.inFlightFetches.Load(h.demandKey(r.key))
 	return same && !demand && !h.released.Load() && !h.wakeRefused.Load() &&
 		h.allowsSpeculation(r.start, r.afterMiss) && !budgetBlocksFetch(h.path, r.start, r.limit-r.start, h.size)
 }

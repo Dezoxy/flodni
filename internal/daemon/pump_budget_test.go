@@ -16,7 +16,7 @@ import (
 func (h *MkvHandle) nativePumpChunk(r streamReader, offset, chunkSize, playerOff int64) (bool, int64) {
 	b := currentPumpBudget(h.path)
 	playing, share := b.playing, b.share(gc().ReadAheadBudget, chunkSize)
-	return h.pumpChunkWithBudget(r, offset, chunkSize, playerOff, playing, share)
+	return h.pumpChunkWithBudget(r, offset, chunkSize, playerOff, playing, share, h.ram)
 }
 
 func budgetReader(t *testing.T, path string, off, size int64) *MkvHandle {

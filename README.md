@@ -2356,9 +2356,19 @@ One in-memory cache, sized by `read_ahead_budget_mb`, holds the chunks the pump
 reads ahead of every player. All streams share it. It does not belong to the
 file opened last.
 
-- **Opening a file** never drops another file's chunks while that file is being
-  read: a file is alive while any of its chunks was read or written in the last
-  120 s. Opening a file sweeps only the files that went idle past that window.
+- **Reopening the same file** at the same path can reuse RAM chunks when the
+  torrent hash, file index and size agree. If a replacement takes that path,
+  Flodni drops the old chunks and rejects late RAM writes from the old file.
+  A delayed open or first read that resolves to the superseded file fails
+  with `EIO`. If this interrupts startup, retry Play to reopen the file.
+  Flodni checks file identity when reading RAM, including subtitle probes
+  and copies into the SSD warmup window. The SSD cache policy and reads
+  from other sources on already resolved handles remain unchanged.
+  [Synthetic tests](internal/daemon/ram_writes_test.go) delay pump, demand,
+  resume, seek and predictive fills across a replacement and check that
+  the new file's cache stays empty or keeps its own bytes.
+- **Opening another path** sweeps only idle files. A file stays active for
+  120 s after any of its chunks was read or written.
 - **A pump can finish before its viewer.** For each playing file without a
   pump, the other pumps leave room for cached chunks at and beyond the
   earliest open primary reader's position. This counts each chunk once,
@@ -2369,7 +2379,7 @@ file opened last.
   Playing means confirmed or inferred by Core. A pause that leaves that
   state unchanged still counts while the primary handle stays open.
 - **A file with a player is never idle.** Its viewer may be paused, so its
-  chunks survive any open and any eviction of the idle class.
+  chunks survive opens of other paths and any eviction of the idle class.
 - **Over budget**, one chunk goes at a time, in this order:
   1. a chunk of an idle file;
   2. a chunk entirely behind its player (already consumed), the least recently
