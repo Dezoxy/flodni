@@ -1,6 +1,7 @@
 package torr
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -17,6 +18,7 @@ var setMaxReadahead = torrent.SetMaxReadahead
 // Seams: the settings path is driven in tests without a live torrent client.
 var (
 	storeSettings    = sets.SetBTSets
+	commitSettings   = sets.TrySetBTSets
 	storeDefaults    = sets.SetDefaultConfig
 	dropAllTorrentFn = dropAllTorrent
 	disconnectFn     = func() {
@@ -71,7 +73,24 @@ func SetSettings(set *sets.BTSets, force bool) error {
 	settingsMu.Lock()
 	defer settingsMu.Unlock()
 	sets.Normalize(set)
-	return applyChange(*set, force, func() { storeSettings(set) })
+	return applyLegacyChange(*set, force, func() { storeSettings(set) })
+}
+
+// UpdateSettings edits a fresh copy under the same lock as full replacements.
+// An editor must not retain the pointer or call back into the settings API.
+// Unlike the legacy endpoint, an edit cannot succeed without writable settings.
+func UpdateSettings(force bool, edit func(*sets.BTSets) error) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	next := sets.Snapshot()
+	if sets.ReadOnly || next == (sets.BTSets{}) {
+		return errors.New("engine settings unavailable")
+	}
+	if err := edit(&next); err != nil {
+		return err
+	}
+	sets.Normalize(&next)
+	return applyChange(next, force, func() error { return commitSettings(&next) })
 }
 
 // SetDefSettings resets to the defaults under the same rules as SetSettings.
@@ -82,26 +101,35 @@ func SetDefSettings(force bool) error {
 	}
 	settingsMu.Lock()
 	defer settingsMu.Unlock()
-	return applyChange(*sets.DefaultBTSets(), force, storeDefaults)
+	return applyLegacyChange(*sets.DefaultBTSets(), force, storeDefaults)
+}
+
+// The original service reports playback refusals and only logs reconnect errors.
+func applyLegacyChange(next sets.BTSets, force bool, store func()) error {
+	err := applyChange(next, force, func() error { store(); return nil })
+	if _, refused := err.(*RestartRefused); refused {
+		return err
+	}
+	return nil
 }
 
 // applyChange is called with settingsMu held and next already normalized.
-func applyChange(next sets.BTSets, force bool, store func()) error {
+func applyChange(next sets.BTSets, force bool, store func() error) error {
 	_, client := sets.Diff(sets.Snapshot(), next)
-	if len(client) == 0 {
-		store()
-		applyHot()
-		log.TLogln("settings applied in place")
-		return nil
-	}
-	if !force {
+	if len(client) != 0 && !force {
 		if n := playingSessions(); n > 0 {
 			log.TLogln("settings change refused: engine restart under", n, "playing session(s):", strings.Join(client, ","))
 			return &RestartRefused{Fields: client, Sessions: n}
 		}
 	}
-	store()
-	rebuildEngine()
+	if err := store(); err != nil {
+		return err
+	}
+	if len(client) != 0 {
+		return rebuildEngine()
+	}
+	applyHot()
+	log.TLogln("settings applied in place")
 	return nil
 }
 
@@ -122,16 +150,18 @@ func applyHot() {
 	setMaxReadahead(size)
 }
 
-func rebuildEngine() {
+func rebuildEngine() error {
 	log.TLogln("drop all torrents")
 	dropAllTorrentFn()
 	settleWait()
 	log.TLogln("disconect")
 	disconnectFn()
 	log.TLogln("connect")
-	if err := connectFn(); err != nil {
+	err := connectFn()
+	if err != nil {
 		log.TLogln("connect failed:", err)
 	}
 	settleWait()
 	log.TLogln("end set settings")
+	return err
 }

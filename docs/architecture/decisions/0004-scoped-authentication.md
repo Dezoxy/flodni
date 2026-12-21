@@ -28,6 +28,9 @@ Builds on the gate described in the Auth section of
 that record kept one bearer token and said a scoped mechanism
 needs its own decision. This is that decision.
 
+[ADR 0026](0026-dashboard-administration.md) supersedes the panel
+access decision.
+
 ## Context
 
 Flodni has one credential. With `api_token` unset both servers are open (the

@@ -409,11 +409,13 @@ func (g *gater) authenticate(r *http.Request) (Identity, *http.Request, *denial)
 		}
 	}
 	if g.o.jwt != nil {
-		_, err := g.o.jwt.Verify(r)
+		proxy, err := g.o.jwt.Verify(r)
 		switch reason := jwt.Reason(err); {
 		case err == nil:
 			// A verified assertion is admin on the control port: the proxy decided who may.
-			return Identity{Name: "jwt", Scopes: scopeSetOf(ScopeAdmin), Ambient: true}, g.stripped(r, onWebhook && hasParam), nil
+			id := Identity{Name: "jwt", Scopes: scopeSetOf(ScopeAdmin), Ambient: true,
+				ProxyEmailAllowed: scoped && proxy.EmailAllowed}
+			return id, g.stripped(r, onWebhook && hasParam), nil
 		case reason == jwt.ReasonMissing:
 		case reason == "":
 			return Identity{}, r, unauthorized(jwt.ReasonMalformed)

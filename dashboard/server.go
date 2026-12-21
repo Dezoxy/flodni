@@ -33,7 +33,7 @@ func newServer(password string, app http.Handler) http.Handler {
 		h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; "+
 			"connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 
-		if r.Method != http.MethodGet {
+		if r.Method != http.MethodGet && !adminPost(app, r) {
 			h.Set("Allow", "GET")
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return

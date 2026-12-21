@@ -53,9 +53,22 @@ func commitFault() error {
 	return f()
 }
 
+// JsonDB can report a failed Set but does not implement the other writes
+// of committer. Propagate its error through both the router and read cache.
+type setCommitter interface {
+	trySet(xPath, name string, value []byte) error
+}
+
+func tryWriteSet(db GoStormDB, xPath, name string, value []byte) error {
+	if err := commitFault(); err != nil {
+		return err
+	}
+	return trySetOn(db, xPath, name, value)
+}
+
 // trySetOn, tryRemOn: a write on db that returns the commit error when db can report it.
 func trySetOn(db GoStormDB, xPath, name string, value []byte) error {
-	if c, ok := db.(committer); ok {
+	if c, ok := db.(setCommitter); ok {
 		return c.trySet(xPath, name, value)
 	}
 	db.Set(xPath, name, value)

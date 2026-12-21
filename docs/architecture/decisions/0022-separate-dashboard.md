@@ -9,6 +9,9 @@ Accepted
 This record describes the design. The [roadmap](../../roadmap.md) tracks
 implementation and qualification separately.
 
+[ADR 0026](0026-dashboard-administration.md) supersedes the panel
+access decision.
+
 ## Context
 
 A viewer needs to distinguish an idle swarm from a missing sample and

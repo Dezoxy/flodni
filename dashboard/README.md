@@ -4,10 +4,12 @@
 [![Dashboard release](https://img.shields.io/github/v/release/Dezoxy/flodni?label=Dashboard&sort=date&filter=dashboard-v*)](https://github.com/Dezoxy/flodni/releases?q=dashboard-v)
 [![Licence](https://img.shields.io/badge/licence-GPL--3.0-blue)](../LICENSE.md)
 
-**Monitor playback, cache use and imports** in a read-only viewer for
+**Monitor playback, cache use and imports** in a viewer for
 [Flodni Core](../README.md) and [Bridge](../bridge/README.md).
 Dashboard runs as a separate Go service with its own [module](go.mod)
-and release cycle. It needs no database or media mounts and writes no state.
+and release cycle. It needs no database or media mounts. Optional
+[Settings](../docs/dashboard/administration.md) requires verified proxy
+identity in addition to the viewer login. Core persists the changes.
 
 [Install privately](../docs/dashboard/install.md) ·
 [Troubleshooting](../docs/dashboard/troubleshooting.md) ·
@@ -31,6 +33,7 @@ buffering, switch to Playback to inspect the individual session.
 | [Movies and TV](../docs/dashboard/movies-tv.md) | Movie and episode entries in the virtual library | Core |
 | [Imports](../docs/dashboard/imports.md) | Current jobs, staging and library import outcomes | Bridge |
 | [Service health](../docs/dashboard/interface.md#reading-a-failed-check) | Versions, response times and failed checks | Dashboard and configured sources |
+| [Settings](../docs/dashboard/administration.md) | Core and engine settings, restart controls | Core with verified admin access |
 
 ## Private listener and login
 

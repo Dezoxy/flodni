@@ -86,6 +86,7 @@ entries remain available.
 | B2 GoStorm server | engine port, default 8090 (`internal/gostorm/web/server.go`) | The same tokens, bearer header only; never the cookie or the proxy's header |
 | B3 FUSE mount | kernel to daemon, `AllowOther` | Filesystem permissions only |
 | B4 play webhook | `/plex/webhook` and `/webhook` on B1 | Token via header or `?token=` (in scoped mode a webhook-only token) |
+| B5 Dashboard | Private HTTPS origin with Basic viewer authentication | Only the fixed administration routes forward the configured proxy assertion. Core verifies it and requires membership in the startup email allowlist for each operation. |
 
 ### Threats
 
@@ -113,6 +114,19 @@ IDs are stable; each row names the boundary it belongs to.
 | T-18 | B1 | Spoofing, Elevation | The proxy-signed identity (`auth_jwt`): a forged, replayed or foreign assertion, or a forged header sent to the port | `internal/apiauth/jwt` checks, in order: one header value of three strict base64url segments; `alg` `RS256` or `ES256` only, chosen by the key's type and never by the token; a `kid` that names a cached key; a valid signature; `iss`, `aud`, `exp` and `nbf` with 60 s of skew; `email` in `allowed_emails` when that list is set. Keys come over https with a 5 s timeout, a 64 KiB cap and no redirects, parsed strictly (RSA 2048 bits or more, P-256 on the curve). Keys unavailable fails closed (`jwt_keys_unavailable`), the bearer and cookie still work, and the start never waits on the provider. `auth_jwt` needs the tokens file, its header may not be `Authorization`, and the engine port ignores the header. A verified assertion is `admin` on the control port, with the CSRF rules of T-15 | A copied assertion can be replayed until `exp`. A key the provider revokes stays trusted until the next successful fetch, up to 24 hours. The JWKS URL is a blind fetch to an address the owner named. The audience must be this application's own: a user the proxy admits to another application would otherwise be an admin here. An admitted proxy user can do everything `admin` does |
 | T-19 | B1 | Spoofing, Elevation | The panel session cookie (`flodni_session`, ADR 0004 step 6, `internal/apiauth/session`): theft, forgery, a cookie that outlives a logout, a forged cross-site post | `POST /control/login` needs an `admin` token. The cookie holds name, expiry and a generation, with an HMAC-SHA256 tag under a key drawn at random at each start; `HttpOnly`, `SameSite=Strict`, an absolute 12-hour expiry (no sliding window), `Secure` when the request arrived over TLS, the login's `Origin` or the proxy says https, or `auth_panel_https` is set (logout clears the cookie by the same rule), no `Domain`. The cookie names its token entry, which must still exist and hold `admin` on every request. Logout increments the generation, so every earlier cookie stops verifying, and a restart does the same. Control port and scoped mode only; the engine gate never reads it. Each cookie request needs the CSRF rules of T-15 | Cookies ignore ports: the browser sends `flodni_session` to every port of the hostname, so another service on the same hostname receives it. `HttpOnly` keeps scripts away from it, not that service's server, and only the control gate reads it. No lockout or rate limit on login (T-08). Theft within the 12 hours is repelled only by a logout or a restart |
 | T-20 | B1 | Tampering | A page on another origin frames the control panel and tricks a signed-in operator (cookie or proxy session) into clicking | `GET /control` answers `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`, so no origin can frame it; every state-changing request still needs the CSRF rules of T-15 | A browser that honours neither header |
+
+### Dashboard administrator access
+
+A viewer may share the proxy audience with an operator. The
+[administration routes](../../dashboard/administration.md) require
+a nonempty Core list of allowed addresses in addition to signature and
+claim verification. A successful probe grants no session. Core refuses
+bearer credentials on these routes, including its own admin tokens.
+Dashboard checks the configured origin and same-origin fetch metadata
+before forwarding JSON writes. Keep both network hops private and
+prevent the proxy from logging assertions or request bodies. A compromised
+Dashboard process can observe assertions during use. Restrict its network
+access to the private service origins and its operator audience.
 
 ### Known gaps
 

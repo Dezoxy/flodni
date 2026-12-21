@@ -9,6 +9,8 @@ import (
 )
 
 func TestDashboardAssets(t *testing.T) {
+	t.Setenv("DASHBOARD_ADMIN_ORIGIN", "")
+	t.Setenv("DASHBOARD_ADMIN_ASSERTION_HEADER", "")
 	server := newServer(sample, routes())
 	for path, mime := range map[string]string{
 		"/":        "text/html",
@@ -21,6 +23,7 @@ func TestDashboardAssets(t *testing.T) {
 		"/trends.mjs": "text/javascript", "/trends.css": "text/css",
 		"/movies-tv.mjs": "text/javascript", "/movies-tv.css": "text/css",
 		"/imports.mjs": "text/javascript", "/imports.css": "text/css",
+		"/settings.mjs": "text/javascript", "/settings.css": "text/css",
 	} {
 		t.Run(path, func(t *testing.T) {
 			filename := path
@@ -60,6 +63,26 @@ func TestDashboardAssets(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSettingsDiscovery(t *testing.T) {
+	t.Setenv("DASHBOARD_ADMIN_ORIGIN", "")
+	t.Setenv("DASHBOARD_ADMIN_ASSERTION_HEADER", "")
+	for _, enabled := range []bool{false, true} {
+		if enabled {
+			t.Setenv("DASHBOARD_ADMIN_ORIGIN", "https://example.com")
+			t.Setenv("DASHBOARD_ADMIN_ASSERTION_HEADER", "X-Test-Assertion")
+		}
+		req := httptest.NewRequest("GET", "/", nil)
+		req.SetBasicAuth("viewer", sample)
+		rec := httptest.NewRecorder()
+		newServer(sample, routes()).ServeHTTP(rec, req)
+		body := rec.Body.String()
+		if rec.Code != 200 || strings.Contains(body, `data-admin="enabled"`) != enabled ||
+			strings.Contains(body, "example.com") || strings.Contains(body, "X-Test-Assertion") {
+			t.Errorf("unexpected shell marker for admin enabled=%t", enabled)
+		}
 	}
 }
 

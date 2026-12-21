@@ -107,6 +107,10 @@ func TestControlMuxEnforcesTheScopesInScopedMode(t *testing.T) {
 				if reached || code != 401 {
 					t.Errorf("%s %s as %q: %d reached=%v, want 401", row.Method, row.Pattern, cred, code, reached)
 				}
+			case strings.HasPrefix(row.Pattern, "/api/dashboard/admin/"):
+				if reached || code != 403 {
+					t.Errorf("%s %s as %q: %d reached=%v, want proxy-only refusal", row.Method, row.Pattern, cred, code, reached)
+				}
 			case s.fx.Allows(cred, row.Scope):
 				// config and restart are the real handlers; the rest are stubs.
 				if row.Pattern == "/api/config" || row.Pattern == "/api/restart" {

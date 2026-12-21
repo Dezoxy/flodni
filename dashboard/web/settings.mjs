@@ -1,0 +1,657 @@
+export const view = { id: 'settings', title: 'Settings', group: 'System', icon: 'settings', render };
+
+const mib = 1024 * 1024;
+const warmupPathRequired = 'Enter a dedicated cache directory for warmup files.';
+const clientKeys = [
+  'ConnectionsLimit', 'DisableDHT', 'DisablePEX', 'DisableTCP',
+  'DisableUTP', 'DisableUpload', 'DownloadRateLimit', 'EnableDebug',
+  'EnableIPv6', 'ForceEncrypt', 'PeersListenPort', 'UploadRateLimit',
+];
+const negative = ['DisableDHT', 'DisablePEX', 'DisableTCP', 'DisableUTP', 'DisableUpload'];
+const advanced = { advanced: true };
+const port = { ...advanced, min: 0, max: 65535 };
+const unlimited = { min: 0, unlimited: true };
+const fields = [];
+function section(form, section, items) {
+  for (const [key, label, type, hint, options] of items) {
+    const name = form === 'engine' ? key[0].toLowerCase() + key.slice(1) : key.replace('.', '_');
+    fields.push({ form, section, name, key, label, type, hint, ...options });
+  }
+}
+
+section('config', 'Core & Streaming', [
+  ['read_ahead_budget_mb', 'FUSE Cache Budget (MB)', 'range', 'Allow 256 MB for the pre-read buffer.',
+    { min: 128, max: 2048, step: 32 }],
+  ['master_concurrency_limit', 'Master Concurrency', 'number', 'Concurrent data requests across all streams.',
+    { min: 5, max: 100, warnBelow: 10, warnAbove: 50 }],
+  ['streaming_threshold_kb', 'Streaming Threshold (KB)', 'number', 'Minimum request size to activate stream mode.'],
+]);
+section('config', 'Paths', [
+  ['physical_source_path', 'Physical Source Path', 'text', 'Folder containing the media files. Overrides the command line after restart.'],
+  ['fuse_mount_path', 'FUSE Mount Path', 'text', 'Virtual mount for Plex or Samba. Overrides the command line after restart.'],
+  ['hide_embedded_subtitles', 'Hide embedded subtitles', 'checkbox', 'Hide Matroska subtitles and supported MP4 MOV_TEXT tracks in the mount.'],
+  ['persist_subtitle_plans', 'Keep subtitle plans across restarts', 'checkbox', 'Requires subtitle hiding and a writable warmup_dir.'],
+  ['prepare_subtitle_plans_on_add', 'Prepare subtitle plans during warm on add', 'checkbox', 'Use verified local data. Requires warm on add and persistent subtitle plans.'],
+]);
+section('config', 'Connectivity & Rescue', [
+  ['gostorm_url', 'GoStorm URL', 'text', '', advanced],
+  ['metrics_port', 'Metrics Port', 'number',
+    'If you change this port, update DASHBOARD_CORE_URL and restart Dashboard after restarting Core.',
+    { ...port, min: 1 }],
+  ['log_level', 'Log Level', 'select', '', { ...advanced, choices: ['INFO', 'DEBUG', 'ERROR'] }],
+]);
+section('config', 'Cache Catch-up', [
+  ['disk_warmup_quota_gb', 'SSD Quota (GB)', 'number', 'Disk space for the warmup cache.'],
+  ['warm_catchup_evict_never_played', 'Evict never-played files during catch-up', 'checkbox', 'Allow background catch-up to free space by evicting cached windows of files without a recorded play.'],
+]);
+section('config', 'Media Server', [
+  ['plex.url', 'Media Server URL', 'text', 'Plex base URL for library refreshes and analysis after subtitle changes.'],
+  ['plex.token', 'Media Server Token', 'password', 'Leave blank to keep the stored Plex token. Enter a new token to replace it. To remove it, delete plex.token from config.json.'],
+  ['plex.library_id', 'Movies Library ID', 'number', 'Plex movies section. Use 0 to skip.'],
+  ['plex.tv_library_id', 'Series TV Library ID', 'number', 'Plex TV section. Use 0 to skip.'],
+]);
+section('engine', 'Cache & Data', [
+  ['CacheSize', 'Cache Size (MB)', 'range', 'Allow 128 MB for the GoStorm piece buffer.', { min: 64, max: 2048, step: 16 }],
+  ['ReaderReadAHead', 'Readahead Cache (%)', 'range', 'Reserve about 75% of the cache for readahead.', { min: 10, max: 95, step: 5 }],
+]);
+section('engine', 'Warmup & SSD', [
+  ['UseDisk', 'Use Warmup Cache', 'checkbox',
+    'Core reads this switch at startup only if warmup_dir is unset. Set the SSD quota in Core settings.'],
+  ['TorrentsSavePath', 'Warmup files path', 'text',
+    'Use a dedicated cache directory. GoStorm can delete files here even when warmup_dir takes precedence for Core at startup.'],
+]);
+section('engine', 'Swarm Limits', [
+  ['ConnectionsLimit', 'Connections Limit', 'number', 'Maximum peers per torrent.', { warnAbove: 50 }],
+  ['DownloadRateLimit', 'DL Rate (KB/s)', 'number', 'Use 0 for unlimited downloads.', unlimited],
+  ['UploadRateLimit', 'UP Rate (KB/s)', 'number', 'Use 0 for unlimited uploads.', unlimited],
+  ['TorrentDisconnectTimeout', 'Disconnect Timeout (s)', 'number', 'Idle time before disconnecting a torrent.', advanced],
+]);
+section('engine', 'Network & Protocol', [
+  ['PeersListenPort', 'Listen Port', 'number', 'Use 0 for a random peer port.', port],
+  ['RetrackersMode', 'Retrackers Mode', 'select', 'Manage retrackers in torrents.',
+    { ...advanced, choices: ["Don't add", 'Add', 'Remove', 'Replace'] }],
+  ['EnableIPv6', 'Enable IPv6', 'checkbox', 'Allow IPv6 connections.'],
+  ['DisableDHT', 'Enable DHT', 'checkbox', 'Discover peers without a tracker.'],
+  ['DisablePEX', 'Enable PEX', 'checkbox', 'Exchange peers between clients.'],
+  ['DisableTCP', 'Enable TCP', 'checkbox', 'Allow TCP peer connections.'],
+  ['DisableUTP', 'Enable uTP', 'checkbox', 'Allow uTP over UDP.'],
+  ['DisableUpload', 'Enable Upload', 'checkbox', 'Send data to peers.'],
+  ['ForceEncrypt', 'Force Encrypt', 'checkbox', 'Require encrypted connections.'],
+]);
+section('engine', 'Behaviors', [
+  ['ResponsiveMode', 'Smart Responsive Mode', 'checkbox', 'Serve data before full piece verification. Pair with Adaptive Shield to protect against corruption.'],
+  ['AdaptiveShield', 'Adaptive Shield', 'checkbox', 'Experimental. Switch to strict mode on corruption. Requires Smart Responsive Mode.'],
+  ['EnableDebug', 'Debug Log', 'checkbox', 'Enable detailed server logging.', advanced],
+]);
+
+// Only static labels and keys are searchable.
+export function matches(query) {
+  if (!query.trim()) return [];
+  const terms = query.toLowerCase().trim().split(/\s+/);
+  return fields.filter(({ name, key, label, section }) => {
+    const text = [name, key, label, section].join(' ').toLowerCase();
+    return terms.every(term => text.includes(term));
+  });
+}
+
+export function originChanged(next, original) {
+  function origin(url) {
+    try { return new URL(url).origin; } catch { return url.trim().replace(/\/+$/, ''); }
+  }
+  return !!next.trim() && origin(next) !== origin(original);
+}
+
+// Require all editable fields before enabling a full-object save. Config
+// responses contain blank credentials and a separate, read-only source label.
+export function baseline(form, data) {
+  if (form === 'config' && (data.api_token !== '' || data.auth_tokens_file !== '' || 'auth_jwt' in data ||
+      data.plex?.token !== '' || !['', 'file', 'env'].includes(data.plex_token_source))) {
+    throw Error('Invalid config');
+  }
+  const values = {};
+  for (const { form: owner, name, key, type, unlimited } of fields) {
+    if (owner !== form) continue;
+    const value = key.startsWith('plex.') ? data.plex[key.slice(5)] : data[key];
+    if (type === 'checkbox') {
+      if (typeof value !== 'boolean') throw Error('Invalid switch');
+      values[name] = negative.includes(key) ? !value : value;
+    } else if (type === 'text' || type === 'password' || key === 'log_level') {
+      if (typeof value !== 'string') throw Error('Invalid text');
+      values[name] = value;
+    } else {
+      if (!Number.isSafeInteger(value)) throw Error('Invalid number');
+      values[name] = unlimited && value === 0 ? '' : String(key === 'CacheSize' ? Math.round(value / mib) : value);
+    }
+  }
+  // The engine API is restricted to the editable fields. Do not retain
+  // or echo metadata from a different version of that API.
+  if (form === 'engine' && Object.keys(data).length !== Object.keys(values).length) {
+    throw Error('Unexpected engine settings');
+  }
+  return values;
+}
+
+export function submission(form, data, values) {
+  const previous = baseline(form, data);
+  const updated = { ...data };
+  if (form === 'config') {
+    delete updated.plex_token_source;
+    updated.plex = { ...data.plex };
+    if (originChanged(values.plex_url, data.plex.url) && !values.plex_token.trim()) {
+      throw Error('Re-enter the Plex token');
+    }
+  }
+  for (const { form: owner, name, key, type, unlimited, min, max } of fields) {
+    if (owner !== form || previous[name] === values[name]) continue;
+    let value = values[name];
+    if (value === '' && !unlimited && key !== 'TorrentsSavePath') continue;
+    if (type === 'number' || type === 'range' || key === 'RetrackersMode') {
+      value = Number(value) * (key === 'CacheSize' ? mib : 1);
+      if (!Number.isSafeInteger(value)) throw Error('Invalid number');
+      if (type === 'number' && (value < min || value > max)) throw Error('Number outside limits');
+    }
+    if (negative.includes(key)) value = !value;
+    if (key.startsWith('plex.')) updated.plex[key.slice(5)] = value;
+    else updated[key] = value;
+  }
+  if (form === 'engine') {
+    if (updated.UseDisk && !updated.TorrentsSavePath.trim()) throw Error(warmupPathRequired);
+    if (!updated.ResponsiveMode) updated.AdaptiveShield = false;
+  }
+  return updated;
+}
+
+export function rangeBounds(value, min, max, step) {
+  min = Math.min(value, min);
+  return { min, max: Math.max(value, max), step: (value - min) % step ? 1 : step };
+}
+
+export function readahead(budget, cache, percent) {
+  const effective = Math.round(cache * percent / 100);
+  const warning = effective > budget ? 'Readahead exceeds the budget.'
+    : effective < 64 ? 'Allow at least 64 MB for smooth streaming.'
+    : budget - effective < 16 ? 'Less than 16 MB of headroom can cause stalls.'
+    : percent > 75 ? 'The recommended maximum is 75%.'
+    : percent < 50 ? 'The recommended minimum is 50%.'
+    : cache > budget ? 'Cache size exceeds the budget and can waste RAM.'
+    : budget >= cache * 4 ? 'The budget is large for this cache and can waste RAM.' : '';
+  return { effective, warning };
+}
+
+const unconfirmed = 'Save could not be confirmed. Reload to check the settings before retrying.';
+
+export async function saveStatus(response) {
+  if ([400, 409, 413, 415].includes(response.status)) return response.status;
+  if (response.status === 200 && await response.text() === '') return response.status;
+  throw Error(unconfirmed);
+}
+
+export async function applyEngine(original, sets, send, confirm) {
+  const changed = clientKeys.filter(key => original[key] !== sets[key]);
+  const body = { action: 'set', sets };
+  const warning = 'This restarts the engine and drops all active torrents. Playing streams will stall. Apply anyway?';
+  if (changed.length) {
+    if (!confirm('Changing ' + changed.join(', ') + '. ' + warning)) return null;
+    body.force = true;
+  }
+  const status = await send(body);
+  if (status === 409 && !body.force) {
+    if (!confirm('Core reports active playback. ' + warning)) return null;
+    return send({ ...body, force: true });
+  }
+  return status;
+}
+
+export function engineSaveMessage(original, saved) {
+  // A successful write confirms storage. Force only permits an engine restart.
+  if (original.UseDisk !== saved.UseDisk || original.TorrentsSavePath !== saved.TorrentsSavePath) {
+    return 'Engine settings saved. Restart Core for warmup changes unless warmup_dir is set.';
+  }
+  return 'Engine settings saved.';
+}
+
+export async function restartCore(confirm, restart, ready, wait) {
+  if (!confirm('Restart Core? Streams will be interrupted and unsaved changes will be lost.')) return 'cancelled';
+  // A disconnect can obscure a successful restart. Only poll the read
+  // endpoint and never replay the write or claim success without a reply.
+  const status = await restart().catch(() => 0);
+  if (status >= 400 && status < 500) return 'refused';
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await wait();
+    if (await ready()) return status === 200 ? 'ready' : 'unconfirmed';
+  }
+  return 'timeout';
+}
+
+function element(tag, className = '', text = '', id = '') {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  if (id) node.id = id;
+  return node;
+}
+
+function button(label, id) {
+  const node = element('button', '', label, id);
+  node.type = 'button';
+  return node;
+}
+
+function status(id) {
+  const node = element('p', 'settings-status', '', id);
+  node.setAttribute('role', 'status');
+  return node;
+}
+
+function finder(container, showMode) {
+  const box = element('div', '', '', 'settings-finder');
+  box.setAttribute('role', 'search');
+  box.setAttribute('aria-label', 'Settings');
+  const label = element('label', '', 'Find a setting');
+  const input = element('input', '', '', 'setting-search');
+  label.htmlFor = input.id;
+  Object.assign(input, { type: 'search', placeholder: 'Label, section or setting key',
+    autocomplete: 'off', spellcheck: false, maxLength: 100 });
+  input.setAttribute('aria-controls', 'search-results');
+  input.setAttribute('aria-describedby', 'search-help');
+  const clear = button('Clear', 'clear-search');
+  clear.hidden = true;
+  const results = element('div', '', '', 'search-results');
+  const count = status('search-status');
+  const bar = element('div', 'settings-bar');
+  bar.append(input, clear);
+  box.append(label, bar, element('p', 'muted', 'Use ↑ and ↓ to browse, Enter to jump and Esc to clear.', 'search-help'),
+    count, results);
+  function reset() {
+    input.value = '';
+    clear.hidden = true;
+    results.replaceChildren();
+    count.textContent = '';
+    input.focus();
+  }
+  clear.onclick = reset;
+  input.oninput = () => {
+    clear.hidden = !input.value;
+    const items = matches(input.value);
+    count.textContent = !input.value.trim() ? '' : !items.length ? 'No matches. Try a label or setting key.'
+      : items.length === 1 ? '1 match' : items.length + ' matches';
+    results.replaceChildren(...items.map(field => {
+      const match = button(field.label);
+      match.append(element('small', 'muted', field.section + (field.advanced ? ' · Advanced' : '')));
+      match.onclick = () => {
+        if (field.advanced) showMode('advanced');
+        reset();
+        const control = container.querySelector('[name="' + field.name + '"]');
+        const target = control.disabled ? control.closest('.settings-field') : control;
+        if (control.disabled) {
+          target.tabIndex = -1;
+          count.textContent = field.label + ' is disabled.';
+        }
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: 'center' });
+      };
+      return match;
+    }));
+  };
+  box.onkeydown = event => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === 'Escape') reset();
+    else if (event.key === 'Enter' && event.target === input) results.firstElementChild?.click();
+    else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      const list = [input, ...results.children];
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      list[(list.indexOf(event.target) + delta + list.length) % list.length].focus();
+    } else return;
+    event.preventDefault();
+  };
+  return box;
+}
+
+function makeField(field, showMode) {
+  const { name, type, label, key, hint, choices, min, max, step, warnAbove, warnBelow } = field;
+  const group = element('div', 'settings-field');
+  if (field.advanced) group.classList.add('advanced');
+  const input = element(type === 'select' ? 'select' : 'input', '', '', 'setting-' + name);
+  input.name = name;
+  input.disabled = true;
+  if (key.startsWith('plex.')) input.dataset.nested = key;
+  if (choices) {
+    choices.forEach((text, index) => input.add(new Option(text, key === 'log_level' ? text : String(index))));
+  } else {
+    input.type = type;
+    input.autocomplete = type === 'password' ? 'new-password' : 'off';
+    input.spellcheck = false;
+    if (min !== undefined) input.min = min;
+    if (max !== undefined) input.max = max;
+    if (step !== undefined) input.step = step;
+    if (field.unlimited) input.placeholder = '0 = unlimited';
+  }
+  const caption = element('label', '', label);
+  caption.htmlFor = input.id;
+  const note = element('p', 'muted', hint, input.id + '-hint');
+  const warning = element('p', 'settings-warning', '', input.id + '-warning');
+  const error = element('p', 'settings-warning', '', input.id + '-error');
+  input.setAttribute('aria-describedby', note.id + ' ' + warning.id);
+  group.append(caption, input, note, warning, error);
+  const output = element('span', 'range-val');
+  if (type === 'range') caption.append(output);
+  if (type === 'checkbox') group.classList.add('settings-switch');
+  function clearError() {
+    error.textContent = '';
+    input.removeAttribute('aria-invalid');
+    input.removeAttribute('aria-errormessage');
+  }
+  input.oninvalid = () => {
+    if (field.advanced) showMode('advanced');
+    error.textContent = input.validity.valueMissing ? 'This field is required.'
+      : input.validity.rangeUnderflow ? 'Enter at least ' + input.min + '.'
+      : input.validity.rangeOverflow ? 'Enter at most ' + input.max + '.'
+      : input.validationMessage;
+    input.setAttribute('aria-invalid', 'true');
+    input.setAttribute('aria-errormessage', error.id);
+  };
+  input.oninput = () => {
+    clearError();
+    if (type === 'range') {
+      output.textContent = input.value + (name === 'readerReadAHead' ? '%' : ' MB');
+      input.setAttribute('aria-valuetext', output.textContent);
+    }
+    if (warnAbove || warnBelow) {
+      warning.textContent = input.valueAsNumber > warnAbove ? 'Above the recommended maximum of ' + warnAbove + '.'
+        : input.valueAsNumber < warnBelow ? 'Below the recommended minimum of ' + warnBelow + '.' : '';
+    }
+  };
+  function populate(value, source) {
+    if (type === 'checkbox') input.checked = value;
+    else {
+      if (type === 'range') {
+        const bounds = rangeBounds(Number(value), min, max, step);
+        Object.assign(input, bounds);
+        warning.textContent = bounds.min !== min || bounds.max !== max || bounds.step !== step
+          ? 'Outside the usual range. Kept as configured.' : '';
+      }
+      if (type === 'password') {
+        input.placeholder = source === 'file' ? 'Token set in config.json'
+          : source === 'env' ? 'Token set in the environment' : 'No token set';
+      }
+      if (choices && ![...input.options].some(option => option.value === value)) {
+        input.add(new Option(value || 'Default', value));
+      }
+      input.value = value;
+    }
+    input.oninput();
+  }
+  return { group, input, populate, warning, clearError };
+}
+
+function makeForm(kind, showMode) {
+  const config = kind === 'config';
+  const id = config ? 'flodni' : 'gostorm';
+  const form = element('form', 'panel', '', id + '-form');
+  form.autocomplete = 'off';
+  const heading = element('header', 'panel-head');
+  const title = element('h2', '', config ? 'Core · Flodni FUSE' : 'GoStorm Engine', id + '-title');
+  form.setAttribute('aria-labelledby', title.id);
+  heading.append(title, element('p', 'muted', config ? 'Restart Core after saving to apply all changes.'
+    : 'Some changes restart the engine. Core reads warmup settings at startup.'));
+  form.append(heading);
+  const controls = {};
+  const items = fields.filter(field => field.form === kind);
+  for (const name of new Set(items.map(item => item.section))) {
+    const group = element('section', 'settings-section');
+    const members = items.filter(item => item.section === name);
+    if (members.every(item => item.advanced)) group.classList.add('advanced');
+    group.append(element('h3', '', name));
+    for (const field of members) {
+      const control = makeField(field, showMode);
+      controls[field.name] = control;
+      group.append(control.group);
+    }
+    if (name === 'Cache & Data') group.append(element('p', 'muted', '', 'readahead-metric'));
+    form.append(group);
+  }
+  const save = button(config ? 'Save Config' : 'Apply Settings');
+  save.type = 'submit';
+  save.disabled = true;
+  const message = status(id + '-status');
+  const actions = element('div', 'settings-actions');
+  actions.append(save, message);
+  form.append(actions);
+  return { kind, form, controls, message, save, busy: false, data: null };
+}
+
+function syncToken(panel) {
+  const { plex_url: url, plex_token: token } = panel.controls;
+  const changed = originChanged(url.input.value, panel.data.plex.url);
+  token.input.required = changed;
+  token.input.setCustomValidity(changed && token.input.value && !token.input.value.trim()
+    ? 'Re-enter the Plex token.' : '');
+  token.warning.textContent = changed ? 'The Plex server has changed. Re-enter the Plex token.' : '';
+  if (!changed) token.clearError();
+}
+
+function syncEngine(panel) {
+  const { useDisk, torrentsSavePath: path } = panel.controls;
+  path.input.required = useDisk.input.checked;
+  path.input.setCustomValidity(path.input.required && !path.input.value.trim() ? warmupPathRequired : '');
+  if (!path.input.required) path.clearError();
+
+  const { responsiveMode: mode, adaptiveShield: shield } = panel.controls;
+  if (!mode.input.checked) shield.input.checked = false;
+  shield.input.disabled = mode.input.disabled || !mode.input.checked;
+}
+
+function updateMetric(container, config, engine) {
+  const metric = container.querySelector('#readahead-metric');
+  if (!config.data || !engine.data) {
+    metric.textContent = '';
+    return;
+  }
+  const budget = config.controls.read_ahead_budget_mb.input.valueAsNumber;
+  const { cacheSize, readerReadAHead } = engine.controls;
+  const { effective, warning } = readahead(budget, cacheSize.input.valueAsNumber, readerReadAHead.input.valueAsNumber);
+  metric.textContent = 'Effective readahead ' + effective + ' MB / ' + budget + ' MB budget. ' + warning;
+  metric.classList.toggle('settings-warning', !!warning);
+}
+
+async function render(container, { signal, denySettings }) {
+  container.classList.add('settings');
+  const modes = element('div', 'settings-modes');
+  modes.setAttribute('role', 'group');
+  modes.setAttribute('aria-label', 'Settings mode');
+  const modeKey = 'flodni-dashboard-settings-mode';
+  function showMode(mode) {
+    for (const choice of modes.children) {
+      choice.setAttribute('aria-pressed', String(choice.dataset.mode === mode));
+    }
+    for (const item of container.querySelectorAll('.advanced')) item.hidden = mode !== 'advanced';
+  }
+  for (const title of ['Simple', 'Advanced']) {
+    const choice = button(title);
+    choice.dataset.mode = title.toLowerCase();
+    choice.onclick = () => {
+      showMode(choice.dataset.mode);
+      try { localStorage.setItem(modeKey, choice.dataset.mode); } catch { /* Optional display preference. */ }
+    };
+    modes.append(choice);
+  }
+  const restart = button('Restart Core', 'btn-restart');
+  const restartMessage = status('restart-status');
+  const tools = element('div', 'panel settings-tools');
+  tools.append(finder(container, showMode), modes, restart, restartMessage);
+  const config = makeForm('config', showMode);
+  const engine = makeForm('engine', showMode);
+  const panels = [config, engine];
+  const forms = element('div', 'settings-forms');
+  forms.append(config.form, engine.form);
+  container.append(tools, forms);
+  let mode = 'simple';
+  try { if (localStorage.getItem(modeKey) === 'advanced') mode = 'advanced'; } catch { /* Use simple mode. */ }
+  showMode(mode);
+
+  async function request(name, body, timeout = 10000) {
+    signal.throwIfAborted();
+    const options = {
+      mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
+    };
+    if (body) Object.assign(options, {
+      method: 'POST', referrerPolicy: 'same-origin',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const response = await fetch('/api/admin/' + name, options);
+    signal.throwIfAborted();
+    if (response.status === 401 || response.status === 403) {
+      denySettings();
+      throw Error('Access denied');
+    }
+    return response;
+  }
+
+  let restarting = false;
+  function enableControls() {
+    restart.disabled = restarting || panels.some(panel => panel.busy);
+    for (const panel of panels) {
+      const disabled = restarting || !panel.data || panel.busy;
+      panel.save.disabled = disabled;
+      for (const { input } of Object.values(panel.controls)) input.disabled = disabled;
+    }
+    syncEngine(engine);
+    updateMetric(container, config, engine);
+  }
+
+  function report(message, text, failed = false) {
+    message.textContent = text;
+    message.classList.toggle('settings-warning', failed);
+  }
+  async function load(panel, success = '') {
+    panel.busy = true;
+    panel.data = null;
+    enableControls();
+    report(panel.message, success || 'Loading…');
+    try {
+      const response = await request(panel.kind, panel === engine ? { action: 'get' } : undefined);
+      if (response.status !== 200) throw Error('Settings unavailable');
+      const data = await response.json();
+      signal.throwIfAborted();
+      const values = baseline(panel.kind, data);
+      for (const [name, control] of Object.entries(panel.controls)) {
+        control.populate(values[name], data.plex_token_source);
+      }
+      panel.data = data;
+      if (panel === config) syncToken(config);
+      report(panel.message, success);
+    } catch {
+      if (!signal.aborted) {
+        report(panel.message, (success ? success + ' ' : '') + 'Settings could not be loaded. Refresh before editing.', true);
+      }
+    } finally {
+      panel.busy = false;
+      if (!signal.aborted) enableControls();
+    }
+  }
+
+  async function save(panel) {
+    if (panel.save.disabled || signal.aborted) return;
+    const values = Object.fromEntries(Object.entries(panel.controls).map(([name, { input }]) =>
+      [name, input.type === 'checkbox' ? input.checked : input.value]));
+    let data;
+    try {
+      data = submission(panel.kind, panel.data, values);
+    } catch {
+      report(panel.message, 'Check the settings and enter valid values.', true);
+      return;
+    }
+    panel.busy = true;
+    enableControls();
+    report(panel.message, 'Saving…');
+    try {
+      let result;
+      if (panel === config) {
+        // Never keep a replacement token in either the form or its baseline.
+        config.controls.plex_token.input.value = '';
+        result = await saveStatus(await request('config', data));
+      } else {
+        result = await applyEngine(panel.data, data, async body => saveStatus(await request('engine', body)),
+          question => window.confirm(question));
+      }
+      if (signal.aborted) return;
+      if (result === null) report(panel.message, 'Apply cancelled.');
+      else if (result === 200) {
+        await load(panel, panel === config ? 'Config saved. Restart Core to apply.' : engineSaveMessage(panel.data, data));
+      } else report(panel.message, result === 409 && panel === config
+        ? 'Config conflict. Check the file and re-enter the Plex token if the server changed.'
+        : 'Save refused (HTTP ' + result + '). Check your settings.', true);
+    } catch {
+      if (!signal.aborted) {
+        panel.data = null;
+        report(panel.message, unconfirmed, true);
+      }
+    } finally {
+      panel.busy = false;
+      if (!signal.aborted) enableControls();
+    }
+  }
+
+  signal.addEventListener('abort', () => {
+    config.controls.plex_token.input.value = '';
+    for (const panel of panels) panel.data = null;
+  }, { once: true });
+  for (const panel of panels) {
+    panel.form.oninput = () => {
+      if (!panel.data || panel.busy) return;
+      report(panel.message, '');
+      if (panel === config) syncToken(config);
+      else syncEngine(engine);
+      updateMetric(container, config, engine);
+    };
+    panel.form.onsubmit = event => {
+      event.preventDefault();
+      save(panel);
+    };
+  }
+
+  restart.onclick = async () => {
+    if (restart.disabled) return;
+    restarting = true;
+    enableControls();
+    try {
+      const result = await restartCore(question => window.confirm(question), async () => {
+        config.controls.plex_token.input.value = '';
+        report(restartMessage, 'Restarting Core…');
+        const response = await request('restart', {});
+        if (response.status === 200 && (await response.json()).ok !== true) throw Error('Restart unconfirmed');
+        return response.status;
+      }, async () => {
+        try {
+          const response = await request('config', undefined, 2000);
+          if (response.status !== 200) return false;
+          baseline('config', await response.json());
+          return true;
+        } catch {
+          signal.throwIfAborted();
+          return false;
+        }
+      }, () => {
+        signal.throwIfAborted();
+        return new Promise(resolve => setTimeout(resolve, 1500));
+      });
+      if (result === 'ready' || result === 'unconfirmed') {
+        if (result === 'ready') report(restartMessage, 'Core is back online.');
+        else report(restartMessage, 'Core is online. The restart could not be confirmed.', true);
+        await Promise.all(panels.map(panel => load(panel)));
+      } else if (result === 'timeout') {
+        for (const panel of panels) panel.data = null;
+        report(restartMessage, 'Core has not returned yet. Refresh to check again.', true);
+      } else if (result === 'refused') report(restartMessage, 'Restart refused. Check Core status and access.', true);
+    } catch {
+      if (!signal.aborted) report(restartMessage, 'Restart could not be confirmed. Refresh to check Core.', true);
+    } finally {
+      restarting = false;
+      if (!signal.aborted) enableControls();
+    }
+  };
+
+  await Promise.all(panels.map(panel => load(panel)));
+  return panels.every(panel => panel.data) ? 'Settings loaded.' : 'Some settings are unavailable.';
+}

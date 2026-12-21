@@ -23,6 +23,8 @@ const bridgeJSON = `{"version":"2026.12.1","total_jobs":1,"truncated":false,"job
 
 func resetSources(t *testing.T) {
 	t.Helper()
+	t.Setenv("DASHBOARD_ADMIN_ORIGIN", "")
+	t.Setenv("DASHBOARD_ADMIN_ASSERTION_HEADER", "")
 	for _, name := range []string{"CORE", "BRIDGE"} {
 		t.Setenv("DASHBOARD_"+name+"_URL", "")
 		t.Setenv("DASHBOARD_"+name+"_TOKEN_FILE", "")

@@ -123,13 +123,15 @@ func registerSources(mux *http.ServeMux, password string) error {
 		handlers = append(handlers, s)
 		mux.Handle("GET /api/"+strings.ToLower(name), s)
 	}
+	var core *source
 	for _, s := range handlers {
 		s.secrets = secrets
 		if !s.bridge {
+			core = s
 			s.registerLibrary(mux)
 		}
 	}
-	return nil
+	return registerAdmin(mux, core)
 }
 
 type source struct {

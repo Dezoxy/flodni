@@ -105,19 +105,37 @@ func Normalize(sets *BTSets) {
 }
 
 func SetBTSets(sets *BTSets) {
+	_ = setBTSets(sets, false)
+}
+
+// TrySetBTSets publishes a fresh settings copy only after it commits.
+// The legacy SetBTSets still applies the in-memory change on write failure.
+func TrySetBTSets(sets *BTSets) error {
+	return setBTSets(sets, true)
+}
+
+func setBTSets(sets *BTSets, requireCommit bool) error {
 	btsetsMu.Lock()
 	defer btsetsMu.Unlock()
 
-	if ReadOnly {
-		return
+	if ReadOnly || tdb == nil {
+		return ErrStoreUnavailable
 	}
 	Normalize(sets)
-
 	if sets.TorrentsSavePath == "" {
 		sets.UseDisk = false
-	} else if sets.UseDisk {
-		BTsets = sets
-
+	}
+	buf, err := json.Marshal(sets)
+	if err != nil {
+		log.TLogln("Error marshal btsets", err)
+		return err
+	}
+	err = trySetOn(tdb, "Settings", "BitTorr", buf)
+	if err != nil && requireCommit {
+		return err
+	}
+	BTsets = sets
+	if sets.UseDisk {
 		go func(s *BTSets) {
 			rootPath := filepath.Clean(s.TorrentsSavePath)
 			err := filepath.WalkDir(rootPath, func(path string, d fs.DirEntry, err error) error {
@@ -149,14 +167,7 @@ func SetBTSets(sets *BTSets) {
 			}
 		}(sets)
 	}
-
-	BTsets = sets
-	buf, err := json.Marshal(BTsets)
-	if err != nil {
-		log.TLogln("Error marshal btsets", err)
-		return
-	}
-	tdb.Set("Settings", "BitTorr", buf)
+	return err
 }
 
 // DefaultBTSets is what "reset to defaults" stores.

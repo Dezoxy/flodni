@@ -36,6 +36,12 @@ func registerControlRoutes(r *apiauth.Registrar, h controlHandlers) {
 	r.Handle("/metrics/ttff", h.TTFF)
 	r.Handle("/api/sessions", h.Sessions)
 	r.Handle("/api/dashboard/v1", h.Dashboard)
+	r.Handle("/api/dashboard/admin/access", dashboardAdmin(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	r.Handle(dashboardAdminConfig, dashboardAdmin(h.Config))
+	r.Handle(dashboardAdminEngine, dashboardAdmin(handleDashboardEngine))
+	r.Handle("/api/dashboard/admin/restart", dashboardAdmin(h.Restart))
 	r.Handle("/api/torrents/health", h.TorrentsHealth)
 	r.Handle("/api/torrents/scrape", h.ScrapeTrigger)
 	r.Handle("/api/torrents/scrape/status", h.ScrapeStatus)

@@ -106,7 +106,7 @@ func (v *DBReadCache) trySet(xPath, name string, value []byte) error {
 		return errDBClosed
 	}
 
-	if err := tryWrite(v.db, func(c committer) error { return c.trySet(xPath, name, value) }, func(db GoStormDB) { db.Set(xPath, name, value) }); err != nil {
+	if err := tryWriteSet(v.db, xPath, name, value); err != nil {
 		countWriteError(opSet)
 		return err
 	}

@@ -63,6 +63,8 @@ func fail(reason string) error { return &Error{reason} }
 type Identity struct {
 	Subject string
 	Email   string
+	// EmailAllowed means the startup allowlist was present and matched.
+	EmailAllowed bool
 }
 
 // Verifier checks assertions against the keys of one JWKS.
@@ -227,7 +229,7 @@ func (v *Verifier) claims(payload []byte) (Identity, error) {
 			}
 		}
 	}
-	return Identity{Subject: sub, Email: email}, nil
+	return Identity{Subject: sub, Email: email, EmailAllowed: len(v.emails) != 0}, nil
 }
 
 // numeric reads a NumericDate (seconds, possibly fractional).

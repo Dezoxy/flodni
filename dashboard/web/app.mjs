@@ -156,7 +156,21 @@ const icons = {
   'movies-tv': 'M3 4h18v16H3Z M7 4v16M17 4v16M3 9h4M17 9h4M3 15h4M17 15h4M7 12h10',
   imports: 'M12 3v12m-5-5 5 5 5-5M4 13v6a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6',
   'service-health': 'M2 12h5l3-9 5 18 2-9h5',
+  settings: 'M3 6h4m4 0h10M3 18h10m4 0h4M7 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0M13 18a2 2 0 1 0 4 0 2 2 0 1 0-4 0',
 };
+
+export async function adminAccess(enabled, request = fetch) {
+  if (!enabled) return false;
+  try {
+    const response = await request('/api/admin/access', {
+      mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      signal: AbortSignal.timeout(8000),
+    });
+    return response.status === 204;
+  } catch {
+    return false;
+  }
+}
 
 export function resolveView(hash, registry = views) {
   return registry.find(view => '#' + view.id === hash) ?? registry[0];
@@ -537,6 +551,17 @@ function start() {
   const refresh = byId('refresh');
   const announcement = byId('announcement');
   let active, currentView;
+  function denySettings() {
+    active.abort();
+    views.splice(views.findIndex(view => view.id === 'settings'), 1);
+    document.querySelectorAll('a[href="#settings"]').forEach(link => link.remove());
+    document.querySelector('.viewer').lastChild.textContent = 'Read-only viewer';
+    const message = 'Settings access denied. Reload the page to check access again.';
+    announcement.textContent = message;
+    content.replaceChildren(element('p', 'issue', message));
+    content.setAttribute('aria-busy', 'false');
+    refresh.removeAttribute('aria-disabled');
+  }
   async function render() {
     const view = resolveView(location.hash);
     active?.abort();
@@ -565,7 +590,7 @@ function start() {
     const container = element('div', 'view');
     content.replaceChildren(container);
     try {
-      const message = await view.render(container, { signal });
+      const message = await view.render(container, { signal, denySettings });
       if (!signal.aborted) announcement.textContent = message || view.title + ' refreshed.';
     } catch {
       if (!signal.aborted) {
@@ -588,7 +613,20 @@ function start() {
     content.focus();
   };
   window.addEventListener('hashchange', render);
-  render();
+  const enabled = document.documentElement.dataset.admin === 'enabled';
+  // Resolve deep links after discovery. Other views load immediately.
+  if (!enabled || location.hash !== '#settings') render();
+  if (enabled) adminAccess(true).then(allowed => {
+    if (allowed) {
+      const settings = moduleView('settings', 'Settings', 'System');
+      views.push(settings);
+      const link = viewLink(settings);
+      link.title = settings.title;
+      byId('views').append(link);
+      document.querySelector('.viewer').lastChild.textContent = 'Admin access';
+    }
+    if (location.hash === '#settings') render();
+  });
 }
 
 if (typeof document !== 'undefined') start();

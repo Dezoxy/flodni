@@ -3,7 +3,7 @@
 [Dashboard](../../dashboard/README.md) · [Documentation](../README.md)
 
 **Implemented in source.** [Flodni Dashboard](../../dashboard/README.md)
-serves a [read-only interface](interface.md) independently of Core and
+serves the [interface](interface.md) independently of Core and
 Bridge. Either source can be configured alone or both can be omitted.
 [Decision 22](../architecture/decisions/0022-separate-dashboard.md)
 defines the service boundary.
@@ -15,8 +15,8 @@ Give Dashboard a dedicated
 Forward HTTP Basic credentials only to Dashboard over an isolated hop.
 Sign in as `viewer`. Disable proxy caching and request logging. Keep secret
 files outside the repository and use distinct credentials for each role.
-Manage settings separately in Core's
-[`/control` panel](../deploy/authentication.md#finding-a-setting-in-the-control-panel).
+[Administration](administration.md) additionally requires an identity
+verified by Core and included in its nonempty email allowlist.
 
 | Dashboard setting | Purpose |
 |---|---|
@@ -30,7 +30,7 @@ Manage settings separately in Core's
 | Request | Access | Response |
 | --- | --- | --- |
 | `GET /healthz` | No login | `200` with `ok` and a newline, for process liveness only |
-| `GET /` | Viewer | Read-only Dashboard shell |
+| `GET /` | Viewer | Dashboard shell |
 | `GET /style.css`, `GET /app.mjs` | Viewer | Shared stylesheet and module |
 | `GET /overview.css`, `GET /overview.mjs` | Viewer | Overview assets |
 | `GET /live-network.css`, `GET /live-network.mjs` | Viewer | Live network assets |
@@ -40,6 +40,7 @@ Manage settings separately in Core's
 | `GET /trends.css`, `GET /trends.mjs` | Viewer | Import trends assets |
 | `GET /movies-tv.css`, `GET /movies-tv.mjs` | Viewer | Movies and TV assets |
 | `GET /imports.css`, `GET /imports.mjs` | Viewer | Imports assets |
+| `GET /settings.css`, `GET /settings.mjs` | Viewer | Static Settings assets without configuration data |
 | `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.5"}` |
 | `GET /api/core` | Viewer | Core version, uptime, session count, swarm, memory and optional traffic, playback, cache and Usenet details |
 | `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs, optional grouped totals and daily history |
@@ -52,7 +53,8 @@ Navigation fragments stay in the browser. Serve all asset paths through
 the same authenticated HTTPS origin. There is no fallback page for
 unrecognized paths.
 
-Methods other than GET return `405`, including HEAD. Browser requests
+Outside [admin routes](administration.md#enable-settings), methods
+other than GET return `405`, including HEAD. Browser requests
 marked cross-site or same-site return `403`. When supplied, `Sec-Fetch-Site`
 must be `same-origin` or `none`. Origin and Referer must match the dedicated
 HTTPS origin. Duplicate origin headers are rejected. Clients without
@@ -71,8 +73,9 @@ respectively. SIGINT and SIGTERM allow up to 20 seconds to finish requests.
 ## Source requests
 
 Dashboard requests only fixed paths on the
-[configured origins](install.md#optional-sources). It never forwards
-browser credentials or headers.
+[configured origins](install.md#optional-sources). The monitoring
+routes use dedicated read tokens. Only admin operations forward the
+configured proxy assertion. The viewer password stays at Dashboard.
 
 Dashboard sends a fresh bearer-authenticated `GET /api/dashboard/v1` for
 each Core or Bridge summary. Each source allows four concurrent summary
@@ -198,6 +201,6 @@ With a separate [viewer opt-in](playback-api.md#optional-plex-viewers),
 `plex.viewer_label` identifies the displayed account or profile on
 a matched row. `plex.torrent_shared` flags a shared torrent rate.
 
-Dashboard has no admin proxy, background collection, media reads, torrent
+Dashboard performs no background collection, media reads, torrent
 wakes, tracker or provider probes, LAN discovery, public IP lookups,
 remote artwork, analytics or CDN dependencies.

@@ -13,6 +13,9 @@ type Identity struct {
 	// Ambient is true when a browser attaches the credential by itself (a cookie or
 	// the proxy's assertion), so the CSRF rules applied to it.
 	Ambient bool
+	// ProxyEmailAllowed is set only for a scoped proxy assertion that the
+	// verifier matched against a nonempty allowlist. No email is retained.
+	ProxyEmailAllowed bool
 	// Internal is true for the in-process identity only.
 	Internal bool
 }

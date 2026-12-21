@@ -20,10 +20,17 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		// The tokens are never returned; plex_token_source tells the panel whether a
 		// Plex token is in use and where it comes from ("env", "file" or "").
+		cfg := gc().Redacted()
+		if r.Pattern == dashboardAdminConfig {
+			// The Dashboard never edits the proxy policy or token store.
+			// Scoped saves preserve both settings from disk.
+			cfg.AuthJWT = nil
+			cfg.AuthTokensFile = ""
+		}
 		_ = json.NewEncoder(w).Encode(struct {
 			config.Config
 			PlexTokenSource string `json:"plex_token_source"`
-		}{gc().Redacted(), gc().PlexTokenSource()})
+		}{cfg, gc().PlexTokenSource()})
 		return
 	}
 	if r.Method == "POST" {
@@ -44,6 +51,11 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		newCfg := posted.Config
+		// Dashboard saves require a fixed control port for probes after restart.
+		if r.Pattern == dashboardAdminConfig && (newCfg.MetricsPort < 1 || newCfg.MetricsPort > 65535) {
+			http.Error(w, "metrics_port must be between 1 and 65535", http.StatusBadRequest)
+			return
+		}
 		// No token enforced: any client that reaches the port could choose the token
 		// the next start enforces. Setting it needs the environment or the file, so a
 		// posted token is refused whatever its value (comparing it with a pending one
@@ -92,32 +104,32 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		// Only the owner editing the file can opt in to maintenance. Keep
 		// an edit pending restart even when the panel echoes its old value.
 		if v := posted.SubtitlePlanMaintenance; v != nil && *v != onDisk.SubtitlePlanMaintenance && *v != gc().SubtitlePlanMaintenance {
-			http.Error(w, "subtitle_plan_maintenance is startup-only; edit config.json", http.StatusForbidden)
+			http.Error(w, "subtitle_plan_maintenance is startup-only; edit config.json", configValidationStatus(r))
 			return
 		}
 		newCfg.SubtitlePlanMaintenance = onDisk.SubtitlePlanMaintenance
 		if v := posted.CacheVolumeQuotaGiB; v != nil && *v != onDisk.CacheVolumeQuotaGiB && *v != gc().CacheVolumeQuotaGiB {
-			http.Error(w, "edit cache_volume_quota_gib in config.json and restart", http.StatusForbidden)
+			http.Error(w, "edit cache_volume_quota_gib in config.json and restart", configValidationStatus(r))
 			return
 		}
 		newCfg.CacheVolumeQuotaGiB = onDisk.CacheVolumeQuotaGiB
 		if v := posted.UsenetCacheQuotaMiB; v != nil && *v != onDisk.UsenetCacheQuotaMiB && *v != gc().UsenetCacheQuotaMiB {
-			http.Error(w, "edit usenet_cache_quota_mib in config.json and restart", http.StatusForbidden)
+			http.Error(w, "edit usenet_cache_quota_mib in config.json and restart", configValidationStatus(r))
 			return
 		}
 		newCfg.UsenetCacheQuotaMiB = onDisk.UsenetCacheQuotaMiB
 		if v := posted.DynamicCacheQuota; v != nil && *v != onDisk.DynamicCacheQuota && *v != gc().DynamicCacheQuota {
-			http.Error(w, "edit dynamic_cache_quota in config.json and restart", http.StatusForbidden)
+			http.Error(w, "edit dynamic_cache_quota in config.json and restart", configValidationStatus(r))
 			return
 		}
 		newCfg.DynamicCacheQuota = onDisk.DynamicCacheQuota
 		if v := posted.UsenetWarmOnAdd; v != nil && *v != onDisk.UsenetWarmOnAdd && *v != gc().UsenetWarmOnAdd {
-			http.Error(w, "edit usenet_warm_on_add in config.json and restart", http.StatusForbidden)
+			http.Error(w, "edit usenet_warm_on_add in config.json and restart", configValidationStatus(r))
 			return
 		}
 		newCfg.UsenetWarmOnAdd = onDisk.UsenetWarmOnAdd
 		if v := posted.TorrentImportReadiness; v != nil && *v != onDisk.TorrentImportReadiness && *v != gc().TorrentImportReadiness {
-			http.Error(w, "edit torrent_import_readiness in config.json and restart", http.StatusForbidden)
+			http.Error(w, "edit torrent_import_readiness in config.json and restart", configValidationStatus(r))
 			return
 		}
 		newCfg.TorrentImportReadiness = onDisk.TorrentImportReadiness
@@ -234,11 +246,20 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// The Dashboard treats 403 as loss of admin access. A rejected setting
+// leaves access intact. Keep the existing service API's refusal code.
+func configValidationStatus(r *http.Request) int {
+	if r.Pattern == dashboardAdminConfig {
+		return http.StatusBadRequest
+	}
+	return http.StatusForbidden
+}
+
 // refuseScopedSave holds the startup-only settings in scoped mode (ADR 0004): api_token,
 // auth_tokens_file, auth_jwt and auth_panel_https are read at start and never changed
 // through the API, so a leaked admin token, a session or an admitted proxy user cannot
 // plant a credential, or their own issuer, that outlives the owner's rotation and a
-// restart. A post that names one is refused (403, nothing written) unless it equals the
+// restart. A post that names one is refused (nothing written) unless it equals the
 // running value or the file's current one (the panel echoes the running one, which a hand
 // edit not yet picked up makes differ from the file's). Either way the file's current
 // value (onDisk, the read the 409 check already made) is written back, as in the other
@@ -249,16 +270,16 @@ func refuseScopedSave(w http.ResponseWriter, r *http.Request, newCfg *config.Con
 	run := gc()
 	switch {
 	case newCfg.APIToken != "":
-		refuseOpenPort(w, r, http.StatusForbidden, "api_token is startup-only in scoped mode; it must stay unset (remove it from config.json)")
+		refuseOpenPort(w, r, configValidationStatus(r), "api_token is startup-only in scoped mode; it must stay unset (remove it from config.json)")
 		return true
 	case newCfg.AuthTokensFile != "" && newCfg.AuthTokensFile != onDisk.FileAuthTokensFile() && newCfg.AuthTokensFile != run.AuthTokensFile:
-		refuseOpenPort(w, r, http.StatusForbidden, "auth_tokens_file is startup-only; edit config.json, then restart flodni")
+		refuseOpenPort(w, r, configValidationStatus(r), "auth_tokens_file is startup-only; edit config.json, then restart flodni")
 		return true
 	case newCfg.AuthJWT != nil && !newCfg.AuthJWT.Same(onDisk.AuthJWT) && !newCfg.AuthJWT.Same(run.AuthJWT):
-		refuseOpenPort(w, r, http.StatusForbidden, "auth_jwt is startup-only; edit config.json")
+		refuseOpenPort(w, r, configValidationStatus(r), "auth_jwt is startup-only; edit config.json")
 		return true
 	case newCfg.AuthPanelHTTPS != onDisk.AuthPanelHTTPS && newCfg.AuthPanelHTTPS != run.AuthPanelHTTPS:
-		refuseOpenPort(w, r, http.StatusForbidden, "auth_panel_https is startup-only; edit config.json, then restart flodni")
+		refuseOpenPort(w, r, configValidationStatus(r), "auth_panel_https is startup-only; edit config.json, then restart flodni")
 		return true
 	}
 	if newCfg.GoStormBaseURL == "" {
@@ -268,7 +289,7 @@ func refuseScopedSave(w http.ResponseWriter, r *http.Request, newCfg *config.Con
 	}
 	if u := newCfg.GoStormBaseURL; u != "" {
 		if err := apiauth.RequireLoopback(u); err != nil {
-			refuseOpenPort(w, r, http.StatusForbidden, "gostorm_url must stay a loopback address in scoped mode: the engine is called without a credential")
+			refuseOpenPort(w, r, configValidationStatus(r), "gostorm_url must stay a loopback address in scoped mode: the engine is called without a credential")
 			return true
 		}
 	}
@@ -319,7 +340,6 @@ func refuseOpenPort(w http.ResponseWriter, r *http.Request, status int, msg stri
 
 // restartSelf asks the process to stop gracefully; a test replaces it.
 var restartSelf = func() {
-	restartRequested.Store(true)
 	go func() {
 		time.Sleep(150 * time.Millisecond)
 		p, _ := os.FindProcess(os.Getpid())
@@ -339,6 +359,9 @@ func handleRestart(w http.ResponseWriter, r *http.Request) {
 		refuseOpenPort(w, r, http.StatusForbidden, "restart is refused while no token is enforced"+setTokenHint)
 		return
 	}
+	// Retire this process before the Dashboard can receive the acknowledgement
+	// and probe for its replacement, including during the delay before SIGTERM.
+	restartRequested.Store(true)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
 	_, _ = w.Write([]byte(`{"ok":true}`))

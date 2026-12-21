@@ -73,6 +73,7 @@ or [troubleshoot a failed check](dashboard/troubleshooting.md).
 
 | Area | Pages |
 |---|---|
+| Manage settings | [Dashboard administration](dashboard/administration.md) |
 | Configure access | [Listener and login](dashboard/install.md#private-listener-and-login), [optional sources](dashboard/install.md#optional-sources), [HTTP contract](dashboard/contracts.md#http-contract) |
 | Navigate | [Interface and service health](dashboard/interface.md), [overview](dashboard/overview.md) |
 | Inspect playback | [Playback](dashboard/playback.md), [session delivery and stalls](dashboard/activity.md), [live network](dashboard/live-network.md) |
