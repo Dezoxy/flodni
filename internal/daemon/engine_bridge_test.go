@@ -455,8 +455,9 @@ func TestReadInnerLateHashRecoveryResolvesFromTheURL(t *testing.T) {
 	h := readHandle("/test/late-hash.mkv", 100*mb)
 	h.url = "x?link=" + testHash + "&index=2"
 
+	// This fixture already holds a slot. Suppress the no-op pump launch.
+	h.claimPumpStart()
 	readBytes(t, h, 256*1024, 50*mb)
-	h.pumpOnce.Do(func() {}) // waits for the pump start the recovery spawned
 	calls := fe.aheadCalls()
 	if h.hash != testHash || h.fileID != 2 {
 		t.Errorf("recovered (%q, %d), want (%q, 2)", h.hash, h.fileID, testHash)

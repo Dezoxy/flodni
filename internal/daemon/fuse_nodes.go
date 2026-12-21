@@ -481,6 +481,7 @@ func (d *VirtualDirNode) Getattr(ctx context.Context, f fs.FileHandle, out *fuse
 // virtual .mkv path. Without this, smbd D-states on a file with an active blocking read.
 // Shared by the FUSE Unlink handler and invalidateSyncRemovedPath.
 func forceCloseVirtualFile(fullPath string) {
+	app.earlyPlex.invalidate(fullPath, time.Now())
 	// V-OpenTracker: attendi che i Read() in volo completino prima di cancellare
 	// la pump, per evitare nil-deref su nativeReader durante cancel concorrente.
 	if globalOpenTracker.IsPathOpen(fullPath) {
@@ -496,7 +497,7 @@ func forceCloseVirtualFile(fullPath string) {
 		if ps.cancel != nil {
 			ps.cancel()
 		}
-		app.activePumps.Delete(fullPath)
+		app.activePumps.CompareAndDelete(fullPath, ps)
 		logger.Info(fmt.Sprintf("UNLINK: force-terminated active pump for %s", filepath.Base(fullPath)), "file", filepath.Base(fullPath))
 	}
 	// Close all handles referencing this file
@@ -509,8 +510,15 @@ func forceCloseVirtualFile(fullPath string) {
 			}
 			h.cancelSubtitleView()
 			h.mu.Lock()
+			h.forceClosed = true
+			ps := h.pumpState
 			reader := h.nativeReader
 			h.mu.Unlock()
+			// Startup may have published between the first lookup and
+			// fencing this handle. Never cancel a replacement by path.
+			if ps != nil && app.activePumps.CompareAndDelete(fullPath, ps) && ps.cancel != nil {
+				ps.cancel()
+			}
 			if reader != nil {
 				_ = reader.Close() // force-closing a read handle; nothing to recover
 			}
@@ -643,7 +651,7 @@ func (n *VirtualMkvNode) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.
 	return syscall.ENOSYS
 }
 
-func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.FileHandle, openFlags uint32, errno syscall.Errno) {
 	if a := readinessFor(ctx); a != nil {
 		return a.open(ctx, n, flags)
 	}
@@ -654,7 +662,14 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 		logger.Info(fmt.Sprintf("=== OPEN VIRTUAL === path=%s", n.vMeta.Path), "path", n.vMeta.Path)
 	}
 	hashStr, urlFileIdx := vfs.ExtractHashAndIndex(n.vMeta.URL)
+	// A refused or unresolved Open must not leave a play for a later reader.
+	defer func() {
+		if errno != 0 {
+			app.earlyPlex.invalidate(n.vMeta.Path, time.Now())
+		}
+	}()
 	if hashStr != "" && coldRelease(hashStr) {
+		app.earlyPlex.invalidate(n.vMeta.Path, time.Now())
 		return n.openCold(ctx, hashStr, urlFileIdx)
 	}
 
@@ -762,14 +777,12 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 		noteReaderCaller(n.vMeta.Path, caller.Pid, caller.Uid)
 	}
 
-	if val, exists := app.playbackRegistry.Load(n.vMeta.Path); !exists {
-		app.playbackRegistry.Store(n.vMeta.Path, &PlaybackState{
-			Path:     n.vMeta.Path,
-			Hash:     hashStr,
-			ImdbID:   n.vMeta.ImdbID,
-			OpenedAt: time.Now(),
-		})
-	} else {
+	if val, exists := app.playbackRegistry.LoadOrStore(n.vMeta.Path, &PlaybackState{
+		Path:     n.vMeta.Path,
+		Hash:     hashStr,
+		ImdbID:   n.vMeta.ImdbID,
+		OpenedAt: time.Now(),
+	}); exists {
 		if val != nil {
 			state := val.(*PlaybackState)
 			state.mu.Lock()
@@ -837,14 +850,29 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 			coldHeadReady = warmup.DiskWarmup.HeadReady(finalHash, fileIdx) // the resolved pair, not the stub's
 		}
 		markColdOpen(n.vMeta.Path, warmup.FileKey{Hash: finalHash, FileIdx: fileIdx}, coldHeadReady)
-		// Gillian: proactive pump start at Open() — pump ready before first Read().
-		// pumpOnce ensures single start; late rescue path in Read() handles hash=='' case.
-		// Dezoxy fork: with pump_on_open off, only confirmed playback starts it here; a
-		// scanner's Open gets demand fetches and Read()'s pump upgrade handles playback.
-		if startPumpAtOpen(gc().PumpOnOpen, playbackConfirmed(n.vMeta.Path)) {
-			h.pumpOnce.Do(func() {
+	}
+
+	// A delayed sender can discover this handle as soon as it is published.
+	// Fence that offer even when no pending start is visible yet.
+	if ctx.Err() != nil {
+		app.earlyPlex.invalidate(h.path, time.Now())
+	}
+	open := storeOpenHandle(h)
+	if isNative {
+		app.earlyPlex.consume(ctx, h)
+		// A parked play gets first use of pumpOnce, without waiting for
+		// SQLite. A stop or removal can win during its identity recheck.
+		if _, live := app.activeHandles.Load(h); !live || ctx.Err() != nil {
+			return h, open, 0
+		}
+		if raw, ok := app.playbackRegistry.Load(h.path); ok {
+			ps := raw.(*PlaybackState)
+			ps.mu.RLock()
+			stopped, confirmed := ps.IsStopped, ps.IsHealthy
+			ps.mu.RUnlock()
+			if !stopped && startPumpAtOpen(gc().PumpOnOpen, confirmed) && h.claimPumpStart() {
 				h.startNativePump(finalHash, fileIdx)
-			})
+			}
 		}
 		if !headReady {
 			// Real cold start: no warmup data present yet. Signal warmupActive here, at Open(),
@@ -855,9 +883,10 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 			// the writeWorker synchronously observes real STARTING/COMPLETED transitions.
 			forceTorrentWarmupActive(finalHash, fileIdx)
 		}
+	} else {
+		app.earlyPlex.invalidate(n.vMeta.Path, time.Now())
 	}
-
-	return h, storeOpenHandle(h), 0
+	return h, open, 0
 }
 
 // A replacement can reuse the same mount path. Serialize with cold

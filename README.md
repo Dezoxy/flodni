@@ -1380,6 +1380,30 @@ fails, the features are just inactive.
   Unit-tested against symlinks in a temporary folder. It never matches a
   webhook Plex Media Server sends, which names no path (above); it needs a
   sender that does.
+- **Play before Open.** An unmatched play or resume can arrive just before
+  the torrent file opens. Core keeps up to 32 starts in memory. Eligibility
+  expires after five seconds, with lazy cleanup on later events or opens.
+  Duplicates do not extend the window. This needs one media version with one
+  part and an explicit `plex_path_map` to a library symlink. For example,
+  `{"/series":"/library"}` lets a sender report `/series/episode.mkv` when
+  `/library/episode.mkv` points into the shared mount. When the mount prefix
+  differs, Core also translates the link target through the path map.
+  Core reads only the physical stub. It rechecks the mapping, section,
+  canonical relative path, stub identity, torrent hash, file index and size
+  against the opened file. A successful Open can use the start once. Cold
+  policy, Usenet and readiness probes are excluded. A stop cancels the
+  pending start for that link or target. An ambiguous stop clears all older
+  starts. A stop or file teardown can also discard another notification
+  still being resolved.
+
+  Recovery confirms playback in memory, enables normal pump startup and
+  refreshes the matched timestamp. The original receipt still counts once
+  as `matched="false"` and `rule="none"`. Recovery alone never arms reader
+  refusal, marks a file played for eviction protection or warms the next
+  episode. Playback state follows the usual periodic save and stop handling.
+  A pump started by recovery uses the in-memory resume position and skips
+  the database lookup. With no saved position in memory it can start near
+  the beginning until the first playback read corrects its position.
 - **Which rule matched.**
   `flodni_playback_webhook_match_rule_total{rule}` counts the same webhooks
   by rule: `basename`, `path_map`, `imdb` (the id, or the bootstrap), `fuzzy`
@@ -1446,8 +1470,9 @@ fails, the features are just inactive.
   `keep-alive: off`). At run time
   `flodni_playback_webhooks_received_total{matched}` counts the webhooks and
   `flodni_playback_webhook_last_timestamp_seconds{matched}` is the time of the
-  last of each kind (0 = none seen). `matched="false"` moving while
-  `matched="true"` does not means webhooks arrive but resolve to no file.
+  last of each kind (0 = none seen). If only the `matched="false"` count
+  increases, webhooks arrive but resolve to no file at receipt. A start
+  recovered at Open updates the matched timestamp.
   A webhook refused for a missing or wrong token logs
   `[Control] 401 POST /plex/webhook from <address>` (or `/webhook`).
 - **The warning.** It is raised when a reader session crossed

@@ -208,8 +208,8 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		app.playbackWebhookRules[matchRule].Add(1)
 		if exactMatch != "" && exactState != nil {
-			wasPlaying := exactState.GetStatus()
-			exactState.SetHealthy(true)
+			started := app.earlyPlex.confirmMatched(exactMatch, exactState, received, payload.Event == "media.play")
+			savePlaybackStateToDB(exactState)
 			noteConfirmedLate(exactMatch)
 			var player string
 			if len(files) == 1 && (matchRule == ruleBasename || matchRule == rulePathMap) {
@@ -220,7 +220,7 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 				playerNames = mappedNames() // already resolved by the matcher
 			}
 			observePlayer(r, received, exactMatchEntry{exactMatch, exactState}, entries, playerNames, player)
-			if !wasPlaying {
+			if started {
 				// A confirmed start. What gets marked played is decided separately and
 				// narrowly (played_mark.go); it never changes which file plays.
 				chosen, ok := choosePlayedFile(playedKeys{
@@ -232,16 +232,11 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 				}, playedCandidates())
 				countConfirmedPlay(chosen.path, chosen.key, ok)
 				if ok && warmNext != nil {
-					go warmNext.onConfirmedPlay(chosen.key) // off the webhook's path: it lists the library
+					go warmNext.onConfirmedPlay(chosen.key)
 				}
 			}
 			noteSubtitlePassPressure() // confirmed play or resume
 			exactState.mu.Lock()
-			exactState.IsStopped = false
-			if payload.Event == "media.play" {
-				// Only a play starts a session: ConfirmedAt moves on every resume and stop too.
-				exactState.SessionStart = time.Now()
-			}
 			// Cache webhookImdbID into state for fast IMDB matching in future sessions.
 			// A pass-1 match is precise (filename, path map or IMDB ID) and cannot
 			// cross-pollinate episodes of a season pack. The pass-1c bootstrap counts as
@@ -256,19 +251,24 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 			invalidateConfirmed() // after IsStopped is cleared: the keep-alive sees the confirmation at once
 			logger.Info(fmt.Sprintf("[PLEX] Playback confirmed by webhook for: %s", filepath.Base(exactMatch)), "file", filepath.Base(exactMatch))
 
-			if exactState.Hash != "" {
-				h := metainfo.NewHashFromHex(exactState.Hash)
-				if t := web.BTS.GetTorrent(h); t != nil {
-					t.IsPriority.Store(true)
-					t.SetAggressiveMode(true, GetEffectiveConcurrencyLimit())
-					logger.Info(fmt.Sprintf("[PLEX] High Priority + Aggressive Mode for: %s", exactState.Hash), "hash", exactState.Hash)
-				}
+			if prioritizePlayback(exactState.Hash) {
+				logger.Info(fmt.Sprintf("[PLEX] High Priority + Aggressive Mode for: %s", exactState.Hash), "hash", exactState.Hash)
 			}
 		}
 		// After the confirmation, never before it: this stamp writes to SQLite when its
 		// hourly write is due (usually the first webhook of a play), and a read held by
-		// budgetGate waits for SetHealthy above, not for the database.
-		webhookStatus.noteWebhook(exactMatch != "" && exactState != nil)
+		// budgetGate waits for the confirmation above, not for the database.
+		if matchRule == ruleNone && len(payload.Metadata.Media) == 1 && len(files) == 1 {
+			// Stamp the receipt first, but don't spend the handoff window
+			// waiting for SQLite before the file can claim this start.
+			at, due := webhookStatus.stamp(&webhookStatus.unmatched)
+			app.earlyPlex.offer(r.Context(), files[0], payload.Metadata.LibrarySectionType, received, payload.Event == "media.play")
+			if due {
+				webhookStatus.persist(markPlayWebhookUnmatched, at)
+			}
+		} else {
+			webhookStatus.noteWebhook(exactMatch != "" && exactState != nil)
+		}
 	} else if payload.Event == "media.stop" {
 		targetTitle := strings.ToLower(payload.Metadata.Title)
 		seriesTitle := strings.ToLower(payload.Metadata.GrandparentTitle)
@@ -288,6 +288,8 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+
+		app.earlyPlex.stop(files, received)
 
 		// Pass 1: Exact matches (filename, plex_path_map stub name, IMDB ID) — never the
 		// shared hash suffix.
@@ -374,7 +376,7 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 				if ps.cancel != nil {
 					ps.cancel()
 				}
-				app.activePumps.Delete(stopMatch)
+				app.activePumps.CompareAndDelete(stopMatch, ps)
 				logger.Info(fmt.Sprintf("[PLEX] STOP: force-terminated pump for %s", filepath.Base(stopMatch)), "file", filepath.Base(stopMatch))
 			}
 
@@ -406,6 +408,18 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(200)
+}
+
+func prioritizePlayback(hash string) bool {
+	if hash != "" {
+		h := metainfo.NewHashFromHex(hash)
+		if t := web.BTS.GetTorrent(h); t != nil {
+			t.IsPriority.Store(true)
+			t.SetAggressiveMode(true, GetEffectiveConcurrencyLimit())
+			return true
+		}
+	}
+	return false
 }
 
 // fuzzyPick is what the fuzzy pass settled on. path is empty when nothing fit.

@@ -84,6 +84,10 @@ func (m *subtitlePartMatcher) partIdentity(plexPath string) string {
 	if _, underMount := subtitleRelativePath(m.mount, local); underMount {
 		return m.stub(local)
 	}
+	return m.stub(m.libraryTarget(plexPath, rootPath, rel))
+}
+
+func (m *subtitlePartMatcher) libraryTarget(plexPath, rootPath, rel string) string {
 	// Never inspect arbitrary paths advertised by PMS. Only an explicit map
 	// permits reading the corresponding local library symlink.
 	if rootPath == "" || rel == "." {
@@ -120,7 +124,7 @@ func (m *subtitlePartMatcher) partIdentity(plexPath string) string {
 		return ""
 	}
 	resolved, _, _ := m.translate(target)
-	return m.stub(resolved)
+	return resolved
 }
 
 func (m *subtitlePartMatcher) translate(path string) (local, root, relative string) {
@@ -139,31 +143,8 @@ func (m *subtitlePartMatcher) translate(path string) (local, root, relative stri
 }
 
 func (m *subtitlePartMatcher) stub(path string) string {
-	const maxStubSize = 64 << 10
-	rel, ok := subtitleRelativePath(m.mount, path)
-	if !ok || !isStubPath(rel) || !subtitlePathParents(m.source, rel) {
-		return ""
-	}
-	before, err := m.source.Lstat(rel)
-	if err != nil || !before.Mode().IsRegular() || before.Size() > maxStubSize {
-		return ""
-	}
-	// Nonblocking open also handles a stub swapped with a FIFO after Lstat.
-	f, err := m.source.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return ""
-	}
-	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || !os.SameFile(before, info) || info.Size() > maxStubSize {
-		return ""
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxStubSize+1))
-	if err != nil || len(data) > maxStubSize {
-		return ""
-	}
-	meta, err := vfs.ParseVideoMetadata(data, info, rel, "tv")
-	if err != nil {
+	meta, _ := m.stubMetadata(path)
+	if meta == nil {
 		return ""
 	}
 	hash, index := vfs.ExtractHashAndIndex(meta.URL)
@@ -171,6 +152,37 @@ func (m *subtitlePartMatcher) stub(path string) string {
 		return fmt.Sprintf("%s:%d:%d", hash, index, meta.Size)
 	}
 	return subtitleDigest([]byte(fmt.Sprintf("%s:%d", meta.URL, meta.Size)))
+}
+
+func (m *subtitlePartMatcher) stubMetadata(path string) (*vfs.FileMetadata, os.FileInfo) {
+	const maxStubSize = 64 << 10
+	rel, ok := subtitleRelativePath(m.mount, path)
+	if !ok || !isStubPath(rel) || !subtitlePathParents(m.source, rel) {
+		return nil, nil
+	}
+	before, err := m.source.Lstat(rel)
+	if err != nil || !before.Mode().IsRegular() || before.Size() > maxStubSize {
+		return nil, nil
+	}
+	// Nonblocking open also handles a stub swapped with a FIFO after Lstat.
+	f, err := m.source.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || !os.SameFile(before, info) || info.Size() > maxStubSize {
+		return nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxStubSize+1))
+	if err != nil || len(data) > maxStubSize {
+		return nil, nil
+	}
+	meta, err := vfs.ParseVideoMetadata(data, info, rel, "tv")
+	if err != nil {
+		return nil, nil
+	}
+	return meta, info
 }
 
 func subtitlePathParents(root *os.Root, rel string) bool {
