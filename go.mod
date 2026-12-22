@@ -22,7 +22,7 @@ require (
 	github.com/pkg/errors v0.9.1
 	github.com/wlynxg/anet v0.0.5
 	go.etcd.io/bbolt v1.5.1
-	golang.org/x/exp v0.0.0-20261218190411-d2ce13eaf1d9
+	golang.org/x/exp v0.0.0-20261221221335-b60be12c2001
 	golang.org/x/sys v0.51.0
 	golang.org/x/time v0.16.0
 	modernc.org/sqlite v1.64.0
