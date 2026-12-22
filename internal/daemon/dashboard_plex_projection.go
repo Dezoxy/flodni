@@ -41,13 +41,14 @@ func (v *dashboardPlexViewer) UnmarshalJSON(raw []byte) error {
 // Library IDs are private lookup keys. Ignore addresses, stream keys
 // and session keys entirely.
 type dashboardPlexVideo struct {
-	RatingKey  dashboardPlexID
-	Title      string
-	ViewOffset *int64
-	Duration   *int64
-	Player     json.RawMessage
-	User       dashboardPlexViewer
-	Media      []struct {
+	RatingKey, GrandparentRatingKey dashboardPlexID
+	Type, Art, GrandparentArt       dashboardArtworkField
+	Title                           string
+	ViewOffset                      *int64
+	Duration                        *int64
+	Player                          json.RawMessage
+	User                            dashboardPlexViewer
+	Media                           []struct {
 		ID                                      dashboardPlexID
 		VideoCodec, AudioCodec, VideoResolution string
 		Part                                    []struct {

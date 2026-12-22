@@ -323,6 +323,8 @@ function source(name, token, lab) {
     let route = req.url === '/api/dashboard/v1' ? name : null;
     if (name === 'core' && req.url === '/api/library/list?type=movies') route = 'movies';
     if (name === 'core' && req.url === '/api/library/list?type=tv') route = 'tv';
+    if (name === 'core' && req.url === '/api/dashboard/artwork' && lab.artwork &&
+        lab.artwork.keys.includes(req.headers['x-flodni-artwork'])) route = 'artwork';
     if (!route || req.method !== 'GET' || req.headers.authorization !== 'Bearer ' + token ||
         ['cookie', 'origin', 'referer', 'x-forwarded-for', 'sec-fetch-site', 'cf-access-jwt-assertion'].some(h => h in req.headers)) {
       lab.errors.push('unexpected upstream request');
@@ -330,6 +332,11 @@ function source(name, token, lab) {
       return;
     }
     lab.sources.push(route);
+    if (route === 'artwork') {
+      res.writeHead(200, { 'Content-Type': 'image/jpeg' });
+      res.end(lab.artwork.jpeg);
+      return;
+    }
     const failed = name === 'core' && lab.failCore;
     res.writeHead(failed ? 503 : 200, { 'Content-Type': 'application/json', 'Set-Cookie': marker });
     let data = responses[route];
@@ -337,6 +344,10 @@ function source(name, token, lab) {
     if (route === 'core' && lab.telemetry) data = telemetryCore(lab.telemetry);
     if (route === 'core' && lab.concurrent) data = concurrentCore(lab.concurrent);
     if (route === 'core' && lab.viewers) data = lab.viewers.count ? readerGroup(lab.viewers) : viewerCore(lab.viewers);
+    if (route === 'core' && lab.artwork) {
+      data = readerGroup({ count: 2 });
+      data.sessions.forEach((s, i) => { s.plex.artwork_key = lab.artwork.keys[i]; });
+    }
     res.end(JSON.stringify(failed ? { error: marker } : data));
   });
 }

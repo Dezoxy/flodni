@@ -35,6 +35,8 @@ type dashboardPlexOpen struct {
 
 type dashboardPlexPlayback struct {
 	title         string
+	artwork       *dashboardArtwork
+	ArtworkKey    string `json:"artwork_key,omitempty"`
 	PositionMS    *int64 `json:"position_ms"`
 	DurationMS    *int64 `json:"duration_ms"`
 	State         string `json:"state"`
@@ -85,6 +87,14 @@ func (p *dashboardPlexPoller) run(ctx context.Context) {
 	}
 	defer p.client.CloseIdleConnections()
 	defer p.latest.Store(nil)
+	if dashboardArtworkEnabled() {
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			p.runArtwork(ctx)
+		}()
+		defer func() { <-stopped }()
+	}
 	ticker := time.NewTicker(dashboardPlexInterval)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
@@ -114,6 +124,11 @@ func (p *dashboardPlexPoller) snapshotAt(now time.Time) map[dashboardPlexOpen]da
 			}
 			if !dashboardPlexViewersEnabled() {
 				playback.ViewerLabel = ""
+			}
+			if playback.artwork != nil && dashboardArtworkEnabled() {
+				if image := playback.artwork.ready.Load(); image != nil {
+					playback.ArtworkKey = image.key
+				}
 			}
 			rows[reader] = playback
 		}
@@ -201,6 +216,9 @@ func (p *dashboardPlexPoller) poll(ctx context.Context) *dashboardPlexSample {
 					continue
 				}
 				playback.title = dashboardPlexTitle(video.Title, cfg.Plex.Token)
+				if dashboardArtworkEnabled() && (playback.State == "playing" || playback.State == "paused") {
+					playback.artwork = p.artworkFor(cfg, base, reader, video)
+				}
 				rows[reader] = playback
 			}
 		}
@@ -342,6 +360,7 @@ func dashboardPlexUniqueKeys(dec *json.Decoder, depth int) bool {
 func dashboardPlexKey(key string) string {
 	for _, field := range [...]string{
 		"MediaContainer", "size", "totalSize", "offset", "Metadata",
+		"type", "art", "grandparentArt", "grandparentRatingKey",
 		"viewOffset", "duration", "Player", "User", "state", "product", "title", "ratingKey", "id",
 		"Media", "videoCodec", "audioCodec", "videoResolution", "Part", "file", "decision",
 		"TranscodeSession", "videoDecision", "audioDecision",

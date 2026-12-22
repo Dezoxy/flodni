@@ -43,6 +43,7 @@ verified by Core and included in its nonempty email allowlist.
 | `GET /settings.css`, `GET /settings.mjs` | Viewer | Static Settings assets without configuration data |
 | `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.7"}` |
 | `GET /api/core` | Viewer | Core version, uptime, session count, swarm, memory and optional traffic, playback, cache and Usenet details |
+| `GET /api/artwork` | Viewer | Optional JPEG for a current `plex.artwork_key` supplied in the `X-Flodni-Artwork` header |
 | `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs, optional grouped totals and daily history |
 | `GET /api/movies` | Viewer | Movie stubs from Core `GET /api/library/list?type=movies` |
 | `GET /api/tv` | Viewer | Episode stubs from Core `GET /api/library/list?type=tv` |
@@ -65,7 +66,8 @@ Every other GET requires exactly one valid Basic login or returns `401`.
 After login, unknown paths, encoded variants and queries return `404`.
 Responses prohibit caching, framing and referrer disclosure. The content
 security policy permits scripts, styles and connections only from the same
-origin. Dashboard omits HTTP request logs and raw server diagnostics.
+origin. Only browser object URLs can supply images (`img-src blob:`).
+Dashboard omits HTTP request logs and raw server diagnostics.
 
 The header, read, write and idle timeouts are 5, 10, 15 and 60 seconds
 respectively. SIGINT and SIGTERM allow up to 20 seconds to finish requests.
@@ -85,10 +87,20 @@ request at a time. The [library API](library-api.md) limits the list
 body to 32 MiB and each stub to 64 KiB. It validates the full list and
 returns at most 50,000 entries with a truncation flag.
 
+With Core configured, `GET /api/artwork` accepts exactly one
+`X-Flodni-Artwork` header with 32 lowercase hexadecimal characters.
+Dashboard sends the validated handle to Core's fixed
+[`GET /api/dashboard/artwork`](playback-api.md#optional-plex-artwork)
+with its read token. Two separate slots limit concurrent artwork
+requests. Dashboard checks the JPEG type, dimensions and decoding
+before returning up to 256 KiB. Invalid or missing handles and expired
+images return `404`. Busy or invalid upstream responses return `502`.
+
 All source requests use a five-second timeout, including separate
 two-second limits on dialing and the TLS handshake. Response headers
-are limited to 16 KiB. No browser headers, environment proxies, redirects
-or compressed responses are used. Unconfigured routes return `404`.
+are limited to 16 KiB. Dashboard builds fresh request headers and avoids
+environment proxies, redirects and compressed responses. Unconfigured
+routes return `404`.
 Busy, incompatible or unavailable sources return a fixed `502` response.
 Check that the configured source supports the endpoint and accepts its
 token. The other source remains available independently.
@@ -205,5 +217,6 @@ With a separate [viewer opt-in](playback-api.md#optional-plex-viewers),
 a matched row. `plex.torrent_shared` flags a shared torrent rate.
 
 Dashboard performs no background collection, media reads, torrent
-wakes, tracker or provider probes, LAN discovery, public IP lookups,
-remote artwork, analytics or CDN dependencies.
+wakes, tracker or provider probes, LAN discovery or public IP lookups.
+It uses no analytics or CDN. Optional artwork comes only from Core.
+Plex may contact its providers independently.

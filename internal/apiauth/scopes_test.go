@@ -70,6 +70,9 @@ func TestScopeForUnknownIsAdmin(t *testing.T) {
 	}{
 		{"listed", Control, "GET", "/api/sessions", "", ScopeRead},
 		{"dashboard", Control, "GET", "/api/dashboard/v1", "", ScopeRead},
+		{"artwork", Control, "GET", "/api/dashboard/artwork", "", ScopeRead},
+		{"artwork HEAD", Control, "HEAD", "/api/dashboard/artwork", "", ScopeAdmin},
+		{"artwork POST", Control, "POST", "/api/dashboard/artwork", "", ScopeAdmin},
 		{"dashboard POST", Control, "POST", "/api/dashboard/v1", "", ScopeAdmin},
 		{"dashboard HEAD", Control, "HEAD", "/api/dashboard/v1", "", ScopeAdmin},
 		{"open", Control, "GET", "/api/live", "", ScopeOpen},

@@ -105,6 +105,9 @@ func plexProjection(in fields, torrent bool, secrets []string) output {
 	if label, ok := read[string](in["player_label"]); ok && displayable(label, 64, secrets) && !privateSession.MatchString(label) {
 		out["player_label"] = label
 	}
+	if key, ok := read[string](in["artwork_key"]); ok && validArtworkKey(key, secrets) {
+		out["artwork_key"] = key
+	}
 	if label, ok := read[string](in["viewer_label"]); ok && safeViewerLabel(label, secrets) {
 		out["viewer_label"] = label
 		if shared, ok := read[bool](in["torrent_shared"]); torrent && ok && shared {

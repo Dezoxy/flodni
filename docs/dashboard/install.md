@@ -37,8 +37,8 @@ or media mounts are required. Without visible confirmed sessions,
 the diagram keeps the Readers total. Viewer names remain optional.
 
 Dashboard source `2026.12.7` adds [Screening Room](overview.md) to
-Overview using the existing Core summary. It requires no new routes,
-tokens or source upgrades. Browsers without a saved theme start in
+Overview using the existing Core summary. Text and measurements need
+no new routes or tokens. Browsers without a saved theme start in
 **Dark**. Select **Auto** to follow the system appearance.
 
 The optional Dashboard image uses `ghcr.io/dezoxy/flodni-dashboard`.
@@ -150,6 +150,10 @@ logs and the repository.
   [library](library-api.md). Keep both source listeners and
   `/api/dashboard/v1` outside the viewer proxy. Point health checks at
   the correct service. Core uses `/api/live`, Dashboard uses `/healthz`.
+- For optional [Plex artwork](playback-api.md#optional-plex-artwork),
+  allow the exact viewer path `GET /api/artwork` without a query.
+  Preserve `X-Flodni-Artwork` unchanged and Dashboard's `img-src blob:`
+  policy. Keep Core's `/api/dashboard/artwork` private.
 - Disable access logs, request and response capture, caching, CORS and
   external scripts, fonts or artwork. Rate-limit logins and set connection
   and request timeouts. Keep headers, queries, URLs, media titles and player
@@ -228,10 +232,16 @@ tab open. Player names still require the label setting. Remove the
 polling variable to disable it. Restart Core after changing either
 setting. Dashboard needs no Plex credentials.
 
-To show [Plex viewers](playback-api.md#optional-plex-viewers) on Live
-network and Playback, also set `FLODNI_DASHBOARD_PLEX_VIEWERS=1` on
+To show [Plex viewers](playback-api.md#optional-plex-viewers) on Overview,
+Live network and Playback, also set `FLODNI_DASHBOARD_PLEX_VIEWERS=1` on
 Core and restart. Leave it off unless every Core reader and Dashboard
 viewer may see account or profile names alongside viewing activity.
+
+To show backdrops on Overview, enable Plex sessions, set
+`FLODNI_DASHBOARD_PLEX_ARTWORK=1` on a compatible Core and restart it.
+Review who can see artwork and whether Plex may contact its providers.
+Core can prepare images even when no viewer has Dashboard open.
+Remove the flag and restart Core to stop this work.
 
 ```sh
 export DASHBOARD_CORE_URL=http://flodni:9080

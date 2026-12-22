@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { view, summary, timeline, rateLabel, watch } from '../web/overview.mjs';
+import { view, summary, timeline, rateLabel, watch, artworkStore } from '../web/overview.mjs';
 
 const row = { title: 'The Window S01E07', confirmed: true, source: 'torrent',
   first_byte_ms: 0, player_offset: null, ahead_bytes: 0, size_bytes: 5000 };
@@ -28,6 +28,82 @@ test('Overview distinguishes open, confirmed, unavailable and truncated observat
 
 const plex = { state: 'paused', player_label: 'Study', viewer_label: 'River_One', client: 'Plex Web',
   decision: 'directplay', position_ms: 0, duration_ms: 5000, video_codec: 'hevc', audio_codec: 'aac', resolution: '4k' };
+
+test('duplicate features share a request, revoked keys and late replies cannot restore an image', async t => {
+  const first = 'a'.repeat(32), second = 'b'.repeat(32);
+  const requests = [], revoked = [];
+  t.mock.method(URL, 'revokeObjectURL', url => revoked.push(url));
+  t.mock.method(URL, 'createObjectURL', () => 'blob:sample');
+  const changed = t.mock.fn();
+  const store = artworkStore(changed, (path, opts) => new Promise(resolve => requests.push({ path, opts, resolve })));
+  store.update([first, first]);
+  store.update([first]);
+  assert.equal(requests.length, 1);
+  const { path, opts } = requests[0];
+  assert.equal(path, '/api/artwork');
+  assert.deepEqual(opts.headers, { 'X-Flodni-Artwork': first });
+  assert.deepEqual([opts.mode, opts.credentials, opts.cache, opts.redirect], ['same-origin', 'same-origin', 'no-store', 'error']);
+  store.update([second]);
+  assert.ok(opts.signal.aborted);
+  for (const { resolve } of requests) resolve(new Response('sample', { headers: { 'Content-Type': 'image/jpeg' } }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.url(first), undefined);
+  assert.equal(store.url(second), 'blob:sample');
+  assert.equal(changed.mock.callCount(), 1);
+  store.update([second]);
+  assert.equal(requests.length, 2);
+  store.update([]);
+  assert.deepEqual(revoked, ['blob:sample']);
+  assert.equal(store.url(second), undefined);
+});
+
+test('unsupported cancellation cannot start artwork or reject an unobserved request', async t => {
+  const key = 'b'.repeat(32);
+  const request = t.mock.fn();
+  const changed = t.mock.fn();
+  const store = artworkStore(changed, request);
+  const any = AbortSignal.any;
+  try {
+    AbortSignal.any = undefined;
+    store.update([key]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(store.url(key), undefined);
+    assert.equal(request.mock.callCount(), 0);
+    assert.equal(changed.mock.callCount(), 0);
+  } finally {
+    AbortSignal.any = any;
+    store.update([]);
+  }
+});
+
+test('failed artwork gets one delayed retry per current key and never substitutes arbitrary content', async t => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const key = 'b'.repeat(32);
+  const request = t.mock.fn(async () => new Response('<svg/>', { headers: { 'Content-Type': 'image/svg+xml' } }));
+  const changed = t.mock.fn();
+  const store = artworkStore(changed, request);
+  for (let i = 0; i < 12; i++) {
+    store.update([key]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(request.mock.callCount(), i < 3 ? 1 : 2);
+    t.mock.timers.tick(2000);
+  }
+  assert.equal(changed.mock.callCount(), 0);
+  assert.equal(store.url(key), undefined);
+});
+
+test('only a current matched Plex feature can carry a temporary artwork key', () => {
+  const key = 'a0'.repeat(16);
+  const features = (artwork_key, elapsed = 0, match = plex) =>
+    summary({ ...core, sessions: [{ ...row, plex: { ...match, artwork_key } }] }, elapsed).features;
+  assert.equal(features(key)[0].artwork, key);
+  for (const bad of [key.toUpperCase(), key.slice(1), key + '0', 'https://example.invalid/', [key], null]) {
+    assert.equal(features(bad)[0].artwork, null);
+  }
+  assert.equal(features(key, 0, { ...plex, state: 'bad' })[0].artwork, null);
+  assert.equal(features(key, 6.001)[0].artwork, null);
+  assert.equal(features(key, 6.001)[0].title, row.title);
+});
 
 test('featured sessions are limited to two confirmed files and leave the full list intact', () => {
   const sessions = [

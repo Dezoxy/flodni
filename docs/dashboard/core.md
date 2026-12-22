@@ -111,3 +111,10 @@ variable and restart to return to webhook-only operation.
 
 [Viewer names](playback-api.md#optional-plex-viewers) require polling
 and a separate opt-in on Core. Review reader access before enabling it.
+
+With polling and control authentication enabled, set
+`FLODNI_DASHBOARD_PLEX_ARTWORK=1` on Core and restart to prepare
+[Plex artwork](playback-api.md#optional-plex-artwork) for matched files.
+The summary can then include a temporary `plex.artwork_key`. The JPEG
+uses a separate authenticated request. Artwork is off by default and
+independent of viewer names.

@@ -16,7 +16,7 @@ const routes = {
 const shell = ['/', '/app.mjs', '/style.css'];
 const assets = id => id === 'service-health' ? [] : ['/' + id + '.css', '/' + id + '.mjs'];
 const paths = [...shell, ...Object.keys(routes).flatMap(assets),
-  '/api/version', '/api/core', '/api/bridge', '/api/movies', '/api/tv'];
+  '/api/version', '/api/core', '/api/bridge', '/api/movies', '/api/tv', '/api/artwork'];
 
 async function loaded(page, id) {
   const { selector, evidence } = routes[id];
@@ -118,9 +118,73 @@ async function screeningRoom(page, lab) {
   assert.ok(!(await page.content()).includes('Éva_2'));
   lab.expect(['core']);
   lab.viewers = null;
+  await artwork(page, lab);
   await poll(page, lab);
   await cards.first().waitFor();
   await loaded(page, 'overview');
+}
+
+async function artwork(page, lab) {
+  const key = 'abcd'.repeat(8);
+  const jpeg = Buffer.from(await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 9;
+    return canvas.toDataURL('image/jpeg').split(',')[1];
+  }), 'base64');
+  lab.artwork = { keys: [key, key], jpeg };
+  const images = page.locator('.ov-feature img');
+  await page.clock.runFor(2000);
+  await images.nth(1).waitFor();
+  await images.evaluateAll(nodes => Promise.all(nodes.map(img => img.decode())));
+  lab.expect(['core', 'artwork']);
+  const first = await images.first().elementHandle();
+  const url = await first.getAttribute('src');
+  assert.ok(url.startsWith('blob:'));
+  assert.equal(await images.last().getAttribute('src'), url);
+  assert.ok(!(await page.content()).includes(key));
+  assert.ok(!await page.evaluate(k => JSON.stringify([localStorage, sessionStorage]).includes(k), key));
+  await poll(page, lab);
+  assert.ok(await first.evaluate(image => image.isConnected));
+  for (const width of [1440, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    const picture = await images.first().boundingBox();
+    const title = await page.locator('.ov-feature h3').first().boundingBox();
+    assert.ok(width === 1440 ? picture.x + picture.width <= title.x : picture.y + picture.height <= title.y);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+  await click(page, 'Hide artwork');
+  assert.equal(await images.count(), 0);
+  assert.equal(await page.locator('.ov-feature').count(), 2);
+  await poll(page, lab);
+  const control = page.locator('.ov-art-toggle');
+  const hidden = async () => {
+    await page.waitForSelector('main[aria-busy=false] .ov-art-toggle');
+    assert.equal(await control.textContent(), 'Show artwork');
+    assert.equal(await images.count(), 0);
+    lab.expect(['core']);
+  };
+  const original = await control.elementHandle();
+  await page.locator('#refresh').click();
+  await original.waitForElementState('hidden');
+  await hidden();
+  await page.locator('.ov-features a[href="#playback"]').click();
+  await loaded(page, 'playback');
+  lab.expect(['core'], assets('playback'));
+  await page.locator('#shortcuts a[href="#overview"]').tap();
+  await hidden();
+  await click(page, 'Show artwork');
+  await images.nth(1).waitFor();
+  lab.expect(['artwork']);
+  const restored = await images.first().getAttribute('src');
+  assert.notEqual(restored, url);
+  lab.artwork.keys = ['ef01'.repeat(8)];
+  await page.clock.runFor(2000);
+  await images.nth(1).waitFor({ state: 'detached' });
+  await images.first().waitFor();
+  lab.expect(['core', 'artwork']);
+  assert.notEqual(await images.first().getAttribute('src'), restored);
+  lab.artwork = null;
 }
 
 async function playback(page) {
@@ -1036,6 +1100,10 @@ async function visit(browser, lab, id) {
     await context.route('**/*', route => {
       const request = route.request();
       const url = new URL(request.url());
+      // WebKit also intercepts local object URLs, which never reach the proxy.
+      if (url.protocol === 'blob:' && url.origin === lab.origin && request.resourceType() === 'image') {
+        return route.continue();
+      }
       const allowed = request.method() === 'GET'
         ? paths.includes(url.pathname) || (lab.admin && [...assets('settings'), ...adminReads].includes(url.pathname))
         : lab.admin && request.method() === 'POST' && adminWrites.includes(url.pathname);

@@ -18,7 +18,6 @@ returned a valid summary. It says nothing about a particular media file.
 or Usenet sessions in Core's response. Two files with the same title
 can both appear. With no eligible sessions the section stays hidden.
 The text comes from the same summary as the full **File sessions** list.
-Dashboard makes no artwork requests.
 
 - **Now playing** and **Paused** come from a matched Plex session.
   **Confirmed** means Core confirmed the session but the Plex state is
@@ -31,6 +30,14 @@ Dashboard makes no artwork requests.
   zero can appear while Plex plays from its buffer. A dash means the
   rate is missing or older than six seconds, including request time.
   This rate expires independently of the torrent download sample.
+
+With [Plex artwork](playback-api.md#optional-plex-artwork) enabled on Core,
+Overview can show a backdrop alongside each featured session. Text and
+measurements remain available if the image is missing or fails to load.
+**Hide artwork** removes both pictures and stops image requests on this
+page. The choice survives **Refresh view** and switching views. Select
+**Show artwork** or reload the page to restore pictures. Hiding them
+does not disable Core's background work or restrict other viewers.
 
 ## Summary and file sessions
 
