@@ -11,7 +11,7 @@ const routes = {
   trends: { api: ['bridge'], selector: '.tr-total', evidence: 'New jobs', check: trends },
   'movies-tv': { api: ['movies'], selector: '.mv-card', evidence: 'Paper Moons', check: library },
   imports: { api: ['bridge'], selector: '.import-list', evidence: 'Winter Atlas', check: navigation },
-  'service-health': { api: ['version', 'core', 'bridge'], selector: '.health-cards section:first-child dd:text-is("2026.12.5")', evidence: 'Recent checks', check: recovery },
+  'service-health': { api: ['version', 'core', 'bridge'], selector: '.health-cards section:first-child dd:text-is("2026.12.6")', evidence: 'Recent checks', check: recovery },
 };
 const shell = ['/', '/app.mjs', '/style.css'];
 const assets = id => id === 'service-health' ? [] : ['/' + id + '.css', '/' + id + '.mjs'];
@@ -650,6 +650,58 @@ async function telemetry(page, lab) {
   assert.ok(lab.safe(await page.content()), 'private DOM marker');
 }
 
+async function readerGroups(page, lab) {
+  const buttons = page.locator('.net-reader button');
+  for (const count of [1, 2, 5, 10, 20, 64]) {
+    lab.viewers = { count };
+    await poll(page, lab);
+    await page.locator('.net-readers').getByText(count + ' open', { exact: true }).waitFor();
+    assert.equal(await buttons.count(), count);
+    assert.equal(await page.locator('.net-other').count(), 0);
+    for (const width of [1440, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      const layout = await buttons.evaluateAll(nodes => {
+        let bottom = 0;
+        const circles = nodes.every(node => {
+          const icon = node.querySelector('.net-reader-icon').getBoundingClientRect();
+          const caption = node.querySelector('.net-reader-caption').getBoundingClientRect();
+          const clear = Math.min(icon.top, caption.top) >= bottom && icon.left >= 0 &&
+            icon.width >= 40 && icon.right <= caption.left && caption.width > 0 && caption.right <= innerWidth;
+          bottom = Math.max(icon.bottom, caption.bottom);
+          return clear;
+        });
+        return circles && document.documentElement.scrollWidth <= innerWidth;
+      });
+      assert.ok(layout, count + ' readers at ' + width + ' px');
+      const edges = page.locator(width === 320 ? '.net-mobile-branch:visible' : '.net-branches:visible .net-edge');
+      assert.equal(await edges.count(), count);
+    }
+    lab.expect([]);
+  }
+  const first = buttons.first();
+  assert.deepEqual((await buttons.locator('strong').allTextContents()).slice(0, 3), ['River', 'River', 'Reader 3']);
+  assert.deepEqual((await buttons.locator('.net-value').allTextContents()).slice(0, 5),
+    ['24.0 Mbps', '8.0 Mbps', '—', '—', '0 bps']);
+  assert.match(await buttons.nth(2).innerText(), /Unknown device/);
+  assert.match(await buttons.nth(1).innerText(), /Paused/);
+  assert.equal(await page.locator('.net-reader').nth(1).locator('.net-flow').isVisible(), false);
+  await first.tap();
+  const details = page.locator('#net-details[open]');
+  assert.match(await details.innerText(), /River · Living room TV/);
+  await first.focus();
+  lab.viewers.reverse = true;
+  await poll(page, lab);
+  await buttons.last().getByText('Living room TV', { exact: true }).waitFor();
+  assert.equal(await page.locator('.net-reader:last-child button:focus[aria-pressed=true]').count(), 1);
+  assert.match(await details.innerText(), /River · Living room TV/);
+  lab.viewers.duplicate = true;
+  await poll(page, lab);
+  await page.locator('.net-readers:focus[aria-pressed=true]').waitFor();
+  assert.equal(await buttons.count(), 64);
+  assert.doesNotMatch(await details.innerText(), /River · Living room TV/);
+  assert.ok(lab.safe(await page.content()), 'private DOM marker');
+}
+
 async function viewerRates(page, lab, id) {
   const playback = id === 'playback';
   const names = page.locator(playback ? '.pb-viewer' : '.net-viewer-name');
@@ -758,6 +810,7 @@ async function viewerRates(page, lab, id) {
     await poll(page, lab);
     await names.first().waitFor();
     assert.equal(await page.locator('.panel-head .net-readers:focus').count(), 1);
+    await readerGroups(page, lab);
   }
 }
 
