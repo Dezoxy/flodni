@@ -178,6 +178,7 @@ class Reconnect(unittest.TestCase):
                                      (2001, 3000, 1), (3001, 3005, 1)):
             with self.subTest(hold=hold, resume=resume):
                 self.times = markers(3100)
+                self.times["viewer.seek"] = self.times["source.held"]
                 self.times["viewer.release"] = 10 + resume - 1
                 self.times["source.resumed"] = 10 + resume
                 self.reader["hold_ms"] = hold
@@ -187,6 +188,28 @@ class Reconnect(unittest.TestCase):
                 self.assertEqual(row["held_to_resume_ms"], resume)
                 self.assertEqual(row["seek_ms"], 3100)
                 if status:
+                    self.assertEqual(row["outcome"], "inconclusive")
+                    self.assertEqual(row["reason"], "short_hold_overrun")
+
+    def test_peer_drain_counts_towards_short_case_even_if_the_read_fails(self):
+        # The seeder only writes source.held after draining the old peer.
+        for elapsed, failed_read in ((2999, False), (3000, False), (3001, True)):
+            with self.subTest(elapsed=elapsed, failed_read=failed_read):
+                self.times = markers()
+                drain = elapsed - (self.times["source.resumed"] - self.times["viewer.seek"])
+                for key in ("source.held", "viewer.release", "source.resumed", "viewer.received", "source.served"):
+                    self.times[key] += drain
+                if failed_read:
+                    self.runner.read_error = "read viewer D: read 49: read error"
+                    del self.times["viewer.received"], self.times["source.served"]
+                row = self.run_case(0 if elapsed < 3000 else 1)[0]
+                self.assertEqual(row["seek_to_resume_ms"], elapsed)
+                self.assertEqual(row["held_to_resume_ms"], 2006)
+                if failed_read:
+                    self.assertEqual(row["read_outcome"], "read viewer D: read 49: read error")
+                else:
+                    self.assertEqual(row["hold_ms"], 2001)
+                if elapsed >= 3000:
                     self.assertEqual(row["outcome"], "inconclusive")
                     self.assertEqual(row["reason"], "short_hold_overrun")
 

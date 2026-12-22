@@ -227,11 +227,14 @@ runner still tries to collect the following evidence before cleanup.
   `held_to_release_ms` and `held_to_resume_ms` use the marker files' wall
   clock timestamps. They show when the reader released the hold and when
   the seeder restored the torrent relative to the withdrawal marker.
+  The peer can drop before the seeder writes `source.held`.
+  `seek_to_resume_ms` measures from `viewer.seek` to `source.resumed`,
+  a conservative upper bound that includes time spent closing the peer.
 
 Both requested holds are minimums. Check the actual times in each row.
-For the 2000 ms case, if either `hold_ms` or `held_to_resume_ms` reaches
-the 3000 ms redial delay, the runner reports an inconclusive
-`short_hold_overrun` and exits nonzero.
+For the 2000 ms case, if `hold_ms`, `held_to_resume_ms` or
+`seek_to_resume_ms` reaches the 3000 ms redial delay, the runner reports
+an inconclusive `short_hold_overrun` and exits nonzero.
 
 Require exit zero and a final `summary` covering all repeats. A `failed`
 event stops the run and returns nonzero, even for an expected read error.

@@ -95,6 +95,8 @@ def read_outcome(exc):
 def evidence(row, before, after, stamps):
     row["delta"] = {key: after[key] - before[key] for key in before}
     row["markers"] = {name: name in stamps for name in MARKERS}
+    if "viewer.seek" in stamps and "source.resumed" in stamps:
+        row["seek_to_resume_ms"] = stamps["source.resumed"] - stamps["viewer.seek"]
     if "source.held" in stamps:
         for name, field in (("viewer.release", "held_to_release_ms"), ("source.resumed", "held_to_resume_ms")):
             if name in stamps:
@@ -102,10 +104,10 @@ def evidence(row, before, after, stamps):
 
 
 def short_hold_overrun(row):
-    # Seek latency includes recovery. Only the hold and restoration times
-    # determine whether the short case stayed below the redial delay.
-    return (row["requested_hold_ms"] == 2000
-            and max(row.get("hold_ms", 0), row.get("held_to_resume_ms", 0)) >= REDIAL_DELAY_MS)
+    # The peer drops between viewer.seek and source.held. Include the
+    # whole withdrawal, but exclude any read latency after restoration.
+    spans = ("hold_ms", "held_to_resume_ms", "seek_to_resume_ms")
+    return row["requested_hold_ms"] == 2000 and any(row.get(key, 0) >= REDIAL_DELAY_MS for key in spans)
 
 
 def verify(row, stamps, result):
