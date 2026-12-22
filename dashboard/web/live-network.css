@@ -33,8 +33,9 @@
   stroke: var(--wire);
   pointer-events: none;
 }
-.net-branches path, .net-elbow path { vector-effect: non-scaling-stroke; }
-.net-elbow { display: none; }
+.net-branches path, .net-elbow path, .net-mobile-branch path { vector-effect: non-scaling-stroke; }
+.net-elbow, .net-mobile-branch, .net-still .net-flow { display: none; }
+.net-branches:has(.net-selected) .net-edge:not(.net-selected) { opacity: .48; }
 .net-reader-list {
   position: relative;
   width: clamp(155px, 14cqw, 220px);
@@ -42,15 +43,26 @@
   padding: 0;
   list-style: none;
   display: grid;
-  grid-auto-rows: minmax(5.5rem, 1fr);
+  grid-auto-rows: minmax(6.25rem, 1fr);
 }
-.net-reader {
+.net-reader { position: relative; display: flex; min-width: 0; align-items: center; }
+.net-reader-button {
   display: flex;
-  position: relative;
+  width: 100%;
+  height: auto;
   align-items: center;
   min-width: 0;
+  text-align: left;
   gap: 14px;
 }
+.net-reader-button:hover strong { text-decoration: underline; text-underline-offset: 3px; }
+.net-reader-button[aria-pressed=true] .net-reader-icon {
+  background: var(--active);
+  color: var(--contrast);
+  border-color: var(--active);
+  box-shadow: 0 0 0 4px var(--surface), 0 0 0 6px var(--intake);
+}
+.net-reader-state { font-size: .79rem; }
 .net-reader-icon {
   display: grid;
   place-items: center;
@@ -279,7 +291,8 @@
   color: var(--ink);
   border: 1px solid var(--edge);
 }
-.net-details { border-top: 1px solid var(--line); scroll-margin-block: var(--gap); }
+.net-details { border-top: 1px solid var(--line); scroll-margin-block: var(--gap); overflow-wrap: anywhere; }
+.net-details .net-reader-facts { grid-template-columns: repeat(auto-fit, minmax(126px, 1fr)); padding-top: 0; }
 .net-panel summary { padding: 14px var(--gutter); color: var(--focus); font-weight: 600; cursor: pointer; }
 .net-panel summary:hover { background: var(--input); }
 .net-details p { padding: 0 var(--gutter) 16px; font-size: .95rem; overflow-wrap: anywhere; }
@@ -322,20 +335,19 @@
     stroke: var(--wire);
     stroke-width: 2;
   }
-  .net-reader::before, .net-reader:not(:last-child)::after {
-    content: "";
+  .net-mobile-branch, .net-reader:not(:last-child)::after {
     position: absolute;
     left: 8%;
     top: 0;
+    pointer-events: none;
+  }
+  .net-mobile-branch {
+    display: block;
     width: 28%;
-    border-left: 2px solid var(--wire);
-  }
-  .net-reader::before {
     height: 50%;
-    border-bottom: 2px solid var(--wire);
-    border-bottom-left-radius: 26px;
+    overflow: visible;
   }
-  .net-reader:not(:last-child)::after { height: 100%; }
+  .net-reader:not(:last-child)::after { content: ""; height: 100%; border-left: 2px solid var(--wire); }
   .net-reader-icon { z-index: 1; margin-left: calc(36% - 22px); }
   .net-routes > g { transform: matrix(0, 1, 1, 0, 0, 0); }
   .net-node { left: var(--y); top: var(--x); width: 44px; height: 44px; }

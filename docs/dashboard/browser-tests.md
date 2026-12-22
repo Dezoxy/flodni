@@ -34,6 +34,10 @@ the same after the refreshed content appears.
   older chart interval leaves the current rates unchanged.
 - `#live-network` shows Core peer counts and rates above the diagram.
   Selecting the Readers total opens details that stay open after refresh.
+  Selecting a reader by keyboard focuses the details heading. The suite
+  checks the device, delivery, average, disk total and failed read flag.
+  It verifies that stale rates and totals disappear and that a lost
+  viewer match returns the selection to Readers.
   The suite checks route widths, delivery shares, desktop and mobile
   labels and the change from measured zero to expired rates.
   A second sample adds cache writes, verified demand and Usenet sources.

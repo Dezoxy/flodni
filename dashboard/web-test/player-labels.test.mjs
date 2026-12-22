@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { playback, watchPlayback } from '../web/playback.mjs';
-import { snapshot, watchNetwork } from '../web/live-network.mjs';
+import { snapshot, watchNetwork, readerMatch, readerReading } from '../web/live-network.mjs';
 
 const session = { source: 'torrent', confirmed: true, player_label: 'Living room TV' };
 const core = {
@@ -19,6 +19,49 @@ const activity = {
 };
 const matched = { ...session, title: 'Winter Atlas', rate_bps: 500000, plex, activity };
 const sample = { ...core, sessions: [matched], swarm: { age_seconds: 45, rate_bps: 999999 } };
+
+test('reader selection requires an unambiguous display match across refreshes', () => {
+  const one = snapshot(sample).readers[0];
+  const next = { ...one, delivery: 0, state: 'paused' };
+  const other = { ...one, name: 'Another' };
+  assert.equal(readerMatch(one, [one, other], [other, next]), next);
+  assert.equal(readerMatch(one, [one, next], [next]), null);
+  assert.equal(readerMatch(one, [one], [next, { ...next }]), null);
+  assert.equal(readerMatch(one, [one, next], [one, next]), one);
+  for (const patch of [{ name: null }, { title: 'Different' }, { device: null },
+    { source: 'usenet' }, { size: 44 }]) {
+    assert.equal(readerMatch(one, [one], [{ ...one, ...patch }]), null);
+  }
+  assert.equal(readerMatch(one, [one], []), null);
+});
+
+test('reader widths and details distinguish stale, paused, zero and measured reads', () => {
+  const row = { ...matched, ahead_bytes: 500000, failed_reads: 0, stalls: 1,
+    recent_stalls: [{ age_ms: 29900, duration_ms: 1500, after_seek: false }],
+    activity: { ...activity, delivery_bps: 0, ram_bytes: 999, disk_bytes: 888, fetch_bytes: 777 } };
+  const read = patch => snapshot({ ...sample, sessions: [{ ...row, ...patch }] }, 100).readers[0];
+  const reader = read({});
+  const fresh = readerReading(reader, reader.deliveryUntil - 1);
+  assert.equal(fresh.delivery, 0);
+  assert.equal(fresh.coverage, 2);
+  assert.equal(fresh.activity.ram_bytes, 999);
+  assert.equal(fresh.state, 'Playing');
+  assert.equal(readerReading(reader, reader.slowUntil - 1).warning, 'Slow read');
+  assert.equal(readerReading(reader, reader.slowUntil).warning, null);
+  const stale = readerReading(reader, reader.deliveryUntil);
+  assert.equal(stale.delivery, null);
+  assert.equal(stale.activity, null);
+  assert.equal(stale.coverage, null);
+  assert.equal(stale.width, fresh.width);
+  assert.equal(readerReading(read({ failed_reads: 1 })).warning, 'Failed read');
+  assert.equal(readerReading(read({ plex: undefined })).state, 'Unknown');
+  const paused = read({ plex: { ...plex, state: 'paused' }, activity });
+  assert.equal(readerReading(paused).state, 'Paused');
+  assert.equal(readerReading(paused).delivery, activity.delivery_bps);
+  const widths = [125, 125000, 12500000, Number.MAX_SAFE_INTEGER].map(delivery_bps =>
+    readerReading(read({ activity: { ...activity, delivery_bps } })).width);
+  assert.ok(widths[0] > fresh.width && widths[1] > widths[0] && widths[2] > widths[1] && widths[3] <= 12);
+});
 
 test('reader branches use confirmed file delivery even with duplicate or absent names', () => {
   const sessions = [

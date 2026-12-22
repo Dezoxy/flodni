@@ -14,7 +14,8 @@ function sessionLabels(core, swarm, elapsedMs) {
   if (core?.sessions_visible !== true || !Array.isArray(rows) ||
       rows.length > Math.min(64, count(core.open_sessions))) return { players: [], viewers: [], readers: [] };
   const labels = new Set();
-  const readers = [];
+  const readers = [], viewers = [];
+  const now = Date.now();
   for (const row of rows) {
     if (row?.confirmed !== true || !['torrent', 'usenet'].includes(row.source)) continue;
     const player = row.source === 'torrent' && safeText(row.player_label, 64) ? row.player_label : null;
@@ -23,16 +24,52 @@ function sessionLabels(core, swarm, elapsedMs) {
     const client = plex?.client && plex.client !== 'unknown' ? plex.client : null;
     const activity = sessionActivity(row, elapsedMs);
     const deliveryAge = activity ? activity.age_ms + elapsedMs : null;
-    readers.push({
+    const stall = Array.isArray(row.recent_stalls) && row.recent_stalls.length <= 8 && row.recent_stalls[0];
+    const slow = count(stall?.age_ms) !== null && count(stall.duration_ms) >= 1000 &&
+      typeof stall.after_seek === 'boolean' && stall.age_ms + elapsedMs <= 30000;
+    const reader = {
       name: plex?.viewer_label ?? null, device: plex?.player_label ?? player ?? client, client,
       title: safeText(row.title, 160) ? row.title : 'Hidden title',
-      source: row.source, state: plex?.state, shared: plex?.torrent_shared === true,
-      torrent: swarm && plex?.viewer_label && row.source === 'torrent' ? count(row.rate_bps) : null,
+      source: row.source, state: plex?.state, size: count(row.size_bytes),
+      ahead: row.source === 'torrent' ? count(row.ahead_bytes) : null,
+      stalls: count(row.stalls), failed: count(row.failed_reads),
+      slowUntil: slow ? now + 30001 - stall.age_ms - elapsedMs : null,
+      activity,
       delivery: activity?.delivery_bps ?? null, deliveryAge,
-      deliveryUntil: activity ? Date.now() + 6001 - deliveryAge : null,
+      deliveryUntil: activity ? now + 6001 - deliveryAge : null,
+    };
+    readers.push(reader);
+    if (reader.name) viewers.push({
+      ...reader, shared: plex.torrent_shared === true,
+      torrent: swarm && row.source === 'torrent' ? count(row.rate_bps) : null,
     });
   }
-  return { players: [...labels], readers, viewers: readers.filter(reader => reader.name) };
+  return { players: [...labels], readers, viewers };
+}
+
+// Keep a selection across refreshes only when both samples distinguish it.
+// Neither the slot number nor transient measurements identify a playback.
+export function readerMatch(reader, previous, current) {
+  if (!reader) return null;
+  if (current.includes(reader)) return reader;
+  const matches = row => row.name === reader.name && row.device === reader.device &&
+    row.title === reader.title && row.size === reader.size && row.source === reader.source;
+  const candidates = current.filter(matches);
+  return candidates.length === 1 && previous.filter(matches).length === 1 ? candidates[0] : null;
+}
+
+export function readerReading(reader, now = Date.now()) {
+  const activity = reader.deliveryUntil > now ? reader.activity : null;
+  const delivery = activity?.delivery_bps ?? null;
+  let coverage = activity?.buffer_seconds ?? null;
+  if (delivery === 0 && activity.average_bps > 0 && reader.ahead !== null) {
+    coverage = Math.floor(reader.ahead / activity.average_bps);
+  }
+  const state = { playing: 'Playing', paused: 'Paused' }[reader.state] ?? 'Unknown';
+  const warning = reader.failed ? 'Failed read' : reader.slowUntil > now ? 'Slow read' : null;
+  // Session windows and the aggregate interval can differ. Use absolute Mbps.
+  const width = delivery ? Math.min(12, 3 + 3 * Math.log10(1 + delivery / 125000)) : 1.8;
+  return { activity, delivery, coverage, state, warning, width };
 }
 
 export function snapshot(core, elapsedMs = 0) {
@@ -188,9 +225,8 @@ export function watchNetwork(signal, receive, visibility = document, request = f
     receive(data, expire) {
       if (data.age !== null && !data.stale) {
         expire(() => {
-          const readers = data.readers.map(reader => ({ ...reader, torrent: null }));
-          receive({ ...data, readers, viewers: readers.filter(r => r.name),
-            stale: true, speed: 0, rate: null, peers: null, seeders: null, active: null });
+          const viewers = data.viewers.map(viewer => ({ ...viewer, torrent: null }));
+          receive({ ...data, viewers, stale: true, speed: 0, rate: null, peers: null, seeders: null, active: null });
         }, data.expiresInMs);
       }
       hasResult = true;
@@ -333,7 +369,25 @@ function readerIcon({ device, client }) {
   return readerIcons.display;
 }
 
-function readerBranches(graph, map, heading, total, signal) {
+function readerBranch(parent, path) {
+  const edge = svg('g', { class: 'net-edge' });
+  const track = svg('path', { class: 'net-track' });
+  const flow = svg('path', { class: 'net-flow' });
+  const route = d => {
+    track.setAttribute('d', d);
+    flow.setAttribute('d', d);
+  };
+  if (path) route(path);
+  edge.append(track, flow);
+  parent.append(edge);
+  return { edge, route, update(reading) {
+    edge.dataset.speed = reading?.delivery == null ? 'unknown' : String(rateBand(reading.delivery));
+    edge.classList.toggle('net-still', reading?.state === 'Paused');
+    track.setAttribute('stroke-width', reading?.width ?? 1.8);
+  } };
+}
+
+function readerBranches(graph, map, heading, total, activate) {
   const lines = svg('svg', {
     class: 'net-branches', viewBox: '0 0 1000 1000', preserveAspectRatio: 'none', 'aria-hidden': 'true',
   });
@@ -347,9 +401,15 @@ function readerBranches(graph, map, heading, total, signal) {
   graph.append(list);
   const slots = [];
   function slot() {
-    const branch = svg('path', {});
-    lines.append(branch);
+    const branch = readerBranch(lines);
     const item = el('li', 'net-reader');
+    const mobile = svg('svg', {
+      class: 'net-mobile-branch', viewBox: '0 0 100 50', preserveAspectRatio: 'none', 'aria-hidden': 'true',
+    });
+    const bend = readerBranch(mobile, 'M0 0C0 50 30 50 100 50');
+    const button = el('button', 'net-reader-button');
+    button.type = 'button';
+    button.setAttribute('aria-controls', 'net-details');
     const circle = el('span', 'net-reader-icon');
     const glyph = svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
     const icon = svg('path', {});
@@ -359,16 +419,24 @@ function readerBranches(graph, map, heading, total, signal) {
     const name = el('strong');
     const device = el('span', 'muted');
     const value = el('span', 'net-value');
-    caption.append(name, device, value);
-    item.append(circle, caption);
+    const state = el('span', 'net-reader-state');
+    caption.append(name, device, value, state);
+    button.append(circle, caption);
+    item.append(mobile, button);
     list.append(item);
-    return { branch, item, icon, name, device, value };
+    const s = { branch, bend, item, button, icon, name, device, value, state };
+    button.onclick = event => activate(s.reader ?? 'readers', event);
+    return s;
   }
-  const clearTimers = () => slots.forEach(s => clearTimeout(s.timer));
-  signal.addEventListener('abort', clearTimers, { once: true });
-  return data => {
-    clearTimers();
+  let previous = [];
+  function update(data, selected, now) {
     const readers = data.readers;
+    const focused = slots.find(s => s.button === document.activeElement);
+    // undefined tracks the grouped Other readers button. A lost match is
+    // null and must fall back to the aggregate instead of that group.
+    const focusTarget = focused?.reader && readerMatch(focused.reader, previous, readers);
+    const current = typeof selected === 'string' ? selected : readerMatch(selected, previous, readers) ?? 'readers';
+    previous = readers;
     const other = readers.length && data.sessions - readers.length;
     const count = readers.length + Number(other > 0);
     list.hidden = !count;
@@ -383,28 +451,44 @@ function readerBranches(graph, map, heading, total, signal) {
       while (slots.length > count) {
         const { item, branch } = slots.pop();
         item.remove();
-        branch.remove();
+        branch.edge.remove();
       }
       while (slots.length < count) slots.push(slot());
       slots.forEach(({ branch }, i) => {
         // The list uses equal-height rows ending at the right edge of the map.
         const y = 1000 * (i + .5) / count;
-        branch.setAttribute('d', `M800 360C895 360 905 ${y} 1000 ${y}`);
+        branch.route(`M800 360C895 360 905 ${y} 1000 ${y}`);
       });
     }
     slots.forEach((s, i) => {
       const reader = readers[i];
+      s.reader = reader;
       s.item.classList.toggle('net-other', !reader);
       s.icon.setAttribute('d', reader ? readerIcon(reader) : readerIcons.other);
       s.name.textContent = reader ? reader.name ?? 'Reader ' + (i + 1) : 'Other readers';
       s.device.textContent = reader ? reader.device ?? 'Unknown device' : number(other) + ' open';
-      s.item.title = s.name.textContent + ' · ' + s.device.textContent;
-      s.value.hidden = !reader;
-      const remaining = reader?.deliveryUntil - Date.now();
-      s.value.textContent = formatRate(remaining > 0 ? reader.delivery : null);
-      if (remaining > 0) s.timer = setTimeout(() => { s.value.textContent = '—'; }, remaining);
+      const reading = reader && readerReading(reader, now);
+      s.value.hidden = s.state.hidden = !reader;
+      s.value.textContent = formatRate(reading?.delivery ?? null);
+      s.state.textContent = reading ? [reading.state, reading.warning].filter(Boolean).join(' · ') : '';
+      s.state.classList.toggle('net-warning', Boolean(reading?.warning));
+      s.item.title = [s.name, s.device, s.state].map(el => el.textContent).filter(Boolean).join(' · ');
+      s.branch.update(reading);
+      s.bend.update(reading);
     });
-  };
+    if (focused) {
+      const target = slots.find(s => s.reader === focusTarget)?.button ?? total;
+      if (target !== document.activeElement) target.focus({ preventScroll: true });
+    }
+    return current;
+  }
+  return { update, highlight(selected) {
+    for (const s of slots) {
+      const active = s.reader === selected;
+      s.button.setAttribute('aria-pressed', active);
+      s.branch.edge.classList.toggle('net-selected', active);
+    }
+  } };
 }
 
 function readings(data, flow) {
@@ -648,6 +732,29 @@ function viewerList(signal) {
   } };
 }
 
+function readerDetails(reader, name, explanation, facts) {
+  const { activity, delivery, coverage, state, warning } = readerReading(reader);
+  name.textContent = [reader.name ?? 'Reader', reader.device ?? 'Unknown device'].join(' · ');
+  explanation.textContent = [reader.title, reader.source === 'torrent' ? 'Torrent' : 'Usenet',
+    'Plex ' + state.toLowerCase(), warning].filter(Boolean).join(' · ');
+  function fact(label, value) {
+    const item = el('div');
+    item.append(el('dt', '', label), el('dd', '', value));
+    facts.append(item);
+  }
+  fact('FUSE delivery', formatRate(delivery));
+  fact('Recent average', formatRate(activity?.average_bps ?? null));
+  fact('Available ahead', size(reader.ahead));
+  fact('Est. coverage', coverage === null ? '—' : !coverage ? '< 1 s' : '≈ ' + number(coverage) + ' s');
+  fact('Stalls', number(reader.stalls));
+  fact('Failed reads', number(reader.failed));
+  if (activity?.ram_bytes != null) {
+    fact('RAM this session', size(activity.ram_bytes));
+    fact('Disk this session', size(activity.disk_bytes));
+    fact('Fetch this session', size(activity.fetch_bytes));
+  }
+}
+
 function render(container, { signal }) {
   const panel = el('section', 'panel net-panel');
   const heading = el('header', 'panel-head');
@@ -662,7 +769,7 @@ function render(container, { signal }) {
   const map = el('div', 'net-map');
   map.append(drawing, ...nodes.map(node => node.button));
   graph.append(map);
-  const readers = readerBranches(graph, map, heading, nodes.find(n => n.key === 'readers').button, signal);
+  const readers = readerBranches(graph, map, heading, nodes.find(n => n.key === 'readers').button, activate);
   const breakdown = contributions(map);
   const routesPanel = routeDetails(map);
   const viewers = viewerList(signal);
@@ -678,12 +785,13 @@ function render(container, { signal }) {
   legend.append(el('span', 'net-density', 'Peers · up to 64 dots'),
     el('span', 'net-measured', 'Active'), el('span', 'net-idle', 'Zero'),
     el('span', 'net-unknown', 'Unknown rate'), el('span', 'net-logical', 'Logical route'), freshness, motion);
-  const scale = el('p', 'net-scale', 'Widths compare downloads, cache work and file delivery separately. Cache fills and writes can reuse data in RAM or on disk. The percentages below show shares of file delivery.');
+  const scale = el('p', 'net-scale', 'Widths compare downloads, cache work and file delivery separately. Reader lines show FUSE delivery on a logarithmic scale. Cache fills and writes can reuse data in RAM or on disk. The percentages below show shares of file delivery.');
   const details = el('details', 'net-details');
   details.id = 'net-details';
   const name = el('summary');
   const explanation = el('p', 'muted');
-  details.append(name, explanation);
+  const facts = el('dl', 'net-measures net-reader-facts');
+  details.append(name, explanation, facts);
   panel.append(heading, rates, graph, legend, scale, breakdown.list, details, metrics.list,
     viewers.section, routesPanel.current, routesPanel.history);
   container.replaceChildren(panel);
@@ -693,21 +801,38 @@ function render(container, { signal }) {
   function select(key) {
     selected = key;
     for (const node of nodes) node.button.setAttribute('aria-pressed', node.key === key);
+    readers.highlight(key);
+    facts.replaceChildren();
+    facts.hidden = typeof key === 'string';
+    if (!facts.hidden) return readerDetails(key, name, explanation, facts);
     name.textContent = nodes.find(node => node.key === key).name + ' details';
     explanation.textContent = values[key][1];
     if (key === 'readers' && players.length) {
       explanation.append(' Confirmed player labels · ' + players.join(' · '));
     }
   }
-  for (const node of nodes) node.button.onclick = event => {
-    select(node.key);
+  function activate(key, event) {
+    select(key);
     details.open = true;
     if (!event.detail) name.focus({ preventScroll: true });
     details.scrollIntoView({ block: 'nearest' });
-  };
+  }
+  for (const node of nodes) node.button.onclick = event => activate(node.key, event);
 
-  let expiry, seenTraffic = false;
-  signal.addEventListener('abort', () => clearTimeout(expiry), { once: true });
+  let expiry, readerExpiry, seenTraffic = false;
+  signal.addEventListener('abort', () => {
+    clearTimeout(expiry);
+    clearTimeout(readerExpiry);
+  }, { once: true });
+  function displayReaders(data, flow) {
+    clearTimeout(readerExpiry);
+    const now = Date.now();
+    const deadlines = data.readers.flatMap(r => [r.deliveryUntil, r.slowUntil]).filter(until => until > now);
+    if (deadlines.length) readerExpiry = setTimeout(() => displayReaders(data, flow), Math.min(...deadlines) - now);
+    motion.hidden = !wires.some(([key]) => (flow.news || !key.startsWith('usenet')) && flow.rates[key] > 0) &&
+      !data.readers.some(r => r.delivery > 0 && r.deliveryUntil > now && r.state !== 'paused');
+    select(readers.update(data, selected, now));
+  }
   function display(data) {
     clearTimeout(expiry);
     if (!data.sample.legacy) seenTraffic = true;
@@ -717,7 +842,6 @@ function render(container, { signal }) {
       flow.state === 'stale' ? 'Traffic stale' : flow.state === 'legacy' && data.rate !== null ?
         'Swarm rate only' : 'Traffic unavailable';
     freshness.classList.toggle('net-warning', flow.state === 'stale');
-    motion.hidden = !wires.some(([key]) => (flow.news || !key.startsWith('usenet')) && flow.rates[key] > 0);
     rates.replaceChildren(...keyRates(flow).map(([label, value]) => {
       const item = el('div');
       item.append(el('dt', '', label), el('dd', '', value));
@@ -727,7 +851,6 @@ function render(container, { signal }) {
     metrics.update(flow, data);
     routesPanel.update(flow, data.requestedAt);
     viewers.update(data);
-    readers(data);
     const status = data.checking ? 'Checking Core…' : data.error || (data.stale ? 'Swarm stale' :
       data.rate === null ? 'Swarm unavailable' : flow.state === 'legacy' ? 'Swarm ↓ ' + formatRate(data.rate) : 'Swarm');
     summary.textContent = data.rate === null ? status : [
@@ -743,7 +866,7 @@ function render(container, { signal }) {
       node.button.setAttribute('aria-description', values[node.key][1]);
     }
     if (!flow.news && ['nntp', 'usenet'].includes(selected)) selected = 'engine';
-    select(selected);
+    displayReaders(data, flow);
     update(data, flow);
     return 'Live network. ' + status;
   }

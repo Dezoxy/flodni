@@ -59,17 +59,41 @@ while delivery is zero. Neither rate measures traffic to the device.
 Download samples expire after 45 seconds and delivery after six seconds.
 A dash indicates missing or expired data. Zero means measured inactivity.
 
-Blue lines represent positive measurements. Each starts with a minimum
-visible width. Extra width shows the route's share of its group. The two
-downloads share one scale. Routes answering reads use total FUSE delivery
-as their scale. Compare numeric rates across groups. The five animation
-speeds indicate rate bands.
+Blue lines represent positive measurements. The two download routes
+share one scale. Lines feeding FUSE show each source's share of total
+delivery. Branches from FUSE to individual readers use a bounded
+logarithmic scale in Mbps so small rates remain visible beside large
+ones. A reader's width depends only on its own rate. Individual sampling
+intervals can differ from the combined FUSE interval, so the numbers
+may not add up. The five animation speeds indicate rate bands.
 
 The delivery breakdown shows each source's rate and share of the total.
 Percentages can differ from 100% because of rounding or unattributed
 bytes. With zero total delivery there is no percentage. A solid grey
 line means zero. A dashed line indicates a logical connection. A dotted
 line or a dash in a value means the rate is unavailable.
+
+## Inspect a reader
+
+Select a confirmed reader to highlight it and open details below the
+graph. **Other readers** opens the same details as the Readers total.
+When Plex reports a pause, the branch stops moving but still shows the
+measured rate. **Slow read** flags a slow read within the last 30 seconds.
+**Failed read** takes priority if a read failed during the session.
+Neither warning proves the player stopped to buffer.
+
+The recent average covers up to 30 seconds. Estimated coverage divides
+available bytes ahead by that average, even between bursts of torrent
+reads. This estimates file availability, which can differ from the
+player's buffer. For torrents, optional RAM, disk and fetch totals cover
+the session. They cannot identify which source supplied the latest read.
+Delivery, average, coverage and source totals expire together when
+the [activity sample](activity.md) is older than six seconds.
+
+Dashboard has no persistent reader ID. A selection survives a refresh
+only when the viewer name, device, source, title and file size form a
+unique match in both samples. Otherwise the panel returns to **Readers**.
+The graph uses the existing Core response for all readers.
 
 ## Cache and engine activity
 
@@ -94,8 +118,8 @@ live graph keeps updating while you inspect a sample. Close and reopen
 the history to capture the latest intervals. A gap in attribution leaves
 the original download and delivery measurements available.
 
-Select a stage with a pointer or focus it with Tab and press Enter or
-Space. Its details expand below the diagram. Use the details heading
+Select a stage or reader with a pointer or focus it with Tab and press
+Enter or Space. Details expand below the diagram. Use the details heading
 to collapse or reopen them. Refreshing the measurements leaves that
 choice in place. **Pause motion** stops animation while checks continue.
 The view respects the system preference for reduced motion.
