@@ -31,6 +31,9 @@ type PlaybackState struct {
 	LastSeekOff int64
 	LastReadAt  time.Time
 
+	redialAfter      time.Time
+	redialGeneration uint64 // in-memory proof for the optional retry only
+
 	coldStub       *coldStub // enough identity for a webhook before the first read
 	coldInferredAt time.Time // observed contiguous reads, independently of the resume offset
 	coldConfirmed  bool      // a play/resume was confirmed, so a later stop must be persisted
@@ -39,6 +42,7 @@ type PlaybackState struct {
 func (ps *PlaybackState) SetHealthy(healthy bool) {
 	ps.mu.Lock()
 	ps.setHealthyLocked(healthy)
+	ps.redialAfter, ps.redialGeneration = ps.ConfirmedAt, 0
 	ps.mu.Unlock()
 	savePlaybackStateToDB(ps)
 }
@@ -46,6 +50,10 @@ func (ps *PlaybackState) SetHealthy(healthy bool) {
 // The normal match and a delayed start compete for the same transition.
 // Only its owner records a start. Persist separately, outside both locks.
 func (ps *PlaybackState) confirmWebhook(received time.Time, play, early bool) bool {
+	return ps.confirmSource(received, play, early, redialGeneration(ps.Path, received, nil))
+}
+
+func (ps *PlaybackState) confirmSource(received time.Time, play, early bool, generation uint64) bool {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	started := !ps.IsHealthy
@@ -54,6 +62,11 @@ func (ps *PlaybackState) confirmWebhook(received time.Time, play, early bool) bo
 	}
 	ps.IsStopped = false
 	ps.setHealthyLocked(true)
+	// Order retry evidence by receipt. A delayed play must neither
+	// undo a stop nor displace a newer valid confirmation.
+	if received.After(ps.redialAfter) {
+		ps.redialAfter, ps.redialGeneration = received, generation
+	}
 	if play && received.After(ps.SessionStart) {
 		ps.SessionStart = received
 	}

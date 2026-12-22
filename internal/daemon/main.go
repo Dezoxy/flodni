@@ -382,6 +382,7 @@ func Run() {
 	torr.HoldExpiry = keepaliveHold
 	// Redial of a dropped only peer (opt-in, off by default): the engine asks when a peer drops.
 	torr.RedialDroppedPeer = func() bool { return gc().RedialDroppedPeer }
+	torr.RedialPlaybackWaiting = redialPlaybackWaiting
 	// Request refill v2 (opt-in, off by default, startup-only): read once, before the engine
 	// builds its client.
 	torr.EngineRefillV2 = gc().EngineRefillV2

@@ -251,11 +251,10 @@ type Config struct {
 	// flodni_reader_budget_attributed_fill_bytes_total.
 	AttributeFillsToReader bool `json:"attribute_fills_to_reader"`
 
-	// RedialDroppedPeer is an opt-in switch: when the only connected peer of a private
-	// torrent drops and that peer's address came from the torrent's own tracker, the
-	// address is added to the torrent once, a few seconds later, instead of waiting for
-	// the next announce (internal/gostorm/torr/redial.go). No DHT, PEX or public tracker
-	// is involved. Off unless the owner turns it on; read when a peer drops.
+	// RedialDroppedPeer lets a private torrent with missing data and no connected
+	// peers reuse a dropped address from its own tracker. One retry after an
+	// accepted addition requires confirmed playback and a waiting foreground
+	// read on the same file. Off by default. See internal/gostorm/torr/redial.go.
 	RedialDroppedPeer bool `json:"redial_dropped_peer"`
 
 	// EngineRefillV2 is an opt-in switch for the engine's request-refill changes adapted from
