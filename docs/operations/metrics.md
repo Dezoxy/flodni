@@ -133,6 +133,9 @@ scraper on the same host or Docker network.
 | `flodni_tracker_scrape_evidence_total` | counter | `result` | Experimental. Failure-evidence events by what the opt-in `scrape_on_failure` did: `started` (a one-torrent scrape pass), `rate_limited` (one pass per torrent per hour), `busy` (a pass was running), `disabled` (switch off, scrape not running, or the pass could not start). All values present from 0. See [Tracker scrape](../reference/readability.md#tracker-scrape-experimental). |
 | `flodni_tracker_scrape_pass_running` | gauge | none | Experimental. 1 while a scrape pass runs. |
 | `flodni_tracker_scrape_last_pass_finished_timestamp_seconds` | gauge | none | Experimental. Unix time the last finished full pass ended; absent before the first. |
+| `flodni_piece_cache_budget_bytes` | gauge | none | Soft budget for piece buffers across open torrents. Zero by default disables sampling. |
+| `flodni_piece_cache_pressure` | gauge | none | 1 when the last sample still met or exceeded the shared budget after trimming, 0 otherwise. |
+| `flodni_piece_cache_trimmed_bytes_total` | counter | none | Cumulative spare piece buffer capacity released by the sampler since startup. |
 | `flodni_cache_buffer_bytes` | gauge | `holder` | Backing capacity in bytes for complete and incomplete pieces (`piece_complete`, `piece_partial`), their freelist (`piece_free`), resident read-ahead entries (`readahead`), their recycle pool and copies awaiting publication (`readahead_pool`, `readahead_copy`), active read buffers (`demand`, `pump`, `prefetch`) and outstanding head writes (`warmup_write`). |
 | `flodni_engine_cache_accounted_bytes` | gauge | `state` | Bytes written into resident `complete` or `partial` pieces. Overlapping writes may count twice up to the piece extent. |
 | `flodni_demand_fetches_in_flight` | gauge | `kind` | Native demand fetches still active. An `ahead` fetch can hold its buffer after the requesting read returns. Cold reads and SSD tail misses share `direct`. They and `subtitle` fetches use the caller's destination. |
@@ -201,6 +204,12 @@ to be stable; buckets and help text are not.
   `sync.Pool` entries, allocator overhead and other process memory. Use
   `go_memstats_heap_inuse_bytes` for the wider Go heap. Neither measures
   process RSS. A scrape can span a transfer between holders.
+- The three `flodni_piece_cache_*` series are local only. Compare the
+  budget with the `piece_complete`, `piece_partial` and `piece_free`
+  holders of `flodni_cache_buffer_bytes`. These buffers already count
+  toward Go memory. Samples and scrapes can differ. The soft target
+  allows active pieces to exceed it. Trimming releases only spare
+  buffers and does not guarantee a drop in RSS.
 - The Go runtime reads `GOMEMLIMIT` at startup. Core reports the effective
   target without changing it. Usage can exceed the target. Compare
   `go_memory_used_bytes` with `go_memory_limit_bytes` only when the target

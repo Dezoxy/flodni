@@ -31,9 +31,11 @@ Each step is a separate pull request, in order.
    measures the effect of starting the pump on open and trying a
    1,500 MiB Go memory target on separate files. It records CPU, memory
    and read timings. The test leaves Core's defaults unchanged.
-5. **Account for memory across torrents.** [DESIGNED] Use the global
-   measurements to protect playback when background work competes for
-   memory. Check that deferred work resumes as pressure falls.
+5. **Account for memory across torrents.** [IMPLEMENTED] The optional
+   [shared piece cache budget](operations/engine.md#shared-piece-cache-budget)
+   releases spare buffers across open torrents. If pressure persists,
+   Core defers background warming and skips optional predictions until
+   pressure clears. Playback reads and pump gap repairs continue.
 6. **Verify persistent SSD data efficiently.** [DESIGNED] Detect damage
    across restarts and measure the added I/O and startup cost. The
    [repair experiment](../tests/e2e/repair.md) reproduced a same-size

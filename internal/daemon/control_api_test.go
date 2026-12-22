@@ -509,6 +509,58 @@ func TestCatchupEvictionSettingPersistsAndAppliesLive(t *testing.T) {
 	}
 }
 
+func TestPieceCacheBudgetIsStartupOnly(t *testing.T) {
+	const running = `"piece_cache_budget_mib":128`
+	s := newScopedFixture(t, ","+running)
+	original := readCfgFile(t, s.cfgPath)
+	if code, _ := s.do(http.MethodPost, "/api/config", s.fx.Token["admin"], `{"piece_cache_budget_mib":0}`); code != http.StatusForbidden {
+		t.Fatalf("service change returned %d, want 403", code)
+	}
+	post := func(body string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, dashboardAdminConfig, strings.NewReader(body))
+		req.Pattern = dashboardAdminConfig
+		rec := httptest.NewRecorder()
+		handleConfig(rec, req)
+		if rec.Code != want {
+			t.Fatalf("Dashboard POST %s: status %d, want %d", body, rec.Code, want)
+		}
+		if got := gc().PieceCacheBudgetMiB; got != 128 {
+			t.Fatalf("Dashboard POST %s changed running budget to %d", body, got)
+		}
+	}
+	for _, v := range []string{"0", "256", "-1", "8796093022208"} {
+		post(`{"metrics_port":9080,"piece_cache_budget_mib":`+v+"}", http.StatusBadRequest)
+		if readCfgFile(t, s.cfgPath) != original {
+			t.Fatal("refusal changed the file")
+		}
+	}
+	edit := func(v string) string {
+		t.Helper()
+		updated := strings.Replace(original, running, `"piece_cache_budget_mib":`+v, 1)
+		if err := os.WriteFile(s.cfgPath, []byte(updated), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return updated
+	}
+	edit("256")
+	for _, body := range []string{
+		`{"metrics_port":9080}`,
+		`{"metrics_port":9080,"piece_cache_budget_mib":128}`,
+		`{"metrics_port":9080,"piece_cache_budget_mib":256}`,
+	} {
+		post(body, http.StatusOK)
+		if got := loadCfg(t).PieceCacheBudgetMiB; got != 256 {
+			t.Fatalf("Dashboard POST %s lost pending budget, got %d", body, got)
+		}
+	}
+	invalid := edit("-1")
+	post(`{"metrics_port":9080}`, http.StatusConflict)
+	if readCfgFile(t, s.cfgPath) != invalid {
+		t.Fatal("save overwrote an invalid pending edit")
+	}
+}
+
 func TestDynamicCacheQuotaIsStartupOnly(t *testing.T) {
 	const route = "/api/config"
 	for _, enabled := range []bool{false, true} {

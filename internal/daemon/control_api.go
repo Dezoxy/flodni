@@ -41,6 +41,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			SubtitlePlanMaintenance   *bool  `json:"subtitle_plan_maintenance"`
 			CacheVolumeQuotaGiB       *int64 `json:"cache_volume_quota_gib"`
 			UsenetCacheQuotaMiB       *int64 `json:"usenet_cache_quota_mib"`
+			PieceCacheBudgetMiB       *int64 `json:"piece_cache_budget_mib"`
 			DynamicCacheQuota         *bool  `json:"dynamic_cache_quota"`
 			UsenetWarmOnAdd           *bool  `json:"usenet_warm_on_add"`
 			TorrentImportReadiness    *bool  `json:"torrent_import_readiness"`
@@ -117,6 +118,11 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		newCfg.UsenetCacheQuotaMiB = onDisk.UsenetCacheQuotaMiB
+		if v := posted.PieceCacheBudgetMiB; v != nil && *v != onDisk.PieceCacheBudgetMiB && *v != gc().PieceCacheBudgetMiB {
+			http.Error(w, "edit piece_cache_budget_mib in config.json and restart", configValidationStatus(r))
+			return
+		}
+		newCfg.PieceCacheBudgetMiB = onDisk.PieceCacheBudgetMiB
 		if v := posted.DynamicCacheQuota; v != nil && *v != onDisk.DynamicCacheQuota && *v != gc().DynamicCacheQuota {
 			http.Error(w, "edit dynamic_cache_quota in config.json and restart", configValidationStatus(r))
 			return
@@ -226,6 +232,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		cfg.RootPath = gc().RootPath
 		// Keep reporting the running values while file edits await restart.
 		cfg.UsenetCacheQuotaMiB = gc().UsenetCacheQuotaMiB
+		cfg.PieceCacheBudgetMiB = gc().PieceCacheBudgetMiB
 		cfg.DynamicCacheQuota = gc().DynamicCacheQuota
 		cfg.UsenetWarmOnAdd = gc().UsenetWarmOnAdd
 		cfg.TorrentImportReadiness = gc().TorrentImportReadiness

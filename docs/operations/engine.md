@@ -121,6 +121,34 @@ the places they were first seen (the stale cache priorities, now dropped).
   `internal/gostorm/torr/coldboost_test.go` (the engine side) and
   `internal/daemon/coldboost_handle_test.go` (when it starts).
 
+## Shared piece cache budget
+
+Set `piece_cache_budget_mib` to a positive whole number of MiB in Core's
+`config.json`. Omit it or set it to `0` (the default) to disable it.
+This setting is available only in `config.json`. Changes require a Core
+restart and leave each torrent's `CacheSize` unchanged.
+
+Every 500 ms, Core estimates the total buffer capacity for complete and
+partial pieces and spare buffers across all open torrents. At or above
+the target, Core releases only spare buffers and measures again. If the
+remaining capacity still meets or exceeds the target, Core reports
+pressure and limits background work.
+
+- Warm on add and catch-up pause at the next check. They resume after
+  two polls 5 s apart find both playback and pressure clear.
+- Next-episode warming waits for the first 5 s poll that finds pressure
+  clear. It can resume during playback.
+- Core skips optional next-chunk predictions under pressure. New reads can
+  trigger predictions again once pressure clears. Demand reads, the pump
+  and its gap repairs continue throughout.
+
+The target is soft. Core keeps downloaded pieces even when they alone
+exceed it. A low target can hold up warming indefinitely. The separate
+`read_ahead_budget_mb` controls the pump's chunk cache. `GOMEMLIMIT`
+applies to the wider Go runtime, which already includes piece buffers.
+See the [memory metrics](metrics.md) for how to compare the budget,
+pressure and trimmed bytes with process memory.
+
 ## Engine settings: what applies live
 
 The engine's `POST /settings` accepts `action: set` or `def` for defaults.

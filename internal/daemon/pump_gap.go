@@ -112,6 +112,9 @@ type prediction struct {
 // Playback predictions check the whole next chunk even when another,
 // farther chunk has already landed.
 func (h *MkvHandle) predictChunk(start, chunk int64, afterMiss bool) {
+	if piecePressure.active.Load() {
+		return
+	}
 	r, ok := h.reserveChunk(start, chunk, afterMiss)
 	if !ok {
 		return
@@ -135,17 +138,25 @@ func (h *MkvHandle) predictChunk(start, chunk int64, afterMiss bool) {
 		r.release()
 		return
 	}
+	safeGo(func() { r.runPrediction(chunk) })
+}
+
+// Recheck after admission, before recording a cooldown or borrowing a
+// buffer. A later pressure change does not discard an in-flight fill.
+func (r speculativeChunk) runPrediction(chunk int64) {
+	defer r.release()
+	defer func() { <-masterDataSemaphore }()
+	if piecePressure.active.Load() {
+		return
+	}
+	h := r.h
 	h.mu.Lock()
 	copy(h.predictions[1:], h.predictions[:])
-	h.predictions[0] = prediction{start, now.Add(2 * time.Second)}
+	h.predictions[0] = prediction{r.start, time.Now().Add(2 * time.Second)}
 	h.mu.Unlock()
-	safeGo(func() {
-		defer r.release()
-		defer func() { <-masterDataSemaphore }()
-		r.fetch(context.Background(), func() bool {
-			off := atomic.LoadInt64(&h.lastOff)
-			return off >= start-chunk && off < r.limit && !h.shadowsActivePlayer()
-		})
+	r.fetch(context.Background(), func() bool {
+		off := atomic.LoadInt64(&h.lastOff)
+		return off >= r.start-chunk && off < r.limit && !h.shadowsActivePlayer()
 	})
 }
 

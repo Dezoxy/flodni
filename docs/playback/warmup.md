@@ -248,7 +248,10 @@ closed torrent and reports the engine's state for it before the pass).
   confirmed (or that the read pattern shows) still has an open file, the
   warmer stops. A running fill stops at its next check, up to one fetch (8 s)
   later; the file goes back to the front of the queue and nothing is
-  recorded. It resumes after playback was clear on two checks 5 s apart.
+  recorded. The optional
+  [shared piece cache budget](../operations/engine.md#shared-piece-cache-budget)
+  also pauses the queue under memory pressure. It resumes when two checks
+  5 s apart find both playback and pressure clear.
 - **Removal.** Removing the torrent cancels its queued files and stops a
   running fill; a later add of the same hash starts again. A fill that
   outlived the removal has its cache files removed once more.
@@ -475,8 +478,9 @@ it off nothing is listed, queued or counted.
   Both the playing episode and the next must allow automatic warming.
 - **One at a time.** At most one next-episode fill is in flight per playing
   show; a second confirmed play of the show meanwhile counts `in_flight`. The
-  fills run on their own worker, one after another, and a playback does not
-  pause them, which is the point (every other fill pauses for a playback).
+  fills run on their own worker, one after another, even during playback.
+  Under pressure from the shared piece cache budget, this worker waits
+  until its next 5 s poll finds pressure clear.
 - **Never evicts.** Before it queues anything it asks the cache whether the
   windows are warm already (`already_warm`) and whether they fit without
   evicting (`no_room`, then it skips). The fill itself runs under the
