@@ -283,6 +283,59 @@ adds the affected role (`core` or `source`) to the fatal diagnostic.
 An inconclusive inspection leaves the original failure in place. Cleanup
 must succeed even when a case fails.
 
+## Memory pressure
+
+Use the overload setup above with local Core and seeder images built
+from this revision. The test needs cgroup v2 CPU and memory accounting.
+Run one repeat (the default) or add `--repeats 3` for three repeats.
+The second repeat reverses the order shown below.
+
+```bash
+python3 -B tests/e2e/pressure.py flodni:capacity flodni-e2e-seeder:capacity
+```
+
+Each repeat runs five fresh stacks with 16 synthetic readers targeting
+25 Mbps each. Every reader verifies 96 reads of 128 KiB through FUSE.
+The read-ahead budget stays at 64 MiB. Only the test Core varies its Go
+target. The reader runs with `GOMEMLIMIT=off` in every case.
+
+| Files | `pump_on_open` | Core `GOMEMLIMIT` |
+| --- | --- | --- |
+| Shared | Off | `off` |
+| Separate | Off | `off` |
+| Separate | On | `off` |
+| Separate | Off | `1500MiB` |
+| Separate | On | `1500MiB` |
+
+Each JSON Lines `sample` requires the same reader process to hold 16
+synthetic FUSE file descriptors before and after the scrape. Shared
+readers open the same file separately. The observer skips partial opens
+and closes. The Go reader independently verifies that steady reads
+overlap across all 16 viewers.
+
+In each `case`, `active_max` takes each field's maximum independently.
+Use `peak_buffer_sample` for the breakdown from the scrape with the
+largest buffer total. Sampling can miss short peaks. The Core cgroup's
+`cpu_usage_usec` covers the read batch, including the reader, observer
+and command overhead.
+
+Require exit zero and a final `summary` covering all five cases per
+repeat. Wrong bytes, missing samples, OOM events and cleanup failures
+invalidate the run.
+
+Compare the first two cases for the effect of sharing a file. For
+separate files, compare the two Go targets with the pump setting held
+constant. Check CPU use, read latencies and stalls alongside memory.
+A lower target can cause more frequent garbage collection.
+
+`go_memory_limit_bytes` reports the Go runtime's soft target (zero for
+`off` here). `go_memory_used_bytes` reports what Go counts against it.
+Go can exceed the target. Core's container keeps its 3 GiB cgroup limit
+in every case. The cgroup also accounts for the reader, file cache and
+other memory outside Go. The [memory metrics](../../docs/operations/metrics.md)
+overlap. Compare them separately. These short tests change no defaults
+and cannot establish a safe target for sustained playback.
+
 ## Six-hour soak
 
 Run `make e2e-soak` on a host that can stay awake for six hours plus setup,

@@ -2,9 +2,11 @@ package daemon
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"runtime"
+	"runtime/metrics"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -646,10 +648,8 @@ func collectEngineReadsProm(w *promtext.Writer) {
 		promSample(unfilled, lbl("result", "unfilled")))
 }
 
-// collectProcessProm writes the Go runtime and process gauges under the names the
-// standard Go and process collectors use, without importing a client library. The
-// process start time is flodni's own series above. ReadMemStats stops the world for
-// a moment; a scrape every few seconds does not notice.
+// collectProcessProm takes one MemStats snapshot per scrape. The process
+// start time is collected separately above.
 func collectProcessProm(w *promtext.Writer) {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
@@ -657,10 +657,29 @@ func collectProcessProm(w *promtext.Writer) {
 		promSample(int64(runtime.NumGoroutine())))
 	w.Gauge("go_memstats_heap_inuse_bytes", "Bytes in in-use heap spans.", promSample(int64(m.HeapInuse)))
 	w.Gauge("go_memstats_sys_bytes", "Bytes obtained from the system by the Go runtime.", promSample(int64(m.Sys)))
+	limit := []metrics.Sample{{Name: "/gc/gomemlimit:bytes"}}
+	metrics.Read(limit)
+	collectGoMemoryProm(w, &m, limit[0].Value)
 	w.Counter("go_gc_cycles_total", "Completed garbage collection cycles.", promSample(int64(m.NumGC)))
 	if n, ok := openFDs(); ok {
 		w.Gauge("process_open_fds", "Number of open file descriptors.", promSample(int64(n)))
 	}
+}
+
+func collectGoMemoryProm(w *promtext.Writer, m *runtime.MemStats, limit metrics.Value) {
+	// Match the runtime's soft-limit accounting without unsigned underflow.
+	used := m.Sys - min(m.Sys, m.HeapReleased)
+	w.Gauge("go_memory_used_bytes", "Go runtime memory in bytes counted against the soft limit.",
+		promtext.Sample{Value: float64(used)})
+	if limit.Kind() != metrics.KindUint64 {
+		return // An unavailable target must not look unlimited.
+	}
+	target := limit.Uint64()
+	if target == math.MaxInt64 {
+		target = 0
+	}
+	w.Gauge("go_memory_limit_bytes", "Go runtime soft memory limit in bytes, zero when unlimited.",
+		promtext.Sample{Value: float64(target)})
 }
 
 // openFDs counts /proc/self/fd, minus the descriptor the listing itself holds. It

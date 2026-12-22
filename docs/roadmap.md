@@ -25,10 +25,12 @@ Each step is a separate pull request, in order.
    engine accepts the first addition. The retry needs active confirmed
    playback and a waiting foreground read on the same file. The switch
    stays off by default.
-4. **Measure memory pressure.** [DESIGNED] Use concurrent playback tests
-   to establish a soft memory target. Compare peak resident memory with
-   the host or container limit. Include per-torrent caches, retained
-   buffers, in-flight reads and process overhead.
+4. **Measure memory pressure.** [IMPLEMENTED] The manual
+   [pressure test](../tests/e2e/capacity.md#memory-pressure) compares
+   16 synthetic readers sharing a file or reading separate files. It
+   measures the effect of starting the pump on open and trying a
+   1,500 MiB Go memory target on separate files. It records CPU, memory
+   and read timings. The test leaves Core's defaults unchanged.
 5. **Account for memory across torrents.** [DESIGNED] Use the global
    measurements to protect playback when background work competes for
    memory. Check that deferred work resumes as pressure falls.

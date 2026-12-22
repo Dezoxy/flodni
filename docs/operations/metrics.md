@@ -185,6 +185,8 @@ scraper on the same host or Docker network.
 | `go_goroutines` | gauge | none | Goroutines that currently exist. |
 | `go_memstats_heap_inuse_bytes` | gauge | none | Bytes in in-use heap spans. |
 | `go_memstats_sys_bytes` | gauge | none | Bytes the Go runtime obtained from the system. |
+| `go_memory_limit_bytes` | gauge | none | Effective Go soft memory target in bytes. Zero for the unlimited runtime default. Absent if the runtime cannot report the target. |
+| `go_memory_used_bytes` | gauge | none | Bytes the Go runtime counts against its target (`Sys - HeapReleased`). |
 | `go_gc_cycles_total` | counter | none | Completed garbage collection cycles. |
 | `process_open_fds` | gauge | none | Open file descriptors, counted from `/proc/self/fd`. Not exported where there is no `/proc`. |
 
@@ -199,6 +201,15 @@ to be stable; buckets and help text are not.
   `sync.Pool` entries, allocator overhead and other process memory. Use
   `go_memstats_heap_inuse_bytes` for the wider Go heap. Neither measures
   process RSS. A scrape can span a transfer between holders.
+- The Go runtime reads `GOMEMLIMIT` at startup. Core reports the effective
+  target without changing it. Usage can exceed the target. Compare
+  `go_memory_used_bytes` with `go_memory_limit_bytes` only when the target
+  is positive. An explicit `GOMEMLIMIT=0` also reports zero and can cause
+  nearly continuous garbage collection. Unset the variable for the default.
+- Go memory usage, process RSS and cgroup memory overlap. Do not add them.
+  Go usage excludes native allocations. RSS includes resident native pages,
+  and the cgroup can also include file cache and other processes. Compare
+  cgroup usage directly with its hard limit when checking container headroom.
 - Slot and lifecycle waits track contention independently of failures.
   Divide the increase in wait seconds by the increase in completed waits
   for the same resource and outcome to get the mean completed wait.
