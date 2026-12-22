@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -37,6 +38,7 @@ type Config struct {
 	// --- Core Tuning (JSON Mapped) ---
 	MasterConcurrencyLimit int    `json:"master_concurrency_limit"` // Global limit for concurrent HTTP requests to GoStorm
 	ReadAheadBudgetMB      int64  `json:"read_ahead_budget_mb"`     // Global budget for read-ahead in MB
+	PieceCacheBudgetMiB    int64  `json:"piece_cache_budget_mib"`   // Startup-only soft budget across torrent piece caches, 0 off
 	MetadataCacheSizeMB    int64  `json:"metadata_cache_size_mb"`   // Size of metadata LRU cache in MB (V178)
 	FuseBlockSize          int    `json:"fuse_block_size_bytes"`
 	StreamingThresholdKB   int64  `json:"streaming_threshold_kb"`
@@ -592,7 +594,18 @@ func LoadConfig() (Config, error) {
 	if loadErr == nil {
 		loadErr = cfg.validateFuse()
 	}
+	if loadErr == nil {
+		loadErr = cfg.validatePieceCacheBudget()
+	}
 	return cfg, loadErr
+}
+
+func (c *Config) validatePieceCacheBudget() error {
+	const maxMiB = math.MaxInt64 >> 20
+	if c.PieceCacheBudgetMiB < 0 || c.PieceCacheBudgetMiB > maxMiB {
+		return fmt.Errorf("piece_cache_budget_mib must be between 0 and %d", maxMiB)
+	}
+	return nil
 }
 
 // MaxFuseTimeoutSeconds is the largest FUSE attribute, entry or negative timeout.
@@ -780,7 +793,10 @@ func stripJSONComments(data []byte) []byte {
 // refuses.
 func CheckLoadable(data []byte) error {
 	var c Config
-	return json.Unmarshal(stripJSONComments(data), &c)
+	if err := json.Unmarshal(stripJSONComments(data), &c); err != nil {
+		return err
+	}
+	return c.validatePieceCacheBudget()
 }
 
 func (c *Config) applyEnvOverrides() {

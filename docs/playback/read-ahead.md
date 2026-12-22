@@ -62,7 +62,10 @@ file opened last.
   `pump_on_open` off, an ordinary unconfirmed reader without a pump can
   still predict an absent next chunk after a streaming miss in the final
   quarter of a chunk. A cache hit or a partial next chunk skips this
-  prediction. Each handle remembers its last four predictive targets and
+  prediction. Under pressure from the
+  [shared piece cache budget](../operations/engine.md#shared-piece-cache-budget)
+  Core skips predictions but continues pump gap repairs.
+  Each handle remembers its last four predictive targets and
   skips retries of those targets for two seconds. Both paths skip busy
   slots and discard incomplete, invalidated or superseded fills.
   [Synthetic tests](../../internal/daemon/pump_gap_test.go) cover these limits.

@@ -368,6 +368,7 @@ func Run() {
 
 	// Before the engine starts serving streams (Dezoxy fork, see torrstor.BoundedReadahead).
 	torrstor.BoundedReadahead = !gc().PumpOnOpen
+	startPiecePressure(gc().PieceCacheBudgetMiB<<20, backgroundStopChan)
 	configureEngineAuth(auth, gc(), logger)
 	server.SetAllowedHosts(gc().EngineAllowedHosts())
 	// Keep-alive counters (Reliability step 8, phase a): count the engine's idle

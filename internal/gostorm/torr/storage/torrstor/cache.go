@@ -109,6 +109,10 @@ type Cache struct {
 	// Replaces O(N*R) inRanges() scan with O(N) array lookup.
 	pieceInRange []bool
 
+	// Backing capacity attached to pieces, excluding spare buffers. The
+	// shared budget samples this without traversing or locking any pieces.
+	inUseBytes atomic.Int64
+
 	// free holds spare piece buffers for reuse inside this cache only. A cache's piece length
 	// never changes, so a buffer taken from here always fits - and unlike sync.Pool the
 	// collector does not drain it, which is what made the shared pool useless: at 37.9 GC/min
@@ -168,7 +172,7 @@ func (c *Cache) putBuffer(b []byte) {
 	}
 	c.muFree.Lock()
 	defer c.muFree.Unlock()
-	if len(c.free) >= c.freeCap {
+	if c.isClosed.Load() || len(c.free) >= c.freeCap {
 		return
 	}
 	c.free = append(c.free, b)

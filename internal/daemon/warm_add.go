@@ -89,6 +89,7 @@ func addWarmerDeps(x *fileStateIndex, stop <-chan struct{}) warmer.Deps {
 		},
 		CatchupEverPlayed: x.EverPlayed,
 		PlaybackOpen:      playbackOpen,
+		MemoryPressure:    piecePressure.active.Load,
 		Live:              func(hash string) bool { return torrentLive(hash) },
 		WakeStored: func(ctx context.Context, hash string) error {
 			if warmWake == nil {

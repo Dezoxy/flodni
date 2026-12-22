@@ -509,6 +509,9 @@ func collectReaderBudgetProm(w *promtext.Writer) {
 func collectReadAheadProm(w *promtext.Writer) {
 	ra := raCache.MemoryStats()
 	pieces := torrstor.CacheMemory()
+	w.Gauge("flodni_piece_cache_budget_bytes", "Soft budget for piece buffers across open torrents, zero when disabled.", promSample(piecePressure.budget.Load()))
+	w.Gauge("flodni_piece_cache_pressure", "One when sampled piece buffer capacity remains at or above the shared budget after trimming.", promSample(int64(boolToInt(piecePressure.active.Load()))))
+	w.Counter("flodni_piece_cache_trimmed_bytes_total", "Spare piece buffer capacity released by the shared budget since startup.", promSample(piecePressure.trimmed.Load()))
 	w.Gauge("flodni_readahead_cache_bytes", "Payload bytes held in the read-ahead cache.", promSample(ra.PayloadBytes))
 	w.Gauge("flodni_readahead_cache_active_bytes", "Bytes in the read-ahead cache that are not stale.", promSample(ra.ActiveBytes))
 	w.Gauge("flodni_readahead_cache_entries", "Entries in the read-ahead cache.", promSample(int64(ra.Entries)))

@@ -137,6 +137,9 @@ type Deps struct {
 	// PlaybackOpen reports a playback in progress. It may cache; it is polled by every
 	// worker before it takes a job and by each fill every 500 ms.
 	PlaybackOpen func() bool
+	// MemoryPressure defers all background fills, including next episodes.
+	// Nil means no pressure. Like PlaybackOpen it must be cheap to poll.
+	MemoryPressure func() bool
 	// Live reports that the engine holds the torrent in RAM.
 	Live func(hash string) bool
 	// WakeStored wakes a closed torrent from the hash alone and must refuse a hash the
@@ -208,7 +211,7 @@ type Stats struct {
 	ByTrigger     map[string]TriggerStats
 	CacheFailures map[string]int64 // by reason; every reason present
 	QueueFiles    int
-	Paused        bool
+	Paused        bool // playback pause only
 }
 
 type file struct {
@@ -279,10 +282,12 @@ type Warmer struct {
 	queued  int             // files in pending
 	tomb    map[string]bool // removed hashes, until a later Add of the same hash
 	epoch   map[string]uint64
-	paused  bool
+	paused  bool // ordinary queue, for playback or memory pressure
 	closed  bool
 	noRoom  bool            // a catch-up file found no room; the feeder reads and resets it
 	refused map[string]bool // hashes WakeStored refused as not stored, until a later Add
+
+	playbackPaused bool // under mu, the reason reported by Stats
 
 	// recMu is held while an attempt writes its records; Cancel passes through it.
 	recMu sync.Mutex
@@ -341,6 +346,7 @@ func New(d Deps) *Warmer {
 		<-d.Stop
 		w.mu.Lock()
 		w.closed = true
+		close(w.nextCh) // drain accepted callbacks without starting more fills
 		w.cond.Broadcast()
 		w.mu.Unlock()
 		w.cancel()
@@ -495,13 +501,13 @@ func (w *Warmer) FileProtected(key warmup.FileKey) bool {
 // reports false. The caller can supply policy guards captured before it checked cache
 // room, including the playing episode's release.
 func (w *Warmer) AddNext(hash string, f File, done func(), guards ...context.Context) bool {
-	if w == nil || !w.d.Enabled() || f.Size <= 0 || f.Index < 0 {
+	if w == nil || w.nextCh == nil || !w.d.Enabled() || f.Size <= 0 || f.Index < 0 {
 		return false
 	}
 	hash = strings.ToLower(hash)
 	j := &job{hash: hash, noPause: true, guards: append([]context.Context{w.warmContext(hash)}, guards...)}
 	w.mu.Lock()
-	if w.closed || w.tomb[hash] {
+	if w.closed || w.stopRequested() || w.tomb[hash] {
 		w.mu.Unlock()
 		return false
 	}
@@ -518,7 +524,7 @@ func (w *Warmer) AddNext(hash string, f File, done func(), guards ...context.Con
 		f:    &file{idx: f.Index, size: f.Size, trigger: TriggerNext},
 		done: done,
 	}
-	w.mu.Unlock()
+	defer w.mu.Unlock() // serialize the nonblocking send with close
 	w.nextWork.Add(1)
 	select {
 	case w.nextCh <- nj:
@@ -532,36 +538,76 @@ func (w *Warmer) AddNext(hash string, f File, done func(), guards ...context.Con
 
 // nextWorker runs the next-episode fills, one at a time, until the warmer stops.
 func (w *Warmer) nextWorker() {
-	for {
-		select {
-		case <-w.d.Stop:
-			return
-		case nj := <-w.nextCh:
-			w.runNext(nj)
+	for nj := range w.nextCh {
+		w.runNext(nj)
+	}
+}
+
+func (w *Warmer) finishNext(nj nextJob) {
+	defer w.nextWork.Add(-1)
+	if nj.done != nil {
+		nj.done()
+	}
+}
+
+// A long pressure pause must not pin cancelled shows behind the waiting one.
+func (w *Warmer) sweepNext() {
+	var stale []nextJob
+	w.mu.Lock()
+	if w.closed || w.stopRequested() {
+		w.mu.Unlock()
+		return
+	}
+	// The sole consumer rotates the original queue once, preserving order.
+	// Senders and close take mu, so each receive guarantees a free slot.
+	for range len(w.nextCh) {
+		nj := <-w.nextCh
+		if w.cancelledLocked(nj.j) {
+			stale = append(stale, nj)
+		} else {
+			w.nextCh <- nj
 		}
+	}
+	w.mu.Unlock()
+	for _, nj := range stale {
+		if nj.j.policyCancelled() {
+			w.skip(TriggerNext, 1)
+		}
+		w.finishNext(nj)
 	}
 }
 
 func (w *Warmer) runNext(nj nextJob) {
-	defer w.nextWork.Add(-1)
-	if nj.done != nil {
-		defer nj.done()
-	}
-	if w.isClosed() || !w.d.Enabled() {
-		return
-	}
+	defer w.finishNext(nj)
 	nj.j.files = []*file{nj.f}
 	nj.j.all = []warmup.FileKey{{Hash: nj.j.hash, FileIdx: nj.f.idx}}
-	if w.cancelled(nj.j) {
-		w.abandon(nj.j)
-		return
-	}
-	w.setProtected(nj.j, 1)
-	defer w.setProtected(nj.j, -1)
-	// A fill that stops (shutdown, removal, switch off) is dropped, not requeued: the
-	// next confirmed play asks again.
-	if w.attemptSafe(nj.j, nj.f) == actCancelled {
-		w.abandon(nj.j)
+	for {
+		if w.isClosed() || !w.d.Enabled() {
+			return
+		}
+		if w.cancelled(nj.j) {
+			w.abandon(nj.j)
+			return
+		}
+		if !w.memoryPressure() {
+			w.setProtected(nj.j, 1)
+			act := w.attemptSafe(nj.j, nj.f)
+			w.setProtected(nj.j, -1)
+			if act == actCancelled {
+				w.abandon(nj.j)
+			}
+			if act != actRequeue {
+				return
+			}
+		}
+		// Keep the same file and guards on this worker. The ordinary
+		// queue would prevent it from resuming during playback.
+		select {
+		case <-w.d.Stop:
+			return
+		case <-time.After(w.d.ResumePoll):
+			w.sweepNext()
+		}
 	}
 }
 
@@ -715,7 +761,7 @@ func (w *Warmer) Stats() Stats {
 	}
 	w.smu.Unlock()
 	w.mu.Lock()
-	st.QueueFiles, st.Paused = w.queued, w.paused
+	st.QueueFiles, st.Paused = w.queued, w.playbackPaused
 	w.mu.Unlock()
 	return st
 }
@@ -739,7 +785,7 @@ func (w *Warmer) Idle() bool {
 	idle := w.queued == 0 && len(w.running) == 0 && !w.paused
 	w.mu.Unlock()
 	// paused is set only when a worker polls, and none does with an empty queue.
-	return idle && !w.d.PlaybackOpen()
+	return idle && !w.d.PlaybackOpen() && !w.memoryPressure()
 }
 
 // Filling reports actual warmup work, even as a playback pause is taking
@@ -795,18 +841,43 @@ func (w *Warmer) cancelled(j *job) bool {
 	return w.cancelledLocked(j)
 }
 
+// Stop may have closed before the shutdown goroutine has taken mu.
+func (w *Warmer) stopRequested() bool {
+	select {
+	case <-w.d.Stop:
+		return true
+	default:
+		return false
+	}
+}
+
 func (w *Warmer) isClosed() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.closed
+	return w.closed || w.stopRequested()
+}
+
+func (w *Warmer) memoryPressure() bool {
+	return w.d.MemoryPressure != nil && w.d.MemoryPressure()
+}
+
+// Recheck after preflight and wake. Only ordinary work uses the shared pause.
+func (w *Warmer) deferForMemory(j *job) bool {
+	if !w.memoryPressure() {
+		return false
+	}
+	if !j.noPause {
+		w.pause(false)
+	}
+	return true
 }
 
 // pause starts a pause if none is on; the resume loop ends it.
-func (w *Warmer) pause() {
+func (w *Warmer) pause(playback bool) {
 	w.mu.Lock()
 	start := !w.paused && !w.closed
 	if start {
-		w.paused = true
+		w.paused, w.playbackPaused = true, playback
 	}
 	w.mu.Unlock()
 	if start {
@@ -814,8 +885,7 @@ func (w *Warmer) pause() {
 	}
 }
 
-// resumeLoop ends the pause once playback was clear on two polls in a row, ResumePoll
-// apart: a media server pausing and resuming must not bounce the fill.
+// Both playback and pressure must be clear on two polls a ResumePoll apart.
 func (w *Warmer) resumeLoop() {
 	clearPolls := 0
 	for clearPolls < 2 {
@@ -824,19 +894,22 @@ func (w *Warmer) resumeLoop() {
 			return
 		case <-time.After(w.d.ResumePoll):
 		}
-		if w.d.PlaybackOpen() {
+		if playback := w.d.PlaybackOpen(); playback || w.memoryPressure() {
+			w.mu.Lock()
+			w.playbackPaused = playback
+			w.mu.Unlock()
 			clearPolls = 0
 		} else {
 			clearPolls++
 		}
 	}
 	w.mu.Lock()
-	w.paused = false
+	w.paused, w.playbackPaused = false, false
 	w.cond.Broadcast()
 	w.mu.Unlock()
 }
 
-// pausedNow reports a pause, starting one when playback just opened.
+// pausedNow reports a pause, starting one for playback or pressure.
 func (w *Warmer) pausedNow() bool {
 	w.mu.Lock()
 	p := w.paused
@@ -844,8 +917,8 @@ func (w *Warmer) pausedNow() bool {
 	if p {
 		return true
 	}
-	if w.d.PlaybackOpen() {
-		w.pause()
+	if playback := w.d.PlaybackOpen(); playback || w.memoryPressure() {
+		w.pause(playback)
 		return true
 	}
 	return false
@@ -909,8 +982,7 @@ func (w *Warmer) next() *job {
 		if closed {
 			return nil
 		}
-		if w.d.PlaybackOpen() {
-			w.pause()
+		if w.pausedNow() {
 			continue
 		}
 		w.mu.Lock()
@@ -1050,6 +1122,9 @@ func (w *Warmer) requeue(j *job) {
 	var front []*file
 	for _, f := range j.files {
 		if q := queued[f.idx]; q != nil {
+			if f.delivered.After(q.delivered) {
+				q.delivered = f.delivered
+			}
 			if f.trigger == Trigger {
 				q.trigger = Trigger // an add file is never handed down to catch-up
 				if q.path == "" {
@@ -1154,10 +1229,7 @@ func (w *Warmer) stopFill(j *job) bool {
 	if w.isClosed() || w.cancelled(j) || !w.d.Enabled() {
 		return true
 	}
-	if j.noPause {
-		return false
-	}
-	return w.pausedNow()
+	return !j.noPause && w.pausedNow()
 }
 
 // wake gives the engine the worker's shutdown context and the job's policy
@@ -1326,6 +1398,9 @@ func (w *Warmer) attempt(j *job, f *file) action {
 		if w.cancelled(j) {
 			return actCancelled
 		}
+		if w.deferForMemory(j) {
+			return actRequeue
+		}
 		if err := w.wake(j); err != nil {
 			if w.isClosed() {
 				return actClosed
@@ -1355,10 +1430,14 @@ func (w *Warmer) attempt(j *job, f *file) action {
 
 	attemptAt := w.d.Now()
 	res, err := pre, preErr
+	nextPressureStop := false
 	policy := warmup.EvictNone
 	if !settled {
 		if w.cancelled(j) {
 			return actCancelled
+		}
+		if w.deferForMemory(j) {
+			return actRequeue
 		}
 		policy = w.policyFor(f.trigger)
 		trigger := f.trigger
@@ -1367,7 +1446,18 @@ func (w *Warmer) attempt(j *job, f *file) action {
 		}
 		res, err = w.d.Fill(warmup.FillRequest{
 			Key: key, FileSize: f.size, Policy: policy, Trigger: trigger,
-			Protect: w.protectFor(f.trigger, policy), Stop: func() bool { return w.stopFill(j) },
+			Protect: w.protectFor(f.trigger, policy),
+			Stop: func() bool {
+				if w.stopFill(j) {
+					return true
+				}
+				// Remember why this next fill stopped. Pressure may
+				// already be clear by the time the fill returns.
+				if j.noPause && w.memoryPressure() {
+					nextPressureStop = true
+				}
+				return nextPressureStop
+			},
 		})
 	}
 	w.smu.Lock()
@@ -1395,7 +1485,7 @@ func (w *Warmer) attempt(j *job, f *file) action {
 			return actClosed
 		case w.cancelled(j):
 			return actCancelled
-		case !w.d.Enabled():
+		case !w.d.Enabled(), j.noPause && !nextPressureStop:
 			return actSkipRest
 		}
 		return actRequeue

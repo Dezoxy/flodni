@@ -1,6 +1,7 @@
 {
   "master_concurrency_limit": 25,
   "read_ahead_budget_mb": 256,
+  "piece_cache_budget_mib": 0,
   "metadata_cache_size_mb": 50,
   "fuse_block_size_bytes": 1048576,
   "streaming_threshold_kb": 128,

@@ -307,6 +307,23 @@ target. The reader runs with `GOMEMLIMIT=off` in every case.
 | Separate | Off | `1500MiB` |
 | Separate | On | `1500MiB` |
 
+Add `--piece-budget` to test a fixed 128 MiB soft budget for piece
+buffers across torrents. Only the synthetic Core receives
+`piece_cache_budget_mib` at startup. Omit the flag for the original
+profiles and output.
+
+```bash
+python3 -B tests/e2e/pressure.py flodni:capacity flodni-e2e-seeder:capacity --piece-budget
+```
+
+With the flag, each scrape must report `flodni_piece_cache_budget_bytes`
+equal to 134217728. The shared case must keep `flodni_piece_cache_pressure`
+at zero in all scrapes. Each separate case must reach one in at least
+one active sample. The `flodni_piece_cache_trimmed_bytes_total` counter
+can stay at zero when there is no spare capacity to release. Check
+`active_max` for these series and `piece_cache_budget_mib` in the summary.
+A missing series or unmet condition invalidates the run.
+
 Each JSON Lines `sample` requires the same reader process to hold 16
 synthetic FUSE file descriptors before and after the scrape. Shared
 readers open the same file separately. The observer skips partial opens

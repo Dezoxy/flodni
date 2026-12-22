@@ -35,7 +35,9 @@ func (p *MemPiece) WriteAt(b []byte, off int64) (n int, err error) {
 		if p.buffer == nil {
 			p.buffer = make([]byte, p.piece.cache.pieceLength, p.piece.cache.pieceLength)
 		}
-		p.piece.bufferCap.Store(int64(cap(p.buffer)))
+		size := int64(cap(p.buffer))
+		p.piece.bufferCap.Store(size)
+		p.piece.cache.inUseBytes.Add(size)
 	}
 	n = copy(p.buffer[off:], b[:])
 	p.writes++
@@ -101,7 +103,7 @@ func (p *MemPiece) Release() {
 
 func (p *MemPiece) releaseLocked() {
 	if p.buffer != nil {
-		p.piece.bufferCap.Store(0)
+		p.piece.cache.inUseBytes.Add(-p.piece.bufferCap.Swap(0))
 		p.piece.cache.putBuffer(p.buffer)
 		p.buffer = nil
 	}
@@ -114,8 +116,10 @@ func (p *MemPiece) releaseLocked() {
 func (p *MemPiece) drop() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.buffer = nil
-	p.piece.bufferCap.Store(0)
+	if p.buffer != nil {
+		p.piece.cache.inUseBytes.Add(-p.piece.bufferCap.Swap(0))
+		p.buffer = nil
+	}
 	atomic.StoreInt64(&p.piece.Size, 0)
 	p.piece.Complete.Store(false)
 }

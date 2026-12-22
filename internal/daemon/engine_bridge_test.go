@@ -654,6 +654,11 @@ func TestReadInnerPrefetchesAfterAFetchWhenThePumpIsAbsent(t *testing.T) {
 }
 
 func TestNewHandleReadingPastTheHeadWarmsTheLandingChunk(t *testing.T) {
+	checkResumeLanding(t)
+}
+
+func checkResumeLanding(t *testing.T) {
+	t.Helper()
 	fe := useEngineReadPath(t)
 	const path = "/test/warm-landing.mkv"
 	h := engineHandle(path, 100*mb) // lastOff -1: a new handle resuming deep in the file
@@ -673,6 +678,11 @@ func TestNewHandleReadingPastTheHeadWarmsTheLandingChunk(t *testing.T) {
 }
 
 func TestSeekInterruptsThePumpReaderAndWarmsTheTarget(t *testing.T) {
+	checkSeekLanding(t)
+}
+
+func checkSeekLanding(t *testing.T) {
+	t.Helper()
 	cases := []struct {
 		name        string
 		pendingFlag bool
@@ -696,7 +706,9 @@ func TestSeekInterruptsThePumpReaderAndWarmsTheTarget(t *testing.T) {
 			t.Cleanup(func() { app.activePumps.Delete(path) })
 			off := int64(10*mb + 64*mb + mb) // one MiB past the budget
 
-			readBytes(t, h, 256*1024, off)
+			if got := readBytes(t, h, 256*1024, off); !bytes.Equal(got, wantPattern(256*1024, off)) {
+				t.Error("wrong bytes after seek")
+			}
 			if got := rd.interrupts.Load(); got != c.wantInts {
 				t.Errorf("Interrupt calls = %d, want %d", got, c.wantInts)
 			}

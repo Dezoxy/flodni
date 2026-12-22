@@ -27,6 +27,7 @@ class Pressure(unittest.TestCase):
         self.observed = threading.Event()
         self.change = None
         self.reader = None
+        self.piece_budget = False
 
     def snapshot(self, stage):
         active = stage == "pressure active"
@@ -50,6 +51,11 @@ anon 70
 file 20
 usage_usec {cpu}
 """
+        if self.piece_budget:
+            text += f"""flodni_piece_cache_budget_bytes {128 << 20}
+flodni_piece_cache_pressure {int(active and self.layout == "separate")}
+flodni_piece_cache_trimmed_bytes_total 0
+"""
         if self.change and self.change[0] == stage:
             text = text.replace(*self.change[1:])
         return text
@@ -68,7 +74,10 @@ usage_usec {cpu}
         if stage == "config":
             config = json.loads(Path(args[1]).read_text())
             self.profiles.append((self.layout, config["pump_on_open"], self.limit))
-            self.assertEqual(config, dict(cap.CONFIG, pump_on_open=config["pump_on_open"]))
+            expected = dict(cap.CONFIG, pump_on_open=config["pump_on_open"])
+            if self.piece_budget:
+                expected["piece_cache_budget_mib"] = 128
+            self.assertEqual(config, expected)
             return ""
         if stage.startswith("pressure "):
             if stage == "pressure active":
@@ -85,6 +94,7 @@ usage_usec {cpu}
         return self.runner.fake(stage, *args, **kwargs)
 
     def invoke(self, args=CLI, status=1):
+        self.piece_budget = "--piece-budget" in args
         output = io.StringIO()
         with (
             patch.object(cap, "docker", self.docker),
@@ -116,8 +126,18 @@ usage_usec {cpu}
 
     def test_isolated_profiles_and_simultaneous_measurements(self):
         original = cap.CONFIG.copy()
+        # A newer Core can expose disabled metrics even without the flag.
+        self.change = (
+            "pressure active",
+            "flodni_playing_pumps 0",
+            (
+                "flodni_playing_pumps 0\nflodni_piece_cache_budget_bytes 0\n"
+                "flodni_piece_cache_pressure 0\nflodni_piece_cache_trimmed_bytes_total 0"
+            ),
+        )
         events = self.invoke(status=0)
         self.assertEqual(cap.CONFIG, original)
+        self.assertNotIn("piece_cache_", json.dumps(events))
         self.assertEqual(
             self.profiles,
             [
@@ -171,6 +191,63 @@ usage_usec {cpu}
                 self.assertIn("go_memory_limit_bytes", args[-1])
                 self.assertIn("go_memory_used_bytes", args[-1])
                 self.assertIn("cpu.stat", args[-1])
+
+    def test_piece_budget_evidence_per_profile_and_repeat(self):
+        original = cap.CONFIG.copy()
+        events = self.invoke(CLI + ["--piece-budget", "--repeats", "3"], status=0)
+        self.assertEqual(cap.CONFIG, original)
+        self.assertNotIn("piece_cache_budget_mib", original)
+        self.assertEqual(events[-1]["cases"], 15)
+        for event in events:
+            self.assertEqual(event["piece_cache_budget_mib"], 128)
+            if event["event"] == "summary":
+                continue
+            data = event.get("active_max", event)
+            self.assertEqual(data["flodni_piece_cache_budget_bytes"], 128 << 20)
+            self.assertEqual(data["flodni_piece_cache_pressure"], int(event["layout"] == "separate"))
+            self.assertEqual(data["flodni_piece_cache_trimmed_bytes_total"], 0)
+
+    def test_piece_budget_allows_increasing_trimmed_bytes(self):
+        self.change = (
+            "pressure after",
+            "flodni_piece_cache_trimmed_bytes_total 0",
+            "flodni_piece_cache_trimmed_bytes_total 5",
+        )
+        self.invoke(CLI + ["--piece-budget"], status=0)
+        for stage, args in self.requests:
+            if stage.startswith("pressure "):
+                for name in ("budget_bytes", "pressure", "trimmed_bytes_total"):
+                    self.assertIn("piece_cache_" + name, args[-1])
+
+    def test_piece_budget_requires_complete_and_consistent_measurements(self):
+        for stage, old, new in (
+            ("before", f"flodni_piece_cache_budget_bytes {128 << 20}", "flodni_piece_cache_budget_bytes 0"),
+            ("active", "flodni_piece_cache_pressure 0", ""),
+            (
+                "active",
+                "flodni_piece_cache_pressure 0",
+                'flodni_piece_cache_pressure 0\nflodni_piece_cache_pressure{label="private-fixture"} 1',
+            ),
+            ("active", "flodni_piece_cache_pressure 0", "flodni_piece_cache_pressure 1"),
+            ("active", "flodni_piece_cache_pressure 1", "flodni_piece_cache_pressure 0"),
+            ("active", "flodni_piece_cache_pressure 1", "flodni_piece_cache_pressure 2"),
+            (
+                "active",
+                "flodni_piece_cache_trimmed_bytes_total 0",
+                "flodni_piece_cache_trimmed_bytes_total 8",
+            ),
+            ("after", "flodni_piece_cache_trimmed_bytes_total 0", ""),
+        ):
+            with self.subTest(stage=stage, old=old, new=new):
+                self.setUp()
+                self.change = ("pressure " + stage, old, new)
+                row = self.invoke(CLI + ["--repeats", "1", "--piece-budget"])[-1]
+                self.assertEqual(row["layout"], "separate" if old.endswith(" 1") else "shared")
+
+    def test_piece_budget_only_accepts_a_flag(self):
+        for args in (["--piece-budget", "128"], ["--piece-budget"] * 2, ["--repeats", "--piece-budget", "1"]):
+            self.invoke(CLI + args, status=2)
+            self.assertFalse(self.requests)
 
     def test_repeat_order_and_arguments(self):
         rows = self.invoke(CLI + ["--repeats", "3"], status=0)

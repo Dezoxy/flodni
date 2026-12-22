@@ -12,6 +12,10 @@ else:
     import capacity as cap
 
 
+BUDGET = "flodni_piece_cache_budget_bytes"
+PRESSURE = "flodni_piece_cache_pressure"
+TRIMMED = "flodni_piece_cache_trimmed_bytes_total"
+
 # Layout, pump on open, Go soft limit in MiB (0 = unlimited).
 PROFILES = (
     ("shared", False, 0),
@@ -59,12 +63,20 @@ reader_fds after
 )
 
 
-def snapshot(core, phase, limit):
+def snapshot(core, phase, limit, piece_layout=None):
     text = cap.docker(
         "pressure " + phase, "exec", core, "timeout", "-k", "1", "4", "bash", "-ec", SNAPSHOT, timeout=6
     )
     data = cap.memory(text, holders=True)
     stats = cap.matrix_stats(text)
+    if piece_layout:
+        keys = (BUDGET, PRESSURE, TRIMMED)
+        cap.require(sum(line.startswith(keys) for line in text.splitlines()) == len(keys), "piece metrics")
+        data.update({key: cap.gauge(text, key) for key in keys})
+        cap.require(data[BUDGET] == cap.PIECE_BUDGET_MIB << 20, "piece budget")
+        cap.require(data[PRESSURE] in (0, 1) and data[TRIMMED] < 1 << 63, "piece metrics")
+        if piece_layout == "shared":
+            cap.require(data[PRESSURE] == 0, "unexpected pressure")
     # Payload is already backed by the readahead holder. Preserve both
     # numbers and never sum them or add them to the Go or RSS gauges.
     data["readahead_payload_bytes"] = stats.pop("readahead_bytes")
@@ -104,14 +116,14 @@ def snapshot(core, phase, limit):
     return cap.gauge(text, "start_ticks"), active, data
 
 
-def observe(core, limit, pid_start, started, stop, samples, errors):
+def observe(core, limit, pid_start, started, stop, samples, errors, piece_layout):
     # The reader has its own hard timeout. Bound both individual scrapes
     # and the observer lifetime if the surrounding Docker commands stall.
     try:
         while not stop.is_set():
             before = time.monotonic()
             cap.require(before - started < 180, "observer timeout")
-            current, active, data = snapshot(core, "active", limit)
+            current, active, data = snapshot(core, "active", limit, piece_layout)
             after = time.monotonic()
             cap.require(current == pid_start, "Core restarted")
             if active and data["sessions"]:
@@ -124,13 +136,16 @@ def observe(core, limit, pid_start, started, stop, samples, errors):
 
 def measure(core, source, env, matrix, row):
     limit = row["gomemlimit_mib"]
+    piece_layout = row["layout"] if "piece_cache_budget_mib" in row else None
     row["stage"] = "before"
-    pid_start, _, before = snapshot(core, "before", limit)
+    pid_start, _, before = snapshot(core, "before", limit, piece_layout)
     samples, errors = [], []
     stop = threading.Event()
     started = time.monotonic()
     observer = threading.Thread(
-        target=observe, daemon=True, args=(core, limit, pid_start, started, stop, samples, errors)
+        target=observe,
+        daemon=True,
+        args=(core, limit, pid_start, started, stop, samples, errors, piece_layout),
     )
     row["stage"] = "read"
     observer.start()
@@ -145,7 +160,7 @@ def measure(core, source, env, matrix, row):
             row["peak_buffer_sample"] = max(samples, key=lambda s: s["buffer_bytes"])
             row["active_max"] = {key: max(s[key] for s in samples) for key in samples[0]}
     row["stage"] = "after"
-    current, _, after = snapshot(core, "after", limit)
+    current, _, after = snapshot(core, "after", limit, piece_layout)
     cap.require(current == pid_start, "Core restarted")
     cap.require(after["cpu_usec"] > before["cpu_usec"], "CPU counter")
     row.update(
@@ -168,9 +183,14 @@ def measure(core, source, env, matrix, row):
     row["stage"] = "proof"
     viewers = result["viewers"]
     cap.require(all(v["first_ms"] > 0 and v["max_gap_ms"] > 0 for v in viewers), "viewer timings")
+    counters = ["cpu_usec", "demand_retries", "cgroup_peak_bytes"]
+    if piece_layout:
+        counters.append(TRIMMED)
+        if piece_layout == "separate":
+            cap.require(row["active_max"][PRESSURE] == 1, "missing pressure")
     for first, last in zip([before, *samples], [*samples, after]):
         cap.require(
-            all(first[k] <= last[k] for k in ("cpu_usec", "demand_retries", "cgroup_peak_bytes")),
+            all(first[k] <= last[k] for k in counters),
             "counter regression",
         )
     row.update(
@@ -185,8 +205,13 @@ def measure(core, source, env, matrix, row):
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     if args == ["--help"]:
-        print("usage: pressure.py CORE SEEDER [--repeats 1|3]")
+        print("usage: pressure.py CORE SEEDER [--repeats 1|3] [--piece-budget]")
         return 0
+    budget = {}
+    if args[2:3] == ["--piece-budget"] or args[4:] == ["--piece-budget"]:
+        budget = {"piece_cache_budget_mib": cap.PIECE_BUDGET_MIB}
+        args = args.copy()
+        args.pop(args.index("--piece-budget", 2))
     if (
         len(args) not in (2, 4)
         or any(not ref or ref.startswith("-") for ref in args[:2])
@@ -209,6 +234,7 @@ def main(argv=None):
                     "viewer_count": 16,
                     "mbps": 25,
                     "budget_mib": 64,
+                    **budget,
                 }
                 matrix = cap.OVERLOAD["16-25-" + layout]
                 row = dict(profile, stage="stack")
@@ -219,13 +245,14 @@ def main(argv=None):
                     matrix,
                     pump_on_open=pump,
                     gomemlimit="1500MiB" if limit else "off",
+                    **budget,
                 ) as resources:
                     samples = measure(*resources, matrix, row)
                 del row["stage"]
                 for sample in samples:
                     cap.emit("sample", **profile, **sample)
                 cap.emit("case", **row)
-        cap.emit("summary", repeats=repeats, cases=len(PROFILES) * repeats)
+        cap.emit("summary", repeats=repeats, cases=len(PROFILES) * repeats, **budget)
     except (cap.Failure, OSError, ValueError, RuntimeError, OverflowError, KeyboardInterrupt) as exc:
         if isinstance(exc, cap.CleanupFailure):
             row["stage"] = "cleanup"
@@ -241,6 +268,10 @@ def main(argv=None):
                 row["reason"] = match[1].replace(" ", "_")
             elif reason in (
                 "effective limit",
+                "piece budget",
+                "piece metrics",
+                "unexpected pressure",
+                "missing pressure",
                 "read insufficient matrix overlap",
                 "Core restarted",
                 "read timed out",

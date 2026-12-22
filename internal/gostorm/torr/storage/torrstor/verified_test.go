@@ -97,6 +97,14 @@ func TestReadVerifiedContextRechecksTheCopiedBytes(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := data[firstFileSize+1:]
+			if name == "matches both pieces" {
+				// Pressure must leave the active reader's verified pieces in RAM.
+				SamplePieceBudget(1)
+				resident := make([]byte, len(want))
+				if !cache.ReadVerifiedResident(live, firstFileSize+1, resident) || !bytes.Equal(resident, want) {
+					t.Fatal("budget sampling changed verified bytes across the piece boundary")
+				}
+			}
 			reader.Reader = capturedPieceRead{Reader: reader.Reader, read: func(p []byte) (int, error) {
 				n := copy(p, want)
 				switch name {

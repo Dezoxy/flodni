@@ -23,6 +23,7 @@ HOLDERS = {
     "readahead_copy", "demand", "pump", "prefetch", "warmup_write",
 }
 MIXED = ("mixed-baseline", "mixed-slow", "mixed-cut")
+PIECE_BUDGET_MIB = 128
 
 
 def workloads(counts):
@@ -53,7 +54,7 @@ done
 echo "readers $readers"
 exec 3<>/dev/tcp/127.0.0.1/9080
 printf 'GET /metrics/prometheus HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
-grep -E '^(process_open_fds|go_goroutines|go_memstats_heap_inuse_bytes|go_memory_limit_bytes|go_memory_used_bytes|flodni_(sessions_open|playing_pumps|cache_buffer_bytes|readahead_cache_bytes|readahead_evictions_total|readahead_discarded_fills_total|fetch_dedup_total|demand_fetch_attempts_total|demand_fetches_in_flight|engine_waiters|engine_waits_total|engine_wait_seconds_total|engine_peer_redials_total))(\{| )' <&3
+grep -E '^(process_open_fds|go_goroutines|go_memstats_heap_inuse_bytes|go_memory_limit_bytes|go_memory_used_bytes|flodni_(sessions_open|playing_pumps|piece_cache_budget_bytes|piece_cache_pressure|piece_cache_trimmed_bytes_total|cache_buffer_bytes|readahead_cache_bytes|readahead_evictions_total|readahead_discarded_fills_total|fetch_dedup_total|demand_fetch_attempts_total|demand_fetches_in_flight|engine_waiters|engine_waits_total|engine_wait_seconds_total|engine_peer_redials_total))(\{| )' <&3
 """
 
 
@@ -383,7 +384,7 @@ def overload_oom_roles(created):
 
 @contextmanager
 def stack(core_image, source_image, case, matrix=None, *, redial=False, soak=False,
-          pump_on_open=None, gomemlimit=None):
+          pump_on_open=None, gomemlimit=None, piece_cache_budget_mib=None):
     core_env = ()
     if gomemlimit is not None:
         require(gomemlimit in ("off", "1500MiB"), "Core memory limit")
@@ -419,6 +420,9 @@ def stack(core_image, source_image, case, matrix=None, *, redial=False, soak=Fal
             settings = CONFIG.copy()
             if pump_on_open is not None:
                 settings["pump_on_open"] = pump_on_open
+            if piece_cache_budget_mib is not None:
+                require(piece_cache_budget_mib == PIECE_BUDGET_MIB, "piece budget")
+                settings["piece_cache_budget_mib"] = piece_cache_budget_mib
             if case in MIXED and redial:
                 settings["redial_dropped_peer"] = True
             config.write_text(json.dumps(settings), encoding="utf-8")
