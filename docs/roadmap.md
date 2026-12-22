@@ -39,13 +39,15 @@ Each step is a separate pull request, in order.
 6. **Verify persistent SSD data efficiently.** [IMPLEMENTED] The internal
    [index cache checks](playback/warmup.md#index-cache-block-checks) can
    record verified writes and validate individual blocks after restart.
-   The daemon still uses its existing read path. The
-   [repair experiment](../tests/e2e/repair.md) reproduced a same-size
-   change reaching a reader.
-7. **Repair affected cache data.** [DESIGNED] Add a user switch for strict
-   playback checks and targeted recovery. Measure startup and I/O costs and
-   test restarts and upgrades, including a restart with the source offline.
-   Refusing damaged data may prevent an offline start.
+   The [original experiment](../tests/e2e/repair.md) reproduced a same-size
+   change reaching a reader with checks off.
+7. **Repair affected cache data.** [IMPLEMENTED] `verify_cache_blocks`
+   opts mounted torrent reads into strict checks and targeted repair.
+   Missing proofs or damaged data can prevent an offline start. The
+   [restart test](../tests/e2e/repair.md#strict-upgrade-and-downgrade)
+   covers an image upgrade, recovery and downgrade. The
+   [startup comparison](../tests/e2e/startup.md) can time cached headers
+   with the setting off and on.
 
 ## Engine reliability and capacity qualification
 

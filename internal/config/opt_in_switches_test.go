@@ -57,7 +57,7 @@ func TestConfigExampleCarriesTheOptInSwitchesOff(t *testing.T) {
 	for _, key := range []string{
 		"unconfirmed_readahead_clamp", "attribute_fills_to_reader", "redial_dropped_peer",
 		"engine_refill_v2", "engine_cold_boost", "tracker_tls_insecure", "scrape_on_failure",
-		"dynamic_cache_quota", "torrent_import_readiness",
+		"dynamic_cache_quota", "torrent_import_readiness", "verify_cache_blocks",
 		"hide_embedded_subtitles", "persist_subtitle_plans", "prepare_subtitle_plans_on_add", "subtitle_plan_maintenance", "pause_plex_subtitle_migration", "warm_catchup_evict_never_played",
 	} {
 		if !strings.Contains(string(raw), `"`+key+`": false`) {

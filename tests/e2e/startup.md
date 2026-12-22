@@ -16,13 +16,25 @@ git archive HEAD | docker build -f docker/Dockerfile -t flodni:candidate -
 git archive HEAD | docker build -f docker/Dockerfile --target e2e-seeder -t flodni-e2e-seeder:startup -
 ```
 
-The runner requires three distinct local image IDs and pulls no images.
+By default the runner requires three distinct local image IDs. It pulls
+no images.
 Save the compared revisions alongside the results. The output omits image
 IDs. Run one smoke pair or use `--pairs 10` (the default) for the full run.
 
 ```bash
 python3 -B tests/e2e/startup.py flodni:base flodni:candidate flodni-e2e-seeder:startup --pairs 1
 python3 -B tests/e2e/startup.py flodni:base flodni:candidate flodni-e2e-seeder:startup
+```
+
+For an off/on comparison of `verify_cache_blocks`, repeat the same Core
+reference and put `--verify-candidate` last. Only the candidate's cached
+header case enables it. The movie and TV cases remain unchanged. The
+candidate must produce a head proof before measurement. The final summary
+includes `verify_candidate: true`. For damage, repair and an actual older
+image, use the [strict restart test](repair.md#strict-upgrade-and-downgrade).
+
+```bash
+python3 -B tests/e2e/startup.py flodni:candidate flodni:candidate flodni-e2e-seeder:startup --pairs 1 --verify-candidate
 ```
 
 ## What is timed

@@ -169,6 +169,8 @@ type Config struct {
 	// with no boundary chunk past it. Empty keeps upstream's behaviour: warmup only
 	// with UseDisk, under TorrentsSavePath, at a fixed 64 MB head.
 	WarmupDir string `json:"warmup_dir"`
+	// VerifyCacheBlocks requires an index cache. File-only, read at startup.
+	VerifyCacheBlocks bool `json:"verify_cache_blocks"`
 	// WarmupHeadSizeMB and WarmupTailSizeMB size the per-file windows. Used only with
 	// WarmupDir; upstream keeps 64 MB and 16 MB.
 	WarmupHeadSizeMB int64 `json:"warmup_head_size_mb"`
@@ -548,7 +550,8 @@ func LoadConfig() (Config, error) {
 		// settings, including auth, keep their normal decoding and validation.
 		fileCfg := struct {
 			*Config
-			UsenetCacheQuota json.RawMessage `json:"usenet_cache_quota_mib"`
+			UsenetCacheQuota  json.RawMessage    `json:"usenet_cache_quota_mib"`
+			VerifyCacheBlocks VerifyBlocksOption `json:"verify_cache_blocks"`
 		}{Config: &cfg}
 		if err := json.Unmarshal(cleanData, &fileCfg); err != nil {
 			ParseFailed.Store(true)
@@ -561,6 +564,7 @@ func LoadConfig() (Config, error) {
 		} else {
 			ParseFailed.Store(false)
 			cfg.unknownKeys = unknown
+			cfg.VerifyCacheBlocks = fileCfg.VerifyCacheBlocks.Value
 			if v := fileCfg.UsenetCacheQuota; len(v) != 0 && json.Unmarshal(v, &cfg.UsenetCacheQuotaMiB) != nil {
 				cfg.UsenetCacheQuotaMiB = -1
 			}
@@ -597,7 +601,43 @@ func LoadConfig() (Config, error) {
 	if loadErr == nil {
 		loadErr = cfg.validatePieceCacheBudget()
 	}
+	if loadErr == nil {
+		loadErr = cfg.validateCacheVerification()
+	}
 	return cfg, loadErr
+}
+
+// VerifyBlocksOption distinguishes omission from an explicit false on saves.
+// JSON null would silently leave a plain bool at its default.
+type VerifyBlocksOption struct {
+	Set, Value bool
+}
+
+func (v *VerifyBlocksOption) UnmarshalJSON(data []byte) error {
+	if v.Set || (string(data) != "true" && string(data) != "false") {
+		return errors.New("verify_cache_blocks must be a single boolean")
+	}
+	v.Set, v.Value = true, string(data) == "true"
+	return nil
+}
+
+func (c *Config) validateCacheVerification() error {
+	if !c.VerifyCacheBlocks {
+		return nil
+	}
+	if strings.TrimSpace(c.WarmupDir) == "" || strings.ContainsRune(c.WarmupDir, 0) || filepath.Clean(c.WarmupDir) == "/" {
+		return errors.New("verify_cache_blocks requires an index directory in warmup_dir")
+	}
+	// Match warmup.MaxCheckWindowBytes without importing the engine. Zero
+	// keeps the warmup package's default window size.
+	const maxMiB = 4096
+	if c.WarmupHeadSizeMB < 0 || c.WarmupHeadSizeMB > maxMiB {
+		return fmt.Errorf("verify_cache_blocks requires warmup_head_size_mb between 0 and %d", maxMiB)
+	}
+	if c.WarmupTailSizeMB < 0 || c.WarmupTailSizeMB > maxMiB {
+		return fmt.Errorf("verify_cache_blocks requires warmup_tail_size_mb between 0 and %d", maxMiB)
+	}
+	return nil
 }
 
 func (c *Config) validatePieceCacheBudget() error {
@@ -792,11 +832,18 @@ func stripJSONComments(data []byte) []byte {
 // bytes it is about to write, so a save can never produce a file the next start
 // refuses.
 func CheckLoadable(data []byte) error {
-	var c Config
+	var c struct {
+		Config
+		VerifyCacheBlocks VerifyBlocksOption `json:"verify_cache_blocks"`
+	}
 	if err := json.Unmarshal(stripJSONComments(data), &c); err != nil {
 		return err
 	}
-	return c.validatePieceCacheBudget()
+	if err := c.validatePieceCacheBudget(); err != nil {
+		return err
+	}
+	c.Config.VerifyCacheBlocks = c.VerifyCacheBlocks.Value
+	return c.validateCacheVerification()
 }
 
 func (c *Config) applyEnvOverrides() {

@@ -143,8 +143,11 @@ def stats(values):
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     if args == ["--help"]:
-        print("usage: startup.py BASE CANDIDATE SEEDER [--pairs 1|10]")
+        print("usage: startup.py BASE CANDIDATE SEEDER [--pairs 1|10] [--verify-candidate]")
         return 0
+    verify = args[-1:] == ["--verify-candidate"]
+    if verify:
+        args = args[:-1]
     if ((len(args) != 3 and not (len(args) == 5 and args[3] == "--pairs" and args[4] in ("1", "10")))
             or any(not ref or ref.startswith("-") for ref in args[:3])):
         cap.emit("failed", stage="arguments")
@@ -152,7 +155,11 @@ def main(argv=None):
     pairs = int(args[4]) if len(args) == 5 else 10
     stage = "images"
     try:
-        base, candidate, seeder = cap.local_image_ids(args[:3], 3)
+        if verify and args[0] == args[1]:
+            candidate, seeder = cap.local_image_ids(args[1:3], 2)
+            base = candidate
+        else:
+            base, candidate, seeder = cap.local_image_ids(args[:3], 3)
         cores = {"base": base, "candidate": candidate}
         rows = []
         for pair in range(1, pairs + 1):
@@ -165,7 +172,11 @@ def main(argv=None):
                 stage = "tv"
                 sample.update(measurements(tv(core, seeder), HEADER_FIELDS, "tv_"))
                 stage = "cache"
-                sample.update(measurements(startup_cache.measure(core, seeder), HEADER_FIELDS, "cache_"))
+                if verify and side == "candidate":
+                    cached = startup_cache.measure(core, seeder, verify=True)
+                else:
+                    cached = startup_cache.measure(core, seeder)
+                sample.update(measurements(cached, HEADER_FIELDS, "cache_"))
                 row[side] = sample
             row["delta"] = {key: row["candidate"][key] - value for key, value in row["base"].items()}
             cap.emit("pair", pair=pair, first=order[0], **row)
@@ -175,7 +186,7 @@ def main(argv=None):
             key: {side: stats(row[side][key] for row in rows) for side in ("base", "candidate", "delta")}
             for key in rows[0]["base"]
         }
-        cap.emit("summary", pairs=pairs, metrics=metrics)
+        cap.emit("summary", pairs=pairs, metrics=metrics, **({"verify_candidate": True} if verify else {}))
     except cap.CleanupFailure:
         cap.emit("failed", stage="cleanup")
         return 1

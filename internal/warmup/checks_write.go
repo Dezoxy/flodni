@@ -2,6 +2,7 @@ package warmup
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"os"
@@ -26,7 +27,7 @@ func (d *DiskWarmupCache) currentWindow(path string, opened os.FileInfo) bool {
 // descriptor and charged its allocation. A missing check leaves a cache miss.
 // Coverage and fill progress alone do not prove any bytes to a checked reader.
 func (d *DiskWarmupCache) recordWindowChecks(key FileKey, size int64, tail bool, media *os.File, off int64, verified []byte, held bool) {
-	if err := d.sealWindowWithPermit(key, size, tail, media, off, verified, held); err != nil {
+	if err := d.sealWindowWithPermit(context.Background(), key, size, tail, media, off, verified, held); err != nil {
 		logf.Warn("[DiskWarmup] block checks unavailable after cache write")
 	}
 }

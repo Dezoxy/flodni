@@ -169,9 +169,10 @@ def offline_read(core, bad, good, changed):
         cap.emit("repair_verified", window_bytes=HEAD, source="warmup_head")
 
 
-def run(core_image, source_image, *, repair_only=False, measure_clean=None):
+def run(core_image, source_image, *, repair_only=False, measure_clean=None, verify_clean=False):
     # A startup measurement owns its output and cannot enter the mutation phase.
     cap.require(measure_clean is None or repair_only, "measurement requires clean restart")
+    cap.require(not verify_clean or measure_clean is not None, "verification requires measurement")
     cap.require(not core_image.startswith("-") and not source_image.startswith("-"), "invalid image")
     network = "flodni-repair-" + uuid.uuid4().hex
     label = "flodni.repair=" + network
@@ -193,7 +194,8 @@ def run(core_image, source_image, *, repair_only=False, measure_clean=None):
         cap.docker("good create", *common, "--name", good, source_image, "-mode", "repair-good")
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.json"
-            config.write_text(json.dumps(CONFIG), encoding="utf-8")
+            settings = dict(CONFIG, verify_cache_blocks=True) if verify_clean else CONFIG
+            config.write_text(json.dumps(settings), encoding="utf-8")
             cap.docker("config", "cp", str(config), core + ":/config.json")
         cap.docker("start core", "start", core)
         cap.docker("start bad", "start", bad)

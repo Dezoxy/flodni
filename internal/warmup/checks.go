@@ -2,6 +2,7 @@ package warmup
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -150,13 +151,17 @@ func (d *DiskWarmupCache) readCheckedBlock(key FileKey, fileSize int64, tail boo
 	if [sha256.Size]byte(slot) == [sha256.Size]byte{} {
 		return errInvalidChecks
 	}
+	return w.readBlock(d, relativeOffset, dst, slot, before, nil)
+}
+
+func (w checkWindow) readBlock(d *DiskWarmupCache, relativeOffset int64, dst, slot []byte, before int64, expected os.FileInfo) error {
 	f, err := d.openCacheFile(w.path, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = f.Close() }()
 	fi, err := f.Stat()
-	if err != nil || !singleCheckFile(fi) || fi.Size() > w.length {
+	if err != nil || !singleCheckFile(fi) || fi.Size() > w.length || expected != nil && !sameCheckedVersion(fi, expected) {
 		return errInvalidChecks
 	}
 	if _, err = f.ReadAt(dst, relativeOffset); err != nil {
@@ -164,7 +169,8 @@ func (d *DiskWarmupCache) readCheckedBlock(key FileKey, fileSize int64, tail boo
 	}
 	h := w.digest(relativeOffset)
 	_, _ = h.Write(dst)
-	if !bytes.Equal(slot, h.Sum(nil)) || before != d.removals.Load() {
+	// Mounted reads revalidate their pinned windows across unrelated evictions.
+	if !bytes.Equal(slot, h.Sum(nil)) || expected == nil && before != d.removals.Load() {
 		return errInvalidChecks
 	}
 	return nil
@@ -185,11 +191,11 @@ type checkFragment struct {
 // sealWindow runs under tailMu after the final media write. Only verified
 // source bytes enter new digests, including on a repair of an old window.
 func (d *DiskWarmupCache) sealWindow(key FileKey, fileSize int64, tail bool, media *os.File, relativeOffset int64, verified []byte) error {
-	return d.sealWindowWithPermit(key, fileSize, tail, media, relativeOffset, verified, false)
+	return d.sealWindowWithPermit(context.Background(), key, fileSize, tail, media, relativeOffset, verified, false)
 }
 
 // held means the caller's physical lease includes this companion stage.
-func (d *DiskWarmupCache) sealWindowWithPermit(key FileKey, fileSize int64, tail bool, media *os.File, relativeOffset int64, verified []byte, held bool) error {
+func (d *DiskWarmupCache) sealWindowWithPermit(ctx context.Context, key FileKey, fileSize int64, tail bool, media *os.File, relativeOffset int64, verified []byte, held bool) error {
 	w, err := d.checkWindow(key, fileSize, tail)
 	if err != nil {
 		return err
@@ -249,7 +255,10 @@ func (d *DiskWarmupCache) sealWindowWithPermit(key FileKey, fileSize int64, tail
 			return err
 		}
 		d.credit(w.path, allocatedBytes(fi))
-		if err = d.replaceChecks(w, raw, held); err != nil {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if err = d.replaceChecks(ctx, w, raw, held); err != nil {
 			return err
 		}
 	}
@@ -283,7 +292,7 @@ func (d *DiskWarmupCache) removeCheckedStage(path string, estimate int64) bool {
 
 // The old proof remains charged through staging. No other window is
 // evicted to make room. A failed unlink keeps the stage in the ledger.
-func (d *DiskWarmupCache) replaceChecks(w checkWindow, raw []byte, held bool) error {
+func (d *DiskWarmupCache) replaceChecks(ctx context.Context, w checkWindow, raw []byte, held bool) error {
 	need := checksFootprint(w.length)
 	room := d.QuotaBytes() - d.TrackedBytes()
 	if room < need {
@@ -326,6 +335,9 @@ func (d *DiskWarmupCache) replaceChecks(w checkWindow, raw []byte, held bool) er
 	err = stage.Close()
 	stage = nil
 	if err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
 		return err
 	}
 	final := w.path + checksSuffix

@@ -2,7 +2,9 @@
 
 import contextlib
 import io
+import json
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import test_repair as fixture
@@ -19,6 +21,7 @@ class StartupCache(unittest.TestCase):
         second=None,
         failure=None,
         offline="false\nfalse",
+        verify=False,
     ):
         runner = fixture.Repair()
         runner.setUp()
@@ -35,6 +38,11 @@ class StartupCache(unittest.TestCase):
 
         def docker(stage, *args, **kwargs):
             result = runner.fake(stage, *args, **kwargs)
+            if stage == "config":
+                settings = json.loads(Path(args[1]).read_text())
+                self.assertEqual(
+                    settings.get("verify_cache_blocks"), True if verify else None
+                )
             if stage == "offline":
                 return offline
             if stage == "offline read":
@@ -55,13 +63,14 @@ class StartupCache(unittest.TestCase):
                 contextlib.redirect_stdout(output),
                 contextlib.redirect_stderr(output),
             ):
-                result = startup_cache.measure("core", "seeder")
+                result = startup_cache.measure("core", "seeder", verify=verify)
         finally:
             self.assertEqual(output.getvalue(), "")
             self.assertNotIn("change create", runner.stages)
             self.assertNotIn("mutate", runner.stages)
             self.assertIn("list network", runner.stages)
         self.assertEqual(runner.stages.count("restart"), 1)
+        self.assertEqual(runner.stages.count("proof"), int(verify))
         self.assertEqual(runner.stages.count("offline read"), 2)
         self.assertLess(
             runner.stages.index("stop seeders"), runner.stages.index("restart")
@@ -128,3 +137,16 @@ class StartupCache(unittest.TestCase):
         for failure in ("offline read", "list network"):
             with self.subTest(stage=failure), self.assertRaises(repair.cap.Failure):
                 self.measure(failure=failure)
+
+    def test_verified_leg_requires_proof_presence_at_restart(self):
+        self.assertEqual(
+            self.measure(verify=True), {"first_ms": 2.456, "reopen_ms": 1.3}
+        )
+        with (
+            patch.object(
+                repair.cap, "docker", side_effect=repair.cap.Failure("proof")
+            ) as docker,
+            self.assertRaises(repair.cap.Failure),
+        ):
+            startup_cache._measure_checked_headers("core")
+        self.assertIn(".warmup.checks", docker.call_args.args[-1])

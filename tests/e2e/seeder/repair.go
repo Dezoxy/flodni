@@ -108,7 +108,17 @@ func repairReferences(out, path string, hash metainfo.Hash) error {
 	return writeAtomic(filepath.Join(out, "hash"), hash.HexString())
 }
 
-func runRepairSource(out, flodni string, peerPort, trackerPort int, bad bool) error {
+// A restart must use the already filed torrent. Announce only a verified
+// copy of that fixture and never call Core's filing API from this source.
+func reseedTracker(out string, ip net.IP, port int, hash metainfo.Hash) (http.Handler, error) {
+	raw, err := os.ReadFile(filepath.Join(out, "hash"))
+	if err != nil || string(raw) != hash.HexString() {
+		return nil, errors.New("recovery fixture changed")
+	}
+	return announceHandler(ip, port, map[string]bool{hash.HexString(): true}), nil
+}
+
+func runRepairSource(out, flodni string, peerPort, trackerPort int, mode string) error {
 	sig, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	ctx, cancel := context.WithTimeout(sig, 4*time.Minute)
@@ -148,7 +158,7 @@ func runRepairSource(out, flodni string, peerPort, trackerPort int, bad bool) er
 	if err := waitComplete(ctx, tt, time.Minute); err != nil {
 		return err
 	}
-	if bad {
+	if mode == "repair-bad" {
 		ip, err := ownIPv4()
 		if err != nil {
 			return err
@@ -172,7 +182,21 @@ func runRepairSource(out, flodni string, peerPort, trackerPort int, bad bool) er
 			return err
 		}
 	} else {
-		tt.AddTrackers(mi.UpvertedAnnounceList())
+		if mode == "repair-reseed" {
+			ip, err := ownIPv4()
+			if err != nil {
+				return err
+			}
+			tracker, err := reseedTracker(out, ip, peerPort, mi.HashInfoBytes())
+			if err != nil {
+				return err
+			}
+			stopTracker := startTracker(trackerPort, tracker)
+			defer stopTracker()
+			out = os.TempDir() // fresh container-local upload evidence
+		} else {
+			tt.AddTrackers(mi.UpvertedAnnounceList())
+		}
 		for {
 			stats := cl.ConnStats()
 			if stats.BytesWrittenData.Int64() >= pieceSize {

@@ -306,6 +306,12 @@ func noteReadInFlight(path string) func() {
 // cache served after that jump, and no more than seekStallWindow after the jump began.
 // The jumping read's own stall counts. Every other stall is a playback stall.
 func (s *TTFFSession) recordRead(src ttffSource, d time.Duration, n int, off int64) (cause int) {
+	return s.recordReadParts(src, d, n, off, nil)
+}
+
+// A checked read can combine a verified SSD hit with fresh engine data.
+// Split only byte attribution. Progress, seeks and stalls belong to one read.
+func (s *TTFFSession) recordReadParts(src ttffSource, d time.Duration, n int, off int64, disk *warmup.CheckedOrigins) (cause int) {
 	if s.closed.Load() {
 		return stallCausePlayback
 	}
@@ -320,15 +326,25 @@ func (s *TTFFSession) recordRead(src ttffSource, d time.Duration, n int, off int
 	if n > 0 {
 		s.firstDataAt.CompareAndSwap(0, nowN)
 		s.bytesRead.Add(int64(n))
+		primary := int64(n)
+		if disk != nil {
+			primary -= int64(disk.Head + disk.Tail)
+			if disk.Head > 0 {
+				s.bytesWarmupHead.Add(int64(disk.Head))
+			}
+			if disk.Tail > 0 {
+				s.bytesWarmupTail.Add(int64(disk.Tail))
+			}
+		}
 		switch src {
 		case srcWarmupHead:
-			s.bytesWarmupHead.Add(int64(n))
+			s.bytesWarmupHead.Add(primary)
 		case srcWarmupTail:
-			s.bytesWarmupTail.Add(int64(n))
+			s.bytesWarmupTail.Add(primary)
 		case srcRACacheHit:
-			s.bytesRACacheHit.Add(int64(n))
+			s.bytesRACacheHit.Add(primary)
 		case srcFetchBlock:
-			s.bytesFetchBlock.Add(int64(n))
+			s.bytesFetchBlock.Add(primary)
 		}
 		s.countUnconfirmed(src, n, off)
 		// The source alone is not enough: the fetch path also hands back whatever is
@@ -337,7 +353,9 @@ func (s *TTFFSession) recordRead(src ttffSource, d time.Duration, n int, off int
 		// with no connection has nobody to have answered, whatever came out of the
 		// pipe. Stats() is only consulted until the flag is set, so a healthy session
 		// pays for it once.
-		if src == srcFetchBlock && !s.servedByNet.Load() && sessionActivePeers(s.hash) > 0 {
+		// Checked repairs may be entirely resident. Never block their
+		// completion on engine stats or infer network activity from them.
+		if disk == nil && src == srcFetchBlock && !s.servedByNet.Load() && sessionActivePeers(s.hash) > 0 {
 			s.servedByNet.Store(true)
 		}
 		if off >= ttffDeepReadOff || (s.size > 0 && off >= warmup.TailStart(s.size)) {
@@ -631,8 +649,24 @@ func ttffRegister(path string, size int64, hash string, fileIndex int, headReady
 // session. A stall counts against the serving handle's role. The caller stages
 // the returned part until the final FUSE result is known.
 func ttffRead(path string, src ttffSource, d time.Duration, n int, off int64, role int) deliveryPart {
-	if n > 0 && int(src) < len(ttffStats.readBytes) {
-		ttffStats.readBytes[src].Add(int64(n))
+	return ttffReadParts(path, src, d, n, off, role, nil)
+}
+
+// A non-nil disk marks a checked read and counts any window bytes
+// outside the primary origin, which determines the latency histogram.
+func ttffReadParts(path string, src ttffSource, d time.Duration, n int, off int64, role int, disk *warmup.CheckedOrigins) deliveryPart {
+	primary := n
+	if disk != nil {
+		primary -= disk.Head + disk.Tail
+		if disk.Head > 0 {
+			ttffStats.readBytes[srcWarmupHead].Add(int64(disk.Head))
+		}
+		if disk.Tail > 0 {
+			ttffStats.readBytes[srcWarmupTail].Add(int64(disk.Tail))
+		}
+	}
+	if primary > 0 && int(src) < len(ttffStats.readBytes) {
+		ttffStats.readBytes[src].Add(int64(primary))
 	}
 	switch src {
 	case srcWarmupHead:
@@ -647,12 +681,17 @@ func ttffRead(path string, src ttffSource, d time.Duration, n int, off int64, ro
 	cause := stallCausePlayback
 	s := sessionForRead(path)
 	if s != nil {
-		cause = s.recordRead(src, d, n, off)
+		cause = s.recordReadParts(src, d, n, off, disk)
 	}
 	if d > ttffStallDuration {
+		if disk != nil {
+			// Count the stall with unknown peer evidence. Supplying no
+			// range avoids synchronous refetch and peer snapshots.
+			n = 0
+		}
 		countStall(path, cause, role, off, n, d)
 	}
-	return deliveryPart{session: s, src: src, n: n}
+	return deliveryPart{session: s, src: src, n: primary}
 }
 
 // ttffReadFailed classifies an exhausted read. A FUSE deadline that interrupts
