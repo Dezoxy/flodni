@@ -116,6 +116,21 @@ def docker(stage, *args, timeout=20):
         raise Failure(stage + " unavailable") from None
 
 
+def local_image_ids(refs, count):
+    # Resolve each tag once. Every subsequent create gets the local content ID.
+    require(len(refs) == count and all(ref and not ref.startswith("-") for ref in refs), "image references")
+    ids = []
+    architectures = set()
+    for ref in refs:
+        info = docker("image", "image", "inspect", "--format", "{{.Id}} {{.Os}} {{.Architecture}}", ref)
+        match = re.fullmatch(r"(sha256:[0-9a-f]{64}) linux ([a-z0-9_]+)", info)
+        require(match, "Linux image")
+        ids.append(match[1])
+        architectures.add(match[2])
+    require(len(set(ids)) == count and len(architectures) == 1, "image comparison")
+    return ids
+
+
 def memory(text, *, holders=False):
     values = {}
     for key, value in re.findall(r"^Vm(HWM|RSS):\s+(\d+) kB$", text, re.MULTILINE):

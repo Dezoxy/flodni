@@ -13,8 +13,12 @@ Each step is a separate pull request, in order.
    on synthetic FUSE reads. It measures movie and TV opens and reopens,
    a resume, a tail seek and reads from a cached head after an offline
    restart. Timings describe the test host. They set no speed threshold.
-2. **Vary source outages.** [DESIGNED] Measure recovery and progress on
-   unaffected streams across different interruption lengths.
+2. **Vary source outages.** [IMPLEMENTED] The manual
+   [reconnect test](../tests/e2e/capacity.md#source-withdrawal-and-reconnect)
+   withdraws one viewer's source for two or four seconds. It checks the
+   interrupted read and progress on the other three streams with playback
+   confirmation and peer redial independently on or off. Recovery after
+   a four-second interruption remains unresolved.
 3. **Bound reconnects during playback.** [DESIGNED] Prioritize playback
    recovery while respecting private torrent peer discovery rules.
 4. **Measure memory pressure.** [DESIGNED] Use concurrent playback tests

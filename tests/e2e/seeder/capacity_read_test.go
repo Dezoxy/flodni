@@ -168,29 +168,32 @@ func TestCapacityHoldProof(t *testing.T) {
 	hold := capacitySpan{now, now.Add(2 * time.Second)}
 	seek := capacitySpan{now.Add(-time.Millisecond), hold.end.Add(time.Millisecond)}
 	valid := [4]capacityViewer{{DuringHold: 3}, {DuringHold: 2}, {DuringHold: 9}, {}}
+	if checkCapacityHold("mixed-cut", 4*time.Second, hold, seek, valid[:]) == nil {
+		t.Fatal("accepted a two-second hold for a four-second cut")
+	}
 	for _, mode := range []string{"outage", "mixed-slow", "mixed-cut"} {
-		if err := checkCapacityHold(mode, hold, seek, valid[:]); err != nil {
+		if err := checkCapacityHold(mode, 2*time.Second, hold, seek, valid[:]); err != nil {
 			t.Fatal(err)
 		}
-		if err := checkCapacityHold(mode, capacitySpan{now, hold.end.Add(-1)}, seek, valid[:]); err == nil {
+		if err := checkCapacityHold(mode, 2*time.Second, capacitySpan{now, hold.end.Add(-1)}, seek, valid[:]); err == nil {
 			t.Errorf("%s accepted a short interruption", mode)
 		}
 		for i := range 3 {
 			short := valid
 			short[i].DuringHold = 1
-			if checkCapacityHold(mode, hold, seek, short[:]) == nil {
+			if checkCapacityHold(mode, 2*time.Second, hold, seek, short[:]) == nil {
 				t.Errorf("%s missed insufficient progress for viewer %d", mode, i)
 			}
 		}
 	}
 	for _, mode := range []string{"baseline", "outage", "mixed-baseline", "mixed-slow", "mixed-cut"} {
 		for _, bad := range []capacitySpan{{seek.start, now}, {seek.start, now.Add(time.Second)}, {now.Add(time.Second), seek.end}} {
-			if checkCapacityHold(mode, hold, bad, valid[:]) == nil {
+			if checkCapacityHold(mode, 2*time.Second, hold, bad, valid[:]) == nil {
 				t.Fatalf("%s accepted a cached, early or late seek", mode)
 			}
 		}
 	}
-	if err := checkCapacityHold("baseline", capacitySpan{now, now.Add(time.Microsecond)}, seek, nil); err != nil {
+	if err := checkCapacityHold("baseline", 2*time.Second, capacitySpan{now, now.Add(time.Microsecond)}, seek, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -272,8 +275,23 @@ func TestCapacityRejectsEarlySourceHold(t *testing.T) {
 // Drive both sides of the actual file handshake with a virtual clock. The
 // source sends nothing until it sees the reader's release in either case.
 func TestCapacityHoldHandshake(t *testing.T) {
-	for _, mode := range []string{"baseline", "outage", "mixed-baseline", "mixed-slow", "mixed-cut"} {
+	for _, mode := range []string{"baseline", "outage", "mixed-baseline", "mixed-slow", "mixed-cut", "long-cut"} {
 		t.Run(mode, func(t *testing.T) {
+			clearCutEnv(t)
+			var want time.Duration
+			switch mode {
+			case "outage", "mixed-slow", "mixed-cut":
+				want = 2 * time.Second
+			case "long-cut":
+				want = 4 * time.Second
+				mode = "mixed-cut"
+				t.Setenv("CAPACITY_CUT_HOLD_MS", "4000")
+				t.Setenv("CAPACITY_CUT_PLAYBACK", "confirmed")
+			}
+			cfg, err := cutConfig(mode)
+			if err != nil {
+				t.Fatal(err)
+			}
 			synctest.Test(t, func(t *testing.T) {
 				dir := t.TempDir()
 				if err := beginCapacitySeek(dir); err != nil {
@@ -287,16 +305,12 @@ func TestCapacityHoldHandshake(t *testing.T) {
 					result <- source.wait(true)
 					close(seekDone)
 				}()
-				hold, err := capacityHold(t.Context(), mode, dir, seekDone)
+				hold, err := capacityHold(t.Context(), mode, dir, seekDone, cfg.hold)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if err := <-result; err != nil {
 					t.Fatal(err)
-				}
-				var want time.Duration
-				if mode == "outage" || mode == "mixed-slow" || mode == "mixed-cut" {
-					want = 2 * time.Second
 				}
 				if got := hold.end.Sub(hold.start); got != want {
 					t.Fatalf("hold %v, want %v", got, want)
@@ -327,7 +341,7 @@ func TestCapacityHoldRefusesIncompleteProof(t *testing.T) {
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 				defer cancel()
-				if _, err := capacityHold(ctx, "baseline", dir, seekDone); err == nil || ctx.Err() != nil {
+				if _, err := capacityHold(ctx, "baseline", dir, seekDone, 2*time.Second); err == nil || ctx.Err() != nil {
 					t.Fatalf("missing proof returned %v, outer context %v", err, ctx.Err())
 				}
 			})
