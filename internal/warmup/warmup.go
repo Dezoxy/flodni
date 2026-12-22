@@ -82,6 +82,10 @@ type Options struct {
 	TailContext     func(hash string) context.Context
 	TailSkipped     func()
 	AllocationGuard *AllocationGuard
+	VerifyBlocks    bool // publish block checks for verified writes in index mode
+	// ReadSizedVerified must match the resident file's size as well as its
+	// identity and copy only verified bytes. Required when VerifyBlocks is on.
+	ReadSizedVerified func(hash string, fileID int, size, off int64, dst []byte) bool
 }
 
 // ErrWarmWorkRemoved marks cancellation due to release removal. Automatic work
@@ -208,6 +212,8 @@ type warmupWrite struct {
 	buf    *[]byte // pooled buffer pointer — returned to warmupWritePool after write
 	len    int     // actual data length within buf
 	off    int64
+	size   int64 // source size for a verified head, zero for unsized writes
+	gen    int64 // captured before verification
 }
 
 // cachedHandle holds an open file descriptor with last-access tracking.
@@ -354,6 +360,8 @@ type DiskWarmupCache struct {
 	sharedQuota    atomic.Int64 // positive override published under mu and tailMu
 	activeFills    int          // fills admitting or writing windows, under mu
 	allocation     *AllocationGuard
+	verifyBlocks   bool
+	fragments      checkFragments // verified partial blocks, under tailMu
 	dir            string
 	indexDir       string              // explicit index directory only, never the legacy engine's save path
 	headsChecked   int                 // heads the start-up hole check looked at (set once, before the workers run)
@@ -379,6 +387,8 @@ type DiskWarmupCache struct {
 	warmupStarts   sync.Map     // path -> time.Time (STARTING timestamp, for duration histogram)
 	lastRead       sync.Map     // FileKey -> *atomic.Int64 (unix nanoseconds of the last cache hit); kept only with the "read" eviction order
 	writeCh        chan warmupWrite
+
+	readSizedVerified func(hash string, fileID int, size, off int64, dst []byte) bool
 }
 
 // InitDiskWarmup creates the global warmup cache if UseDisk is enabled.
@@ -461,6 +471,12 @@ func onParentFilesystem(dir string) bool {
 func InitDiskWarmup(opts Options) {
 	var info StartInfo
 	defer func() { startInfo.Store(&info) }()
+	if opts.Dir != "" && opts.VerifyBlocks &&
+		(opts.HeadMB > MaxCheckWindowBytes>>20 || opts.TailMB > MaxCheckWindowBytes>>20) {
+		logf.Warn("[DiskWarmup] verification window too large: cache disabled")
+		DiskWarmup = nil
+		return
+	}
 	diskQuotaGB = opts.QuotaGB
 	FileSize = 64 * 1024 * 1024
 	TailWarmupSize = 16 * 1024 * 1024
@@ -526,12 +542,15 @@ func InitDiskWarmup(opts Options) {
 	}
 
 	DiskWarmup = &DiskWarmupCache{
-		allocation:  opts.AllocationGuard,
-		dir:         dir,
-		indexDir:    indexDir,
-		writeCh:     make(chan warmupWrite, 32),
-		tailContext: opts.TailContext,
-		tailSkipped: opts.TailSkipped,
+		allocation:   opts.AllocationGuard,
+		verifyBlocks: opts.VerifyBlocks && indexDir != "",
+		dir:          dir,
+		indexDir:     indexDir,
+		writeCh:      make(chan warmupWrite, 32),
+		tailContext:  opts.TailContext,
+		tailSkipped:  opts.TailSkipped,
+
+		readSizedVerified: opts.ReadSizedVerified,
 	}
 
 	// One-shot migration: head files written before the density invariant may hold holes
@@ -604,9 +623,14 @@ func (d *DiskWarmupCache) scanExistingRoot(root *os.Root, checkHeads bool) (tota
 		if _, err := cacheLeaf(dir, full); err != nil || !e.Type().IsRegular() {
 			continue
 		}
+		if strings.HasSuffix(name, checksSuffix) {
+			continue // handled after media cleanup
+		}
 		if d.indexDir != "" && d.indexDir == dir && strings.HasPrefix(name, fillStagePrefix) && e.Type().IsRegular() {
-			if allowCleanup {
-				_ = root.Remove(name) // a crash interrupted a catch-up commit
+			if !allowCleanup || root.Remove(name) != nil {
+				if info, err := root.Lstat(name); err == nil && info.Mode().IsRegular() {
+					total += d.scanned(full, info)
+				}
 			}
 			continue
 		}
@@ -667,6 +691,7 @@ func (d *DiskWarmupCache) scanExistingRoot(root *os.Root, checkHeads bool) (tota
 			d.sizeCache.Store(full, sizeEntry{size: info.Size(), updatedAt: time.Now()})
 		}
 	}
+	total += d.scanChecks(root, entries, allowCleanup)
 	return total, dropped, residues, nil
 }
 
@@ -701,7 +726,9 @@ func (d *DiskWarmupCache) scanned(path string, info os.FileInfo) int64 {
 		d.ledger = map[string]int64{}
 	}
 	d.ledger[path] = n
-	if info.Mode().IsRegular() {
+	// Published checks are already synced. Do not double the number of
+	// ordinary windows awaiting writeback settlement after a restart.
+	if info.Mode().IsRegular() && !strings.HasSuffix(path, checksSuffix) {
 		d.markAllocationPending(path)
 	}
 	return n
@@ -771,6 +798,7 @@ func (d *DiskWarmupCache) dropResidue(path string) {
 		// Written bytes were counted against the quota, so the drop gives them back
 		// instead of leaving the drift to the next full walk in enforceQuotaLocked.
 		d.debit(path)
+		d.dropChecks(path)
 	}
 	d.missing.Store(path, time.Now())
 }
@@ -840,14 +868,26 @@ func (d *DiskWarmupCache) closeHandle(path string) {
 
 func (d *DiskWarmupCache) writeWorker() {
 	for w := range d.writeCh {
-		d.processWrite(w.hash, w.fileID, (*w.buf)[:w.len], w.off)
+		d.processSizedWrite(w.hash, w.fileID, (*w.buf)[:w.len], w.off, w.size, w.gen)
 		releaseWriteBuffer(w.buf)
 	}
 }
 
 func (d *DiskWarmupCache) WriteChunk(hash string, fileID int, data []byte, off int64) {
+	d.WriteSizedChunk(hash, fileID, data, off, 0)
+}
+
+// WriteSizedChunk supplies the source size for head checks. In verified mode
+// the caller supplies a range only. The worker receives a fresh resident copy.
+func (d *DiskWarmupCache) WriteSizedChunk(hash string, fileID int, data []byte, off, fileSize int64) {
 	if off > FileSize || d.writeCh == nil {
 		return
+	}
+	if d.verifyBlocks {
+		if RangeVerified == nil || off < 0 || off >= fileSize {
+			return
+		}
+		data = data[:min(int64(len(data)), fileSize-off)]
 	}
 	if !headBoundaryChunk {
 		if off >= FileSize {
@@ -865,9 +905,10 @@ func (d *DiskWarmupCache) WriteChunk(hash string, fileID int, data []byte, off i
 		})
 		return
 	}
+	gen := d.writeGeneration()
 	d.whenVerified(hash, fileID, off, int64(n), func() {
-		d.queueHead(hash, fileID, off, n, func(dst []byte) bool {
-			return ReadVerified(hash, fileID, off, dst)
+		d.queueSizedHead(hash, fileID, off, fileSize, gen, n, func(dst []byte) bool {
+			return d.copyVerified(hash, fileID, fileSize, off, dst)
 		})
 	})
 }
@@ -875,6 +916,10 @@ func (d *DiskWarmupCache) WriteChunk(hash string, fileID int, data []byte, off i
 // queueHead fills the worker's own buffer so neither a pooled read buffer
 // nor a second full chunk has to live until the disk write.
 func (d *DiskWarmupCache) queueHead(hash string, fileID int, off int64, n int, fill func([]byte) bool) {
+	d.queueSizedHead(hash, fileID, off, 0, 0, n, fill)
+}
+
+func (d *DiskWarmupCache) queueSizedHead(hash string, fileID int, off, fileSize, gen int64, n int, fill func([]byte) bool) {
 	bufPtr := warmupWritePool.Get().(*[]byte)
 	if len(*bufPtr) < n {
 		warmupWritePool.Put(bufPtr)
@@ -888,7 +933,7 @@ func (d *DiskWarmupCache) queueHead(hash string, fileID int, off int64, n int, f
 	}
 
 	select {
-	case d.writeCh <- warmupWrite{hash, fileID, bufPtr, n, off}:
+	case d.writeCh <- warmupWrite{hash, fileID, bufPtr, n, off, fileSize, gen}:
 	default:
 		writeQueueDrops.Add(1)
 		releaseWriteBuffer(bufPtr)
@@ -896,7 +941,11 @@ func (d *DiskWarmupCache) queueHead(hash string, fileID int, off int64, n int, f
 }
 
 func (d *DiskWarmupCache) processWrite(hash string, fileID int, data []byte, off int64) {
-	if off > FileSize {
+	d.processSizedWrite(hash, fileID, data, off, 0, 0)
+}
+
+func (d *DiskWarmupCache) processSizedWrite(hash string, fileID int, data []byte, off, fileSize, gen int64) {
+	if off > FileSize || gen != d.writeGeneration() {
 		return
 	}
 	// Only truncate chunks that straddle the boundary from below.
@@ -913,11 +962,27 @@ func (d *DiskWarmupCache) processWrite(hash string, fileID int, data []byte, off
 	// Only a chunk at offset 0 can create the file, so only it may make room for it.
 	held := false
 	if off == 0 && d.cacheFileMissing(path) {
+		needed := FileSize
+		var proofStage int64
+		if d.verifyBlocks {
+			target := min(FileSize, fileSize)
+			checks := checksFootprint(target)
+			if checks == 0 {
+				return
+			}
+			// This write holds one physical stage. The logical quota also
+			// needs space to replace the first proof on a later write.
+			proofStage = checks + allocationMetadata
+			needed = fillBlockEnd(target) + checks
+			if target > checkBlockSize && int64(len(data)) < target {
+				needed += checks
+			}
+		}
 		if d.allocation != nil {
 			if len(data) == 0 {
 				return
 			}
-			finish, ok := d.allocation.reserve(int64(len(data))+tailPage+allocationMetadata, true)
+			finish, ok := d.allocation.reserve(int64(len(data))+tailPage+allocationMetadata+proofStage, true)
 			if !ok {
 				return
 			}
@@ -926,9 +991,20 @@ func (d *DiskWarmupCache) processWrite(hash string, fileID int, data []byte, off
 			held = true
 		}
 		var openSkipped bool
+		opts := evictOpts{exclude: FileKey{hash, fileID}, trigger: TriggerHeadCreate, openSkipped: &openSkipped}
+		var evicted []Eviction
+		var room bool
 		d.mu.Lock()
-		evicted, room := d.enforceQuotaLocked(FileSize, evictOpts{
-			exclude: FileKey{hash, fileID}, trigger: TriggerHeadCreate, openSkipped: &openSkipped})
+		if d.verifyBlocks {
+			d.tailMu.Lock()
+			if gen == d.removals.Load() && needed <= d.QuotaBytes() {
+				evicted, room = d.enforceQuotaBothLocked(needed, opts)
+				gen = d.removals.Load() // our own evictions can advance it
+			}
+			d.tailMu.Unlock()
+		} else {
+			evicted, room = d.enforceQuotaLocked(needed, opts)
+		}
 		d.mu.Unlock()
 		reportEvictions(evicted) // after the locks: it may write to a database
 		// Open files cannot be evicted, so a new head must not grow the cache past the
@@ -938,16 +1014,24 @@ func (d *DiskWarmupCache) processWrite(hash string, fileID int, data []byte, off
 			if openSkipped {
 				logf.Info(fmt.Sprintf("[DiskWarmup] head not cached: open files hold the quota (file %d)", fileID), "hash", hash, "file", fileID)
 			}
-			if openSkipped || held {
+			if openSkipped || held || d.verifyBlocks {
 				return
 			}
 		}
 	}
 
 	var started, completed bool
-	if held {
+	if held || d.verifyBlocks {
+		write := d.writeWindow
+		if held {
+			write = d.writeWindowReserved
+		}
 		d.tailMu.Lock()
-		started, completed = d.writeHeadWith(path, off, data, d.writeWindowReserved, true)
+		if gen != d.writeGeneration() {
+			d.tailMu.Unlock()
+			return
+		}
+		started, completed = d.writeHeadWith(path, off, data, write, held, FileKey{hash, fileID}, fileSize)
 		d.tailMu.Unlock()
 	} else {
 		started, completed = d.writeHeadLocked(path, off, data)
@@ -975,10 +1059,10 @@ func (d *DiskWarmupCache) writeHeadLocked(path string, off int64, data []byte) (
 
 // writeHead writes a verified head chunk with tailMu held.
 func (d *DiskWarmupCache) writeHead(path string, off int64, data []byte) (started, completed bool) {
-	return d.writeHeadWith(path, off, data, d.writeWindow, false)
+	return d.writeHeadWith(path, off, data, d.writeWindow, false, FileKey{}, 0)
 }
 
-func (d *DiskWarmupCache) writeHeadWith(path string, off int64, data []byte, write windowWriter, held bool) (started, completed bool) {
+func (d *DiskWarmupCache) writeHeadWith(path string, off int64, data []byte, write windowWriter, held bool, key FileKey, fileSize int64) (started, completed bool) {
 	if val, ok := d.sizeCache.Load(path); ok {
 		if entry := val.(sizeEntry); entry.size > FileSize {
 			return
@@ -1018,6 +1102,7 @@ func (d *DiskWarmupCache) writeHeadWith(path string, off int64, data []byte, wri
 		newCh := &cachedHandle{f: f}
 		newCh.lastUsedNano.Store(time.Now().UnixNano())
 		d.replaceHandle(path, newCh)
+		delete(d.fragments, path)
 		d.warmupStarts.Store(path, time.Now())
 		logf.Info(fmt.Sprintf("[DiskWarmup] STARTING %s at offset %d", filepath.Base(path), off), "file", filepath.Base(path), "off", off)
 		started = true
@@ -1038,6 +1123,10 @@ func (d *DiskWarmupCache) writeHeadWith(path string, off int64, data []byte, wri
 	// The quota counts allocated blocks: the write credits the file's size after it.
 	ch, n, err := write(path, ch, data, off, []tailSpan{{0, prevSize}})
 	if err != nil {
+		if d.verifyBlocks {
+			logf.Warn("[DiskWarmup] verified head write failed")
+			return
+		}
 		logf.Info(fmt.Sprintf("[DiskWarmup] WriteAt error for %s: %v", filepath.Base(path), err), "file", filepath.Base(path), "err", err)
 		return
 	}
@@ -1058,6 +1147,9 @@ func (d *DiskWarmupCache) writeHeadWith(path string, off int64, data []byte, wri
 	}
 
 	d.sizeCache.Store(path, sizeEntry{size: currentSize, updatedAt: time.Now()})
+	if d.verifyBlocks && n > 0 && fileSize > 0 {
+		d.recordWindowChecks(key, fileSize, false, ch.f, off, data[:n], held)
+	}
 
 	if off+int64(n) >= FileSize {
 		if startVal, ok := d.warmupStarts.LoadAndDelete(path); ok {
@@ -1176,6 +1268,7 @@ func (d *DiskWarmupCache) removeCorrupt(path string) {
 	d.sizeCache.Delete(path)
 	if d.removed(path) {
 		d.debit(path)
+		d.dropChecks(path)
 	}
 	d.missing.Store(path, time.Now())
 }
@@ -1303,18 +1396,22 @@ func readLostToClose(ch *cachedHandle, err error) bool {
 }
 
 func (d *DiskWarmupCache) WriteTail(hash string, fileID int, data []byte, absoluteOffset, fileSize int64) {
+	gen := d.writeGeneration()
 	write := func(buf []byte) {
-		d.writeTail(hash, fileID, buf, absoluteOffset, fileSize)
-		d.noteWrite(hash, fileID)
+		if d.writeTailAtGeneration(hash, fileID, buf, absoluteOffset, fileSize, gen) {
+			d.noteWrite(hash, fileID)
+		}
 	}
 	if RangeVerified == nil {
-		write(data)
+		if !d.verifyBlocks {
+			write(data)
+		}
 		return
 	}
 	n := int64(len(data))
 	d.whenVerified(hash, fileID, absoluteOffset, n, func() {
 		buf := make([]byte, n)
-		if ReadVerified(hash, fileID, absoluteOffset, buf) {
+		if d.copyVerified(hash, fileID, fileSize, absoluteOffset, buf) {
 			write(buf)
 		}
 	})
@@ -1322,11 +1419,19 @@ func (d *DiskWarmupCache) WriteTail(hash string, fileID int, data []byte, absolu
 
 // writeTail stores a tail write that already passed the verification gate.
 func (d *DiskWarmupCache) writeTail(hash string, fileID int, data []byte, absoluteOffset, fileSize int64) {
+	d.writeTailAtGeneration(hash, fileID, data, absoluteOffset, fileSize, d.writeGeneration())
+}
+
+func (d *DiskWarmupCache) writeTailAtGeneration(hash string, fileID int, data []byte, absoluteOffset, fileSize, gen int64) bool {
 	// One tail write at a time, and never beside a removal: two creators would truncate
 	// each other's bytes while both record them as covered (Dezoxy fork).
 	d.tailMu.Lock()
 	defer d.tailMu.Unlock()
+	if gen != d.writeGeneration() {
+		return false
+	}
 	d.writeTailLocked(hash, fileID, data, absoluteOffset, fileSize)
+	return true
 }
 
 // writeTailLocked writes a verified tail chunk with tailMu held.
@@ -1371,6 +1476,7 @@ func (d *DiskWarmupCache) writeTailWith(hash string, fileID int, data []byte, ab
 		tailCh := &cachedHandle{f: f}
 		tailCh.lastUsedNano.Store(time.Now().UnixNano())
 		d.replaceHandle(path, tailCh)
+		delete(d.fragments, path)
 		logf.Info(fmt.Sprintf("[DiskWarmup] TAIL STARTING %s at relOffset %d", filepath.Base(path), relOffset), "file", filepath.Base(path), "rel_offset", relOffset)
 	}
 
@@ -1417,6 +1523,9 @@ func (d *DiskWarmupCache) writeTailWith(hash string, fileID int, data []byte, ab
 		if synced && ok {
 			delete(d.pendingAlloc, path)
 		}
+	}
+	if d.verifyBlocks && err == nil {
+		d.recordWindowChecks(FileKey{hash, fileID}, fileSize, true, ch.f, relOffset, clipped[:n], held)
 	}
 }
 
@@ -1470,6 +1579,13 @@ var OnHashRemoved func(hash string)
 
 func (d *DiskWarmupCache) removeHashFiles(hash string) {
 	if d.allocation != nil && !d.allocation.Snapshot().Available {
+		if d.verifyBlocks {
+			// Invalidate queued writes even when cleanup must wait. The
+			// cache-wide generation can also discard unrelated chunks.
+			d.tailMu.Lock()
+			d.removals.Add(1)
+			d.tailMu.Unlock()
+		}
 		return
 	}
 	d.tailMu.Lock()
@@ -1489,6 +1605,14 @@ func (d *DiskWarmupCache) removeHashFiles(hash string) {
 	for _, e := range entries {
 		name := e.Name()
 		if strings.HasPrefix(name, prefix) && (strings.HasSuffix(name, warmupSuffix) || strings.HasSuffix(name, tailSuffix)) {
+			stem, head := strings.CutSuffix(name, warmupSuffix)
+			if !head {
+				stem = strings.TrimSuffix(name, tailSuffix)
+			}
+			key := splitCacheName(stem)
+			if d.indexDir != "" && (!e.Type().IsRegular() || key.Hash != hash || key.FileIdx < 0 || stem != hash+"-"+strconv.Itoa(key.FileIdx)) {
+				continue
+			}
 			fullPath := filepath.Join(d.dir, name)
 
 			d.closeHandle(fullPath)
@@ -1498,7 +1622,14 @@ func (d *DiskWarmupCache) removeHashFiles(hash string) {
 				d.debit(fullPath)
 			}
 			_ = d.removedAt(root, fullPath+coverSuffix)
-			d.lastRead.Delete(splitCacheName(strings.TrimSuffix(strings.TrimSuffix(name, tailSuffix), warmupSuffix)))
+			d.lastRead.Delete(key)
+		}
+	}
+	// Include orphans from earlier failed unlinks, regardless of entry order.
+	for _, e := range entries {
+		name := e.Name()
+		if len(hash) == 40 && strings.HasPrefix(name, prefix) && d.removeChecksAt(root, name) {
+			d.debit(filepath.Join(d.dir, name))
 		}
 	}
 }
@@ -1588,10 +1719,10 @@ func (d *DiskWarmupCache) EnsureTail(hash string, fileID int, fileSize int64) {
 	if d == nil || hash == "" || fileSize <= 0 {
 		return
 	}
-	if (persistTails && ReadVerified == nil) || (!persistTails && TailFetch == nil) {
+	if (persistTails && !d.hasVerifiedSource()) || (!persistTails && TailFetch == nil) {
 		return
 	}
-	job := tailJob{hash: hash, fileID: fileID, fileSize: fileSize}
+	job := tailJob{hash: hash, fileID: fileID, fileSize: fileSize, gen: d.writeGeneration()}
 	if d.tailContext != nil {
 		job.context = d.tailContext(hash)
 	}
@@ -1680,7 +1811,7 @@ var (
 // repair even on the immediate path. Never retain them in a waiter.
 func (d *DiskWarmupCache) whenVerified(hash string, fileID int, off, n int64, write func()) {
 	check := RangeVerified
-	if ReadVerified == nil || n <= 0 {
+	if !d.hasVerifiedSource() || n <= 0 {
 		return
 	}
 	if check(hash, fileID, off, n) {
@@ -1758,7 +1889,6 @@ func (d *DiskWarmupCache) saveCoverage(f *os.File, path string, tailStart, tailL
 	if err != nil {
 		return true
 	}
-	tmp := path + coverSuffix + ".tmp"
 	if d.allocation != nil && len(raw) > allocationCoverageMax {
 		return true
 	}
@@ -1768,14 +1898,26 @@ func (d *DiskWarmupCache) saveCoverage(f *os.File, path string, tailStart, tailL
 	}
 	settled := false
 	defer func() { finish(settled) }()
-	cover, err := d.openCacheFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	var cover *os.File
+	var tmp string
+	if d.verifyBlocks {
+		// A predictable temporary name could already alias another file.
+		cover, tmp, err = d.createStage()
+	} else {
+		tmp = path + coverSuffix + ".tmp"
+		cover, err = d.openCacheFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	}
 	if err != nil {
 		return true
 	}
 	_, err = cover.Write(raw)
 	closeErr := cover.Close()
 	if err != nil || closeErr != nil || d.renameCacheFile(tmp, path+coverSuffix) != nil {
-		settled = d.removeCacheFile(tmp) == nil
+		if d.verifyBlocks {
+			settled = d.removeCheckedStage(tmp, fillBlockEnd(int64(len(raw))))
+		} else {
+			settled = d.removeCacheFile(tmp) == nil
+		}
 	}
 	return true
 }
@@ -1830,6 +1972,7 @@ type tailJob struct {
 	path, hash string
 	fileID     int
 	fileSize   int64
+	gen        int64
 	context    context.Context
 }
 
@@ -1856,6 +1999,9 @@ func (d *DiskWarmupCache) indexTailWorker() {
 
 // tailBlocked counts a policy-cancelled tail job at the point it is dropped.
 func (d *DiskWarmupCache) tailBlocked(job tailJob) bool {
+	if job.gen != d.writeGeneration() {
+		return true
+	}
 	if job.context == nil || job.context.Err() == nil {
 		return false
 	}
@@ -1872,7 +2018,7 @@ func (d *DiskWarmupCache) fillIndexTail(job tailJob) {
 			logf.Info(fmt.Sprintf("[DiskWarmup] index tail fill panicked for %s: %v", filepath.Base(job.path), r), "file", filepath.Base(job.path), "r", r)
 		}
 	}()
-	if d.tailBlocked(job) || d.TailReady(job.hash, job.fileID) || ReadVerified == nil {
+	if d.tailBlocked(job) || d.TailReady(job.hash, job.fileID) || !d.hasVerifiedSource() {
 		return
 	}
 	tailStart, tailLen := d.tailWindow(job.path, job.fileSize)
@@ -1903,10 +2049,12 @@ func (d *DiskWarmupCache) fillIndexTail(job tailJob) {
 	if d.tailBlocked(job) {
 		return
 	}
-	if !ReadVerified(job.hash, job.fileID, tailStart, buf) || d.tailBlocked(job) {
+	if !d.copyVerified(job.hash, job.fileID, job.fileSize, tailStart, buf) || d.tailBlocked(job) {
 		return
 	}
-	d.writeTail(job.hash, job.fileID, buf, tailStart, job.fileSize)
+	if !d.writeTailAtGeneration(job.hash, job.fileID, buf, tailStart, job.fileSize, job.gen) {
+		return
+	}
 	d.noteWrite(job.hash, job.fileID)
 	if d.TailReady(job.hash, job.fileID) {
 		logf.Info(fmt.Sprintf("[DiskWarmup] TAIL COMPLETE %s (index, %.1fMB)", filepath.Base(job.path), float64(tailLen)/(1<<20)), "file", filepath.Base(job.path))
@@ -1973,6 +2121,7 @@ func (d *DiskWarmupCache) cutHeadLocked(path string, off int64) int64 {
 		d.sizeCache.Delete(path)
 		if d.removed(path) {
 			d.debit(path)
+			d.dropChecks(path)
 		}
 		d.missing.Store(path, time.Now())
 		return had
@@ -1981,6 +2130,9 @@ func (d *DiskWarmupCache) cutHeadLocked(path string, off int64) int64 {
 		logf.Info(fmt.Sprintf("[DiskWarmup] cut of %s at %d failed: %v", filepath.Base(path), off, err), "file", filepath.Base(path), "off", off, "err", err)
 		return 0
 	}
+	// Retain the completed checks for the surviving prefix. A partial
+	// block cannot be continued across a truncation of the same inode.
+	delete(d.fragments, path)
 	alloc := off
 	if fi, err := d.statCacheFile(path); err == nil {
 		alloc = max(allocatedBytes(fi), off) // a dense head holds at least its length
@@ -2003,6 +2155,7 @@ func (d *DiskWarmupCache) dropTailLocked(path string) bool {
 	d.tailCoverage.Delete(path)
 	if d.removed(path) {
 		d.debit(path)
+		d.dropChecks(path)
 	}
 	d.removeFile(path + coverSuffix)
 	return true

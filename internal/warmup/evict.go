@@ -186,13 +186,14 @@ type evictUnit struct {
 	tailPath   string
 	headBytes  int64
 	tailBytes  int64
+	checkBytes int64 // companions belonging to the windows present in this walk
 	newest     time.Time
 	rank       time.Time // what a class is sorted by: newest, or a later cache hit with the "read" order
 	played     bool
 	nonregular bool // at least one path is not a regular cache window
 }
 
-func (u *evictUnit) size() int64 { return u.headBytes + u.tailBytes }
+func (u *evictUnit) size() int64 { return u.headBytes + u.tailBytes + u.checkBytes }
 
 // catchupVictimKey requires a canonical cache name so the played-history lookup
 // can identify the entry.
@@ -291,6 +292,7 @@ func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (
 	units := map[string]*evictUnit{}
 	var diskTotal int64
 	ledger := map[string]int64{}
+	linked := map[string]bool{}
 	for _, e := range entries {
 		name := e.Name()
 		isTail := strings.HasSuffix(name, tailSuffix)
@@ -299,8 +301,13 @@ func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (
 			suffix = tailSuffix
 		}
 		stem, ok := strings.CutSuffix(name, suffix)
-		if !ok {
-			continue
+		full := filepath.Join(d.dir, name)
+		if !ok && !d.managedChecks(name) {
+			// Only previously charged, abandoned stages belong to the
+			// ledger. A live fill may own an uncommitted sibling.
+			if _, charged := d.ledger[full]; !charged || !strings.HasPrefix(name, fillStagePrefix) {
+				continue
+			}
 		}
 		info, err := quotaEntryInfo(root, name)
 		if os.IsNotExist(err) {
@@ -311,12 +318,22 @@ func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (
 			logf.Warn(fmt.Sprintf("[DiskWarmup] quota walk cannot stat %s: %v: total kept, nothing evicted", name, err), "name", name, "err", err)
 			return nil, false
 		}
+		if !ok {
+			// Orphans still consume quota, but never become media victims.
+			if info.Mode().IsRegular() {
+				ledger[full] = allocatedBytes(info)
+				diskTotal += ledger[full]
+				if !singleCheckFile(info) {
+					linked[full] = true
+				}
+			}
+			continue
+		}
 		u := units[stem]
 		if u == nil {
 			u = &evictUnit{key: splitCacheName(stem)}
 			units[stem] = u
 		}
-		full := filepath.Join(d.dir, name)
 		u.nonregular = u.nonregular || !info.Mode().IsRegular()
 		if isTail {
 			u.tailPath, u.tailBytes = full, allocatedBytes(info)
@@ -351,6 +368,11 @@ func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (
 	for stem, u := range units {
 		if strict && (u.nonregular || !catchupVictimKey(stem, u.key)) {
 			continue
+		}
+		for _, path := range []string{u.headPath, u.tailPath} {
+			if path != "" && !linked[path+checksSuffix] {
+				u.checkBytes += ledger[path+checksSuffix]
+			}
 		}
 		u.rank = u.newest
 		if byRead {
@@ -458,14 +480,25 @@ func (d *DiskWarmupCache) enforceQuotaBothLocked(needed int64, opts evictOpts) (
 			delete(d.ledger, p)
 			delete(d.pendingAlloc, p)
 			delete(d.fillAllocExtra, p)
+			var checksGone int64
+			checks := p + checksSuffix
+			if n, present := ledger[checks]; present && !linked[checks] {
+				if d.removeChecksAt(root, filepath.Base(checks)) {
+					checksGone = n
+					delete(d.ledger, checks)
+					delete(d.pendingAlloc, checks)
+				} else {
+					allGone = false
+				}
+			}
 			if i == 0 {
-				headGone = u.headBytes
+				headGone = u.headBytes + checksGone
 				evictedHeads.Add(1)
-				evictedHeadBytes.Add(u.headBytes)
+				evictedHeadBytes.Add(headGone)
 			} else {
-				tailGone = u.tailBytes
+				tailGone = u.tailBytes + checksGone
 				evictedTails.Add(1)
-				evictedTailBytes.Add(u.tailBytes)
+				evictedTailBytes.Add(tailGone)
 			}
 		}
 		diskTotal -= headGone + tailGone

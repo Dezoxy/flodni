@@ -549,7 +549,7 @@ func (d *DiskWarmupCache) writeDenseMarker(path string) {
 }
 
 func (d *DiskWarmupCache) openWindow(path string, held bool) (*os.File, error) {
-	if d.allocation == nil {
+	if d.allocation == nil && !d.verifyBlocks {
 		return d.openCacheFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
 	}
 	finish, ok := d.allocation.reserveMedia(0, held)
