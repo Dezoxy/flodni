@@ -59,7 +59,7 @@ while delivery is zero. Neither rate measures traffic to the device.
 Download samples expire after 45 seconds and delivery after six seconds.
 A dash indicates missing or expired data. Zero means measured inactivity.
 
-Blue lines represent positive measurements. The two download routes
+Highlighted lines represent positive measurements. The two download routes
 share one scale. Lines feeding FUSE show each source's share of total
 delivery. Branches from FUSE to individual readers use a bounded
 logarithmic scale in Mbps so small rates remain visible beside large
@@ -69,7 +69,7 @@ may not add up. The five animation speeds indicate rate bands.
 
 The delivery breakdown shows each source's rate and share of the total.
 Percentages can differ from 100% because of rounding or unattributed
-bytes. With zero total delivery there is no percentage. A solid grey
+bytes. With zero total delivery there is no percentage. A solid muted
 line means zero. A dashed line indicates a logical connection. A dotted
 line or a dash in a value means the rate is unavailable.
 

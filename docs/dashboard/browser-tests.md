@@ -29,9 +29,13 @@ Usenet keeps the selected chart period. On Overview, Playback and Cache,
 the suite scrolls down at 390 × 700 and checks that the position stays
 the same after the refreshed content appears.
 
-- `/` opens Overview by default. It checks the summary above the sessions,
-  the charts below them and the open and confirmed counts. Inspecting an
-  older chart interval leaves the current rates unchanged.
+- `/` opens Overview with the **Screening Room** heading. A five-session
+  sample shows two text-only featured sessions and keeps all five file
+  rows. The suite checks playing and paused states, Plex progress,
+  per-file delivery expiry, hidden sessions and keyboard focus across
+  polls. It checks wide labels and visible rates at 1440, 768, 390 and
+  320 pixels. The summary precedes the full list and charts follow it.
+  Inspecting an older chart interval leaves the current rates unchanged.
 - `#live-network` shows Core peer counts and rates above the diagram.
   Selecting the Readers total opens details that stay open after refresh.
   Selecting a reader by keyboard focuses the details heading. The suite
@@ -50,9 +54,11 @@ the same after the refreshed content appears.
   A second sample adds cache writes, verified demand and Usenet sources.
   Selecting an older interval checks a gap in attribution and keeps that
   selection during live updates.
-- `#playback` filters confirmed and unconfirmed sessions. It checks stall
-  and seek counts, pump position and frontier. Missing offsets have no
-  position marker. A measured zero remains visible. A separate sample with
+- `#playback` filters confirmed and unconfirmed sessions. It opens the
+  measurement guide and checks first byte, bytes served, read and failure
+  counts, stall duration, seeks, pump position, frontier and available
+  bytes ahead. Missing offsets have no position marker. A measured zero
+  remains visible. A separate sample with
   eight streams checks alternating desktop rows, gaps between mobile cards
   and summary counts. The collapsed unconfirmed group flags a read failure.
   Attention shows the affected session directly. The suite checks that
@@ -94,14 +100,17 @@ Another synthetic Core fixture exercises the optional measurements.
 It keeps file delivery active while both downloads are idle, then starts
 both downloads. The browser checks the three rates, chart ranges, gaps,
 keyboard navigation, stale data and recovery. It also checks Plex time
-separately from file offsets, seek stalls, Usenet delivery, cache source
-shares, filesystem space, article activity and lookup ratios. These
+separately from file offsets, seek stalls, recent average delivery,
+session RAM, disk and fetch totals, Usenet delivery, cache source shares,
+filesystem space, article activity and lookup ratios. These
 checks exercise Dashboard's filtering and rendering with known inputs.
 The [mounted Linux test](performance.md#mounted-linux-check) separately
 checks delivery measurements produced by Core.
 
-The suite checks anonymous and cross-site denial, no-store and CSP headers,
-private markers, browser errors, theme switching and page width at 1440,
+The suite checks the initial Dark theme, saved Light and Auto preferences
+and changes to the system appearance while Auto is selected. It checks
+anonymous and cross-site denial, no-store and CSP headers, private
+markers, browser errors, theme switching and page width at 1440,
 390 and 320 pixels. It blocks unexpected page requests and WebSockets.
 Browser certificate verification is disabled only in these disposable
 contexts. The separate HTTP checks trust the generated certificate.

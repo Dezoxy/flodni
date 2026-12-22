@@ -26,6 +26,53 @@ test('Overview distinguishes open, confirmed, unavailable and truncated observat
   assert.equal(summary({ ...core, memory: {} }), null);
 });
 
+const plex = { state: 'paused', player_label: 'Study', viewer_label: 'River_One', client: 'Plex Web',
+  decision: 'directplay', position_ms: 0, duration_ms: 5000, video_codec: 'hevc', audio_codec: 'aac', resolution: '4k' };
+
+test('featured sessions are limited to two confirmed files and leave the full list intact', () => {
+  const sessions = [
+    { ...row, confirmed: false, plex }, { ...row, source: 'unknown', plex },
+    { ...row, source: 'usenet', plex }, { ...row, title: 'Mountain Pass', player_label: 'Projector' }, row,
+  ];
+  const data = summary({ ...core, sessions, open_sessions: sessions.length });
+  assert.equal(data.rows.length, sessions.length);
+  assert.deepEqual(data.features.map(f => [f.title, f.source, f.state, f.viewer, f.device]), [
+    [row.title, 'usenet', 'paused', 'River_One', 'Study'],
+    ['Mountain Pass', 'torrent', null, null, 'Projector'],
+  ]);
+  const [first, second] = data.features;
+  assert.deepEqual([first.position, first.duration, first.decision, first.codec, first.resolution],
+    [0, 5000, 'directplay', 'hevc', '4k']);
+  assert.equal(second.position, null);
+  assert.deepEqual(summary({ ...core, sessions_visible: false, sessions: [] }).features, []);
+  assert.deepEqual(summary({ ...core, sessions: sessions.slice(0, 2) }).features, []);
+});
+
+test('featured labels and progress are screened independently of listed file offsets', () => {
+  const fixture = { ...row, title: '/private', player_label: '/private', player_offset: 4200,
+    plex: { ...plex, viewer_label: 'private@example.invalid', player_label: '/private', raw: 'private' } };
+  const [feature] = summary({ ...core, sessions: [fixture] }).features;
+  assert.equal(feature.title, 'Hidden title');
+  assert.equal(feature.viewer, null);
+  assert.equal(feature.device, 'Plex Web');
+  assert.doesNotMatch(JSON.stringify(feature), /private/);
+  const invalid = { ...fixture, plex: { ...plex, position_ms: 5001 } };
+  const [bad] = summary({ ...core, sessions: [invalid] }).features;
+  assert.equal(bad.position, null);
+  assert.equal(bad.duration, null);
+});
+
+test('featured FUSE rates preserve measured zero and expire independently of torrent download', () => {
+  const activity = { delivery_bps: 0, age_ms: 5500, interval_ms: 2000, average_bps: 20000,
+    buffer_seconds: null, ram_bytes: null, disk_bytes: null, fetch_bytes: null };
+  const sessions = [{ ...row, activity, rate_bps: 8000000 }, row];
+  const data = summary({ ...core, sessions }, 0.5);
+  assert.deepEqual(data.features.map(f => f.delivery), [0, null]);
+  assert.equal(summary({ ...core, sessions }, 0.501).features[0].delivery, null);
+  assert.equal(summary({ ...core, sessions: [{ ...row, activity: { ...activity, delivery_bps: -1 } }] })
+    .features[0].delivery, null);
+});
+
 test('swarm expires after 45 seconds independently of memory and sessions', () => {
   assert.equal(summary(core).swarm.seeders, null);
   assert.equal(summary(core, 1).swarm, null);

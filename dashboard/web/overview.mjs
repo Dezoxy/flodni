@@ -1,4 +1,4 @@
-import { watchVisible } from './app.mjs';
+import { watchVisible, plexDetails, safeText, sessionActivity } from './app.mjs';
 
 export const view = { id: 'overview', title: 'Overview', group: 'Monitor', icon: 'overview', render };
 
@@ -30,12 +30,31 @@ function session(row) {
   return result;
 }
 
+// Use labels and readings from the same confirmed file. The webhook
+// label is torrent-only, and confirmation alone says nothing about pause.
+function feature(row, source, elapsedMs) {
+  const plex = plexDetails(source);
+  const known = value => value === 'unknown' ? null : value ?? null;
+  const player = row.source === 'torrent' && safeText(source.player_label, 64) ? source.player_label : null;
+  const activity = sessionActivity(source, elapsedMs);
+  return {
+    title: row.title, source: row.source,
+    viewer: plex?.viewer_label ?? null, device: plex?.player_label ?? player ?? known(plex?.client),
+    state: known(plex?.state), decision: known(plex?.decision),
+    codec: known(plex?.video_codec), resolution: known(plex?.resolution),
+    position: row.plex?.position_ms ?? null, duration: row.plex?.duration_ms ?? null,
+    delivery: activity?.delivery_bps ?? null,
+    deliveryUntil: activity ? Date.now() + 6001 - activity.age_ms - elapsedMs : null,
+  };
+}
+
 export function summary(core, elapsed = 0) {
   if (typeof core?.version !== 'string' || !/^(dev|v?\d{4}\.(?:[1-9]|1[0-2])\.\d{1,10})$/.test(core.version) ||
       !count(core.open_sessions) || !count(core.uptime_seconds) || !core.memory) return null;
   const { used_bytes: used, active_bytes: active, budget_bytes: budget, entries } = core.memory;
   if (![used, active, budget, entries].every(count)) return null;
   let rows = null;
+  const features = [];
   if ('sessions_visible' in core || 'sessions' in core) {
     if (typeof core.sessions_visible !== 'boolean' || !Array.isArray(core.sessions) ||
         core.sessions.length > Math.min(core.open_sessions, 64) ||
@@ -43,6 +62,11 @@ export function summary(core, elapsed = 0) {
     if (core.sessions_visible) {
       rows = core.sessions.map(session);
       if (rows.includes(null)) return null;
+      for (const [i, row] of rows.entries()) {
+        if (!row.confirmed || row.source === 'unknown') continue;
+        features.push(feature(row, core.sessions[i], Math.round(elapsed * 1000)));
+        if (features.length === 2) break;
+      }
     }
   }
   let swarm = null, stale = false;
@@ -58,7 +82,7 @@ export function summary(core, elapsed = 0) {
     }
   }
   return { version: core.version, uptime: core.uptime_seconds, used, active, budget, entries,
-    total: core.open_sessions, rows, swarm, stale, traffic: trafficSnapshot(core, Math.round(elapsed * 1000)) };
+    total: core.open_sessions, rows, features, swarm, stale, traffic: trafficSnapshot(core, Math.round(elapsed * 1000)) };
 }
 
 // Core reports both clocks in whole seconds. A single observation can
@@ -296,6 +320,66 @@ function sessions(body, data) {
   body.replaceChildren(el('p', 'ov-note muted', note + ' · ' + confirmed + ' confirmed in view'), list);
 }
 
+function featuredSessions(signal, playback) {
+  const node = el('section', 'ov-features');
+  node.hidden = true;
+  const title = el('h2', '', 'Featured sessions');
+  title.id = 'ov-feature-title';
+  node.setAttribute('aria-labelledby', title.id);
+  const header = el('div', 'ov-between');
+  const details = link('playback', 'Playback details');
+  header.append(title, details);
+  const cards = el('div', 'ov-feature-list');
+  node.append(header, cards);
+
+  const timers = [];
+  function stop() {
+    timers.forEach(clearTimeout);
+    timers.length = 0;
+  }
+  signal.addEventListener('abort', stop, { once: true });
+
+  function card(row) {
+    const item = el('article', 'ov-feature');
+    const state = { playing: 'Now playing', paused: 'Paused' }[row.state] ?? 'Confirmed';
+    const decision = { directplay: 'Direct Play', copy: 'Stream copy', transcode: 'Transcode' }[row.decision];
+    const spec = [row.source === 'torrent' ? 'Torrent' : 'Usenet', decision,
+      row.codec?.toUpperCase(), row.resolution?.toUpperCase()].filter(Boolean).join(' · ');
+    item.append(el('span', 'ov-feature-state', state), el('h3', '', row.title), el('span', 'ov-feature-spec', spec));
+    const meta = el('div', 'ov-feature-meta');
+    if (row.viewer) meta.append(el('span', '', row.viewer));
+    if (row.device) meta.append(el('span', '', row.device));
+    const rate = el('strong', 'ov-feature-rate', 'FUSE —');
+    const remaining = row.deliveryUntil - Date.now();
+    if (remaining > 0) {
+      rate.textContent = 'FUSE ' + flowRate(row.delivery);
+      timers.push(setTimeout(() => { rate.textContent = 'FUSE —'; }, remaining));
+    }
+    meta.append(rate);
+    item.append(meta);
+    if (row.position !== null) {
+      const time = el('div', 'ov-feature-time');
+      if (row.duration !== null) {
+        const progress = el('progress');
+        progress.setAttribute('aria-label', 'Plex playback progress');
+        progress.max = row.duration;
+        progress.value = row.position;
+        time.append(progress);
+      }
+      time.append(el('span', '', mediaTime(row.position) + (row.duration === null ? '' : ' / ' + mediaTime(row.duration))));
+      item.append(time);
+    }
+    return item;
+  }
+
+  return { node, update(rows = []) {
+    stop();
+    if (!rows.length && details === document.activeElement) playback.focus({ preventScroll: true });
+    node.hidden = !rows.length;
+    cards.replaceChildren(...rows.map(card));
+  } };
+}
+
 function render(container, { signal }) {
   const warning = el('p', 'panel issue');
   warning.hidden = true;
@@ -311,12 +395,14 @@ function render(container, { signal }) {
   traffic.node.hidden = true;
   let aggregate = false;
   const activity = panel('Torrents', link('live-network', 'Live network'));
-  const files = panel('File sessions', link('playback', 'Playback'));
+  const playback = link('playback', 'Playback');
+  const featured = featuredSessions(signal, playback);
+  const files = panel('File sessions', playback);
   const footer = el('div', 'ov-between ov-footer muted');
   footer.append(el('span', '', 'Open files can include scans. Offsets measure file position in bytes.'),
     link('service-health', 'Service health'));
   grid.append(speed.node, traffic.node, activity.node);
-  container.replaceChildren(warning, overview, files.node, grid, footer);
+  container.replaceChildren(warning, featured.node, overview, files.node, grid, footer);
 
   function display(data, error) {
     warning.hidden = !error;
@@ -327,6 +413,7 @@ function render(container, { signal }) {
     speed.node.hidden = aggregate;
     traffic.node.hidden = !aggregate;
     total.textContent = number(data?.total);
+    featured.update(data?.features);
     traffic.update(data?.traffic);
     if (!aggregate) download(speed.body, data);
     resources(activity.body, data);

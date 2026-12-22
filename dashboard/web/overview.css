@@ -1,3 +1,64 @@
+.ov-features, .ov-feature-list { display: grid; gap: var(--gap); }
+.ov-features h2, .ov-feature-state, .ov-feature-spec {
+  font: 600 .76rem/1.45 system-ui, sans-serif;
+  letter-spacing: .18em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.ov-feature {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  overflow-wrap: anywhere;
+  padding-bottom: var(--gap);
+  border-bottom: 1px solid var(--line);
+}
+.ov-feature h3 { margin: 0; font: 500 clamp(2.1rem, 3vw, 3.8rem)/1.07 var(--display); letter-spacing: -.04em; }
+.ov-feature-state, .ov-feature-rate { color: var(--focus); }
+.ov-feature-state::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 10px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 2px;
+}
+.ov-feature-meta, .ov-feature-time { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.ov-feature-meta { font-size: 1.04rem; margin-block: 8px 3px; }
+.ov-feature-meta > * + * { padding-left: 14px; border-left: 1px solid var(--edge); }
+.ov-feature-time { color: var(--muted); font: 500 .9rem/1.4 var(--mono); }
+.ov-feature-time progress {
+  flex: 1;
+  min-width: 0;
+  height: 5px;
+  border: none;
+  border-radius: 4px;
+  appearance: none;
+  background: var(--line);
+  overflow: hidden;
+}
+.ov-feature-time progress::-webkit-progress-bar { background: var(--line); }
+.ov-feature-time progress::-webkit-progress-value { background: var(--focus); }
+.ov-feature-time progress::-moz-progress-bar { background: var(--focus); }
+@container (min-width: 851px) {
+  .ov-feature-list { grid-template-columns: repeat(auto-fit, minmax(40%, 1fr)); gap: 3vw; }
+  .ov-feature { grid-template-rows: auto 1fr auto auto auto; }
+}
+@container (max-width: 850px) {
+  .ov-feature { gap: 5px; }
+  .ov-features h2, .ov-feature-spec, .ov-feature-state { font-size: .69rem; letter-spacing: .11em; }
+  .ov-feature-meta { font-size: .95rem; margin-block: 6px; gap: 6px 10px; }
+  .ov-feature-meta > * + * { padding-left: 10px; }
+}
+@container (max-width: 400px) {
+  .ov-feature h3 { font-size: 1.96rem; }
+  .ov-feature-meta { font-size: .85rem; gap: 5px 8px; }
+  .ov-feature-meta > * + * { padding-left: 8px; }
+  .ov-feature-time { font-size: .78rem; }
+}
+
 .ov-grid-panels {
   display: grid;
   grid-template-columns: minmax(0, 1.85fr) minmax(330px, 1fr);

@@ -29,9 +29,9 @@ activity and volume guard details. The section stays open across polls.
 
 ![Expanded Cache diagnostics showing torrent delivery, warmup, evictions and the volume guard](../screenshots/dashboard-cache.png)
 
-*Synthetic data. Core serves 24 Mbps from RAM and warm disk together
-while the engine fetch rate is zero. The disk cache tracks 172 GiB
-on a filesystem with 120 GiB available.*
+*Synthetic data in the previous layout. Core serves 24 Mbps from RAM
+and warm disk together while the engine fetch rate is zero. The disk
+cache tracks 172 GiB on a filesystem with 120 GiB available.*
 
 ## Torrent delivery
 

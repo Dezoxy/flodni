@@ -182,7 +182,7 @@ export function findViews(query, registry = views) {
 }
 
 export function themePreference(value) {
-  return ['light', 'dark'].includes(value) ? value : 'auto';
+  return ['light', 'dark', 'auto'].includes(value) ? value : 'dark';
 }
 
 const services = [
@@ -525,7 +525,7 @@ function appearance() {
   const root = document.documentElement;
   try {
     root.dataset.theme = themePreference(localStorage.getItem(key));
-  } catch { /* Storage can be disabled. Keep the system default. */ }
+  } catch { /* Storage can be disabled. Keep the initial dark theme. */ }
   for (const button of document.querySelectorAll('input[name=theme]')) {
     button.checked = button.value === root.dataset.theme;
     button.onchange = () => {
@@ -571,8 +571,8 @@ function start() {
     active = new AbortController();
     const { signal } = active;
     document.title = view.title + ' · Flodni Dashboard';
-    byId('group').textContent = view.group;
-    byId('title').textContent = view.title;
+    byId('group').textContent = view.id === 'overview' ? 'Monitor · Overview' : view.group;
+    byId('title').textContent = view.id === 'overview' ? 'Screening Room' : view.title;
     const update = byId('update');
     update.textContent = view.refresh;
     const connection = byId('connection');
