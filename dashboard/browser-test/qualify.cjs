@@ -3,7 +3,7 @@ const { chromium, webkit } = require('playwright-core');
 const { withDashboard } = require('./server.cjs');
 
 const routes = {
-  overview: { api: ['core'], selector: '.ov-session', evidence: '2 open · 1 confirmed' },
+  overview: { api: ['core'], selector: '.ov-session', evidence: '2 open · 1 confirmed', check: screeningRoom },
   'live-network': { api: ['core'], selector: '.net-panel', evidence: 'Peers 40' },
   playback: { api: ['core'], selector: '.pb-session', evidence: 'Winter Atlas', check: playback },
   cache: { api: ['core'], selector: '.ca-main', evidence: '172.0 GiB', check: cache },
@@ -11,7 +11,7 @@ const routes = {
   trends: { api: ['bridge'], selector: '.tr-total', evidence: 'New jobs', check: trends },
   'movies-tv': { api: ['movies'], selector: '.mv-card', evidence: 'Paper Moons', check: library },
   imports: { api: ['bridge'], selector: '.import-list', evidence: 'Winter Atlas', check: navigation },
-  'service-health': { api: ['version', 'core', 'bridge'], selector: '.health-cards section:first-child dd:text-is("2026.12.6")', evidence: 'Recent checks', check: recovery },
+  'service-health': { api: ['version', 'core', 'bridge'], selector: '.health-cards section:first-child dd:text-is("2026.12.7")', evidence: 'Recent checks', check: recovery },
 };
 const shell = ['/', '/app.mjs', '/style.css'];
 const assets = id => id === 'service-health' ? [] : ['/' + id + '.css', '/' + id + '.mjs'];
@@ -65,6 +65,64 @@ async function metric(page, label, expected, scope = page) {
   assert.equal(await value.innerText(), expected);
 }
 
+async function screeningRoom(page, lab) {
+  const cards = page.locator('.ov-feature');
+  const rates = cards.locator('.ov-feature-rate');
+  const playback = page.locator('.ov-features a[href="#playback"]');
+  assert.equal(await page.locator('#title').textContent(), 'Screening Room');
+  assert.equal(await cards.count(), 1);
+  assert.match(await cards.textContent(), /Confirmed/);
+  assert.equal(await rates.innerText(), 'FUSE —');
+  assert.equal(await cards.locator('progress').count(), 0);
+  assert.equal(await page.locator('.ov-session').count(), 2);
+  await playback.focus();
+  lab.viewers = { count: 5 };
+  await poll(page, lab);
+  await cards.nth(1).waitFor();
+  assert.equal(await cards.count(), 2);
+  assert.equal(await cards.locator('img, picture, video, canvas').count(), 0);
+  assert.equal(await page.locator('.ov-session').count(), 5);
+  assert.deepEqual(await rates.allTextContents(), ['FUSE 24.0 Mbps', 'FUSE 8.0 Mbps']);
+  const [first, second] = await cards.allTextContents();
+  for (const text of ['Now playing', 'Winter Atlas Episode 1', 'River', 'Living room TV']) assert.ok(first.includes(text));
+  for (const text of ['Paused', 'Paper Moons 2025', 'River', 'Study']) assert.ok(second.includes(text));
+  assert.deepEqual(await cards.locator('progress').evaluateAll(nodes => nodes.map(n => [n.value, n.max])),
+    [[745000, 4425000], [312000, 5430000]]);
+  assert.ok(await playback.evaluate(link => link === document.activeElement));
+
+  // The next sample includes a wide viewer name. It must wrap without
+  // hiding the per-file rate or triggering an artwork request.
+  lab.viewers = {};
+  await poll(page, lab);
+  await cards.first().filter({ hasText: 'Éva_2' }).waitFor();
+  for (const width of [1440, 768, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    const [left, right] = await cards.evaluateAll(nodes => nodes.map(node => {
+      const { left, top, bottom, right } = node.getBoundingClientRect();
+      return { left, top, bottom, right, fits: node.clientWidth > 0 && node.scrollWidth <= node.clientWidth };
+    }));
+    assert.ok(left.fits && right.fits && right.right <= width, 'featured sessions overflow at ' + width);
+    if (width === 1440) assert.ok(right.left > left.right, 'wide overview needs two columns');
+    else assert.ok(right.top > left.bottom, 'narrow overview needs stacked sessions');
+    assert.ok(await rates.last().isVisible());
+  }
+  await page.clock.runFor(1501);
+  assert.deepEqual(await rates.allTextContents(), ['FUSE —', 'FUSE —']);
+  assert.match(await cards.first().innerText(), /Éva_2/);
+  lab.expect([]);
+  lab.viewers = { hidden: true };
+  await page.clock.runFor(499);
+  await cards.first().waitFor({ state: 'detached' });
+  assert.equal(await page.locator('.ov-session').count(), 0);
+  assert.ok(await page.locator('main a[href="#playback"]:focus').isVisible());
+  assert.ok(!(await page.content()).includes('Éva_2'));
+  lab.expect(['core']);
+  lab.viewers = null;
+  await poll(page, lab);
+  await cards.first().waitFor();
+  await loaded(page, 'overview');
+}
+
 async function playback(page) {
   await click(page, 'Confirmed');
   await page.locator('.pb-toggle').click();
@@ -72,6 +130,12 @@ async function playback(page) {
   await metric(page, 'After seek', '1');
   await metric(page, 'Pump position', '4.0 GiB');
   await metric(page, 'Piece frontier', '3.0 GiB');
+  await metric(page, 'Available ahead', '1.0 GiB');
+  await metric(page, 'First byte', '79 ms');
+  await metric(page, 'Served', '2.0 GiB');
+  await metric(page, 'Reads', await page.evaluate(() => (8212).toLocaleString()));
+  await metric(page, 'Failed reads', '1');
+  await metric(page, 'Longest stall', '115 ms');
   assert.equal(await page.locator('circle.pb-offset-1').getAttribute('cx'), '50%');
   await click(page, 'Unconfirmed');
   await page.locator('.pb-toggle').click();
@@ -80,6 +144,7 @@ async function playback(page) {
   await metric(page, 'Pump position', '—');
   assert.equal(await page.locator('.pb-scale').count(), 0);
   assert.equal(await page.locator('.pb-name h3').innerText(), 'Hidden title');
+  await disclose(page, '.pb-key');
 }
 
 async function concurrentPlayback(page, lab) {
@@ -588,6 +653,10 @@ async function telemetry(page, lab) {
   await metric(page, 'Delivery', '24.0 Mbps');
   await metric(page, 'Est. coverage', '≈ 4m 16s');
   await metric(page, 'RAM', '1.0 GiB');
+  await metric(page, 'Disk', '768.0 MiB');
+  await metric(page, 'Fetch', '256.0 MiB');
+  await metric(page, 'Recent average', '33.6 Mbps');
+  assert.equal(await page.locator('.pb-events li').count(), 2);
   assert.equal(await page.locator('.pb-legend .pb-read').innerText(), 'Last read 1.0 MiB');
   assert.equal(await page.locator('.pb-scale .pb-verified').getAttribute('width'), '12.5%');
   assert.match(await page.locator('.pb-events .pb-seek').innerText(), /seek/);
@@ -1008,11 +1077,21 @@ async function visit(browser, lab, id) {
       await page.clock.install({ time: now });
       await page.clock.pauseAt(now + 1000);
     }
+    const savedTheme = lab.telemetry ? 'auto' : lab.concurrent ? 'light' : null;
+    if (savedTheme) await page.addInitScript(theme => localStorage.setItem('flodni-dashboard-theme', theme), savedTheme);
     await page.goto(lab.origin + (id === 'overview' ? '/' : '/#' + id));
     await loaded(page, id);
     assert.equal(await page.locator('a[href="#settings"]').count(), 0);
     lab.expect(routes[id].api, [...shell, ...assets(id)]);
     assert.ok(lab.safe(await page.content()), 'private DOM marker');
+    assert.equal(await page.locator('html').getAttribute('data-theme'), savedTheme ?? 'dark');
+    assert.equal(await page.locator('input[name=theme]:checked').inputValue(), savedTheme ?? 'dark');
+    if (savedTheme === 'auto') {
+      for (const colorScheme of ['light', 'dark', 'light']) {
+        await page.emulateMedia({ colorScheme });
+        assert.equal(await page.locator('html').evaluate(node => getComputedStyle(node).colorScheme), colorScheme);
+      }
+    }
     await page.getByText('Dark', { exact: true }).click();
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
     for (const width of [1440, 390, 320]) {

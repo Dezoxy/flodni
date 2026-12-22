@@ -52,10 +52,12 @@ test('view search accepts Ctrl+K and Cmd+K without stealing other shortcuts', ()
   }
 });
 
-test('theme preferences default to the system appearance', () => {
+test('new viewers start in dark mode and explicit preferences including Auto survive', async () => {
+  const html = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
+  assert.match(html, /<html [^>]*data-theme="dark"/);
   for (const name of ['light', 'dark', 'auto']) assert.equal(themePreference(name), name);
   for (const name of [null, 'sepia', 'constructor', undefined]) {
-    assert.equal(themePreference(name), 'auto');
+    assert.equal(themePreference(name), 'dark');
   }
 });
 

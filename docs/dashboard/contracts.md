@@ -41,7 +41,7 @@ verified by Core and included in its nonempty email allowlist.
 | `GET /movies-tv.css`, `GET /movies-tv.mjs` | Viewer | Movies and TV assets |
 | `GET /imports.css`, `GET /imports.mjs` | Viewer | Imports assets |
 | `GET /settings.css`, `GET /settings.mjs` | Viewer | Static Settings assets without configuration data |
-| `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.6"}` |
+| `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.7"}` |
 | `GET /api/core` | Viewer | Core version, uptime, session count, swarm, memory and optional traffic, playback, cache and Usenet details |
 | `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs, optional grouped totals and daily history |
 | `GET /api/movies` | Viewer | Movie stubs from Core `GET /api/library/list?type=movies` |
@@ -194,8 +194,9 @@ every connected Dashboard viewer. The optional `plex.player_label` shares
 the short lifetime of its Plex sample. Core stops returning a webhook
 label 30 minutes after its event. It clears the
 expired label from RAM at the next session sweep or sooner if a summary
-reads it. Playback and [Live network](live-network.md) reader circles
-prefer a matched Plex player label. The circles fall back to a confirmed
+reads it. Playback, [featured sessions](overview.md#featured-sessions)
+and [Live network](live-network.md) reader circles prefer a matched Plex
+player label. Featured sessions and reader circles fall back to a confirmed
 torrent's webhook label, then a recognized Plex client. The Readers
 detail lists distinct webhook labels from confirmed torrent sessions.
 

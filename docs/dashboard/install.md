@@ -30,11 +30,16 @@ added the live pump marker in Dashboard `2026.12.5`. It appears when Core
 supplies [`pump_offset`](playback-api.md#reading-a-row). With older Core
 builds, Pump position shows a dash and the marker is absent.
 
-Dashboard source `2026.12.6` adds
+Dashboard `2026.12.6` added
 [reader details](live-network.md#inspect-a-reader) to Live network
 using existing Core session data. No new credentials
 or media mounts are required. Without visible confirmed sessions,
 the diagram keeps the Readers total. Viewer names remain optional.
+
+Dashboard source `2026.12.7` adds [Screening Room](overview.md) to
+Overview using the existing Core summary. It requires no new routes,
+tokens or source upgrades. Browsers without a saved theme start in
+**Dark**. Select **Auto** to follow the system appearance.
 
 The optional Dashboard image uses `ghcr.io/dezoxy/flodni-dashboard`.
 Each service has its own release process. The Dashboard

@@ -17,10 +17,13 @@ identity in addition to the viewer login. Core persists the changes.
 
 ![Dashboard Overview showing open sessions and transfer rates with sample data](../docs/screenshots/dashboard-overview.png)
 
+*Sample data in the earlier Overview layout, before Screening Room.*
+
 ## Views
 
-Open Overview to compare file delivery with downloads. If a viewer is
-buffering, switch to Playback to inspect the individual session.
+Open Overview for **Screening Room**. It highlights up to two confirmed
+file sessions and keeps the full list below the summary. Compare file
+delivery with downloads or open Playback to inspect a session.
 
 | View | What to check | Source |
 |---|---|---|
@@ -89,9 +92,13 @@ or later. Running the viewer requires only the Dashboard binary.
 [Dashboard 2026.12.4](https://github.com/Dezoxy/flodni/releases/tag/dashboard-v2026.12.4)
 introduced the redesigned views and separate rows for concurrent sessions.
 Dashboard `2026.12.5` added a live pump marker in Playback when Core
-supplies the position. [Source version 2026.12.6](VERSION) adds selectable
+supplies the position. Dashboard `2026.12.6` added selectable
 [reader circles](../docs/dashboard/live-network.md#inspect-a-reader)
 with measured file delivery, device labels and optional viewer names.
+
+[Source version 2026.12.7](VERSION) adds
+[featured sessions](../docs/dashboard/overview.md#featured-sessions)
+and starts in Dark mode unless the browser has a saved theme.
 The [browser tests](../docs/dashboard/browser-tests.md) exercise up to
 64 synthetic sessions. Verify the
 [release pairing](../docs/dashboard/install.md#release-pairing) and

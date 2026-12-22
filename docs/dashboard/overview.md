@@ -12,7 +12,29 @@ entry, on manual refresh and every two seconds while visible. Changing
 views or hiding the tab stops requests. **Reachable** means Dashboard
 returned a valid summary. It says nothing about a particular media file.
 
-The top row shows **Open sessions** across Core and the latest measured
+## Featured sessions
+
+**Screening Room** highlights the first two visible confirmed torrent
+or Usenet sessions in Core's response. Two files with the same title
+can both appear. With no eligible sessions the section stays hidden.
+The text comes from the same summary as the full **File sessions** list.
+Dashboard makes no artwork requests.
+
+- **Now playing** and **Paused** come from a matched Plex session.
+  **Confirmed** means Core confirmed the session but the Plex state is
+  unknown. A progress bar requires both a valid Plex position and duration.
+- A file can show its source, playback method, video codec, resolution
+  and optional [viewer and device labels](playback-api.md). The device
+  label falls back from the Plex player to a torrent webhook label,
+  then a recognized Plex client.
+- **FUSE** measures successful file reads for this session. A measured
+  zero can appear while Plex plays from its buffer. A dash means the
+  rate is missing or older than six seconds, including request time.
+  This rate expires independently of the torrent download sample.
+
+## Summary and file sessions
+
+The summary shows **Open sessions** across Core and the latest measured
 file delivery, torrent and Usenet rates. A dash means unavailable. A zero
 means Core observed no traffic on that path. Inspecting an earlier chart
 interval leaves these current rates unchanged.
@@ -35,8 +57,8 @@ usage follow the sessions.
   counts. A dash means unavailable.
 - **Torrents** counts open torrents and their peer connections. A peer can
   appear on multiple torrents. Core can report an unknown seeder total.
-- **RAM buffer** shows cached payload against the budget. The dark segment
-  is the portion accessed within 120 seconds. Used includes active bytes.
+- **RAM buffer** shows cached payload against the budget. Active bytes
+  were accessed within 120 seconds. Used includes active bytes.
 - **File sessions** can include media scans. Core can confirm a row
   through a playback event or an exact [Plex match](playback-api.md).
   Only displayed rows contribute to the confirmation count. Older or

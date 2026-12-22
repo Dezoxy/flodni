@@ -9,7 +9,9 @@ appears only after successful verification.
 
 ## Using the page
 
-Open `/` for Overview. Each fragment selects a view in the browser.
+Open `/` for Overview. Its heading reads **Screening Room**. Use
+**Overview** in navigation and search. Each fragment selects a view
+in the browser.
 
 | Group | View | Fragment | Data on entry |
 | --- | --- | --- | --- |
@@ -45,8 +47,9 @@ Open `/` for Overview. Each fragment selects a view in the browser.
 - Use the button beside the Flodni logo to collapse the desktop sidebar
   to icons. Select it again to restore the labels. At 760 pixels or less,
   the bottom bar links to Overview, Playback, Live network and Imports.
-  **More** opens all nine views and the appearance controls. Press Escape
-  or use the close button to dismiss the drawer.
+  **More** opens the full navigation and appearance controls, including
+  Settings for verified administrators. Press Escape or use the close
+  button to dismiss the drawer.
 - Use **Find a view** to filter by group or title. On mobile, tap the
   search icon. On either layout, press Ctrl+K or Command+K to focus the
   search field. Press Enter to open the first match, use the arrow keys to
@@ -60,7 +63,8 @@ Open `/` for Overview. Each fragment selects a view in the browser.
 - Service health switches from three cards across to stacked cards when
   space is tight. Recent checks keeps all four columns visible, including
   the check time.
-- **Auto** follows the system appearance. **Light** and **Dark** override
+- Dashboard starts in **Dark** unless the browser has a saved preference.
+  **Auto** follows the system appearance. **Light** and **Dark** override
   it. Local storage keeps `flodni-dashboard-theme` and an administrator's
   Simple or Advanced preference in `flodni-dashboard-settings-mode`.
   If storage is disabled the selection lasts for this page.
