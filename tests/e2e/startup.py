@@ -72,20 +72,6 @@ echo "$((10#${between/./} - 10#${first/./})) $((10#${last/./} - 10#${between/./}
 """
 
 
-def images(refs):
-    # Resolve each tag once. Every subsequent create gets the local content ID.
-    ids = []
-    architectures = set()
-    for ref in refs:
-        info = cap.docker("image", "image", "inspect", "--format", "{{.Id}} {{.Os}} {{.Architecture}}", ref)
-        match = re.fullmatch(r"(sha256:[0-9a-f]{64}) linux ([a-z0-9_]+)", info)
-        cap.require(match, "Linux image")
-        ids.append(match[1])
-        architectures.add(match[2])
-    cap.require(len(set(ids)) == 3 and len(architectures) == 1, "image comparison")
-    return ids
-
-
 def movie(core_image, seeder_image):
     # The runner is serial. Scope the alternate stack settings to this case.
     original = cap.CONFIG
@@ -166,7 +152,7 @@ def main(argv=None):
     pairs = int(args[4]) if len(args) == 5 else 10
     stage = "images"
     try:
-        base, candidate, seeder = images(args[:3])
+        base, candidate, seeder = cap.local_image_ids(args[:3], 3)
         cores = {"base": base, "candidate": candidate}
         rows = []
         for pair in range(1, pairs + 1):

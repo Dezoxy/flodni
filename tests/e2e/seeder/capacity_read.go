@@ -124,12 +124,12 @@ func (reader *capacityReader) measure(hold capacitySpan) capacityViewer {
 	return m
 }
 
-func checkCapacityHold(mode string, hold, seek capacitySpan, viewers []capacityViewer) error {
+func checkCapacityHold(mode string, minimum time.Duration, hold, seek capacitySpan, viewers []capacityViewer) error {
 	if seek.start.After(hold.start) || !seek.end.After(hold.end) {
 		return errors.New("viewer D: seek did not span source hold")
 	}
 	if interruptedCase(mode) {
-		if hold.end.Sub(hold.start) < 2*time.Second {
+		if hold.end.Sub(hold.start) < minimum {
 			return errors.New("source hold too short")
 		}
 		for id := range 3 {
@@ -319,7 +319,7 @@ func waitCapacityHeld(ctx context.Context, out string, seekDone <-chan struct{})
 	}
 }
 
-func capacityHold(ctx context.Context, mode, out string, seekDone <-chan struct{}) (capacitySpan, error) {
+func capacityHold(ctx context.Context, mode, out string, seekDone <-chan struct{}, duration time.Duration) (capacitySpan, error) {
 	var hold capacitySpan
 	early := errors.New("viewer D: seek completed before release")
 	if mode != "mixed-cut" {
@@ -337,7 +337,7 @@ func capacityHold(ctx context.Context, mode, out string, seekDone <-chan struct{
 			return hold, context.Cause(ctx)
 		case <-seekDone:
 			return hold, early
-		case <-time.After(2 * time.Second):
+		case <-time.After(duration):
 		}
 	}
 	resumed := filepath.Join(out, "source.resumed")
@@ -451,9 +451,12 @@ func readCapacity(ctx context.Context, mode, out, mount string) (capacityReport,
 
 func readCapacityWithPoll(ctx context.Context, mode, out, mount string, client *http.Client) (capacityReport, error) {
 	report := capacityReport{Case: mode}
+	cut, err := cutConfig(mode)
+	if err != nil {
+		return report, err
+	}
 	viewers := 4
 	if mode == "matrix" {
-		var err error
 		viewers, report.Layout, report.Mbps, err = matrixConfig()
 		if err != nil {
 			return report, err
@@ -518,6 +521,11 @@ func readCapacityWithPoll(ctx context.Context, mode, out, mount string, client *
 			case <-phases.prefixDone:
 			}
 		}
+		if cut.playback != "" {
+			if err := cut.prepare(ctx, client, out, readers[3].name); err != nil {
+				return report, err // deferred cancellation releases the prefix barrier
+			}
+		}
 		close(phases.proceed)
 	}
 	var evidence pollEvidence
@@ -550,7 +558,7 @@ func readCapacityWithPoll(ctx context.Context, mode, out, mount string, client *
 				scanDone <- scan
 			}()
 		}
-		hold, err = capacityHold(ctx, mode, out, phases.seekDone)
+		hold, err = capacityHold(ctx, mode, out, phases.seekDone, cut.hold)
 		if err != nil {
 			return report, err
 		}
@@ -590,7 +598,7 @@ func readCapacityWithPoll(ctx context.Context, mode, out, mount string, client *
 			}
 		}
 	}
-	return report, checkCapacityHold(mode, hold, readers[3].reads[capacityPrefix], report.Viewers)
+	return report, checkCapacityHold(mode, cut.hold, hold, readers[3].reads[capacityPrefix], report.Viewers)
 }
 
 func runCapacityRead(out string) error {

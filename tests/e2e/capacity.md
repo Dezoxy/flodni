@@ -182,6 +182,61 @@ Only the matrix workloads sample the source rate. Each complete repeat
 compares A, B and C separately against that repeat's mixed baseline for
 both interruptions. Require a zero exit and a final `complete` event.
 
+## Source withdrawal and reconnect
+
+Use the local Docker and FUSE setup above. Build distinct Core and
+seeder images for the same Linux architecture from a committed checkout
+that includes the test. Run the same `mixed-cut` workload with two
+different holds to compare recovery.
+
+```bash
+set -eo pipefail
+git archive HEAD | docker build -f docker/Dockerfile -t flodni:capacity -
+git archive HEAD | docker build -f docker/Dockerfile --target e2e-seeder -t flodni-e2e-seeder:capacity -
+python3 -B tests/e2e/reconnect.py flodni:capacity flodni-e2e-seeder:capacity \
+  --hold-ms 2000 --playback confirmed --redial on
+python3 -B tests/e2e/reconnect.py flodni:capacity flodni-e2e-seeder:capacity \
+  --hold-ms 4000 --playback confirmed --redial on
+```
+
+Choose `--playback confirmed` or `--playback unconfirmed` independently
+of `--redial on` or `--redial off`. Redial changes only the disposable
+Core's `redial_dropped_peer` setting. Use `--repeats 3` for three fresh
+runs of a case. The default is one. The existing `--mixed` and
+`--mixed-default` profiles still use two seconds.
+
+After each viewer finishes 48 reads, the reader checks that D has an
+active, unconfirmed session. The confirmed case sends a synthetic play
+webhook for D and requires that same session to become confirmed before
+the seeder withdraws D's torrent. The unconfirmed case sends no webhook.
+D's tail read must span the hold, all bytes must match and A, B and C
+must each complete at least two verified reads during the hold.
+
+Read the JSON Lines output for each repeat. A successful `case` reports
+verified bytes, D's `seek_ms`, the reader's monotonic `hold_ms`, and the
+other viewers' `during_hold` counts and stalls. After a read failure the
+runner still tries to collect the following evidence before cleanup.
+
+- `delta` counts FUSE read timeouts, accepted peer redials and matched and
+  unmatched webhooks across Core. A pass requires zero timeouts, no
+  unmatched webhooks and exactly one match for confirmed playback or
+  none for unconfirmed. Redial on requires at least one accepted peer
+  address and off requires zero. Acceptance alone cannot prove that D
+  reconnected or received data.
+- `markers` reports which steps the reader and seeder reached.
+  `held_to_release_ms` and `held_to_resume_ms` use the marker files' wall
+  clock timestamps. They show when the reader released the hold and when
+  the seeder restored the torrent relative to the withdrawal marker.
+
+Both requested holds are minimums. Check the actual times in each row.
+For the 2000 ms case, if either `hold_ms` or `held_to_resume_ms` reaches
+the 3000 ms redial delay, the runner reports an inconclusive
+`short_hold_overrun` and exits nonzero.
+
+Require exit zero and a final `summary` covering all repeats. A `failed`
+event stops the run and returns nonzero, even for an expected read error.
+This test leaves Core's reconnect behavior unchanged.
+
 ## Overload matrix
 
 Run `make e2e-overload` for five fresh repeats of 12 cases (60 stacks).
