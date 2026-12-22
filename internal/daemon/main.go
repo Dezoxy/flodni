@@ -423,14 +423,20 @@ func Run() {
 	installPieceDropHook()
 	warmup.SetEvictionOrder(gc().WarmupEvictionOrder) // "written" unless the owner opted in
 	warmup.InitDiskWarmup(warmup.Options{
-		AllocationGuard: app.cacheVolume,
-		QuotaGB:         gc().DiskWarmupQuotaGB,
-		Dir:             gc().WarmupDir,
-		HeadMB:          gc().WarmupHeadSizeMB,
-		TailMB:          gc().WarmupTailSizeMB,
-		TailContext:     backgroundWarmContext,
-		TailSkipped:     func() { countWarmPolicySkip(triggerTail, 1) },
+		VerifyBlocks:      gc().VerifyCacheBlocks,
+		ReadSizedVerified: readSizedVerified,
+		AllocationGuard:   app.cacheVolume,
+		QuotaGB:           gc().DiskWarmupQuotaGB,
+		Dir:               gc().WarmupDir,
+		HeadMB:            gc().WarmupHeadSizeMB,
+		TailMB:            gc().WarmupTailSizeMB,
+		TailContext:       backgroundWarmContext,
+		TailSkipped:       func() { countWarmPolicySkip(triggerTail, 1) },
 	})
+	if gc().VerifyCacheBlocks && (!warmup.Started().Active || !warmup.DiskWarmup.ChecksEnabled()) {
+		fmt.Fprintln(os.Stderr, "flodni: refusing to start: verified index cache unavailable")
+		os.Exit(1)
+	}
 	stopSharedCache := startSharedCache(gc(), cacheVolume, usenetRuntime.windowStore, addWarmer)
 	defer stopSharedCache()
 	// Index mode (Dezoxy fork): nothing reaches the SSD before its pieces pass their
@@ -441,20 +447,7 @@ func Run() {
 		}
 		warmup.ReadVerified = func(hash string, fileID int, off int64, dst []byte) bool {
 			size, ok := torr.PeekTorrent(hash).CachedResidentFileLength(fileID)
-			if !ok {
-				return false
-			}
-			// The resident reader accepts at most 1 MiB per call. The
-			// warmup cache discards the whole block if any part misses.
-			for len(dst) > 0 {
-				n := min(len(dst), 1<<20)
-				if !torr.ReadVerifiedResident(hash, fileID, size, off, dst[:n]) {
-					return false
-				}
-				off += int64(n)
-				dst = dst[n:]
-			}
-			return true
+			return ok && copyVerifiedResident(hash, fileID, size, off, dst)
 		}
 		warmup.PiecesVerified = func(hash string, fileID int, off, n int64) (int, int) {
 			return torr.PeekTorrent(hash).VerifiedPieces(fileID, off, n)

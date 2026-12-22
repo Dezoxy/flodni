@@ -97,9 +97,9 @@ a head write waits for it; the daemon logs a walk that takes more than 50 ms.
   at release. When open files leave no room, a new head is not cached and its
   reader is served from the engine, so open files cannot grow the cache past
   the quota with new heads. An operator's `warmup evict` request, a torrent's
-  removal and the removal of a corrupt head do not ask: a file removed while
-  read is a cache miss for the reader, which then reads from the engine, never
-  an error or partial bytes.
+  removal and the removal of a corrupt head do not ask. By default,
+  removal during a read causes a cache miss and the reader tries the
+  engine. A strict read can fail if its window disappears or changes.
 
 - **Played** means a playback confirmed by Plex's play webhook, never a
   scanner's read. A webhook marks at most one file: a movie by file name,
@@ -166,27 +166,82 @@ a head write waits for it; the daemon logs a walk that takes more than 50 ms.
 
 ### Index cache block checks
 
-[IMPLEMENTED] The internal warmup package can write a version 1 `.checks`
-file beside each indexed head or tail. The media layout stays unchanged.
+[IMPLEMENTED] **Off by default.** To enable strict reads, set
+`verify_cache_blocks` to `true` in Core's `config.json` and restart.
+Set `warmup_dir` to a dedicated index directory. Core refuses to start
+if it cannot activate the index cache or the directory walk fails.
+Each of `warmup_head_size_mb` and `warmup_tail_size_mb` accepts 1 through
+4096 MiB in this mode.
+Omission or zero uses the defaults of 64 MiB and 16 MiB respectively.
+
+Dashboard and service saves cannot toggle verification. While enabled
+or pending, a save that omits the directory or either size, or echoes
+its running value, keeps that field's file edit. Other valid changes
+to these fields take effect at restart. To undo a pending edit, change
+the file directly.
+
+**Coverage.** When a torrent read reaches Core through FUSE and overlaps
+an indexed head or recorded tail range, the entire request needs checked
+bytes. This includes probes, seeks and resumed playback. An intact
+overlapping window can supply the bytes. A responsive RAM hit cannot
+bypass the check. If Core cannot resolve the torrent hash or file index,
+it refuses reads touching either configured window with `EIO`. The next
+request retries resolution. With the file identified, reads wholly outside
+recorded coverage keep the usual engine behavior, which can return data
+before piece verification. Pages already served by the kernel bypass
+Core. Usenet, import readiness and local subtitle preparation keep their
+own read paths.
+
+**Storage.** Core writes a version 1 `.checks` file beside each indexed
+head or tail as verified data arrives. The media layout stays unchanged.
 Only bytes copied from verified torrent pieces can supply a new SHA-256
 digest. Each digest binds the torrent hash, file index and size, window
 type and geometry, and block offset and length. Blocks start at the window
 boundary and span 1 MiB each, with a shorter final block when needed.
 
-The internal reader checks a complete block before accepting its bytes.
-Missing or malformed records, absent digests and mismatches fail the check.
-An existing window without a proof cannot become trusted by hashing it
-locally. These checks detect accidental damage. A writer with access to
-both files could replace the data and its digest together.
+Startup accounts for companions without hashing media. A pre-existing
+window cannot gain a proof by hashing its current contents. The checks
+detect accidental damage. A writer with access to both files could
+replace the data and its digest together.
 
-Startup accounts for companions without hashing media. Their allocated
-bytes count toward the torrent quota even with verification off, and
-eviction includes them with their windows. Older builds can still read
-the media but ignore the companions and omit them from quota accounting.
+Opportunistic head and tail writes are best effort. Core queues the
+range without waiting for space. A worker copies verified resident bytes
+and writes them to disk. A full queue or pieces that leave memory before
+the copy can leave a gap in the cache.
 
-[DESIGNED] Strict playback checks, a user setting and targeted recovery
-are planned together. The daemon does not enable these checks yet. Its
-ordinary reads can still serve damaged cache data.
+**Recovery.** Core checks whole blocks on demand. Missing, stale or
+malformed proofs and mismatched bytes require a verified source. Core
+tries verified resident pieces first, then foreground torrent demand
+within the [read deadline](playback.md#foreground-read-deadlines).
+Without verified bytes the read fails, even offline, and returns no
+partial data. A later request can try again.
+
+Core can overwrite an affected block in place when the same window
+still covers it and space permits. Repair never extends a window or
+evicts another file. A full or read-only cache can still allow delivery
+from verified pieces without saving the repair. The next offline read
+can therefore fail even after a successful online read.
+
+After a shrink, routine cleanup can remove a head that exceeds the new
+limit by more than 16 MiB. Core cannot repair a retained oversized head
+in place, so each start may need an online source.
+
+**Cost.** A small read can require a full block read and hash. Core
+retains up to 16 MiB of checked payloads for reuse with matching file
+and proof versions. Concurrent checks and repairs use additional
+temporary buffers outside the
+[piece budget](../operations/engine.md#shared-piece-cache-budget).
+The [startup comparison](../../tests/e2e/startup.md) measures clean
+cached headers. The
+[restart test](../../tests/e2e/repair.md#strict-upgrade-and-downgrade)
+checks synthetic recovery and image compatibility.
+
+**Rollback.** Set `verify_cache_blocks` to `false` or remove it and
+restart. Core can then serve damaged bytes without checking them. It
+still counts companions against the torrent quota and removes them
+with their windows. Builds predating companion support ignore those
+files and omit them from quota accounting. Re-enabling strict reads
+may require fresh source data for windows written with checks off.
 
 ### Cache disk
 
@@ -199,7 +254,8 @@ directory.
   instead of creating the path on the host).
 - Keep the empty mountpoint unwritable (`chattr +i` on it while nothing is
   mounted), so a create under it fails.
-- Use a journalling filesystem (ext4 or XFS). Heads are not synced, and FAT,
+- Use a journalling filesystem (ext4 or XFS). Ordinary head writes can
+  remain unsynced. Strict mode syncs data before publishing a proof. FAT,
   exFAT and NTFS can expose bytes that were extended but never written after
   an unclean unplug.
 - Restart Flodni after the disk returns. A directory that vanished at runtime
@@ -214,7 +270,10 @@ directory.
   (it stores all-zero records as holes), so with a missing marker it can drop
   heads that hold long zero runs.
 
-What Flodni does in each case:
+The following describes the default cache behavior. With
+[strict checks](#index-cache-block-checks), a failed cache initialization
+stops Core. A read of a previously indexed range may fail even when
+the engine can return unchecked bytes.
 
 - **Absent at start.** It creates the directory and runs on whatever
   filesystem holds the path, with a WARNING `warmup_dir is not a separate

@@ -127,3 +127,43 @@ func TestRepairReferences(t *testing.T) {
 		t.Fatal("disk observation must change one byte and preserve size")
 	}
 }
+
+func TestRepairReseedTracker(t *testing.T) {
+	out := t.TempDir()
+	hash := metainfo.Hash{1, 2, 3}
+	ip := net.IPv4(192, 0, 2, 3).To4()
+	for _, marker := range []string{"wrong", hash.HexString()} {
+		if err := writeAtomic(filepath.Join(out, "hash"), marker); err != nil {
+			t.Fatal(err)
+		}
+		h, err := reseedTracker(out, ip, 51413, hash)
+		if marker != hash.HexString() {
+			if err == nil || h != nil {
+				t.Fatal("started tracker for a different fixture")
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, fixture := range []string{"wrong", string(hash[:])} {
+			r := httptest.NewRequest("GET", "/announce?info_hash="+url.QueryEscape(fixture), nil)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			var result struct {
+				Peers string `bencode:"peers"`
+			}
+			if err := bencode.Unmarshal(w.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			peers := []byte(result.Peers)
+			if fixture == "wrong" {
+				if len(peers) != 0 {
+					t.Fatal("tracker exposed source for another torrent")
+				}
+			} else if len(peers) != 6 || !ip.Equal(net.IP(peers[:4])) || binary.BigEndian.Uint16(peers[4:]) != 51413 {
+				t.Fatal("wrong recovery peer")
+			}
+		}
+	}
+}

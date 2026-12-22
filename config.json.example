@@ -27,6 +27,7 @@
   "dynamic_cache_quota": false,
   "usenet_warm_on_add": false,
   "torrent_import_readiness": false,
+  "verify_cache_blocks": false,
   "warmup_head_size_mb": 64,
   "warm_on_add": false,
   "warm_catchup_per_hour": 20,

@@ -21,6 +21,10 @@ docker exec "$CORE" flodni healthcheck
 - A missing `/config.json` stops the Docker entrypoint. Check the bind
   source is a readable file. If Core rejects the configuration or tokens
   file, correct the reported error before restarting.
+- For `verified index cache unavailable`, check the configured
+  `warmup_dir`, its mount and permissions, and any volume guard.
+  [Strict block checks](../playback/warmup.md#index-cache-block-checks)
+  require an active index cache at startup.
 - A [health check](health.md#health-and-liveness) with `status: down`
   points to the mount. Check `/dev/fuse` and the container's
   [mount permissions](../deploy/least-privilege.md#the-default-and-why).
@@ -71,6 +75,10 @@ player sees. For Sonarr or Radarr, also check
    [engine stalls](engine.md#engine-stall-gaps). If a read is refused,
    check the opt-in [reader budget](../playback/reader-budget.md) and
    [Plex webhook matching](../playback/plex.md) before changing limits.
+4. With `verify_cache_blocks` enabled, a warm file count alone cannot
+   establish offline availability. An older or damaged block can require
+   verified pieces. Check source availability and free cache space before
+   retrying the read. A timeout alone cannot diagnose disk damage.
 
 ## An import fails or a file is missing
 

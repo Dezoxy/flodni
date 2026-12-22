@@ -60,7 +60,7 @@ func main() {
 	flodni := flag.String("flodni", "flodni", "hostname of the Flodni container")
 	peerPort := flag.Int("peer-port", 51413, "TCP peer port")
 	trackerPort := flag.Int("tracker-port", 6969, "HTTP announce port")
-	mode := flag.String("mode", "stream", "stream (one movie), replacement (three episode releases), removal (four movies), warm-lifecycle (titles filed on request), subtitle-plans (one MKV), capacity-source or capacity-read (four viewers), repair-bad or repair-good (piece repair)")
+	mode := flag.String("mode", "stream", "stream (one movie), replacement (three episode releases), removal (four movies), warm-lifecycle (titles filed on request), subtitle-plans (one MKV), capacity-source or capacity-read (four viewers), repair-bad, repair-good or repair-reseed (piece repair)")
 	flag.BoolVar(&engineDefaultAlloc, "engine-default-alloc", false,
 		"keep the engine's 1 MiB per-peer request allowance (a slow real peer) instead of 64 MiB")
 	flag.Parse()
@@ -79,8 +79,8 @@ func main() {
 		err = runWarmLifecycle(*out, *flodni, *peerPort, *trackerPort)
 	case "subtitle-plans":
 		err = runSubtitlePlans(*out, *flodni, *peerPort, *trackerPort)
-	case "repair-bad", "repair-good":
-		err = runRepairSource(*out, *flodni, *peerPort, *trackerPort, *mode == "repair-bad")
+	case "repair-bad", "repair-good", "repair-reseed":
+		err = runRepairSource(*out, *flodni, *peerPort, *trackerPort, *mode)
 	case "capacity-source":
 		err = runCapacitySource(*out, *flodni, *peerPort, *trackerPort)
 	case "capacity-read":

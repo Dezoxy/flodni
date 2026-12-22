@@ -268,3 +268,14 @@ class Startup(unittest.TestCase):
                       *(dict(self.cache, first_ms=n) for n in (False, 0, -1, "1", float("inf"), float("nan")))):
             self.cache = value
             self.assert_failure()
+
+    def test_strict_cache_only_on_candidate_and_same_binary_allowed(self):
+        for candidate in IMAGES[:2]:
+            with (patch.object(cap, "docker", self.docker),
+                  patch.object(startup.startup_cache, "measure", return_value=self.cache) as cache,
+                  contextlib.redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(startup.main([IMAGES[0], candidate, IMAGES[2],
+                                               "--pairs", "1", "--verify-candidate"]), 0)
+            self.assertEqual([call.kwargs for call in cache.call_args_list],
+                             [{}, {"verify": True}])
+            self.assertTrue(json.loads(output.getvalue().splitlines()[-1])["verify_candidate"])

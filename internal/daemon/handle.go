@@ -230,7 +230,7 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 			result, errno = nil, syscall.EINTR
 		} else if errno == 0 && result != nil && result.Size() > 0 {
 			// A replacement can retire the sample during subtitle preparation.
-			if unresolvedProjection && h.ram.Stale() {
+			if (unresolvedProjection || h.usesWarmup && gc().VerifyCacheBlocks) && h.ram.Stale() {
 				result, errno = nil, syscall.EIO
 				return
 			}
@@ -347,7 +347,7 @@ func writeWarmupFromFetch(h *MkvHandle, off int64, data []byte) {
 		return
 	}
 	if off <= warmup.FileSize {
-		warmup.DiskWarmup.WriteChunk(h.hash, h.fileID, data, off)
+		warmup.DiskWarmup.WriteSizedChunk(h.hash, h.fileID, data, off, h.size)
 		return
 	}
 	if h.size <= warmup.TailWarmupSize || off < warmup.TailStart(h.size) {
@@ -701,10 +701,29 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		}
 	}
 
+	// A claimed range must pass verification even on a seek, a probe, or
+	// a hit in the responsive read-ahead cache. A miss can still use the
+	// ordinary engine paths, but never a second, unchecked SSD lookup.
+	strict := diskWarmup && gc().VerifyCacheBlocks
+	if strict {
+		if off < 0 {
+			return nil, syscall.EINVAL
+		}
+		dest = dest[:min(int64(len(dest)), h.size-off)]
+		if len(dest) == 0 {
+			return fuse.ReadResultData(nil), 0
+		}
+		if n, errno := h.readChecked(fuseCtx, dest, off, probe, timing); errno != 0 {
+			return nil, errno
+		} else if n > 0 {
+			return fuse.ReadResultData(dest[:n]), 0
+		}
+	}
+
 	// Serve warmup zone from SSD (up to 80MB with boundary chunk); stateWarmup gate skips SSD on resume/seek.
 	// A scan read takes it in any state: a probe that went to the tail and back to the head
 	// is still a probe (Dezoxy fork).
-	if diskWarmup && (h.state.Load() == stateWarmup || isScanRead(h)) {
+	if diskWarmup && !strict && (h.state.Load() == stateWarmup || isScanRead(h)) {
 		source := h.subtitleTarget()
 		if source.hash != "" && off < warmup.DiskWarmup.GetAvailableRange(source.hash, source.fileID) {
 			n, _ := warmup.DiskWarmup.ReadAt(source.hash, source.fileID, dest, off)
@@ -730,15 +749,17 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	priorAttempts := 0
 	if tailWarmup {
 		source := h.subtitleTarget()
-		n, _ := warmup.DiskWarmup.ReadTail(source.hash, source.fileID, dest, off, source.size)
-		if n > 0 {
-			timing.UsedCache = true
-			timing.BytesRead = n
-			h.mu.Lock()
-			h.lastLen, h.lastTime = n, now
-			h.mu.Unlock()
-			ttffRead(h.path, srcWarmupTail, time.Since(now), n, off, stallRoleOf(h, probe)).stage(fuseCtx)
-			return fuse.ReadResultData(dest[:n]), 0
+		if !strict {
+			n, _ := warmup.DiskWarmup.ReadTail(source.hash, source.fileID, dest, off, source.size)
+			if n > 0 {
+				timing.UsedCache = true
+				timing.BytesRead = n
+				h.mu.Lock()
+				h.lastLen, h.lastTime = n, now
+				h.mu.Unlock()
+				ttffRead(h.path, srcWarmupTail, time.Since(now), n, off, stallRoleOf(h, probe)).stage(fuseCtx)
+				return fuse.ReadResultData(dest[:n]), 0
+			}
 		}
 
 		// On SSD tail miss, use stateless FetchBlock to preserve the head pump.

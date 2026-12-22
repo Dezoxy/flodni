@@ -45,6 +45,11 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			DynamicCacheQuota         *bool  `json:"dynamic_cache_quota"`
 			UsenetWarmOnAdd           *bool  `json:"usenet_warm_on_add"`
 			TorrentImportReadiness    *bool  `json:"torrent_import_readiness"`
+
+			VerifyCacheBlocks config.VerifyBlocksOption `json:"verify_cache_blocks"`
+			WarmupDir         *string                   `json:"warmup_dir"`
+			WarmupHeadSizeMB  *int64                    `json:"warmup_head_size_mb"`
+			WarmupTailSizeMB  *int64                    `json:"warmup_tail_size_mb"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&posted); err != nil {
 			http.Error(w, err.Error(), 400)
@@ -123,6 +128,16 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		newCfg.PieceCacheBudgetMiB = onDisk.PieceCacheBudgetMiB
+		running := gc()
+		if v := posted.VerifyCacheBlocks; v.Set && v.Value != onDisk.VerifyCacheBlocks && v.Value != running.VerifyCacheBlocks {
+			http.Error(w, "edit verify_cache_blocks in config.json and restart", configValidationStatus(r))
+			return
+		}
+		newCfg.VerifyCacheBlocks = onDisk.VerifyCacheBlocks
+		strict := onDisk.VerifyCacheBlocks || running.VerifyCacheBlocks
+		newCfg.WarmupDir = windowSetting(posted.WarmupDir, onDisk.WarmupDir, running.WarmupDir, strict)
+		newCfg.WarmupHeadSizeMB = windowSetting(posted.WarmupHeadSizeMB, onDisk.WarmupHeadSizeMB, running.WarmupHeadSizeMB, strict)
+		newCfg.WarmupTailSizeMB = windowSetting(posted.WarmupTailSizeMB, onDisk.WarmupTailSizeMB, running.WarmupTailSizeMB, strict)
 		if v := posted.DynamicCacheQuota; v != nil && *v != onDisk.DynamicCacheQuota && *v != gc().DynamicCacheQuota {
 			http.Error(w, "edit dynamic_cache_quota in config.json and restart", configValidationStatus(r))
 			return
@@ -233,6 +248,12 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		// Keep reporting the running values while file edits await restart.
 		cfg.UsenetCacheQuotaMiB = gc().UsenetCacheQuotaMiB
 		cfg.PieceCacheBudgetMiB = gc().PieceCacheBudgetMiB
+		if running.VerifyCacheBlocks || cfg.VerifyCacheBlocks {
+			cfg.WarmupDir = running.WarmupDir
+			cfg.WarmupHeadSizeMB = running.WarmupHeadSizeMB
+			cfg.WarmupTailSizeMB = running.WarmupTailSizeMB
+		}
+		cfg.VerifyCacheBlocks = running.VerifyCacheBlocks
 		cfg.DynamicCacheQuota = gc().DynamicCacheQuota
 		cfg.UsenetWarmOnAdd = gc().UsenetWarmOnAdd
 		cfg.TorrentImportReadiness = gc().TorrentImportReadiness
@@ -241,6 +262,20 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		logger.Info("[Config] Updated via Dashboard API")
 		w.WriteHeader(200)
 	}
+}
+
+// A pending verification change can depend on a new directory or window
+// size. Preserve that edit when a client omits the field or echoes the
+// running setting. Without verification, keep the full-replacement API.
+func windowSetting[T comparable](posted *T, onDisk, running T, strict bool) T {
+	if strict && (posted == nil || *posted == running) {
+		return onDisk
+	}
+	if posted != nil {
+		return *posted
+	}
+	var zero T
+	return zero
 }
 
 // The Dashboard treats 403 as loss of admin access. A rejected setting

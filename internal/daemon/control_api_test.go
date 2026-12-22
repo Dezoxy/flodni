@@ -616,3 +616,65 @@ func TestConfirmedPlayingSessionsCountsOnlyLiveConfirmedSessions(t *testing.T) {
 		t.Errorf("counted %d, want 2 (live confirmed only)", got)
 	}
 }
+
+func TestVerifyCacheBlocksIsStartupOnly(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
+			setting := `,"verify_cache_blocks":` + strconv.FormatBool(enabled)
+			change := `,"verify_cache_blocks":` + strconv.FormatBool(!enabled)
+			running := setting + `,"warmup_dir":"cache","warmup_head_size_mb":32,"warmup_tail_size_mb":8`
+			pending := change + `,"warmup_dir":"next","warmup_head_size_mb":64,"warmup_tail_size_mb":16`
+			s := newScopedFixture(t, running)
+			original := readCfgFile(t, s.cfgPath)
+			post := func(route, fields string, want int) {
+				t.Helper()
+				body := `{"metrics_port":9080` + fields + "}"
+				var code int
+				if route == dashboardAdminConfig {
+					req := httptest.NewRequest(http.MethodPost, route, strings.NewReader(body))
+					req.Pattern = route
+					rec := httptest.NewRecorder()
+					handleConfig(rec, req)
+					code = rec.Code
+				} else {
+					code, _ = s.do(http.MethodPost, route, s.fx.Token["admin"], body)
+				}
+				if code != want {
+					t.Fatalf("POST %s %s: got %d, want %d", route, fields, code, want)
+				}
+				if c := gc(); c.VerifyCacheBlocks != enabled || c.WarmupDir != "cache" || c.WarmupHeadSizeMB != 32 || c.WarmupTailSizeMB != 8 {
+					t.Fatal("save changed running verification or index settings")
+				}
+			}
+			post("/api/config", change, http.StatusForbidden)
+			post(dashboardAdminConfig, change, http.StatusBadRequest)
+			post(dashboardAdminConfig, `,"verify_cache_blocks":null`, http.StatusBadRequest)
+			if readCfgFile(t, s.cfgPath) != original {
+				t.Fatal("refusal changed the file")
+			}
+			edit := strings.Replace(original, running, pending, 1)
+			if err := os.WriteFile(s.cfgPath, []byte(edit), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, route := range []string{"/api/config", dashboardAdminConfig} {
+				for _, fields := range []string{"", running, pending} {
+					post(route, fields, http.StatusOK)
+					c := loadCfg(t)
+					if c.VerifyCacheBlocks == enabled || c.WarmupDir != "next" || c.WarmupHeadSizeMB != 64 || c.WarmupTailSizeMB != 16 {
+						t.Fatalf("POST %s %s lost pending index settings", route, fields)
+					}
+				}
+			}
+			post(dashboardAdminConfig, `,"warmup_head_size_mb":48,"warm_on_add":true`, http.StatusOK)
+			if c := loadCfg(t); c.WarmupHeadSizeMB != 48 || !c.WarmOnAdd || !gc().WarmOnAdd {
+				t.Fatal("valid edits must still save and unrelated live settings must still apply")
+			}
+			if !enabled {
+				post(dashboardAdminConfig, `,"warmup_tail_size_mb":4097`, http.StatusBadRequest)
+				if loadCfg(t).WarmupTailSizeMB != 16 {
+					t.Fatal("invalid edit reached disk")
+				}
+			}
+		})
+	}
+}

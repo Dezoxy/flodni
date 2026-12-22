@@ -134,6 +134,7 @@ func TestChecksWriteResidentWorkers(t *testing.T) {
 	waitFor(t, "head proof", func() bool { return exists(d.filePath(key.Hash, key.FileIdx) + checksSuffix) })
 	assertWindowChecks(t, d, data, false)
 	d.WriteTail(key.Hash, key.FileIdx, raw, size-mb, size)
+	waitFor(t, "tail proof", func() bool { return exists(d.tailPath(key.Hash, key.FileIdx) + checksSuffix) })
 	assertWindowChecks(t, d, data, true)
 	next := tailJob{hash: key.Hash, fileID: 2, fileSize: size, path: d.tailPath(key.Hash, 2)}
 	d.fillIndexTail(next)
@@ -410,6 +411,9 @@ func TestChecksWriteRemoveDuringCopy(t *testing.T) {
 			s := newSwarm(mb).allArrive()
 			s.have[0] = true
 			d := fillEnv(t, s)
+			if writer == "tail" {
+				d = manualCheckedQueue(d.dir, 1)
+			}
 			key := writeChecksKey
 			useSizedChecksSource(d, s.data)
 			read := d.readSizedVerified
@@ -422,6 +426,11 @@ func TestChecksWriteRemoveDuringCopy(t *testing.T) {
 			switch writer {
 			case "tail":
 				d.WriteTail(key.Hash, key.FileIdx, s.data, 0, mb)
+				close(d.writeCh)
+				d.writeWorker()
+				if d.removals.Load() == 0 {
+					t.Fatal("tail copy was not attempted")
+				}
 			case "index":
 				d.fillIndexTail(tailJob{hash: key.Hash, fileID: key.FileIdx, path: path, fileSize: mb})
 			default:

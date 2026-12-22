@@ -68,7 +68,8 @@ type deliveryKey struct{}
 // The original read and its bounded refills run serially in one request.
 // Concurrent reads of the same handle each have their own request.
 type deliveryRequest struct {
-	parts [1 + shortReadRefillAttempts]deliveryPart
+	// A checked read completes the request, possibly from both windows and the engine.
+	parts [shortReadRefillAttempts + 3]deliveryPart
 	count int
 }
 

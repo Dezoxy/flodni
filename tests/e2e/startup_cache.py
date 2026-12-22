@@ -62,8 +62,30 @@ def _measure_headers(core):
     return times
 
 
-def measure(core_image, seeder_image):
+def _measure_checked_headers(core):
+    repair.cap.docker(
+        "proof",
+        "exec",
+        core,
+        "bash",
+        "-ec",
+        r"""
+[[ -f /e2e/hash && ! -L /e2e/hash ]]
+hash=$(cat /e2e/hash)
+[[ "$hash" =~ ^[a-f0-9]{40}$ ]]
+proof=/cache/index/$hash-1.warmup.checks
+[[ -f "$proof" && ! -L "$proof" && $(stat -c %s "$proof") == 224 ]]
+""",
+    )
+    return _measure_headers(core)
+
+
+def measure(core_image, seeder_image, *, verify=False):
     """Return first_ms and reopen_ms only after both checks and fixture cleanup."""
     return repair.run(
-        core_image, seeder_image, repair_only=True, measure_clean=_measure_headers
+        core_image,
+        seeder_image,
+        repair_only=True,
+        measure_clean=_measure_checked_headers if verify else _measure_headers,
+        verify_clean=verify,
     )

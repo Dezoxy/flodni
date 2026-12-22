@@ -79,15 +79,14 @@ func TestChecksSourceRejectsShorterFile(t *testing.T) {
 
 func TestChecksSourceFailedCopyCannotPublish(t *testing.T) {
 	dir := t.TempDir()
-	// Inspect after indexCache has joined its head worker.
+	// Inspect after all foreground metadata has been drained.
 	t.Cleanup(func() {
 		entries, err := os.ReadDir(dir)
 		if err != nil || len(entries) != 0 {
 			t.Errorf("failed copy left media or proof: %d files, error %v", len(entries), err)
 		}
 	})
-	d := indexCache(t, dir)
-	d.verifyBlocks = true
+	d := manualCheckedQueue(indexCache(t, dir).dir, 2)
 	key := writeChecksKey
 	const claimed = 2 * mb
 	const actual = claimed + 1
@@ -108,6 +107,8 @@ func TestChecksSourceFailedCopyCannotPublish(t *testing.T) {
 	buf := make([]byte, mb)
 	d.WriteSizedChunk(key.Hash, key.FileIdx, buf, 0, claimed)
 	d.WriteTail(key.Hash, key.FileIdx, buf, mb, claimed)
+	close(d.writeCh)
+	d.writeWorker()
 	d.fillIndexTail(tailJob{hash: key.Hash, fileID: key.FileIdx, fileSize: claimed, path: d.tailPath(key.Hash, key.FileIdx)})
 	if !slices.Equal(calls, []int64{0, mb, mb}) {
 		t.Fatalf("copy offsets %v", calls)

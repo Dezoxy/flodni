@@ -1076,7 +1076,7 @@ func (h *MkvHandle) pumpChunkWithBudget(r streamReader, offset, chunkSize, playe
 	if raCache.Covered(h.path, offset, end-1) {
 		if h.usesWarmup && warmup.DiskWarmup != nil && h.hash != "" && offset <= warmup.FileSize {
 			if data := raCache.GetSource(h.path, offset, end-1, source); data != nil {
-				warmup.DiskWarmup.WriteChunk(h.hash, h.fileID, data, offset)
+				warmup.DiskWarmup.WriteSizedChunk(h.hash, h.fileID, data, offset, h.size)
 			}
 		}
 		return false, offset + chunkSize
@@ -1123,7 +1123,7 @@ func (h *MkvHandle) pumpChunkWithBudget(r streamReader, offset, chunkSize, playe
 		}
 		h.paceAfterRead(ps, playing, offset, int64(n), chunkSize, playerOff, leadLimit)
 		if h.usesWarmup && warmup.DiskWarmup != nil && h.hash != "" && offset <= warmup.FileSize {
-			warmup.DiskWarmup.WriteChunk(h.hash, h.fileID, (*bufPtr)[:n], offset)
+			warmup.DiskWarmup.WriteSizedChunk(h.hash, h.fileID, (*bufPtr)[:n], offset, h.size)
 		}
 	}
 

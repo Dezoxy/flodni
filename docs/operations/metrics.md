@@ -136,9 +136,9 @@ scraper on the same host or Docker network.
 | `flodni_piece_cache_budget_bytes` | gauge | none | Soft budget for piece buffers across open torrents. Zero by default disables sampling. |
 | `flodni_piece_cache_pressure` | gauge | none | 1 when the last sample still met or exceeded the shared budget after trimming, 0 otherwise. |
 | `flodni_piece_cache_trimmed_bytes_total` | counter | none | Cumulative spare piece buffer capacity released by the sampler since startup. |
-| `flodni_cache_buffer_bytes` | gauge | `holder` | Backing capacity in bytes for complete and incomplete pieces (`piece_complete`, `piece_partial`), their freelist (`piece_free`), resident read-ahead entries (`readahead`), their recycle pool and copies awaiting publication (`readahead_pool`, `readahead_copy`), active read buffers (`demand`, `pump`, `prefetch`) and outstanding head writes (`warmup_write`). |
+| `flodni_cache_buffer_bytes` | gauge | `holder` | Backing capacity in bytes for complete and incomplete pieces (`piece_complete`, `piece_partial`), their freelist (`piece_free`), resident read-ahead entries (`readahead`), their recycle pool and copies awaiting publication (`readahead_pool`, `readahead_copy`), active read buffers (`demand`, `pump`, `prefetch`) and borrowed warmup write buffers (`warmup_write`). |
 | `flodni_engine_cache_accounted_bytes` | gauge | `state` | Bytes written into resident `complete` or `partial` pieces. Overlapping writes may count twice up to the piece extent. |
-| `flodni_demand_fetches_in_flight` | gauge | `kind` | Native demand fetches still active. An `ahead` fetch can hold its buffer after the requesting read returns. Cold reads and SSD tail misses share `direct`. They and `subtitle` fetches use the caller's destination. |
+| `flodni_demand_fetches_in_flight` | gauge | `kind` | Native demand fetches still active. An `ahead` fetch can hold its buffer after the requesting read returns. Cold reads, SSD tail misses and strict block recovery share `direct`. Recovery uses a private block buffer. Other direct and `subtitle` fetches use the caller's destination. |
 | `flodni_demand_fetch_attempts_total` | counter | `attempt` | Actual demand calls, including probes. The first call is `initial`. Further calls for the same range are counted as `retry`, including an `ahead` fallback after a failed direct tail fetch. An SSD hit or a cancelled backoff adds none. |
 | `flodni_readahead_discarded_fills_total` | counter | `source` | Nonempty `demand`, `pump` or `prefetch` fills rejected for RAM publication. Counts a progressive fill once even if several updates are rejected. Includes short speculative results and excludes later evictions. |
 | `flodni_engine_waiters` | gauge | `resource` | Callers queued for a temporary read slot (`data_slot`) or the lifecycle gate (`wake_lifecycle`) for a stored wake or an authorized stream’s final record check. |
@@ -199,9 +199,12 @@ and the buckets are fixed (1 ms to 120 s). Series names and labels are meant
 to be stable; buckets and help text are not.
 
 - Compare `flodni_cache_buffer_bytes` with the payload gauges. A short
-  final piece can retain a full piece buffer. A queued warmup write holds
-  its loan until the worker returns it. The capacity sum excludes idle Go
-  `sync.Pool` entries, allocator overhead and other process memory. Use
+  final piece can retain a full piece buffer. By default a queued head
+  write holds its buffer until the worker returns it. Strict head and tail
+  writes queue only the range and borrow a buffer in the worker.
+  The capacity sum excludes checked
+  block copies, temporary repair buffers, idle Go `sync.Pool` entries,
+  allocator overhead and other process memory. Use
   `go_memstats_heap_inuse_bytes` for the wider Go heap. Neither measures
   process RSS. A scrape can span a transfer between holders.
 - The three `flodni_piece_cache_*` series are local only. Compare the
@@ -254,7 +257,13 @@ to be stable; buckets and help text are not.
   for a fill of exactly a bound.
 - `flodni_read_bytes_total` counts completed raw reads, including reads
   after a session closed and reads without a session, so it differs from the
-  `[Session]` lines.
+  `[Session]` lines. With
+  [strict block checks](../playback/warmup.md#index-cache-block-checks),
+  checked window bytes count under `warmup_head` or `warmup_tail`,
+  including reuse of a checked copy. Verified recovery bytes count under
+  `fetch_block` even when the pieces were already in RAM. A mixed read
+  splits the delivered bytes across sources. Extra bytes read to check
+  or repair a whole block do not count as delivered.
 - `flodni_warmup_cache_bytes` is a running total, resynced from the disk on
   each eviction walk. Writes and removals through the cache keep it in step
   (counted in allocated blocks, see the

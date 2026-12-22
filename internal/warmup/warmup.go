@@ -214,6 +214,8 @@ type warmupWrite struct {
 	off    int64
 	size   int64 // source size for a verified head, zero for unsized writes
 	gen    int64 // captured before verification
+	tail   bool  // checked tail write
+	ready  bool  // a verification waiter requeued this range
 }
 
 // cachedHandle holds an open file descriptor with last-access tracking.
@@ -389,6 +391,7 @@ type DiskWarmupCache struct {
 	writeCh        chan warmupWrite
 
 	readSizedVerified func(hash string, fileID int, size, off int64, dst []byte) bool
+	checked           checkedMemo
 }
 
 // InitDiskWarmup creates the global warmup cache if UseDisk is enabled.
@@ -468,13 +471,18 @@ func onParentFilesystem(dir string) bool {
 	return a.Dev == b.Dev
 }
 
+// A startup-only seam for failed directory enumeration, including as root.
+var listStartupDir = readCacheDir
+
 func InitDiskWarmup(opts Options) {
 	var info StartInfo
 	defer func() { startInfo.Store(&info) }()
+	if opts.VerifyBlocks {
+		DiskWarmup = nil
+	}
 	if opts.Dir != "" && opts.VerifyBlocks &&
 		(opts.HeadMB > MaxCheckWindowBytes>>20 || opts.TailMB > MaxCheckWindowBytes>>20) {
 		logf.Warn("[DiskWarmup] verification window too large: cache disabled")
-		DiskWarmup = nil
 		return
 	}
 	diskQuotaGB = opts.QuotaGB
@@ -541,7 +549,7 @@ func InitDiskWarmup(opts Options) {
 		indexDir = dir
 	}
 
-	DiskWarmup = &DiskWarmupCache{
+	cache := &DiskWarmupCache{
 		allocation:   opts.AllocationGuard,
 		verifyBlocks: opts.VerifyBlocks && indexDir != "",
 		dir:          dir,
@@ -551,6 +559,10 @@ func InitDiskWarmup(opts Options) {
 		tailSkipped:  opts.TailSkipped,
 
 		readSizedVerified: opts.ReadSizedVerified,
+	}
+
+	if !cache.verifyBlocks {
+		DiskWarmup = cache // retain ordinary startup's publication order
 	}
 
 	// One-shot migration: head files written before the density invariant may hold holes
@@ -563,15 +575,23 @@ func InitDiskWarmup(opts Options) {
 	migrated := filepath.Join(dir, denseMarker)
 	checkHeads := false
 	if _, err := root.Lstat(denseMarker); os.IsNotExist(err) {
-		entries, rerr := readCacheDir(root)
+		entries, rerr := listStartupDir(root)
+		if rerr != nil && cache.verifyBlocks {
+			logf.Warn("[DiskWarmup] cannot enumerate verified index: cache disabled")
+			return
+		}
 		checkHeads = rerr == nil && len(entries) > 0
 		if rerr == nil && len(entries) == 0 {
-			DiskWarmup.writeDenseMarker(migrated)
+			cache.writeDenseMarker(migrated)
 		}
 	}
 
-	total, dropped, residues, err := DiskWarmup.scanAtStartRoot(root, checkHeads)
+	total, dropped, residues, err := cache.scanAtStartRoot(root, checkHeads)
 	if err != nil {
+		if cache.verifyBlocks {
+			logf.Warn("[DiskWarmup] cannot enumerate verified index: cache disabled")
+			return
+		}
 		logf.Warn(fmt.Sprintf("[DiskWarmup] WARNING: start-up walk of %s failed: %v: the cache total starts at 0", dir, err), "dir", dir, "err", err)
 	} else {
 		flog.Printf(logf, initialSizeFmt, float64(total)/(1<<30), dropped, residues)
@@ -579,19 +599,22 @@ func InitDiskWarmup(opts Options) {
 		if checkHeads {
 			// A directory with no head in it (a fresh disk's lost+found) has nothing to
 			// warn about.
-			if DiskWarmup.headsChecked > 0 {
-				flog.Printf(logf, denseCheckFmt, denseMarker, DiskWarmup.headsChecked, DiskWarmup.headsHoley)
+			if cache.headsChecked > 0 {
+				flog.Printf(logf, denseCheckFmt, denseMarker, cache.headsChecked, cache.headsHoley)
 			}
-			DiskWarmup.writeDenseMarker(migrated)
+			cache.writeDenseMarker(migrated)
 		}
 	}
 
-	go DiskWarmup.writeWorker()
-	go DiskWarmup.handleReaper()
+	if cache.verifyBlocks {
+		DiskWarmup = cache
+	}
+	go cache.writeWorker()
+	go cache.handleReaper()
 
 	flog.Printf(logf, activeFmt, dir, opts.QuotaGB, FileSize>>20, TailWarmupSize>>20, persistTails)
 	info.Active, info.Dir = true, dir
-	info.HeadsChecked, info.HeadsHoley = DiskWarmup.headsChecked, DiskWarmup.headsHoley
+	info.HeadsChecked, info.HeadsHoley = cache.headsChecked, cache.headsHoley
 }
 
 // scanExisting walks the cache at startup. A tail file stays only when persistTails is
@@ -613,7 +636,7 @@ func (d *DiskWarmupCache) scanExisting(checkHeads bool) (total int64, dropped, r
 func (d *DiskWarmupCache) scanExistingRoot(root *os.Root, checkHeads bool) (total int64, dropped, residues int, err error) {
 	dir := d.dir
 	allowCleanup := d.allocation == nil || d.allocation.Snapshot().Available
-	entries, err := readCacheDir(root)
+	entries, err := listStartupDir(root)
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -868,6 +891,10 @@ func (d *DiskWarmupCache) closeHandle(path string) {
 
 func (d *DiskWarmupCache) writeWorker() {
 	for w := range d.writeCh {
+		if w.buf == nil {
+			d.processCheckedWrite(w)
+			continue
+		}
 		d.processSizedWrite(w.hash, w.fileID, (*w.buf)[:w.len], w.off, w.size, w.gen)
 		releaseWriteBuffer(w.buf)
 	}
@@ -898,6 +925,10 @@ func (d *DiskWarmupCache) WriteSizedChunk(hash string, fileID int, data []byte, 
 		}
 	}
 	n := len(data)
+	if d.verifyBlocks {
+		d.queueCheckedWrite(warmupWrite{hash: hash, fileID: fileID, off: off, size: fileSize, gen: d.writeGeneration(), len: n})
+		return
+	}
 	if RangeVerified == nil {
 		d.queueHead(hash, fileID, off, n, func(dst []byte) bool {
 			copy(dst, data)
@@ -920,20 +951,14 @@ func (d *DiskWarmupCache) queueHead(hash string, fileID int, off int64, n int, f
 }
 
 func (d *DiskWarmupCache) queueSizedHead(hash string, fileID int, off, fileSize, gen int64, n int, fill func([]byte) bool) {
-	bufPtr := warmupWritePool.Get().(*[]byte)
-	if len(*bufPtr) < n {
-		warmupWritePool.Put(bufPtr)
-		buf := make([]byte, n)
-		bufPtr = &buf
-	}
-	writeBufferBytes.Add(int64(cap(*bufPtr)))
+	bufPtr := borrowWriteBuffer(n)
 	if !fill((*bufPtr)[:n]) {
 		releaseWriteBuffer(bufPtr)
 		return
 	}
 
 	select {
-	case d.writeCh <- warmupWrite{hash, fileID, bufPtr, n, off, fileSize, gen}:
+	case d.writeCh <- warmupWrite{hash: hash, fileID: fileID, buf: bufPtr, len: n, off: off, size: fileSize, gen: gen}:
 	default:
 		writeQueueDrops.Add(1)
 		releaseWriteBuffer(bufPtr)
@@ -1350,6 +1375,9 @@ func (d *DiskWarmupCache) headSize(path string) int64 {
 }
 
 func (d *DiskWarmupCache) ReadAt(hash string, fileID int, buf []byte, off int64) (int, error) {
+	if d.ChecksEnabled() {
+		return 0, nil // only ReadChecked has the file size and repair context
+	}
 	if off > FileSize {
 		return 0, nil
 	}
@@ -1397,15 +1425,17 @@ func readLostToClose(ch *cachedHandle, err error) bool {
 
 func (d *DiskWarmupCache) WriteTail(hash string, fileID int, data []byte, absoluteOffset, fileSize int64) {
 	gen := d.writeGeneration()
+	if d.verifyBlocks {
+		d.queueCheckedWrite(warmupWrite{hash: hash, fileID: fileID, off: absoluteOffset, size: fileSize, gen: gen, len: len(data), tail: true})
+		return
+	}
 	write := func(buf []byte) {
 		if d.writeTailAtGeneration(hash, fileID, buf, absoluteOffset, fileSize, gen) {
 			d.noteWrite(hash, fileID)
 		}
 	}
 	if RangeVerified == nil {
-		if !d.verifyBlocks {
-			write(data)
-		}
+		write(data)
 		return
 	}
 	n := int64(len(data))
@@ -1530,6 +1560,9 @@ func (d *DiskWarmupCache) writeTailWith(hash string, fileID int, data []byte, ab
 }
 
 func (d *DiskWarmupCache) ReadTail(hash string, fileID int, buf []byte, absoluteOffset, fileSize int64) (int, error) {
+	if d.ChecksEnabled() {
+		return 0, nil
+	}
 	path := d.tailPath(hash, fileID)
 	tailStart, tailLen := d.tailWindow(path, fileSize)
 	if absoluteOffset < tailStart {
@@ -1818,7 +1851,19 @@ func (d *DiskWarmupCache) whenVerified(hash string, fileID int, off, n int64, wr
 		write()
 		return
 	}
+	d.awaitVerification(hash, fileID, off, n, d.removals.Load(), false, write)
+}
+
+func (d *DiskWarmupCache) awaitVerification(hash string, fileID int, off, n, gen int64, tail bool, write func()) {
+	check := RangeVerified
 	key := hash + "-" + strconv.Itoa(fileID) + "@" + strconv.FormatInt(off, 10) + "+" + strconv.FormatInt(n, 10)
+	if tail {
+		key += ":tail"
+	}
+	if d.verifyBlocks {
+		// A replacement can request the same range while the old waiter exits.
+		key += ":" + strconv.FormatInt(gen, 10)
+	}
 	if _, busy := d.pendingVerify.LoadOrStore(key, true); busy {
 		return
 	}
@@ -1828,7 +1873,6 @@ func (d *DiskWarmupCache) whenVerified(hash string, fileID int, off, n int64, wr
 		d.pendingVerify.Delete(key)
 		return // a scan burst: the next open fetches it again
 	}
-	gen := d.removals.Load()
 	poll, wait, request := verifyPollInterval, verifyWaitMax, RequestPieces
 	go func() {
 		defer func() {
@@ -1838,12 +1882,18 @@ func (d *DiskWarmupCache) whenVerified(hash string, fileID int, off, n int64, wr
 			<-verifySlots
 			d.pendingVerify.Delete(key)
 		}()
+		if d.verifyBlocks && d.removals.Load() != gen {
+			return
+		}
 		if request != nil { // off the read path: it takes the client lock
 			request(hash, fileID, off, n)
 		}
 		deadline := time.Now().Add(wait)
 		for time.Now().Before(deadline) {
 			time.Sleep(poll)
+			if d.verifyBlocks && d.removals.Load() != gen {
+				return
+			}
 			if !check(hash, fileID, off, n) {
 				continue
 			}
