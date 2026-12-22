@@ -36,12 +36,15 @@ Each step is a separate pull request, in order.
    releases spare buffers across open torrents. If pressure persists,
    Core defers background warming and skips optional predictions until
    pressure clears. Playback reads and pump gap repairs continue.
-6. **Verify persistent SSD data efficiently.** [DESIGNED] Detect damage
-   across restarts and measure the added I/O and startup cost. The
+6. **Verify persistent SSD data efficiently.** [IMPLEMENTED] The internal
+   [index cache checks](playback/warmup.md#index-cache-block-checks) can
+   record verified writes and validate individual blocks after restart.
+   The daemon still uses its existing read path. The
    [repair experiment](../tests/e2e/repair.md) reproduced a same-size
    change reaching a reader.
-7. **Repair affected cache data.** [DESIGNED] Test targeted repair across
-   restarts and upgrades, including a restart with the source offline.
+7. **Repair affected cache data.** [DESIGNED] Add a user switch for strict
+   playback checks and targeted recovery. Measure startup and I/O costs and
+   test restarts and upgrades, including a restart with the source offline.
    Refusing damaged data may prevent an offline start.
 
 ## Engine reliability and capacity qualification

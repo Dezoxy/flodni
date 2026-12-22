@@ -1,6 +1,7 @@
 package warmup
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -122,7 +123,7 @@ type FillResult struct {
 func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	var res FillResult
 	verify, fetch, request, pieces := RangeVerified, TailFetch, RequestPieces, PiecesVerified
-	if d == nil || verify == nil || fetch == nil || ReadVerified == nil {
+	if d == nil || verify == nil || fetch == nil || !d.hasVerifiedSource() {
 		return res, ErrNotWired
 	}
 	if req.Key.Hash == "" {
@@ -134,6 +135,7 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	if req.FileSize <= 0 {
 		return res, errors.New("warmup fill: file size must be positive")
 	}
+	gen := d.writeGeneration()
 	stopped := func() bool { return req.Stop != nil && req.Stop() }
 	if stopped() {
 		return res, ErrStopped
@@ -164,8 +166,12 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	rolling := catchup && req.Policy == EvictNeverPlayed
 	missing := func() int64 {
 		have := d.headSize(hpath)
-		if catchup {
-			return max(0, fillBlockEnd(headTarget)-fillBlockEnd(have)) + d.tailBlockGrowth(tpath, 0, tailLen)
+		var checks int64
+		if d.verifyBlocks {
+			checks = d.fillChecksPeak(req, hpath, tpath, have, headTarget, tailLen)
+		}
+		if catchup || d.verifyBlocks {
+			return checks + max(0, fillBlockEnd(headTarget)-fillBlockEnd(have)) + d.tailBlockGrowth(tpath, 0, tailLen)
 		}
 		bytes := max(0, headTarget-have)
 		for _, g := range d.tailGaps(tpath, tailLen) {
@@ -212,6 +218,11 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		}
 		// A tail writer can close the last gap, so size and admit under
 		// the same locks. Otherwise a stale estimate can evict a whole file.
+		if gen != d.writeGeneration() {
+			d.tailMu.Unlock()
+			d.mu.Unlock()
+			return ErrEvicted
+		}
 		needed := missing()
 		if rolling {
 			needed += d.fillAllocExtra[hpath] + d.fillAllocExtra[tpath]
@@ -221,6 +232,18 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		if !room {
 			evicted, room = d.enforceQuotaBothLocked(needed, evictOpts{
 				policy: req.Policy, exclude: req.Key, protect: req.Protect, trigger: trigger, checkOnly: checkOnly})
+			next := d.writeGeneration()
+			if room && len(evicted) > 0 && next != gen {
+				// Both locks exclude other removals. Carry only the current
+				// prefixes of this fill's excluded key across its own
+				// evictions. Sealing rechecks identity.
+				for _, path := range [...]string{hpath, tpath} {
+					if f := d.fillFragment(req, path, path == tpath, gen); f != nil {
+						f.generation = next
+					}
+				}
+			}
+			gen = next
 		}
 		d.tailMu.Unlock()
 		d.mu.Unlock()
@@ -236,6 +259,15 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 	}
 	held := d.allocation != nil && req.Policy == EvictNeverPlayed
 	peak := fillAllocationPeak(headTarget, tailLen, held, rolling)
+	if d.verifyBlocks {
+		// Hold both proofs and a staged replacement through publication.
+		// Size independently of current gaps, which can change during fetch.
+		head, tail := checksFootprint(headTarget), checksFootprint(tailLen)
+		if peak < 0 || head == 0 || tail == 0 {
+			return res, ErrNoRoom
+		}
+		peak += head + tail + max(head, tail) + 3*allocationMetadata
+	}
 	if !d.allocation.canFitMedia(peak) {
 		return res, ErrNoRoom
 	}
@@ -338,7 +370,7 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 			if stopped() {
 				return ErrStopped
 			}
-			if ReadVerified(hash, id, off, buf[:n]) {
+			if d.copyVerified(hash, id, req.FileSize, off, buf[:n]) {
 				return nil
 			}
 			time.Sleep(verifyPollInterval)
@@ -371,7 +403,7 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		if err := d.removeCacheFile(scratchPath); err != nil {
 			return res, err
 		}
-		get, err = stageRollingWindows(scratch, buf, get, headHave, headTarget, tailStart, d.tailGaps(tpath, tailLen))
+		get, err = stageRollingWindows(scratch, buf, get, headHave, headTarget, tailStart, d.tailGaps(tpath, tailLen), d.verifyBlocks)
 		if err != nil {
 			return res, err
 		}
@@ -398,7 +430,7 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		if size >= headTarget {
 			break
 		}
-		n := min(fillChunk, headTarget-size)
+		n := d.fillLength(size, headTarget-size)
 		if err := get(size, n); err != nil {
 			return res, err
 		}
@@ -406,11 +438,15 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 			return res, ErrStopped
 		}
 		d.tailMu.Lock()
+		if gen != d.writeGeneration() {
+			d.tailMu.Unlock()
+			return res, ErrEvicted
+		}
 		if rolling && d.headSize(hpath) != size {
 			d.tailMu.Unlock()
 			continue // re-read the remaining range after a concurrent write
 		}
-		d.writeHeadWith(hpath, size, buf[:n], write, held)
+		d.writeHeadWith(hpath, size, buf[:n], write, held, req.Key, req.FileSize)
 		d.tailMu.Unlock()
 		if writeErr != nil {
 			return res, writeErr
@@ -444,7 +480,8 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		if len(gaps) == 0 {
 			break
 		}
-		rel, n := gaps[0].start, min(fillChunk, gaps[0].end-gaps[0].start)
+		rel := gaps[0].start
+		n := d.fillLength(rel, gaps[0].end-rel)
 		if err := get(tailStart+rel, n); err != nil {
 			return res, err
 		}
@@ -453,7 +490,7 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		}
 		// The wait can be long: check again before a write that would re-create it.
 		d.tailMu.Lock()
-		if covered, _ := d.tailCovered(tpath); covered < tailFloor || headGone() {
+		if covered, _ := d.tailCovered(tpath); gen != d.writeGeneration() || covered < tailFloor || headGone() {
 			d.tailMu.Unlock()
 			return res, ErrEvicted
 		}
@@ -482,7 +519,7 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 // stageRollingWindows downloads the union of missing media ranges once, even
 // when a short file's windows overlap. A scan can fill part of a gap during the
 // download. Replay by media offset, never by chunk number or a sequential cursor.
-func stageRollingWindows(f *os.File, buf []byte, fetch func(int64, int64) error, headHave, headTarget, tailStart int64, gaps []tailSpan) (func(int64, int64) error, error) {
+func stageRollingWindows(f *os.File, buf []byte, fetch func(int64, int64) error, headHave, headTarget, tailStart int64, gaps []tailSpan, verifyBlocks bool) (func(int64, int64) error, error) {
 	for i := range gaps {
 		gaps[i].start += tailStart
 		gaps[i].end += tailStart
@@ -497,11 +534,19 @@ func stageRollingWindows(f *os.File, buf []byte, fetch func(int64, int64) error,
 		}
 		return off
 	}
+	var proofs []rollingProof
 	for _, span := range staged.ranges {
 		for off := span.start; off < span.end; {
 			n := min(fillChunk, span.end-off)
+			if len(proofs) >= maxRollingProofs {
+				return nil, errRollingProof
+			}
 			if err := fetch(off, n); err != nil {
 				return nil, err
+			}
+			if verifyBlocks {
+				start := offset(off)
+				proofs = append(proofs, rollingProof{start, start + n, sha256.Sum256(buf[:n])})
 			}
 			if _, err := f.WriteAt(buf[:n], offset(off)); err != nil {
 				return nil, err
@@ -513,9 +558,16 @@ func stageRollingWindows(f *os.File, buf []byte, fetch func(int64, int64) error,
 	if err := f.Sync(); err != nil {
 		return nil, err
 	}
+	var replay func(int64, []byte) error
+	if verifyBlocks {
+		replay = checkedReplay(f, proofs)
+	}
 	return func(off, n int64) error {
 		if !staged.covers(off, off+n) {
 			return ErrEvicted
+		}
+		if replay != nil {
+			return replay(offset(off), buf[:n])
 		}
 		_, err := f.ReadAt(buf[:n], offset(off))
 		return err
@@ -536,6 +588,14 @@ func (d *DiskWarmupCache) writeWindow(path string, ch *cachedHandle, data []byte
 }
 
 func (d *DiskWarmupCache) writeWindowReserved(path string, ch *cachedHandle, data []byte, off int64, _ []tailSpan) (*cachedHandle, int, error) {
+	if d.verifyBlocks {
+		// Check the open descriptor immediately before touching existing
+		// media. A hard link may have appeared since the handle was cached.
+		fi, err := ch.f.Stat()
+		if err != nil || !d.currentWindow(path, fi) {
+			return ch, 0, os.ErrInvalid
+		}
+	}
 	n, err := ch.f.WriteAt(data, off)
 	if n > 0 {
 		d.markAllocationPending(path)
@@ -601,6 +661,9 @@ func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []b
 	if err != nil {
 		return ch, 0, err
 	}
+	if d.verifyBlocks && !d.currentWindow(path, fi) {
+		return ch, 0, os.ErrInvalid
+	}
 	d.credit(path, allocatedBytes(fi))
 
 	// A refused first write should leave no empty cache window behind.
@@ -611,6 +674,7 @@ func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []b
 				d.closeHandle(path)
 				extra := d.fillAllocExtra[path]
 				d.debit(path)
+				d.dropChecks(path)
 				if extra > 0 {
 					d.fillAllocExtra[path] = extra
 				}
@@ -695,6 +759,7 @@ func (d *DiskWarmupCache) stageFillWrite(path string, ch *cachedHandle, data []b
 	next := &cachedHandle{f: stage}
 	next.lastUsedNano.Store(time.Now().UnixNano())
 	d.replaceHandle(path, next)
+	delete(d.fragments, path)
 	d.credit(path, newSize)
 	delete(d.fillAllocExtra, path)
 	committed = true

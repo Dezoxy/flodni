@@ -164,6 +164,30 @@ a head write waits for it; the daemon logs a walk that takes more than 50 ms.
   so the rate is a lower bound. Neither counts a play whose webhook matches
   no open file.
 
+### Index cache block checks
+
+[IMPLEMENTED] The internal warmup package can write a version 1 `.checks`
+file beside each indexed head or tail. The media layout stays unchanged.
+Only bytes copied from verified torrent pieces can supply a new SHA-256
+digest. Each digest binds the torrent hash, file index and size, window
+type and geometry, and block offset and length. Blocks start at the window
+boundary and span 1 MiB each, with a shorter final block when needed.
+
+The internal reader checks a complete block before accepting its bytes.
+Missing or malformed records, absent digests and mismatches fail the check.
+An existing window without a proof cannot become trusted by hashing it
+locally. These checks detect accidental damage. A writer with access to
+both files could replace the data and its digest together.
+
+Startup accounts for companions without hashing media. Their allocated
+bytes count toward the torrent quota even with verification off, and
+eviction includes them with their windows. Older builds can still read
+the media but ignore the companions and omit them from quota accounting.
+
+[DESIGNED] Strict playback checks, a user setting and targeted recovery
+are planned together. The daemon does not enable these checks yet. Its
+ordinary reads can still serve damaged cache data.
+
 ### Cache disk
 
 With `warmup_dir` on its own disk, make the disk part of the start. This is

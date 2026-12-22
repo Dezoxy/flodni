@@ -56,7 +56,7 @@ func (d *DiskWarmupCache) fileEvictionLocked(key FileKey, execute bool, filling 
 	}
 	defer release()
 	paths := [2]string{head, tail}
-	var info [2]os.FileInfo
+	var info, checks [2]os.FileInfo
 	for i, path := range paths {
 		entry, err := root.Lstat(filepath.Base(path))
 		if errors.Is(err, fs.ErrNotExist) {
@@ -66,9 +66,24 @@ func (d *DiskWarmupCache) fileEvictionLocked(key FileKey, execute bool, filling 
 			return e, 0, "cache_window_unavailable"
 		}
 		info[i] = entry
+		name := filepath.Base(path) + checksSuffix
+		if !d.managedChecks(name) {
+			continue
+		}
+		entry, err = root.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil || !singleCheckFile(entry) {
+			return e, 0, "cache_window_unavailable"
+		}
+		checks[i] = entry
 	}
 	if info[0] == nil && info[1] == nil {
 		return e, 0, "cache_window_missing"
+	}
+	if (checks[0] != nil || checks[1] != nil) && d.allocation != nil && !d.allocation.Snapshot().Available {
+		return e, 0, "cache_unavailable"
 	}
 	if execute {
 		d.removals.Add(1)
@@ -94,6 +109,16 @@ func (d *DiskWarmupCache) fileEvictionLocked(key FileKey, execute bool, filling 
 			count++
 		}
 		bytes := allocatedBytes(info[i])
+		if checks[i] != nil {
+			if !execute || d.removeChecksAt(root, filepath.Base(path)+checksSuffix) {
+				bytes += allocatedBytes(checks[i])
+				if execute {
+					d.debit(path + checksSuffix)
+				}
+			} else {
+				reason = "cache_window_remove_failed"
+			}
+		}
 		if i == 0 {
 			e.HeadBytes = bytes
 			if execute {
