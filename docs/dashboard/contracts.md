@@ -41,7 +41,7 @@ verified by Core and included in its nonempty email allowlist.
 | `GET /movies-tv.css`, `GET /movies-tv.mjs` | Viewer | Movies and TV assets |
 | `GET /imports.css`, `GET /imports.mjs` | Viewer | Imports assets |
 | `GET /settings.css`, `GET /settings.mjs` | Viewer | Static Settings assets without configuration data |
-| `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.5"}` |
+| `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.6"}` |
 | `GET /api/core` | Viewer | Core version, uptime, session count, swarm, memory and optional traffic, playback, cache and Usenet details |
 | `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs, optional grouped totals and daily history |
 | `GET /api/movies` | Viewer | Movie stubs from Core `GET /api/library/list?type=movies` |

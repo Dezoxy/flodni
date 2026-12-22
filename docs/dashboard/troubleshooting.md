@@ -60,7 +60,7 @@ versions may return only the total. For missing player details, check
 [Plex matching](playback-api.md#optional-plex-sessions) on Core.
 
 The [pump marker](playback.md#reading-each-file) requires Dashboard
-source `2026.12.5` and a torrent row with a valid pump position from
+source `2026.12.5` or later and a torrent row with a valid pump position from
 Core. It is absent from `dashboard-v2026.12.4`. A missing marker alone
 cannot establish a stall.
 

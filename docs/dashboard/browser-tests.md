@@ -38,6 +38,13 @@ the same after the refreshed content appears.
   checks the device, delivery, average, disk total and failed read flag.
   It verifies that stale rates and totals disappear and that a lost
   viewer match returns the selection to Readers.
+  At 1440 and 320 pixels the suite counts circles and branches for 1, 2,
+  5, 10, 20 and 64 confirmed file sessions and checks for overlap and
+  horizontal overflow. A single Core poll supplies each group. The test
+  taps a reader, reverses the order and checks that selection and focus
+  follow the same file. Two indistinguishable rows reset both to Readers.
+  These synthetic groups exercise the display limit. Streaming capacity
+  requires separate tests.
   The suite checks route widths, delivery shares, desktop and mobile
   labels and the change from measured zero to expired rates.
   A second sample adds cache writes, verified demand and Usenet sources.

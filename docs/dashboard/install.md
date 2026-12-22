@@ -25,10 +25,16 @@ shipped the redesign of all nine views and [navigation](interface.md).
 Playback separates concurrent streams into rows on desktop and cards on
 mobile. No Core or Bridge upgrade is needed to run Dashboard.
 
-**Source only.** [PR #482](https://github.com/Dezoxy/flodni/pull/482)
-adds the live pump marker to Dashboard `2026.12.5`. It appears when Core
+[PR #482](https://github.com/Dezoxy/flodni/pull/482)
+added the live pump marker in Dashboard `2026.12.5`. It appears when Core
 supplies [`pump_offset`](playback-api.md#reading-a-row). With older Core
 builds, Pump position shows a dash and the marker is absent.
+
+Dashboard source `2026.12.6` adds
+[reader details](live-network.md#inspect-a-reader) to Live network
+using existing Core session data. No new credentials
+or media mounts are required. Without visible confirmed sessions,
+the diagram keeps the Readers total. Viewer names remain optional.
 
 The optional Dashboard image uses `ghcr.io/dezoxy/flodni-dashboard`.
 Each service has its own release process. The Dashboard

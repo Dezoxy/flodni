@@ -88,7 +88,11 @@ or later. Running the viewer requires only the Dashboard binary.
 
 [Dashboard 2026.12.4](https://github.com/Dezoxy/flodni/releases/tag/dashboard-v2026.12.4)
 introduced the redesigned views and separate rows for concurrent sessions.
-[Source version 2026.12.5](VERSION) adds a live pump marker in Playback
-when Core supplies the position. Verify the
+Dashboard `2026.12.5` added a live pump marker in Playback when Core
+supplies the position. [Source version 2026.12.6](VERSION) adds selectable
+[reader circles](../docs/dashboard/live-network.md#inspect-a-reader)
+with measured file delivery, device labels and optional viewer names.
+The [browser tests](../docs/dashboard/browser-tests.md) exercise up to
+64 synthetic sessions. Verify the
 [release pairing](../docs/dashboard/install.md#release-pairing) and
 [image provenance](../docs/dashboard/releasing.md) before deploying.

@@ -142,6 +142,29 @@ function concurrentCore({ delivery = 3000000 }) {
   return { ...core, open_sessions: sessions.length, sessions };
 }
 
+// One profile on two devices, a missing match, an expired sample and
+// measured zero. The remaining sessions fill out the visible row limit.
+function readerGroup({ count, reverse, duplicate }) {
+  const [torrent, paused, unmatched] = concurrentCore({}).sessions;
+  const sessions = Array.from({ length: count }, (_, i) => {
+    if (i === 1) return {
+      ...paused, plex: { ...paused.plex, viewer_label: 'River' },
+      activity: { ...paused.activity, delivery_bps: 1000000 },
+    };
+    if (i === 2) return { ...unmatched, player_label: undefined };
+    return {
+      ...torrent, title: 'Winter Atlas Episode ' + (i + 1),
+      plex: { ...torrent.plex, viewer_label: i ? 'Viewer ' + (i + 1) : 'River',
+        player_label: i ? 'Tablet ' + (i + 1) : 'Living room TV' },
+      activity: { ...torrent.activity, age_ms: i === 3 ? 6001 : 0,
+        delivery_bps: i === 4 ? 0 : 3000000, buffer_seconds: i === 4 ? null : 256 },
+    };
+  });
+  if (duplicate) sessions[1] = sessions[0];
+  if (reverse) sessions.reverse();
+  return { ...core, open_sessions: count, sessions };
+}
+
 // Two viewers share a torrent but have different file delivery rates.
 // Send the same swarm sample twice so adding the rates would double it.
 function viewerCore({ hidden, unmatched }) {
@@ -313,7 +336,7 @@ function source(name, token, lab) {
     if (route === 'bridge' && lab.journal) data = journalSnapshot();
     if (route === 'core' && lab.telemetry) data = telemetryCore(lab.telemetry);
     if (route === 'core' && lab.concurrent) data = concurrentCore(lab.concurrent);
-    if (route === 'core' && lab.viewers) data = viewerCore(lab.viewers);
+    if (route === 'core' && lab.viewers) data = lab.viewers.count ? readerGroup(lab.viewers) : viewerCore(lab.viewers);
     res.end(JSON.stringify(failed ? { error: marker } : data));
   });
 }
