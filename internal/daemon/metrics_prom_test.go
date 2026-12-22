@@ -7,9 +7,14 @@ import (
 	"flodni/internal/promtext"
 	"flodni/internal/warmup"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
+	"runtime/debug"
+	"runtime/metrics"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -151,6 +156,7 @@ func TestHandlePrometheus(t *testing.T) {
 		"flodni_readahead_refetched_bytes_total", "flodni_readahead_stranded_partial_bytes",
 		"flodni_playing_pumps", "flodni_pump_lead_limit_bytes",
 		"go_goroutines", "go_memstats_heap_inuse_bytes", "go_memstats_sys_bytes", "go_gc_cycles_total",
+		"go_memory_limit_bytes", "go_memory_used_bytes",
 	} {
 		if !strings.Contains(body, "# TYPE "+fam+" ") {
 			t.Errorf("family %s missing", fam)
@@ -357,6 +363,8 @@ func TestRuntimeAndProcessFamilyTypes(t *testing.T) {
 		"go_goroutines":                           "gauge",
 		"go_memstats_heap_inuse_bytes":            "gauge",
 		"go_memstats_sys_bytes":                   "gauge",
+		"go_memory_limit_bytes":                   "gauge",
+		"go_memory_used_bytes":                    "gauge",
 		"go_gc_cycles_total":                      "counter",
 	} {
 		if !strings.Contains(body, "# TYPE "+fam+" "+typ+"\n") {
@@ -373,6 +381,58 @@ func TestRuntimeAndProcessFamilyTypes(t *testing.T) {
 		}
 	} else if strings.Contains(body, "process_open_fds") {
 		t.Error("process_open_fds exported without /proc")
+	}
+}
+
+func TestGoMemoryProm(t *testing.T) {
+	// This is process-wide. Keep the test serial and restore even on failure.
+	previous := debug.SetMemoryLimit(-1)
+	t.Cleanup(func() { debug.SetMemoryLimit(previous) })
+	for _, tc := range []struct {
+		limit int64
+		want  string
+	}{
+		{2 << 30, "2147483648"},
+		{math.MaxInt64, "0"},
+	} {
+		debug.SetMemoryLimit(tc.limit)
+		var w promtext.Writer
+		collectProcessProm(&w)
+		if err := w.Err(); err != nil {
+			t.Fatal(err)
+		}
+		body := string(w.Bytes())
+		if !strings.Contains(body, "\ngo_memory_limit_bytes "+tc.want+"\n") {
+			t.Errorf("missing effective Go limit %s in:\n%s", tc.want, body)
+		}
+		_, rest, found := strings.Cut(body, "\ngo_memory_used_bytes ")
+		value, _, _ := strings.Cut(rest, "\n")
+		if used, err := strconv.ParseUint(value, 10, 64); !found || err != nil || used == 0 {
+			t.Errorf("missing positive Go memory usage in:\n%s", body)
+		}
+	}
+}
+
+func TestGoMemoryPromBounds(t *testing.T) {
+	for _, tc := range []struct {
+		released uint64
+		want     string
+	}{
+		{0, "64"},
+		{17, "47"},
+		{64, "0"},
+		{65, "0"},
+	} {
+		var w promtext.Writer
+		m := runtime.MemStats{Sys: 64, HeapReleased: tc.released}
+		collectGoMemoryProm(&w, &m, metrics.Value{}) // KindBad, no usable limit
+		if err := w.Err(); err != nil {
+			t.Fatal(err)
+		}
+		body := string(w.Bytes())
+		if strings.Contains(body, "go_memory_limit_bytes") || !strings.Contains(body, "\ngo_memory_used_bytes "+tc.want+"\n") {
+			t.Errorf("released %d, want usage %s and no limit in:\n%s", tc.released, tc.want, body)
+		}
 	}
 }
 

@@ -53,7 +53,7 @@ done
 echo "readers $readers"
 exec 3<>/dev/tcp/127.0.0.1/9080
 printf 'GET /metrics/prometheus HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
-grep -E '^(process_open_fds|go_goroutines|go_memstats_heap_inuse_bytes|flodni_(sessions_open|playing_pumps|cache_buffer_bytes|readahead_cache_bytes|readahead_evictions_total|readahead_discarded_fills_total|fetch_dedup_total|demand_fetch_attempts_total|demand_fetches_in_flight|engine_waiters|engine_waits_total|engine_wait_seconds_total|engine_peer_redials_total))(\{| )' <&3
+grep -E '^(process_open_fds|go_goroutines|go_memstats_heap_inuse_bytes|go_memory_limit_bytes|go_memory_used_bytes|flodni_(sessions_open|playing_pumps|cache_buffer_bytes|readahead_cache_bytes|readahead_evictions_total|readahead_discarded_fills_total|fetch_dedup_total|demand_fetch_attempts_total|demand_fetches_in_flight|engine_waiters|engine_waits_total|engine_wait_seconds_total|engine_peer_redials_total))(\{| )' <&3
 """
 
 
@@ -382,7 +382,12 @@ def overload_oom_roles(created):
 
 
 @contextmanager
-def stack(core_image, source_image, case, matrix=None, *, redial=False, soak=False):
+def stack(core_image, source_image, case, matrix=None, *, redial=False, soak=False,
+          pump_on_open=None, gomemlimit=None):
+    core_env = ()
+    if gomemlimit is not None:
+        require(gomemlimit in ("off", "1500MiB"), "Core memory limit")
+        core_env = ("-e", "GOMEMLIMIT=" + gomemlimit)
     env = ("-e", "CAPACITY_CASE=" + case)
     if matrix:
         count, rate, layout = matrix
@@ -403,7 +408,7 @@ def stack(core_image, source_image, case, matrix=None, *, redial=False, soak=Fal
         created["core"] = docker(
             "core create", *common, "--name", core, "--network-alias", "flodni", "--no-healthcheck",
             "--cpus=3", "--memory=3g", "--device", "/dev/fuse", "--cap-add", "SYS_ADMIN",
-            "--security-opt", "apparmor:unconfined", "-v", "/state", core_image)
+            "--security-opt", "apparmor:unconfined", "-v", "/state", *core_env, core_image)
         created["source"] = docker(
             "source create", *common, "--name", source, "--network-alias", "seeder",
             "--cpus=2", "--memory=2g", *(env if matrix or case in MIXED else ()),
@@ -412,6 +417,8 @@ def stack(core_image, source_image, case, matrix=None, *, redial=False, soak=Fal
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.json"
             settings = CONFIG.copy()
+            if pump_on_open is not None:
+                settings["pump_on_open"] = pump_on_open
             if case in MIXED and redial:
                 settings["redial_dropped_peer"] = True
             config.write_text(json.dumps(settings), encoding="utf-8")
@@ -429,6 +436,10 @@ def stack(core_image, source_image, case, matrix=None, *, redial=False, soak=Fal
                 break
             require(time.monotonic() < deadline, "source readiness timed out")
             time.sleep(1)
+        # Only the daemon is under test. The exec reader inherits Core's
+        # environment unless explicitly overridden. Leave the source alone.
+        if gomemlimit is not None:
+            env += ("-e", "GOMEMLIMIT=off")
         yield core, source, env
     except Failure as exc:
         if matrix in OVERLOAD.values():
