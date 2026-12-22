@@ -684,7 +684,27 @@ async function viewerRates(page, lab, id) {
         row === guest ? ['4500 ms'] : ['45 s', '4500 ms']);
     }
   }
-  if (!playback) assert.equal(await page.locator('.net-engine .net-value').innerText(), '12.0 Mbps');
+  if (!playback) {
+    assert.equal(await page.locator('.net-engine .net-value').innerText(), '12.0 Mbps');
+    const pulse = page.locator('.net-branches .net-flow').first();
+    assert.equal(await pulse.evaluate(el => getComputedStyle(el).animationName), 'none');
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    assert.equal(await pulse.evaluate(el => getComputedStyle(el).animationName), 'net-intake');
+    await page.locator('.net-motion').click();
+    assert.equal(await pulse.evaluate(el => getComputedStyle(el).animationPlayState), 'paused');
+    await page.locator('.net-motion').click();
+    assert.equal(await pulse.evaluate(el => getComputedStyle(el).animationPlayState), 'running');
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    const reader = page.locator('.net-reader button').filter({ hasText: 'Éva_2' });
+    await reader.press('Enter');
+    assert.equal(await reader.getAttribute('aria-pressed'), 'true');
+    assert.ok(await page.locator('#net-details[open] summary:focus').isVisible());
+    const details = await page.locator('#net-details').innerText();
+    for (const text of ['Éva_2', 'Living room TV', '16.0 Mbps', '33.6 Mbps', '768.0 MiB', 'Failed read']) {
+      assert.ok(details.includes(text), text);
+    }
+    await page.locator('.net-other button').focus();
+  }
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 844 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
@@ -701,6 +721,7 @@ async function viewerRates(page, lab, id) {
     await metric(page, 'Delivery', '16.0 Mbps', first);
   } else {
     assert.deepEqual(await first.locator('.net-viewer-rate').allTextContents(), ['—', '16.0 Mbps']);
+    assert.equal(await page.locator('.net-other button:focus').count(), 1);
   }
   await page.clock.runFor(501);
   if (playback) {
@@ -709,6 +730,9 @@ async function viewerRates(page, lab, id) {
   } else {
     assert.deepEqual(await rows.locator('.net-viewer-rate').allTextContents(), Array(6).fill('—'));
     assert.equal(await rows.locator('.net-viewer-age').count(), 0);
+    assert.equal(await page.locator('.net-reader [aria-pressed=true] .net-value').innerText(), '—');
+    assert.equal(await page.locator('.net-mobile-branch .net-edge:not([data-speed=unknown])').count(), 0);
+    assert.doesNotMatch(await page.locator('#net-details').innerText(), /Mbps|768.0 MiB/);
   }
   assert.deepEqual((await names.allTextContents()).sort(), expected);
   lab.expect([]);
@@ -717,6 +741,7 @@ async function viewerRates(page, lab, id) {
   lab.viewers = { unmatched: true };
   await page.clock.runFor(499);
   await names.first().waitFor({ state: 'detached' });
+  if (!playback) assert.equal(await page.locator('.net-readers').getAttribute('aria-pressed'), 'true');
   lab.expect(['core']);
   lab.viewers = {};
   await poll(page, lab);
