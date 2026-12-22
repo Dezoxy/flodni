@@ -60,6 +60,7 @@ var routeTable = []Route{
 	{Control, "GET", "/metrics/ttff", ActionNone, ScopeMetrics},
 	{Control, "GET", "/api/sessions", ActionNone, ScopeRead},
 	{Control, "GET", "/api/dashboard/v1", ActionNone, ScopeRead},
+	{Control, "GET", "/api/dashboard/artwork", ActionNone, ScopeRead},
 	{Control, "GET", "/api/dashboard/admin/access", ActionNone, ScopeAdmin},
 	{Control, "GET", "/api/dashboard/admin/config", ActionNone, ScopeAdmin},
 	{Control, "POST", "/api/dashboard/admin/config", ActionNone, ScopeAdmin},

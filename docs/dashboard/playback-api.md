@@ -152,6 +152,7 @@ the following fields.
 | `player_label` | Optional screened player name, only with the separate [label setting](#optional-player-labels). |
 | `viewer_label` | Optional screened Plex account or profile name with the [viewer setting](#optional-plex-viewers). |
 | `torrent_shared` | True when a named row shares a torrent with another open session. |
+| `artwork_key` | Temporary handle for a prepared [backdrop](#optional-plex-artwork), when enabled. |
 
 Core keeps the sample in memory. The response excludes paths, addresses,
 account and client identifiers and session keys.
@@ -178,3 +179,32 @@ Never add shared rates or divide them among viewers. The session's own
 
 See [session delivery and recent stalls](activity.md) for the optional
 `activity` and `recent_stalls` fields.
+
+## Optional Plex artwork
+
+Set `FLODNI_DASHBOARD_PLEX_ARTWORK=1` on Core and restart to enable
+backdrops. This requires control authentication and
+[Plex sessions](#optional-plex-sessions). Remove the variable and restart
+to disable it. **Every authenticated Core reader and connected Dashboard
+viewer can see the available images.** A picture can identify a title
+even if the text is hidden. Viewer and player labels remain independent.
+
+Core prepares images for fresh, unique matches in the playing or paused
+state, even with no Dashboard open. It accepts a Plex artwork path only
+for the matched item or, for an episode, its series. Core contacts the
+configured Plex server using its existing credentials. Plex may fetch
+missing artwork from its providers or update its own cache.
+
+One background worker attempts one image at a time. An uninterrupted
+match with the same artwork gets at most two attempts, at least 30
+seconds apart. Core accepts JPEG input up to 4 MiB, with each dimension
+at most 4096 pixels and at most 4096 × 2160 pixels in total. It re-encodes
+the image without metadata and keeps the result in memory, up to 960 ×
+540 pixels and 256 KiB per image.
+
+Use the existing `read` credential for `GET /api/dashboard/artwork` with
+one `X-Flodni-Artwork` header containing the 32 lowercase hexadecimal
+characters from `plex.artwork_key`. Send no query. Core rechecks the
+current match and serves only a prepared JPEG. The request starts no
+Plex lookup. A lost match, expired sample or reopened file invalidates
+the handle. A missing image returns `404` to an authorized caller.

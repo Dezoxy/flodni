@@ -729,6 +729,7 @@ func Run() {
 
 	ctl.Sessions = handleSessions
 	ctl.Dashboard = handleDashboard
+	ctl.DashboardArtwork = handleDashboardArtwork
 	// Assigned only when the database is open: a nil *metadb.DB in the interface
 	// would not compare equal to nil and the handler would never answer 503.
 	var healthStore readabilityLister

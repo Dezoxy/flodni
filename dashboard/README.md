@@ -99,6 +99,9 @@ with measured file delivery, device labels and optional viewer names.
 [Source version 2026.12.7](VERSION) adds
 [featured sessions](../docs/dashboard/overview.md#featured-sessions)
 and starts in Dark mode unless the browser has a saved theme.
+Optional [Plex artwork](../docs/dashboard/playback-api.md#optional-plex-artwork)
+requires a compatible Core, explicit opt-in and one extra viewer route.
+Dashboard needs no Plex credentials.
 The [browser tests](../docs/dashboard/browser-tests.md) exercise up to
 64 synthetic sessions. Verify the
 [release pairing](../docs/dashboard/install.md#release-pairing) and
