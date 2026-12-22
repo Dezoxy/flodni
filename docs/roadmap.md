@@ -4,6 +4,34 @@ What is being worked on, in order. A step may span independently tested pull
 requests. Each merges only after review and all required checks pass.
 [ideas.md](ideas.md) holds what is not planned yet.
 
+## Playback startup, recovery and cache integrity
+
+Each step is a separate pull request, in order.
+
+1. **Compare startup and resume.** [IMPLEMENTED] The manual
+   [startup comparison](../tests/e2e/startup.md) pairs two Core images
+   on synthetic FUSE reads. It measures movie and TV opens and reopens,
+   a resume, a tail seek and reads from a cached head after an offline
+   restart. Timings describe the test host. They set no speed threshold.
+2. **Vary source outages.** [DESIGNED] Measure recovery and progress on
+   unaffected streams across different interruption lengths.
+3. **Bound reconnects during playback.** [DESIGNED] Prioritize playback
+   recovery while respecting private torrent peer discovery rules.
+4. **Measure memory pressure.** [DESIGNED] Use concurrent playback tests
+   to establish a soft memory target. Compare peak resident memory with
+   the host or container limit. Include per-torrent caches, retained
+   buffers, in-flight reads and process overhead.
+5. **Account for memory across torrents.** [DESIGNED] Use the global
+   measurements to protect playback when background work competes for
+   memory. Check that deferred work resumes as pressure falls.
+6. **Verify persistent SSD data efficiently.** [DESIGNED] Detect damage
+   across restarts and measure the added I/O and startup cost. The
+   [repair experiment](../tests/e2e/repair.md) reproduced a same-size
+   change reaching a reader.
+7. **Repair affected cache data.** [DESIGNED] Test targeted repair across
+   restarts and upgrades, including a restart with the source offline.
+   Refusing damaged data may prevent an offline start.
+
 ## Engine reliability and capacity qualification
 
 PRs #482–#486 merged, including pump budgeting, gap detection and repair,

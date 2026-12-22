@@ -26,13 +26,16 @@ exec 3<>/dev/tcp/127.0.0.1/9080
 printf 'GET /metrics/prometheus HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
 grep -E '^flodni_(read_bytes_total|warmup_files|warm_fills_total)\{' <&3
 """
-# Direct reads keep the kernel from reading ahead past the end of the window.
-READ = r"""
+FIXTURE_PATH = r"""
+[[ -f /e2e/r.path && ! -L /e2e/r.path && -f /e2e/hash && ! -L /e2e/hash ]]
 path=$(cat /e2e/r.path)
 hash=$(cat /e2e/hash)
 [[ "$hash" =~ ^[a-f0-9]{40}$ ]]
 [[ "$path" == "/mnt/flodni-virtual/movies/Flodni_E2E_Capacity_R_2026_1080p_${hash: -8}.mkv" ]]
 [[ -f "$path" && ! -L "$path" ]]
+"""
+# Direct reads keep the kernel from reading ahead past the end of the window.
+READ = FIXTURE_PATH + r"""
 if ! dd if="$path" of=/tmp/readback bs=131072 count=32 iflag=direct,fullblock status=none; then
     echo read_error
 elif [[ $(stat -c %s /tmp/readback) != 4194304 ]]; then
@@ -86,12 +89,18 @@ def metrics(core):
 
 
 def check_reads(body, head):
-    for source in ("warmup_head", "warmup_tail", "racache_hit", "fetch_block"):
+    sources = ("warmup_head", "warmup_tail", "racache_hit", "fetch_block")
+    # sample requires each expected label exactly once. Reject extra series too.
+    count = sum(
+        line.startswith("flodni_read_bytes_total{") for line in body.splitlines()
+    )
+    cap.require(count == len(sources), "unexpected read source")
+    for source in sources:
         value = sample(body, f'flodni_read_bytes_total{{source="{source}"}}')
         cap.require(value == (head if source == "warmup_head" else 0), "unexpected read source")
 
 
-def wait_repair(core, bad, good):
+def wait_repair(core, bad, good, *, report=True):
     fixture = cap.docker("fixture", "exec", core, "timeout", "100", "bash", "-ec",
                          "until [[ -s /e2e/r.path ]]; do sleep 0.2; done; cat /e2e/hash", timeout=110)
     cap.require(re.fullmatch("[0-9a-f]{40}", fixture), "fixture identity")
@@ -100,7 +109,8 @@ def wait_repair(core, bad, good):
         cap.alive(core, bad)
         cap.require(time.monotonic() < deadline, "first-pass failure timed out")
         time.sleep(0.25)
-    cap.emit("hash_failed", piece=0, first_pass=True)
+    if report:
+        cap.emit("hash_failed", piece=0, first_pass=True)
     cap.docker("start good", "start", good)
     addresses = cap.docker("source addresses", "inspect", "--format",
                            "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
@@ -129,7 +139,7 @@ def stop_core(core):
     cap.require(state in ("false 0", "false 143"), "unclean Core stop")
 
 
-def offline_read(core, bad, good, changed):
+def restart_offline(core, bad, good):
     state = cap.docker("offline", "inspect", "--format", "{{.State.Running}}", bad, good)
     cap.require(state.splitlines() == ["false", "false"], "seeders still running")
     cap.docker("restart", "start", core)
@@ -139,6 +149,11 @@ def offline_read(core, bad, good, changed):
     check_reads(before, 0)
     heads = sample(before, 'flodni_warmup_files{window="head"}')
     cap.require(heads in (0, 1), "unexpected head count")
+    return heads
+
+
+def offline_read(core, bad, good, changed):
+    heads = restart_offline(core, bad, good)
     result = cap.docker("offline read", "exec", core, "timeout", "-k", "5", "60", "bash", "-ec",
                         READ, timeout=75)
     cap.require(result in ("original", "modified", "different", "short", "read_error"),
@@ -154,7 +169,9 @@ def offline_read(core, bad, good, changed):
         cap.emit("repair_verified", window_bytes=HEAD, source="warmup_head")
 
 
-def run(core_image, source_image, *, repair_only=False):
+def run(core_image, source_image, *, repair_only=False, measure_clean=None):
+    # A startup measurement owns its output and cannot enter the mutation phase.
+    cap.require(measure_clean is None or repair_only, "measurement requires clean restart")
     cap.require(not core_image.startswith("-") and not source_image.startswith("-"), "invalid image")
     network = "flodni-repair-" + uuid.uuid4().hex
     label = "flodni.repair=" + network
@@ -180,10 +197,14 @@ def run(core_image, source_image, *, repair_only=False):
             cap.docker("config", "cp", str(config), core + ":/config.json")
         cap.docker("start core", "start", core)
         cap.docker("start bad", "start", bad)
-        wait_repair(core, bad, good)
+        wait_repair(core, bad, good, report=measure_clean is None)
         cap.docker("stop seeders", "stop", bad, good, timeout=35)
         stop_core(core)
-        offline_read(core, bad, good, False)
+        if measure_clean is None:
+            offline_read(core, bad, good, False)
+        else:
+            cap.require(restart_offline(core, bad, good) == 1, "missing repaired head")
+            result = measure_clean(core)
         stop_core(core)
         if not repair_only:
             cap.docker(
@@ -211,6 +232,8 @@ def run(core_image, source_image, *, repair_only=False):
             offline_read(core, bad, good, True)
     finally:
         cap.cleanup(label)
+    if measure_clean is not None:
+        return result
     cap.emit("repair_only_complete" if repair_only else "complete")
 
 

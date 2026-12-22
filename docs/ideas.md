@@ -6,8 +6,8 @@ round (after v0.1.0)" section on 2026-11-14.
 
 ## Engine reliability options
 
-Use the proposed [engine reliability and capacity tests][capacity] to
-decide which problems remain after the fixes.
+Use the [engine reliability and capacity tests][capacity] and the planned
+[memory and cache work][playback] to decide which problems remain.
 
 ### Integrity and playback
 
@@ -17,21 +17,14 @@ decide which problems remain after the fixes.
   and off under slow delivery and piece failure. Check exact bytes across
   FUSE, time to first byte, seek latency and stalls per confirmed hour.
   Require evidence across all read paths before promising verified playback.
-- **Detect SSD damage after a write.** The index cache copies verified
-  pieces. If an offline byte change survives a restart and reaches a
-  reader, compare checksums per window with discarding and rebuilding
-  suspect windows. Test with the source offline too. Refusing damaged data
-  can cost an offline start. Measure extra I/O and startup delay.
 
 ### Capacity and fairness on one host
 
-- **Limit new work under memory pressure.** Read-ahead has a global budget.
-  Each loaded torrent has its own piece cache. Include retained buffers,
-  in-flight reads and process overhead when comparing peak resident memory
-  with the host or container limit. If playback loses headroom as torrents
-  wake, defer background work first. Before queuing or refusing new viewers,
-  agree on a maximum wait and a visible failure. Check that existing streams
-  keep making progress and queued work resumes when pressure falls.
+- **Limit new viewers under memory pressure.** If deferring background
+  work still leaves too little headroom, consider queuing or refusing new
+  viewers. Agree on a maximum wait and a visible failure first. Check that
+  existing streams keep making progress and queued work resumes when
+  pressure falls.
 - **Protect two viewers of the same file.** Revisit the
   [second reader measurements][second] if secondary readers exceed 10% of
   play stalls. Replay a subtitle scan and two genuine players seeking apart.
@@ -87,6 +80,7 @@ and update [NOTICE](../NOTICE) for any code under another licence.
   attribution, who can read them and when records expire. Test expiry
   and avoid retaining viewing history by default.
 
+[playback]: roadmap.md#playback-startup-recovery-and-cache-integrity
 [capacity]: roadmap.md#engine-reliability-and-capacity-qualification
 [second]: roadmap.md#a-second-reader-on-a-playing-file-after-v2026113
 [peers]: roadmap.md#stall-peer-evidence-after-v2026118

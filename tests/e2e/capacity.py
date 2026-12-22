@@ -305,7 +305,21 @@ def compare(base, other, *, poll=False):
     return comparisons
 
 
+class CleanupFailure(Failure):
+    """The cleanup pass failed or was interrupted."""
+
+
 def cleanup(label):
+    try:
+        _cleanup_once(label)
+    except KeyboardInterrupt:
+        # A removal may have completed before the CLI was interrupted.
+        # Rediscover by the same private label and never report a successful run.
+        _cleanup_once(label, retry=True)
+        raise CleanupFailure("cleanup interrupted") from None
+
+
+def _cleanup_once(label, *, retry=False):
     # A CLI timeout can leave a created resource without returning its ID.
     # Discover only this case's private label, including stopped containers.
     failed = []
@@ -319,10 +333,15 @@ def cleanup(label):
             if ids:
                 options = ["-f", "-v"] if resource == "container" else []
                 docker("cleanup " + resource, resource, "rm", *options, *ids)
+        except KeyboardInterrupt:
+            if not retry:
+                raise
+            # A second interruption must not skip the remaining resource types.
+            failed.append(resource)
         except Failure:
             failed.append(resource)
     if failed:
-        raise Failure("cleanup failed for " + ", ".join(failed))
+        raise CleanupFailure("cleanup failed for " + ", ".join(failed))
 
 
 def alive(core, source):
