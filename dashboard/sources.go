@@ -86,6 +86,22 @@ func sourceToken(path string, bridge bool) string {
 	return token
 }
 
+func sourceHTTPClient(limit int) *http.Client {
+	return &http.Client{
+		Timeout:       5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{
+			// A dial can outlive the request that started it.
+			DialContext:            (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+			TLSHandshakeTimeout:    2 * time.Second,
+			MaxConnsPerHost:        limit,
+			DisableCompression:     true,
+			DisableKeepAlives:      true,
+			MaxResponseHeaderBytes: 16 << 10,
+		},
+	}
+}
+
 func registerSources(mux *http.ServeMux, password string) error {
 	secrets := []string{password, base64.StdEncoding.EncodeToString([]byte("viewer:" + password))}
 	var origins []string
@@ -105,20 +121,8 @@ func registerSources(mux *http.ServeMux, password string) error {
 		secrets = append(secrets, token)
 		s := &source{
 			origin: origin, token: token, bridge: name == "BRIDGE",
-			slots: make(chan struct{}, sourceConcurrency),
-			client: &http.Client{
-				Timeout:       5 * time.Second,
-				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-				Transport: &http.Transport{
-					// A dial can outlive the request that started it.
-					DialContext:            (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
-					TLSHandshakeTimeout:    2 * time.Second,
-					MaxConnsPerHost:        sourceConcurrency,
-					DisableCompression:     true,
-					DisableKeepAlives:      true,
-					MaxResponseHeaderBytes: 16 << 10,
-				},
-			},
+			slots:  make(chan struct{}, sourceConcurrency),
+			client: sourceHTTPClient(sourceConcurrency),
 		}
 		handlers = append(handlers, s)
 		mux.Handle("GET /api/"+strings.ToLower(name), s)
@@ -129,6 +133,7 @@ func registerSources(mux *http.ServeMux, password string) error {
 		if !s.bridge {
 			core = s
 			s.registerLibrary(mux)
+			s.registerArtwork(mux)
 		}
 	}
 	return registerAdmin(mux, core)

@@ -13,7 +13,7 @@ import (
 type controlHandlers struct {
 	PlexWebhook, Webhook                                                 func(http.ResponseWriter, *http.Request)
 	Metrics, Profiling, Prometheus, TTFF                                 func(http.ResponseWriter, *http.Request)
-	Sessions, Dashboard, TorrentsHealth, Startup                         func(http.ResponseWriter, *http.Request)
+	Sessions, Dashboard, DashboardArtwork, TorrentsHealth, Startup       func(http.ResponseWriter, *http.Request)
 	ScrapeTrigger, ScrapeStatus                                          func(http.ResponseWriter, *http.Request)
 	Health, Live                                                         func(http.ResponseWriter, *http.Request)
 	WarmupEvict, Config, GostormSettings, Restart                        func(http.ResponseWriter, *http.Request)
@@ -35,6 +35,7 @@ func registerControlRoutes(r *apiauth.Registrar, h controlHandlers) {
 	r.Handle("/metrics/ttff", h.TTFF)
 	r.Handle("/api/sessions", h.Sessions)
 	r.Handle("/api/dashboard/v1", h.Dashboard)
+	r.Handle("/api/dashboard/artwork", h.DashboardArtwork)
 	r.Handle("/api/dashboard/admin/access", dashboardAdmin(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))

@@ -37,8 +37,11 @@ function feature(row, source, elapsedMs) {
   const known = value => value === 'unknown' ? null : value ?? null;
   const player = row.source === 'torrent' && safeText(source.player_label, 64) ? source.player_label : null;
   const activity = sessionActivity(source, elapsedMs);
+  const key = plex && source.plex.artwork_key;
   return {
     title: row.title, source: row.source,
+    artwork: elapsedMs <= 6000 && typeof key === 'string' && /^[a-f0-9]{32}$/.test(key) ? key : null,
+    artworkUntil: Date.now() + 6001 - elapsedMs,
     viewer: plex?.viewer_label ?? null, device: plex?.player_label ?? player ?? known(plex?.client),
     state: known(plex?.state), decision: known(plex?.decision),
     codec: known(plex?.video_codec), resolution: known(plex?.resolution),
@@ -320,6 +323,55 @@ function sessions(body, data) {
   body.replaceChildren(el('p', 'ov-note muted', note + ' · ' + confirmed + ' confirmed in view'), list);
 }
 
+// A key belongs to a current Plex match. Keep only the two featured
+// images, and never put keys into URLs, DOM attributes or storage.
+export function artworkStore(changed, request = fetch) {
+  const live = new Map();
+  async function load(key, entry) {
+    entry.attempts++;
+    entry.pending = true;
+    try {
+      const signal = AbortSignal.any([entry.controller.signal, AbortSignal.timeout(5000)]);
+      const response = await request('/api/artwork', {
+        headers: { 'X-Flodni-Artwork': key }, credentials: 'same-origin', mode: 'same-origin',
+        cache: 'no-store', redirect: 'error', signal,
+      });
+      if (response.status !== 200 || response.headers.get('Content-Type') !== 'image/jpeg') return;
+      const blob = await response.blob();
+      if (signal.aborted || !blob.size || blob.size > 256 * 1024) return;
+      entry.url = URL.createObjectURL(blob);
+    } catch {
+      // Artwork is optional. A later fresh sample can retry once.
+      return;
+    } finally {
+      entry.pending = false;
+      entry.retryAt = Date.now() + 6000;
+    }
+    changed();
+  }
+  return {
+    url: key => live.get(key)?.url,
+    update(keys) {
+      for (const [key, entry] of live) {
+        if (keys.includes(key)) continue;
+        entry.controller.abort();
+        if (entry.url) URL.revokeObjectURL(entry.url);
+        live.delete(key);
+      }
+      for (const key of keys) {
+        if (!key) continue;
+        const entry = live.get(key) ?? { controller: new AbortController(), attempts: 0, retryAt: 0 };
+        live.set(key, entry);
+        if (!entry.url && !entry.pending && entry.attempts < 2 && Date.now() >= entry.retryAt) load(key, entry);
+      }
+    },
+  };
+}
+
+// Keep only the display choice across renders. Keys and images belong to
+// the current Overview and are released when the view is left.
+let showArtwork = true;
+
 function featuredSessions(signal, playback) {
   const node = el('section', 'ov-features');
   node.hidden = true;
@@ -328,7 +380,9 @@ function featuredSessions(signal, playback) {
   node.setAttribute('aria-labelledby', title.id);
   const header = el('div', 'ov-between');
   const details = link('playback', 'Playback details');
-  header.append(title, details);
+  const toggle = el('button', 'ov-art-toggle');
+  toggle.type = 'button';
+  header.append(title, toggle, details);
   const cards = el('div', 'ov-feature-list');
   node.append(header, cards);
 
@@ -339,8 +393,46 @@ function featuredSessions(signal, playback) {
   }
   signal.addEventListener('abort', stop, { once: true });
 
+  let rows = [], keys = [], expiry;
+  const artwork = artworkStore(paint);
+  function paint() {
+    for (const [i, item] of Array.from(cards.children).entries()) {
+      const url = artwork.url(keys[i]);
+      const previous = item.querySelector('img');
+      if (previous?.src === url) continue;
+      previous?.remove();
+      if (url) {
+        const image = el('img');
+        image.alt = '';
+        image.onerror = () => image.remove();
+        image.src = url;
+        item.prepend(image);
+      }
+    }
+  }
+  function sync() {
+    clearTimeout(expiry);
+    const now = Date.now();
+    const current = rows.filter(row => row.artwork && row.artworkUntil > now);
+    if (!current.length && toggle === document.activeElement) details.focus({ preventScroll: true });
+    toggle.hidden = !current.length;
+    toggle.textContent = showArtwork ? 'Hide artwork' : 'Show artwork';
+    keys = rows.map(row => showArtwork && current.includes(row) ? row.artwork : null);
+    artwork.update(keys);
+    paint();
+    if (current.length) expiry = setTimeout(sync, Math.min(...current.map(row => row.artworkUntil)) - now);
+  }
+  toggle.onclick = () => {
+    showArtwork = !showArtwork;
+    sync();
+  };
+  signal.addEventListener('abort', () => {
+    clearTimeout(expiry);
+    artwork.update([]);
+  }, { once: true });
+
   function card(row) {
-    const item = el('article', 'ov-feature');
+    const item = el('div', 'ov-feature-info');
     const state = { playing: 'Now playing', paused: 'Paused' }[row.state] ?? 'Confirmed';
     const decision = { directplay: 'Direct Play', copy: 'Stream copy', transcode: 'Transcode' }[row.decision];
     const spec = [row.source === 'torrent' ? 'Torrent' : 'Usenet', decision,
@@ -372,11 +464,23 @@ function featuredSessions(signal, playback) {
     return item;
   }
 
-  return { node, update(rows = []) {
+  return { node, update(next = []) {
+    rows = next;
     stop();
-    if (!rows.length && details === document.activeElement) playback.focus({ preventScroll: true });
+    if (!rows.length && header.contains(document.activeElement)) playback.focus({ preventScroll: true });
     node.hidden = !rows.length;
-    cards.replaceChildren(...rows.map(card));
+    // Keep an unchanged image node in place across two-second updates.
+    while (cards.children.length > rows.length) cards.lastChild.remove();
+    rows.forEach((row, i) => {
+      const item = cards.children[i];
+      if (item) item.lastChild.replaceWith(card(row));
+      else {
+        const article = el('article', 'ov-feature');
+        article.append(card(row));
+        cards.append(article);
+      }
+    });
+    sync();
   } };
 }
 

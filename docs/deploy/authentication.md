@@ -44,7 +44,7 @@ also holds `read`).
 | --- | --- |
 | `webhook` | The two play webhooks (`POST`), the only routes that take `?token=`. |
 | `metrics` | `GET /metrics*` on the control port. |
-| `read` | Health detail, the startup report, sessions, the [Dashboard summary](../dashboard/core.md), the library list, file, audit and file-action previews. |
+| `read` | Health detail, the startup report, sessions, the [Dashboard summary](../dashboard/core.md), optional [Plex artwork](../dashboard/playback-api.md#optional-plex-artwork), the library list, file, audit and file-action previews. |
 | `library` | Library add, remove, confirm, inspect, opt-in torrent header checks, release warm policy and Usenet admission, availability checks and status. |
 | `file_action` | Dispatch one previewed library file action. |
 | `scrape` | `POST /api/torrents/scrape` and its status. |
@@ -73,6 +73,11 @@ With polling enabled, `FLODNI_DASHBOARD_PLEX_VIEWERS=1` on Core exposes
 [Plex account or profile names](../dashboard/playback-api.md#optional-plex-viewers)
 alongside matched playback activity to all those readers. This is off
 by default and independent of device labels. Restart Core after changing it.
+
+With polling enabled, `FLODNI_DASHBOARD_PLEX_ARTWORK=1` lets the same
+readers retrieve backdrops for matched playback. Images can reveal
+titles even without viewer labels. Plex may contact its providers.
+This option is off by default and requires a Core restart.
 
 ### One token per caller
 

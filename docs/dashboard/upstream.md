@@ -67,8 +67,10 @@ source and terms of any proposed asset before including it.
   No extra Plex queries or discovery run.
 - Add no background collectors, active probes, LAN broadcasts, public IP
   lookups, external analytics or CDN dependencies. Viewing the dashboard
-  must not wake torrents, scrape trackers, open media, fetch articles or
-  retrieve remote artwork.
+  must not wake torrents, scrape trackers, open media or fetch articles.
+  [Optional backdrops](playback-api.md#optional-plex-artwork) come from
+  Core's in-memory results. Plex can fetch artwork from its providers as
+  part of Core's separate opt-in background work.
 - [Dashboard releases](releasing.md) are separate from the
   [independent Core and Bridge releases][separate]. The bounded
   [projection](projection.md) accepts older summaries without optional

@@ -55,6 +55,11 @@ allows a screened `plex.viewer_label` on a matched torrent or Usenet row.
 Only a named torrent row can carry `plex.torrent_shared`. A missing name
 leaves playback times available.
 
+An optional [artwork handle](playback-api.md#optional-plex-artwork)
+must be 32 lowercase hexadecimal characters and pass credential checks.
+Dashboard omits a malformed handle without losing Plex playback details.
+Image bytes travel separately from the summary.
+
 The [storage projection](../../dashboard/projection_storage.go) adds
 `cache` and `usenet` independently to `GET /api/core`. A malformed block
 is omitted without hiding valid RAM, swarm, session or other storage
