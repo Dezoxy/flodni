@@ -3,8 +3,9 @@
 **Implemented in source.** Open `/#live-network` in the
 [Dashboard](interface.md). The
 [module](../../dashboard/web/live-network.mjs) and
-[stylesheet](../../dashboard/web/live-network.css) display aggregate Core
-measurements. The graph is read-only. Source tests use synthetic samples.
+[stylesheet](../../dashboard/web/live-network.css) show aggregate traffic
+and individual file sessions. The graph is read-only. Source tests use
+synthetic samples.
 
 ## Reading the graph
 
@@ -24,7 +25,8 @@ idle. The Usenet rate appears only when the diagram includes that branch.
   entry count. Incoming cache lines show RAM fills and warmup writes when
   Core provides [route history](traffic.md#route-history). A write can
   reuse cached data. **Engine fetch** can include data cached by the engine.
-- **FUSE** shows the combined rate of successful replies. The breakdown
+- **FUSE** shows the combined rate of successful replies. Even a RAM
+  hit goes through FUSE when a reader uses the mount. The breakdown
   includes Usenet delivery. The torrent total appears below the stage
   details. Scans and rereads count.
   No rate is inferred from memory use, open sessions or download speed.
@@ -33,16 +35,27 @@ idle. The Usenet rate appears only when the diagram includes that branch.
   setup. **Connection limit** is the configured maximum. The branch is
   hidden when Core reports Usenet disabled.
 - **Readers** counts open sessions, including probes and idle readers.
-  Selecting it shows distinct [player labels](playback.md) from visible,
-  confirmed torrent sessions when enabled. Shared or missing labels
-  prevent a device count.
+  The graph draws one circle per visible confirmed file session. Two
+  sessions with the same name stay separate. Several torrent handles
+  can share a session, so the count can differ from the number of people
+  watching.
+
+On narrow screens the circles appear below FUSE. **Other readers** groups
+any remaining open sessions, including unconfirmed and hidden ones.
+Without visible confirmed sessions, only the **Readers** total appears.
+Select the total for distinct torrent webhook labels when enabled.
 
 With [Plex viewers](playback-api.md#optional-plex-viewers) enabled,
-each named match has a separate entry, even for identical display names.
+only a unique match supplies a viewer name. When two people watch the
+same file, Dashboard leaves the viewer name off. Numbered readers can
+still show a [player label](playback-api.md#optional-player-labels)
+or a recognized Plex client.
+
 **Torrent download** covers the entire torrent. A shared rate may appear
 on several rows. Usenet has no equivalent per-session download sample.
-**FUSE delivery** measures reads from that open file. Plex can buffer or
-transcode data, so neither rate measures traffic to the device.
+Each confirmed session's [FUSE delivery](activity.md) rate measures bytes
+returned by successful reads of that file. Plex can play from its buffer
+while delivery is zero. Neither rate measures traffic to the device.
 Download samples expire after 45 seconds and delivery after six seconds.
 A dash indicates missing or expired data. Zero means measured inactivity.
 

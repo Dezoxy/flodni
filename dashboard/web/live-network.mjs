@@ -12,27 +12,27 @@ const rateBand = rate => rate ? Math.min(5, Math.max(1, Math.floor(Math.log10(ra
 function sessionLabels(core, swarm, elapsedMs) {
   const rows = core?.sessions;
   if (core?.sessions_visible !== true || !Array.isArray(rows) ||
-      rows.length > Math.min(64, count(core.open_sessions))) return { players: [], viewers: [] };
+      rows.length > Math.min(64, count(core.open_sessions))) return { players: [], viewers: [], readers: [] };
   const labels = new Set();
-  const viewers = [];
+  const readers = [];
   for (const row of rows) {
-    if (row?.confirmed !== true) continue;
-    if (row.source === 'torrent' && safeText(row.player_label, 64)) {
-      labels.add(row.player_label);
-    }
+    if (row?.confirmed !== true || !['torrent', 'usenet'].includes(row.source)) continue;
+    const player = row.source === 'torrent' && safeText(row.player_label, 64) ? row.player_label : null;
+    if (player) labels.add(player);
     const plex = plexDetails(row);
-    if (!plex?.viewer_label) continue;
+    const client = plex?.client && plex.client !== 'unknown' ? plex.client : null;
     const activity = sessionActivity(row, elapsedMs);
     const deliveryAge = activity ? activity.age_ms + elapsedMs : null;
-    viewers.push({
-      name: plex.viewer_label, title: safeText(row.title, 160) ? row.title : 'Hidden title',
-      source: row.source, state: plex.state, shared: plex.torrent_shared === true,
-      torrent: swarm && row.source === 'torrent' ? count(row.rate_bps) : null,
+    readers.push({
+      name: plex?.viewer_label ?? null, device: plex?.player_label ?? player ?? client, client,
+      title: safeText(row.title, 160) ? row.title : 'Hidden title',
+      source: row.source, state: plex?.state, shared: plex?.torrent_shared === true,
+      torrent: swarm && plex?.viewer_label && row.source === 'torrent' ? count(row.rate_bps) : null,
       delivery: activity?.delivery_bps ?? null, deliveryAge,
       deliveryUntil: activity ? Date.now() + 6001 - deliveryAge : null,
     });
   }
-  return { players: [...labels], viewers };
+  return { players: [...labels], readers, viewers: readers.filter(reader => reader.name) };
 }
 
 export function snapshot(core, elapsedMs = 0) {
@@ -188,8 +188,9 @@ export function watchNetwork(signal, receive, visibility = document, request = f
     receive(data, expire) {
       if (data.age !== null && !data.stale) {
         expire(() => {
-          const viewers = data.viewers.map(viewer => ({ ...viewer, torrent: null }));
-          receive({ ...data, viewers, stale: true, speed: 0, rate: null, peers: null, seeders: null, active: null });
+          const readers = data.readers.map(reader => ({ ...reader, torrent: null }));
+          receive({ ...data, readers, viewers: readers.filter(r => r.name),
+            stale: true, speed: 0, rate: null, peers: null, seeders: null, active: null });
         }, data.expiresInMs);
       }
       hasResult = true;
@@ -271,14 +272,20 @@ function routes() {
   const edges = wires.map(([key, d]) => {
     const edge = svg('g', { class: 'net-edge', 'data-route': key });
     const track = svg('path', { class: 'net-track', d });
-    edge.append(track, svg('path', { class: 'net-flow', d }));
+    const pulse = svg('path', { class: 'net-flow', d });
+    edge.append(track, pulse);
     group.append(edge);
-    return { key, edge, track };
+    return { key, edge, track, pulse, d };
   });
   drawing.append(group);
   let previous;
   return { drawing, update(data, flow) {
-    for (const { key, edge, track } of edges) {
+    for (const { key, edge, track, pulse, d } of edges) {
+      if (key === 'delivery') {
+        const path = data.readers.length ? 'M740 360H800' : d;
+        track.setAttribute('d', path);
+        pulse.setAttribute('d', path);
+      }
       const rate = flow.rates[key];
       const hidden = key.startsWith('usenet') && !flow.news;
       edge.setAttribute('visibility', hidden ? 'hidden' : 'visible');
@@ -305,6 +312,95 @@ function stage([key, name, path]) {
   description.append(el('span', '', name), value);
   button.append(glyph, description);
   return { key, name, button, value };
+}
+
+const readerIcons = {
+  display: 'M2 4h20v13H2zM12 17v4M7 21h10',
+  tv: 'M2 4h20v14H2zM7 18l-2 3M17 18l2 3',
+  web: 'M2 4h20v16H2zM2 9h20M6 6.5h.2M9 6.5h.2',
+  tablet: 'M5 2h14v20H5zM11 19h2',
+  phone: 'M7 2h10v20H7zM11 19h2',
+  laptop: 'M4 5h16v12H4zM4 17l-3 3h22l-3-3',
+  other: 'M5 12h.2M12 12h.2M19 12h.2',
+};
+
+function readerIcon({ device, client }) {
+  if (/\b(iPad|tablet)\b/i.test(device)) return readerIcons.tablet;
+  if (/\b(iPhone|phone)\b/i.test(device)) return readerIcons.phone;
+  if (/\b(laptop|MacBook)\b/i.test(device)) return readerIcons.laptop;
+  if (client === 'Plex Web') return readerIcons.web;
+  if (/\b(TV|Roku|Samsung|LG)\b/.test(client) || /\bTV\b/i.test(device)) return readerIcons.tv;
+  return readerIcons.display;
+}
+
+function readerBranches(graph, map, heading, total, signal) {
+  const lines = svg('svg', {
+    class: 'net-branches', viewBox: '0 0 1000 1000', preserveAspectRatio: 'none', 'aria-hidden': 'true',
+  });
+  const list = el('ul', 'net-reader-list');
+  list.setAttribute('aria-label', 'Readers and live FUSE delivery');
+  const elbow = svg('svg', {
+    class: 'net-elbow', viewBox: '0 0 100 40', preserveAspectRatio: 'none', 'aria-hidden': 'true',
+  });
+  elbow.append(svg('path', { d: 'M100 0C100 24 0 16 0 40' }));
+  map.prepend(lines, elbow);
+  graph.append(list);
+  const slots = [];
+  function slot() {
+    const branch = svg('path', {});
+    lines.append(branch);
+    const item = el('li', 'net-reader');
+    const circle = el('span', 'net-reader-icon');
+    const glyph = svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
+    const icon = svg('path', {});
+    glyph.append(icon);
+    circle.append(glyph);
+    const caption = el('span', 'net-reader-caption');
+    const name = el('strong');
+    const device = el('span', 'muted');
+    const value = el('span', 'net-value');
+    caption.append(name, device, value);
+    item.append(circle, caption);
+    list.append(item);
+    return { branch, item, icon, name, device, value };
+  }
+  const clearTimers = () => slots.forEach(s => clearTimeout(s.timer));
+  signal.addEventListener('abort', clearTimers, { once: true });
+  return data => {
+    clearTimers();
+    const readers = data.readers;
+    const other = readers.length && data.sessions - readers.length;
+    const count = readers.length + Number(other > 0);
+    list.hidden = !count;
+    elbow.setAttribute('visibility', count ? 'visible' : 'hidden');
+    const parent = count ? heading : map;
+    if (total.parentNode !== parent) parent.append(total);
+    if (count !== slots.length) {
+      while (slots.length > count) {
+        const { item, branch } = slots.pop();
+        item.remove();
+        branch.remove();
+      }
+      while (slots.length < count) slots.push(slot());
+      slots.forEach(({ branch }, i) => {
+        // The list uses equal-height rows ending at the right edge of the map.
+        const y = 1000 * (i + .5) / count;
+        branch.setAttribute('d', `M800 360C895 360 905 ${y} 1000 ${y}`);
+      });
+    }
+    slots.forEach((s, i) => {
+      const reader = readers[i];
+      s.item.classList.toggle('net-other', !reader);
+      s.icon.setAttribute('d', reader ? readerIcon(reader) : readerIcons.other);
+      s.name.textContent = reader ? reader.name ?? 'Reader ' + (i + 1) : 'Other readers';
+      s.device.textContent = reader ? reader.device ?? 'Unknown device' : number(other) + ' open';
+      s.item.title = s.name.textContent + ' · ' + s.device.textContent;
+      s.value.hidden = !reader;
+      const remaining = reader?.deliveryUntil - Date.now();
+      s.value.textContent = formatRate(remaining > 0 ? reader.delivery : null);
+      if (remaining > 0) s.timer = setTimeout(() => { s.value.textContent = '—'; }, remaining);
+    });
+  };
 }
 
 function readings(data, flow) {
@@ -559,9 +655,12 @@ function render(container, { signal }) {
   graph.setAttribute('aria-label', 'Select a stage for details');
   const { drawing, update } = routes();
   const nodes = stages.map(stage);
-  graph.append(drawing, ...nodes.map(node => node.button));
-  const breakdown = contributions(graph);
-  const routesPanel = routeDetails(graph);
+  const map = el('div', 'net-map');
+  map.append(drawing, ...nodes.map(node => node.button));
+  graph.append(map);
+  const readers = readerBranches(graph, map, heading, nodes.find(n => n.key === 'readers').button, signal);
+  const breakdown = contributions(map);
+  const routesPanel = routeDetails(map);
   const viewers = viewerList(signal);
   const metrics = flowMetrics();
   const freshness = el('span', 'net-freshness');
@@ -624,6 +723,7 @@ function render(container, { signal }) {
     metrics.update(flow, data);
     routesPanel.update(flow, data.requestedAt);
     viewers.update(data);
+    readers(data);
     const status = data.checking ? 'Checking Core…' : data.error || (data.stale ? 'Swarm stale' :
       data.rate === null ? 'Swarm unavailable' : flow.state === 'legacy' ? 'Swarm ↓ ' + formatRate(data.rate) : 'Swarm');
     summary.textContent = data.rate === null ? status : [

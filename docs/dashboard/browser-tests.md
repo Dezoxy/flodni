@@ -33,7 +33,7 @@ the same after the refreshed content appears.
   the charts below them and the open and confirmed counts. Inspecting an
   older chart interval leaves the current rates unchanged.
 - `#live-network` shows Core peer counts and rates above the diagram.
-  Selecting the readers opens stage details that stay open after refresh.
+  Selecting the Readers total opens details that stay open after refresh.
   The suite checks route widths, delivery shares, desktop and mobile
   labels and the change from measured zero to expired rates.
   A second sample adds cache writes, verified demand and Usenet sources.

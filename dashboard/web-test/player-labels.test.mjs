@@ -20,6 +20,38 @@ const activity = {
 const matched = { ...session, title: 'Winter Atlas', rate_bps: 500000, plex, activity };
 const sample = { ...core, sessions: [matched], swarm: { age_seconds: 45, rate_bps: 999999 } };
 
+test('reader branches use confirmed file delivery even with duplicate or absent names', () => {
+  const sessions = [
+    { ...matched, plex: { ...plex, player_label: 'iPad' } },
+    { ...matched, activity: { ...activity, delivery_bps: 0 } },
+    { ...matched, plex: undefined },
+    { ...matched, source: 'usenet', plex: { ...plex, viewer_label: undefined } },
+    { ...matched, source: 'usenet', plex: undefined, activity: null },
+    { ...matched, confirmed: false }, { ...matched, source: 'unknown' },
+  ];
+  const data = snapshot({ ...sample, open_sessions: 9, sessions }, 500);
+  assert.deepEqual(data.readers.map(r => [r.name, r.device, r.delivery]), [
+    ['River_One', 'iPad', 125000], ['River_One', 'Living room TV', 0],
+    [null, 'Living room TV', 125000], [null, 'Plex Web', 125000], [null, null, null],
+  ]);
+  assert.equal(data.sessions - data.readers.length, 4);
+  assert.equal(snapshot(sample, 501).readers[0].delivery, null);
+});
+
+test('reader branches respect visibility, bounded counts and safe device labels', () => {
+  for (const patch of [{ sessions_visible: false }, { open_sessions: 0 }, { open_sessions: -1 },
+    { sessions: null }, { open_sessions: 65, sessions: Array(65).fill(matched) }]) {
+    assert.deepEqual(snapshot({ ...sample, ...patch }).readers, []);
+  }
+  const unsafe = { ...matched, player_label: 'private/token', plex: {
+    ...plex, player_label: 'private/token', viewer_label: 'private/token', client: 'unknown',
+  } };
+  const data = snapshot({ ...sample, open_sessions: 66, sessions: Array(64).fill(unsafe) });
+  assert.equal(data.readers.length, 64);
+  assert.ok(data.readers.every(r => r.device === null && r.name === null));
+  assert.ok(!JSON.stringify(data).includes('private/token'));
+});
+
 test('only screened viewer labels from visible, confirmed Plex matches reach either view', () => {
   function check(input, expected) {
     assert.equal(playback(input).rows[0]?.plex?.viewer_label, expected);
