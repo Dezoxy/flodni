@@ -374,7 +374,11 @@ function readerBranches(graph, map, heading, total, signal) {
     list.hidden = !count;
     elbow.setAttribute('visibility', count ? 'visible' : 'hidden');
     const parent = count ? heading : map;
-    if (total.parentNode !== parent) parent.append(total);
+    if (total.parentNode !== parent) {
+      const focused = document.activeElement === total;
+      parent.append(total);
+      if (focused) total.focus({ preventScroll: true });
+    }
     if (count !== slots.length) {
       while (slots.length > count) {
         const { item, branch } = slots.pop();
