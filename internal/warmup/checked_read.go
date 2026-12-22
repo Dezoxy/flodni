@@ -203,20 +203,27 @@ func (tr *tailRange) intersects(first, last, size int64) bool {
 	return i < len(tr.ranges) && tr.ranges[i].start < last
 }
 
+func (w *claimedWindow) currentFile(d *DiskWarmupCache, gen int64) (os.FileInfo, error) {
+	current, err := d.statCacheFile(w.path)
+	if err != nil || !singleCheckFile(current) || !os.SameFile(w.file, current) {
+		return nil, errInvalidChecks
+	}
+	// A removal elsewhere invalidates publication, not verified
+	// bytes from a window that stayed in place and unchanged.
+	if d.writeGeneration() != gen && !sameCheckedVersion(w.file, current) {
+		return nil, errInvalidChecks
+	}
+	return current, nil
+}
+
 func (r *checkedRequest) current() error {
 	for _, w := range []*claimedWindow{r.head, r.tail} {
 		if w == nil {
 			continue
 		}
 		if w.file != nil {
-			current, err := r.d.statCacheFile(w.path)
-			if err != nil || !singleCheckFile(current) || !os.SameFile(w.file, current) {
-				return errInvalidChecks
-			}
-			// A removal elsewhere invalidates publication, not verified
-			// bytes from a window that stayed in place and unchanged.
-			if r.d.writeGeneration() != r.gen && !sameCheckedVersion(w.file, current) {
-				return errInvalidChecks
+			if _, err := w.currentFile(r.d, r.gen); err != nil {
+				return err
 			}
 		} else if r.d.writeGeneration() != r.gen || !r.d.cacheFileMissing(w.path) {
 			return errInvalidChecks
@@ -304,6 +311,12 @@ func sameCheckedVersion(a, b os.FileInfo) bool {
 }
 
 func (w *claimedWindow) payload(d *DiskWarmupCache, gen, rel, length int64) []byte {
+	// Another reader may have repaired a different block in place. Use
+	// the current version for this read only. Keep the write pin intact.
+	file, err := w.currentFile(d, gen)
+	if err != nil || file.Size() > w.length || file.Size() < rel+length {
+		return nil
+	}
 	proof, err := d.statCacheFile(w.path + checksSuffix)
 	if err != nil {
 		return nil
@@ -319,15 +332,15 @@ func (w *claimedWindow) payload(d *DiskWarmupCache, gen, rel, length int64) []by
 	memo := &d.checked
 	for i := range memo.entries {
 		e := memo.entries[i].Load()
-		if e != nil && e.gen == gen && e.rel == rel && e.digest == digest && bytes.Equal(e.header, w.header) && sameCheckedVersion(e.file, w.file) && sameCheckedVersion(e.proof, proof) {
+		if e != nil && e.gen == gen && e.rel == rel && e.digest == digest && bytes.Equal(e.header, w.header) && sameCheckedVersion(e.file, file) && sameCheckedVersion(e.proof, proof) {
 			return e.data
 		}
 	}
 	data := make([]byte, length)
-	if w.readBlock(d, rel, data, digest[:], gen, w.file) != nil {
+	if w.readBlock(d, rel, data, digest[:], gen, file) != nil {
 		return nil
 	}
-	entry := &checkedPayload{gen, rel, w.header, w.file, proof, digest, data}
+	entry := &checkedPayload{gen, rel, w.header, file, proof, digest, data}
 	memo.entries[memo.next.Add(1)%uint64(len(memo.entries))].Store(entry)
 	return data
 }

@@ -600,3 +600,46 @@ func TestReadCheckedShrunkenHeadCleanup(t *testing.T) {
 		t.Fatal("ordinary oversized cleanup left head or proof")
 	}
 }
+
+func TestReadCheckedConcurrentRepairKeepsNextHit(t *testing.T) {
+	const block = checkBlockSize
+	x := newCheckFixture(t, 2*block, false)
+	data := newSwarm(x.size).data
+	x.write(t, 0, data)
+	if _, err := x.f.WriteAt([]byte{data[0] ^ 1}, 0); err != nil {
+		t.Fatal(err)
+	}
+	// The winning repair must change the media version even on coarse clocks.
+	old := time.Unix(1, 0)
+	if err := os.Chtimes(x.path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	const off = block - 16
+	calls := 0
+	source := func(_ context.Context, at int64, b []byte) error {
+		calls++
+		if at != 0 || len(b) != block {
+			return errors.New("healthy block requested from source")
+		}
+		copy(b, data)
+		return nil
+	}
+	read := func(repair func(context.Context, int64, []byte) error) {
+		dst := make([]byte, 32)
+		n, disk, err := x.d.ReadChecked(t.Context(), x.key, x.size, off, dst, repair)
+		if err != nil || n != len(dst) || disk != (CheckedOrigins{Head: 16}) || !bytes.Equal(dst, data[off:off+32]) {
+			t.Fatalf("cross-block read: n=%d origins=%v err=%v", n, disk, err)
+		}
+	}
+	read(func(ctx context.Context, at int64, b []byte) error {
+		// Interleave an identical request after the first has claimed the
+		// damaged window but before it can attempt its own writeback.
+		if at == 0 {
+			read(source)
+		}
+		return source(ctx, at, b)
+	})
+	if calls != 2 || x.d.checked.unpersisted.Load() != 1 {
+		t.Fatalf("calls=%d declined writes=%d", calls, x.d.checked.unpersisted.Load())
+	}
+}
