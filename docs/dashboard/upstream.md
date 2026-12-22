@@ -14,7 +14,7 @@ service with its own version and release cycle. Its original, read-only
 | Feature | Source at v1.14.8 | Implication for Flodni |
 |---|---|---|
 | Speed history, torrent list, active streams, piece strips, services and logs | [Dashboard page][page] and [handlers][handlers] | The page also offers scheduler controls, stream termination and library cleanup. Keep writes and raw logs out of the viewer. |
-| Animated swarm and client view | [Swarm renderer][swarm] and [route wiring][wiring] | Flodni shows aggregate flow without peer addresses. Optional Plex player labels appear in the Readers detail. |
+| Animated swarm and client view | [Swarm renderer][swarm] and [route wiring][wiring] | [Live network](live-network.md) shows aggregate flow without peer addresses and separate circles for visible confirmed file sessions. |
 | Periodic health and speed collection | [Collector][collector] and [media server discovery][discovery] | The collector starts with the app and ticks every 2.5 seconds. Depending on configuration it can query a public IP service, send LAN broadcasts and fetch Plex sessions. Keep that collector out of Flodni. |
 | Shared navigation, theme and settings | [Navigation][rail], [embedded assets][assets] and [settings][settings] | Reuse the idea of consistent navigation across screen sizes. Preserve separate viewer and operator permissions. |
 | Visual catalog and artwork | [Library routes][library] and [poster cache][posters] | Displaying artwork can cause remote requests and local cache writes. Plan for missing artwork without contacting providers. |

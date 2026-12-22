@@ -194,8 +194,10 @@ every connected Dashboard viewer. The optional `plex.player_label` shares
 the short lifetime of its Plex sample. Core stops returning a webhook
 label 30 minutes after its event. It clears the
 expired label from RAM at the next session sweep or sooner if a summary
-reads it. Playback prefers a matched Plex label. The Readers detail of
-Live network lists confirmed torrent webhook labels.
+reads it. Playback and [Live network](live-network.md) reader circles
+prefer a matched Plex player label. The circles fall back to a confirmed
+torrent's webhook label, then a recognized Plex client. The Readers
+detail lists distinct webhook labels from confirmed torrent sessions.
 
 With a separate [viewer opt-in](playback-api.md#optional-plex-viewers),
 `plex.viewer_label` identifies the displayed account or profile on

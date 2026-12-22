@@ -721,11 +721,19 @@ async function viewerRates(page, lab, id) {
   lab.viewers = {};
   await poll(page, lab);
   await names.first().waitFor();
+  if (!playback) await page.locator('.net-readers').focus();
   lab.viewers = { hidden: true };
   await poll(page, lab);
   await names.first().waitFor({ state: 'detached' });
   assert.ok(!(await page.content()).includes('Éva_2'), 'hidden profile retained');
-  if (!playback) assert.ok(await page.locator('.net-viewers').isHidden());
+  if (!playback) {
+    assert.ok(await page.locator('.net-viewers').isHidden());
+    assert.equal(await page.locator('.net-map .net-readers:focus').count(), 1);
+    lab.viewers = {};
+    await poll(page, lab);
+    await names.first().waitFor();
+    assert.equal(await page.locator('.panel-head .net-readers:focus').count(), 1);
+  }
 }
 
 const adminReads = ['/api/admin/access', '/api/admin/config'];

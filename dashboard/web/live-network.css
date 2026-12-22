@@ -20,10 +20,76 @@
 .net-rates > div:first-child dd { color: var(--focus); }
 .net-graph {
   position: relative;
-  height: clamp(430px, 39cqw, 510px);
+  display: flex;
+  min-height: clamp(430px, 39cqw, 510px);
   margin: 18px var(--gutter) 0;
   background: radial-gradient(circle, var(--line) .65px, transparent .9px) center / 20px 20px;
 }
+.net-map { position: relative; flex: 1; }
+.net-branches {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  stroke: var(--wire);
+  pointer-events: none;
+}
+.net-branches path, .net-elbow path { vector-effect: non-scaling-stroke; }
+.net-elbow { display: none; }
+.net-reader-list {
+  position: relative;
+  width: clamp(155px, 14cqw, 220px);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  grid-auto-rows: minmax(5.5rem, 1fr);
+}
+.net-reader {
+  display: flex;
+  position: relative;
+  align-items: center;
+  min-width: 0;
+  gap: 14px;
+}
+.net-reader-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  margin-left: -22px;
+  color: var(--focus);
+  background: var(--surface);
+  border: 2px solid currentColor;
+  border-radius: 50%;
+  box-shadow: 0 0 0 4px var(--surface), 0 0 0 5px var(--line);
+}
+.net-other .net-reader-icon { color: var(--muted); border-style: dashed; }
+.net-other .net-reader-icon svg { stroke-width: 4; }
+.net-reader-caption { min-width: 0; font-size: .88rem; line-height: 1.5; }
+.net-reader-caption > * { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.net-panel .panel-head .net-readers {
+  position: static;
+  transform: none;
+  display: flex;
+  gap: 8px;
+  width: auto;
+  height: auto;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  border-width: 1px;
+  box-shadow: none;
+}
+.net-panel .panel-head .net-readers .net-caption {
+  display: flex;
+  gap: 8px;
+  position: static;
+  max-width: none;
+  transform: none;
+  color: inherit;
+  background: transparent;
+}
+.panel-head .net-readers[aria-pressed=true] .net-value { color: inherit; }
 .net-routes {
   position: absolute;
   inset: 0;
@@ -242,7 +308,35 @@
   .net-viewer { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .net-viewer dl { grid-column: 1/-1; }
   .net-route-label { display: none; }
-  .net-graph { height: 750px; margin: 0 clamp(25px, 7cqw, 60px); }
+  .net-graph { display: block; margin: 0 clamp(25px, 7cqw, 60px); }
+  .net-map { height: 750px; }
+  .net-branches { display: none; }
+  .net-reader-list { margin-top: -150px; width: auto; padding-top: 40px; }
+  .net-elbow {
+    display: block;
+    position: absolute;
+    left: 8%;
+    top: 80%;
+    width: 28%;
+    height: 40px;
+    stroke: var(--wire);
+    stroke-width: 2;
+  }
+  .net-reader::before, .net-reader:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: 8%;
+    top: 0;
+    width: 28%;
+    border-left: 2px solid var(--wire);
+  }
+  .net-reader::before {
+    height: 50%;
+    border-bottom: 2px solid var(--wire);
+    border-bottom-left-radius: 26px;
+  }
+  .net-reader:not(:last-child)::after { height: 100%; }
+  .net-reader-icon { z-index: 1; margin-left: calc(36% - 22px); }
   .net-routes > g { transform: matrix(0, 1, 1, 0, 0, 0); }
   .net-node { left: var(--y); top: var(--x); width: 44px; height: 44px; }
   .net-node .net-caption {
@@ -282,7 +376,7 @@
 }
 
 @media (min-width: 1100px) and (pointer: fine) {
-  .net-graph { height: clamp(328px, 40vh, 400px); margin-top: 20px; }
+  .net-graph { min-height: clamp(328px, 40vh, 400px); margin-top: 20px; }
   .net-node { width: 42px; height: 42px; }
   .net-node svg { width: 19px; height: 19px; }
   .net-value, .net-freshness { font-size: .88rem; }
