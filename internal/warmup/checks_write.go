@@ -1,6 +1,7 @@
 package warmup
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"os"
@@ -39,26 +40,55 @@ func (d *DiskWarmupCache) fillLength(off, remaining int64) int64 {
 	return min(fillChunk, remaining)
 }
 
-// Account the companion being staged as well as a previous publication.
+// Only the first in-place write can continue a verified prefix. Catch-up
+// replaces the inode and drops its fragment before sealing the new bytes.
+func (d *DiskWarmupCache) fillFragment(req FillRequest, path string, tail bool, gen int64) *checkFragment {
+	f := d.fragments[path]
+	if req.Trigger == TriggerCatchup || f == nil || f.generation != gen {
+		return nil
+	}
+	w, err := d.checkWindow(req.Key, req.FileSize, tail)
+	if err != nil || !bytes.Equal(f.header, w.header) || !d.currentWindow(path, f.file) {
+		return nil
+	}
+	return f
+}
+
+// Under tailMu, mirror the fill's write boundaries. Only writes that finish
+// a proven block stage a companion. A second publication must also fit the
+// first one's net growth. Later replacements have the same peak.
+func (d *DiskWarmupCache) checksForGaps(req FillRequest, path string, tail bool, length int64, gaps []tailSpan) (growth, peak int64) {
+	for i, gap := range gaps {
+		for off := gap.start; off < gap.end; {
+			end := off + d.fillLength(off, gap.end-off)
+			base := off / checkBlockSize * checkBlockSize
+			if off != base {
+				var prefix *checkFragment
+				if i == 0 {
+					prefix = d.fillFragment(req, path, tail, d.removals.Load())
+				}
+				if prefix == nil || prefix.next != off {
+					base += checkBlockSize // skip the unproven partial block
+				}
+			}
+			if base < length && min(base+checkBlockSize, length) <= end {
+				if peak != 0 {
+					return growth, peak + growth
+				}
+				peak = checksFootprint(length)
+				growth = max(0, peak-d.ledger[path+checksSuffix])
+			}
+			off = end
+		}
+	}
+	return growth, peak
+}
+
 // The head finishes first, so only its net growth overlaps a tail stage.
-// Called with tailMu held. Complete legacy windows acquire no checks here.
-func (d *DiskWarmupCache) fillChecksPeak(hpath, tpath string, have, head, tail int64) int64 {
-	var growth, peak int64
-	if have < head {
-		peak = checksFootprint(head)
-		growth = max(0, peak-d.ledger[hpath+checksSuffix])
-		if head-have > fillChunk {
-			peak += growth
-		}
-	}
-	if gaps := d.tailGaps(tpath, tail); len(gaps) > 0 {
-		stage := checksFootprint(tail)
-		if len(gaps) > 1 || gaps[0].end-gaps[0].start > fillChunk {
-			stage += max(0, stage-d.ledger[tpath+checksSuffix])
-		}
-		peak = max(peak, growth+stage)
-	}
-	return peak
+func (d *DiskWarmupCache) fillChecksPeak(req FillRequest, hpath, tpath string, have, head, tail int64) int64 {
+	growth, headPeak := d.checksForGaps(req, hpath, false, head, []tailSpan{{have, head}})
+	_, tailPeak := d.checksForGaps(req, tpath, true, tail, d.tailGaps(tpath, tail))
+	return max(headPeak, growth+tailPeak)
 }
 
 // Two 4 GiB windows need about 2048 fetches. Bound extra entries for

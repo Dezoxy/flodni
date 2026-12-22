@@ -477,3 +477,151 @@ func TestChecksWriteRefusesDisplacedDescriptor(t *testing.T) {
 		})
 	}
 }
+
+func TestChecksWriteUnprovableGapsAfterRestart(t *testing.T) {
+	for _, window := range []string{"head", "sparse tail"} {
+		t.Run(window, func(t *testing.T) {
+			const size = 4 * mb
+			s := newSwarm(size).allArrive()
+			d := fillEnv(t, s)
+			FileSize, TailWarmupSize = 2*mb, 2*mb
+			allocatedBytes = func(fi os.FileInfo) int64 { return fillBlockEnd(fi.Size()) }
+			key := writeChecksKey
+			head, tail := d.filePath(key.Hash, key.FileIdx), d.tailPath(key.Hash, key.FileIdx)
+			if window == "head" {
+				d.writeHeadLocked(head, 0, s.data[:2*mb-1])
+				d.writeTail(key.Hash, key.FileIdx, s.data[2*mb:], 2*mb, size)
+			} else {
+				d.writeHeadLocked(head, 0, s.data[:2*mb])
+				for _, off := range []int64{2 * mb, 3 * mb} {
+					d.writeTail(key.Hash, key.FileIdx, s.data[off:off+mb-1], off, size)
+				}
+			}
+			d.closeHandle(head)
+			d.closeHandle(tail)
+			old := d.filePath(strings.Repeat("b", 40), 1)
+			if err := os.WriteFile(old, s.data[:mb], 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			// The missing final bytes need no new media pages. No verified
+			// prefix survived restart, so they cannot publish a check.
+			restarted := &DiskWarmupCache{dir: d.dir, indexDir: d.dir}
+			useSizedChecksSource(restarted, s.data)
+			if total, _, _, err := restarted.scanAtStart(false); err != nil || total != 5*mb {
+				t.Fatalf("restart total=%d err=%v", total, err)
+			}
+			restarted.sharedQuota.Store(5 * mb)
+			req := FillRequest{Key: key, FileSize: size, Policy: EvictNone, RoomOnly: true}
+			if _, err := restarted.FillWindows(req); err != nil {
+				t.Errorf("no-growth fill refused: %v", err)
+			}
+			req.Policy, req.RoomOnly = EvictNeverPlayed, false
+			res, err := restarted.FillWindows(req)
+			if err != nil || res.Evicted != 0 || !exists(old) || exists(head+checksSuffix) || exists(tail+checksSuffix) {
+				t.Fatalf("unprovable gaps charged a companion: %+v err=%v", res, err)
+			}
+			if window == "head" && res.HeadBytes != 1 || window == "sparse tail" && res.TailBytes != 2 {
+				t.Fatalf("did not fill the missing bytes: %+v", res)
+			}
+		})
+	}
+}
+
+func TestChecksWriteFragmentAdmission(t *testing.T) {
+	for _, state := range []string{"live", "removed", "replaced", "staged"} {
+		t.Run(state, func(t *testing.T) {
+			const size = 2 * mb
+			s := newSwarm(size).allArrive()
+			d := fillEnv(t, s)
+			FileSize, TailWarmupSize = mb, mb
+			allocatedBytes = func(fi os.FileInfo) int64 { return fillBlockEnd(fi.Size()) }
+			key := writeChecksKey
+			d.writeHeadLocked(d.filePath(key.Hash, key.FileIdx), 0, s.data[:mb])
+			useSizedChecksSource(d, s.data)
+			d.writeTail(key.Hash, key.FileIdx, s.data[mb:size-1], mb, size)
+			d.sharedQuota.Store(2 * mb)
+			req := FillRequest{Key: key, FileSize: size, Policy: EvictNone, RoomOnly: true}
+			tail := d.tailPath(key.Hash, key.FileIdx)
+			switch state {
+			case "live":
+				if _, err := d.FillWindows(req); !errors.Is(err, ErrNoRoom) {
+					t.Fatalf("live prefix needs space for a companion: %v", err)
+				}
+				d.sharedQuota.Store(2*mb + checksFootprint(mb))
+			case "removed":
+				d.RemoveHash(strings.Repeat("b", 40))
+			case "replaced":
+				if err := os.Rename(tail, tail+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(tail, s.data[mb:size-1], 0600); err != nil {
+					t.Fatal(err)
+				}
+				d.closeHandle(tail)
+			case "staged":
+				req.Trigger = TriggerCatchup
+			}
+			if _, err := d.FillWindows(req); err != nil {
+				t.Fatal(err)
+			}
+			req.RoomOnly = false
+			if res, err := d.FillWindows(req); err != nil || res.TailBytes != 1 {
+				t.Fatalf("last byte: %+v err=%v", res, err)
+			}
+			if state == "live" {
+				assertWindowChecks(t, d, s.data, true)
+			} else if exists(tail + checksSuffix) {
+				t.Fatal("invalid prefix was trusted")
+			}
+		})
+	}
+}
+
+func TestChecksWriteOwnEvictionPreservesCurrentPrefixes(t *testing.T) {
+	for _, state := range []string{"live", "stale head"} {
+		t.Run(state, func(t *testing.T) {
+			const size = 2 * mb
+			s := newSwarm(size).allArrive()
+			d := fillEnv(t, s)
+			FileSize, TailWarmupSize = mb, mb
+			OnWarmupStateChange = nil
+			allocatedBytes = func(fi os.FileInfo) int64 { return fillBlockEnd(fi.Size()) }
+			useSizedChecksSource(d, s.data)
+			key := writeChecksKey
+			d.processSizedWrite(key.Hash, key.FileIdx, s.data[:mb-1], 0, size, d.writeGeneration())
+			if state == "stale head" {
+				d.RemoveHash(strings.Repeat("d", 40))
+			}
+			d.writeTail(key.Hash, key.FileIdx, s.data[mb:size-1], mb, size)
+
+			// Only the third file is eligible. The protected sibling's
+			// fragment must still expire when the fill evicts the victim.
+			other := FileKey{key.Hash, 2}
+			d.writeTail(other.Hash, other.FileIdx, s.data[mb:size-1], mb, size)
+			victim := d.filePath(strings.Repeat("b", 40), 1)
+			d.writeHeadLocked(victim, 0, s.data[:mb])
+			d.sharedQuota.Store(4 * mb)
+			if d.TrackedBytes() != d.QuotaBytes() {
+				t.Fatal("expected a full cache before publication")
+			}
+			res, err := d.FillWindows(FillRequest{
+				Key: key, FileSize: size, Policy: EvictNeverPlayed,
+				Protect: func(k FileKey) bool { return k == other },
+			})
+			if err != nil || res.Evicted != 1 || exists(victim) || res.HeadBytes != 1 || res.TailBytes != 1 {
+				t.Fatalf("expected one eviction and both last bytes: %+v err=%v", res, err)
+			}
+			assertWindowChecks(t, d, s.data, true)
+			if state == "live" {
+				assertWindowChecks(t, d, s.data, false)
+			} else if exists(d.filePath(key.Hash, key.FileIdx) + checksSuffix) {
+				t.Fatal("revived an older head fragment")
+			}
+			d.writeTail(other.Hash, other.FileIdx, s.data[size-1:], size-1, size)
+			if exists(d.tailPath(other.Hash, other.FileIdx) + checksSuffix) {
+				t.Fatal("preserved an unrelated fragment")
+			}
+		})
+	}
+}

@@ -168,7 +168,7 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		have := d.headSize(hpath)
 		var checks int64
 		if d.verifyBlocks {
-			checks = d.fillChecksPeak(hpath, tpath, have, headTarget, tailLen)
+			checks = d.fillChecksPeak(req, hpath, tpath, have, headTarget, tailLen)
 		}
 		if catchup || d.verifyBlocks {
 			return checks + max(0, fillBlockEnd(headTarget)-fillBlockEnd(have)) + d.tailBlockGrowth(tpath, 0, tailLen)
@@ -232,7 +232,18 @@ func (d *DiskWarmupCache) FillWindows(req FillRequest) (FillResult, error) {
 		if !room {
 			evicted, room = d.enforceQuotaBothLocked(needed, evictOpts{
 				policy: req.Policy, exclude: req.Key, protect: req.Protect, trigger: trigger, checkOnly: checkOnly})
-			gen = d.writeGeneration() // include our own evictions under these locks
+			next := d.writeGeneration()
+			if room && len(evicted) > 0 && next != gen {
+				// Both locks exclude other removals. Carry only the current
+				// prefixes of this fill's excluded key across its own
+				// evictions. Sealing rechecks identity.
+				for _, path := range [...]string{hpath, tpath} {
+					if f := d.fillFragment(req, path, path == tpath, gen); f != nil {
+						f.generation = next
+					}
+				}
+			}
+			gen = next
 		}
 		d.tailMu.Unlock()
 		d.mu.Unlock()
