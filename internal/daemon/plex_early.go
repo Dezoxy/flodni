@@ -232,7 +232,8 @@ func (e *earlyPlexStarts) consume(ctx context.Context, h *MkvHandle) {
 	s, _ := current.(*TTFFSession)
 	sameSession := s != nil && !s.closed.Load() && s.hash == t.file.hash && s.fileIndex == t.file.fileID && s.size == t.file.size
 	if !valid || !sameSession || !live || h.released.Load() || id != t.file || ps == nil || ps.Hash != t.file.hash ||
-		time.Since(p.received) >= earlyPlexLifetime || ctx.Err() != nil || !ps.confirmWebhook(p.received, p.play, true) {
+		time.Since(p.received) >= earlyPlexLifetime || ctx.Err() != nil ||
+		!ps.confirmSource(p.received, p.play, true, redialGeneration(h.path, p.received, h)) {
 		delete(e.pending, h.path)
 		e.mu.Unlock()
 		return

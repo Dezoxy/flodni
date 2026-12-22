@@ -1721,7 +1721,7 @@ func TestFuseReadDeadlineRecordsOnlyLiveZeroByteFetches(t *testing.T) {
 				previous := readInnerCall
 				defer func() { readInnerCall = previous }()
 				readInnerCall = func(h *MkvHandle, ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
-					_, errno := h.readColdDemand(ctx, h.subtitleTarget(), dest, off, true)
+					_, errno := h.readColdDemand(ctx, h.subtitleTarget(), dest, off, true, false)
 					return nil, errno
 				}
 			}

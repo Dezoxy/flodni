@@ -17,29 +17,36 @@ import (
 // interval at one minute, so a private torrent whose one seeder drops waits up to a
 // minute for the next announce to hear of it again. With the switch on, the address of
 // a connection that this torrent dialed from its own tracker is added back to the same
-// torrent once, a few seconds after the drop, when no other peer is connected. Nothing
-// else is involved: no DHT lookup, no PEX, no public tracker, no address from anywhere
+// torrent after three seconds when no other peer is connected. Playback still
+// waiting can get one more attempt with that address 2.5 seconds later.
+// No DHT lookup, no PEX, no public tracker, no address from anywhere
 // but the connection that dropped. A torrent that is not private is left to its own
 // discovery, and so is a connection that came from any other source.
 //
 // To keep a seeder that drops again at once from being redialed in a loop, a torrent
-// is redialed at most once per redialMinGap, the announce floor.
+// gets at most one sequence per redialMinGap, the announce floor.
 
-// RedialDroppedPeer, when set, says whether the switch is on. Asked when a peer drops.
-// The daemon sets it once at start from redial_dropped_peer. A nil func is off.
+// RedialDroppedPeer reads the switch at admission and before each submission.
+// Called under engine locks at admission, so it must be a nonblocking load.
+// The daemon sets both hooks once at startup. A nil hook is off.
 var RedialDroppedPeer func() bool
 
-var (
-	// redialDelay is how long after the drop the address is added back; redialMinGap
-	// is the least time between two redials of one torrent. Vars so tests can shorten
-	// them; not config keys.
-	redialDelay  = 3 * time.Second
-	redialMinGap = time.Minute
+// RedialPlaybackWaiting reports confirmed playback waiting for this hex hash.
+// Called only by a worker, outside engine and admission locks.
+var RedialPlaybackWaiting func(hash string) bool
 
-	redials    atomic.Int64
-	redialWG   sync.WaitGroup // the redials in flight; tests wait on it
-	redialMu   sync.Mutex
-	redialLast = map[metainfo.Hash]time.Time{}
+const (
+	redialRetryDelay = 2500 * time.Millisecond
+	redialMinGap     = time.Minute
+	redialLimit      = 16
+)
+
+var (
+	redialDelay  = 3 * time.Second // shorter in tests
+	redials      atomic.Int64
+	redialWG     sync.WaitGroup // tests wait for in-flight work
+	redialActive atomic.Int32
+	redialClaims sync.Map // metainfo.Hash -> *byte, one token per sequence
 )
 
 // RedialCount is how many peers the redial has added back since start, for
@@ -59,7 +66,7 @@ func redialSource(src torrent.PeerSource) bool {
 type redialTarget interface {
 	Hash() metainfo.Hash
 	Private() bool
-	ActivePeers() int
+	Peers() (active, pending, halfOpen int)
 	BytesMissing() int64
 	Closed() <-chan struct{}
 	// AddPeer returns how many peers the torrent took (0 for an address it already
@@ -78,7 +85,10 @@ func (e engineTorrent) Private() bool {
 	info := e.t.Info()
 	return info != nil && info.Private != nil && *info.Private
 }
-func (e engineTorrent) ActivePeers() int        { return e.t.Stats().ActivePeers }
+func (e engineTorrent) Peers() (active, pending, halfOpen int) {
+	stats := e.t.Stats()
+	return stats.ActivePeers, stats.PendingPeers, stats.HalfOpenPeers
+}
 func (e engineTorrent) BytesMissing() int64     { return e.t.BytesMissing() }
 func (e engineTorrent) Closed() <-chan struct{} { return e.t.Closed() }
 
@@ -98,66 +108,94 @@ func onPeerConnClosed(pc *torrent.PeerConn) {
 	maybeRedial(pc.Discovery, engineTorrent{t}, pc.RemoteAddr)
 }
 
-// maybeRedial schedules the redial of a dropped connection when the switch is on and the
-// connection came from the torrent's own tracker. Whether it happens is decided again
-// when the delay is over.
+// Claim one slot and one tracker address before spawning work. The callback
+// never waits for a slot, queries engine state or scans cooling hashes.
 func maybeRedial(src torrent.PeerSource, t redialTarget, addr torrent.PeerRemoteAddr) {
-	if f := RedialDroppedPeer; f == nil || !f() || !redialSource(src) {
+	if addr == nil || !redialSource(src) || !redialEnabled(t) {
 		return
 	}
-	redialWG.Add(1)
-	go func() {
-		defer redialWG.Done()
-		redialAfter(t, addr, redialDelay)
-	}()
+	hash := t.Hash()
+	if _, busy := redialClaims.Load(hash); busy {
+		return
+	}
+	if redialActive.Add(1) > redialLimit {
+		redialActive.Add(-1)
+		return
+	}
+	token := new(byte)
+	if _, busy := redialClaims.LoadOrStore(hash, token); busy {
+		redialActive.Add(-1)
+		return
+	}
+	release := func() { redialClaims.CompareAndDelete(hash, token) }
+	redialWG.Go(func() {
+		defer redialActive.Add(-1)
+		if !waitRedial(t, redialDelay) || !redialEligible(t, false) {
+			release() // no submission, so nothing to rate limit
+			return
+		}
+
+		// The first submission spends the hash's allowance, even on refusal
+		// or close. Keep ownership through the retry, then retire only this
+		// token. The timer retains neither the torrent nor its address.
+		until := time.Now().Add(redialMinGap)
+		defer func() { time.AfterFunc(time.Until(until), release) }()
+		if !submitRedial(t, addr) || RedialPlaybackWaiting == nil {
+			return
+		}
+		if !waitRedial(t, redialRetryDelay) {
+			return
+		}
+		// Avoid taking engine locks for idle torrents. The engine snapshots
+		// can block, so also confirm demand again just before submission.
+		waiting, key := RedialPlaybackWaiting, hash.HexString()
+		if waiting != nil && waiting(key) && redialEligible(t, true) &&
+			waiting(key) && time.Now().Before(until) && redialEnabled(t) {
+			submitRedial(t, addr)
+		}
+	})
 }
 
-// redialAfter waits, then adds addr back to t once if t is a private torrent that still
-// wants data, has no connected peer and was not redialed within redialMinGap.
-func redialAfter(t redialTarget, addr torrent.PeerRemoteAddr, delay time.Duration) {
+func redialEnabled(t redialTarget) bool {
+	if RedialDroppedPeer == nil || !RedialDroppedPeer() {
+		return false
+	}
+	select {
+	case <-t.Closed():
+		return false
+	default:
+		return true
+	}
+}
+
+func waitRedial(t redialTarget, delay time.Duration) bool {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
-	case <-timer.C:
 	case <-t.Closed():
-		forgetRedial(t.Hash())
-		return
+		return false
+	case <-timer.C:
+		return redialEnabled(t)
 	}
-	if !t.Private() || t.ActivePeers() != 0 || t.BytesMissing() == 0 {
-		return
-	}
-	if !redialAllowed(t.Hash(), time.Now()) {
-		return
-	}
-	if t.AddPeer(addr) == 0 {
-		return
-	}
-	redials.Add(1)
-	log.TLogln("redial: re-added the only peer of a private torrent", t.Hash().HexString())
 }
 
-// redialAllowed records a redial of hash at now and reports whether the last one is at
-// least redialMinGap old.
-func redialAllowed(hash metainfo.Hash, now time.Time) bool {
-	redialMu.Lock()
-	defer redialMu.Unlock()
-	// An entry older than the gap no longer limits anything: drop it, so the map holds
-	// only torrents redialed within the last minute.
-	for h, last := range redialLast {
-		if now.Sub(last) >= redialMinGap {
-			delete(redialLast, h)
-		}
-	}
-	if _, ok := redialLast[hash]; ok {
+// Recheck after the playback probe and after taking engine snapshots.
+// The original attempt only requires zero active peers. The extra one
+// also yields to any queued address or dial already in progress.
+func redialEligible(t redialTarget, retry bool) bool {
+	if !redialEnabled(t) || !t.Private() {
 		return false
 	}
-	redialLast[hash] = now
-	return true
+	active, pending, halfOpen := t.Peers()
+	return active == 0 && (!retry || (pending == 0 && halfOpen == 0)) &&
+		t.BytesMissing() > 0 && redialEnabled(t)
 }
 
-// forgetRedial drops the limit entry of a torrent that closed.
-func forgetRedial(hash metainfo.Hash) {
-	redialMu.Lock()
-	delete(redialLast, hash)
-	redialMu.Unlock()
+func submitRedial(t redialTarget, addr torrent.PeerRemoteAddr) bool {
+	if t.AddPeer(addr) == 0 {
+		return false
+	}
+	redials.Add(1)
+	log.TLogln("redial: re-added the only peer of a private torrent")
+	return true
 }

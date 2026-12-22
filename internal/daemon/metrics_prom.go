@@ -576,7 +576,7 @@ func collectEngineReadsProm(w *promtext.Writer) {
 		promSample(stream, lbl("path", "stream")),
 		promSample(fetch, lbl("path", "fetch")))
 	w.Counter("flodni_engine_peer_redials_total",
-		"Peers the opt-in redial (redial_dropped_peer) added back to a private torrent after its only connected peer dropped. 0 with the switch off.",
+		"Tracker peer addresses accepted back into private torrents by redial_dropped_peer since startup. Each accepted retry counts separately.",
 		promSample(torr.RedialCount()))
 	tlsFails := tlsverify.Counts()
 	w.Counter("flodni_tracker_tls_verify_failures_total",

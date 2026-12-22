@@ -17,10 +17,14 @@ Each step is a separate pull request, in order.
    [reconnect test](../tests/e2e/capacity.md#source-withdrawal-and-reconnect)
    withdraws one viewer's source for two or four seconds. It checks the
    interrupted read and progress on the other three streams with playback
-   confirmation and peer redial independently on or off. Recovery after
-   a four-second interruption remains unresolved.
-3. **Bound reconnects during playback.** [DESIGNED] Prioritize playback
-   recovery while respecting private torrent peer discovery rules.
+   confirmation and peer redial independently on or off. The original
+   four-second test exposed a missed reconnect.
+3. **Bound reconnects during playback.** [IMPLEMENTED] With
+   [peer redial](operations/engine.md#engine-stall-gaps) enabled, a
+   private torrent may retry the same tracker peer once after the
+   engine accepts the first addition. The retry needs active confirmed
+   playback and a waiting foreground read on the same file. The switch
+   stays off by default.
 4. **Measure memory pressure.** [DESIGNED] Use concurrent playback tests
    to establish a soft memory target. Compare peak resident memory with
    the host or container limit. Include per-torrent caches, retained

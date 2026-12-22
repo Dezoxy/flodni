@@ -238,7 +238,13 @@ an inconclusive `short_hold_overrun` and exits nonzero.
 
 Require exit zero and a final `summary` covering all repeats. A `failed`
 event stops the run and returns nonzero, even for an expected read error.
-This test leaves Core's reconnect behavior unchanged.
+
+With [peer redial](../../docs/operations/engine.md#engine-stall-gaps)
+enabled, a four-second hold can outlast the first attempt at 3 s.
+Compare confirmed and unconfirmed runs with the same hold. Only the
+confirmed case can qualify for the extra attempt around 5.5 s after
+the drop. The test requires at least one accepted addition with redial
+on. Passing alone cannot establish that the retry ran or caused recovery.
 
 ## Overload matrix
 

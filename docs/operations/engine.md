@@ -25,27 +25,37 @@ the places they were first seen (the stale cache priorities, now dropped).
   other are merged into one, run after the last of them. It wakes every peer,
   including choked ones the engine's own wake would skip; the cost on a large
   public swarm is not measured. It is a fix and has no switch.
-- **`redial_dropped_peer`** in `config.json` (default `false`, read when a
-  peer drops). The engine does not keep a dropped peer to redial, and floors a
-  tracker's announce interval at one minute, so a private torrent whose only
-  peer drops waits up to a minute to hear of it again. With the switch on, when
-  a connection that this torrent dialed from its own tracker drops, and
-  3 s later the torrent is private, still missing data and has no connected
-  peer, that address is added back to the same torrent once. Nothing else is
-  involved: no DHT, no PEX, no public tracker, no address from anywhere but
-  the dropped connection; connections from any other source (DHT, PEX,
-  incoming, hole-punch, direct) are never redialed, nor is a torrent that
-  is not private. A torrent is redialed at most once a minute, so a seeder that
-  drops again at once is not called in a loop (the engine's own dial limits
-  still apply). The 3 s and the 1 minute are constants. The series
-  `flodni_engine_peer_redials_total` counts the redials. The privacy cases are
-  pinned in `internal/gostorm/torr/redial_test.go`. Not covered: an incoming
-  connection that drops (its remote port is not a listening one), a peer
-  restored from the stored torrent record when a closed torrent wakes (the
-  engine tags those as direct, so the redial skips them, and the main
-  single-seeder case after a wake is therefore not covered), and two peers
-  dropping together (one address is redialed, not both). A redial the torrent
-  did not take (an address it already knows) is not counted.
+- **`redial_dropped_peer`** in `config.json` (default `false`). When a
+  peer drops, Core can offer its address back to the same torrent before
+  the next tracker announce. Only an outgoing connection to an address
+  supplied by that torrent's own tracker qualifies. No DHT, PEX or
+  public tracker fallback is involved. Incoming, hole-punch and direct
+  connections are excluded, including stored peers restored as direct
+  connections when a torrent wakes.
+
+  About 3 s after the drop, Core checks that the switch is still on and
+  the torrent is open, known private, missing data and has no connected
+  peers. This first attempt needs no playback confirmation. If the engine
+  accepts the address, Core can offer it once more about 2.5 s later
+  (roughly 5.5 s after the drop). Core repeats the checks and skips the
+  retry if a connection is in progress or a peer is queued.
+
+  The retry requires active confirmed playback and a waiting foreground
+  read on the same file. Waiting on an existing fill counts. A detached
+  fill alone does not. Core binds a play or resume to the resolved source
+  of an already open handle or validates an early webhook at handoff.
+  Neither a restored playback flag nor confirmation of an unresolved
+  source suffices. A reopen can reuse confirmation only while Core
+  retains the same source generation. Replacement invalidates it.
+
+  Core admits up to 16 concurrent sequences, with one address per info
+  hash. The first submission starts a limit of one sequence per minute
+  per hash, even if the engine refuses it or the torrent closes and
+  reopens in the same process. The engine's dial limits still apply.
+  `flodni_engine_peer_redials_total` counts each accepted addition.
+  Acceptance guarantees neither a connection nor delivery. See the
+  [privacy tests](../../internal/gostorm/torr/redial_test.go) and
+  [test guide](../../tests/e2e/capacity.md#source-withdrawal-and-reconnect).
 - **Re-announce after the tracker's `min interval`** (engine; no switch).
   The engine now keeps the `min interval` an HTTP tracker sends with its
   announce interval (a UDP tracker sends none). The engine method

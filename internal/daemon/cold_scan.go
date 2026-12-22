@@ -168,6 +168,7 @@ func (h *MkvHandle) prepareColdRead(ctx context.Context, off int64, size int) sy
 		return syscall.EIO
 	}
 	h.hash, h.fileID = target.Hash, target.FileIndex
+	h.resolvedAt = time.Now()
 	h.holdFile(h.hash, h.fileID)
 	headReady, tailReady := false, false
 	if warmup.DiskWarmup != nil {
@@ -267,7 +268,7 @@ func (h *MkvHandle) noteColdReadProgress(off int64, n int) {
 // readColdDemand runs only after a cache miss and the reader-budget gate. It never
 // attaches a pump, creates a read-ahead flight, or queues an SSD verification fill,
 // even when PumpOnOpen is enabled.
-func (h *MkvHandle) readColdDemand(ctx context.Context, source subtitleFileKey, dest []byte, off int64, streaming bool) (int, syscall.Errno) {
+func (h *MkvHandle) readColdDemand(ctx context.Context, source subtitleFileKey, dest []byte, off int64, streaming, probe bool) (int, syscall.Errno) {
 	if errno := acquireDataSlot(ctx, time.After(30*time.Second)); errno != 0 {
 		return 0, errno
 	}
@@ -288,7 +289,9 @@ func (h *MkvHandle) readColdDemand(ctx context.Context, source subtitleFileKey, 
 		if errno := h.wakeColdRead(ctx, source.hash, source.fileID); errno != 0 {
 			return 0, errno
 		}
+		wait := h.beginRedialWait(ctx, source, probe)
 		n, err := fetchDemand(ctx, demandDirect, attempt, source, off, dest)
+		wait.end()
 		if ctx.Err() != nil {
 			h.noteLiveReadTimeout(ctx, n, err)
 			return 0, syscall.EINTR

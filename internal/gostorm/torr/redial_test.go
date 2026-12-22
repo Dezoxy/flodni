@@ -3,10 +3,13 @@ package torr
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
 )
 
@@ -15,11 +18,12 @@ import (
 // touches the DHT, PEX or a public tracker.
 
 type fakeRedial struct {
-	hash    metainfo.Hash
-	private bool
-	active  int
-	missing int64
-	closed  chan struct{}
+	hash                      metainfo.Hash
+	private                   bool
+	active, pending, halfOpen int
+	missing                   int64
+	closed                    chan struct{}
+	onMissing                 func()
 
 	mu     sync.Mutex
 	added  []torrent.PeerRemoteAddr
@@ -30,10 +34,17 @@ func newFakeRedial() *fakeRedial {
 	return &fakeRedial{hash: metainfo.HashBytes([]byte("redial")), private: true, missing: 1, closed: make(chan struct{})}
 }
 
-func (f *fakeRedial) Hash() metainfo.Hash     { return f.hash }
-func (f *fakeRedial) Private() bool           { return f.private }
-func (f *fakeRedial) ActivePeers() int        { return f.active }
-func (f *fakeRedial) BytesMissing() int64     { return f.missing }
+func (f *fakeRedial) Hash() metainfo.Hash { return f.hash }
+func (f *fakeRedial) Private() bool       { return f.private }
+func (f *fakeRedial) Peers() (active, pending, halfOpen int) {
+	return f.active, f.pending, f.halfOpen
+}
+func (f *fakeRedial) BytesMissing() int64 {
+	if f.onMissing != nil {
+		f.onMissing()
+	}
+	return f.missing
+}
 func (f *fakeRedial) Closed() <-chan struct{} { return f.closed }
 func (f *fakeRedial) AddPeer(a torrent.PeerRemoteAddr) int {
 	f.mu.Lock()
@@ -52,13 +63,14 @@ func (f *fakeRedial) adds() []torrent.PeerRemoteAddr {
 
 func redialEnv(t *testing.T, on bool) {
 	t.Helper()
-	prevF, prevD, prevG := RedialDroppedPeer, redialDelay, redialMinGap
+	prevF, prevP, prevD := RedialDroppedPeer, RedialPlaybackWaiting, redialDelay
 	RedialDroppedPeer = func() bool { return on }
-	redialDelay, redialMinGap = time.Millisecond, time.Hour
-	redialMu.Lock()
-	redialLast = map[metainfo.Hash]time.Time{}
-	redialMu.Unlock()
-	t.Cleanup(func() { RedialDroppedPeer, redialDelay, redialMinGap = prevF, prevD, prevG })
+	RedialPlaybackWaiting = nil
+	redialDelay = time.Millisecond
+	redialClaims.Clear()
+	t.Cleanup(func() {
+		RedialDroppedPeer, RedialPlaybackWaiting, redialDelay = prevF, prevP, prevD
+	})
 }
 
 var testAddr = &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 51413}
@@ -174,28 +186,35 @@ func TestRedialAdapterReadsTheEngineTorrent(t *testing.T) {
 		private *bool
 		want    bool
 	}{{"private", &yes, true}, {"public", &no, false}, {"no flag", nil, false}} {
-		b := testInfoBytes(t, c.private)
-		tor, err := cl.AddTorrent(&metainfo.MetaInfo{InfoBytes: b})
+		b, err := bencode.Marshal(metainfo.Info{
+			Name: "fixture", Length: 1, PieceLength: 1, Pieces: make([]byte, 20), Private: c.private,
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		<-tor.GotInfo()
+		tor, fresh := cl.AddTorrentInfoHash(metainfo.HashBytes(b))
 		e := engineTorrent{tor}
+		if !fresh || e.Private() {
+			t.Fatal("unknown metadata considered private")
+		}
+		if err := tor.SetInfoBytes(b); err != nil {
+			t.Fatal(err)
+		}
+		<-tor.GotInfo()
 		if e.Private() != c.want {
 			t.Errorf("%s: Private() = %v, want %v", c.name, e.Private(), c.want)
 		}
-		if e.ActivePeers() != 0 || e.BytesMissing() <= 0 || e.Hash() != tor.InfoHash() {
-			t.Errorf("%s: adapter reads wrong: peers %d missing %d", c.name, e.ActivePeers(), e.BytesMissing())
+		if e.BytesMissing() <= 0 || e.Hash() != tor.InfoHash() {
+			t.Errorf("%s: wrong missing bytes or hash", c.name)
 		}
 		e.AddPeer(testAddr)
-		if got := tor.Stats().PendingPeers; got != 1 {
-			t.Errorf("%s: pending peers = %d after AddPeer, want 1", c.name, got)
+		if active, pending, halfOpen := e.Peers(); active != 0 || pending != 1 || halfOpen != 0 {
+			t.Errorf("%s: got %d active, %d pending, %d half open", c.name, active, pending, halfOpen)
 		}
 	}
 }
 
-// A redial the torrent did not take is neither counted nor logged, and a closed torrent
-// leaves no limit entry behind.
+// A redial the torrent did not take is neither counted nor logged.
 func TestRedialCountsOnlyWhatTheTorrentTook(t *testing.T) {
 	redialEnv(t, true)
 	f := newFakeRedial()
@@ -208,18 +227,215 @@ func TestRedialCountsOnlyWhatTheTorrentTook(t *testing.T) {
 	}
 }
 
-func TestRedialLimitEntryIsForgottenWhenTheTorrentCloses(t *testing.T) {
-	redialEnv(t, true)
-	redialDelay = time.Hour
-	f := newFakeRedial()
-	redialAllowed(f.hash, time.Now())
-	maybeRedial(torrent.PeerSourceTracker, f, testAddr)
-	close(f.closed)
-	settle()
-	redialMu.Lock()
-	n := len(redialLast)
-	redialMu.Unlock()
-	if n != 0 {
-		t.Fatalf("%d limit entries left after the torrent closed", n)
+func TestRedialRechecksSwitchBeforeAdding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		redialEnv(t, true)
+		f := newFakeRedial()
+		var disabled atomic.Bool
+		RedialDroppedPeer = func() bool { return !disabled.Load() }
+		maybeRedial(torrent.PeerSourceTracker, f, testAddr)
+		disabled.Store(true)
+		advanceRedial(redialDelay)
+		if len(f.adds()) != 0 {
+			t.Fatal("submitted after switch was disabled")
+		}
+	})
+}
+
+// Advance the virtual clock only after any newly admitted work is parked.
+func advanceRedial(d time.Duration) {
+	synctest.Wait()
+	time.Sleep(d)
+	synctest.Wait()
+}
+
+func TestRedialPlaybackWaitsForLateDemandAndReusesOneAddress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		redialEnv(t, true)
+		redialDelay = 3 * time.Second
+		f := newFakeRedial()
+		other := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 8), Port: 51413}
+		before := RedialCount()
+		var waiting atomic.Bool
+		var probes atomic.Int32
+		RedialPlaybackWaiting = func(hash string) bool {
+			probes.Add(1)
+			return waiting.Load() && hash == f.hash.HexString()
+		}
+		maybeRedial(torrent.PeerSourceTracker, f, testAddr)
+		for range 100 {
+			maybeRedial(torrent.PeerSourceTracker, f, other)
+		}
+		if redialActive.Load() != 1 {
+			t.Fatal("duplicate callbacks scheduled multiple workers")
+		}
+		advanceRedial(3*time.Second - time.Nanosecond)
+		if len(f.adds()) != 0 {
+			t.Fatal("early first attempt")
+		}
+		advanceRedial(time.Nanosecond)
+		if len(f.adds()) != 1 || RedialCount()-before != 1 {
+			t.Fatal("missing initial attempt")
+		}
+		advanceRedial(2500*time.Millisecond - time.Nanosecond)
+		if probes.Load() != 0 || len(f.adds()) != 1 {
+			t.Fatal("queried demand or retried early")
+		}
+		waiting.Store(true)
+		advanceRedial(time.Nanosecond)
+		maybeRedial(torrent.PeerSourceTracker, f, other)
+		advanceRedial(10 * time.Second)
+		added := f.adds()
+		if len(added) != 2 || added[0] != testAddr || added[1] != testAddr || probes.Load() != 2 || RedialCount()-before != 2 || redialActive.Load() != 0 {
+			t.Fatal("expected precisely two accepted submissions of the original address")
+		}
+	})
+}
+
+func TestRedialPlaybackRechecksEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		probe func(*fakeRedial) bool
+	}{
+		{"closed", func(f *fakeRedial) bool { close(f.closed); return true }},
+		{"public or unknown", func(f *fakeRedial) bool { f.private = false; return true }},
+		{"active", func(f *fakeRedial) bool { f.active = 1; return true }},
+		{"dialing", func(f *fakeRedial) bool { f.halfOpen = 1; return true }},
+		{"queued", func(f *fakeRedial) bool { f.pending = 1; return true }},
+		{"complete", func(f *fakeRedial) bool { f.missing = 0; return true }},
+		{"disabled", func(*fakeRedial) bool { RedialDroppedPeer = func() bool { return false }; return true }},
+		{"no wait", func(*fakeRedial) bool { return false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				redialEnv(t, true)
+				f := newFakeRedial()
+				// Change state inside the probe, immediately before the final
+				// eligibility checks, on the worker's own goroutine.
+				RedialPlaybackWaiting = func(string) bool { return tc.probe(f) }
+				maybeRedial(torrent.PeerSourceTracker, f, testAddr)
+				advanceRedial(3 * time.Second)
+				if len(f.adds()) != 1 || redialActive.Load() != 0 {
+					t.Fatal("retried despite changed conditions or leaked worker")
+				}
+			})
+		})
 	}
+}
+
+func TestRedialPlaybackRefusal(t *testing.T) {
+	for _, refuseFirst := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			redialEnv(t, true)
+			before := RedialCount()
+			RedialPlaybackWaiting = func(string) bool { return true }
+			f := newFakeRedial()
+			f.refuse = refuseFirst
+			maybeRedial(torrent.PeerSourceTracker, f, testAddr)
+			advanceRedial(redialDelay)
+			f.mu.Lock()
+			f.refuse = true
+			f.mu.Unlock()
+			advanceRedial(3 * time.Second)
+			maybeRedial(torrent.PeerSourceTracker, f, testAddr)
+			advanceRedial(5 * time.Second)
+			want := 2
+			if refuseFirst {
+				want = 1
+			}
+			if len(f.adds()) != want || RedialCount()-before != int64(want-1) {
+				t.Fatal("retried refusal or counted refused submission")
+			}
+		})
+	}
+}
+
+// A close used to delete a hash's cooldown. A new torrent can have that
+// same hash, so closing the old one must never restore a spent allowance.
+func TestRedialCooldownOutlivesTorrent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		redialEnv(t, true)
+		RedialPlaybackWaiting = func(string) bool { return true }
+		old, next := newFakeRedial(), newFakeRedial()
+		maybeRedial(torrent.PeerSourceTracker, old, testAddr)
+		advanceRedial(redialDelay)
+		close(old.closed)
+		synctest.Wait()
+		if redialActive.Load() != 0 {
+			t.Fatal("close did not stop pending retry")
+		}
+		maybeRedial(torrent.PeerSourceTracker, next, testAddr)
+		advanceRedial(time.Minute - time.Nanosecond)
+		if len(old.adds()) != 1 || len(next.adds()) != 0 {
+			t.Fatal("close reset cooldown or reused old torrent")
+		}
+		advanceRedial(time.Nanosecond)
+		if _, ok := redialClaims.Load(next.hash); ok {
+			t.Fatal("expired cooldown retained")
+		}
+		maybeRedial(torrent.PeerSourceTracker, next, testAddr)
+		advanceRedial(3 * time.Second)
+		if len(next.adds()) != 2 {
+			t.Fatal("new torrent did not receive fresh allowance")
+		}
+	})
+}
+
+func TestRedialAdmissionBoundAndIsolation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		redialEnv(t, true)
+		peers := make([]*fakeRedial, redialLimit+1)
+		for i := range peers {
+			f := newFakeRedial()
+			f.hash[0] = byte(i)
+			peers[i] = f
+			maybeRedial(torrent.PeerSourceTracker, f, testAddr)
+		}
+		if redialActive.Load() != redialLimit {
+			t.Fatal("wrong concurrency cap")
+		}
+		close(peers[0].closed)
+		synctest.Wait()
+		if redialActive.Load() != redialLimit-1 {
+			t.Fatal("cancellation did not free a slot")
+		}
+		overflow := peers[redialLimit]
+		if _, ok := redialClaims.Load(overflow.hash); ok {
+			t.Fatal("overflow retained a claim")
+		}
+		maybeRedial(torrent.PeerSourceTracker, overflow, testAddr)
+		advanceRedial(redialDelay)
+		if len(peers[0].adds()) != 0 || redialActive.Load() != 0 {
+			t.Fatal("cancelled worker ran or leaked")
+		}
+		for _, f := range peers[1:] {
+			if len(f.adds()) != 1 {
+				t.Fatal("unrelated admitted hash lost its attempt")
+			}
+		}
+		next := newFakeRedial()
+		next.hash = peers[0].hash
+		maybeRedial(torrent.PeerSourceTracker, next, testAddr)
+		advanceRedial(redialDelay)
+		if len(next.adds()) != 1 {
+			t.Fatal("unspent allowance was lost on cancellation")
+		}
+	})
+}
+
+func TestRedialLosesDemandDuringEngineCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		redialEnv(t, true)
+		f := newFakeRedial()
+		waiting := true
+		RedialPlaybackWaiting = func(string) bool {
+			f.onMissing = func() { waiting = false }
+			return waiting
+		}
+		maybeRedial(torrent.PeerSourceTracker, f, testAddr)
+		advanceRedial(3 * time.Second)
+		if waiting || len(f.adds()) != 1 {
+			t.Fatal("retried after playback stopped during the engine snapshot")
+		}
+	})
 }

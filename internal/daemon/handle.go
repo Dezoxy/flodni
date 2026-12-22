@@ -97,6 +97,7 @@ type MkvHandle struct {
 	wakeRefused     atomic.Bool  // the engine refused to wake this handle's torrent: every read answers EIO
 	refDropped      atomic.Bool  // this handle's pump reference and open count are dropped (Release or the sweep); an attach clears it
 	released        atomic.Bool  // Release ran: a second call (kernel and orphan sweep) must change nothing
+	resolvedAt      time.Time    // under mu, when a late or cold resolution finished after Open
 	openID          uint64       // unique per FUSE open, independent of the longer-lived TTFF session
 	openHash        string       // immutable stub hash, even while a cold read resolves h.hash
 	openedAt        time.Time    // set once at Open; who opened first decides a takeover (mayTakeOverStreamingPrimary)
@@ -421,6 +422,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			}
 			h.hash = hash
 			h.fileID = fileID
+			h.resolvedAt = time.Now()
 			h.holdFile(hash, fileID)
 			logger.Info(fmt.Sprintf("[LateResolution] Recovered hash for %s: %s", filepath.Base(h.path), h.hash[:8]), "file", filepath.Base(h.path), "hash", h.hash[:8])
 			if h.claimPumpStart() {
@@ -745,7 +747,9 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			if activity := beginSubtitlePassForeground(); activity != nil {
 				defer activity.leave()
 			}
+			wait := h.beginRedialWait(fuseCtx, source, probe)
 			nFetch, err := fetchTailDemand(fuseCtx, source, off, dest)
+			wait.end()
 			priorAttempts = 1 // Only for metrics. The fallback keeps its full retry allowance.
 			if fuseCtx.Err() != nil {
 				h.noteLiveReadTimeout(fuseCtx, nFetch, err)
@@ -813,7 +817,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	timing.IsStreaming = isStreaming
 	if coldDemand {
 		source := h.subtitleTarget()
-		n, errno := h.readColdDemand(fuseCtx, source, dest, off, isStreaming)
+		n, errno := h.readColdDemand(fuseCtx, source, dest, off, isStreaming, probe)
 		if errno != 0 {
 			return nil, errno
 		}
@@ -994,8 +998,11 @@ pumpSlotResolved:
 			// whole window: a follower one FUSE block behind the leader gets its bytes after one
 			// fill step, not after the remaining 15MB.
 			leaderDone := false
+			trackWait := gc().RedialDroppedPeer
+			var wait *redialWait
 			for {
 				if nCopy := raCache.CopySourceTo(h.path, off, end, dest, h.ram); nCopy > 0 {
+					wait.end()
 					fetchFlightDedupCount.Add(1)
 					timing.UsedCache = true
 					timing.BytesRead = nCopy
@@ -1009,10 +1016,17 @@ pumpSlotResolved:
 				if leaderDone {
 					break // leader finished without covering our range
 				}
+				if trackWait {
+					trackWait = false // pin the session only on the first miss
+					wait = h.beginRedialWait(fuseCtx, h.subtitleTarget(), probe)
+				}
 				select {
 				case <-fl.done:
+					wait.end()
+					wait = nil
 					leaderDone = true // one more CopyTo, then fall through
 				case <-fuseCtx.Done():
+					wait.end()
 					return nil, syscall.EINTR
 				case <-time.After(20 * time.Millisecond):
 				}
@@ -1106,6 +1120,7 @@ pumpSlotResolved:
 			}{counted: min(target, len(buf))}
 			startDemand(demandAhead, priorAttempts+attempt)
 			pm := demandSnapshot(fetchSource, off, progress.counted)
+			wait := h.beginRedialWait(fuseCtx, fetchSource, probe)
 			nFetch, err := nativeBridge.FetchAhead(fuseCtx, fetchSource.hash, fetchSource.fileID, off, buf, dest[:target],
 				func(total int, done bool, _ error) {
 					if total > progress.counted {
@@ -1129,6 +1144,7 @@ pumpSlotResolved:
 						writeWarmupFromFetch(h, off, buf[:total])
 					}
 				})
+			wait.end()
 			countEngineDemand(pm, off, nFetch)
 			if fuseCtx.Err() != nil {
 				h.noteLiveReadTimeout(fuseCtx, nFetch, err)
