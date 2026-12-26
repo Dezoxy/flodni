@@ -3,14 +3,14 @@
 .ca-panel { display: flex; flex-direction: column; overflow-wrap: anywhere; }
 .ca-panel .panel-head { font-size: .88rem; }
 .ca-panel .state { margin-left: 3px; }
-.ca-extra > summary {
+:is(.ca-extra, .ca-engine, .ca-samples) > summary {
   padding: 14px var(--gutter);
   color: var(--focus);
   font-weight: 600;
   cursor: pointer;
 }
-.ca-extra > summary:hover { background: var(--input); }
-.ca-extra > :not(summary) { margin-top: var(--gap); }
+:is(.ca-extra, .ca-engine, .ca-samples) > summary:hover { background: var(--input); }
+:is(.ca-extra, .ca-engine, .ca-samples) > :not(summary) { margin-top: var(--gap); }
 .ca-gauge {
   display: grid;
   grid-template-columns: 19rem minmax(0, 1fr) 5rem;
@@ -62,7 +62,57 @@
 .ca-panel progress::-webkit-progress-value { background: var(--fill); }
 .ca-panel progress::-moz-progress-bar { background: var(--fill); }
 .ca-delivery .ca-unknown { grid-template-rows: auto auto 1.05rem auto; }
+/* Hourly observations share a time axis, with separate scales and units. */
+.ca-plot { margin: 0; padding: 12px var(--gutter); --key: 14rem; }
+.ca-caption, .ca-axis {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: .85rem;
+  color: var(--muted);
+}
+.ca-trace {
+  display: grid;
+  grid-template-columns: var(--key) minmax(0, 1fr);
+  align-items: center;
+  padding-block: 9px;
+  --trace: var(--good);
+}
+.ca-trace + .ca-trace { border-top: 1px solid var(--line); }
+.ca-trace:nth-of-type(2) { --trace: var(--bad); }
+.ca-trace:nth-of-type(3) { --trace: var(--focus); }
+.ca-trace:nth-of-type(4) { --trace: var(--ink); }
+.ca-key { display: grid; padding-right: var(--gutter); font-size: .92rem; }
+.ca-key small { font-size: .8rem; }
+.ca-latest { color: var(--trace); font: 500 1.05rem var(--mono); }
+.ca-trace svg {
+  display: block;
+  width: 100%;
+  height: 46px;
+  overflow: visible;
+  color: var(--trace);
+  background: linear-gradient(90deg, var(--line) 1px, transparent 1px) 0 0 / 25% 100%;
+  box-shadow: inset -1px 0 var(--line), inset 0 -1px var(--edge);
+}
+.ca-trace path { vector-effect: non-scaling-stroke; }
+.ca-bars { stroke-width: 3px; opacity: .58; }
+.ca-dots { stroke-width: 5px; }
+.ca-axis { margin-left: var(--key); display: grid; grid-template-columns: repeat(4, 1fr) 0; gap: 0; }
+.ca-axis span { width: max-content; }
+.ca-axis span:not(:first-child) { transform: translateX(-50%); }
+.ca-axis span:last-child { transform: translateX(-100%); }
+.ca-engine summary span { float: right; font-weight: 400; font-size: .9rem; }
+.ca-samples ol { padding: 0; margin-bottom: 0; list-style: none; overflow-wrap: anywhere; }
+.ca-samples li + li { border-top: 1px solid var(--line); }
+.ca-samples .ca-stats { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; }
+.ca-samples .ca-stats div { display: grid; align-content: start; gap: 4px; border: 0; }
+.ca-samples .ca-stats dt { font-size: .84rem; }
+.ca-samples .ca-stats dd { text-align: left; font-size: .88rem; }
 @container (max-width: 54rem) {
+  .ca-samples .ca-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ca-engine summary span { float: none; display: block; margin-top: 5px; }
+
   .ca-more { grid-template-columns: minmax(0, 1fr); }
   .ca-gauge { grid-template-columns: minmax(0, 1fr) auto; }
   .ca-readout { grid-column: 1 / -1; grid-row: 2; }
@@ -71,8 +121,19 @@
   .ca-delivery { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .ca-delivery .ca-total { grid-column: 1 / -1; }
 }
+@container (max-width: 36rem) {
+  .ca-plot { --key: 0px; }
+  .ca-trace { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .ca-key { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; padding: 0; }
+  .ca-key small { margin-left: auto; }
+  .ca-axis { font-size: .76rem; }
+  .ca-samples .ca-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ca-samples .ca-stats div { padding: 2px 0; }
+  .ca-engine .ca-stats div { flex-wrap: wrap; gap: 2px 8px; }
+  .ca-engine .ca-stats dd { margin-left: auto; }
+}
 @media (min-width: 1100px) and (pointer: fine) {
-  .ca-gauge, .ca-extra > summary, .ca-delivery { padding-block: 11px; }
+  .ca-gauge, :is(.ca-extra, .ca-engine, .ca-samples) > summary, .ca-delivery { padding-block: 11px; }
   .ca-note { padding-block: 9px; }
   .ca-stats div { padding-block: 6px; }
   .ca-delivery div { gap: 4px; }

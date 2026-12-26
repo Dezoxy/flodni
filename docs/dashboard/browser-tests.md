@@ -85,7 +85,12 @@ the same after the refreshed content appears.
   Tests include narrow screens and independent sample expiry.
 - `#cache` shows separate gauges for RAM in use, active RAM and tracked
   disk space. The diagnostics show head and tail counts. Without a
-  filesystem sample they report volume use as unobserved.
+  filesystem sample they report volume use as unobserved. The engine
+  fixture checks separate chart scales, gaps, one or no observations,
+  large counters and mean wait time at desktop width and 320 pixels.
+  Polling preserves disclosure focus and manual refresh keeps the sample
+  log and diagnostics open. Invalid or stale engine data leaves filesystem
+  measurements visible.
 - `#usenet` combines Core catalog counts and connection limits with Bridge
   rejection totals for today and seven UTC days. It checks slot use,
   probe timings and provider errors at desktop and mobile widths, plus

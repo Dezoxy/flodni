@@ -64,7 +64,33 @@ function routeHistory(history, fetch, unknown) {
 
 // Exercise Core's optional groups through the same authenticated source and
 // Go projection as the older summary. Extra fields must stop at the proxy.
-function telemetryCore({ active, age, delivering = true, routes = false }) {
+function engineSample(mode) {
+  const wait = { waiters: 2, acquired_total: 11, cancelled_total: 3, timeout_total: 1, wait_ms_total: 750 };
+  const history = [
+    [3400000, null, 2, 384 * MiB, 0, null, null],
+    [3340000, 60000, 2, 0, 1, 2, 1],
+    [3280000, 60000, null, null, null, 0, 1],
+    [130000, null, 0, null, 0, null, null],
+    [70000, 60000, 3, GiB, 0, 0, 0],
+    [10000, 60000, 3, 32 * MiB, 1, 3, 2],
+  ];
+  return {
+    age_ms: mode === 'stale' ? 45001 : 5000,
+    memory: { readahead_payload_bytes: 1812 * MiB, readahead_active_bytes: 920 * MiB,
+      readahead_buffer_bytes: 2 * GiB, readahead_pool_bytes: 128 * MiB, readahead_copy_bytes: 2 * MiB,
+      readahead_budget_bytes: 4 * GiB, piece_complete_bytes: 768 * MiB, piece_partial_bytes: 60 * MiB,
+      piece_complete_capacity_bytes: 768 * MiB, piece_partial_capacity_bytes: 256 * MiB,
+      piece_free_bytes: 16 * MiB, piece_stranded_bytes: 20 * MiB, piece_budget_bytes: GiB,
+      piece_pressure: 1, piece_trimmed_bytes_total: 65 * MiB, warmup_write_bytes: 8 * MiB,
+      demand_loan_bytes: 8 * MiB, pump_loan_bytes: 16 * MiB, prefetch_loan_bytes: MiB, private: marker },
+    fetch: { ahead_in_flight: 2, direct_in_flight: 1, subtitle_in_flight: 0,
+      initial_total: Number.MAX_SAFE_INTEGER, retry_total: mode === 'invalid' ? marker : 31 },
+    data_slot: wait, wake_lifecycle: { ...wait, waiters: 0, wait_ms_total: Number.MAX_SAFE_INTEGER },
+    history: mode === 'empty' ? [] : mode === 'single' ? [[10000, null, 1, 0, 1, null, null]] : history,
+  };
+}
+
+function telemetryCore({ active, age, delivering = true, routes = false, engineHealth }) {
   const torrent = active ? 1500000 : 0, usenet = active ? 750000 : 0;
   const ram = delivering ? 2000000 : 0, disk = delivering ? 1000000 : 0;
   const fetch = routes && delivering ? 500000 : 0, unknown = routes && delivering && active ? 250000 : 0;
@@ -89,6 +115,7 @@ function telemetryCore({ active, age, delivering = true, routes = false }) {
     audio_codec: 'eac3', resolution: '4k', private: marker };
   return {
     ...core,
+    engine_health: engineSample(engineHealth),
     traffic: { age_ms: age, interval_ms: 2000, torrent_bps: torrent, usenet_bps: usenet,
       delivery_bps: delivery, torrent_delivery_bps: torrentDelivery, usenet_delivery_bps: usenetDelivery,
       ram_bps: ram, disk_bps: disk, fetch_bps: fetch, history, private: marker,

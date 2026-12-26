@@ -23,6 +23,21 @@ requires both `sessions_visible` and `sessions`. The array can contain up to
 64 rows and cannot exceed `open_sessions`. A hidden list must be empty even
 when the total is positive. Unsafe titles become `Hidden title`.
 
+The [engine projection](../../dashboard/projection_engine.go) accepts
+`engine_health` only with `sessions_visible: true` and a sample age of
+at most 45 seconds. It rebuilds the memory, fetch, data slot and wake
+lifecycle groups from nonnegative safe integers. Piece pressure is 0 or 1.
+
+The [Cache history](cache.md#read-ahead-and-pump-gaps) accepts up to 60
+seven-value rows in chronological order within the last hour. Each row
+holds age and interval in milliseconds, active readers, minimum bytes
+ahead, readers with gaps, attempts and publications. The reader count
+is at most 64 and the minimum at most 1 GiB. Unknown reader counts and
+gaps must be null together. Missing intervals require null repair counts.
+Measured intervals must match adjacent ages within millisecond truncation
+and span at most 90 seconds. A malformed group or row drops the engine
+section independently of storage, traffic and sessions.
+
 The [traffic projection](../../dashboard/projection_traffic.go) accepts
 [process counters and connection counts](traffic.md) in `io` independently
 of `traffic`. Rates require a sample no more than six seconds old and a

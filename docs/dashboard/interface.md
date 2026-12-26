@@ -31,6 +31,9 @@ in the browser.
   the tab cancels these requests and timers. Returning starts a new check.
   Core normally samples the swarm every 15 seconds. The age shown at
   refresh describes that sample.
+- [Cache](cache.md) uses the same Core request for engine memory, wait
+  counts and the last hour of read-ahead and pump samples. Expand the
+  sample log for a text alternative to the chart.
 - Usenet loads Bridge data separately on entry and manual refresh.
   The other views refresh manually. **Refresh view** repeats the current
   requests. Leaving a view cancels pending requests and stops polling.
