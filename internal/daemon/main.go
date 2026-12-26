@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"flodni/internal/apiauth"
+	"flodni/internal/atomicfile"
 	"flodni/internal/cache"
 	"flodni/internal/catalog"
 	"flodni/internal/catalog/mediaserver"
@@ -906,6 +907,9 @@ func Run() {
 	app.openSubtitlePass(gc(), rootData.subtitleMount, source, GetStateDir())
 	defer app.closeSubtitlePass()
 
+	history := startPlaybackHistory(GetStateDir(), AppVersion, time.Now, atomicfile.WriteFileAt)
+	processPlaybackHistory.Store(history)
+
 	go func() {
 		if err := controlSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Info(fmt.Sprintf("[Control] server on %s stopped: %v", controlSrv.Addr, err), "addr", controlSrv.Addr, "err", err)
@@ -940,6 +944,9 @@ func Run() {
 			},
 			// Stop the managers explicitly: os.Exit bypasses defer statements.
 			stopBackground: func() {
+				// closeAllSessions has flushed the final confirmed plays.
+				// Drain under the existing shutdown deadline after saving state.
+				history.close()
 				stopSharedCache()
 				backgroundStopOnce.Do(func() { close(backgroundStopChan) })
 				usenetRuntime.stopWindowWarmup()
@@ -980,6 +987,7 @@ func Run() {
 	server, err = fs.Mount(mount, rootData, fuseOptions(gc()))
 	if err != nil {
 		logger.Error("FUSE mount failed", "err", err)
+		history.close()
 		stopSharedCache()
 		app.closeSubtitlePass()
 		stopSubtitleMount(rootData.subtitleMount)
@@ -1003,6 +1011,7 @@ func Run() {
 	if deferToShutdown() {
 		select {} // the shutdown goroutine exits with the right code by its deadline
 	}
+	history.closeAfterUnmount()
 }
 
 // Opening the checkpoint never starts work. A missing cache or an unreadable

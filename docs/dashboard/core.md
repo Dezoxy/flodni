@@ -146,6 +146,61 @@ A fill can publish in the minute after its attempt. Publication shows that
 the cache accepted the bytes, without proving that the player used them.
 The history contains no reader identifiers and starts empty on restart.
 
+## Anonymous playback history
+
+**Implemented in Core.** Optional `playback_history` requires an authenticated
+caller with the `read` scope. The open listener omits the field. The summary
+reads process memory without accessing the sidecar. Core records a confirmed
+torrent play once at its end, even if it failed before delivering a byte.
+Scans without confirmation and Usenet opens contribute no observations.
+
+Schema 1 uses the UTC date in `today` and covers that date plus the previous
+29 days. Empty arrays mean no retained observations. A missing day gives
+no evidence about attempts on that day. `truncated` indicates that a row
+limit or counter bound excluded data in the retained period. `degraded`
+means persistence or clock validation failed. In-memory observations can
+still be available. Neither flag can rule out a lost update after a crash.
+
+If a clock correction puts retained events in the future, Core hides the
+current and later dates together with their totals until the clock catches
+up. It refuses out-of-order attempts, flags the omission as truncated and
+reports degraded history. It preserves the previous checkpoint during
+the correction.
+
+- `daily` holds at most 40 rows ordered by date and release, one per pair.
+  The first two fields are the UTC date (`YYYY-MM-DD`) when the play ended
+  and the Core release (`vYYYY.M.N` or `dev`). The remaining fields in order
+  are attempts, failed starts, interruptions, served plays, short plays,
+  recoveries, stall-eligible plays, stalled plays, failed reads, stalls
+  and cumulative stall milliseconds.
+- Attempts count confirmed torrent plays, including failed starts. The
+  first four outcome counts sum to attempts. Recoveries are served plays
+  with failed reads. Use stall-eligible plays as the denominator for
+  stalled plays. A confirmed attempt can end before any session qualifies
+  for the existing stall metrics.
+- `incidents` holds the latest 32 retained plays with failed reads or
+  stalls, oldest first. Each row contains the UTC minute
+  (`YYYY-MM-DDTHH:MMZ`), release, outcome (`failed_start`, `interrupted`,
+  `served` or `short`), failed reads, stalls and stall milliseconds.
+  Ineligible plays have nulls in the last two positions. Identical rows
+  can describe distinct plays in the same minute.
+- Counts are bounded at 4,294,967,295. Milliseconds use nonnegative safe
+  integers. If an event would exceed a bound, the whole event is omitted
+  to keep the counts and denominators consistent.
+
+The state directory holds `playback-history.json`, a private 0600 file
+limited to 32 KiB. Only the time, release and numeric outcome evidence
+above are retained, without paths, identities, titles or byte totals.
+The background writer coalesces updates, replaces the file atomically and
+prunes expired rows even without another attempt. Graceful shutdown drains
+pending updates after closing plays and saving state, within the existing
+shutdown deadline. External unmount also flushes confirmed plays without
+issuing new session verdicts. A forced exit can lose pending updates.
+The directory must belong to the Core user and refuse group and public
+writes. Unsafe, damaged, incompatible or externally changed files stop
+disk writes for the process. Core leaves the existing file in place. Check
+the directory permissions and sidecar before restarting Core.
+
 ## Optional player labels
 
 Only `FLODNI_DASHBOARD_PLAYER_LABELS=1` on Core enables `player_label`.

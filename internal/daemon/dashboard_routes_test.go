@@ -45,6 +45,7 @@ func TestDashboardTrafficBodyBudget(t *testing.T) {
 		SessionsVisible: true, OpenSessions: dashboardSessionLimit,
 	}
 	body.EngineHealth = fullEngineHealth(t)
+	body.PlaybackHistory = maxPlaybackHistory(t)
 	for range dashboardSessionLimit {
 		body.Sessions = append(body.Sessions, row)
 	}
