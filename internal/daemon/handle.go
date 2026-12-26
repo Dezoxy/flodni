@@ -102,6 +102,7 @@ type MkvHandle struct {
 	openHash        string       // immutable stub hash, even while a cold read resolves h.hash
 	openedAt        time.Time    // set once at Open; who opened first decides a takeover (mayTakeOverStreamingPrimary)
 	lastRead        atomic.Int64 // UnixNano of the last read, primary or not; read without a lock by activeStreamingPrimary
+	lastDelivery    atomic.Int64 // UnixNano of the last positive FUSE reply on this open, for buffer observations
 	seqRun          atomic.Int32 // consecutive streaming advances, primary or not (feeds streamedOnce)
 	streamedOnce    atomic.Bool  // read sequentially like a player at least once
 	coldBoostTried  atomic.Bool  // engine_cold_boost was asked for at this handle's first player read
@@ -141,7 +142,7 @@ var (
 
 // Each request holds its own start time so completing one of several reads
 // of the same handle advances the oldest-read gauge correctly.
-var fuseReadsInFlight sync.Map // *time.Time -> struct{}
+var fuseReadsInFlight sync.Map // *time.Time -> *MkvHandle for torrent demand, struct{} for other reads
 
 func oldestFuseRead(now time.Time) time.Duration {
 	var oldest time.Duration
@@ -202,7 +203,11 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 			subtitleMetrics.firstRead[outcome].Add(time.Since(started))
 		}()
 	}
-	fuseReadsInFlight.Store(&started, struct{}{})
+	if len(dest) > 0 && off >= 0 && off < h.size {
+		fuseReadsInFlight.Store(&started, h)
+	} else {
+		fuseReadsInFlight.Store(&started, struct{}{})
+	}
 	defer fuseReadsInFlight.Delete(&started)
 	until := h.scanRetryUntil.Load()
 	scanRetryGuarded := until != nil && started.Before(*until)
@@ -235,6 +240,7 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 				return
 			}
 			delivery.commit(result.Size())
+			h.lastDelivery.Store(time.Now().UnixNano())
 		}
 	}()
 	fuseCtx = readCtx

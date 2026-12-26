@@ -35,6 +35,7 @@ type dashboardPlexOpen struct {
 
 type dashboardPlexPlayback struct {
 	title         string
+	buffering     bool // Keep the existing public state vocabulary.
 	artwork       *dashboardArtwork
 	ArtworkKey    string `json:"artwork_key,omitempty"`
 	PositionMS    *int64 `json:"position_ms"`

@@ -27,10 +27,10 @@ func TestSessionPumpGapGauge(t *testing.T) {
 	checkPumpGapGauge(t, 0)
 	const path = "/test/gap.mkv"
 	s := openAheadSession(path, 500, 1, -1, time.Second)
-	s.confirmed.Store(true)
+	liveAheadReader(t, s, nil)
 	pm := aheadPieces(true, false, true, false)
 	withAheadSources(t, pm, func(string, int64, int64) int64 { return 0 })
-	registerPump(t, path, true)
+	registerPump(t, path, false)
 	cursor := &pumpStateFor(path).pumpOff
 	cursor.Store(300)
 	checkPumpGapGauge(t, 0) // no completed read
@@ -58,9 +58,9 @@ func TestSessionPumpGapGauge(t *testing.T) {
 	cursor.Store(251)
 	checkPumpGapGauge(t, 1)
 	other := openAheadSession("/test/other.mkv", 500, 1, 160, time.Second)
-	other.confirmed.Store(true)
+	liveAheadReader(t, other, nil)
 	checkPumpGapGauge(t, 1) // no second pump
-	registerPump(t, other.path, true)
+	registerPump(t, other.path, false)
 	pumpStateFor(other.path).pumpOff.Store(300)
 	checkPumpGapGauge(t, 2)
 }
@@ -69,8 +69,8 @@ func TestSessionPumpGapDuringFill(t *testing.T) {
 	newTestApp(t)
 	resetSessionState(t)
 	s := openAheadSession("/test/filling.mkv", 500, 1, 50, time.Second)
-	s.confirmed.Store(true)
-	registerPump(t, s.path, true)
+	liveAheadReader(t, s, nil)
+	registerPump(t, s.path, false)
 	cursor := &pumpStateFor(s.path).pumpOff
 	cursor.Store(50)
 	withAheadSources(t, aheadPieces(true, false, false), func(_ string, off, limit int64) int64 {
@@ -108,8 +108,8 @@ func TestSessionPumpGapBounds(t *testing.T) {
 			newTestApp(t)
 			resetSessionState(t)
 			s := openAheadSession("/test/bounds.mkv", tc.size, 1, tc.end, time.Minute)
-			s.confirmed.Store(true)
-			registerPump(t, s.path, true)
+			liveAheadReader(t, s, nil)
+			registerPump(t, s.path, false)
 			pumpStateFor(s.path).pumpOff.Store(math.MaxInt64)
 			withAheadSources(t, tc.pieces, func(_ string, off, limit int64) int64 {
 				if off == tc.end {
@@ -126,8 +126,8 @@ func TestSessionPumpGapScanGuard(t *testing.T) {
 	newTestApp(t)
 	resetSessionState(t)
 	s := openAheadSession("/test/guard.mkv", mb, 1, 10, time.Minute)
-	s.confirmed.Store(true)
-	registerPump(t, s.path, true)
+	liveAheadReader(t, s, nil)
+	registerPump(t, s.path, false)
 	pumpStateFor(s.path).pumpOff.Store(mb)
 	// The bounded walk keeps advancing. Reaching the guard leaves coverage unknown.
 	withAheadSources(t, &native.FilePieceMap{PieceLen: mb, Complete: []bool{false}}, func(string, int64, int64) int64 { return 1 })
@@ -186,7 +186,7 @@ func TestSessionPumpGapAtEOFHandoff(t *testing.T) {
 			b.isPrimaryHandle.Store(keep)
 			fill()
 			s := openAheadSession(a.path, a.size, 1, -1, time.Second)
-			s.confirmed.Store(true)
+			liveAheadReader(t, s, a)
 			a.lastOff = start + 16*mb
 			s.recordRead(srcRACacheHit, time.Millisecond, 128<<10, a.lastOff-(128<<10))
 			withAheadSources(t, &native.FilePieceMap{PieceLen: chunk, Complete: make([]bool, a.size/chunk)}, sessionCacheRun)

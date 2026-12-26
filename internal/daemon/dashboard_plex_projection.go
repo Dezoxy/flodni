@@ -68,6 +68,7 @@ func (v dashboardPlexVideo) project() (dashboardPlexPlayback, bool) {
 	_ = name.UnmarshalJSON(v.Player)
 	media := v.Media[0]
 	row := dashboardPlexPlayback{
+		buffering:   player.State == "buffering",
 		State:       dashboardPlexChoice(player.State, "playing", "paused"),
 		PlayerLabel: string(name),
 		ViewerLabel: string(v.User),
