@@ -84,24 +84,24 @@ func TestSessionVerdictWritesTheReadabilityRecord(t *testing.T) {
 		}, 0, 0, false, ""},
 		{"cache bytes then a failed read past the floor condemns", 0, time.Minute, func(s *TTFFSession) {
 			s.recordRead(srcWarmupHead, ms, 4<<20, 0)
-			ttffReadFailed(s.path)
+			ttffReadFailed(t.Context(), s.path)
 		}, 1, 1, false, failReasonNoPeers},
 		{"failed read under the floor writes nothing", 0, 5 * time.Second, func(s *TTFFSession) {
-			ttffReadFailed(s.path)
+			ttffReadFailed(t.Context(), s.path)
 		}, 0, 0, false, ""},
 		{"fetch-sourced read with no peers does not acquit", 0, time.Minute, func(s *TTFFSession) {
 			s.recordRead(srcFetchBlock, ms, 38, 0)
-			ttffReadFailed(s.path)
+			ttffReadFailed(t.Context(), s.path)
 		}, 1, 1, false, failReasonNoPeers},
 		{"failed then swarm-served in one session acquits", 3, time.Minute, func(s *TTFFSession) {
-			ttffReadFailed(s.path)
+			ttffReadFailed(t.Context(), s.path)
 			s.recordRead(srcFetchBlock, ms, 1<<20, 0)
 		}, 1, 0, true, ""},
 		{"no failed-read call writes nothing", 0, time.Minute, func(s *TTFFSession) {
 			s.recordRead(srcWarmupHead, ms, 4<<20, 0)
 		}, 0, 0, false, ""},
 		{"peers connected but the read gave up is a timeout", 3, time.Minute, func(s *TTFFSession) {
-			ttffReadFailed(s.path)
+			ttffReadFailed(t.Context(), s.path)
 		}, 1, 1, false, failReasonTimeout},
 	}
 	for _, tt := range tests {

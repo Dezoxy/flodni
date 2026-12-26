@@ -60,6 +60,7 @@ func (ps *PlaybackState) confirmSource(received time.Time, play, early bool, gen
 	if early && (!started || !received.After(ps.ConfirmedAt)) {
 		return false
 	}
+	confirmPlay(ps.Path, started)
 	ps.IsStopped = false
 	ps.setHealthyLocked(true)
 	// Order retry evidence by receipt. A delayed play must neither

@@ -158,17 +158,19 @@ whole, since it packs the trackers.
 The conversion from `log.Printf` is `scripts/slogify` (see its [README](../../scripts/slogify/README.md)); it
 can be run again on a newer tree.
 
-**Play line.** When a confirmed play ends, the daemon writes one `[Play]` line
-with the structured fields below; in the default text format they follow the
-message as `key=value`, in JSON they are keys. A play is the chain of a path's
-confirmed sessions that served real playback (a pause closes a session and the
-next read opens one linked by `resumed_from`). It ends at the stop webhook
-(the line then includes the still-open session so far), when a session closes
-at its usual idle close with no handle on the file left open, or at shutdown,
-whichever comes first; the line is written once. A release and reopen, as a
-player does on a seek, does not end it. A scan or probe, and a session the
-play webhook never confirmed, writes none. Observability only: sessions open
-and close exactly as before, and no read, pump or cache decision uses it.
+**Play line.** The daemon writes one `[Play]` line for a confirmed play
+with at least one session that passed the playback filter. The fields below
+follow the message as `key=value` in text and appear as keys in JSON. Only
+sessions passing that filter contribute to the line. A pause can close a
+session and the next read opens one linked by `resumed_from`. The play ends
+when the session has closed and the last handle has been released, at
+the stop webhook, or at shutdown, whichever comes first. Releasing and
+reopening a handle during a seek keeps the open session alive. The stop
+takes a snapshot. A new play confirmed before that session closes starts
+its own counters and start timer at reconfirmation. Its line excludes
+requests started earlier and watch time before reconfirmation. Session
+counters remain cumulative. Unconfirmed scans and probes write no line.
+No read, pump or cache decision uses this record.
 
 | Field | Meaning |
 | --- | --- |
@@ -182,6 +184,9 @@ and close exactly as before, and no read, pump or cache decision uses it.
 | `sessions`, `resumed` | Sessions merged into the play, and whether any continued an earlier one (a pause). |
 | `bytes_fetch_block`, `bytes_racache_hit`, `bytes_warmup_head`, `bytes_warmup_tail` | Bytes handed to the caller per serving path, summed over the sessions. |
 
-Two series count the same plays: `flodni_plays_total{stalled}` (`true` when the
-play had at least one stall) and the histogram `flodni_play_start_seconds`
-(`start_ms` of each play that got a first raw byte).
+The counter `flodni_plays_total{stalled}` and the histogram
+`flodni_play_start_seconds` use the same filter as this line. A stall is a
+slow served read. The separate [confirmed play
+outcomes](metrics.md#confirmed-play-outcomes) include failed starts with
+zero bytes and short stops that write no line. A cached header can qualify
+for a line even when a subsequent failure prevented playback progress.

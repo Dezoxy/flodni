@@ -300,7 +300,7 @@ func (h *MkvHandle) readColdDemand(ctx context.Context, source subtitleFileKey, 
 			h.mu.Lock()
 			h.lastLen, h.lastTime = n, start
 			h.mu.Unlock()
-			ttffRead(h.path, srcFetchBlock, time.Since(start), n, off, stallRoleOf(h, false)).stage(ctx)
+			stageRead(ctx, h.path, srcFetchBlock, time.Since(start), n, off, stallRoleOf(h, false))
 			noteFetchStall(h.path, false)
 			globalCleanupManager.UpdateOffset(h.path, off, n)
 			return n, 0
@@ -314,6 +314,6 @@ func (h *MkvHandle) readColdDemand(ctx context.Context, source subtitleFileKey, 
 		}
 	}
 
-	ttffReadFailed(h.path)
+	ttffReadFailed(ctx, h.path)
 	return 0, syscall.EIO
 }

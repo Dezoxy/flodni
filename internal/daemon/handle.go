@@ -213,10 +213,10 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 		}
 		return nil, syscall.ETIMEDOUT
 	}
-	defer noteReadInFlight(h.path)()
+	delivery := deliveryRequest{off: off, startedAt: started.UnixNano()}
+	defer noteReadInFlight(h.path, &delivery)()
 	readCtx, cancelRead := context.WithDeadlineCause(fuseCtx, started.Add(budget), errFuseReadTimeout)
 	defer cancelRead()
-	var delivery deliveryRequest
 	var unresolvedProjection bool
 	defer func() {
 		if context.Cause(readCtx) == errFuseReadTimeout {
@@ -270,12 +270,16 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 
 // A deadline is swarm failure evidence only when the engine was reading the
 // range and delivered nothing. Looking up peers here could extend the timeout.
+func liveReadTimedOut(ctx context.Context, n int, err error) bool {
+	return n == 0 && context.Cause(ctx) == errFuseReadTimeout && errors.Is(err, native.ErrLiveReadTimeout)
+}
+
 func (h *MkvHandle) noteLiveReadTimeout(ctx context.Context, n int, err error) {
-	if n != 0 || context.Cause(ctx) != errFuseReadTimeout || !errors.Is(err, native.ErrLiveReadTimeout) {
+	if !liveReadTimedOut(ctx, n, err) {
 		return
 	}
-	if s := sessionForRead(h.path); s != nil {
-		s.recordReadFailure(failReasonTimeout)
+	if s := sessionForRequest(ctx, h.path); s != nil {
+		s.recordReadFailure(ctx, failReasonTimeout)
 	}
 }
 
@@ -331,7 +335,7 @@ func (h *MkvHandle) readRaw(fuseCtx context.Context, dest []byte, off int64) (fu
 	if shortAwayFromEOF(total, len(dest), off, h.size) {
 		fuseShortReadFailed.Add(1)
 		logger.Info(fmt.Sprintf("[ShortRead] Unfillable %d/%d bytes at offset %d for %s - EIO (a partial read would cache zeros)", total, len(dest), off, filepath.Base(h.path)), "total", total, "off", off, "file", filepath.Base(h.path))
-		ttffReadFailed(h.path)
+		ttffReadFailed(fuseCtx, h.path)
 		return nil, syscall.EIO
 	}
 
@@ -738,7 +742,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 				h.lastLen = n
 				h.lastTime = now
 				h.mu.Unlock()
-				ttffRead(h.path, srcWarmupHead, time.Since(now), n, off, stallRoleOf(h, probe)).stage(fuseCtx)
+				stageRead(fuseCtx, h.path, srcWarmupHead, time.Since(now), n, off, stallRoleOf(h, probe))
 				return fuse.ReadResultData(dest[:n]), 0
 			}
 		}
@@ -757,7 +761,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 				h.mu.Lock()
 				h.lastLen, h.lastTime = n, now
 				h.mu.Unlock()
-				ttffRead(h.path, srcWarmupTail, time.Since(now), n, off, stallRoleOf(h, probe)).stage(fuseCtx)
+				stageRead(fuseCtx, h.path, srcWarmupTail, time.Since(now), n, off, stallRoleOf(h, probe))
 				return fuse.ReadResultData(dest[:n]), 0
 			}
 		}
@@ -791,7 +795,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 				h.mu.Lock()
 				h.lastLen, h.lastTime = nFetch, now
 				h.mu.Unlock()
-				ttffRead(h.path, srcFetchBlock, time.Since(now), nFetch, off, stallRoleOf(h, probe)).stage(fuseCtx)
+				stageRead(fuseCtx, h.path, srcFetchBlock, time.Since(now), nFetch, off, stallRoleOf(h, probe))
 				return fuse.ReadResultData(dest[:nFetch]), 0
 			}
 		}
@@ -817,7 +821,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		h.lastTime = now
 		h.mu.Unlock()
 
-		ttffRead(h.path, srcRACacheHit, time.Since(cacheStart), n, off, stallRoleOf(h, probe)).stage(fuseCtx)
+		stageRead(fuseCtx, h.path, srcRACacheHit, time.Since(cacheStart), n, off, stallRoleOf(h, probe))
 		return fuse.ReadResultData(dest[:n]), 0
 	}
 
@@ -990,7 +994,7 @@ pumpSlotResolved:
 		h.lastLen = n
 		h.lastTime = now
 		h.mu.Unlock()
-		ttffRead(h.path, srcRACacheHit, time.Since(cacheStart), n, off, stallRoleOf(h, probe)).stage(fuseCtx)
+		stageRead(fuseCtx, h.path, srcRACacheHit, time.Since(cacheStart), n, off, stallRoleOf(h, probe))
 		return fuse.ReadResultData(dest[:n]), 0
 	}
 
@@ -1031,7 +1035,7 @@ pumpSlotResolved:
 					h.lastLen = nCopy
 					h.lastTime = now
 					h.mu.Unlock()
-					ttffRead(h.path, srcRACacheHit, time.Since(copyStart), nCopy, off, stallRoleOf(h, probe)).stage(fuseCtx)
+					stageRead(fuseCtx, h.path, srcRACacheHit, time.Since(copyStart), nCopy, off, stallRoleOf(h, probe))
 					return fuse.ReadResultData(dest[:nCopy]), 0
 				}
 				if leaderDone {
@@ -1190,7 +1194,7 @@ pumpSlotResolved:
 
 	// Terminal once the bounded retries are spent. EAGAIN reads as "try again" to
 	// a scanner, which then blocks or loops on bytes that are never coming.
-	ttffReadFailed(h.path)
+	ttffReadFailed(fuseCtx, h.path)
 	return nil, syscall.EIO
 
 DATA_READY:
@@ -1200,7 +1204,7 @@ DATA_READY:
 	if n > 0 {
 		// The bytes are already in dest and the read-ahead window behind them is still
 		// filling; the RAM and SSD warmup writes happen in FetchAhead's callback.
-		ttffRead(h.path, srcFetchBlock, timing.HTTPFetchTime, n, off, stallRoleOf(h, probe)).stage(fuseCtx)
+		stageRead(fuseCtx, h.path, srcFetchBlock, timing.HTTPFetchTime, n, off, stallRoleOf(h, probe))
 		noteFetchStall(h.path, probe)
 
 		// Update sequential detection state
@@ -1325,6 +1329,10 @@ func (h *MkvHandle) releaseResources() syscall.Errno {
 		h.uncountOpen()
 		return 0
 	}
+
+	// An idle session can already have folded its play. Recheck after
+	// dropping this handle's count, including on the early returns below.
+	defer h.finishIdlePlay()
 
 	// A handle that counted itself open when it took a pump reference and has lost the pump
 	// since (a creator whose pump ended, an attached handle whose pump is gone) gives the

@@ -296,11 +296,14 @@ func TestCheckedReadPresentsSubtitlesAfterRepair(t *testing.T) {
 }
 
 func TestCheckedReadRejectsUnverifiedResults(t *testing.T) {
-	for _, tc := range []string{"short", "error", "missing final proof", "stale", "released", "force closed"} {
+	for _, tc := range []string{"short", "error", "new session", "cancelled", "invalid range", "missing final proof", "stale", "released", "force closed"} {
 		t.Run(tc, func(t *testing.T) {
 			engine := useEngineReadPath(t)
 			h := engineHandle("/test/rejected.mkv", 100*mb)
 			useCheckedRead(t, h, 0)
+			s := &TTFFSession{path: h.path, hash: h.hash, size: h.size}
+			sessions.Store(h.path, s)
+			defer sessions.Delete(h.path)
 			h.ram = raCache.OpenSource(h.path, h.hash, h.fileID, h.size)
 			defer h.ram.Release()
 			if !h.ram.Bind(h.hash, h.fileID, h.size) {
@@ -313,8 +316,16 @@ func TestCheckedReadRejectsUnverifiedResults(t *testing.T) {
 			}
 			engine.blockFn = func(_ int, _ int64, dst []byte) (int, error) {
 				switch tc {
+				case "cancelled":
+					return 0, context.Canceled
+				case "invalid range":
+					return 0, torr.ErrProbeFile
 				case "short":
 					return len(dst) - 1, nil
+				case "new session":
+					s.closed.Store(true)
+					sessions.Store(h.path, &TTFFSession{path: h.path, hash: h.hash, size: h.size})
+					return 0, io.ErrUnexpectedEOF
 				case "error":
 					return len(dst), io.ErrUnexpectedEOF
 				case "stale":
@@ -334,6 +345,16 @@ func TestCheckedReadRejectsUnverifiedResults(t *testing.T) {
 			}
 			if res, errno := h.Read(context.Background(), make([]byte, 4096), 0); res != nil || errno != syscall.EIO {
 				t.Fatalf("unsafe read: result present=%t errno=%v", res != nil, errno)
+			}
+			want := int64(0)
+			if tc == "error" || tc == "short" {
+				want = 1
+			}
+			if tc == "new session" && mustSession(t, h.path).play.failures.Load() != 0 {
+				t.Error("old checked failure credited a replacement session")
+			}
+			if got := s.play.failures.Load(); got != want || s.failedReads.Load() != 0 || s.readFailed.Load() {
+				t.Errorf("play failures = %d, want %d with unchanged session verdict", got, want)
 			}
 			if len(engine.blockCalls()) != 1 || len(engine.aheadCalls()) != 0 {
 				t.Fatal("failure bypassed strict path or started unchecked fallback")
@@ -421,5 +442,68 @@ func TestCheckedReadAbandonedWorker(t *testing.T) {
 		if len(checkedReadSlots) != 0 || len(masterDataSemaphore) != 0 {
 			t.Fatal("abandoned worker held admission after exit")
 		}
+	}
+}
+
+func TestCheckedReadTimeoutAfterPause(t *testing.T) {
+	for _, next := range []string{"active", "closed", "replacement", "unregistered"} {
+		t.Run(next, func(t *testing.T) {
+			engine := useEngineReadPath(t)
+			resetSessionState(t)
+			h := engineHandle("/test/checked-pause.mkv", 100*mb)
+			useCheckedRead(t, h, 0)
+			register := func() { ttffRegister(h.path, h.size, h.hash, h.fileID, false, false) }
+			var previous uint64
+			if next != "unregistered" {
+				register()
+				old := mustSession(t, h.path)
+				previous = old.id
+				old.closeSession()
+			}
+			var bound bool
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				defer close(release)
+				engine.blockFn = func(_ int, _ int64, _ []byte) (int, error) {
+					<-release
+					return 0, native.ErrLiveReadTimeout
+				}
+				if res, errno := h.Read(t.Context(), make([]byte, 4096), 0); res != nil || errno != syscall.ETIMEDOUT {
+					t.Fatalf("checked read returned %v, %v", res, errno)
+				}
+				if len(checkedReadSlots) != 1 {
+					t.Fatal("expected a pending worker")
+				}
+				// The first post-pause read owns a linked session before its
+				// worker can outlive it. A worker cannot create one at exit.
+				if v, ok := sessions.Load(h.path); ok {
+					cur := v.(*TTFFSession)
+					bound = cur.resumedFrom == previous
+					if next != "active" {
+						cur.closeSession()
+					}
+				}
+				if next == "replacement" || next == "unregistered" {
+					register()
+				}
+			})
+			if bound != (next != "unregistered") {
+				t.Errorf("session bound before dispatch = %v", bound)
+			}
+			if next == "closed" {
+				if _, ok := sessions.Load(h.path); ok {
+					t.Error("abandoned worker created another resume")
+				}
+				return
+			}
+			current := mustSession(t, h.path)
+			want := int64(0)
+			if next == "active" {
+				want = 1
+			}
+			if current.failedReads.Load() != want || current.play.failures.Load() != want {
+				t.Errorf("session failures=%d, play failures=%d, want %d", current.failedReads.Load(), current.play.failures.Load(), want)
+			}
+		})
 	}
 }

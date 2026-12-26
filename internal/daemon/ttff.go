@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"flodni/internal/gostorm/native"
 	"flodni/internal/warmup"
 	"fmt"
@@ -166,16 +167,9 @@ type TTFFSession struct {
 	// only once playback has consumed that much.
 	firstDeepReadAt atomic.Int64 // 0 = unset (CAS-once)
 	lastReadAt      atomic.Int64
-	watchPrevAt     atomic.Int64    // unixNano of the previous served read, 0 = none (creditWatchTime)
-	delivered       torrentDelivery // only bytes in successful FUSE replies
+	watchPrevAt     atomic.Int64 // unixNano of the previous served read, 0 = none (creditWatchTime)
 	bytesRead       atomic.Int64
 	reads           atomic.Int64 // served reads, for /api/sessions
-	// Bytes from inner reads per serving path, for /api/sessions and the
-	// [Session] line. A later repair or final deadline can discard them.
-	bytesFetchBlock atomic.Int64
-	bytesRACacheHit atomic.Int64
-	bytesWarmupHead atomic.Int64
-	bytesWarmupTail atomic.Int64
 	failedReads     atomic.Int64 // reads that gave up on the swarm, including live range deadlines
 	readRangeMu     sync.Mutex   // publish and snapshot lastOff and lastEnd together
 	lastOff         atomic.Int64 // start offset of previous read; -1 = none
@@ -195,19 +189,10 @@ type TTFFSession struct {
 	// This session's share of the per-play record (play_record.go): confirmed watch time
 	// (what creditWatchTime adds to confirmedPlaybackNS), and the stalls of countStall by
 	// origin and role with their summed duration.
-	watchNS       atomic.Int64
-	playReported  atomic.Bool // this session's numbers are in a play record (closed fold or stop snapshot), once
-	playStopped   atomic.Bool // a stop webhook ended the play while this session was open
-	stalledNS     atomic.Int64
-	stallByOrigin [numStallOrigins]atomic.Int64
-	stallByRole   [numStallRoles]atomic.Int64
-	// stallByVerdict and stallBySlots: the same stalls by what the engine's peers looked like.
-	stallByVerdict [numStallVerdicts]atomic.Int64
-	stallBySlots   [numStallSlots]atomic.Int64
-	// stallPeerSums and stallWillingIdle: the engine's peer counts summed over the stalls it
-	// could answer for, and the stalls with willing peers and no delivery.
-	stallPeerSums    [numStallKinds]atomic.Int64
-	stallWillingIdle atomic.Int64
+	replay atomic.Pointer[playReplay]
+	playCounters
+	playReported atomic.Bool // this session's numbers are in a play record (closed fold or stop snapshot), once
+	playStopped  atomic.Bool // a stop webhook ended the play while this session was open
 	// confirmed is sticky: a webhook confirmed the path while the session was open, or
 	// it was confirmed at register. The state at close would read false after a stop.
 	confirmed atomic.Bool
@@ -288,9 +273,10 @@ func (s *TTFFSession) stuckFor(now time.Time) time.Duration {
 }
 
 // noteReadInFlight marks a read of path as running and returns the call that ends it.
-func noteReadInFlight(path string) func() {
+func noteReadInFlight(path string, d *deliveryRequest) func() {
 	if val, ok := sessions.Load(path); ok {
 		s := val.(*TTFFSession)
+		d.owner = s
 		s.readBegin()
 		return s.readEnd
 	}
@@ -306,18 +292,18 @@ func noteReadInFlight(path string) func() {
 // cache served after that jump, and no more than seekStallWindow after the jump began.
 // The jumping read's own stall counts. Every other stall is a playback stall.
 func (s *TTFFSession) recordRead(src ttffSource, d time.Duration, n int, off int64) (cause int) {
-	return s.recordReadParts(src, d, n, off, nil)
+	return s.recordReadParts(src, d, n, off, nil, nil)
 }
 
 // A checked read can combine a verified SSD hit with fresh engine data.
 // Split only byte attribution. Progress, seeks and stalls belong to one read.
-func (s *TTFFSession) recordReadParts(src ttffSource, d time.Duration, n int, off int64, disk *warmup.CheckedOrigins) (cause int) {
+func (s *TTFFSession) recordReadParts(src ttffSource, d time.Duration, n int, off int64, disk *warmup.CheckedOrigins, replay *playReplay) (cause int) {
 	if s.closed.Load() {
 		return stallCausePlayback
 	}
 	nowN := ttffNow().UnixNano()
 	s.lastReadAt.Store(nowN)
-	s.creditWatchTime(nowN)
+	s.creditWatchTime(nowN, replay)
 	s.reads.Add(1)
 	if s.firstDeepReadAt.Load() == 0 {
 		s.blockedNS.Add(max(d.Nanoseconds(), 0))
@@ -326,25 +312,13 @@ func (s *TTFFSession) recordReadParts(src ttffSource, d time.Duration, n int, of
 	if n > 0 {
 		s.firstDataAt.CompareAndSwap(0, nowN)
 		s.bytesRead.Add(int64(n))
-		primary := int64(n)
-		if disk != nil {
-			primary -= int64(disk.Head + disk.Tail)
-			if disk.Head > 0 {
-				s.bytesWarmupHead.Add(int64(disk.Head))
+		s.countRawBytes(src, n, disk)
+		if replay != nil {
+			replay.countRawBytes(src, n, disk)
+			replay.firstDataAt.CompareAndSwap(0, nowN)
+			if s.deepRead(off) {
+				replay.deep.Store(true)
 			}
-			if disk.Tail > 0 {
-				s.bytesWarmupTail.Add(int64(disk.Tail))
-			}
-		}
-		switch src {
-		case srcWarmupHead:
-			s.bytesWarmupHead.Add(primary)
-		case srcWarmupTail:
-			s.bytesWarmupTail.Add(primary)
-		case srcRACacheHit:
-			s.bytesRACacheHit.Add(primary)
-		case srcFetchBlock:
-			s.bytesFetchBlock.Add(primary)
 		}
 		s.countUnconfirmed(src, n, off)
 		// The source alone is not enough: the fetch path also hands back whatever is
@@ -355,10 +329,15 @@ func (s *TTFFSession) recordReadParts(src ttffSource, d time.Duration, n int, of
 		// pays for it once.
 		// Checked repairs may be entirely resident. Never block their
 		// completion on engine stats or infer network activity from them.
-		if disk == nil && src == srcFetchBlock && !s.servedByNet.Load() && sessionActivePeers(s.hash) > 0 {
+		p := &s.play
+		if replay != nil {
+			p = &replay.play
+		}
+		if disk == nil && src == srcFetchBlock && p.firstSwarm.Load() == 0 && sessionActivePeers(s.hash) > 0 {
+			earliestRead(&p.firstSwarm, nowN)
 			s.servedByNet.Store(true)
 		}
-		if off >= ttffDeepReadOff || (s.size > 0 && off >= warmup.TailStart(s.size)) {
+		if s.deepRead(off) {
 			s.tailOrDeep.Store(true)
 			if s.firstDeepReadAt.CompareAndSwap(0, nowN) {
 				s.deepConfirmed.Store(hashConfirmed(s.hash))
@@ -487,13 +466,8 @@ func (s *TTFFSession) reportSwarmVerdict() bool {
 // playbacks only). Idempotent via closeOnce. Removes itself from the registry.
 func (s *TTFFSession) closeSession() {
 	s.closeOnce.Do(func() {
-		s.closed.Store(true)
+		finished := s.closePlaySession()
 		s.expirePlayer(time.Now())
-		if sessions.CompareAndDelete(s.path, s) {
-			lastClosed.Store(s.path, closedInfo{id: s.id, size: s.size, hash: s.hash,
-				fileIndex: s.fileIndex, headReady: s.warmupHeadReady.Load(), tailReady: s.warmupTailReady.Load(),
-				playEnded: s.playStopped.Load()})
-		}
 		s.resolveReaderBudget()
 		dead := s.reportSwarmVerdict()
 		// Before the ttffIsReal filter: probes and unserved sessions get a line too.
@@ -502,7 +476,9 @@ func (s *TTFFSession) closeSession() {
 		closedSessions.add(rec)
 		logSessionRecord(rec)
 		real := ttffIsReal(s.tailOrDeep.Load(), s.bytesRead.Load())
-		s.playClosed(real)
+		if finished != nil {
+			finished.emit()
+		}
 		if !real {
 			ttffStats.sessionsFiltered.Add(1)
 			return
@@ -645,16 +621,15 @@ func ttffRegister(path string, size int64, hash string, fileIndex int, headReady
 	}
 }
 
-// ttffRead records one inner read in the source histogram and any matching
-// session. A stall counts against the serving handle's role. The caller stages
-// the returned part until the final FUSE result is known.
-func ttffRead(path string, src ttffSource, d time.Duration, n int, off int64, role int) deliveryPart {
-	return ttffReadParts(path, src, d, n, off, role, nil)
+// stageRead records one inner read and stages its bytes until the final
+// FUSE result is known. A stall counts against the serving handle's role.
+func stageRead(ctx context.Context, path string, src ttffSource, d time.Duration, n int, off int64, role int) {
+	ttffReadParts(ctx, path, src, d, n, off, role, nil).stage(ctx)
 }
 
 // A non-nil disk marks a checked read and counts any window bytes
 // outside the primary origin, which determines the latency histogram.
-func ttffReadParts(path string, src ttffSource, d time.Duration, n int, off int64, role int, disk *warmup.CheckedOrigins) deliveryPart {
+func ttffReadParts(ctx context.Context, path string, src ttffSource, d time.Duration, n int, off int64, role int, disk *warmup.CheckedOrigins) deliveryPart {
 	primary := n
 	if disk != nil {
 		primary -= disk.Head + disk.Tail
@@ -679,9 +654,17 @@ func ttffReadParts(path string, src ttffSource, d time.Duration, n int, off int6
 		ttffStats.fetchBlock.Add(d)
 	}
 	cause := stallCausePlayback
+	// A live read can outlast the idle close. Resume it on this handle.
 	s := sessionForRead(path)
+	var replay *playReplay
 	if s != nil {
-		cause = s.recordReadParts(src, d, n, off, disk)
+		if replay = s.replay.Load(); replay != nil {
+			req, _ := ctx.Value(deliveryKey{}).(*deliveryRequest)
+			if !replay.includes(req) {
+				replay = nil
+			}
+		}
+		cause = s.recordReadParts(src, d, n, off, disk, replay)
 	}
 	if d > ttffStallDuration {
 		if disk != nil {
@@ -689,20 +672,21 @@ func ttffReadParts(path string, src ttffSource, d time.Duration, n int, off int6
 			// range avoids synchronous refetch and peer snapshots.
 			n = 0
 		}
-		countStall(path, cause, role, off, n, d)
+		countStall(path, cause, role, off, n, d, s, replay)
 	}
 	return deliveryPart{session: s, src: src, n: primary}
 }
 
 // ttffReadFailed classifies an exhausted read. A FUSE deadline that interrupts
 // a live zero-byte read records the timeout reason directly instead.
-func ttffReadFailed(path string) {
+func ttffReadFailed(ctx context.Context, path string) {
 	if s := sessionForRead(path); s != nil {
-		s.recordReadFailure(classifyFailure(s.hash))
+		s.recordReadFailure(ctx, classifyFailure(s.hash))
 	}
 }
 
-func (s *TTFFSession) recordReadFailure(reason string) {
+func (s *TTFFSession) recordReadFailure(ctx context.Context, reason string) {
+	s.notePlayFailure(ctx)
 	s.failedReads.Add(1)
 	// Publish the reason first so a concurrent close cannot see a failure with
 	// no reason attached.
@@ -729,6 +713,19 @@ var (
 	lastClosed sync.Map // path -> closedInfo
 	resumeMu   sync.Mutex
 )
+
+// Keep timeout evidence with the original session. A cold open or a
+// paused handle can lack one at entry. Resolve that case synchronously,
+// never from a worker that may outlive the FUSE request.
+func sessionForRequest(ctx context.Context, path string) *TTFFSession {
+	if d, _ := ctx.Value(deliveryKey{}).(*deliveryRequest); d != nil && d.owner != nil {
+		if d.owner.closed.Load() {
+			return nil
+		}
+		return d.owner
+	}
+	return sessionForRead(path)
+}
 
 // sessionForRead returns the session a read on path belongs to. A session closes
 // after 60s idle (30s past ttffMaxLife) or when a probe releases, while a handle may

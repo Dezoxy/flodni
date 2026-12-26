@@ -5,26 +5,29 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"flodni/internal/warmup"
 )
 
-// Per-play record: one [Play] line when a confirmed playback ends, so "did the viewer
-// wait, and why" needs no log analysis. It reads what the sessions already hold; it
-// changes no read, pump, cache or decision.
+// A play joins confirmed sessions on a path across pauses. Every confirmed
+// session contributes to the outcome. Only sessions passing ttffIsReal enter
+// the existing [Play] line, stall counters and first-byte histogram.
 //
-// A play is the chain of confirmed sessions of one path (a pause or a long gap closes a
-// session and the next read opens one linked by resumed_from). Each closed confirmed
-// session that was real playback (ttffIsReal) is folded into the path's playAcc as it
-// closes. The play ends at the stop webhook (stopPlay, which adds a read-only snapshot
-// of the still-open session), at the session close that leaves the path with no open
-// handle (playClosed, the idle close that already existed), or at shutdown. No session's
-// lifecycle changes. Nothing here runs on the read path.
+// A stop snapshots the open session. Closing the session folds it before
+// removing it from the registry, so a concurrent stop cannot miss it. The
+// natural end is a close without an open handle. Shutdown flushes the rest.
 
 // playAcc is the sum of a play's sessions so far.
 type playAcc struct {
+	summary    playSummary
 	hash, path string
 	sessions   int
 	resumed    bool  // a merged session continued an earlier one of the same play
 	startMS    int64 // first session's open to first byte; -1 when it never got one
+	playTotals
+}
+
+type playTotals struct {
 	watchNS    int64
 	stalledNS  int64
 	byOrigin   [numStallOrigins]int64
@@ -54,32 +57,136 @@ var plays struct {
 	m  map[string]*playAcc
 }
 
-// playStats are the series of flodni_plays_total and flodni_play_start_seconds.
 var playStats struct {
-	byStalled [2]atomic.Int64 // index 1: the play had at least one stall
-	start     TTFFHistogram
+	outcomes                                 [len(playOutcomeNames)]atomic.Int64
+	failedReads, deepFailures, cacheFailures atomic.Int64
+	firstSwarm                               TTFFHistogram
+	byStalled                                [2]atomic.Int64 // index 1: the play had at least one stall
+	start                                    TTFFHistogram
 }
 
-// playMerge folds a session's numbers into its path's play. It only reads the
-// session's atomics, so it serves a closed session and a snapshot of an open one.
-func (s *TTFFSession) playMerge() {
+// The session accumulates every read. A replay accumulates only requests
+// started in its interval, including raw bytes later discarded on error.
+type playCounters struct {
+	play      playReads
+	delivered torrentDelivery // only bytes in successful FUSE replies
+	// Bytes from inner reads per serving path, for /api/sessions and the
+	// [Session] line. A later repair or final deadline can discard them.
+	bytesFetchBlock atomic.Int64
+	bytesRACacheHit atomic.Int64
+	bytesWarmupHead atomic.Int64
+	bytesWarmupTail atomic.Int64
+	watchNS         atomic.Int64
+	stalledNS       atomic.Int64
+	stallByOrigin   [numStallOrigins]atomic.Int64
+	stallByRole     [numStallRoles]atomic.Int64
+	// stallByVerdict and stallBySlots: the same stalls by what the engine's peers looked like.
+	stallByVerdict [numStallVerdicts]atomic.Int64
+	stallBySlots   [numStallSlots]atomic.Int64
+	// stallPeerSums and stallWillingIdle: the engine's peer counts summed over the stalls it
+	// could answer for, and the stalls with willing peers and no delivery.
+	stallPeerSums    [numStallKinds]atomic.Int64
+	stallWillingIdle atomic.Int64
+}
+
+func (s *playCounters) countRawBytes(src ttffSource, n int, disk *warmup.CheckedOrigins) {
+	primary := int64(n)
+	if disk != nil {
+		primary -= int64(disk.Head + disk.Tail)
+		if disk.Head > 0 {
+			s.bytesWarmupHead.Add(int64(disk.Head))
+		}
+		if disk.Tail > 0 {
+			s.bytesWarmupTail.Add(int64(disk.Tail))
+		}
+	}
+	switch src {
+	case srcWarmupHead:
+		s.bytesWarmupHead.Add(primary)
+	case srcWarmupTail:
+		s.bytesWarmupTail.Add(primary)
+	case srcRACacheHit:
+		s.bytesRACacheHit.Add(primary)
+	case srcFetchBlock:
+		s.bytesFetchBlock.Add(primary)
+	}
+}
+
+// A confirmed replay can reuse an open session. Keep session, budget and
+// verdict counters cumulative, but start a new interval for the play only.
+type playReplay struct {
+	playCounters
+	openedAt    int64
+	firstDataAt atomic.Int64
+	deep        atomic.Bool
+}
+
+// A subtitle projection or timeout worker can finish after a new play starts.
+func (r *playReplay) includes(d *deliveryRequest) bool {
+	return d == nil || d.startedAt >= r.openedAt
+}
+
+// Caller holds PlaybackState.mu. Publish the session confirmation before
+// the healthy state can be observed, including while a handoff is pending.
+func confirmPlay(path string, started bool) {
 	plays.mu.Lock()
 	defer plays.mu.Unlock()
+	v, ok := sessions.Load(path)
+	if !ok {
+		return
+	}
+	s := v.(*TTFFSession)
+	s.confirmed.Store(true)
+	if !started || !s.playStopped.Load() {
+		return
+	}
+	s.replay.Store(&playReplay{openedAt: ttffNow().UnixNano()})
+	s.playReported.Store(false)
+	s.playStopped.Store(false)
+}
+
+// Caller holds plays.mu through the fold and any removal from the table.
+func (s *TTFFSession) playMergeLocked() {
+	if !s.confirmed.Load() || !s.playReported.CompareAndSwap(false, true) {
+		return
+	}
 	if plays.m == nil {
 		plays.m = make(map[string]*playAcc)
 	}
 	a := plays.m[s.path]
 	if a == nil {
 		a = &playAcc{hash: s.hash, path: s.path, startMS: -1}
-		if fd, opened := s.firstDataAt.Load(), s.openedAt.Load(); fd > 0 {
-			a.startMS = max(time.Duration(fd-opened).Milliseconds(), 0)
-		}
 		plays.m[s.path] = a
 	}
+	a.summary.merge(s)
+	fd, opened := s.firstDataAt.Load(), s.openedAt.Load()
+	deep, n := s.tailOrDeep.Load(), s.bytesRead.Load()
+	counters := &s.playCounters
+	replay := s.replay.Load()
+	if replay != nil {
+		fd, opened = replay.firstDataAt.Load(), replay.openedAt
+		counters = &replay.playCounters
+		deep = replay.deep.Load()
+		n = counters.bytesFetchBlock.Load() + counters.bytesRACacheHit.Load() +
+			counters.bytesWarmupHead.Load() + counters.bytesWarmupTail.Load()
+	}
+	if !ttffIsReal(deep, n) {
+		return
+	}
+	if a.sessions == 0 {
+		a.hash = s.hash
+		if fd > 0 {
+			a.startMS = max(time.Duration(fd-opened).Milliseconds(), 0)
+		}
+	}
 	a.sessions++
-	if s.resumedFrom != 0 && !s.afterPlayEnd {
+	if replay == nil && s.resumedFrom != 0 && !s.afterPlayEnd {
 		a.resumed = true
 	}
+	a.addSession(counters)
+}
+
+func (a *playTotals) addSession(s *playCounters) {
 	a.watchNS += s.watchNS.Load()
 	a.stalledNS += s.stalledNS.Load()
 	for i := range a.byOrigin {
@@ -104,25 +211,49 @@ func (s *TTFFSession) playMerge() {
 	a.bytesTail += s.bytesWarmupTail.Load()
 }
 
-// playClosed is closeSession's hook. A confirmed session that was real playback is
-// folded into its play, once (a stop webhook may have taken it already). The play ends
-// here when the path then has no open handle: the natural end, the idle close after the
-// player let go. With a handle open (a pause) the play goes on. It changes nothing about
-// the session.
-func (s *TTFFSession) playClosed(real bool) {
-	if !s.confirmed.Load() {
+// Detach and fold together, before potentially slow verdict or logging work.
+// Nothing below consults the engine or takes resumeMu under the play lock.
+func (s *TTFFSession) closePlaySession() *playAcc {
+	plays.mu.Lock()
+	defer plays.mu.Unlock()
+	s.closed.Store(true)
+	s.playMergeLocked()
+	var finished *playAcc
+	if s.confirmed.Load() && !globalOpenTracker.IsPathOpen(s.path) {
+		finished = takePlayLocked(s.path)
+	}
+	if sessions.CompareAndDelete(s.path, s) {
+		lastClosed.Store(s.path, closedInfo{id: s.id, size: s.size, hash: s.hash,
+			fileIndex: s.fileIndex, headReady: s.warmupHeadReady.Load(), tailReady: s.warmupTailReady.Load(),
+			playEnded: s.playStopped.Load() || finished != nil})
+	}
+	return finished
+}
+
+// A release during an open session can be a seek. Only an already closed
+// session with no remaining handles can finish here.
+func (h *MkvHandle) finishIdlePlay() {
+	if h.ram.Stale() {
 		return
 	}
-	if real && s.playReported.CompareAndSwap(false, true) {
-		s.playMerge()
+	h.mu.Lock()
+	hash := h.hash
+	h.mu.Unlock()
+	plays.mu.Lock()
+	a := plays.m[h.path]
+	_, active := sessions.Load(h.path)
+	if a == nil || a.hash != hash || active || globalOpenTracker.IsPathOpen(h.path) {
+		plays.mu.Unlock()
+		return
 	}
-	if !globalOpenTracker.IsPathOpen(s.path) {
-		endPlay(s.path)
-	}
+	delete(plays.m, h.path)
+	plays.mu.Unlock()
+	markPlayEnded(h.path)
+	a.emit()
 }
 
 // noteStall adds one stall to the session's own tallies (countStall calls it).
-func (s *TTFFSession) noteStall(origin, role int, ev stallPeerEvidence, d time.Duration) {
+func (s *playCounters) noteStall(origin, role int, ev stallPeerEvidence, d time.Duration) {
 	s.stallByOrigin[origin].Add(1)
 	s.stallByRole[role].Add(1)
 	s.stallByVerdict[ev.verdict].Add(1)
@@ -138,37 +269,36 @@ func (s *TTFFSession) noteStall(origin, role int, ev stallPeerEvidence, d time.D
 	s.stalledNS.Add(max(d.Nanoseconds(), 0))
 }
 
-// stopPlay ends the play on path at the stop webhook. The folded closed sessions are
-// already in the play; the open confirmed session, if it was real playback, is added
-// from a read-only snapshot of its counters and marked reported, so its later natural
-// close adds nothing and starts no second play. The session itself is not touched.
-func stopPlay(path string) {
+// A stop and its snapshot are one transition, using the same lock order
+// as confirmation. A later replay can start while this stop is logging.
+func (ps *PlaybackState) stopWebhook(path string) time.Time {
+	ps.mu.Lock()
+	plays.mu.Lock()
+	ps.IsStopped = true
+	ps.setHealthyLocked(false)
+	ps.redialAfter, ps.redialGeneration = ps.ConfirmedAt, 0
+	stoppedAt := ps.ConfirmedAt
 	if v, ok := sessions.Load(path); ok {
 		s := v.(*TTFFSession)
-		if s.confirmed.Load() && s.playReported.CompareAndSwap(false, true) {
+		if s.confirmed.Load() {
 			s.playStopped.Store(true)
-			if ttffIsReal(s.tailOrDeep.Load(), s.bytesRead.Load()) {
-				s.playMerge()
-			}
+			s.playMergeLocked()
 		}
 	}
-	endPlay(path)
+	a := takePlayLocked(path)
+	plays.mu.Unlock()
+	ps.mu.Unlock()
+	if a != nil {
+		markPlayEnded(path)
+		a.emit()
+	}
+	return stoppedAt
 }
 
-// endPlay takes the path's play out of the table and logs it. Taking it out under the
-// table's lock is what makes the line exactly once, whichever of the stop webhook, the
-// natural close and the shutdown flush gets there first. A path with no play in
-// progress logs nothing.
-func endPlay(path string) {
-	plays.mu.Lock()
+func takePlayLocked(path string) *playAcc {
 	a := plays.m[path]
 	delete(plays.m, path)
-	plays.mu.Unlock()
-	if a == nil {
-		return
-	}
-	markPlayEnded(path)
-	a.emit()
+	return a
 }
 
 // markPlayEnded flags the path's last closed session as the end of a play, if a read
@@ -186,18 +316,21 @@ func markPlayEnded(path string) {
 // finishAllPlays ends every play in progress at shutdown, after the sessions are closed.
 func finishAllPlays() {
 	plays.mu.Lock()
-	paths := make([]string, 0, len(plays.m))
-	for p := range plays.m {
-		paths = append(paths, p)
-	}
+	pending := plays.m
+	plays.m = nil
 	plays.mu.Unlock()
-	for _, p := range paths {
-		endPlay(p)
+	for path, a := range pending {
+		markPlayEnded(path)
+		a.emit()
 	}
 }
 
 // emit counts the play and writes its [Play] line.
 func (a *playAcc) emit() {
+	a.summary.count()
+	if a.sessions == 0 {
+		return
+	}
 	stalls := a.stalls()
 	playStats.byStalled[confirmedIdx(stalls > 0)].Add(1)
 	if a.startMS >= 0 {

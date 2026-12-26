@@ -222,7 +222,7 @@ func TestSessionLogFailureReason(t *testing.T) {
 	readabilityEnv(t, 3, true)
 	buf := captureSessionLog(t)
 	s := newTestSession(time.Minute)
-	ttffReadFailed(s.path)
+	ttffReadFailed(t.Context(), s.path)
 	s.recordRead(srcFetchBlock, time.Millisecond, 1<<20, 0)
 	s.closeSession()
 	lines := linesWith(buf, sessionLogPrefix)

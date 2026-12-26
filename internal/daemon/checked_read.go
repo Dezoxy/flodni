@@ -6,6 +6,7 @@ import (
 	"syscall"
 	"time"
 
+	"flodni/internal/gostorm/native"
 	"flodni/internal/gostorm/torr"
 	"flodni/internal/warmup"
 )
@@ -96,7 +97,7 @@ func (h *MkvHandle) readChecked(ctx context.Context, dst []byte, off int64, prob
 			src, disk.Tail = srcWarmupTail, 0
 		}
 	}
-	part := ttffReadParts(h.path, src, time.Since(timing.StartTime), n, off, stallRoleOf(h, probe), &disk)
+	part := ttffReadParts(ctx, h.path, src, time.Since(timing.StartTime), n, off, stallRoleOf(h, probe), &disk)
 	part.stage(ctx)
 	deliveryPart{session: part.session, src: srcWarmupHead, n: disk.Head}.stage(ctx)
 	deliveryPart{session: part.session, src: srcWarmupTail, n: disk.Tail}.stage(ctx)
@@ -123,10 +124,13 @@ func (h *MkvHandle) repairChecked(ctx context.Context, source subtitleFileKey, o
 		data  []byte
 		errno syscall.Errno
 	}
+	// Resume a paused handle here. Even a nil owner is final for this
+	// worker, which may outlive both its request and a fresh Open.
+	owner := sessionForRequest(ctx, h.path)
 	done := make(chan result, 1)
 	go func() {
 		buf := make([]byte, n)
-		errno := h.fetchChecked(ctx, source, off, buf, streaming, probe)
+		errno := h.fetchChecked(ctx, source, off, buf, streaming, probe, owner)
 		<-checkedReadSlots
 		done <- result{buf, errno}
 	}()
@@ -148,7 +152,7 @@ func (h *MkvHandle) repairChecked(ctx context.Context, source subtitleFileKey, o
 	}
 }
 
-func (h *MkvHandle) fetchChecked(ctx context.Context, source subtitleFileKey, off int64, dst []byte, streaming, probe bool) syscall.Errno {
+func (h *MkvHandle) fetchChecked(ctx context.Context, source subtitleFileKey, off int64, dst []byte, streaming, probe bool, owner *TTFFSession) syscall.Errno {
 	if ctx.Err() != nil || !h.checkedCurrent(source) {
 		return syscall.EIO
 	}
@@ -196,14 +200,26 @@ func (h *MkvHandle) fetchChecked(ctx context.Context, source subtitleFileKey, of
 	n, err := fetchDemand(torr.WithVerifiedDemand(ctx), demandDirect, 0, source, off, dst)
 	wait.end()
 	if ctx.Err() != nil {
-		if h.checkedCurrent(source) {
-			h.noteLiveReadTimeout(ctx, n, err)
+		if owner != nil && !owner.closed.Load() && h.checkedCurrent(source) && liveReadTimedOut(ctx, n, err) {
+			owner.recordReadFailure(ctx, failReasonTimeout)
 		}
 		return syscall.EINTR
 	}
+	// Count an exhausted demand once for the play. A stale target, caller
+	// cancellation, setup timeout or missing local proof says nothing about
+	// delivery. This does not change the session's swarm verdict.
+	if err != nil || n != len(dst) {
+		if h.checkedCurrent(source) && !errors.Is(err, context.Canceled) && !errors.Is(err, torr.ErrProbeFile) &&
+			(!errors.Is(err, context.DeadlineExceeded) || errors.Is(err, native.ErrLiveReadTimeout)) {
+			if owner != nil && !owner.closed.Load() {
+				owner.notePlayFailure(ctx)
+			}
+		}
+		return syscall.EIO
+	}
 	// Demand may have filled the file while its pieces were being retired.
 	// Only a final exact copy under the verified piece locks can be sealed.
-	if err != nil || n != len(dst) || !h.checkedCurrent(source) ||
+	if !h.checkedCurrent(source) ||
 		!checkedResident(source.hash, source.fileID, source.size, off, dst) {
 		return syscall.EIO
 	}
