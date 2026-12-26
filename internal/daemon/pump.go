@@ -294,26 +294,9 @@ func (h *MkvHandle) startPumpWithResume(finalHash string, fileIdx int, useDB boo
 		// scratch while the player was served entirely by FetchBlock until something else caught
 		// up. >2MB matches the existing real-playback-vs-scanner threshold (main.go IsInferredPlayback).
 		if atomic.LoadInt64(&h.lastOff) < 0 {
-			seeded := false
-			if val, ok := app.playbackRegistry.Load(h.path); ok {
-				if pbs, ok := val.(*PlaybackState); ok {
-					pbs.mu.RLock()
-					lastSeekOff := pbs.LastSeekOff
-					pbs.mu.RUnlock()
-					seeded = h.seedResume(finalHash, pbs, lastSeekOff, useDB)
-				}
-			}
-			// V751: registry miss or fresh entry (a clean stop before boot leaves
-			// IsStopped=true, which restorePlaybackStates filters out) → fall back to the
-			// DB so a mid-file resume still anchors the pump at the real position instead
-			// of starting from 0 while the player is served entirely by FetchBlock.
-			if !seeded && useDB && stateDB != nil {
-				if rec, err := stateDB.LoadPlaybackStateByPath(h.path); err == nil && rec != nil && rec.Hash == finalHash && rec.LastSeekOff > 0 {
-					if h.seedResume(finalHash, nil, rec.LastSeekOff, true) {
-						logger.Info(fmt.Sprintf("[ResumeAnchor] Seeded pump start from DB: %.1fMB", float64(rec.LastSeekOff)/(1<<20)))
-					}
-				}
-			}
+			val, _ := app.playbackRegistry.Load(h.path)
+			ps, _ := val.(*PlaybackState)
+			h.seedPumpResume(finalHash, ps, useDB)
 		}
 
 		// Start background pump — resume from last cached position
@@ -1493,19 +1476,58 @@ func shouldFireStarvationRevival(confirmed bool, leadBytes int64, pumpRate, play
 	return pumpRate < playerRate*0.75
 }
 
-// seedResumeAnchor applies the tail-probe guard to a persisted resume position and,
-// when valid, anchors the pump start there. ps is optional (nil on the DB fallback
-// path). Returns true when the pump start was anchored. Zeroing a poisoned tail-probe
-// value is a targeted UPDATE - it must never clobber the previous session's flags.
-func (h *MkvHandle) seedResumeAnchor(ps *PlaybackState, lastSeekOff int64) bool {
-	return h.seedResume(h.hash, ps, lastSeekOff, true)
+func (h *MkvHandle) seedPumpResume(hash string, ps *PlaybackState, useDB bool) {
+	var observed int64
+	if ps != nil {
+		ps.mu.RLock()
+		observed = ps.LastSeekOff
+		ps.mu.RUnlock()
+	}
+	if observed > resumeHeaderLimit {
+		seeded, stale := h.seedResume(hash, ps, observed, observed, useDB)
+		if seeded || stale {
+			return
+		}
+		observed = 0 // a tail probe was cleared, but SQLite may still hold a valid position
+	}
+	// A clean stop leaves the saved position only in SQLite. Keep the
+	// same owner through the lookup, including a genuinely absent entry.
+	if !useDB || stateDB == nil || !h.resumeOwnerCurrent(hash, ps) {
+		return
+	}
+	if rec, err := stateDB.LoadPlaybackStateByPath(h.path); err == nil && rec != nil && rec.Hash == hash && rec.LastSeekOff > 0 {
+		if seeded, _ := h.seedResume(hash, ps, observed, rec.LastSeekOff, true); seeded {
+			logger.Info(fmt.Sprintf("[ResumeAnchor] Seeded pump start from DB: %.1fMB", float64(rec.LastSeekOff)/(1<<20)))
+		}
+	}
 }
 
-func (h *MkvHandle) seedResume(hash string, ps *PlaybackState, lastSeekOff int64, useDB bool) bool {
+// A torrent hash alone cannot distinguish files within the same pack.
+func (h *MkvHandle) resumeOwnerCurrent(hash string, ps *PlaybackState) bool {
+	raw, _ := app.playbackRegistry.Load(h.path)
+	current, _ := raw.(*PlaybackState)
+	return current == ps && (ps == nil || ps.Hash == hash && !ps.removed.Load()) && !h.ram.Stale()
+}
+
+func (h *MkvHandle) seedResumeAnchor(ps *PlaybackState, lastSeekOff int64) bool {
+	seeded, _ := h.seedResume(h.hash, ps, lastSeekOff, lastSeekOff, true)
+	return seeded
+}
+
+// observed pins the in-memory position even when lastSeekOff came
+// from SQLite. A stale snapshot must never trigger another lookup.
+func (h *MkvHandle) seedResume(hash string, ps *PlaybackState, observed, lastSeekOff int64, useDB bool) (seeded, stale bool) {
 	if lastSeekOff <= resumeHeaderLimit {
-		return false
+		return false, false
 	}
 	anchor, zeroed := resumeAnchorFromPersisted(lastSeekOff, h.size)
+	if anchor > 0 {
+		if !h.publishResumeSeed(hash, ps, observed, anchor) {
+			return false, true
+		}
+		logger.Info(fmt.Sprintf("[ResumeAnchor] Seeding pump start from persisted resume position: %.1fMB", float64(anchor)/(1<<20)))
+		return true, false
+	}
 	repairDB := zeroed && useDB && stateDB != nil && hash != ""
 	if repairDB {
 		// Match the save order. Recheck the position only after any
@@ -1515,32 +1537,17 @@ func (h *MkvHandle) seedResume(hash string, ps *PlaybackState, lastSeekOff int64
 		defer mu.Unlock()
 	}
 	if ps != nil {
-		// A seek or replacement may have won since the position was read.
 		ps.mu.Lock()
-		current, _ := app.playbackRegistry.Load(h.path)
-		if current != ps || ps.Hash != hash || ps.LastSeekOff != lastSeekOff {
-			ps.mu.Unlock()
-			return false
-		}
-		if zeroed {
+	}
+	stale = !h.resumeOwnerCurrent(hash, ps) || ps != nil && ps.LastSeekOff != observed
+	if ps != nil {
+		if !stale && zeroed && observed == lastSeekOff {
 			ps.LastSeekOff = 0
 		}
 		ps.mu.Unlock()
 	}
-	if anchor > 0 {
-		// A live read can win while the registry or database is queried.
-		// Publish the seed and arm its correction together with respect to Read.
-		h.mu.Lock()
-		if !atomic.CompareAndSwapInt64(&h.lastOff, -1, anchor) {
-			h.mu.Unlock()
-			return false
-		}
-		if h.pumpState != nil {
-			h.pumpState.resumeTarget.Store(-anchor)
-		}
-		h.mu.Unlock()
-		logger.Info(fmt.Sprintf("[ResumeAnchor] Seeding pump start from persisted resume position: %.1fMB", float64(anchor)/(1<<20)))
-		return true
+	if stale {
+		return false, true
 	}
 	if repairDB {
 		if cleared, err := stateDB.ClearPlaybackSeekOff(h.path, hash, lastSeekOff); err != nil {
@@ -1549,7 +1556,29 @@ func (h *MkvHandle) seedResume(hash string, ps *PlaybackState, lastSeekOff int64
 			logger.Info(fmt.Sprintf("[ResumeAnchor] Zeroed poisoned last_seek_off (%.1fMB in tail zone) for %s", float64(lastSeekOff)/(1<<20), filepath.Base(h.path)), "file", filepath.Base(h.path))
 		}
 	}
-	return false
+	return false, false
+}
+
+// Publish the seed and arm its correction together with respect to Read.
+func (h *MkvHandle) publishResumeSeed(hash string, ps *PlaybackState, observed, anchor int64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if ps != nil {
+		// Another primary can advance the shared position without
+		// touching this handle. Match Read's handle -> playback order.
+		ps.mu.RLock()
+		defer ps.mu.RUnlock()
+		if ps.LastSeekOff != observed {
+			return false
+		}
+	}
+	if !h.resumeOwnerCurrent(hash, ps) || !atomic.CompareAndSwapInt64(&h.lastOff, -1, anchor) {
+		return false
+	}
+	if h.pumpState != nil {
+		h.pumpState.resumeTarget.Store(-anchor)
+	}
+	return true
 }
 
 // forceTorrentWarmupActive marks hash/fileID as warmup-active unconditionally. Used at Open() for

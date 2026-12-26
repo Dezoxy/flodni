@@ -75,6 +75,7 @@ func TestResumeClearMatchesObservedPosition(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "database only":
+				app.playbackRegistry.Delete(h.path)
 				ps = nil
 			}
 			if h.seedResumeAnchor(ps, observed) {
@@ -301,5 +302,133 @@ func TestPlaybackExpiryKeepsLiveTorrentPriority(t *testing.T) {
 				t.Fatalf("torrent priority = %t, want %t", got, tc.keep)
 			}
 		})
+	}
+}
+
+func TestResumeFallbackFencesSameHashReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name, change     string
+		ram, saved, want int64
+	}{
+		{"rejected RAM owner", "before", 3 * gb, 6 * gb, -1},
+		{"retired source sees replacement RAM", "before", 0, 6 * gb, -1},
+		{"retired source cannot seed", "before", 0, 2 * gb, -1},
+		{"replacement during lookup", "during", 0, 6 * gb, -1},
+		{"missing entry during lookup", "during", -1, 2 * gb, -1},
+		{"replacement without source change", "owner", 0, 2 * gb, -1},
+		{"new seek during lookup", "seek", 0, 6 * gb, -1},
+		{"retired before database repair", "after", -1, 6 * gb, -1},
+		{"current stopped position", "", 0, 2 * gb, 2 * gb},
+		{"no entry after restart", "", -1, 2 * gb, 2 * gb},
+		{"current poisoned RAM and valid database", "", 5 * gb, 2 * gb, 2 * gb},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			playbackCleanupStore(t)
+			useFreshReadPath(t)
+			h := newTestHandle("/test/season.mkv")
+			h.hash, h.fileID, h.size = kaHashA, 1, 4*gb
+			h.ram = raCache.OpenSource(h.path, h.hash, h.fileID, h.size)
+			t.Cleanup(h.ram.Release)
+			if !h.ram.Bind(h.hash, h.fileID, h.size) {
+				t.Fatal("original source not bound")
+			}
+			next := &PlaybackState{Path: h.path, Hash: h.hash, LastSeekOff: tc.saved, IsStopped: true}
+			savePlaybackStateToDB(next)
+			var old *PlaybackState
+			if tc.ram >= 0 {
+				old = &PlaybackState{Path: h.path, Hash: h.hash, LastSeekOff: tc.ram}
+				app.playbackRegistry.Store(h.path, old)
+			}
+			rebind := func() {
+				source := raCache.OpenSource(h.path, h.hash, 2, 8*gb)
+				t.Cleanup(source.Release)
+				if !source.Bind(h.hash, 2, 8*gb) || !h.ram.Stale() {
+					t.Fatal("old source still current")
+				}
+			}
+			switch tc.change {
+			case "during", "owner", "seek":
+				conn, err := stateDB.SQL().Conn(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				waiting := stateDB.SQL().Stats().WaitCount
+				done := make(chan struct{})
+				go func() { defer close(done); h.seedPumpResume(h.hash, old, true) }()
+				func() {
+					defer func() { _ = conn.Close(); <-done }()
+					waitUntil(t, "resume fallback to reach SQLite", func() bool { return stateDB.SQL().Stats().WaitCount > waiting })
+					if tc.change == "seek" {
+						old.mu.Lock()
+						old.LastSeekOff = 3 * gb
+						old.mu.Unlock()
+						return
+					}
+					if tc.change == "during" {
+						rebind()
+					}
+					app.playbackRegistry.Store(h.path, next)
+				}()
+			case "after":
+				// The fallback row was read, then the source changed before
+				// the repair took the persistence lock. No registry entry exists.
+				rebind()
+				h.seedResumeAnchor(nil, tc.saved)
+			default:
+				if tc.change == "before" {
+					rebind()
+					app.playbackRegistry.Store(h.path, next)
+					if tc.ram == 0 {
+						old = next // the old pump first looked up RAM after replacement
+					}
+				}
+				h.seedPumpResume(h.hash, old, true)
+			}
+			if h.lastOff != tc.want {
+				t.Errorf("pump offset = %d, want %d", h.lastOff, tc.want)
+			}
+			if next.LastSeekOff != tc.saved {
+				t.Errorf("replacement memory = %d, want %d", next.LastSeekOff, tc.saved)
+			}
+			row, err := stateDB.LoadPlaybackStateByPath(h.path)
+			if err != nil || row == nil || row.LastSeekOff != tc.saved || !row.IsStopped {
+				t.Errorf("saved offset lost, row = %+v, err = %v", row, err)
+			}
+		})
+	}
+}
+
+func TestResumePublicationPreservesAnotherPrimarySeek(t *testing.T) {
+	useEngineReadPath(t)
+	const observed, newer = 3 * gb, 4 * gb
+	creator := engineHandle("/test/resume-reopened.mkv", 10*gb)
+	creator.pumpState = &NativePumpState{path: creator.path}
+	ps := &PlaybackState{Path: creator.path, Hash: creator.hash, IsHealthy: true, LastSeekOff: observed}
+	app.playbackRegistry.Store(creator.path, ps)
+
+	// Stop the creator at publication, after it has selected a valid seed.
+	// A second primary can update the playback entry without the creator lock.
+	entered := make(chan struct{})
+	done := make(chan bool, 1)
+	creator.mu.Lock()
+	go func() {
+		close(entered)
+		done <- creator.publishResumeSeed(creator.hash, ps, observed, observed)
+	}()
+	<-entered
+	func() {
+		defer creator.mu.Unlock()
+		player := engineHandle(creator.path, creator.size)
+		player.pumpState = creator.pumpState
+		player.isPrimaryHandle.Store(true)
+		raCache.Put(player.path, newer, newer+4095, make([]byte, 4096))
+		readBytes(t, player, 4096, newer)
+		if ps.LastSeekOff != newer || creator.lastOff != -1 {
+			t.Fatal("the primary must update only its own handle and the shared playback position")
+		}
+	}()
+	seeded := <-done
+	if seeded || creator.lastOff != -1 || creator.pumpState.resumeTarget.Load() != 0 {
+		t.Fatalf("stale seed published: seeded=%t offset=%d target=%d", seeded, creator.lastOff, creator.pumpState.resumeTarget.Load())
 	}
 }
