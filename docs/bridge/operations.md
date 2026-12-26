@@ -5,6 +5,8 @@
 - `GET /health` checks the HTTP listener. Run `--check-usenet` inside
   the running bridge container to test authenticated SAB readiness.
   Add `--require-archive-key` for the encrypted archive gate.
+  The authenticated [Usenet activity snapshot](dashboard.md#usenet-activity)
+  separates local saturation, Core and provider failures since startup.
 - Run one bridge instance per private state directory. Bridge refuses
   to start if `STATE_DIR` is a symlink or the filesystem cannot lock
   the directory with `flock`. Bridge holds the lock until exit. A second
@@ -23,6 +25,9 @@
   The journal retains the generic failure so an older reader can reopen
   it. The rejection log includes the status, reason and any fixed detail.
 - A temporary failure or interrupted NZB admission leaves a paused job.
+  If `core_malformed` increased, check the Core response and any proxy
+  limits or framing. Bridge holds the job without staging links when it
+  cannot validate the complete 201 reply.
   Diagnose the cause before explicitly removing and resubmitting it.
   Retrying the identical upload while held returns its existing job ID.
 - Before upgrading, drain active jobs and back up state and staging

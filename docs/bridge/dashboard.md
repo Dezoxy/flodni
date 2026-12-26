@@ -113,3 +113,40 @@ records only a total for rejected NZBs. Detailed reasons are available
 only on current jobs while retained in memory.
 [History tests](../../bridge/tests/test_dashboard_history.py) exercise the UTC
 boundary, counter failures and the combined response limit with synthetic data.
+
+## Usenet activity
+
+The optional top-level `usenet_activity` object shows activity since Bridge
+started. Older versions, a missing Usenet backend or a busy activity lock
+can leave it out. Treat absence as unknown. Each value is a nonnegative
+integer capped at 2^53 − 1. Counters reset on restart and do not enter
+either journal or the daily history. Sample them separately from job state.
+
+| Field | What Bridge measures |
+|---|---|
+| `slots_active`, `slots_peak`, `slots_limit` | Current and peak occupied job slots and the limit (two). Includes workers waiting for the single probe, staging and saving. Upload slots are separate. |
+| `wait_ms`, `wait_count` | Total wait from slot reservation to probe start, including journal commit, worker dispatch and queue time, and number of waits. |
+| `probe_ms`, `probe_count` | Total time spent submitting NZBs to Core and validating replies, and number of completed attempts, including errors. |
+| `retries` | New jobs saved for a matching category and digest with an earlier saved failure still present. A duplicate returning an existing job does not count. |
+| `refusals` | Authenticated addfile requests in supported categories refused before acceptance, including upload, worker start and initial journal failures. |
+| `admission_unavailable`, `invalid_upload` | Readiness check failed before upload, or the size, body or form was invalid. |
+| `upload_busy`, `slots_busy` | No upload slot or no job slot available. Both are refusals. |
+| `admission_rejected`, `article_missing` | Terminal Core errors (400, 413, 422). Only a 422 with a single matching `X-Flodni-NZB-Reason: article_missing` counts under the second field instead of the first. |
+| `core_busy`, `core_storage` | Core returned 429, or reported a manifest conflict (409) or insufficient storage (507). A conflict alone does not prove a full disk. |
+| `core_timeout`, `core_failure` | Core returned 504 or another unexpected status, including 502, without a more specific cause. |
+| `provider_timeout`, `provider_other` | On 502 or 504 only, one `X-Flodni-NZB-Failure` header equal to the respective field name replaces the generic Core cause. Missing, unknown or duplicate values leave the generic count, including with older Core versions. |
+| `core_malformed` | Bridge could not parse or validate a 201 reply, including invalid framing, more than 128 KiB, incomplete data, invalid UTF-8, duplicate JSON fields or nonfinite numbers. |
+| `transport_failure`, `worker_failure` | Upload or Core transport errors, including local timeouts, or worker startup and unexpected probe failures. |
+| `staging_failure`, `journal_failure` | Failed link staging or cleanup operations and failed Usenet journal writes. |
+| `bridge_storage` | Subset of staging and journal failures reporting no space or an exhausted quota. |
+
+Bridge records both timings when a probe ends. It uses a monotonic clock
+and rounds down each duration to whole milliseconds. Divide the change in
+each sum by the change in its count within one process lifetime. A zero
+count gives no average. A worker removed before probing contributes no
+timing. An in-flight probe still counts when it ends after removal.
+
+These are attempts and operations. One job can have a probe error and a
+failed journal write. A refusal before acceptance does not create a failed
+job. Use the journals and daily counts for saved transitions. Temporary
+errors still hold the job and Bridge does not replay NZBs automatically.
