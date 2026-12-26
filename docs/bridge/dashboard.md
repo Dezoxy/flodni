@@ -83,6 +83,29 @@ A torrent awaiting readiness confirmation carries `readiness_hold: true`
 in the title list. Its base stage and reason stay `unknown` so older
 Dashboard releases can still read the snapshot.
 
+## Mounted activity
+
+With [mounted observations](readiness.md#mounted-torrent-observations)
+running, the authenticated snapshot includes a top-level
+`mounted_activity` object. Other modes and older versions omit it.
+An absent object means no evidence. These process-only counters reset
+on restart, saturate at 2^53 − 1 and never enter the daily history.
+
+| Field | Meaning |
+|---|---|
+| `pending`, `limit` | Occupied job slots, including running, queued and delayed observations, and their shared limit of eight. |
+| `delayed`, `delay_seconds` | Subset waiting for a follow-up, at most four, and the minimum delay of 60 seconds. |
+| `refused`, `followup_skipped` | Initial observations refused at capacity and eligible follow-ups skipped because all four waiting slots were occupied. Staging is unaffected. |
+| `first_attempts`, `followup_attempts` | Passes started. A pack counts once per pass when its first physical file starts. |
+| `first_sampled`, `first_busy`, `first_timeout`, `first_unavailable`, `first_mismatch` | Initial results for jobs still current at the end of the pass. A full pass must succeed for `sampled`. |
+| `followup_sampled`, `followup_busy`, `followup_timeout`, `followup_unavailable`, `followup_mismatch` | Results of the single delayed pass, using the same definitions. |
+
+A mapping that fails validation never starts a pass. In-flight and
+cancelled passes can leave more attempts than results. Compare delayed
+successes with completed follow-ups. This subset excludes removed jobs
+and can miss busy periods when capacity runs out. It cannot establish
+the readiness of all staged jobs.
+
 ## Dashboard history
 
 The optional `history` object reads existing

@@ -589,7 +589,14 @@ HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()
 
 
 def request(
-    url, data=None, headers=None, timeout=60, method=None, *, strict_json=False
+    url,
+    data=None,
+    headers=None,
+    timeout=60,
+    method=None,
+    *,
+    strict_json=False,
+    object_pairs_hook=None,
 ):
     body = json.dumps(data).encode() if isinstance(data, (dict, list)) else data
     hdrs = (
@@ -603,7 +610,7 @@ def request(
     if strict_json:
         return json.loads(raw, object_pairs_hook=unique_fields)
     try:
-        return json.loads(raw) if raw else None
+        return json.loads(raw, object_pairs_hook=object_pairs_hook) if raw else None
     except ValueError:
         return raw
 
@@ -1978,20 +1985,33 @@ def mounted_header(target):
     return "unavailable"
 
 
-def report_mounted(_job, outcome):
-    verdict = "sampled" if outcome == "sampled" else "inconclusive_" + outcome
-    log(f"Torrent mounted observation: {verdict}")
+def mounted_targets(job, files):
+    # Keep only the validated physical mapping, never a staging alias
+    # or unrelated fields from the upstream add response.
+    return (
+        {
+            "hash": job["hash"],
+            "file_index": file["file_index"],
+            "size": file["size"],
+            "fuse_path": file["fuse_path"],
+        }
+        for file in files
+    )
 
 
-class MountedChecks:
+def mounted_sample(target):
+    try:
+        outcome = mounted_header(target)
+        return outcome if outcome in MOUNTED_OUTCOMES else "unavailable"
+    except Exception:  # noqa: BLE001 - never expose input or lose a worker
+        return "unavailable"
+
+
+class MountedWorkers:
     """Two workers share eight job slots. Requeue a pack after each file."""
 
-    def __init__(self, require_current, on_result, on_done=None):
-        self.require_current = require_current
-        self.on_result = on_result
-        self.on_done = on_done
+    def __init__(self):
         self.queue = queue.Queue(maxsize=MOUNTED_CAPACITY)
-        self.slots = threading.BoundedSemaphore(MOUNTED_CAPACITY)
         self.workers = [
             threading.Thread(target=self._run, daemon=True) for _ in range(2)
         ]
@@ -2010,21 +2030,20 @@ class MountedChecks:
         for worker in self.workers:
             worker.join(0.5)
 
+
+class MountedChecks(MountedWorkers):
+    def __init__(self, require_current, on_result, on_done=None):
+        super().__init__()
+        self.require_current = require_current
+        self.on_result = on_result
+        self.on_done = on_done
+        self.slots = threading.BoundedSemaphore(MOUNTED_CAPACITY)
+
     def submit(self, job, files):
         if not self.slots.acquire(blocking=False):
             return False
         try:
-            # Keep only the validated physical mapping, never a staging alias
-            # or unrelated fields from the upstream add response.
-            targets = deque(
-                {
-                    "hash": job["hash"],
-                    "file_index": file["file_index"],
-                    "size": file["size"],
-                    "fuse_path": file["fuse_path"],
-                }
-                for file in files
-            )
+            targets = deque(mounted_targets(job, files))
             self.queue.put_nowait((job, targets))
         except Exception:
             self.slots.release()
@@ -2040,10 +2059,7 @@ class MountedChecks:
             requeued = False
             try:
                 self.require_current(job)
-                try:
-                    outcome = mounted_header(targets.popleft())
-                except Exception:  # noqa: BLE001 - never expose input or lose a worker
-                    outcome = "unavailable"
+                outcome = mounted_sample(targets.popleft())
                 self.require_current(job)
                 if outcome == "sampled" and targets:
                     self.queue.put_nowait((job, targets))
@@ -2058,6 +2074,132 @@ class MountedChecks:
                     if self.on_done:
                         self.on_done(job)
                 self.queue.task_done()
+
+
+MOUNTED_DELAY = 60
+MOUNTED_DELAYED_LIMIT = MOUNTED_CAPACITY // 2
+
+
+class MountedObserver(MountedWorkers):
+    """The store lock protects row identity, scheduling and process counters."""
+
+    def __init__(self, store, clock=time.monotonic):
+        super().__init__()
+        self.store = store
+        self.clock = clock
+        self.closed = False
+        self.pending = 0
+        self.delayed = {}
+        self.counts = {
+            f"{phase}_{result}": 0
+            for phase in ("first", "followup")
+            for result in ("attempts", *MOUNTED_OUTCOMES)
+        }
+        self.counts.update(refused=0, followup_skipped=0)
+
+    def __exit__(self, *_):
+        with self.store.lock:
+            self.closed = True
+            self.delayed.clear()
+            self.pending = 0
+        super().__exit__()
+
+    def current(self, job):
+        return self.store.torrents.get(job["hash"]) is job
+
+    def increment(self, key):
+        self.counts[key] = min((1 << 53) - 1, self.counts[key] + 1)
+
+    def snapshot_locked(self):
+        if self.closed:
+            return None
+        return {
+            **self.counts,
+            "pending": self.pending,
+            "delayed": len(self.delayed),
+            "limit": MOUNTED_CAPACITY,
+            "delay_seconds": MOUNTED_DELAY,
+        }
+
+    def cancel_locked(self, key):
+        if self.delayed.pop(key, None) is not None:
+            self.pending -= 1
+
+    def submit(self, job, files):
+        targets = tuple(mounted_targets(job, files))
+        with self.store.lock:
+            if self.closed or not self.current(job):
+                raise FilingCancelled
+            if self.pending >= MOUNTED_CAPACITY:
+                self.increment("refused")
+                return False
+            self.queue.put_nowait((job, targets, 0, "first"))
+            self.pending += 1
+        return True
+
+    def tick(self):
+        # The next idle queue wait ends on new work, shutdown or the earliest
+        # due time. Check due work before every turn, even under steady load.
+        with self.store.lock:
+            now = self.clock()
+            for key, (due, job, targets) in list(self.delayed.items()):
+                if not self.current(job):
+                    self.cancel_locked(key)
+                elif due <= now:
+                    del self.delayed[key]
+                    self.queue.put_nowait((job, targets, 0, "followup"))
+            if self.delayed:
+                return min(due - now for due, _, _ in self.delayed.values())
+        return None
+
+    def _run(self):
+        while True:
+            try:
+                job, targets, index, phase = self.queue.get(timeout=self.tick())
+            except queue.Empty:
+                continue
+            except queue.ShutDown:
+                return
+            try:
+                self.turn(job, targets, index, phase)
+            finally:
+                self.queue.task_done()
+
+    def turn(self, job, targets, index, phase):
+        with self.store.lock:
+            if self.closed:
+                return
+            if not self.current(job):
+                self.pending -= 1
+                return
+            if index == 0:
+                self.increment(phase + "_attempts")
+        outcome = mounted_sample(targets[index])
+        with self.store.lock:
+            if self.closed:
+                return
+            if not self.current(job):
+                self.pending -= 1
+                return
+            if outcome == "sampled" and index + 1 < len(targets):
+                self.queue.put_nowait((job, targets, index + 1, phase))
+                return
+            self.increment(phase + "_" + outcome)
+            self.pending -= 1
+            if phase == "first" and outcome in ("busy", "unavailable", "timeout"):
+                if len(self.delayed) < MOUNTED_DELAYED_LIMIT:
+                    self.delayed[job["hash"]] = (
+                        self.clock() + MOUNTED_DELAY,
+                        job,
+                        targets,
+                    )
+                    self.pending += 1
+                else:
+                    self.increment("followup_skipped")
+        label = "observation" if phase == "first" else "follow-up"
+        verdict = "sampled" if outcome == "sampled" else "inconclusive_" + outcome
+        with contextlib.suppress(OSError):
+            log(f"Torrent mounted {label}: {verdict}")
 
 
 READINESS_WINDOW = 1800
@@ -2443,6 +2585,8 @@ class Store:
         else:
             rows[info_hash] = row
         self.commit(rows)
+        if self.readiness is not None:
+            self.readiness.cancel_locked(info_hash)
 
     @staticmethod
     def new_job(info_hash, name, category):
@@ -2904,7 +3048,19 @@ def file_torrent(store, job, torrent, magnet):
         else:
             payload["magnet"] = magnet
         store.require_current(job)
+        ambiguous = False
         options = {"strict_json": True} if job["state"] == "checkingDL" else {}
+        if TORRENT_READINESS == "mounted":
+            # Preserve the decoder's last value for ordinary staging. Duplicate
+            # fields anywhere in this response disqualify mounted evidence.
+            def observed_fields(pairs):
+                nonlocal ambiguous
+                fields = dict(pairs)
+                if len(fields) != len(pairs):
+                    ambiguous = True
+                return fields
+
+            options["object_pairs_hook"] = observed_fields
         answer = request(
             FLODNI_URL + "/api/library/add",
             payload,
@@ -2937,7 +3093,9 @@ def file_torrent(store, job, torrent, magnet):
         if completed:
             log(f"Torrent filed ({len(files)} files)")
             if TORRENT_READINESS in ("observe", "mounted"):
-                observe_torrent(store, completed, answer, payload)
+                observe_torrent(
+                    store, completed, None if ambiguous else answer, payload
+                )
 
 
 def observe_torrent(store, completed, answer, payload):
@@ -2956,6 +3114,8 @@ def observe_torrent(store, completed, answer, payload):
                 return
             else:
                 verdict = "inconclusive_busy"
+    except FilingCancelled:
+        return
     except Exception:  # noqa: BLE001 - never expose input or fail a staged job
         verdict = "inconclusive_unavailable"
     if TORRENT_READINESS == "observe":
@@ -4336,6 +4496,7 @@ def dashboard_history(counts):
 def dashboard_snapshot(server, history):
     """Count all jobs but only screen titles for the bounded detail lists."""
     groups = Counter()
+    optional = {}
     torrents, news = [], []
     for source, rows in ((server.store, torrents), (server.usenet, news)):
         if source is None:
@@ -4344,6 +4505,12 @@ def dashboard_snapshot(server, history):
             return None
         try:
             torrent = source is server.store
+            if (
+                torrent
+                and source.readiness is not None
+                and (activity := source.readiness.snapshot_locked())
+            ):
+                optional["mounted_activity"] = activity
             jobs = source.torrents if torrent else source.jobs
             for uid, job in reversed(jobs.items()):
                 group = dashboard_group(job, torrent, history)
@@ -4369,6 +4536,7 @@ def dashboard_snapshot(server, history):
         "jobs": torrents[:take] + news[: DASHBOARD_LIMIT - take],
         "total_jobs": total,
         "truncated": total > DASHBOARD_LIMIT,
+        **optional,
         "status": {
             "sampled_at": int(time.time()),
             "usenet": usenet,
@@ -4840,7 +5008,7 @@ def main(args):
         if TORRENT_READINESS == "mounted":
             try:
                 Bridge.store.readiness = lifetime.enter_context(
-                    MountedChecks(Bridge.store.require_current, report_mounted)
+                    MountedObserver(Bridge.store)
                 )
             except RuntimeError:
                 log("Torrent mounted observer unavailable")

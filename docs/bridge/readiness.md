@@ -19,7 +19,7 @@ digest. Drain active filings before changing modes and restart Bridge each time.
    Core can sample every file under your existing warming policy.
 3. Keep observing if cold files regularly return `inconclusive_unavailable`.
    The check uses verified local data only. It never starts a download or
-   warms the cache, so a cold job can exhaust every retry and stay paused.
+   warms the cache. Only enforcement can keep a cold job paused.
 4. Verify importer paths, recovery and rollback on an isolated setup.
    Only then consider `BRIDGE_TORRENT_READINESS=enforce`. Monitor the
    client queues and [Dashboard Imports](../dashboard/imports.md) for holds.
@@ -49,10 +49,10 @@ The `observe` setting adds no requests. Bridge opens no media in any
 mode. Both observation modes run after publication. A staged job still
 reports `stoppedUP` with progress 1 even when a file is unreadable.
 Neither mode protects a previous stub, confirms an import or predicts
-playback. Both observation modes leave the journal format unchanged
-and skip retries. To disable observations, unset the variable and
-restart after draining filings. An interrupted `metaDL` job still
-becomes an error on restart.
+playback. Both observation modes leave the journal format unchanged.
+Neither repeats the add or staging operation. To disable observations,
+unset the variable and restart after draining filings. An interrupted
+`metaDL` job still becomes an error on restart.
 
 ## Mounted torrent observations
 
@@ -61,7 +61,9 @@ the mapping passes. This requires Core's `torrent_import_readiness`
 setting and an existing scoped token with `library` permission. Bridge
 uses the same token file as the add request. It needs no mount access
 or additional scope. A missing token, disabled endpoint or older Core
-leaves the observation inconclusive.
+leaves the observation inconclusive. Duplicate JSON fields in the
+original add reply disqualify the entire mapping for mounted checks.
+Normal staging keeps the same decoded values as before.
 
 Two background workers share eight job slots, separate from filing.
 Each turn sends one `POST /api/library/readiness` with the full hash,
@@ -77,9 +79,26 @@ inconclusive file stops the pass with `inconclusive_busy`,
 `inconclusive_timeout`, `inconclusive_mismatch` or
 `inconclusive_unavailable`. A full Bridge queue also gives
 `inconclusive_busy`. These results cannot establish swarm failure.
-Removing a job discards remaining checks and late results, including
-after a new grab of the same hash. In-flight requests can still finish
-on Core. Pending observations are lost on restart.
+
+After a first `busy`, `timeout` or `unavailable` result from a mounted
+check, Bridge can make **one** follow-up pass. It waits at least 60
+seconds from that result to allow normal warming to progress. A worker
+can process other jobs during the delay. The follow-up starts from the
+first physical file, even when only the last file failed. A previously
+sampled file can have changed in the meantime. Bridge logs the result as
+`Torrent mounted follow-up`. A later success does not prove that warming
+caused the change.
+
+Waiting jobs occupy at most four of the eight slots. When all four are
+waiting, Bridge skips another follow-up. If all eight slots are occupied,
+Bridge refuses the initial observation. It never schedules a follow-up
+for queue refusal, an ambiguous mapping, a mismatch or a successful pass.
+See [mounted activity](dashboard.md#mounted-activity) for the counters.
+
+Removing or replacing a job discards remaining checks and late results,
+including after a new grab of the same hash. In-flight requests can still
+finish on Core. Shutdown drops queued work and delayed observations.
+Bridge does not reconstruct observations from the journal on restart.
 
 ## Torrent readiness enforcement
 
