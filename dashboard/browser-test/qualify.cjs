@@ -1164,6 +1164,7 @@ async function settings(page, lab) {
   assert.equal(admin.engine.UseDisk, false);
 
   const restart = page.locator('#btn-restart');
+  await page.waitForSelector('#btn-restart:enabled');
   // Dashboard sanitizes Core's 503 into a 502. Retry only the config read.
   const beforeRestart = lab.traffic.length;
   await Promise.all([
