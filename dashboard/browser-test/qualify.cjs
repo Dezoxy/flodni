@@ -350,6 +350,7 @@ async function concurrentPlayback(page, lab) {
 }
 
 async function cache(page) {
+  assert.ok(await page.locator('.ca-engine-missing').isVisible());
   const used = page.locator('.ca-gauge progress.ca-used');
   assert.deepEqual(await used.evaluateAll(bars => bars.map(bar => bar.position)), [1812 / 4096, 172 / 256]);
   assert.equal(await page.locator('.ca-gauge progress.ca-active').evaluate(bar => bar.position), 920 / 4096);
@@ -742,6 +743,63 @@ async function networkRoutes(page, lab) {
   assert.equal(await page.locator('[data-route][data-speed="logical"]').count(), 2);
 }
 
+async function engineHealth(page, lab) {
+  const chart = page.locator('.ca-history');
+  assert.deepEqual(await chart.locator('.ca-latest').allTextContents(), ['32.0 MiB', '1', '3', '2']);
+  assert.match(await chart.innerText(), /3 active readers/);
+  assert.equal(await chart.locator('svg').count(), 4);
+  assert.equal(await chart.locator('.ca-dots').first().evaluate(path => path.getAttribute('d').split('M').length - 1), 4);
+  await disclose(page, '.ca-samples');
+  await page.locator('.ca-samples li').last().waitFor();
+  assert.equal(await page.locator('.ca-samples li').count(), 6);
+  assert.match(await page.locator('.ca-samples li').nth(3).innerText(), /Unobserved/);
+  await disclose(page, '.ca-engine');
+  await metric(page, 'Initial calls', await page.evaluate(() => Number.MAX_SAFE_INTEGER.toLocaleString()));
+  await metric(page, 'Active / budget', '920.0 MiB / 4.0 GiB');
+  await metric(page, 'Mean wait', '50 ms', page.locator('.ca-slot'));
+  for (const width of [1440, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    await verticalOrder(page, ['.ca-main', '.ca-history', '.ca-samples', '.ca-engine', '.ca-extra']);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      'engine details overflow at ' + width);
+    assert.ok(await chart.locator('svg').evaluateAll(nodes => nodes.every(node =>
+      node.clientWidth > 150 && node.clientWidth === nodes[0].clientWidth)));
+  }
+  await page.setViewportSize({ width: 1440, height: 940 });
+  await page.locator('#refresh').click();
+  await loaded(page, 'cache');
+  lab.expect(['core']);
+  assert.ok(await page.locator('.ca-engine[open]').isVisible());
+  assert.ok(await page.locator('.ca-extra[open]').isVisible());
+  await page.locator('.ca-samples li').last().waitFor();
+  await page.locator('.ca-engine summary').focus();
+  const previous = await chart.elementHandle();
+  await poll(page, lab);
+  await previous.waitForElementState('hidden');
+  await page.waitForSelector('.ca-engine[open] > summary:focus');
+  assert.ok(await page.locator('.ca-samples[open]').isVisible());
+  assert.ok(await page.locator('.ca-extra[open]').isVisible());
+  for (const mode of ['single', 'empty', 'stale', 'invalid']) {
+    lab.telemetry.engineHealth = mode;
+    const old = await page.locator('.ca-main').elementHandle();
+    await poll(page, lab);
+    await old.waitForElementState('hidden');
+    if (mode === 'single') {
+      assert.match(await chart.innerText(), /One sample/);
+      assert.deepEqual(await chart.locator('.ca-latest').allTextContents(), ['0 B', '1', '—', '—']);
+    } else if (mode === 'empty') {
+      assert.match(await chart.innerText(), /No samples/);
+      assert.equal(await chart.locator('svg').count(), 0);
+    } else {
+      assert.ok(await page.locator('.ca-engine-missing').isVisible());
+      assert.equal(await chart.count(), 0);
+    }
+    assert.ok(await page.locator('.ca-filesystem').isVisible());
+    assert.ok(lab.safe(await page.content()));
+  }
+  delete lab.telemetry.engineHealth;
+}
+
 async function telemetry(page, lab) {
   const values = selector => page.locator(selector).allTextContents();
   async function navigate(id) {
@@ -823,6 +881,7 @@ async function telemetry(page, lab) {
   assert.deepEqual(await values('.ca-delivery .ca-ram dd'), ['3.0 GiB', '16.0 Mbps']);
   assert.deepEqual(await values('.ca-delivery .ca-disk dd'), ['2.0 GiB', '8.0 Mbps']);
 
+  await engineHealth(page, lab);
   await navigate('usenet');
   assert.deepEqual(await values('.un-provider dd:not(.muted)'), ['6.0 Mbps', '8.0 Mbps', '5', '2', '980']);
   await disclose(page, '.un-library');

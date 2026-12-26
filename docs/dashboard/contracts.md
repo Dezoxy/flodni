@@ -42,7 +42,7 @@ verified by Core and included in its nonempty email allowlist.
 | `GET /imports.css`, `GET /imports.mjs` | Viewer | Imports assets |
 | `GET /settings.css`, `GET /settings.mjs` | Viewer | Static Settings assets without configuration data |
 | `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.7"}` |
-| `GET /api/core` | Viewer | Core version, uptime, session count, swarm, memory and optional traffic, playback, cache and Usenet details |
+| `GET /api/core` | Viewer | Core version, uptime, session count, swarm, memory and optional traffic, playback, cache, engine health and Usenet details |
 | `GET /api/artwork` | Viewer | Optional JPEG for a current `plex.artwork_key` supplied in the `X-Flodni-Artwork` header |
 | `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs, optional grouped totals, process counters and daily history |
 | `GET /api/movies` | Viewer | Movie stubs from Core `GET /api/library/list?type=movies` |
@@ -141,6 +141,10 @@ tracker URLs, file paths, hashes, job IDs and addresses stay private.
 - `memory` describes RAM read-ahead. `used_bytes` counts cached payload,
   `active_bytes` the payload in chunks accessed in the last 120 seconds
   and `budget_bytes` the effective limit. `entries` counts chunks.
+- Optional `engine_health` carries aggregate memory, fetch and admission
+  samples plus up to an hour of [reader observations](cache.md). It
+  requires authenticated Core read access. Dashboard exposes only the
+  [validated numeric fields](projection.md) to viewers.
 - Optional [storage fields](storage-api.md) describe disk cache and warmup
   in `cache` and local catalog and window state in `usenet`. A verified
   volume can also provide `cache.filesystem` independently of the managed

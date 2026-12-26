@@ -24,11 +24,62 @@ function readDelivery(result, { io, traffic }, elapsedMs) {
   }
 }
 
+const waitFields = ['waiters', 'acquired_total', 'cancelled_total', 'timeout_total', 'wait_ms_total'];
+const engineFields = {
+  memory: ['readahead_payload_bytes', 'readahead_active_bytes', 'readahead_buffer_bytes',
+    'readahead_pool_bytes', 'readahead_copy_bytes', 'readahead_budget_bytes',
+    'piece_complete_bytes', 'piece_partial_bytes', 'piece_complete_capacity_bytes',
+    'piece_partial_capacity_bytes', 'piece_free_bytes', 'piece_stranded_bytes', 'piece_budget_bytes',
+    'piece_pressure', 'piece_trimmed_bytes_total', 'warmup_write_bytes', 'demand_loan_bytes',
+    'pump_loan_bytes', 'prefetch_loan_bytes'],
+  fetch: ['ahead_in_flight', 'direct_in_flight', 'subtitle_in_flight', 'initial_total', 'retry_total'],
+  data_slot: waitFields, wake_lifecycle: waitFields,
+};
+const hour = 3600000;
+
+function readEngine(result, { engine_health: source, sessions_visible }, elapsedMs) {
+  if (sessions_visible !== true || !count(source?.age_ms) || source.age_ms + elapsedMs > 45000 ||
+      !Array.isArray(source.history) || source.history.length > 60) return;
+  const sample = { age_ms: source.age_ms + elapsedMs, history: [] };
+  for (const [group, fields] of Object.entries(engineFields)) {
+    if (!fields.every(key => count(source[group]?.[key]))) return;
+    sample[group] = pick(source[group], fields);
+  }
+  if (sample.memory.piece_pressure > 1) return;
+  let previous = hour;
+  for (const row of source.history) {
+    if (!Array.isArray(row) || row.length !== 7 || !row.every(n => n === null || count(n))) return;
+    const [age, interval, readers, ahead, gaps, attempts, published] = row;
+    if (age === null || age < source.age_ms || age >= previous ||
+        (readers === null) !== (gaps === null) || readers > 64 || gaps > readers ||
+        (ahead !== null && (!readers || ahead > 1024 ** 3)) ||
+        (interval === null) !== (attempts === null) || (interval === null) !== (published === null)) return;
+    const span = previous - age;
+    if (interval !== null && (previous === hour || interval < 1 || span > 90000 ||
+        span < interval || span > interval + 1)) return;
+    previous = age;
+    const at = age + elapsedMs;
+    if (at >= hour) continue;
+    // The predecessor can age out in transit. Discard its interval as Core would.
+    sample.history.push(sample.history.length ? [at, ...row.slice(1)] : [at, null, readers, ahead, gaps, null, null]);
+  }
+  result.engine_health = sample;
+}
+
+// Independent zero-based scales. Plot only observations, never a line
+// through an unknown reading or an interrupted sampling interval.
+export function engineTrace(rows, column) {
+  const values = rows.filter(row => row[column] !== null);
+  const max = Math.max(1, ...values.map(row => row[column]));
+  return { max, points: values.map(row => [100 * (hour - row[0]) / hour, 100 * (1 - row[column] / max)]) };
+}
+
 export function cacheSnapshot(core, elapsedMs = 0) {
   const memory = core?.memory;
   if (!memoryFields.every(key => count(memory?.[key]))) return null;
   const result = { memory: pick(memory, memoryFields) };
   readDelivery(result, core, elapsedMs);
+  readEngine(result, core, elapsedMs);
   const disk = core.cache;
   if (disk === undefined) return result;
   const volume = disk?.volume;
@@ -226,26 +277,174 @@ function volumePanel(v, filesystem) {
   return volume;
 }
 
+function svg(tag, attributes) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+  return node;
+}
+
+const readings = ['Minimum ahead', 'Readers with gaps', 'Repair attempts', 'Publications'];
+const ago = ms => (ms < 60000 ? Math.floor(ms / 1000) + ' s' : Math.floor(ms / 60000) + ' min') + ' ago';
+const duration = ms => ms === null ? '—' : (ms / 1000).toLocaleString() + ' s';
+const reading = (n, index) => index === 0 ? bytes(n) : n.toLocaleString();
+
+function historyPanel(rows) {
+  const last = rows.at(-1);
+  const readers = !last || last[2] === null ? 'Readers unobserved' :
+    last[2] + (last[2] === 1 ? ' active reader' : ' active readers');
+  const section = panel('Read-ahead & pump gaps', last ? readers + ' · ' + ago(last[0]) : 'Last hour');
+  section.classList.add('ca-history');
+  if (!last) {
+    section.append(el('p', 'ca-empty', 'No samples in the last hour. Core samples about once a minute.'));
+    return section;
+  }
+  const figure = el('figure', 'ca-plot');
+  const caption = el('figcaption', 'ca-caption');
+  caption.append(el('span', '', rows.length === 1 ? 'One sample · no trend yet' :
+    'Last hour · ' + rows.length + ' samples'), el('span', '', last[1] === null ?
+    'No latest repair interval' : 'Latest repair interval · ' + duration(last[1])));
+  figure.append(caption);
+  readings.forEach((name, i) => {
+    const { points, max } = engineTrace(rows, i + 3);
+    const line = el('div', 'ca-trace');
+    const legend = el('div', 'ca-key');
+    const value = last[i + 3];
+    legend.append(el('span', '', name), el('strong', 'ca-latest', value === null ? '—' : reading(value, i)),
+      el('small', 'muted', points.length ? '0 – ' + reading(max, i) : 'Unobserved'));
+    const graph = svg('svg', { viewBox: '0 0 100 100', preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+    // Non-scaling strokes keep isolated readings visible even at zero.
+    graph.append(svg('path', { class: 'ca-bars', d: points.map(([x, y]) => 'M' + x + ' 100V' + y).join('') }),
+      svg('path', { class: 'ca-dots', d: points.map(([x, y]) => 'M' + x + ' ' + y + 'v0.01').join('') }));
+    line.append(legend, graph);
+    figure.append(line);
+  });
+  const axis = el('div', 'ca-axis');
+  for (const label of ['1 h ago', '45 m', '30 m', '15 m', 'Now']) axis.append(el('span', '', label));
+  figure.append(axis);
+  section.append(figure, el('p', 'ca-note',
+    'Minimum ahead counts contiguous bytes up to 1 GiB for readers at least 60 s old. Gap counts include new readers. ' +
+    'Blanks and dashes mean no observation. Publication means the cache accepted bytes. Playback remains unverified.'));
+  return section;
+}
+
+function disclosure(cls, title) {
+  const details = el('details', cls);
+  details.append(el('summary', 'panel', title));
+  return details;
+}
+
+function sampleList(rows, expanded) {
+  const details = disclosure('ca-samples', 'Samples from the last hour');
+  // Avoid rebuilding up to 60 full text records on each poll while closed.
+  function populate() {
+    if (details.querySelector('ol')) return;
+    const list = el('ol', 'panel');
+    for (const row of rows.toReversed()) {
+      const item = el('li', '');
+      const [age, interval, readers] = row;
+      const fields = [['Sample age', duration(age)], ['Interval', interval === null ? 'Baseline' : duration(interval)],
+        ['Active readers', readers ?? 'Unobserved']];
+      readings.forEach((name, i) => fields.push([name,
+        row[i + 3] === null ? 'Unobserved' : reading(row[i + 3], i)]));
+      item.append(stats(fields));
+      list.append(item);
+    }
+    details.append(list);
+  }
+  // Restore the full height synchronously before watchVisible restores scroll.
+  if (expanded) populate();
+  else details.addEventListener('toggle', populate, { once: true });
+  return details;
+}
+
+export function waitSummary(w) {
+  // Individual counters fit in a safe integer. Their sum need not.
+  const total = BigInt(w.acquired_total) + BigInt(w.cancelled_total) + BigInt(w.timeout_total);
+  if (!total) return { total, mean: '—' };
+  const mean = w.wait_ms_total / Number(total);
+  return { total, mean: (mean > 0 && mean < 0.1 ? '<0.1' :
+    mean.toLocaleString(undefined, { maximumFractionDigits: 1 })) + ' ms' };
+}
+
+function waitPanel(name, w) {
+  const { total, mean } = waitSummary(w);
+  const section = panel(name);
+  section.append(stats([['Waiting now', w.waiters], ['Completed waits', total], ['Acquired', w.acquired_total],
+    ['Cancelled', w.cancelled_total], ['Timed out', w.timeout_total],
+    ['Total wait', w.wait_ms_total.toLocaleString() + ' ms'], ['Mean wait', mean]]),
+    el('p', 'ca-note', 'Totals since startup. Mean includes every completed contended wait, across all outcomes.'));
+  return section;
+}
+
+function engineDetails({ memory: m, fetch: f, data_slot, wake_lifecycle, age_ms }) {
+  const pressure = !m.piece_budget_bytes ? 'Trimming off' : m.piece_pressure ? 'Under pressure' : 'Below threshold';
+  const details = disclosure('ca-engine', 'Engine memory & waits');
+  const summary = details.querySelector('summary');
+  summary.append(el('span', 'muted', 'Piece cache · ' + pressure + ' · ' + ago(age_ms)));
+  const panels = el('div', 'ca-more');
+  const ra = panel('Read-ahead buffers');
+  ra.append(stats([['Active / budget', bytes(m.readahead_active_bytes) + ' / ' + bytes(m.readahead_budget_bytes)],
+    ['Payload', bytes(m.readahead_payload_bytes)], ['Backing capacity', bytes(m.readahead_buffer_bytes)],
+    ['Pool', bytes(m.readahead_pool_bytes)], ['Copy buffers', bytes(m.readahead_copy_bytes)]]),
+    el('p', 'ca-note', 'Sampled buffer sizes exclude allocator overhead and other process memory. They cannot measure RSS.'));
+  const pieces = panel('Piece cache', pressure, !m.piece_budget_bytes ? 'off' : m.piece_pressure ? 'error' : 'online');
+  pieces.append(stats([['Complete writes', bytes(m.piece_complete_bytes)],
+    ['Complete capacity', bytes(m.piece_complete_capacity_bytes)], ['Partial writes', bytes(m.piece_partial_bytes)],
+    ['Partial capacity', bytes(m.piece_partial_capacity_bytes)], ['Free buffers', bytes(m.piece_free_bytes)],
+    ['Stranded partial', bytes(m.piece_stranded_bytes)], ['Shared budget', bytes(m.piece_budget_bytes)],
+    ['Trimmed since startup', bytes(m.piece_trimmed_bytes_total)]]),
+    el('p', 'ca-note', 'Accounted writes can overlap. Free buffers still occupy memory.'));
+  const loans = panel('Buffers in use');
+  loans.append(stats([['Warmup writes', bytes(m.warmup_write_bytes)], ['Demand loans', bytes(m.demand_loan_bytes)],
+    ['Pump loans', bytes(m.pump_loan_bytes)], ['Prefetch loans', bytes(m.prefetch_loan_bytes)]]),
+    el('p', 'ca-note', 'Samples can overlap when a buffer changes hands.'));
+  const fetch = panel('Demand fetches');
+  fetch.append(stats([['Ahead in flight', f.ahead_in_flight], ['Direct in flight', f.direct_in_flight],
+    ['Subtitle in flight', f.subtitle_in_flight], ['Initial calls', f.initial_total], ['Retries', f.retry_total]]),
+    el('p', 'ca-note', 'Call counts accumulate since startup and include probes. They do not measure rates.'));
+  const slots = waitPanel('Data slots', data_slot);
+  slots.classList.add('ca-slot');
+  panels.append(ra, pieces, loans, fetch, slots, waitPanel('Wake lifecycle', wake_lifecycle));
+  details.append(panels);
+  return details;
+}
+
 export function watchCache(signal, receive, visibility = document, request = fetch) {
   return watchVisible(signal, visibility, {
     read: child => loadCache(child, request),
     pause: () => receive(null),
-    receive,
+    receive(data, expire) {
+      if (data?.engine_health) {
+        const { engine_health, ...rest } = data;
+        expire(() => receive(rest), 45001 - engine_health.age_ms);
+      }
+      return receive(data);
+    },
   });
 }
 
+// The shell replaces the entire container on manual refresh. Keep only the
+// three disclosure flags while this tab remains on Cache.
+const expanded = new Map();
+
 function render(container, { signal }) {
   container.replaceChildren(el('p', 'muted', 'Checking Core…'));
-  let expanded = false;
+  function remember() {
+    for (const details of container.querySelectorAll('details')) {
+      expanded.set(details.className, details.open);
+    }
+  }
+  signal.addEventListener('abort', () => {
+    if (location.hash === '#cache') remember();
+    else expanded.clear();
+  }, { once: true });
   return watchCache(signal, data => {
-    const previous = container.querySelector('.ca-extra');
-    if (previous) expanded = previous.open;
-    const focused = previous?.contains(document.activeElement);
+    remember();
+    const focused = container.querySelector('details:focus-within')?.className;
     const message = display(container, data);
-    const next = container.querySelector('.ca-extra');
-    if (next) {
-      next.open = expanded;
-      if (focused) next.querySelector('summary').focus({ preventScroll: true });
+    for (const details of container.querySelectorAll('details')) {
+      details.open = expanded.get(details.className) ?? false;
+      if (focused === details.className) details.querySelector('summary').focus({ preventScroll: true });
     }
     return message;
   });
@@ -264,8 +463,16 @@ function display(container, data) {
   const top = el('div', 'ca-main');
   top.append(ramPanel(memory));
   container.replaceChildren(top);
-  const extra = el('details', 'ca-extra');
-  extra.append(el('summary', 'panel', 'Cache diagnostics'));
+  if (data.engine_health) {
+    const { history } = data.engine_health;
+    container.append(historyPanel(history));
+    if (history.length) container.append(sampleList(history, expanded.get('ca-samples')));
+    container.append(engineDetails(data.engine_health));
+  } else {
+    container.append(el('p', 'panel ca-empty ca-engine-missing',
+      'No recent engine sample. Check the Core version and read access.'));
+  }
+  const extra = disclosure('ca-extra', 'Cache diagnostics');
   if (cache || data.io || data.traffic) container.append(extra);
   if (data.io || data.traffic) extra.append(deliveryPanel(data.io, data.traffic));
   if (!cache) {
