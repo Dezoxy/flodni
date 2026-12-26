@@ -83,6 +83,10 @@ the same after the refreshed content appears.
   torrent rate with different file delivery rates. A Usenet viewer has
   no torrent rate. Both views drop missing matches and hidden sessions.
   Tests include narrow screens and independent sample expiry.
+- `#reliability` checks observed days, release comparisons, zero and
+  ineligible stall measurements, repeated anonymous incidents and local
+  filtering down to 320 pixels. Refresh exercises hidden, missing,
+  unsupported, empty and limited history.
 - `#cache` shows separate gauges for RAM in use, active RAM and tracked
   disk space. The diagnostics show head and tail counts. Without a
   filesystem sample they report volume use as unobserved. The engine

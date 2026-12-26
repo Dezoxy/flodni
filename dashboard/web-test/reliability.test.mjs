@@ -1,0 +1,106 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readReliability, reliability, duration } from '../web/reliability.mjs';
+
+const version = 'v2028.2.0';
+const day = ['2028-02-29', version, 6, 1, 1, 2, 2, 1, 4, 3, 4, 3, 810];
+const event = ['2028-02-29T04:02Z', version, 'short', 0, 1, 100];
+const first = ['2028-02-29T04:03Z', version, 'failed_start', 2, null, null];
+const interrupted = ['2028-02-29T04:03Z', version, 'interrupted', 1, 1, 610];
+const recovered = ['2028-02-29T04:04Z', version, 'served', 1, 0, 0];
+const snapshot = {
+  schema: 1, today: '2028-03-01', degraded: false, truncated: false,
+  daily: [['2028-02-01', 'dev', 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0], day, ['2028-03-01', version, 6, 0, 0, 4, 2, 0, 4, 0, 0, 0, 0]],
+  incidents: [event, event, first, interrupted, recovered],
+};
+const parse = patch => reliability({ sessions_visible: true, playback_history: { ...snapshot, ...patch },
+  sessions: [{ title: 'private' }] });
+
+test('per-release totals keep outcomes, observed days, stalls and incidents separate', () => {
+  const data = parse({ truncated: true, degraded: true });
+  assert.equal(data.truncated && data.degraded, true);
+  assert.equal(data.days, 3);
+  assert.deepEqual(data.releases.map(r => [r.release, r.days]), [[version, 2], ['dev', 1]]);
+  assert.deepEqual(data.releases[0], { release: version, days: 2, last: '2028-03-01',
+    attempts: 12, failedStart: 1, interrupted: 1, served: 6, short: 4, recovered: 1, eligible: 8,
+    stalled: 3, failedReads: 4, stalls: 3, stallMs: 810n });
+  assert.equal(data.releases[1].eligible, 0);
+  assert.deepEqual(data.incidents, [recovered, interrupted, first, event, event]);
+  assert.deepEqual(parse({ daily: [], incidents: [] }).releases, []);
+  assert.equal(parse({ truncated: true, daily: [day, [day[0], 'v2028.2.1', ...day.slice(2)]] }).days, 1);
+});
+
+test('release aggregation keeps cumulative milliseconds exact', () => {
+  const rows = [day, ['2028-03-01', ...day.slice(1)]].map(r => [...r.slice(0, -1), Number.MAX_SAFE_INTEGER]);
+  assert.equal(parse({ truncated: true, daily: rows, incidents: [] }).releases[0].stallMs, 18014398509481982n);
+  assert.equal(duration(0n), '0 ms');
+  assert.equal(duration(800n), '800 ms');
+  assert.equal(duration(1500n), '1.5 s');
+  assert.equal(duration(75000n), '1 min 15 s');
+});
+
+test('missing, restricted and invalid observations never expose sessions or private data', () => {
+  assert.match(reliability({}).error, /unavailable/i);
+  for (const shown of [false, null, 1, 'true', undefined]) {
+    const result = reliability({ sessions_visible: shown, playback_history: snapshot });
+    assert.ok(result.error);
+    assert.equal(result.releases, undefined);
+  }
+  for (const invalid of [
+    { schema: 2 }, { title: 'private' }, { degraded: 1 }, { truncated: null }, { daily: null },
+    { today: '2028-02-30' }, { daily: Array(41).fill(day) }, { incidents: Array(33).fill(event) },
+    { daily: [day, day] }, { daily: [...snapshot.daily].reverse() }, { incidents: [first, event] },
+    { incidents: [event, event, event] }, { incidents: [null] }, { incidents: {} },
+    ...[[0, '2028-01-31'], [0, '2028-03-02'], [1, 'dev-private'], [1, 'v2028.2.01'], [1, 'v2028.13.4'],
+      [2, 5], [3, -1], [4, false], [7, 3], [8, 7], [9, 4], [10, 2 ** 32], [11, 1], [12, 2 ** 53]]
+      .map(([i, value]) => ({ daily: [day.with(i, value)] })),
+    ...[[0, '2028-02-29T24:00Z'], [1, 'dev'], [2, 'private'], [3, 1], [4, 0], [5, null], [5, -1]]
+      .map(([i, value]) => ({ incidents: [event.with(i, value)] })),
+  ]) {
+    const result = parse(invalid);
+    assert.match(result.error, /unavailable/i);
+    assert.doesNotMatch(JSON.stringify(result), /private/);
+  }
+});
+
+test('one authenticated same-origin read with no persistence, redirects or retry', async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const result = await readReliability(controller.signal, async (path, opts) => {
+    calls++;
+    assert.equal(path, '/api/core');
+    assert.equal(opts.credentials, 'same-origin');
+    assert.equal(opts.mode, 'same-origin');
+    assert.equal(opts.cache, 'no-store');
+    assert.equal(opts.redirect, 'error');
+    assert.ok(opts.signal instanceof AbortSignal);
+    return Response.json({ sessions_visible: true, playback_history: snapshot });
+  });
+  assert.deepEqual(result, parse());
+  assert.equal(calls, 1);
+  for (const [status, message] of [[401, /sign in/i], [403, /access denied/i], [404, /disabled/i], [502, /unavailable/i]]) {
+    const failure = await readReliability(controller.signal, async () => new Response('private', { status }));
+    assert.match(failure.error, message);
+    assert.doesNotMatch(failure.error, /private/);
+  }
+  assert.equal(await readReliability(controller.signal, async () => {
+    controller.abort();
+    return Response.json({ sessions_visible: true, playback_history: snapshot });
+  }), null);
+  assert.equal(await readReliability(controller.signal, async () => { calls++; }), null);
+  assert.equal(calls, 1);
+});
+
+test('missing incidents must leave a possible daily remainder even when clipped', () => {
+  const starts = ['2028-02-29', version, 2, 2, 0, 0, 0, 0, 0, 0, 2, 0, 0];
+  const stalled = ['2028-02-29', version, 2, 0, 0, 0, 2, 0, 2, 2, 0, 3, 300];
+  for (const flags of [{ truncated: true }, { degraded: true }]) {
+    assert.ok(parse({ ...flags, daily: [starts], incidents: [first] }).error);
+    assert.ok(parse({ ...flags, daily: [stalled], incidents: [event, event] }).error);
+    assert.ok(parse({ ...flags, daily: [stalled.with(11, 2)], incidents: [event, event] }).error);
+  }
+  const once = first.with(3, 1);
+  assert.ok(parse({ daily: [starts], incidents: [once] }).error);
+  assert.equal(parse({ daily: [starts], incidents: [once], truncated: true }).incidents.length, 1);
+  assert.equal(parse({ daily: [starts], incidents: [once, once] }).incidents.length, 2);
+});

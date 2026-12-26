@@ -20,7 +20,24 @@ const session = {
   player_offset: 2 * GiB, pump_offset: 4 * GiB, ahead_bytes: GiB, frontier_offset: 3 * GiB,
   peers: 32, seeders: 6, rate_bps: 7280000, internal: marker,
 };
+const history = {
+  schema: 1, today: '2027-01-02', degraded: false, truncated: false,
+  daily: [
+    ['2026-12-04', 'dev', 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+    ['2026-12-20', 'v2026.12.29', 10, 0, 1, 7, 2, 0, 5, 1, 1, 1, 1600],
+    ['2026-12-31', 'v2026.12.29', 6, 0, 0, 6, 0, 0, 6, 0, 0, 0, 0],
+    ['2027-01-02', 'v2027.1.1', 8, 1, 0, 6, 1, 1, 7, 2, 2, 2, 3000],
+  ],
+  incidents: [
+    ['2026-12-20T05:30Z', 'v2026.12.29', 'interrupted', 1, 1, 1600],
+    ['2027-01-02T03:01Z', 'v2027.1.1', 'served', 0, 1, 1500],
+    ['2027-01-02T03:01Z', 'v2027.1.1', 'served', 0, 1, 1500],
+    ['2027-01-02T03:22Z', 'v2027.1.1', 'failed_start', 1, null, null],
+    ['2027-01-02T04:14Z', 'v2027.1.1', 'served', 1, 0, 0],
+  ],
+};
 const core = {
+  playback_history: history,
   version: 'core-v2026.12.29', uptime_seconds: 8412, open_sessions: 2, sessions_visible: true,
   sessions: [session, { ...session, confirmed: false, title: '/' + marker, first_byte_ms: null,
     player_offset: null, pump_offset: undefined, frontier_offset: null, ahead_bytes: null, last_read_offset: null,
@@ -397,6 +414,16 @@ function source(name, token, lab) {
       data = { ...data, history: undefined, usenet_activity: { ...data.usenet_activity,
         wait_ms: 0, wait_count: 0, probe_ms: 0, probe_count: 0,
         provider_timeout: 0, retries: Number.MAX_SAFE_INTEGER } };
+    }
+    if (route === 'core' && lab.reliability) {
+      const fixture = {
+        missing: { playback_history: undefined },
+        hidden: { sessions_visible: false, sessions: [] },
+        unsupported: { playback_history: { ...history, schema: 2 } },
+        limited: { playback_history: { ...history, degraded: true, truncated: true } },
+        empty: { playback_history: { ...history, daily: [], incidents: [] } },
+      };
+      data = { ...core, ...fixture[lab.reliability] };
     }
     if (route === 'core' && lab.telemetry) data = telemetryCore(lab.telemetry);
     if (route === 'core' && lab.concurrent) data = concurrentCore(lab.concurrent);

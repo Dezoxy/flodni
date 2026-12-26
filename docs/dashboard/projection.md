@@ -38,6 +38,16 @@ Measured intervals must match adjacent ages within millisecond truncation
 and span at most 90 seconds. A malformed group or row drops the engine
 section independently of storage, traffic and sessions.
 
+The [history projection](../../dashboard/projection_playback_history.go)
+requires `sessions_visible: true`. Schema 1 of `playback_history` accepts
+up to 40 daily tuples and 32 incident tuples, UTC dates within Core's
+30-day window, release labels (`vYYYY.M.N` or `dev`) and fixed outcomes.
+Counts fit unsigned 32-bit integers. Milliseconds must be nonnegative
+safe integers. Dashboard checks ordering, unique day and release pairs,
+outcome totals and incident counts against their daily rows. It omits
+an invalid group without losing the current sessions. See
+[Reliability](reliability.md) for missing data and denominators.
+
 The [traffic projection](../../dashboard/projection_traffic.go) accepts
 [process counters and connection counts](traffic.md) in `io` independently
 of `traffic`. Rates require a sample no more than six seconds old and a
