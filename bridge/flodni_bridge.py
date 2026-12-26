@@ -1843,11 +1843,33 @@ def count_client_history(category, result, *, jobs, overflow):
 
 
 class JournalOutcomes:
-    """Track only terminal rows whose first journal write failed."""
+    """Per-journal evidence protected by the owning store lock."""
 
     def __init__(self):
         self.pending = {}
         self.saved = Counter()
+        # Only live claims committed in this process. Recovery cannot prove
+        # that a previous worker never started staging before it stopped.
+        self.unstaged = {}
+        self.removed_before_staging = 0
+
+    def advance(self, key, job, row):
+        # A saved readiness plan replaces the row but continues the same claim.
+        if self.unstaged.get(key) is job:
+            self.unstaged[key] = row
+
+    def removed(self, key, job):
+        # Called after durable deletion, before optional cleanup or history.
+        if self.unstaged.pop(key, None) is not job:
+            return
+        if (job.get("state"), job.get("status")) in (
+            ("metaDL", None),
+            ("checkingDL", None),
+            (None, "Queued"),
+        ):
+            self.removed_before_staging = min(
+                (1 << 53) - 1, self.removed_before_staging + 1
+            )
 
     def committed(self, rows):
         for key, (job, stage) in self.pending.items():
@@ -2347,6 +2369,7 @@ class ReadinessGate:
                 except OSError:
                     log("Torrent readiness attempt could not be saved")
                     continue
+                self.store.outcomes.advance(key, job, row)
                 self.active[key] = row, time.monotonic() + READINESS_PASS
                 if not self.checks.submit(row, plan["files"]):
                     del self.active[key]
@@ -2657,6 +2680,8 @@ class Store:
                 self.workers += 1
             self.commit(self.torrents | {h: item[0] for h, item in batch.items()})
             self.pending.update(batch)
+            for key, (job, _, _) in batch.items():
+                self.outcomes.unstaged[key] = job
             delta.update(
                 jobs=len(batch),
                 retries=retries,
@@ -2710,6 +2735,7 @@ class Store:
         key = job["hash"]
         if self.torrents.get(key) is not job:
             return
+        self.outcomes.unstaged.pop(key, None)
         held = self.held(job)
         try:
             self.persist(key, held)
@@ -2747,6 +2773,7 @@ class Store:
         with self.outcomes.updating(self.lock):
             if self.torrents.get(job["hash"]) is job:
                 self.persist(job["hash"], row)
+                self.outcomes.advance(job["hash"], job, row)
 
     def complete(self, job, files, aliases=None, *, verified=False):
         info_hash = job["hash"]
@@ -2767,6 +2794,7 @@ class Store:
                 not verified or not self.gate or not self.gate.fresh(job)
             ):
                 return False
+            self.outcomes.unstaged.pop(info_hash, None)
             with stage_torrent(job, paths, aliases=aliases) as folder:
                 completed = {
                     **job,
@@ -2797,6 +2825,7 @@ class Store:
         with self.outcomes.updating(self.lock):
             if self.torrents.get(info_hash) is not job:
                 return False
+            self.outcomes.unstaged.pop(info_hash, None)
             failed = {**job, "state": "error", "message": reason}
             try:
                 self.persist(info_hash, failed)
@@ -2832,6 +2861,7 @@ class Store:
             if job is None:
                 return
             self.persist(info_hash, None)
+            self.outcomes.removed(info_hash, job)
             # Notify only after the lock is released, including early exits
             # from staging cleanup. A failed journal write never registers.
             if observer:
@@ -3734,6 +3764,7 @@ class Usenet:
                 self.activity.record(refusals=1, worker_failure=int(not started))
                 self.release_slot()
                 raise
+            self.outcomes.unstaged[uid] = self.jobs[uid]
             committed = True
             if retry:
                 self.activity.record(retries=1)
@@ -3786,6 +3817,8 @@ class Usenet:
                     job = self.jobs.get(uid)
                     if job is None:  # removed while the request was in flight
                         return
+                    # A failed save can temporarily restore Queued after links exist.
+                    self.outcomes.unstaged.pop(uid, None)
                     try:
                         job_links(job, paths)
                     except Exception as error:
@@ -3809,6 +3842,7 @@ class Usenet:
             stage = "held" if status == "Paused" else "rejected"
             with self.outcomes.updating(self.lock):
                 if job := self.jobs.get(uid):
+                    self.outcomes.unstaged.pop(uid, None)
                     job.update(status=status, bytes=0, fail_message=reason)
                     if status == "Paused":
                         self.clean_held_staging(job)
@@ -3894,6 +3928,7 @@ class Usenet:
             except OSError:
                 self.jobs[uid] = job
                 raise
+            self.outcomes.removed(uid, job)
             if observer:
                 removed.callback(observer.removed, job, observed_at=cutoff)
             self.rejection_messages.pop(uid, None)
@@ -4495,6 +4530,7 @@ def dashboard_history(counts):
 
 def dashboard_snapshot(server, history):
     """Count all jobs but only screen titles for the bounded detail lists."""
+    removals = {}
     groups = Counter()
     optional = {}
     torrents, news = [], []
@@ -4512,6 +4548,8 @@ def dashboard_snapshot(server, history):
             ):
                 optional["mounted_activity"] = activity
             jobs = source.torrents if torrent else source.jobs
+            key = "torrent_before_staging" if torrent else "usenet_before_staging"
+            removals[key] = source.outcomes.removed_before_staging
             for uid, job in reversed(jobs.items()):
                 group = dashboard_group(job, torrent, history)
                 groups[group] += 1
@@ -4535,6 +4573,7 @@ def dashboard_snapshot(server, history):
         "version": server.bridge_version,
         "jobs": torrents[:take] + news[: DASHBOARD_LIMIT - take],
         "total_jobs": total,
+        "removals": removals,
         "truncated": total > DASHBOARD_LIMIT,
         **optional,
         "status": {
