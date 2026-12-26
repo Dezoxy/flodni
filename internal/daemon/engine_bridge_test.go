@@ -1453,7 +1453,7 @@ func TestNativePumpCorrectsTheFirstResumeRead(t *testing.T) {
 			// Run after the pump has been cancelled and joined.
 			t.Cleanup(h.uncountOpen)
 			t.Cleanup(secondary.uncountOpen)
-			play := &PlaybackState{Path: s.path, IsHealthy: true, LastSeekOff: tc.seed}
+			play := &PlaybackState{Path: s.path, Hash: testHash, IsHealthy: true, LastSeekOff: tc.seed}
 			app.playbackRegistry.Store(s.path, play)
 			h.hasSlot.Store(false)
 			h.lastActivityTime = time.Now()

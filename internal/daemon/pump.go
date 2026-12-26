@@ -116,18 +116,23 @@ func (h *MkvHandle) uncountOpen() {
 	}
 }
 
-// terminateOrphanPump cancels and forgets any pump registered for path. The cleanup sweep
-// uses it when pruning a zombie registry entry: without it the pump keeps its slot and keeps
-// fetching until the reader idle timeout (V262, up to 2h with an open handle).
-func terminateOrphanPump(path string) bool {
-	val, ok := app.activePumps.Load(path)
-	if !ok {
+// Cancel only the pump observed by cleanup. A replacement can start
+// while the registry entry is expiring or the old pump is winding down.
+func terminateOrphanPump(path string, pump *NativePumpState) bool {
+	if pump == nil {
 		return false
 	}
-	if ps, ok := val.(*NativePumpState); ok && ps.cancel != nil {
-		ps.cancel()
+	// A new reader can also reuse the orphan during the SQLite wait.
+	// Serialize this last check with attach, then cancel outside the lock.
+	pumpCreationMu.Lock()
+	removed := !anyLiveHandleFor(path) && app.activePumps.CompareAndDelete(path, pump)
+	pumpCreationMu.Unlock()
+	if !removed {
+		return false
 	}
-	app.activePumps.Delete(path)
+	if pump.cancel != nil {
+		pump.cancel()
+	}
 	return true
 }
 
@@ -295,7 +300,7 @@ func (h *MkvHandle) startPumpWithResume(finalHash string, fileIdx int, useDB boo
 					pbs.mu.RLock()
 					lastSeekOff := pbs.LastSeekOff
 					pbs.mu.RUnlock()
-					seeded = h.seedResume(pbs, lastSeekOff, useDB)
+					seeded = h.seedResume(finalHash, pbs, lastSeekOff, useDB)
 				}
 			}
 			// V751: registry miss or fresh entry (a clean stop before boot leaves
@@ -304,7 +309,7 @@ func (h *MkvHandle) startPumpWithResume(finalHash string, fileIdx int, useDB boo
 			// of starting from 0 while the player is served entirely by FetchBlock.
 			if !seeded && useDB && stateDB != nil {
 				if rec, err := stateDB.LoadPlaybackStateByPath(h.path); err == nil && rec != nil && rec.Hash == finalHash && rec.LastSeekOff > 0 {
-					if h.seedResumeAnchor(nil, rec.LastSeekOff) {
+					if h.seedResume(finalHash, nil, rec.LastSeekOff, true) {
 						logger.Info(fmt.Sprintf("[ResumeAnchor] Seeded pump start from DB: %.1fMB", float64(rec.LastSeekOff)/(1<<20)))
 					}
 				}
@@ -1493,14 +1498,35 @@ func shouldFireStarvationRevival(confirmed bool, leadBytes int64, pumpRate, play
 // path). Returns true when the pump start was anchored. Zeroing a poisoned tail-probe
 // value is a targeted UPDATE - it must never clobber the previous session's flags.
 func (h *MkvHandle) seedResumeAnchor(ps *PlaybackState, lastSeekOff int64) bool {
-	return h.seedResume(ps, lastSeekOff, true)
+	return h.seedResume(h.hash, ps, lastSeekOff, true)
 }
 
-func (h *MkvHandle) seedResume(ps *PlaybackState, lastSeekOff int64, useDB bool) bool {
+func (h *MkvHandle) seedResume(hash string, ps *PlaybackState, lastSeekOff int64, useDB bool) bool {
 	if lastSeekOff <= resumeHeaderLimit {
 		return false
 	}
 	anchor, zeroed := resumeAnchorFromPersisted(lastSeekOff, h.size)
+	repairDB := zeroed && useDB && stateDB != nil && hash != ""
+	if repairDB {
+		// Match the save order. Recheck the position only after any
+		// earlier snapshot has reached SQLite, with no reader lock held.
+		mu := playbackWriteLock(h.path)
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	if ps != nil {
+		// A seek or replacement may have won since the position was read.
+		ps.mu.Lock()
+		current, _ := app.playbackRegistry.Load(h.path)
+		if current != ps || ps.Hash != hash || ps.LastSeekOff != lastSeekOff {
+			ps.mu.Unlock()
+			return false
+		}
+		if zeroed {
+			ps.LastSeekOff = 0
+		}
+		ps.mu.Unlock()
+	}
 	if anchor > 0 {
 		// A live read can win while the registry or database is queried.
 		// Publish the seed and arm its correction together with respect to Read.
@@ -1516,22 +1542,11 @@ func (h *MkvHandle) seedResume(ps *PlaybackState, lastSeekOff int64, useDB bool)
 		logger.Info(fmt.Sprintf("[ResumeAnchor] Seeding pump start from persisted resume position: %.1fMB", float64(anchor)/(1<<20)))
 		return true
 	}
-	if zeroed {
-		// Self-heal: a value in the tail zone (or beyond EOF) is a poisoned tail probe,
-		// never a real resume position (a genuine near-end resume is served by the SSD
-		// tail warmup, see shouldServeTailFromSSD, so it needs no pump anchor). Zero it
-		// in memory + DB so it stops poisoning future pump starts.
-		if ps != nil {
-			ps.mu.Lock()
-			ps.LastSeekOff = 0
-			ps.mu.Unlock()
-		}
-		if useDB && stateDB != nil {
-			if err := stateDB.UpdatePlaybackSeekOff(h.path, 0); err != nil {
-				logger.Info(fmt.Sprintf("[ResumeAnchor] Failed to zero poisoned last_seek_off for %s: %v", filepath.Base(h.path), err), "file", filepath.Base(h.path), "err", err)
-			} else {
-				logger.Info(fmt.Sprintf("[ResumeAnchor] Zeroed poisoned last_seek_off (%.1fMB in tail zone) for %s", float64(lastSeekOff)/(1<<20), filepath.Base(h.path)), "file", filepath.Base(h.path))
-			}
+	if repairDB {
+		if cleared, err := stateDB.ClearPlaybackSeekOff(h.path, hash, lastSeekOff); err != nil {
+			logger.Info(fmt.Sprintf("[ResumeAnchor] Failed to zero poisoned last_seek_off for %s: %v", filepath.Base(h.path), err), "file", filepath.Base(h.path), "err", err)
+		} else if cleared {
+			logger.Info(fmt.Sprintf("[ResumeAnchor] Zeroed poisoned last_seek_off (%.1fMB in tail zone) for %s", float64(lastSeekOff)/(1<<20), filepath.Base(h.path)), "file", filepath.Base(h.path))
 		}
 	}
 	return false
