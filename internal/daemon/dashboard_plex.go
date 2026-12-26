@@ -55,6 +55,9 @@ type dashboardPlexSample struct {
 	at     time.Time
 	config *config.Config
 	rows   map[dashboardPlexOpen]dashboardPlexPlayback
+	// Include observed but unmatched opens, so a scanner can be distinguished
+	// from a new reader whose generation has never been polled.
+	observed map[dashboardPlexOpen]bool
 }
 
 type dashboardPlexPoller struct {
@@ -114,10 +117,10 @@ func (p *dashboardPlexPoller) snapshot() map[dashboardPlexOpen]dashboardPlexPlay
 }
 
 func (p *dashboardPlexPoller) snapshotAt(now time.Time) map[dashboardPlexOpen]dashboardPlexPlayback {
-	return p.snapshotWithin(now, 0)
+	return p.snapshotWithin(now, 0, nil)
 }
 
-func (p *dashboardPlexPoller) snapshotWithin(now time.Time, limit int) map[dashboardPlexOpen]dashboardPlexPlayback {
+func (p *dashboardPlexPoller) snapshotWithin(now time.Time, limit int, census map[uint64]dashboardPlexOpen) map[dashboardPlexOpen]dashboardPlexPlayback {
 	sample := p.latest.Load()
 	fresh := sample != nil && dashboardPlexEnabled() && sample.config == gc() && now.Sub(sample.at) < 2*dashboardPlexInterval
 	if !fresh && limit == 0 {
@@ -141,6 +144,17 @@ func (p *dashboardPlexPoller) snapshotWithin(now time.Time, limit int) map[dashb
 	readers := uniquePlexOpens(open)
 	if readers == nil {
 		return nil
+	}
+	if census != nil {
+		for _, reader := range open {
+			if reader.row.usenetID != 0 {
+				continue
+			}
+			if !sample.observed[reader] || reader.ID == 0 || reader.OpenedAt <= 0 || census[reader.ID].ID != 0 {
+				return nil
+			}
+			census[reader.ID] = reader
+		}
 	}
 	rows := make(map[dashboardPlexOpen]dashboardPlexPlayback, len(sample.rows))
 	for _, reader := range readers {
@@ -208,7 +222,8 @@ func (p *dashboardPlexPoller) poll(ctx context.Context) *dashboardPlexSample {
 		base.User != nil || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" {
 		return nil
 	}
-	readers := p.uniqueOpens()
+	open := p.open()
+	readers := uniquePlexOpens(open)
 	if len(readers) == 0 {
 		return nil
 	}
@@ -255,7 +270,13 @@ func (p *dashboardPlexPoller) poll(ctx context.Context) *dashboardPlexSample {
 	if len(rows) == 0 {
 		return nil
 	}
-	return &dashboardPlexSample{at: at, config: cfg, rows: rows}
+	observed := make(map[dashboardPlexOpen]bool, len(open))
+	for _, reader := range open {
+		if reader.row.usenetID == 0 {
+			observed[reader] = true
+		}
+	}
+	return &dashboardPlexSample{at: at, config: cfg, rows: rows, observed: observed}
 }
 
 func (p *dashboardPlexPoller) fetchVideos(ctx context.Context, endpoint *url.URL, token string) []dashboardPlexVideo {

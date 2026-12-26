@@ -3,10 +3,13 @@ package daemon
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -296,7 +299,7 @@ func TestDashboardEngineFreshPlexCensus(t *testing.T) {
 	p := installPlexJoin(t, "/test")
 	now := time.Now()
 	reader := p.open()[0]
-	p.latest.Store(&dashboardPlexSample{at: now, config: gc(), rows: map[dashboardPlexOpen]dashboardPlexPlayback{reader: {State: "playing"}}})
+	p.latest.Store(&dashboardPlexSample{at: now, config: gc(), observed: map[dashboardPlexOpen]bool{reader: true}, rows: map[dashboardPlexOpen]dashboardPlexPlayback{reader: {State: "playing"}}})
 	if got := readEngineReaders(now); got.active == nil || *got.active != 1 {
 		t.Fatal("missing initial live reader")
 	}
@@ -351,4 +354,70 @@ func TestDashboardEngineFreshPlexCensus(t *testing.T) {
 	if got := readEngineReaders(now); got != (engineReaders{}) {
 		t.Fatal("missing Plex evidence with a live handle looked idle")
 	}
+}
+
+func TestDashboardEnginePlexGenerations(t *testing.T) {
+	_, h, _ := bufferFixture(t)
+	var paused atomic.Bool
+	plexPollSetup(t, func(w http.ResponseWriter, _ *http.Request) {
+		video := plexPollVideo
+		if !paused.Load() {
+			video = strings.Replace(video, "paused", "playing", 1)
+		}
+		_, _ = io.WriteString(w, plexPollBody(video))
+	})
+	serveBufferRead(t, h, 0)
+	p := installPlexJoin(t, "/test")
+	p.refresh(t.Context())
+	expect := func(t *testing.T, active int64) {
+		t.Helper()
+		got := readEngineReaders(time.Now())
+		if active == -1 {
+			if got != (engineReaders{}) {
+				t.Fatalf("new generation yielded partial evidence: %+v", got)
+			}
+			return
+		}
+		if got.active == nil || *got.active != active || got.gaps == nil || *got.gaps != active ||
+			(active == 0) != (got.ahead == nil) {
+			t.Fatalf("expected %d measured readers and gaps, got %+v", active, got)
+		}
+	}
+	expect(t, 1)
+	t.Run("new until observed then unmatched", func(t *testing.T) {
+		scanner := &MkvHandle{path: "/test/scanner.mkv", openID: 2, openHash: h.openHash, openedAt: time.Now()}
+		registerHandle(t, scanner)
+		expect(t, -1)
+		if len(p.snapshot()) != 1 {
+			t.Fatal("new unrelated handle suppressed ordinary Plex match")
+		}
+		checkBufferWarnings(t, true)
+		p.refresh(t.Context())
+		expect(t, 1)
+	})
+	t.Run("generation changed between walks", func(t *testing.T) {
+		paused.Store(true)
+		defer paused.Store(false)
+		p.refresh(t.Context())
+		expect(t, 0)
+		original := p.openWithin
+		defer func() { p.openWithin = original }()
+		p.openWithin = func(limit int) []dashboardPlexOpen {
+			open := original(limit)
+			registerHandle(t, &MkvHandle{path: "/test/new.mkv", openID: 3, openHash: h.openHash, openedAt: time.Now()})
+			return open
+		}
+		expect(t, -1)
+	})
+	h.released.Store(true)
+	reopened := readHandle(h.path, h.size)
+	reopened.openID, reopened.openHash, reopened.openedAt = 4, h.openHash, time.Now()
+	registerHandle(t, reopened)
+	serveBufferRead(t, reopened, 0)
+	expect(t, -1)
+	p.refresh(t.Context())
+	expect(t, 1)
+	paused.Store(true)
+	p.refresh(t.Context())
+	expect(t, 0)
 }

@@ -87,15 +87,19 @@ func markActiveBufferReaders(now time.Time, views []sessionView) {
 // A bounded background census discards its result if either registry exceeds
 // the scan limit. The existing Prometheus path still checks every handle.
 func markActiveBufferReadersWithin(now time.Time, views []sessionView, limit int) bool {
-	if len(views) == 0 || gc() == nil {
+	if gc() == nil || len(views) == 0 && limit == 0 {
 		return true
 	}
 	plex := dashboardPlexEnabled()
+	var census map[uint64]dashboardPlexOpen
 	playing := make(map[dashboardPlexRow]dashboardPlexOpen)
 	if plex {
 		var rows map[dashboardPlexOpen]dashboardPlexPlayback
+		if limit > 0 {
+			census = make(map[uint64]dashboardPlexOpen)
+		}
 		if p := processDashboardPlex.Load(); p != nil {
-			rows = p.snapshotWithin(now, limit)
+			rows = p.snapshotWithin(now, limit, census)
 		}
 		if limit > 0 && rows == nil {
 			return false
@@ -116,7 +120,7 @@ func markActiveBufferReadersWithin(now time.Time, views []sessionView, limit int
 			candidates[key] = v
 		}
 	}
-	if len(candidates) == 0 {
+	if len(candidates) == 0 && census == nil {
 		return true
 	}
 	visited := 0
@@ -136,15 +140,29 @@ func markActiveBufferReadersWithin(now time.Time, views []sessionView, limit int
 	}
 	visited = 0
 	window := primaryActiveWindow()
+	consistent := true
 	app.activeHandles.Range(func(k, _ any) bool {
 		visited++
 		if limit > 0 && visited > limit {
 			return false
 		}
 		h := k.(*MkvHandle)
+		if h.released.Load() {
+			return true
+		}
 		key := dashboardPlexRow{path: h.path, hash: h.openHash}
+		if census != nil {
+			// A second registry walk must see the same generations, even
+			// for unmatched opens that never become candidate readers.
+			open, ok := census[h.openID]
+			if !ok || open.row != key || open.OpenedAt != h.openedAt.UnixNano() {
+				consistent = false
+				return false
+			}
+			delete(census, h.openID)
+		}
 		v := candidates[key]
-		if v == nil || h.released.Load() {
+		if v == nil {
 			return true
 		}
 		if open := playing[key]; plex && (open.ID != h.openID || open.OpenedAt != h.openedAt.UnixNano()) {
@@ -171,5 +189,5 @@ func markActiveBufferReadersWithin(now time.Time, views []sessionView, limit int
 		v.activeReader = v.AheadBytes != nil && (*v.AheadBytes > 0 || v.gapOffset != nil)
 		return true
 	})
-	return limit == 0 || visited <= limit
+	return limit == 0 || visited <= limit && consistent && len(census) == 0
 }

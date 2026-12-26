@@ -135,7 +135,10 @@ read registry. It uses existing Plex observations without polling Plex.
 The Plex census must map every open handle and fit within 64 live opens.
 Released handles still count toward the sampler's 128-entry scan limit.
 A complete empty census proves idle even after Plex clears its last sample.
-With any live opens, missing or stale Plex evidence leaves the metrics null.
+With live torrent opens, missing or stale Plex evidence leaves the metrics
+null. A new or reopened handle needs a fresh poll, even at the same path.
+A change of open handles between the sampler's two checks also leaves the
+metrics null. Paused and unmatched opens present at the poll stay excluded.
 
 The first row, a counter reset or more than 90 seconds between observations
 leaves the interval and both repair counts null. Break the chart there.
