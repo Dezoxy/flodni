@@ -139,6 +139,37 @@ class DashboardChecks(LocalBridgeTest):
         del os.environ["BRIDGE_UI_PORT"]
         refused()
 
+    def test_mounted_activity_is_optional_authenticated_and_numeric_only(self):
+        with self.listener():
+            self.assertNotIn("mounted_activity", self.read())
+            with self.bridge.MountedObserver(self.store) as observer:
+                self.store.readiness = observer
+                status, _, text = self.request(headers=[])
+                self.assertEqual(status, 401)
+                self.assertNotIn("mounted_activity", text)
+                got = self.read()["mounted_activity"]
+                expected = {
+                    "pending": 0,
+                    "delayed": 0,
+                    "delay_seconds": 60,
+                    "limit": 8,
+                    "refused": 0,
+                    "followup_skipped": 0,
+                }
+                for phase in ("first", "followup"):
+                    for outcome in (
+                        "attempts",
+                        "sampled",
+                        "busy",
+                        "timeout",
+                        "mismatch",
+                        "unavailable",
+                    ):
+                        expected[f"{phase}_{outcome}"] = 0
+                self.assertEqual(got, expected)
+                self.assertTrue(all(type(v) is int for v in got.values()))
+            self.assertNotIn("mounted_activity", self.read())
+
     def test_target_method_and_authentication_are_exclusive(self):
         viewer = (
             "Authorization",

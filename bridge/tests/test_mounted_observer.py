@@ -152,8 +152,9 @@ class MountedObserverChecks(LocalBridgeTest):
         self.read = self.enterContext(
             patch.object(b, "mounted_header", return_value="sampled")
         )
+        self.now = 10
         self.checks = self.enterContext(
-            b.MountedChecks(self.store.require_current, b.report_mounted)
+            b.MountedObserver(self.store, clock=lambda: self.now)
         )
         self.store.readiness = self.checks
 
@@ -327,6 +328,7 @@ class MountedObserverChecks(LocalBridgeTest):
             self.bridge.log.assert_any_call(
                 "Torrent mounted observation: inconclusive_busy"
             )
+            self.assertEqual(self.activity()["refused"], 1)
             self.store.remove(keys[2])
             resume.set()
             self.assertTrue(progress.wait(2))
@@ -341,3 +343,226 @@ class MountedObserverChecks(LocalBridgeTest):
             ),
             2,
         )
+
+    def activity(self):
+        with self.store.lock:
+            return self.checks.snapshot_locked()
+
+    def advance(self, seconds):
+        self.now += seconds
+        self.checks.tick()
+        self.checks.queue.join()
+
+    def test_followup_rechecks_whole_pack_after_delay_without_republishing(self):
+        self.read.side_effect = ["sampled", "unavailable", "sampled", "sampled"]
+        self.file(count=2)
+        self.checks.queue.join()
+        saved = self.journal.read_bytes()
+        first = self.activity()
+        self.assertEqual(first["first_attempts"], 1)
+        self.assertEqual(first["first_unavailable"], 1)
+        self.assertEqual((first["pending"], first["delayed"]), (1, 1))
+        with (
+            patch.object(self.store, "complete", side_effect=AssertionError) as publish,
+            patch.object(self.bridge, "request", side_effect=AssertionError) as add,
+        ):
+            self.advance(59)
+            self.assertEqual(self.read.call_count, 2)
+            self.advance(1)
+            self.advance(600)
+            publish.assert_not_called()
+            add.assert_not_called()
+        self.assertEqual(
+            [c.args[0]["file_index"] for c in self.read.call_args_list], [1, 2, 1, 2]
+        )
+        after = self.activity()
+        self.assertEqual(after["followup_attempts"], 1)
+        self.assertEqual(after["followup_sampled"], 1)
+        self.assertEqual((after["pending"], after["delayed"]), (0, 0))
+        self.assertEqual(self.journal.read_bytes(), saved)
+        self.bridge.log.assert_any_call("Torrent mounted follow-up: sampled")
+        self.assertNotIn(HASH, str(self.bridge.log.call_args_list))
+
+    def test_duplicate_raw_mapping_keys_skip_samples_but_keep_staging(self):
+        b = self.bridge
+        self.read.return_value = "timeout"
+        for i, (field, duplicate) in enumerate(
+            (
+                ('"files":', '"files": [], "files":'),
+                ('"file_index":', '"file_index": 91, "file_index":'),
+            )
+        ):
+            with self.subTest(field=field):
+                key = f"{i:040x}"
+                answer = pack()
+                answer["hash"] = key
+                raw = (
+                    json.dumps(answer)
+                    .replace(HASH[:8], key[:8])
+                    .replace(field, duplicate)
+                    .encode()
+                )
+                job = self.pending_job(self.store, key, "Private", "sonarr-cloud")
+                with patch.object(b.HTTP, "open", return_value=Response(raw)) as add:
+                    b.file_torrent(self.store, job, None, "magnet:?xt=fixture")
+                add.assert_called_once()
+                self.checks.queue.join()
+                row = self.store.get(key)
+                self.assertEqual(row["state"], "stoppedUP")
+                self.assertEqual(len(row["files"]), 1)
+                self.assertEqual(row["progress"], 1)
+                self.assertEqual(self.activity()["pending"], 0)
+                self.read.assert_not_called()
+        self.advance(60)
+        self.read.assert_not_called()
+
+    def test_worker_dispatches_due_followup_without_another_submission(self):
+        started = threading.Event()
+
+        def sample(_target):
+            if self.read.call_count == 1:
+                return "timeout"
+            started.set()
+            return "mismatch"
+
+        self.read.side_effect = sample
+        with patch.object(self.bridge, "MOUNTED_DELAY", 0):
+            self.file()
+            self.assertTrue(started.wait(2))
+            self.checks.queue.join()
+        got = self.activity()
+        self.assertEqual(got["followup_mismatch"], 1)
+        self.assertEqual(got["pending"], 0)
+        self.assertEqual(self.read.call_count, 2)
+
+    def test_cancel_waiting_job_releases_slot_only_after_successful_removal(self):
+        self.read.return_value = "unavailable"
+        self.file()
+        self.checks.queue.join()
+        with (
+            patch.object(self.store, "save", side_effect=OSError("private")),
+            self.assertRaises(OSError),
+        ):
+            self.store.remove(HASH)
+        self.assertEqual(self.activity()["delayed"], 1)
+        self.store.remove(HASH)
+        self.assertEqual(self.activity()["pending"], 0)
+        self.advance(60)
+        self.read.assert_called_once()
+
+    def test_untrusted_outcome_never_creates_a_counter_or_appears_in_logs(self):
+        self.read.side_effect = ["private-unknown", OSError("private-unknown")]
+        with self.store.lock:
+            self.checks.counts["first_attempts"] = 2**53 - 1
+        self.file()
+        self.checks.queue.join()
+        self.advance(60)
+        got = self.activity()
+        self.assertEqual(got["first_attempts"], 2**53 - 1)
+        self.assertEqual(got["first_unavailable"], 1)
+        self.assertEqual(got["followup_unavailable"], 1)
+        self.assertNotIn("private-unknown", str(got))
+        self.assertNotIn("private-unknown", str(self.bridge.log.call_args_list))
+
+    def test_only_one_followup_for_transient_results(self):
+        self.read.side_effect = [
+            "busy",
+            "timeout",
+            "mismatch",
+            "sampled",
+            "busy",
+            "timeout",
+        ]
+        for i in range(4):
+            self.file(f"{i:040x}")
+            self.checks.queue.join()
+        self.file(
+            "f" * 40,
+            count=2,
+            mutation=lambda answer: answer["files"][1].update(file_index=1),
+        )
+        self.checks.queue.join()
+        self.assertEqual(self.activity()["delayed"], 2)
+        self.advance(60)
+        self.advance(600)
+        got = self.activity()
+        for name in (
+            "first_busy",
+            "first_timeout",
+            "first_mismatch",
+            "first_sampled",
+            "followup_busy",
+            "followup_timeout",
+        ):
+            self.assertEqual(got[name], 1, name)
+        self.assertEqual((got["first_attempts"], got["followup_attempts"]), (4, 2))
+        self.assertEqual(got["pending"], 0)
+        self.assertEqual(self.read.call_count, 6)
+
+    def test_cold_burst_reserves_room_for_immediate_observations(self):
+        self.read.return_value = "timeout"
+        for i in range(9):
+            self.file(f"{i:040x}")
+            self.checks.queue.join()
+        got = self.activity()
+        self.assertEqual(got["first_attempts"], 9)
+        self.assertEqual(got["pending"], 4)
+        self.assertEqual(got["followup_skipped"], 5)
+        self.assertEqual(got["refused"], 0)
+        self.read.return_value = "sampled"
+        self.advance(60)
+        self.assertEqual(self.activity()["followup_sampled"], 4)
+        self.assertEqual(self.activity()["pending"], 0)
+
+    def test_replaced_delayed_and_inflight_followups_do_not_report(self):
+        self.read.return_value = "busy"
+        self.file()
+        self.checks.queue.join()
+        with self.store.lock:
+            self.store.persist(HASH, dict(self.store.torrents[HASH]))
+        self.assertEqual(self.activity()["pending"], 0)
+        self.advance(60)
+        self.read.assert_called_once()
+        self.store.remove(HASH)
+        self.file(count=2)
+        self.checks.queue.join()
+
+        def regrab(_target):
+            self.store.remove(HASH)
+            self.pending_job(self.store, HASH, "Private", "sonarr-cloud")
+            return "sampled"
+
+        self.read.side_effect = regrab
+        self.advance(60)
+        got = self.activity()
+        self.assertEqual(got["followup_attempts"], 1)
+        self.assertEqual(got["followup_sampled"], 0)
+        self.assertEqual(got["pending"], 0)
+        self.assertEqual(self.read.call_count, 3)
+        self.assertNotIn("follow-up", str(self.bridge.log.call_args_list))
+
+    def test_close_cancels_waiting_and_drops_inflight_outcome(self):
+        self.read.return_value = "unavailable"
+        self.file()
+        self.checks.queue.join()
+        entered, release = threading.Event(), threading.Event()
+
+        def block(_target):
+            entered.set()
+            release.wait(5)
+            return "sampled"
+
+        self.read.side_effect = block
+        try:
+            self.file("b" * 40)
+            self.assertTrue(entered.wait(2))
+            self.checks.__exit__()
+        finally:
+            release.set()
+        self.advance(60)
+        self.assertEqual(self.read.call_count, 2)
+        self.assertIsNone(self.activity())
+        self.assertFalse(self.checks.delayed)
+        self.assertEqual(self.checks.pending, 0)
+        self.assertEqual(self.checks.counts["first_sampled"], 0)
+        self.assertNotIn("observation: sampled", str(self.bridge.log.call_args_list))
