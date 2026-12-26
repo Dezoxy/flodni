@@ -789,7 +789,7 @@ async function ramDelivery(page, lab) {
     lab.viewers = { count, ramOnly: true, reverse: activeLast };
     await poll(page, lab);
     await page.locator('.net-readers').getByText(count + ' open', { exact: true }).waitFor();
-    for (const width of [1440, 320]) {
+    for (const width of count === 64 ? [1032, 1105, 1440, 1920, 320] : [1440, 320]) {
       await page.setViewportSize({ width, height: 844 });
       const widths = await networkWidths(page);
       assert.equal(widths.ram, 12);
@@ -822,6 +822,24 @@ async function ramDelivery(page, lab) {
             return point.x >= fuse.left && point.x <= fuse.right && point.y >= fuse.top && point.y <= fuse.bottom;
           });
         }), 'reader branches start under FUSE');
+        if (count === 64) {
+          // The top reader rises fastest. At the lower edge of the caption
+          // its stroke must already clear the right edge, in screen pixels.
+          const clearance = await tracks.last().evaluate(track => {
+            const box = document.querySelector('.net-fuse .net-caption').getBoundingClientRect();
+            const radius = parseFloat(getComputedStyle(track).strokeWidth) / 2;
+            const matrix = track.getScreenCTM();
+            const at = distance => track.getPointAtLength(distance).matrixTransform(matrix);
+            let low = 0, high = track.getTotalLength();
+            for (let i = 0; i < 20; i++) {
+              const mid = (low + high) / 2;
+              if (at(mid).y > box.bottom + radius) low = mid;
+              else high = mid;
+            }
+            return at(high).x - box.right - radius;
+          });
+          assert.ok(clearance > 0, 'FUSE caption clearance at ' + width + ' px: ' + clearance);
+        }
       }
     }
   }

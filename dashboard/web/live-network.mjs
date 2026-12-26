@@ -487,7 +487,10 @@ function readerBranches(graph, map, heading, total, activate) {
       slots.forEach(({ branch }, i) => {
         // The list uses equal-height rows ending at the right edge of the map.
         const y = 1000 * (i + .5) / count;
-        branch.route(`M740 360C870 360 905 ${y} 1000 ${y}`);
+        // Clear the fixed-width FUSE caption before rising. A tall reader
+        // list stretches the curve vertically but not this horizontal lead.
+        const start = y < 360 ? 'M740 360H865C895 360 825' : 'M740 360C870 360 905';
+        branch.route(`${start} ${y} 1000 ${y}`);
       });
     }
     slots.forEach((s, i) => {
