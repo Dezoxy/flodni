@@ -144,7 +144,7 @@ function concurrentCore({ delivery = 3000000 }) {
 
 // One profile on two devices, a missing match, an expired sample and
 // measured zero. The remaining sessions fill out the visible row limit.
-function readerGroup({ count, reverse, duplicate }) {
+function readerGroup({ count, reverse, duplicate, ramOnly }) {
   const [torrent, paused, unmatched] = concurrentCore({}).sessions;
   const sessions = Array.from({ length: count }, (_, i) => {
     if (i === 1) return {
@@ -162,6 +162,15 @@ function readerGroup({ count, reverse, duplicate }) {
   });
   if (duplicate) sessions[1] = sessions[0];
   if (reverse) sessions.reverse();
+  if (ramOnly) {
+    const rate = 1512500;
+    const traffic = { age_ms: 0, interval_ms: 2000, torrent_bps: 0, usenet_bps: 0,
+      delivery_bps: rate, torrent_delivery_bps: rate, usenet_delivery_bps: 0,
+      ram_bps: rate, disk_bps: 0, fetch_bps: 0, history: [[0, 2000, 0, 0, rate, rate, 0]] };
+    return { ...core, traffic, open_sessions: count, sessions: sessions.map((s, i) => ({
+      ...s, activity: { ...paused.activity, delivery_bps: i === (reverse ? count - 1 : 0) ? rate : 0, buffer_seconds: null },
+    })) };
+  }
   return { ...core, open_sessions: count, sessions };
 }
 

@@ -56,6 +56,10 @@ the same after the refreshed content appears.
   requires separate tests.
   The suite checks route widths, delivery shares, desktop and mobile
   labels and the change from measured zero to expired rates.
+  With one reader served entirely from RAM and up to 63 idle readers,
+  it checks that the active line keeps its width through FUSE and
+  paints above the idle paths. At 320 pixels the active line continues
+  past two idle readers to the last reader.
   A second sample adds cache writes, verified demand and Usenet sources.
   Selecting an older interval checks a gap in attribution and keeps that
   selection during live updates.

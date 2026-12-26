@@ -783,7 +783,70 @@ async function telemetry(page, lab) {
   assert.ok(lab.safe(await page.content()), 'private DOM marker');
 }
 
+async function ramDelivery(page, lab) {
+  for (const count of [1, 2, 3, 64]) {
+    const activeLast = count === 3;
+    lab.viewers = { count, ramOnly: true, reverse: activeLast };
+    await poll(page, lab);
+    await page.locator('.net-readers').getByText(count + ' open', { exact: true }).waitFor();
+    for (const width of count === 64 ? [1032, 1105, 1440, 1920, 320] : [1440, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      const widths = await networkWidths(page);
+      assert.equal(widths.ram, 12);
+      assert.equal(widths.ram, widths.delivery);
+      const selector = width === 320 ? '.net-mobile-branch' : '.net-branches';
+      const tracks = page.locator(selector + ' .net-edge:not(.net-trunk) .net-track');
+      const sizes = await tracks.evaluateAll(nodes => nodes.map(n => parseFloat(getComputedStyle(n).strokeWidth)));
+      assert.deepEqual(sizes.sort((a, b) => b - a), [widths.ram, ...Array(count - 1).fill(widths.disk)]);
+      // SVG siblings paint in document order. Idle strokes must stay underneath.
+      assert.equal(await page.locator('[data-route=ram], [data-route=disk], [data-route=fetch], [data-route=usenetDelivery]').last()
+        .getAttribute('data-route'), 'ram');
+      if (width === 320) {
+        assert.equal(await page.locator('.net-elbow .net-track').evaluate(n =>
+          parseFloat(getComputedStyle(n).strokeWidth)), widths.ram);
+        const label = await page.locator('.net-cache .net-caption').boundingBox();
+        assert.ok(label.y + label.height < (await page.locator('.net-cache').boundingBox()).y);
+        if (activeLast) {
+          assert.deepEqual(await page.locator('.net-reader .net-value').allTextContents(), ['0 bps', '0 bps', '12.1 Mbps']);
+          const segments = page.locator('.net-reader:not(:last-child) .net-trunk .net-track');
+          assert.deepEqual(await segments.evaluateAll(nodes => nodes.map(n => parseFloat(getComputedStyle(n).strokeWidth))),
+            [widths.ram, widths.ram]);
+        }
+      } else {
+        assert.ok(await page.locator('[data-route=delivery]').isHidden());
+        assert.match(await page.locator('.net-branches .net-edge').last().getAttribute('data-speed'), /^[1-5]$/);
+        assert.ok(await tracks.evaluateAll(nodes => {
+          const fuse = document.querySelector('.net-fuse').getBoundingClientRect();
+          return nodes.every(node => {
+            const point = node.getPointAtLength(0).matrixTransform(node.getScreenCTM());
+            return point.x >= fuse.left && point.x <= fuse.right && point.y >= fuse.top && point.y <= fuse.bottom;
+          });
+        }), 'reader branches start under FUSE');
+        if (count === 64) {
+          // The top reader rises fastest. At the lower edge of the caption
+          // its stroke must already clear the right edge, in screen pixels.
+          const clearance = await tracks.last().evaluate(track => {
+            const box = document.querySelector('.net-fuse .net-caption').getBoundingClientRect();
+            const radius = parseFloat(getComputedStyle(track).strokeWidth) / 2;
+            const matrix = track.getScreenCTM();
+            const at = distance => track.getPointAtLength(distance).matrixTransform(matrix);
+            let low = 0, high = track.getTotalLength();
+            for (let i = 0; i < 20; i++) {
+              const mid = (low + high) / 2;
+              if (at(mid).y > box.bottom + radius) low = mid;
+              else high = mid;
+            }
+            return at(high).x - box.right - radius;
+          });
+          assert.ok(clearance > 0, 'FUSE caption clearance at ' + width + ' px: ' + clearance);
+        }
+      }
+    }
+  }
+}
+
 async function readerGroups(page, lab) {
+  await ramDelivery(page, lab);
   const buttons = page.locator('.net-reader button');
   for (const count of [1, 2, 5, 10, 20, 64]) {
     lab.viewers = { count };
@@ -817,7 +880,7 @@ async function readerGroups(page, lab) {
     ['24.0 Mbps', '8.0 Mbps', '—', '—', '0 bps']);
   assert.match(await buttons.nth(2).innerText(), /Unknown device/);
   assert.match(await buttons.nth(1).innerText(), /Paused/);
-  assert.equal(await page.locator('.net-reader').nth(1).locator('.net-flow').isVisible(), false);
+  assert.equal(await page.locator('.net-reader').nth(1).locator('.net-edge:not(.net-trunk) .net-flow').isVisible(), false);
   await first.tap();
   const details = page.locator('#net-details[open]');
   assert.match(await details.innerText(), /River · Living room TV/);
@@ -871,7 +934,7 @@ async function viewerRates(page, lab, id) {
   }
   if (!playback) {
     assert.equal(await page.locator('.net-engine .net-value').innerText(), '12.0 Mbps');
-    const pulse = page.locator('.net-branches .net-flow').first();
+    const pulse = page.locator('.net-branches .net-flow:visible').first();
     assert.equal(await pulse.evaluate(el => getComputedStyle(el).animationName), 'none');
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     assert.equal(await pulse.evaluate(el => getComputedStyle(el).animationName), 'net-intake');

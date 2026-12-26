@@ -61,11 +61,13 @@ A dash indicates missing or expired data. Zero means measured inactivity.
 
 Highlighted lines represent positive measurements. The two download routes
 share one scale. Lines feeding FUSE show each source's share of total
-delivery. Branches from FUSE to individual readers use a bounded
-logarithmic scale in Mbps so small rates remain visible beside large
-ones. A reader's width depends only on its own rate. Individual sampling
-intervals can differ from the combined FUSE interval, so the numbers
-may not add up. The five animation speeds indicate rate bands.
+delivery. Branches from FUSE use that same scale when every open session
+has a fresh rate and their sum is within 1% of the positive FUSE total.
+This allows for small differences between sample windows. Each branch
+shows its share of the reader sum. On narrow screens the line between
+readers shows the share still going to readers below it.
+Outside that tolerance or with missing rates, reader widths use a bounded
+logarithmic scale in Mbps. The five animation speeds indicate rate bands.
 
 The delivery breakdown shows each source's rate and share of the total.
 Percentages can differ from 100% because of rounding or unattributed
