@@ -37,10 +37,13 @@ media scan can contribute to either count.
 | `frontier_offset` | Exclusive file offset reached by consecutive verified pieces alone from that same point. |
 | `peers`, `seeders`, `rate_bps` | Connected peer and seeder counts and useful download bytes per second for the whole torrent. |
 
-For torrents, `last_read_offset` and `last_read_end` describe one inner
-read recorded by the time-to-first-byte (TTFF) instrumentation. A later
-repair or timeout can discard those bytes before FUSE replies to the
-reader.
+For torrents, `last_read_offset` and `last_read_end` describe the latest
+successful nonempty FUSE reply attributable to this session. They cover
+the whole request after repair. In-place subtitle filtering preserves
+the offsets. A cancellation, timeout, failed projection or repair split
+between sessions does not advance this position. Older Core versions and
+`/api/sessions` report the last inner read, which can include bytes that
+FUSE ultimately discards.
 
 Ahead and frontier reuse the open session calculation, bounded to 1 GiB
 past the read. Piece lookup uses only the live in-memory torrent. A miss

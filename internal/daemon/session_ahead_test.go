@@ -116,9 +116,9 @@ func TestMinAheadBytesGrace(t *testing.T) {
 		t.Fatalf("grace is %v, the deployment's alert assumes 60s", aheadWarmupGrace)
 	}
 	i := func(v int64) *int64 { return &v }
-	view := func(age, ahead int64, confirmed bool) sessionView {
+	view := func(age, ahead int64, active bool) sessionView {
 		v := sessionView{SessionAgeSeconds: i(age), AheadBytes: i(ahead)}
-		v.Confirmed = confirmed
+		v.activeReader = active
 		return v
 	}
 	if _, ok := minAheadBytes(nil); ok {
@@ -131,10 +131,10 @@ func TestMinAheadBytesGrace(t *testing.T) {
 		t.Fatalf("a session 60s old counts: %d %v", got, ok)
 	}
 	if _, ok := minAheadBytes([]sessionView{view(300, 1, false)}); ok {
-		t.Fatal("an unconfirmed session is not a play")
+		t.Fatal("an inactive reader must not lower the minimum")
 	}
 	noAhead := sessionView{SessionAgeSeconds: i(300)}
-	noAhead.Confirmed = true
+	noAhead.activeReader = true
 	got, ok := minAheadBytes([]sessionView{view(300, 9, true), view(10, 1, true), noAhead, view(400, 7, true)})
 	if !ok || got != 7 {
 		t.Fatalf("minimum over the eligible ones: %d %v", got, ok)
@@ -142,6 +142,7 @@ func TestMinAheadBytesGrace(t *testing.T) {
 }
 
 func TestAheadMetrics(t *testing.T) {
+	newTestApp(t)
 	resetSessionState(t)
 	body := scrape(t).Body.String()
 	if !strings.Contains(body, "# TYPE flodni_sessions_min_ahead_bytes gauge") ||
@@ -159,7 +160,7 @@ func TestAheadMetrics(t *testing.T) {
 
 	withAheadSources(t, aheadPieces(true, true, true, true, true, true, true, true, true, true, true, true), func(string, int64, int64) int64 { return 0 })
 	s := openAheadSession("/m/p.mkv", 1<<30, 1, 0, 2*time.Minute)
-	s.confirmed.Store(true)
+	liveAheadReader(t, s, nil)
 	// Piece length 100: 12 complete pieces from file offset 0 is 1150 bytes ahead.
 	body = scrape(t).Body.String()
 	if !strings.Contains(body, "\nflodni_sessions_min_ahead_bytes 1150\n") ||
@@ -172,7 +173,7 @@ func TestAheadMetrics(t *testing.T) {
 
 func TestAheadHistogramBuckets(t *testing.T) {
 	want := []float64{1 << 20, 4 << 20, 16 << 20, 32 << 20, 64 << 20, 128 << 20, 256 << 20, 512 << 20, 768 << 20, 1024 << 20}
-	h, _ := aheadStats(nil)
+	h := aheadHistogram(nil)
 	if len(h.Bounds) != len(want) || len(h.Counts) != len(want)+1 {
 		t.Fatalf("bounds %v counts %v", h.Bounds, h.Counts)
 	}

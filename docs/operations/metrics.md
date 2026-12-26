@@ -185,8 +185,8 @@ scraper on the same host or Docker network.
 | `flodni_engine_peer_churn_drops_total` | counter | `transport` | Peers dropped by the warmup-probe churn, `tcp` or `utp`. Process counter. |
 | `flodni_engine_gradient2_backoff_samples_total` | counter | none | Gradient2 limiter samples whose latency gradient was below 1, the loop reacting to rising latency. Stays 0 while the limiter is off, which is the default. Process counter. |
 | `flodni_sessions_open` | gauge | none | Sessions open now, the length of the `open` list of `/api/sessions`. |
-| `flodni_sessions_min_ahead_bytes` | gauge | none | The smallest `ahead_bytes` over open sessions that a play webhook confirmed and that opened more than 60 seconds ago (the first 60 seconds are left out, so a cold start does not flap it). No sample while no session qualifies: absent, not 0. Worked out at scrape. The alert to use: under 16 MiB for 60 s while a session is playing. |
-| `flodni_sessions_with_pump_gap` | gauge | none | Open torrent sessions confirmed by a play webhook where the first byte missing from both RAM and verified engine pieces falls before `pump_offset`, before EOF and less than 1 GiB from `last_read_end`. Counts from the first completed read. Zero when no gap is known. A gap alone does not establish a stall. |
+| `flodni_sessions_min_ahead_bytes` | gauge | none | Smallest measured `ahead_bytes` for active torrent readers at least 60 seconds after session open. Absent when none qualify. A known empty buffer reports zero. Suggested alert threshold is under 16 MiB for 60 s. |
+| `flodni_sessions_with_pump_gap` | gauge | none | Active torrent readers where the first byte missing from both RAM and verified engine pieces falls before `pump_offset`, before EOF and less than 1 GiB from `last_read_end`. Counts from the first completed read. Zero when no gap is known. A gap alone does not establish a stall. |
 | `flodni_session_ahead_bytes` | histogram | none | `ahead_bytes` of every open session that has one, sampled at scrape. Buckets 1, 4, 16, 32, 64, 128, 256, 512, 768 and 1024 MiB. Capped at 1 GiB, so the top bucket and `+Inf` hold sessions with 1 GiB or more ahead. |
 | `go_goroutines` | gauge | none | Goroutines that currently exist. |
 | `go_memstats_heap_inuse_bytes` | gauge | none | Bytes in in-use heap spans. |
@@ -200,6 +200,28 @@ scraper on the same host or Docker network.
 Every label value is exported at 0 from the start. Durations are in seconds
 and the buckets are fixed (1 ms to 120 s). Series names and labels are meant
 to be stable; buckets and help text are not.
+
+Both buffer gauges measure from the end of the last successful nonempty
+FUSE reply for the session, including any repaired bytes. A cancelled
+tail probe cannot move that position to EOF. The handle that delivered
+the reply must still be open, with another read pending or that delivery
+within `warm_start_idle_seconds` (default 6 s). A player reading in bursts
+can drop out between bursts. Reopening the file alone does not count.
+A stop or a delivered read ending at EOF excludes the reader. Missing
+coverage cannot establish an empty buffer.
+
+The histogram still counts every open session with an `ahead_bytes` value.
+Like `/api/sessions`, it measures from the last inner read, including
+bytes discarded before the final FUSE reply.
+
+By default, the session and its current playback record must both show
+confirmation. When you enable
+[Plex polling](../dashboard/playback-api.md#optional-plex-sessions), the
+gauges instead require a unique match for the current open handle in a
+sample under ten seconds old, with Plex reporting playing
+or buffering. Paused, ambiguous and missing matches are excluded. Scrapes
+make no Plex requests. These checks leave historical confirmation, reader
+budgets and playback controls unchanged.
 
 - Compare `flodni_cache_buffer_bytes` with the payload gauges. A short
   final piece can retain a full piece buffer. By default a queued head

@@ -35,7 +35,8 @@ type sessionView struct {
 	AheadBytes        *int64 `json:"ahead_bytes,omitempty"`
 	FrontierOffset    *int64 `json:"frontier_offset,omitempty"`
 	// gapOffset is the first byte known to be missing from both sources.
-	gapOffset *int64
+	gapOffset    *int64
+	activeReader bool // Current buffer warnings only. Confirmed is historical.
 	// stuckFor is how long the oldest read in flight has run; for the starved re-announce only.
 	stuckFor time.Duration
 	// The pump of the session's file, absent while none runs. They say why ahead_bytes is
@@ -139,6 +140,10 @@ func (s *TTFFSession) fillAhead(v *sessionView) {
 	s.readRangeMu.Lock()
 	off, end := s.lastOff.Load(), s.lastEnd.Load()
 	s.readRangeMu.Unlock()
+	s.fillAheadRange(v, off, end)
+}
+
+func (s *TTFFSession) fillAheadRange(v *sessionView, off, end int64) {
 	if off < 0 {
 		return
 	}
@@ -167,6 +172,10 @@ func openSessionViews(now time.Time) []sessionView { return openSessionViewsWher
 // openSessionViewsWhere is openSessionViews for the sessions keep accepts (nil: all), chosen
 // before the engine-touching ahead is computed.
 func openSessionViewsWhere(now time.Time, keep func(*TTFFSession) bool) []sessionView {
+	return sessionViews(now, keep, (*TTFFSession).fillAhead)
+}
+
+func sessionViews(now time.Time, keep func(*TTFFSession) bool, fill func(*TTFFSession, *sessionView)) []sessionView {
 	out := []sessionView{}
 	sessions.Range(func(_, val any) bool {
 		s := val.(*TTFFSession)
@@ -180,7 +189,7 @@ func openSessionViewsWhere(now time.Time, keep func(*TTFFSession) bool) []sessio
 		// The sources are sampled separately. Take the cursor first so a pump
 		// advancing during the coverage scan cannot turn its frontier into a gap.
 		s.fillPump(&v)
-		s.fillAhead(&v)
+		fill(s, &v)
 		out = append(out, v)
 		return true
 	})
@@ -193,14 +202,13 @@ func openSessionViewsWhere(now time.Time, keep func(*TTFFSession) bool) []sessio
 	return out
 }
 
-// minAheadBytes is the smallest ahead_bytes over the sessions that are playing: confirmed by
-// a play webhook, older than aheadWarmupGrace, with a computed ahead_bytes. false when none
-// qualifies, so the gauge has no sample rather than a 0 that would read as "about to run dry".
+// minAheadBytes takes the smallest measured buffer among active readers past
+// the grace period. No eligible reader leaves the gauge without a sample.
 func minAheadBytes(vs []sessionView) (int64, bool) {
 	var best int64
 	found := false
 	for _, v := range vs {
-		if !v.Confirmed || v.AheadBytes == nil || v.SessionAgeSeconds == nil ||
+		if !v.activeReader || v.AheadBytes == nil || v.SessionAgeSeconds == nil ||
 			*v.SessionAgeSeconds < int64(aheadWarmupGrace/time.Second) {
 			continue
 		}
@@ -211,38 +219,45 @@ func minAheadBytes(vs []sessionView) (int64, bool) {
 	return best, found
 }
 
-// aheadStats buckets every measured session and counts gaps in confirmed sessions.
-func aheadStats(vs []sessionView) (promtext.Histogram, int64) {
-	var gaps int64
+// aheadHistogram keeps the original TTFF measurements, even for inactive sessions.
+func aheadHistogram(vs []sessionView) promtext.Histogram {
 	h := promtext.Histogram{Bounds: aheadBoundsBytes, Counts: make([]int64, len(aheadBoundsBytes)+1)}
 	for _, v := range vs {
 		if v.AheadBytes == nil {
 			continue
 		}
-		if v.Confirmed && v.gapOffset != nil && v.PumpOffset != nil && *v.gapOffset < *v.PumpOffset {
-			gaps++
-		}
 		i := sort.SearchFloat64s(aheadBoundsBytes, float64(*v.AheadBytes))
 		h.Counts[i]++
 		h.Sum += float64(*v.AheadBytes)
 	}
-	return h, gaps
+	return h
+}
+
+func pumpGapCount(vs []sessionView) int64 {
+	var gaps int64
+	for _, v := range vs {
+		if v.activeReader && v.gapOffset != nil && v.PumpOffset != nil && *v.gapOffset < *v.PumpOffset {
+			gaps++
+		}
+	}
+	return gaps
 }
 
 // collectSessionAheadProm writes the ahead families from one snapshot at scrape.
 func collectSessionAheadProm(w *promtext.Writer) {
 	views := openSessionViews(time.Now())
+	histogram := aheadHistogram(views)
+	markActiveBufferReaders(time.Now(), views)
 	var minSample []promtext.Sample
 	if v, ok := minAheadBytes(views); ok {
 		minSample = append(minSample, promSample(v))
 	}
 	w.Gauge("flodni_sessions_min_ahead_bytes",
-		"Smallest ahead_bytes over open sessions that a play webhook confirmed and that are over 60 seconds old. No sample while there is none. Alert on it falling under 16 MiB.",
+		"Smallest measured ahead_bytes over active torrent readers at least 60 seconds old. No sample while none qualify.",
 		minSample...)
-	histogram, gaps := aheadStats(views)
 	w.Gauge("flodni_sessions_with_pump_gap",
-		"Confirmed open torrent sessions with a byte missing from both RAM and verified engine pieces before the pump cursor, within 1 GiB of the last read end.",
-		promSample(gaps))
+		"Active torrent readers with a byte missing from both RAM and verified engine pieces before the pump cursor, within 1 GiB of the last read end.",
+		promSample(pumpGapCount(views)))
 	w.Histogram("flodni_session_ahead_bytes",
 		"ahead_bytes of each open session at scrape: bytes the player can read from its last read offset without waiting, capped at 1 GiB.",
 		histogram)

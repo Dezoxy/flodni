@@ -141,7 +141,7 @@ var (
 
 // Each request holds its own start time so completing one of several reads
 // of the same handle advances the oldest-read gauge correctly.
-var fuseReadsInFlight sync.Map // *time.Time -> struct{}
+var fuseReadsInFlight sync.Map // *time.Time -> *MkvHandle for torrent demand, struct{} for other reads
 
 func oldestFuseRead(now time.Time) time.Duration {
 	var oldest time.Duration
@@ -202,7 +202,15 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 			subtitleMetrics.firstRead[outcome].Add(time.Since(started))
 		}()
 	}
-	fuseReadsInFlight.Store(&started, struct{}{})
+	var bufferOwner *TTFFSession
+	if len(dest) > 0 && off >= 0 && off < h.size {
+		if current, ok := sessions.Load(h.path); ok {
+			bufferOwner = current.(*TTFFSession)
+		}
+		fuseReadsInFlight.Store(&started, h)
+	} else {
+		fuseReadsInFlight.Store(&started, struct{}{})
+	}
 	defer fuseReadsInFlight.Delete(&started)
 	until := h.scanRetryUntil.Load()
 	scanRetryGuarded := until != nil && started.Before(*until)
@@ -235,6 +243,7 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 				return
 			}
 			delivery.commit(result.Size())
+			delivery.recordBufferRange(h, bufferOwner, off, result.Size())
 		}
 	}()
 	fuseCtx = readCtx

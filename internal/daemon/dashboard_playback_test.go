@@ -64,6 +64,7 @@ func TestDashboardPlayback(t *testing.T) {
 	s := openAheadSession(path, 2000, 1, 20, time.Minute)
 	s.hash = dashboardTestHash
 	s.lastEnd.Store(30)
+	s.lastDelivery = deliveredRange{off: 20, end: 30, at: time.Now().UnixNano()}
 	s.reads.Store(3)
 	s.bytesRead.Store(10)
 	s.firstDataAt.Store(s.openedAt.Load() + int64(21*time.Millisecond))
@@ -131,7 +132,8 @@ func TestDashboardSessionLimitBeforePieceLookup(t *testing.T) {
 	calls := 0
 	sessionFilePieces = func(string, int, int64, int64) *native.FilePieceMap { calls++; return nil }
 	for i := 1; i <= 65; i++ {
-		openAheadSession(fmt.Sprintf("/private/%d.mkv", i), 2000, 1, 10, time.Minute)
+		s := openAheadSession(fmt.Sprintf("/private/%d.mkv", i), 2000, 1, 10, time.Minute)
+		s.lastDelivery = deliveredRange{off: 0, end: 10, at: time.Now().UnixNano()}
 		if i >= 64 {
 			calls = 0
 			if rows := dashboardRows(t, i, true); len(rows) != 64 || calls != 64 {

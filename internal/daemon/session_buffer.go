@@ -1,0 +1,150 @@
+package daemon
+
+import "time"
+
+type deliveredRange struct {
+	openID       uint64
+	off, end, at int64
+}
+
+// Record the final positive FUSE reply, after all refills and any in-place
+// subtitle projection. A repair spanning sessions has no single owner.
+// The staged parts are bounded by the refill limit and checked read paths.
+func (d *deliveryRequest) recordBufferRange(h *MkvHandle, owner *TTFFSession, off int64, size int) {
+	if d.count == 0 || size <= 0 || off < 0 || off > h.size-int64(size) || h.released.Load() {
+		return
+	}
+	s := d.parts[0].session
+	// Cold opens and idle resumes can create a session during the read.
+	// An existing session, however, must still own the first part.
+	if owner != nil && owner != s {
+		return
+	}
+	if s == nil || s.closed.Load() || s.path != h.path || s.hash != h.openHash || s.size != h.size {
+		return
+	}
+	total := 0
+	for _, part := range d.parts[:d.count] {
+		if part.session != s {
+			return
+		}
+		total += part.n
+	}
+	if total == size {
+		s.readRangeMu.Lock()
+		s.lastDelivery = deliveredRange{openID: h.openID, off: off, end: off + int64(size), at: time.Now().UnixNano()}
+		s.readRangeMu.Unlock()
+	}
+}
+
+func (s *TTFFSession) deliveredRange() deliveredRange {
+	s.readRangeMu.Lock()
+	defer s.readRangeMu.Unlock()
+	return s.lastDelivery
+}
+
+func (s *TTFFSession) fillDeliveredAhead(v *sessionView) {
+	if reply := s.deliveredRange(); reply.at != 0 {
+		s.fillAheadRange(v, reply.off, reply.end)
+		// Before EOF, a truncated piece map cannot establish an empty buffer.
+		if reply.end < s.size && v.AheadBytes != nil && *v.AheadBytes == 0 && v.gapOffset == nil {
+			v.AheadBytes, v.FrontierOffset = nil, nil
+		}
+	}
+}
+
+// A session can close or be replaced while coverage is being measured.
+// Check the live record separately from the sticky TTFF confirmation.
+func (v *sessionView) currentBufferPlayback(plex bool) *TTFFSession {
+	if !plex && !v.Confirmed {
+		return nil
+	}
+	session, _ := sessions.Load(v.Path)
+	s, _ := session.(*TTFFSession)
+	if s == nil || s.id != v.ID || s.closed.Load() {
+		return nil
+	}
+	entry, _ := app.playbackRegistry.Load(v.Path)
+	ps, _ := entry.(*PlaybackState)
+	if ps == nil {
+		return nil
+	}
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	if ps.Hash != v.Hash || ps.IsStopped || !plex && !ps.IsHealthy {
+		return nil
+	}
+	return s
+}
+
+// markActiveBufferReaders annotates snapshot copies only. A reopen can refresh
+// TTFF's idle clock without serving a byte. Use demand from the live FUSE open
+// itself, including a blocked read after the previous delivery has gone quiet.
+func markActiveBufferReaders(now time.Time, views []sessionView) {
+	if len(views) == 0 || gc() == nil {
+		return
+	}
+	plex := dashboardPlexEnabled()
+	playing := make(map[dashboardPlexRow]dashboardPlexOpen)
+	if plex {
+		if p := processDashboardPlex.Load(); p != nil {
+			for open, observation := range p.snapshotAt(now) {
+				if observation.State == "playing" || observation.buffering {
+					playing[open.row] = open
+				}
+			}
+		}
+	}
+
+	candidates := make(map[dashboardPlexRow]*sessionView)
+	for i := range views {
+		v := &views[i]
+		v.activeReader = false
+		key := dashboardPlexRow{path: v.Path, hash: v.Hash}
+		if v.Hash != "" && (!plex || playing[key].ID != 0) {
+			candidates[key] = v
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	pending := make(map[*MkvHandle]bool)
+	fuseReadsInFlight.Range(func(_, value any) bool {
+		if h, ok := value.(*MkvHandle); ok {
+			pending[h] = true
+		}
+		return true
+	})
+	window := primaryActiveWindow()
+	app.activeHandles.Range(func(k, _ any) bool {
+		h := k.(*MkvHandle)
+		key := dashboardPlexRow{path: h.path, hash: h.openHash}
+		v := candidates[key]
+		if v == nil || h.released.Load() {
+			return true
+		}
+		if open := playing[key]; plex && (open.ID != h.openID || open.OpenedAt != h.openedAt.UnixNano()) {
+			return true
+		}
+		s := v.currentBufferPlayback(plex)
+		if s == nil {
+			return true
+		}
+		reply := s.deliveredRange()
+		if reply.at == 0 || reply.openID != h.openID || reply.end >= v.Size {
+			return true
+		}
+		age := now.Sub(time.Unix(0, reply.at))
+		if !pending[h] && (age < 0 || age > window) {
+			return true
+		}
+		// Usually the last inner read ended at the successful reply's end.
+		// Recompute only if a discarded read changed that position.
+		if v.LastReadEnd == nil || *v.LastReadEnd != reply.end {
+			v.AheadBytes, v.FrontierOffset, v.gapOffset = nil, nil, nil
+			s.fillAheadRange(v, reply.off, reply.end)
+		}
+		v.activeReader = v.AheadBytes != nil && (*v.AheadBytes > 0 || v.gapOffset != nil)
+		return true
+	})
+}
