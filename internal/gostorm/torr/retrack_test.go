@@ -2,6 +2,7 @@ package torr
 
 import (
 	"bytes"
+	"encoding/base32"
 	"mime/multipart"
 	"reflect"
 	"testing"
@@ -290,6 +291,14 @@ func TestAddForStoredPrivateHashIgnoresRequestTrackers(t *testing.T) {
 	cases := map[string]func(t *testing.T) *torrent.TorrentSpec{
 		"magnet": func(t *testing.T) *torrent.TorrentSpec {
 			s, err := apiutils.ParseLink("magnet:?xt=urn:btih:" + hex + "&tr=" + foreignTr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return s
+		},
+		"base32 magnet": func(t *testing.T) *torrent.TorrentSpec {
+			encoded := base32.StdEncoding.EncodeToString(h[:])
+			s, err := apiutils.ParseLink("magnet:?xt=urn:btih:" + encoded + "&tr=" + foreignTr)
 			if err != nil {
 				t.Fatal(err)
 			}

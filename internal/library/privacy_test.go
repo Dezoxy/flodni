@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"encoding/base32"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -302,5 +303,21 @@ func TestDryRunMakesNoEngineCall(t *testing.T) {
 				t.Fatalf("a dry run called the engine: %v", calls)
 			}
 		})
+	}
+}
+
+func TestInspectBase32PrivateMagnetKeepsOnlySuppliedTracker(t *testing.T) {
+	file := torrentFile(t, true)
+	src, err := ParseTorrentFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := base32.StdEncoding.EncodeToString(mustHex(t, src.Hash))
+	eng := &fakeEngine{}
+	m := New(Config{GoStorm: eng})
+	_, _ = m.Inspect(t.Context(), InspectRequest{Hash: src.Hash, Magnet: BuildMagnet(encoded, "", src.Trackers),
+		Title: "Movie", TorrentFile: file, MetadataWait: 1})
+	if len(eng.magnets) != 1 || eng.magnets[0] != BuildMagnet(src.Hash, "", src.Trackers) {
+		t.Fatalf("private magnet changed its tracker set or did not use hex: %v", eng.magnets)
 	}
 }

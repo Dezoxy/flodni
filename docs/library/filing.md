@@ -43,6 +43,18 @@ renamed and its registry row is never re-keyed, and stubs are found by the
 
 ## Engine add semantics
 
+Library add and inspect accept a literal `xt=urn:btih:` followed by 40 hex
+digits or 32 unpadded Base32 characters. Either case works. Every BTIH and
+the optional `hash` field must name the same torrent. An invalid or conflicting
+identity returns HTTP 400 before any engine call. Equivalent forms share one
+lowercase hex hash for engine requests, stored records and stubs. The library
+leaves the supplied tracker parameters intact.
+
+A hybrid magnet can include `xt=urn:btmh:1220` followed by 64 hex digits
+after the v1 BTIH. Bridge and the library preserve this supplementary v2 hash
+and reject conflicting repeats. GoStorm uses the v1 hash alone. It does not
+verify the v2 hash against the content. V2-first and v2-only links are refused.
+
 An add through the engine (`POST /torrents`, `/stream`, `/torrent/upload`, and
 the library's add and inspect, which call `POST /torrents`) starts from the
 link or file it was given, and for a hash the engine already stores it

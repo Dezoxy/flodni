@@ -483,16 +483,58 @@ def torrent_identity(data):
 
 
 def magnet_identity(magnet):
-    """Return (info hash, name) of a magnet link; the hash as lower-case hex."""
-    query = urllib.parse.parse_qs(urllib.parse.urlsplit(magnet).query)
-    for xt in query.get("xt", []):
-        if xt.lower().startswith("urn:btih:"):
-            value = xt[9:]
-            if len(value) == 32:
-                value = base64.b32decode(value.upper()).hex()
-            if re.fullmatch(r"[0-9a-fA-F]{40}", value):
-                return value.lower(), (query.get("dn") or [""])[0]
-    raise ValueError("magnet has no BitTorrent v1 info hash")
+    """Return the same lowercase hex identity and display name used for filing."""
+    info_hash, name, _ = normalize_magnet(magnet)
+    return info_hash, name
+
+
+def normalize_magnet(magnet):
+    """Validate all identities before claiming a job. Leave tracker bytes alone."""
+    if not magnet.startswith("magnet:?") or re.search(r"[\x00-\x1f\x7f]", magnet):
+        raise ValueError("only magnets are accepted as URLs")
+    query, fragment, suffix = magnet[8:].partition("#")
+    fields = query.split("&")
+    info_hash = None
+    supplementary = None
+    literal = False
+    for index, field in enumerate(fields):
+        # GoStorm turns &amp; into & before parsing. Check both interpretations.
+        escaped = index > 0 and field.startswith("amp;")
+        if escaped:
+            field = field[4:]
+        key, _, value = field.partition("=")
+        if urllib.parse.unquote_plus(key).lower() != "xt":
+            lower = field.lower()
+            if "xt=urn:btih:" in lower or "xt=urn:btmh:" in lower:
+                raise ValueError("ambiguous magnet identity")
+            continue
+        # GoStorm uses the first BTIH. Keep a hybrid's supplementary v2 hash
+        # unchanged, checking only its format and agreement with any repeats.
+        if (
+            literal
+            and key == "xt"
+            and re.fullmatch(r"urn:btmh:1220[0-9a-fA-F]{64}", value)
+        ):
+            if supplementary is not None and supplementary != value.lower():
+                raise ValueError("conflicting v2 hashes")
+            supplementary = value.lower()
+            continue
+        if key != "xt" or not re.fullmatch(
+            r"urn:btih:([0-9a-f]{40}|[a-z2-7]{32})", value, re.ASCII | re.IGNORECASE
+        ):
+            raise ValueError("invalid magnet identity")
+        candidate = value[9:].lower()
+        if len(candidate) == 32:
+            candidate = base64.b32decode(candidate.upper()).hex()
+        if info_hash is not None and candidate != info_hash:
+            raise ValueError("conflicting magnet identities")
+        info_hash = candidate
+        literal |= not escaped
+        fields[index] = ("amp;" if escaped else "") + "xt=urn:btih:" + info_hash
+    if not literal:
+        raise ValueError("magnet has no BitTorrent v1 info hash")
+    name = urllib.parse.parse_qs(query.replace("&amp;", "&")).get("dn", [""])[0]
+    return info_hash, name, "magnet:?" + "&".join(fields) + fragment + suffix
 
 
 # Optional, operator-supplied public trackers. Only a verified public torrent
@@ -3948,9 +3990,7 @@ class Bridge(BaseHTTPRequestHandler):
                 )
             for url in filter(None, fields.get("urls", "").splitlines()):
                 # Radarr and Sonarr fetch .torrent links themselves.
-                if not url.startswith("magnet:"):
-                    raise ValueError("only magnets are accepted as URLs")
-                info_hash, name = magnet_identity(url)
+                info_hash, name, url = normalize_magnet(url)
                 grabs.append(
                     (info_hash, name if name.strip() else info_hash, None, url)
                 )

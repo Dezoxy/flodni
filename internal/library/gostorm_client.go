@@ -9,7 +9,6 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 
@@ -100,12 +99,10 @@ func (c *GoStormClient) AddTorrent(ctx context.Context, magnet, title string) (s
 // echoing a hash: the torrent may never have been taken, so its later silence says
 // nothing about the release.
 func (c *GoStormClient) AddTorrentConfirmed(ctx context.Context, magnet, title string) (string, bool, error) {
-	m := regexp.MustCompile(`xt=urn:btih:([a-fA-F0-9]{32,40})`)
-	match := m.FindStringSubmatch(magnet)
-	if len(match) < 2 {
-		return "", false, fmt.Errorf("cannot extract hash from magnet")
+	hash, magnet, err := normalizeMagnet(magnet)
+	if err != nil {
+		return "", false, err
 	}
-	hash := strings.ToLower(match[1])
 
 	body := map[string]interface{}{
 		"action":     "add",
@@ -159,7 +156,11 @@ func (c *GoStormClient) AddTorrentConfirmed(ctx context.Context, magnet, title s
 		Hash string `json:"hash"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err == nil && result.Hash != "" {
-		return strings.ToLower(result.Hash), true, nil
+		echo := strings.TrimSpace(result.Hash)
+		if !reBareBtih.MatchString(echo) || canonicalHashKey(echo) != hash {
+			return "", false, fmt.Errorf("gostorm returned an info hash that does not match the request")
+		}
+		return hash, true, nil
 	}
 
 	// 2xx with nothing usable in the body: the hash is the one we sent, not one the

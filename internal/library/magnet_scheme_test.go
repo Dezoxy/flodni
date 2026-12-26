@@ -19,7 +19,30 @@ const (
 	b32   = "abcdefghijklmnopqrstuvwxyz234567"
 )
 
+var hybridV2 = "xt=urn:btmh:1220" + strings.Repeat("aB", 32)
+
 var badMagnets = []string{
+	"magnet:?" + hybridV2,
+	"magnet:?" + hybridV2 + "&xt=urn:btih:" + hex40,
+	"magnet:?dn=x&amp;" + hybridV2 + "&xt=urn:btih:" + hex40,
+	"magnet:?dn=x&amp;xt=urn:btih:" + hex40 + "&" + hybridV2 + "&xt=urn:btih:" + hex40,
+	"magnet:?xt=urn:btih:" + hex40 + "&dn=" + hybridV2,
+	"magnet:?xt=urn:btih:" + hex40 + "&%78t=urn:btmh:1220" + strings.Repeat("a", 64),
+	"magnet:?xt=urn:btih:" + hex40 + "&" + hybridV2 + "a",
+	"magnet:?xt=urn:btih:" + hex40 + "&" + hybridV2 + "&xt=urn:btmh:1220" + strings.Repeat("b", 64),
+	"magnet:?xt=urn:btih:" + hex40 + "&" + hybridV2 + "&amp;xt=urn:btih:" + b32,
+	" magnet:?xt=urn:btih:" + hex40,
+	"magnet:?xt=urn%3Abtih%3A" + hex40,
+	"magnet:?xt=urn:btih:" + hex40 + "&xt=urn:btih:" + b32,
+	"magnet:?xt=urn:btih:" + hex40 + "&amp;xt=urn:btih:" + b32,
+	"magnet:?xt=urn:btih:" + hex40 + "&%78t=urn%3Abtih%3A" + b32,
+	"magnet:?xt=urn:btih:" + hex40 + "&xt=urn:btih:%zz",
+	"magnet:?xt=urn:btih:" + hex40 + "&xt=urn:btih:bad",
+	"magnet:?xt=urn:btih:" + hex40 + "&xt=",
+	"magnet:?xt=urn:btih:" + hex40 + "&xt=urn:btmh:" + hex40,
+	"magnet:?xt=urn:btih:" + hex40 + "&dn=xt=urn:btih:" + b32,
+	"magnet:?xt=urn:btih:" + b32[:31] + "=",
+	"magnet:?xt=urn:btih:" + b32[:31] + "0",
 	"http://host/x?xt=urn:btih:" + hex40,
 	"https://host/x?xt=urn:btih:" + hex40,
 	"file:///etc/passwd?xt=urn:btih:" + hex40,
@@ -147,5 +170,37 @@ func TestAValidMagnetStillReachesTheEngine(t *testing.T) {
 	}
 	if got := eng.seen(); len(got) == 0 || got[0] != "ListTorrents" {
 		t.Errorf("engine calls = %v, want the inspect to run", got)
+	}
+}
+
+func TestAddRefusesConflictingHashAndMagnetBeforeEngineContact(t *testing.T) {
+	m, eng := scopedManager(t)
+	for _, hash := range []string{hex40, "malformed"} {
+		_, err := m.Add(t.Context(), AddRequest{Title: "Movie", Hash: hash, Magnet: "magnet:?xt=urn:btih:" + b32})
+		var le *Error
+		if !errors.As(err, &le) || le.Status != http.StatusBadRequest || len(eng.seen()) != 0 {
+			t.Errorf("hash %q: err=%v, engine calls=%v", hash, err, eng.seen())
+		}
+	}
+}
+
+func TestIdentityRequiresASCIIHashBeforeFolding(t *testing.T) {
+	magnet := "magnet:?xt=urn:btih:" + b32
+	for _, hash := range []string{strings.Replace(b32, "k", "\u212a", 1), strings.Replace(b32, "i", "\u0130", 1)} {
+		for _, link := range []string{"", magnet} {
+			m, eng := scopedManager(t)
+			_, addErr := m.Add(t.Context(), AddRequest{Title: "Movie", Hash: hash, Magnet: link})
+			_, inspectErr := m.Inspect(t.Context(), InspectRequest{Title: "Movie", Hash: hash, Magnet: link})
+			for action, err := range map[string]error{"add": addErr, "inspect": inspectErr} {
+				var le *Error
+				if !errors.As(err, &le) || le.Status != http.StatusBadRequest || len(eng.seen()) != 0 {
+					t.Errorf("%s accepted a non-ASCII hash %q, err=%v, engine calls=%v", action, hash, err, eng.seen())
+				}
+			}
+		}
+	}
+	got, _, err := resolveIdentity(" "+strings.ToUpper(b32)+" ", magnet)
+	if err != nil || got != canonicalHashKey(b32) {
+		t.Fatalf("trimmed valid hash: %q, %v", got, err)
 	}
 }

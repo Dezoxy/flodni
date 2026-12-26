@@ -324,7 +324,8 @@ class MetadataBoundaries(LocalBridgeTest):
         _, name, trackers, private = self.bridge.torrent_metadata(metainfo)
         self.assertEqual((name, trackers, private), ("Árví", ["one", "two"], 1))
         magnet = "magnet:?xt=urn:other:a&xt=urn:btih:bad&xt=urn:btih:" + "F" * 40
-        self.assertEqual(self.bridge.magnet_identity(magnet), ("f" * 40, ""))
+        with self.assertRaises(ValueError):
+            self.bridge.magnet_identity(magnet)
         with self.assertRaises(ValueError):
             self.bridge.magnet_identity("magnet:?xt=urn:btih:bad")
 
