@@ -175,16 +175,19 @@ func TestAvailabilityCancelsOutstandingAfterMiss(t *testing.T) {
 
 func TestAvailabilityRefusals(t *testing.T) {
 	for _, tc := range []struct {
-		name, response string
-		missing        bool
+		name, response    string
+		missing, provider bool
 	}{
-		{"missing", "430 private", true},
-		{"number missing", "423 private", true},
-		{"wrong id", "223 0 <other@test>", false},
-		{"no id", "223 0", false},
-		{"bad number", "223 ? <private@test>", false},
-		{"unexpected status", "201 0 <private@test>", false},
-		{"temporarily unavailable", "480 private", false},
+		{"missing", "430 private", true, false},
+		{"number missing", "423 private", true, false},
+		{"wrong id", "223 0 <other@test>", false, true},
+		{"no id", "223 0", false, true},
+		{"bad number", "223 ? <private@test>", false, true},
+		{"unexpected status", "201 0 <private@test>", false, true},
+		{"temporarily unavailable", "400 private", false, true},
+		{"authentication required", "480 private", false, false},
+		{"authentication rejected", "481 private", false, false},
+		{"permission denied", "502 private", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := statProvider(t, false, func(string) string { return tc.response })
@@ -194,6 +197,9 @@ func TestAvailabilityRefusals(t *testing.T) {
 			wantReason := reasonArticleUnconfirmed
 			if tc.missing {
 				wantReason = reasonArticleMissing
+			}
+			if errors.Is(err, ErrProviderOther) != tc.provider || errors.Is(err, ErrProviderTimeout) {
+				t.Errorf("STAT provider evidence = %v, want other %v", err, tc.provider)
 			}
 			if got := RejectionReason(err); got != wantReason {
 				t.Fatalf("reason = %q, want %q", got, wantReason)

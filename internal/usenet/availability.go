@@ -88,17 +88,18 @@ func (p *Provider) statArticle(ctx context.Context, id string) error {
 		if confirmedMissingArticle(reply.Err) {
 			return reject(reasonArticleMissing, ErrUnsupported)
 		}
-		return reject(reasonArticleUnconfirmed, errStatUnconfirmed)
+		return probeError(reply.Err, reject(reasonArticleUnconfirmed, errStatUnconfirmed))
 	}
 	fields := strings.SplitN(reply.Status, " ", 4)
 	if fields[0] == "430" || fields[0] == "423" {
 		return reject(reasonArticleMissing, ErrUnsupported)
 	}
 	if len(fields) < 3 || fields[0] != "223" || fields[2] != "<"+id+">" {
-		return reject(reasonArticleUnconfirmed, errStatUnconfirmed)
+		code, _ := strconv.Atoi(fields[0]) // An unrecognized status carries no evidence.
+		return probeStatus(code, reject(reasonArticleUnconfirmed, errStatUnconfirmed))
 	}
 	if _, err := strconv.ParseUint(fields[1], 10, 64); err != nil {
-		return reject(reasonArticleUnconfirmed, errStatUnconfirmed)
+		return providerFailure{reject(reasonArticleUnconfirmed, errStatUnconfirmed), ErrProviderOther}
 	}
 	return nil
 }

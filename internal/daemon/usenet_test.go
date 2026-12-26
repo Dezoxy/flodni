@@ -219,6 +219,9 @@ func TestUsenetUpload(t *testing.T) {
 		req := httptest.NewRequest(method, "/api/library/nzb", strings.NewReader(content))
 		rec := httptest.NewRecorder()
 		h(rec, req)
+		if values := rec.Header().Values("X-Flodni-NZB-Failure"); len(values) != 0 && code != 502 && code != 504 {
+			t.Fatalf("unexpected failure header for %d: %v", code, values)
+		}
 		if rec.Code != code || strings.Contains(rec.Body.String(), "one@example.org") {
 			t.Fatalf("want %d and no message IDs, got %d %q", code, rec.Code, rec.Body.String())
 		}
@@ -274,14 +277,36 @@ func TestUsenetUpload(t *testing.T) {
 			t.Fatalf("unexpected NZB rejection: %v %q", rec.Header(), rec.Body.String())
 		}
 	}
-	failure = errors.New("provider detail one@example.org")
-	if rec := call(handler, "POST", nzb, 502); rec.Header().Get(nzbReasonHeader) != "" {
-		t.Fatal("unknown provider error exposed a reason")
+	for _, tc := range []struct {
+		err  error
+		code int
+		want string
+	}{
+		{errors.New("provider_timeout one@example.org"), 502, ""},
+		{context.DeadlineExceeded, 504, ""},
+		{usenet.ErrProviderTimeout, 502, "provider_timeout"},
+		{usenet.ErrProviderOther, 502, "provider_other"},
+		{errors.Join(usenet.ErrProviderTimeout, context.DeadlineExceeded), 504, "provider_timeout"},
+		{errors.Join(usenet.ErrProviderOther, context.DeadlineExceeded), 504, "provider_other"},
+	} {
+		failure = tc.err
+		rec := call(handler, "POST", nzb, tc.code)
+		wantBody := "NZB import failed\n"
+		if tc.code == 504 {
+			wantBody = "NZB import timed out\n"
+		}
+		values := rec.Header().Values("X-Flodni-NZB-Failure")
+		if len(values) > 1 || (len(values) == 1) != (tc.want != "") || rec.Header().Get("X-Flodni-NZB-Failure") != tc.want ||
+			rec.Header().Get(nzbReasonHeader) != "" || rec.Body.String() != wantBody {
+			t.Errorf("%d: headers %v, body %q, want failure %q", tc.code, rec.Header(), rec.Body.String(), tc.want)
+		}
 	}
-	failure = context.DeadlineExceeded
-	call(handler, "POST", nzb, 504)
-	failure = usenet.ErrCatalogFull
+	failure = errors.Join(usenet.ErrCatalogFull, usenet.ErrProviderOther)
 	call(handler, "POST", nzb, 507)
+	failure = errors.Join(usenet.ErrManifestConflict, usenet.ErrProviderTimeout)
+	call(handler, "POST", nzb, 409)
+	failure = errors.Join(usenet.ErrUnsupported, usenet.ErrProviderOther)
+	call(handler, "POST", nzb, 422)
 	failure = nil
 	rec := call(handler, "POST", nzb, 201)
 	var result struct {
@@ -327,6 +352,9 @@ func TestUsenetCheck(t *testing.T) {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		handler(rec, httptest.NewRequest(method, "/api/library/nzb/check", strings.NewReader(data)))
+		if rec.Header().Get("X-Flodni-NZB-Failure") != "" {
+			t.Fatal("recheck exposed an upload-only failure header")
+		}
 		if rec.Code != want || strings.Contains(rec.Body.String(), "example.invalid") || rec.Header().Get("Cache-Control") != "no-store" {
 			t.Fatalf("want %d without provider details, got %d %q", want, rec.Code, rec.Body.String())
 		}
@@ -367,6 +395,7 @@ func TestUsenetCheck(t *testing.T) {
 		{nil, 200, "available"},
 		{usenet.ErrUnsupported, 200, "missing"},
 		{errors.New("provider detail a@example.invalid"), 502, ""},
+		{usenet.ErrProviderOther, 502, ""},
 		{context.DeadlineExceeded, 504, ""},
 	} {
 		failure = tc.err

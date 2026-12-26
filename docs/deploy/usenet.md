@@ -122,6 +122,25 @@ articles again and reuses the same manifest if its contents match.
 | 503 | Usenet is configured and unavailable. Check Usenet status before retrying. |
 | 507 | Check catalog usage and state disk capacity. |
 
+### Temporary probe failures
+
+Only `POST /api/library/nzb` can include `X-Flodni-NZB-Failure` on HTTP 502
+or 504. This optional header carries one fixed value from an article body
+or availability probe.
+
+- `provider_timeout` indicates an NNTP response deadline or a network
+  timeout. A local slot wait, dispatch timeout or expired admission budget
+  alone does not establish a provider timeout.
+- `provider_other` indicates an invalid article body or STAT response,
+  a protocol or checksum failure, or an explicit NNTP service fault.
+
+Treat an absent, repeated or unknown value as inconclusive. Older Core
+versions omit the header. Authentication, storage and local queue failures
+carry no provider classification. The header excludes provider replies,
+article IDs and credentials. It does not change the status, body or retry
+policy. A confirmed missing article still uses HTTP 422 and the rejection
+reason `article_missing`. The library recheck route omits this header.
+
 ### Rejection reason header
 
 Flodni includes the optional `X-Flodni-NZB-Reason` response header when it

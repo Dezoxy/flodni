@@ -9,12 +9,15 @@ import (
 	"fmt"
 	"hash/crc32"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/javi11/nntppool/v5"
 )
 
 // Serve synthetic articles over a real TLS connection with a test-only trust root.
@@ -176,11 +179,14 @@ func TestProviderFetch(t *testing.T) {
 			t.Fatalf("bad article %s: %+v, %v", id, a, err)
 		} else if errors.Is(err, ErrUnsupported) != (id == "missing@test") {
 			t.Fatalf("unexpected missing-article classification for %s: %v", id, err)
+		} else if errors.Is(err, ErrProviderTimeout) || (id == "missing@test" && errors.Is(err, ErrProviderOther)) ||
+			(id == "nocrc@test" && !errors.Is(err, ErrProviderOther)) {
+			t.Errorf("unexpected BODY evidence for %s: %v", id, err)
 		}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
-	if _, err := p.Fetch(ctx, "stall@test"); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := p.Fetch(ctx, "stall@test"); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrProviderTimeout) {
 		t.Fatalf("stalled: %v", err)
 	}
 	if _, err := p.Fetch(ctx, "ok@test"); !errors.Is(err, context.DeadlineExceeded) {
@@ -277,6 +283,13 @@ func TestProviderPlaybackRetainsSlotDuringSlowAdmission(t *testing.T) {
 		imported <- err
 	}()
 	wantBody("head@test")
+
+	wait, cancelWait := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancelWait()
+	if _, err := p.Fetch(wait, "queued@test"); !errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrProviderTimeout) || errors.Is(err, ErrProviderOther) {
+		t.Fatalf("local maintenance slot deadline: %v", err)
+	}
 
 	admit, stopAdmission := context.WithCancel(ctx)
 	defer stopAdmission()
@@ -815,5 +828,69 @@ func TestPlaybackFailure(t *testing.T) {
 	_, err = p.FetchPlayback(ctx, "ok@test")
 	if !errors.Is(err, context.DeadlineExceeded) || PlaybackFailure(err) != "local" {
 		t.Fatalf("deadline before transfer: %v", err)
+	}
+}
+
+func TestProviderProbeFailureEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		raw  error
+		want error
+	}{
+		{&nntppool.AttemptTimeoutError{Provider: "private", Phase: nntppool.PhaseResponse}, ErrProviderTimeout},
+		{&nntppool.AttemptTimeoutError{Provider: "private", Phase: nntppool.PhaseDispatch, Cause: os.ErrDeadlineExceeded}, nil},
+		{os.ErrDeadlineExceeded, ErrProviderTimeout},
+		{nntppool.ErrCRCMismatch, ErrProviderOther},
+		{&nntppool.Error{Code: 400, Message: "private"}, ErrProviderOther},
+		{nntppool.ErrAuthRequired, nil},
+		{nntppool.ErrAuthRejected, nil},
+		{context.DeadlineExceeded, nil},
+		{context.Canceled, nil},
+		{errors.New("private provider_timeout"), nil},
+	} {
+		for _, cause := range []error{errStatUnconfirmed, errors.New("NNTP article fetch failed")} {
+			safe := reject(reasonArticleUnconfirmed, cause)
+			err := probeError(fmt.Errorf("private: %w", tc.raw), safe)
+			if !errors.Is(err, cause) || errors.Is(err, tc.raw) || err.Error() != safe.Error() || RejectionReason(err) != reasonArticleUnconfirmed {
+				t.Errorf("lost safe cause or retained provider detail: %v", err)
+			}
+			if errors.Is(err, ErrProviderTimeout) != (tc.want == ErrProviderTimeout) ||
+				errors.Is(err, ErrProviderOther) != (tc.want == ErrProviderOther) {
+				t.Errorf("probe evidence for %T = %v, want %v", tc.raw, err, tc.want)
+			}
+		}
+	}
+}
+
+func TestProviderProbeTimeoutOnWire(t *testing.T) {
+	for _, command := range []string{"BODY", "STAT"} {
+		t.Run(command, func(t *testing.T) {
+			started := make(chan struct{}, 10)
+			release := make(chan struct{})
+			defer close(release)
+			addr, roots, requests := articleServerWithGates(t, nil, nil, started, release)
+			client, err := nntppool.NewClient(t.Context(), []nntppool.Provider{{
+				Name: "private", Host: addr, Connections: 2, SkipPing: true,
+				Auth:           nntppool.Auth{Username: "reader", Password: "fixture"},
+				TLSConfig:      &tls.Config{ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12, RootCAs: roots},
+				AttemptTimeout: 200 * time.Millisecond,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = client.Close() }()
+			p := &Provider{maintenance: client, lifetime: t.Context(), connections: 4, active: make(map[string]bool), changed: make(chan struct{})}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if command == "BODY" {
+				_, err = p.Fetch(ctx, "stall@test")
+			} else {
+				err = p.CheckAvailable(ctx, []string{"stall@test"})
+			}
+			if !errors.Is(err, ErrProviderTimeout) || RejectionReason(err) != reasonArticleUnconfirmed ||
+				ctx.Err() != nil || strings.Contains(err.Error(), "private") || strings.Contains(err.Error(), "@") ||
+				(command == "BODY" && requests.Load() == 0) || (command == "STAT" && len(started) == 0) {
+				t.Fatalf("expected sanitized on-wire timeout, got %v", err)
+			}
+		})
 	}
 }

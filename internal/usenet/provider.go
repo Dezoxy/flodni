@@ -331,7 +331,7 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	traffic.Unlock()
 	if cause := ctx.Err(); cause != nil {
 		if lane == nntppool.LanePriority && errors.Is(cause, context.DeadlineExceeded) {
-			return Article{}, transferTimeout{cause}
+			return Article{}, providerFailure{cause, ErrProviderTimeout}
 		}
 		return Article{}, cause
 	}
@@ -343,13 +343,16 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	if err != nil {
 		// A provider error can contain the message ID or the full server reply.
 		safe := reject(reasonArticleUnconfirmed, errors.New("NNTP article fetch failed"))
+		if lane == nntppool.LaneNormal {
+			return Article{}, probeError(err, safe)
+		}
 		if cause, ok := errors.AsType[net.Error](err); lane == nntppool.LanePriority && ok && cause.Timeout() {
-			return Article{}, transferTimeout{safe}
+			return Article{}, providerFailure{safe, ErrProviderTimeout}
 		}
 		return Article{}, safe
 	}
 	if body.Encoding != nntppool.EncodingYEnc || !body.CRCValid || len(data) == 0 || len(data) != body.BytesDecoded {
-		return Article{}, reject(reasonArticleInvalid, errors.New("invalid or unverified yEnc article"))
+		return Article{}, invalidArticle(lane, "invalid or unverified yEnc article")
 	}
 	m := body.YEnc
 	// nntppool already subtracts one from =ypart begin. A single-part
@@ -360,7 +363,7 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	if m.Part < 1 || m.Total < 0 || (m.Total != 0 && m.Part > m.Total) ||
 		m.PartSize != int64(len(data)) || m.PartBegin < 0 || m.FileSize < m.PartSize ||
 		m.PartBegin > m.FileSize-m.PartSize || (m.Part == 1) != (m.PartBegin == 0) {
-		return Article{}, reject(reasonArticleInvalid, errors.New("inconsistent yEnc span"))
+		return Article{}, invalidArticle(lane, "inconsistent yEnc span")
 	}
 	traffic.Lock()
 	traffic.stats.DownloadedBytes += uint64(len(data))
@@ -373,16 +376,66 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	return article, nil
 }
 
-// Preserve the distinction between an expired local queue wait and a
-// transfer timeout without retaining a provider reply or changing errors.Is.
-type transferTimeout struct{ error }
+// These markers classify evidence without changing the existing safe error,
+// its rejection reason or its status. Never retain the raw NNTP reply.
+var (
+	ErrProviderTimeout = errors.New("NNTP provider timeout")
+	ErrProviderOther   = errors.New("NNTP provider error")
+)
 
-func (e transferTimeout) Unwrap() error { return e.error }
+type providerFailure struct {
+	error
+	kind error
+}
+
+func (e providerFailure) Unwrap() error        { return e.error }
+func (e providerFailure) Is(target error) bool { return target == e.kind }
+
+func invalidArticle(lane nntppool.Lane, message string) error {
+	safe := reject(reasonArticleInvalid, errors.New(message))
+	if lane == nntppool.LaneNormal {
+		return providerFailure{safe, ErrProviderOther}
+	}
+	return safe
+}
+
+// probeError is shared by admission BODY and STAT. An expired context also
+// implements net.Error, and a pool attempt may expire before dispatch.
+func probeError(raw, safe error) error {
+	if attempt, ok := errors.AsType[*nntppool.AttemptTimeoutError](raw); ok {
+		if attempt.Phase == nntppool.PhaseResponse {
+			return providerFailure{safe, ErrProviderTimeout}
+		}
+		return safe
+	}
+	if errors.Is(raw, context.DeadlineExceeded) || errors.Is(raw, context.Canceled) {
+		return safe
+	}
+	if cause, ok := errors.AsType[net.Error](raw); ok && cause.Timeout() {
+		return providerFailure{safe, ErrProviderTimeout}
+	}
+	if reply, ok := errors.AsType[*nntppool.Error](raw); ok {
+		return probeStatus(reply.Code, safe)
+	}
+	if errors.Is(raw, nntppool.ErrCRCMismatch) || errors.Is(raw, nntppool.ErrProtocolDesync) {
+		return providerFailure{safe, ErrProviderOther}
+	}
+	return safe
+}
+
+// STAT can return a status without an error. Accept invalid successful
+// replies and explicit service faults, leaving auth and access denials out.
+func probeStatus(code int, safe error) error {
+	if (code >= 200 && code < 300) || code == 400 || code == 403 || code == 503 {
+		return providerFailure{safe, ErrProviderOther}
+	}
+	return safe
+}
 
 // PlaybackFailure classifies a failed demand read for aggregate telemetry.
 // Only a definitive provider miss counts as a missing article.
 func PlaybackFailure(err error) string {
-	if _, ok := errors.AsType[transferTimeout](err); ok {
+	if errors.Is(err, ErrProviderTimeout) {
 		return "provider_timeout"
 	}
 	switch RejectionReason(err) {
