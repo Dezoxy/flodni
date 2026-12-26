@@ -119,9 +119,9 @@ playback decisions, admission or concurrency limits.
 | `readers[].id` | number | Positive process-local uint64 for the torrent session or Usenet handle. |
 | `readers[].opened_at` | string | UTC RFC3339Nano open time. |
 | `readers[].confirmed` | boolean | Torrent session has a current or restored confirmation and no observed stop. A live player still needs a separate match. Always false for Usenet. |
-| `readers[].stalls` | number | Successful reads taking over one second since open. |
+| `readers[].stalls` | number | Reads taking over one second since open. Torrents count inner reads, so one FUSE request can add several stalls and can still fail. Usenet counts successful demand reads only. |
 | `readers[].stalls_after_seek` | number | Subset of stalls attributed to a seek. |
-| `readers[].failed_reads` | number | Torrent session failures or Usenet handle reads returning EIO or ETIMEDOUT. |
+| `readers[].failed_reads` | number | Torrent session failure observations can include both an exhausted refill and its parent. Usenet counts handle reads returning EIO or ETIMEDOUT. |
 
 Decode `key` to bytes before computing each HMAC locally. Use the exact
 UTF-8 path relative to the virtual mount, with slash separators and no
