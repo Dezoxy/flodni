@@ -34,3 +34,23 @@
 - An interrupted legacy `metaDL` job reports an error on restart.
   Check the library before retrying a submission. A previous
   admission may have completed even if the bridge lost its response.
+
+## Torrent journal recovery
+
+Implemented in source. Bridge checks all of `torrents.json` before
+starting recovery, updating counters or creating staging directories.
+The file must be a regular UTF-8 JSON file with unique keys. Reads and
+replacement writes are limited to 16 MiB. Bridge reserves space for
+restart messages and uses compact JSON near the limit. If the recovered
+records still exceed the limit, the original stays intact and startup
+stops. Legacy jobs keep blank display names. Completed jobs may still
+share a folder or lack timestamps. A bad saved [readiness selection](readiness.md)
+on an otherwise valid job still places that job on hold.
+
+If Bridge exits with `Bridge torrent state unavailable`, keep it stopped.
+Back up the original private state and staging together, preserving
+symlinks. Check permissions, file type and size. Repair a copy offline
+or restore a matching backup. Compare the jobs against application
+history and staging before removing any obsolete entries. Keep the
+original intact and never truncate the file to fit the limit.
+Run [the staging check](staging.md) before restarting one instance.
