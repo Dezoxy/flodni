@@ -27,6 +27,10 @@ var (
 	playbackCSS []byte
 	//go:embed web/playback.mjs
 	playbackJS []byte
+	//go:embed web/reliability.css
+	reliabilityCSS []byte
+	//go:embed web/reliability.mjs
+	reliabilityJS []byte
 	//go:embed web/cache.css
 	cacheCSS []byte
 	//go:embed web/cache.mjs
@@ -75,6 +79,8 @@ func registerAssets(mux *http.ServeMux) {
 	asset("/live-network.mjs", "text/javascript", networkJS)
 	asset("/playback.css", "text/css", playbackCSS)
 	asset("/playback.mjs", "text/javascript", playbackJS)
+	asset("/reliability.css", "text/css", reliabilityCSS)
+	asset("/reliability.mjs", "text/javascript", reliabilityJS)
 	asset("/cache.css", "text/css", cacheCSS)
 	asset("/cache.mjs", "text/javascript", cacheJS)
 	asset("/usenet.css", "text/css", usenetCSS)

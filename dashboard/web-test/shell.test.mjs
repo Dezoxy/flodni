@@ -191,7 +191,7 @@ test('search stays open for internal focus and closes on Tab away or a pointer e
 
 test('only registered views load, with the right refresh policy', async () => {
   const groups = {
-    Monitor: ['overview', 'live-network', 'playback', 'cache', 'usenet', 'trends'],
+    Monitor: ['overview', 'live-network', 'playback', 'reliability', 'cache', 'usenet', 'trends'],
     Library: ['movies-tv', 'imports'],
     System: ['service-health'],
   };

@@ -30,6 +30,7 @@ delivery with downloads or open Playback to inspect a session.
 | [Overview](../docs/dashboard/overview.md) | Open sessions, delivery rates and traffic history | Core |
 | [Live network](../docs/dashboard/live-network.md) | How data moves from peers and providers to readers | Core |
 | [Playback](../docs/dashboard/playback.md) | Concurrent sessions, stalls and optional Plex progress | Core |
+| [Reliability](../docs/dashboard/reliability.md) | Confirmed torrent outcomes by release and anonymous incidents | Core |
 | [Cache](../docs/dashboard/cache.md) | Read-ahead memory, disk use and quotas | Core |
 | [Usenet](../docs/dashboard/usenet.md) | Reader readiness, catalog issues and import history | Core and Bridge |
 | [Import trends](../docs/dashboard/trends.md) | Daily activity by application and protocol | Bridge |

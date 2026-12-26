@@ -190,6 +190,11 @@ func coreFields(in fields, out output, secrets []string) bool {
 		projectEngineHealth(in, out)
 	}
 	out["sessions_visible"], out["sessions"] = visible, sessions
+	if visible {
+		if history := playbackHistoryProjection(object(in["playback_history"])); history != nil {
+			out["playback_history"] = history
+		}
+	}
 	return true
 }
 

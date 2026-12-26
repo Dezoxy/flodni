@@ -35,6 +35,7 @@ verified by Core and included in its nonempty email allowlist.
 | `GET /overview.css`, `GET /overview.mjs` | Viewer | Overview assets |
 | `GET /live-network.css`, `GET /live-network.mjs` | Viewer | Live network assets |
 | `GET /playback.css`, `GET /playback.mjs` | Viewer | Playback assets |
+| `GET /reliability.css`, `GET /reliability.mjs` | Viewer | Reliability assets |
 | `GET /cache.css`, `GET /cache.mjs` | Viewer | Cache assets |
 | `GET /usenet.css`, `GET /usenet.mjs` | Viewer | Usenet assets |
 | `GET /trends.css`, `GET /trends.mjs` | Viewer | Import trends assets |
@@ -126,6 +127,9 @@ tracker URLs, file paths, hashes, job IDs and addresses stay private.
   Estimated buffer duration requires a known amount of data ahead.
   Older Core versions can omit the traffic and activity groups added by
   the [measurement update](install.md#release-pairing).
+- [Reliability](reliability.md) reads optional `playback_history` only
+  with explicit session visibility. Anonymous observations cover ended
+  confirmed torrent plays. They are separate from open session counts.
 - With [Plex sessions](playback-api.md#optional-plex-sessions) enabled,
   an exact match adds a `plex` object and confirms the displayed row for
   either source. A screened Plex title can replace `Hidden title`.

@@ -77,6 +77,7 @@ or [troubleshoot a failed check](dashboard/troubleshooting.md).
 | Configure access | [Listener and login](dashboard/install.md#private-listener-and-login), [optional sources](dashboard/install.md#optional-sources), [HTTP contract](dashboard/contracts.md#http-contract) |
 | Navigate | [Interface and service health](dashboard/interface.md), [overview](dashboard/overview.md) |
 | Inspect playback | [Playback](dashboard/playback.md), [session delivery and stalls](dashboard/activity.md), [live network](dashboard/live-network.md) |
+| Compare confirmed torrent plays by release | [Reliability and recent incidents](dashboard/reliability.md) |
 | Inspect storage | [Cache](dashboard/cache.md), [movies and TV](dashboard/movies-tv.md), [Usenet](dashboard/usenet.md) |
 | Follow imports | [Imports](dashboard/imports.md), [trends](dashboard/trends.md) |
 | Understand the data | [Contracts](dashboard/contracts.md), [Core summary](dashboard/core.md), [optional fields](dashboard/projection.md) |

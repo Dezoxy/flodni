@@ -6,6 +6,7 @@ const routes = {
   overview: { api: ['core'], selector: '.ov-session', evidence: '2 open · 1 confirmed', check: screeningRoom },
   'live-network': { api: ['core'], selector: '.net-panel', evidence: 'Peers 40' },
   playback: { api: ['core'], selector: '.pb-session', evidence: 'Winter Atlas', check: playback },
+  reliability: { api: ['core'], selector: '.rel-releases', evidence: 'Confirmed torrent plays', check: reliability },
   cache: { api: ['core'], selector: '.ca-main', evidence: '172.0 GiB', check: cache },
   usenet: { api: ['core', 'bridge'], selector: '.un-local', evidence: 'Connection limit · 8', check: usenet },
   trends: { api: ['bridge'], selector: '.tr-total', evidence: 'New jobs', check: trends },
@@ -358,6 +359,52 @@ async function cache(page) {
   await metric(page, 'Warm heads', '815');
   await metric(page, 'Warm tails', '743');
   await metric(page, 'Volume use', 'Unobserved');
+}
+
+async function reliability(page, lab) {
+  const panel = page.locator('.rel-summary');
+  assert.match(await panel.innerText(), /4 of 30 days observed/);
+  const coverage = panel.getByRole('img', { name: /Observed UTC dates/ });
+  assert.match(await coverage.getAttribute('aria-label'), /2026-12-04, 2026-12-20, 2026-12-31, 2027-01-02/);
+  assert.doesNotMatch(await page.locator('main').innerText(), /Winter Atlas/);
+  const releases = page.locator('.rel-releases tbody tr');
+  assert.equal(await releases.count(), 3);
+  assert.match(await releases.first().innerText(), /v2027.1.1/);
+  assert.match(await releases.nth(1).innerText(), /1 of 11/);
+  assert.match(await releases.last().innerText(), /—/);
+  await disclose(page, '.rel-counts');
+  const incidents = page.locator('.rel-incidents tbody tr');
+  assert.equal(await incidents.count(), 5);
+  assert.match(await incidents.first().innerText(), /04:14/);
+  assert.match(await incidents.first().innerText(), /0 ms/);
+  assert.match(await incidents.nth(1).innerText(), /Ineligible/);
+  assert.equal(await incidents.filter({ hasText: '03:01' }).count(), 2);
+  const filter = page.getByLabel('Incident release');
+  await filter.selectOption('v2026.12.29');
+  assert.equal(await incidents.count(), 1);
+  assert.match(await incidents.first().innerText(), /Interrupted/);
+  await filter.selectOption('dev');
+  assert.equal(await incidents.count(), 0);
+  await filter.selectOption('');
+  for (const width of [768, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.ok(await incidents.first().isVisible());
+    assert.ok(await releases.last().isVisible());
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'history overflow at ' + width);
+  }
+  lab.expect([]);
+  for (const [mode, pattern] of [['limited', /in memory/i], ['empty', /no confirmed/i],
+    ['hidden', /restricted/i], ['missing', /unavailable/i], ['unsupported', /unavailable/i]]) {
+    lab.reliability = mode;
+    await page.locator('#refresh').click();
+    await page.waitForSelector('main[aria-busy=false] .rel-summary');
+    assert.match(await panel.innerText(), pattern);
+    if (mode === 'limited') assert.match(await panel.innerText(), /truncated/i);
+    else assert.equal(await releases.count(), 0);
+    lab.expect(['core']);
+  }
+  lab.reliability = null;
+  await page.setViewportSize({ width: 1440, height: 940 });
 }
 
 async function usenet(page, lab) {

@@ -18,6 +18,7 @@ func TestDashboardAssets(t *testing.T) {
 		"/overview.mjs": "text/javascript", "/overview.css": "text/css",
 		"/live-network.mjs": "text/javascript", "/live-network.css": "text/css",
 		"/playback.mjs": "text/javascript", "/playback.css": "text/css",
+		"/reliability.mjs": "text/javascript", "/reliability.css": "text/css",
 		"/cache.mjs": "text/javascript", "/cache.css": "text/css",
 		"/usenet.mjs": "text/javascript", "/usenet.css": "text/css",
 		"/trends.mjs": "text/javascript", "/trends.css": "text/css",

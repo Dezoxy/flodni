@@ -69,7 +69,7 @@ test('dense desktop layouts preserve touch targets and scale with the reader’s
   assert.match(shell, /:root\s*\{[^}]*font-size:\s*87\.5%/);
   assert.match(shell, /\.toolbar\s*\{[^}]*min-height:\s*64px/);
   assert.match(shell, /\.view-link\s*\{[^}]*min-height:\s*40px/);
-  for (const view of ['overview', 'live-network', 'playback', 'cache', 'usenet', 'trends', 'imports', 'movies-tv']) {
+  for (const view of ['overview', 'live-network', 'playback', 'reliability', 'cache', 'usenet', 'trends', 'imports', 'movies-tv']) {
     const sheet = await readFile(new URL('../web/' + view + '.css', import.meta.url), 'utf8');
     assert.ok(sheet.includes(desktop), view + ' compact layout must leave touch screens unchanged');
   }

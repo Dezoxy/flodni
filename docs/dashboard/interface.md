@@ -18,6 +18,7 @@ in the browser.
 | Monitor | [Overview](overview.md) | `/#overview` | Core summary |
 | Monitor | [Live network](live-network.md) | `/#live-network` | Core summary |
 | Monitor | [Playback](playback.md) | `/#playback` | Core summary |
+| Monitor | [Reliability](reliability.md) | `/#reliability` | Core playback history |
 | Monitor | [Cache](cache.md) | `/#cache` | Core summary |
 | Monitor | [Usenet](usenet.md) | `/#usenet` | Core and Bridge summaries |
 | Monitor | [Import trends](trends.md) | `/#trends` | Bridge history |
