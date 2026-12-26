@@ -97,12 +97,27 @@ supplies the position. Dashboard `2026.12.6` added selectable
 [reader circles](../docs/dashboard/live-network.md#inspect-a-reader)
 with measured file delivery, device labels and optional viewer names.
 
-[Source version 2026.12.7](VERSION) adds
+Dashboard `2026.12.7` added
 [featured sessions](../docs/dashboard/overview.md#featured-sessions)
-and starts in Dark mode unless the browser has a saved theme.
+and made Dark mode the default for browsers without a saved theme.
 Optional [Plex artwork](../docs/dashboard/playback-api.md#optional-plex-artwork)
 requires a compatible Core, explicit opt-in and one extra viewer route.
 Dashboard needs no Plex credentials.
+
+[Source version 2026.12.8](VERSION) refines
+[estimated coverage](../docs/dashboard/activity.md#reading-estimated-coverage)
+in Playback and Live network. Both views expire slow-read warnings after
+30 seconds. Live network keeps active paths connected through FUSE and
+the reader split on desktop and narrow screens.
+
+With a compatible Core, [Cache](../docs/dashboard/cache.md) shows engine
+memory, waits and read-ahead gaps.
+[Reliability](../docs/dashboard/reliability.md) compares confirmed torrent
+plays by Core release and lists anonymous incidents. Bridge `2026.12.6`
+supplies Usenet admission timings, mounted check results and removals
+before staging. The Import trends view separates staging from final
+client outcomes. Older sources still work with fewer measurements.
+
 The [browser tests](../docs/dashboard/browser-tests.md) exercise up to
 64 synthetic sessions. Verify the
 [release pairing](../docs/dashboard/install.md#release-pairing) and
