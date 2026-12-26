@@ -9,6 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_bridge import LocalBridgeTest, synthetic_torrent
+from test_client_history import START, page
+from test_sonarr_grabs import grab
 
 
 class TorrentJobChecks(LocalBridgeTest):
@@ -465,8 +467,9 @@ class FilingHistoryChecks(LocalBridgeTest):
     def test_removed_during_sonarr_settle_skips_optional_refresh(self):
         b = self.bridge
         key = "a" * 40
-        job = self.pending_job(self.store, key, "Synthetic", "sonarr-cloud")
-        row = {"records": [{"episodeId": 1, "seriesId": 2}]}
+        with patch.object(b.time, "time", return_value=START):
+            job = self.pending_job(self.store, key, "Synthetic", "sonarr-cloud")
+        row = page(grab(1, downloadId=key))
         with (
             patch.object(b, "app_get", return_value=row) as get,
             patch.object(b.time, "sleep", side_effect=lambda _: self.store.remove(key)),

@@ -609,9 +609,11 @@ def request(
 
 def app_get(app, path, *, timeout=60):
     key = (KEY_DIR / f"{app}-key").read_text().strip()
-    return request(
-        APPS[app] + "/api/v3" + path, headers={"X-Api-Key": key}, timeout=timeout
-    )
+    url = APPS[app] + "/api/v3" + path
+    headers = {"X-Api-Key": key}
+    if app == "sonarr":
+        return _history_json(urllib.request.Request(url, headers=headers), timeout)
+    return request(url, headers=headers, timeout=timeout)
 
 
 HISTORY_PAGE_SIZE = 250
@@ -863,6 +865,31 @@ def _bounded_body(response, deadline, limit):
     raise ValueError("response too large")
 
 
+def _history_json(req, timeout):
+    deadline = time.monotonic() + timeout
+    with HTTP.open(req, timeout=timeout) as response:
+        if response.status != 200:
+            raise ValueError("unexpected client response")
+        lengths = [
+            v for k, v in response.headers.items() if k.lower() == "content-length"
+        ]
+        if lengths and (
+            len(lengths) != 1
+            or response.headers.get("Transfer-Encoding") is not None
+            or not re.fullmatch("[0-9]+", lengths[0])
+            or int(lengths[0]) > HISTORY_BODY_LIMIT
+        ):
+            raise ValueError("invalid client response length")
+        raw = _bounded_body(response, deadline, HISTORY_BODY_LIMIT)
+        if lengths and int(lengths[0]) != len(raw):
+            raise ValueError("incomplete client response")
+    return json.loads(
+        raw,
+        object_pairs_hook=_history_object,
+        parse_constant=_invalid_history_constant,
+    )
+
+
 def client_history(
     category,
     download_id,
@@ -903,23 +930,7 @@ def client_history(
             APPS[app].rstrip("/") + "/api/v3/history?" + query,
             headers={"X-Api-Key": key},
         )
-        deadline = time.monotonic() + HISTORY_TIMEOUT
-        with HTTP.open(req, timeout=HISTORY_TIMEOUT) as response:
-            if response.status != 200:
-                return _history_result("unavailable")
-            length = response.headers.get("Content-Length")
-            if length is not None and (
-                not re.fullmatch("[0-9]+", length) or int(length) > HISTORY_BODY_LIMIT
-            ):
-                return _history_result("unavailable")
-            raw = _bounded_body(response, deadline, HISTORY_BODY_LIMIT)
-            if length is not None and int(length) != len(raw):
-                return _history_result("unavailable")
-        page = json.loads(
-            raw,
-            object_pairs_hook=_history_object,
-            parse_constant=_invalid_history_constant,
-        )
+        page = _history_json(req, HISTORY_TIMEOUT)
         return classify_client_history(
             category,
             download_id,
@@ -1239,9 +1250,85 @@ def parse_form(content_type, body, *, filenames=False):
 # --- what was grabbed -----------------------------------------------------------------
 
 
-def refresh_sonarr_history(path, records, timeout):
+def sonarr_release_field(row, name):
+    data = row.get("data", {})
+    if not isinstance(data, dict):
+        raise TypeError("invalid Sonarr release")
+    values = [value for key, value in data.items() if key.casefold() == name]
+    if not values:
+        return None
+    if any(value != values[0] for value in values):
+        raise LookupError("conflicting Sonarr release fields")
+    return values[0]
+
+
+def sonarr_grabs(page, info_hash, added_on, *, initial=None):
+    """Keep distinct episodes from one complete, current Sonarr grab."""
+    records = _history_records(page)
+    if records is None or type(added_on) is not int or added_on <= 0:
+        raise LookupError("incomplete Sonarr history")
+    # IDs order the inserts even when the response is sorted newest first.
+    # A clock reversal would make the boundary between attempts unreliable.
+    now = time.time()
+    previous = 0
+    episodes = {}
+    releases = set()
+    stamps = set()
+    for row in sorted(records, key=lambda r: r["id"]):
+        if (
+            row.get("eventType") != "grabbed"
+            or not isinstance(row.get("downloadId"), str)
+            or row["downloadId"].lower() != info_hash.lower()
+        ):
+            raise LookupError("unexpected Sonarr history row")
+        stamp, _ = _history_time(row.get("date"))
+        if stamp < previous or stamp > now * HISTORY_TICKS_PER_SECOND:
+            raise LookupError("inconsistent Sonarr history dates")
+        previous = stamp
+        if stamp < (added_on + 1) * HISTORY_TICKS_PER_SECOND:
+            continue
+        if (
+            not isinstance(row.get("sourceTitle"), str)
+            or not row["sourceTitle"].strip()
+            or any(
+                type(row.get(key)) is not int or row[key] <= 0
+                for key in ("seriesId", "episodeId")
+            )
+        ):
+            raise LookupError("invalid Sonarr grab")
+        kind = sonarr_release_field(row, "releasetype")
+        guid = sonarr_release_field(row, "guid")
+        if kind not in (
+            None,
+            "Unknown",
+            "SingleEpisode",
+            "MultiEpisode",
+            "SeasonPack",
+        ) or (guid is not None and not isinstance(guid, str)):
+            raise LookupError("invalid Sonarr release")
+        releases.add((row["seriesId"], row["sourceTitle"], kind, guid))
+        stamps.add(stamp)
+        episodes.setdefault(row["episodeId"], row)
+    if initial and records and initial not in records:
+        raise LookupError("Sonarr grab changed during refresh")
+    if not episodes:
+        return []
+    if len(releases) != 1:
+        raise LookupError("ambiguous Sonarr grab")
+    _, _, kind, _ = releases.pop()
+    # Sonarr timestamps each member separately. Only an explicit pack or
+    # multi-episode release can establish a group across different timestamps.
+    if len(episodes) > 1 and (
+        kind in ("SingleEpisode", "Unknown")
+        or (len(stamps) > 1 and kind not in ("SeasonPack", "MultiEpisode"))
+    ):
+        raise LookupError("ambiguous Sonarr episode targets")
+    return list(episodes.values())
+
+
+def refresh_sonarr_history(path, records, timeout, info_hash, added_on, pack):
     try:
-        refreshed = (app_get("sonarr", path, timeout=timeout) or {}).get("records", [])
+        page = app_get("sonarr", path, timeout=timeout)
     except urllib.error.HTTPError as error:
         error.close()
         if error.code not in (429, 500, 502, 503, 504):
@@ -1250,16 +1337,25 @@ def refresh_sonarr_history(path, records, timeout):
         urllib.error.URLError,
         ConnectionError,
         TimeoutError,
-        http.client.IncompleteRead,
     ):
         pass
     else:
-        return refreshed or records
-    log("Sonarr history refresh temporarily unavailable; using the initial grab record")
+        return sonarr_grabs(page, info_hash, added_on, initial=records[0]) or records
+    if not pack:
+        log(
+            "Sonarr history refresh temporarily unavailable; using the initial grab record"
+        )
     return records
 
 
-def grab_history(app, info_hash, *, check_current=lambda: None):
+def grab_history(
+    app,
+    info_hash,
+    *,
+    added_on,
+    check_current=lambda: None,
+    single_season=lambda _: False,
+):
     """The grab records Radarr or Sonarr wrote for this download, waiting for them."""
     deadline = time.monotonic() + HISTORY_WAIT
     query = urllib.parse.urlencode(
@@ -1269,20 +1365,38 @@ def grab_history(app, info_hash, *, check_current=lambda: None):
     poll_interval = 3
     while True:
         check_current()
-        records = (app_get(app, path) or {}).get("records", [])
+        page = app_get(app, path)
         check_current()
+        records = (
+            sonarr_grabs(page, info_hash, added_on)
+            if app == "sonarr"
+            else (page or {}).get("records", [])
+        )
         if records:
-            # Sonarr may write the episode records of a multi-episode grab separately.
-            if (
-                app == "sonarr"
-                and len(records) == 1
-                and time.monotonic() + poll_interval < deadline
-            ):
+            if app != "sonarr" or len(records) != 1:
+                return records
+            # One ordinary grab gets a settling read. A declared pack needs
+            # another target or independent proof of a one-episode season.
+            kind = sonarr_release_field(records[0], "releasetype")
+            pack = kind in ("SeasonPack", "MultiEpisode")
+            checked = False
+            while time.monotonic() + poll_interval < deadline:
                 time.sleep(poll_interval)
                 remaining = deadline - time.monotonic()
-                if remaining > 0:
-                    check_current()
-                    return refresh_sonarr_history(path, records, min(60, remaining))
+                if remaining <= 0:
+                    break
+                check_current()
+                records = refresh_sonarr_history(
+                    path, records, min(60, remaining), info_hash, added_on, pack
+                )
+                if not pack or len(records) > 1:
+                    return records
+                if kind == "SeasonPack" and not checked:
+                    if single_season(records[0]):
+                        return records
+                    checked = True
+            if pack:
+                raise LookupError("incomplete Sonarr pack")
             return records
         if time.monotonic() > deadline:
             raise LookupError(f"{app} recorded no grab for {info_hash}")
@@ -1366,15 +1480,48 @@ def movie_title_conflict(movie, candidate):
 
 
 def library_request(
-    app, info_hash, *, release_title=None, info=None, check_current=lambda: None
+    app,
+    info_hash,
+    *,
+    added_on=None,
+    release_title=None,
+    info=None,
+    check_current=lambda: None,
 ):
     """The Library add fields for what Radarr or Sonarr grabbed with this hash."""
 
-    def metadata(path):
-        check_current()
-        return app_get(app, path)
+    prefetched = {}
 
-    records = grab_history(app, info_hash, check_current=check_current)
+    def metadata(path, *, prefetch=False):
+        check_current()
+        if path in prefetched:
+            return prefetched.pop(path)
+        result = app_get(app, path)
+        if prefetch:
+            prefetched[path] = result
+        return result
+
+    def single_season(row):
+        series = metadata(f"/series/{row['seriesId']}", prefetch=True)
+        seasons = series.get("seasons")
+        if not isinstance(seasons, list):
+            return False
+        episode = metadata(f"/episode/{row['episodeId']}", prefetch=True)
+        matches = [
+            s for s in seasons if s.get("seasonNumber") == episode.get("seasonNumber")
+        ]
+        if len(matches) != 1 or type(matches[0]["seasonNumber"]) is not int:
+            return False
+        total = (matches[0].get("statistics") or {}).get("totalEpisodeCount")
+        return type(total) is int and total == 1
+
+    records = grab_history(
+        app,
+        info_hash,
+        added_on=added_on,
+        check_current=check_current,
+        single_season=single_season,
+    )
     if app == "radarr":
         movie = metadata(f"/movie/{records[0]['movieId']}")
         if len(records) == 1:
@@ -1393,14 +1540,41 @@ def library_request(
         if movie.get("imdbId"):
             fields["imdb"] = movie["imdbId"]
         return fields
-    series = metadata(f"/series/{records[0]['seriesId']}")
-    episodes = [metadata(f"/episode/{r['episodeId']}") for r in records]
-    seasons = {e["seasonNumber"] for e in episodes}
+    series_id = records[0]["seriesId"]
+    series = metadata(f"/series/{series_id}")
+    if (
+        type(series.get("id")) is not int
+        or series["id"] != series_id
+        or not isinstance(series.get("title"), str)
+        or not series["title"].strip()
+    ):
+        raise ValueError("invalid Sonarr series")
+    seasons, numbers = set(), set()
+    for row in records:
+        episode = metadata(f"/episode/{row['episodeId']}")
+        if (
+            any(
+                type(episode.get(key)) is not int
+                for key in ("id", "seriesId", "seasonNumber", "episodeNumber")
+            )
+            or episode["id"] != row["episodeId"]
+            or episode["seriesId"] != series_id
+            or episode["seasonNumber"] < 0
+            or episode["episodeNumber"] <= 0
+        ):
+            raise ValueError("invalid Sonarr episode")
+        seasons.add(episode["seasonNumber"])
+        numbers.add(episode["episodeNumber"])
     if len(seasons) != 1:
         raise ValueError(f"grab spans seasons {sorted(seasons)}; file it by hand")
     fields = {"type": "tv", "title": series["title"], "season": seasons.pop()}
-    if len(episodes) == 1:
-        fields["episode"] = episodes[0]["episodeNumber"]
+    if len(numbers) == 1:
+        if len(records) > 1 and sonarr_release_field(records[0], "releasetype") in (
+            "SeasonPack",
+            "MultiEpisode",
+        ):
+            raise LookupError("conflicting Sonarr pack metadata")
+        fields["episode"] = numbers.pop()
     first_aired = (series.get("firstAired") or "")[:10]
     if first_aired:
         fields["first_air_date"] = first_aired
@@ -2201,7 +2375,15 @@ class Store:
                 retries=retries,
                 deduplicated_items=len(grabs) - len(batch),
             )
-            return True
+        # Sonarr timestamps the grab after the add response, in whole UTC
+        # seconds. Separate it from any earlier grab in the claim second.
+        # Sleep once outside the lock, capped even if the wall clock moved.
+        if category == "sonarr-cloud":
+            latest = max(job["added_on"] for job, _, _ in batch.values())
+            delay = latest + 1 - time.time()
+            if delay > 0:
+                time.sleep(min(delay, 1))
+        return True
 
     def drain(self):
         while True:
@@ -2537,6 +2719,7 @@ def file_torrent(store, job, torrent, magnet):
             **library_request(
                 app,
                 info_hash,
+                added_on=job.get("added_on"),
                 release_title=name,
                 info=info,
                 check_current=lambda: store.require_current(job),

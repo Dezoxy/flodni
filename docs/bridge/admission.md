@@ -34,8 +34,11 @@ GoStorm or Flodni. A re-grab of the same hash waits for the previous
 worker to release it.
 
 Bridge accepts all new jobs in a request together or none of them.
-An accepted add returns `Ok.`. Pending jobs report `metaDL` by default
-and `checkingDL` with enforcement enabled.
+An accepted add returns `Ok.`. For a new Sonarr torrent job, Bridge waits
+up to one second before replying to separate the
+[current grab](matching.md#sonarr-episode-matching) from previous attempts.
+Radarr and duplicate-only adds skip this wait. Pending jobs report
+`metaDL` by default and `checkingDL` with enforcement enabled.
 
 | Response from `POST /api/v2/torrents/add` | Action |
 |---|---|
