@@ -67,9 +67,26 @@ export function readerReading(reader, now = Date.now()) {
   }
   const state = { playing: 'Playing', paused: 'Paused' }[reader.state] ?? 'Unknown';
   const warning = reader.failed ? 'Failed read' : reader.slowUntil > now ? 'Slow read' : null;
-  // Session windows and the aggregate interval can differ. Use absolute Mbps.
   const width = delivery ? Math.min(12, 3 + 3 * Math.log10(1 + delivery / 125000)) : 1.8;
   return { activity, delivery, coverage, state, warning, width };
+}
+
+const shareWidth = share => 3 + 9 * share;
+const readerTolerance = .01;
+
+export function readerReadings({ readers, sessions }, total, now) {
+  const rows = readers.map(reader => readerReading(reader, now));
+  // Session windows and FUSE are sampled independently. Allow small timing
+  // differences, then size both branches and the mobile trunk by reader sum.
+  if (!total || sessions !== readers.length || rows.some(r => r.delivery === null)) return rows;
+  const sum = rows.reduce((n, r) => n + r.delivery, 0);
+  if (Math.abs(sum - total) > total * readerTolerance) return rows;
+  const width = rate => rate ? shareWidth(rate / sum) : 1.8;
+  let remaining = sum;
+  return rows.map(r => {
+    remaining -= r.delivery;
+    return { ...r, width: width(r.delivery), downstream: { delivery: remaining, width: width(remaining) } };
+  });
 }
 
 export function snapshot(core, elapsedMs = 0) {
@@ -294,8 +311,17 @@ export function routeReading({ rates, news }, key) {
   }
   // Never redistribute unmeasured bytes across the known paths.
   const share = total > 0 && rate !== null && rate <= total ? rate / total : null;
-  const width = rate > 0 ? 3 + 9 * (share ?? 0) : 1.8;
+  const width = rate > 0 ? shareWidth(share ?? 0) : 1.8;
   return { width, rate: formatRate(rate), percent: percentage(share) };
+}
+
+function setSpeed(edge, band) {
+  if (edge.dataset.speed === band) return;
+  // SVG paints later siblings on top. Keep already active paths mounted
+  // so their pulses and width transitions keep running through refreshes.
+  if (!(Number(band) > 0)) edge.parentNode.prepend(edge);
+  else if (!(Number(edge.dataset.speed) > 0)) edge.parentNode.append(edge);
+  edge.dataset.speed = band;
 }
 
 function routes() {
@@ -326,7 +352,7 @@ function routes() {
       const hidden = key.startsWith('usenet') && !flow.news;
       edge.setAttribute('visibility', hidden ? 'hidden' : 'visible');
       const band = rate === undefined ? 'logical' : hidden || rate === null ? 'unknown' : String(rateBand(rate));
-      if (edge.dataset.speed !== band) edge.dataset.speed = band;
+      setSpeed(edge, band);
       track.setAttribute('stroke-width', routeReading(flow, key).width);
     }
     if (previous === data.peers) return;
@@ -381,7 +407,7 @@ function readerBranch(parent, path) {
   edge.append(track, flow);
   parent.append(edge);
   return { edge, route, update(reading) {
-    edge.dataset.speed = reading?.delivery == null ? 'unknown' : String(rateBand(reading.delivery));
+    setSpeed(edge, reading?.delivery == null ? 'unknown' : String(rateBand(reading.delivery)));
     edge.classList.toggle('net-still', reading?.state === 'Paused');
     track.setAttribute('stroke-width', reading?.width ?? 1.8);
   } };
@@ -396,7 +422,7 @@ function readerBranches(graph, map, heading, total, activate) {
   const elbow = svg('svg', {
     class: 'net-elbow', viewBox: '0 0 100 40', preserveAspectRatio: 'none', 'aria-hidden': 'true',
   });
-  elbow.append(svg('path', { d: 'M100 0C100 24 0 16 0 40' }));
+  const connector = readerBranch(elbow, 'M100 0C100 24 0 16 0 40');
   map.prepend(lines, elbow);
   graph.append(list);
   const slots = [];
@@ -407,6 +433,8 @@ function readerBranches(graph, map, heading, total, activate) {
       class: 'net-mobile-branch', viewBox: '0 0 100 50', preserveAspectRatio: 'none', 'aria-hidden': 'true',
     });
     const bend = readerBranch(mobile, 'M0 0C0 50 30 50 100 50');
+    const trunk = readerBranch(mobile, 'M0 0V100');
+    trunk.edge.classList.add('net-trunk');
     const button = el('button', 'net-reader-button');
     button.type = 'button';
     button.setAttribute('aria-controls', 'net-details');
@@ -424,13 +452,14 @@ function readerBranches(graph, map, heading, total, activate) {
     button.append(circle, caption);
     item.append(mobile, button);
     list.append(item);
-    const s = { branch, bend, item, button, icon, name, device, value, state };
+    const s = { branch, bend, trunk, item, button, icon, name, device, value, state };
     button.onclick = event => activate(s.reader ?? 'readers', event);
     return s;
   }
   let previous = [];
-  function update(data, selected, now) {
+  function update(data, flow, selected, now) {
     const readers = data.readers;
+    const readings = readerReadings(data, flow.rates.delivery, now);
     const focused = slots.find(s => s.button === document.activeElement);
     // undefined tracks the grouped Other readers button. A lost match is
     // null and must fall back to the aggregate instead of that group.
@@ -441,6 +470,7 @@ function readerBranches(graph, map, heading, total, activate) {
     const count = readers.length + Number(other > 0);
     list.hidden = !count;
     elbow.setAttribute('visibility', count ? 'visible' : 'hidden');
+    connector.update({ delivery: flow.rates.delivery, width: routeReading(flow, 'delivery').width });
     const parent = count ? heading : map;
     if (total.parentNode !== parent) {
       const focused = document.activeElement === total;
@@ -457,7 +487,7 @@ function readerBranches(graph, map, heading, total, activate) {
       slots.forEach(({ branch }, i) => {
         // The list uses equal-height rows ending at the right edge of the map.
         const y = 1000 * (i + .5) / count;
-        branch.route(`M800 360C895 360 905 ${y} 1000 ${y}`);
+        branch.route(`M740 360C870 360 905 ${y} 1000 ${y}`);
       });
     }
     slots.forEach((s, i) => {
@@ -467,7 +497,7 @@ function readerBranches(graph, map, heading, total, activate) {
       s.icon.setAttribute('d', reader ? readerIcon(reader) : readerIcons.other);
       s.name.textContent = reader ? reader.name ?? 'Reader ' + (i + 1) : 'Other readers';
       s.device.textContent = reader ? reader.device ?? 'Unknown device' : number(other) + ' open';
-      const reading = reader && readerReading(reader, now);
+      const reading = readings[i];
       s.value.hidden = s.state.hidden = !reader;
       s.value.textContent = formatRate(reading?.delivery ?? null);
       s.state.textContent = reading ? [reading.state, reading.warning].filter(Boolean).join(' · ') : '';
@@ -475,6 +505,7 @@ function readerBranches(graph, map, heading, total, activate) {
       s.item.title = [s.name, s.device, s.state].map(el => el.textContent).filter(Boolean).join(' · ');
       s.branch.update(reading);
       s.bend.update(reading);
+      s.trunk.update(reading?.downstream);
     });
     if (focused) {
       const target = slots.find(s => s.reader === focusTarget)?.button ?? total;
@@ -785,7 +816,7 @@ function render(container, { signal }) {
   legend.append(el('span', 'net-density', 'Peers · up to 64 dots'),
     el('span', 'net-measured', 'Active'), el('span', 'net-idle', 'Zero'),
     el('span', 'net-unknown', 'Unknown rate'), el('span', 'net-logical', 'Logical route'), freshness, motion);
-  const scale = el('p', 'net-scale', 'Widths compare downloads, cache work and file delivery separately. Reader lines show FUSE delivery on a logarithmic scale. Cache fills and writes can reuse data in RAM or on disk. The percentages below show shares of file delivery.');
+  const scale = el('p', 'net-scale', 'Widths compare downloads, cache work and file delivery separately. Reader lines show shares when all reader rates are fresh and their sum is within 1% of FUSE delivery. Otherwise they use a logarithmic scale. Cache fills and writes can reuse data in RAM or on disk. The percentages below show shares of file delivery.');
   const details = el('details', 'net-details');
   details.id = 'net-details';
   const name = el('summary');
@@ -831,7 +862,7 @@ function render(container, { signal }) {
     if (deadlines.length) readerExpiry = setTimeout(() => displayReaders(data, flow), Math.min(...deadlines) - now);
     motion.hidden = !wires.some(([key]) => (flow.news || !key.startsWith('usenet')) && flow.rates[key] > 0) &&
       !data.readers.some(r => r.delivery > 0 && r.deliveryUntil > now && r.state !== 'paused');
-    select(readers.update(data, selected, now));
+    select(readers.update(data, flow, selected, now));
   }
   function display(data) {
     clearTimeout(expiry);

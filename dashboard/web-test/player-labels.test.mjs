@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { playback, watchPlayback } from '../web/playback.mjs';
-import { snapshot, watchNetwork, readerMatch, readerReading } from '../web/live-network.mjs';
+import { snapshot, watchNetwork, readerMatch, readerReading, readerReadings } from '../web/live-network.mjs';
 
 const session = { source: 'torrent', confirmed: true, player_label: 'Living room TV' };
 const core = {
@@ -61,6 +61,31 @@ test('reader widths and details distinguish stale, paused, zero and measured rea
   const widths = [125, 125000, 12500000, Number.MAX_SAFE_INTEGER].map(delivery_bps =>
     readerReading(read({ activity: { ...activity, delivery_bps } })).width);
   assert.ok(widths[0] > fresh.width && widths[1] > widths[0] && widths[2] > widths[1] && widths[3] <= 12);
+});
+
+test('reader widths use file delivery shares only when fresh measurements account for the total', () => {
+  const data = (rates, open_sessions = rates.length) => snapshot({ ...sample, open_sessions,
+    sessions: rates.map(delivery_bps => ({ ...matched, activity: delivery_bps === null ? null :
+      { ...activity, delivery_bps } })) });
+  const widths = (group, total, now = 0) => readerReadings(group, total, now).map(r => r.width);
+  assert.deepEqual(widths(data([125000, 0]), 125000), [12, 1.8]);
+  assert.deepEqual(widths(data([125000, 375000]), 500000), [5.25, 9.75]);
+  const single = data([125000]);
+  const absolute = readerReading(single.readers[0], 0).width;
+  for (const total of [null, 0, 120000, 130000]) assert.deepEqual(widths(single, total), [absolute]);
+  for (const rate of [123750, 124999, 125001, 126250]) assert.deepEqual(widths(data([rate]), 125000), [12]);
+  for (const rate of [123749, 126251]) {
+    const group = data([rate]);
+    assert.deepEqual(widths(group, 125000), [readerReading(group.readers[0], 0).width]);
+  }
+  const rows = readerReadings(data([125000, 0, 375000]), 500001, 0);
+  assert.deepEqual(rows.map(r => r.width), [5.25, 1.8, 9.75]);
+  assert.deepEqual(rows.map(r => r.downstream.delivery), [375000, 375000, 0]);
+  assert.deepEqual(rows.map(r => r.downstream.width), [9.75, 9.75, 1.8]);
+  assert.equal(readerReadings(data([125000, null]), 125000, 0)[0].downstream, undefined);
+  assert.deepEqual(widths(data([125000, null]), 125000), [absolute, 1.8]);
+  assert.deepEqual(widths(data([125000], 2), 125000), [absolute]);
+  assert.deepEqual(widths(single, 125000, single.readers[0].deliveryUntil), [1.8]);
 });
 
 test('reader branches use confirmed file delivery even with duplicate or absent names', () => {

@@ -34,6 +34,10 @@
   pointer-events: none;
 }
 .net-branches path, .net-elbow path, .net-mobile-branch path { vector-effect: non-scaling-stroke; }
+/* Desktop reader paths start under FUSE. Only the mobile list needs a connector. */
+@container (width > 795px) {
+  .net-map:has(.net-branches .net-edge) [data-route="delivery"] { display: none; }
+}
 .net-elbow, .net-mobile-branch, .net-still .net-flow { display: none; }
 .net-branches:has(.net-selected) .net-edge:not(.net-selected) { opacity: .48; }
 .net-reader-list {
@@ -332,22 +336,19 @@
     top: 80%;
     width: 28%;
     height: 40px;
-    stroke: var(--wire);
-    stroke-width: 2;
+    overflow: visible;
   }
-  .net-mobile-branch, .net-reader:not(:last-child)::after {
+  .net-mobile-branch {
     position: absolute;
     left: 8%;
     top: 0;
     pointer-events: none;
-  }
-  .net-mobile-branch {
     display: block;
     width: 28%;
     height: 50%;
     overflow: visible;
   }
-  .net-reader:not(:last-child)::after { content: ""; height: 100%; border-left: 2px solid var(--wire); }
+  .net-reader:last-child .net-trunk { display: none; }
   .net-reader-icon { z-index: 1; margin-left: calc(36% - 22px); }
   .net-routes > g { transform: matrix(0, 1, 1, 0, 0, 0); }
   .net-node { left: var(--y); top: var(--x); width: 44px; height: 44px; }
@@ -355,6 +356,22 @@
     top: calc(100% + 10px);
     bottom: auto;
     font-size: .9rem;
+  }
+  .net-cache .net-caption, .net-disk .net-caption {
+    top: auto;
+    bottom: calc(100% + 8px);
+  }
+  .net-cache .net-caption {
+    left: calc(50% - 6px);
+    transform: translateX(-100%);
+    max-width: min(22cqw, 135px);
+    text-align: right;
+  }
+  .net-disk .net-caption {
+    left: calc(50% + 6px);
+    transform: none;
+    max-width: min(19cqw, 135px);
+    text-align: left;
   }
   .net-fuse .net-caption, .net-readers .net-caption {
     left: calc(100% + 14px);
@@ -380,9 +397,10 @@
   .net-summary { font-size: .8rem; }
   .net-value { font-size: .76rem; }
   .net-node .net-caption { font-size: .82rem; max-width: 112px; }
-  .net-cache .net-caption, .net-disk .net-caption { max-width: 88px; padding-inline: 1px; }
-  .net-cache .net-caption { left: calc(50% - 5px); }
-  .net-disk .net-caption { left: calc(50% + 6px); }
+  .net-cache .net-caption, .net-disk .net-caption { line-height: 1.15; }
+  .net-cache .net-value, .net-disk .net-value { line-height: 1.3; }
+  .net-cache .net-caption { max-width: 22cqw; padding-inline: 1px; }
+  .net-disk .net-caption { max-width: 19cqw; padding-inline: 1px; }
   .net-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .net-metrics dd, .net-measures dd { font-size: .86rem; }
 }
