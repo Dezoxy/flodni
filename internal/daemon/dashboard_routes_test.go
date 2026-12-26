@@ -44,6 +44,7 @@ func TestDashboardTrafficBodyBudget(t *testing.T) {
 		Cache:                   &dashboardCache{}, Usenet: &dashboardUsenet{}, Swarm: &dashboardSwarm{},
 		SessionsVisible: true, OpenSessions: dashboardSessionLimit,
 	}
+	body.EngineHealth = fullEngineHealth(t)
 	for range dashboardSessionLimit {
 		body.Sessions = append(body.Sessions, row)
 	}

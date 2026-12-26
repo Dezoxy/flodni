@@ -81,17 +81,28 @@ func (v *sessionView) currentBufferPlayback(plex bool) *TTFFSession {
 // TTFF's idle clock without serving a byte. Use demand from the live FUSE open
 // itself, including a blocked read after the previous delivery has gone quiet.
 func markActiveBufferReaders(now time.Time, views []sessionView) {
+	markActiveBufferReadersWithin(now, views, 0)
+}
+
+// A bounded background census discards its result if either registry exceeds
+// the scan limit. The existing Prometheus path still checks every handle.
+func markActiveBufferReadersWithin(now time.Time, views []sessionView, limit int) bool {
 	if len(views) == 0 || gc() == nil {
-		return
+		return true
 	}
 	plex := dashboardPlexEnabled()
 	playing := make(map[dashboardPlexRow]dashboardPlexOpen)
 	if plex {
+		var rows map[dashboardPlexOpen]dashboardPlexPlayback
 		if p := processDashboardPlex.Load(); p != nil {
-			for open, observation := range p.snapshotAt(now) {
-				if observation.State == "playing" || observation.buffering {
-					playing[open.row] = open
-				}
+			rows = p.snapshotWithin(now, limit)
+		}
+		if limit > 0 && rows == nil {
+			return false
+		}
+		for open, observation := range rows {
+			if observation.State == "playing" || observation.buffering {
+				playing[open.row] = open
 			}
 		}
 	}
@@ -106,17 +117,30 @@ func markActiveBufferReaders(now time.Time, views []sessionView) {
 		}
 	}
 	if len(candidates) == 0 {
-		return
+		return true
 	}
+	visited := 0
 	pending := make(map[*MkvHandle]bool)
 	fuseReadsInFlight.Range(func(_, value any) bool {
+		visited++
+		if limit > 0 && visited > limit {
+			return false
+		}
 		if h, ok := value.(*MkvHandle); ok {
 			pending[h] = true
 		}
 		return true
 	})
+	if limit > 0 && visited > limit {
+		return false
+	}
+	visited = 0
 	window := primaryActiveWindow()
 	app.activeHandles.Range(func(k, _ any) bool {
+		visited++
+		if limit > 0 && visited > limit {
+			return false
+		}
 		h := k.(*MkvHandle)
 		key := dashboardPlexRow{path: h.path, hash: h.openHash}
 		v := candidates[key]
@@ -147,4 +171,5 @@ func markActiveBufferReaders(now time.Time, views []sessionView) {
 		v.activeReader = v.AheadBytes != nil && (*v.AheadBytes > 0 || v.gapOffset != nil)
 		return true
 	})
+	return limit == 0 || visited <= limit
 }

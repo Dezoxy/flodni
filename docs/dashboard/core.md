@@ -82,6 +82,67 @@ individual rows.
 These measurements can change independently while Core builds the summary.
 The response contains no paths, hashes, addresses or session IDs.
 
+## Engine memory, waits and reader history
+
+Core includes `engine_health` only for authenticated readers with the `read`
+scope. Older versions omit it. The background sampler runs at startup and
+every 15 seconds. `age_ms` is the elapsed time since sampling began. Core
+omits the section if that exceeds 45 seconds or a gauge falls outside the
+nonnegative safe integer range. Reloading the page does not trigger a scan.
+
+- `memory` separates read-ahead payload, active payload and backing capacity
+  from pooled and temporary copy buffers. Complete and partial piece byte
+  counts are accounted writes, capped per piece. Overlapping writes can
+  count twice. Compare each with its backing capacity. Free buffers still
+  consume memory. Stranded partial bytes are outside reader windows.
+- The memory sample also includes warmup writes and demand, pump and
+  prefetch buffer loans. Transfers of ownership can overlap a sample.
+  These numbers exclude idle sync pools and allocator overhead. They
+  cannot establish the process's total resident memory.
+- A zero piece budget disables trimming. `piece_pressure` is 1 when capacity
+  remains at or above the shared budget after trimming. The trimmed byte
+  counter accumulates since startup.
+- `fetch` reports in-flight ahead, direct and subtitle demand calls. Initial
+  and retry counters count calls when they begin, including probes.
+- `data_slot` and `wake_lifecycle` report current waiters, completed
+  contended waits by outcome and their combined elapsed milliseconds.
+  Acquisition, cancellation and timeout counts describe admission only.
+  All fields ending in `_total` reset when Core restarts.
+
+`history` holds at most 60 in-memory observations from the last hour, oldest
+first, sampled about once per minute. Each row has seven positions.
+
+| Index | Measurement |
+|---|---|
+| 0 | Age of this observation in milliseconds |
+| 1 | Milliseconds since the previous observation, or null at a break |
+| 2 | Measured active torrent readers, including readers in their first minute |
+| 3 | Minimum contiguous bytes ahead among measured active readers at least 60 seconds old, or null when none qualify |
+| 4 | Measured active readers with a missing byte before the pump cursor |
+| 5 | Pump gap repair attempts during the interval |
+| 6 | Successful repair publications during the interval |
+
+Coverage uses the same successful FUSE replies and active playback evidence
+as the buffer warnings, up to 1 GiB per reader. Zero bytes means a measured
+gap. If even one eligible reader has unknown coverage, Core leaves all three
+reader metrics null. An idle reader or one at EOF does not qualify. An
+incomplete census also leaves these metrics null, even with a fresh Plex
+sample. A complete census with no eligible readers reports zero readers,
+zero gaps and a null minimum.
+
+The sampler checks at most 64 sessions and 128 entries per handle or pending
+read registry. It uses existing Plex observations without polling Plex.
+The Plex census must map every open handle and fit within 64 live opens.
+Released handles still count toward the sampler's 128-entry scan limit.
+A complete empty census proves idle even after Plex clears its last sample.
+With any live opens, missing or stale Plex evidence leaves the metrics null.
+
+The first row, a counter reset or more than 90 seconds between observations
+leaves the interval and both repair counts null. Break the chart there.
+A fill can publish in the minute after its attempt. Publication shows that
+the cache accepted the bytes, without proving that the player used them.
+The history contains no reader identifiers and starts empty on restart.
+
 ## Optional player labels
 
 Only `FLODNI_DASHBOARD_PLAYER_LABELS=1` on Core enables `player_label`.

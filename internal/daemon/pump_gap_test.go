@@ -62,6 +62,7 @@ func TestPumpGapUsesLoopShare(t *testing.T) {
 	prior := pumpBudget{playing: 1, streams: 1, reserved: 32 * mb}
 	var g pumpGap
 	const cursor = gapStart + 4*chunk
+	attempts, published := pumpRepairAttempts.Load(), pumpRepairPublications.Load()
 	if g.repair(t.Context(), h, ps, cursor, chunk, h.lastOff, prior.share(cfg.ReadAheadBudget, chunk)) {
 		t.Fatal("ignored the loop's reserved RAM")
 	}
@@ -69,6 +70,9 @@ func TestPumpGapUsesLoopShare(t *testing.T) {
 	g.next = time.Time{}
 	if !g.repair(t.Context(), h, ps, cursor, chunk, h.lastOff, gapShare(h, chunk)) || !raCache.Exists(h.path, gapStart+2*chunk) {
 		t.Fatal("fresh share did not allow the repair")
+	}
+	if pumpRepairAttempts.Load() != attempts+1 || pumpRepairPublications.Load() != published+1 {
+		t.Fatal("only the admitted, published repair should count")
 	}
 }
 
@@ -234,6 +238,7 @@ func TestPumpGapDiscardsStaleOrPartialAndBoundsRepeats(t *testing.T) {
 				return len(p), nil
 			}
 			before := fetchMetrics.discarded[loanPrefetch].Load()
+			attempts, published := pumpRepairAttempts.Load(), pumpRepairPublications.Load()
 			var g pumpGap
 			g.repair(ctx, h, ps, gapStart+32*mb, 4*mb, h.lastOff, gapShare(h, 4*mb))
 			if name == "evicted" {
@@ -244,6 +249,9 @@ func TestPumpGapDiscardsStaleOrPartialAndBoundsRepeats(t *testing.T) {
 			}
 			g.next = time.Time{}
 			g.repair(ctx, h, ps, gapStart+32*mb, 4*mb, h.lastOff, gapShare(h, 4*mb))
+			if pumpRepairAttempts.Load() != attempts+1 || pumpRepairPublications.Load() != published+int64(boolToInt(name == "evicted")) {
+				t.Fatal("counted a skipped attempt or an unpublished fill")
+			}
 			wantDiscard := int64(1)
 			if name == "error" || name == "evicted" {
 				wantDiscard = 0

@@ -190,6 +190,9 @@ func (ps *NativePumpState) repairFor(owner *MkvHandle) *gapRead {
 	return nil
 }
 
+// Process totals at the repair admission and publication boundaries.
+var pumpRepairAttempts, pumpRepairPublications atomic.Int64
+
 // Only the pump loop owns this state. Check at most twice a second and
 // attempt each target once per player chunk, even on timeout or eviction.
 type pumpGap struct {
@@ -285,7 +288,9 @@ func (g *pumpGap) repair(ctx context.Context, h *MkvHandle, ps *NativePumpState,
 	}
 	defer ps.gapRead.CompareAndSwap(repair, nil)
 	g.tried[i] = true
+	pumpRepairAttempts.Add(1)
 	if r.fetch(fetch, valid) {
+		pumpRepairPublications.Add(1)
 		fillPace.NoteFill(false, end-start)
 	}
 	g.next = time.Now().Add(500 * time.Millisecond)

@@ -11,6 +11,7 @@ import (
 
 type dashboardSummary struct {
 	dashboardTrafficSummary
+	EngineHealth *dashboardEngineHealth `json:"engine_health,omitempty"`
 
 	Cache           *dashboardCache    `json:"cache,omitempty"`
 	Usenet          *dashboardUsenet   `json:"usenet,omitempty"`
@@ -72,6 +73,10 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 	// serving the aggregate count without disclosing individual sessions.
 	id, ok := apiauth.IdentityFrom(r.Context())
 	visible := ok && id.Scopes.Has(apiauth.ScopeRead)
+	var engineHealth *dashboardEngineHealth
+	if visible {
+		engineHealth = processEngineHealth.snapshot(time.Now())
+	}
 	total, views := dashboardSessions(visible)
 	used, active, entries := raCache.Stats()
 	sample := swarmSnapshot.Load()
@@ -86,6 +91,7 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(dashboardSummary{
 		dashboardTrafficSummary: processTraffic.snapshot(time.Now()),
+		EngineHealth:            engineHealth,
 
 		Cache:         summarizeCache(warmup.Started()),
 		Usenet:        summarizeUsenet(),
