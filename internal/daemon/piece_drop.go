@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"flodni/internal/gostorm/native"
@@ -50,14 +51,19 @@ var (
 
 const pieceDropMargin = 500 * time.Millisecond
 
+// Count the mapping once per failure, outside both cleanup passes.
+var pieceFailureSpans, pieceFailuresUnmapped atomic.Int64
+
 // onPieceHashFailed is the torrstor hook: the piece covering [off, off+n) of the torrent hash
 // held data and failed its hash.
 func onPieceHashFailed(hash metainfo.Hash, off, n int64) {
 	hex := hash.HexString()
 	spans := pieceSpansFor(hex, off, n)
 	if len(spans) == 0 {
+		pieceFailuresUnmapped.Add(1)
 		return // not loaded (anymore): nothing of it is open
 	}
+	pieceFailureSpans.Add(int64(len(spans)))
 	dropPieceCopies(hex, spans, true)
 	pieceDropAfter(pieceDropDelay(), func() { dropPieceCopies(hex, spans, false) })
 }

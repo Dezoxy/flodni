@@ -92,6 +92,31 @@ func (p *Piece) notifyHashFailed() {
 	safeGo(func() { fn(hash, off, n) })
 }
 
+// PieceFailureStats counts storage events since startup. Repeats include
+// AfterCompletion, the first failure after a previous failure recovered.
+type PieceFailureStats struct {
+	Failures, Repeats, AfterCompletion, Completions int64
+}
+
+var pieceFailures struct {
+	failures, repeats, afterCompletion, completions atomic.Int64
+}
+
+// PieceFailureCounts reads process totals without taking a cache lock.
+func PieceFailureCounts() PieceFailureStats {
+	return PieceFailureStats{
+		Failures:        pieceFailures.failures.Load(),
+		Repeats:         pieceFailures.repeats.Load(),
+		AfterCompletion: pieceFailures.afterCompletion.Load(),
+		Completions:     pieceFailures.completions.Load(),
+	}
+}
+
+const (
+	pieceFailed uint32 = iota + 1
+	pieceRecovered
+)
+
 type Piece struct {
 	storage.PieceImpl `json:"-"`
 
@@ -111,6 +136,10 @@ type Piece struct {
 	// write into a piece that has it set, while it is not complete, is a refetch. Per cache, so
 	// it is gone when the torrent closes. Feeds RefetchedBytes.
 	everComplete atomic.Bool `json:"-"`
+
+	// Zero until the first failure in this cache. The asynchronous drop
+	// hook can run out of order, so record transitions here, before it.
+	failureState atomic.Uint32
 
 	// refetchedAt is the Unix time MarkComplete last ran for a piece that had completed before
 	// (Dezoxy fork), 0 if it never did: the moment an evicted piece came a second time.
@@ -159,6 +188,10 @@ func (p *Piece) MarkComplete() error {
 	p.mPiece.mu.Lock()
 	p.mPiece.verifiedWrites = p.mPiece.writes
 	p.Complete.Store(true)
+	if p.mPiece.buffer != nil && p.failureState.Load() == pieceFailed {
+		p.failureState.Store(pieceRecovered)
+		pieceFailures.completions.Add(1)
+	}
 	p.mPiece.mu.Unlock()
 	p.cache.dropPriority(p.Id)
 	return nil
@@ -171,6 +204,18 @@ func (p *Piece) MarkNotComplete() error {
 	// Evita falsi positivi AdaptiveShield durante eviction sotto pressione RAM.
 	p.mPiece.mu.RLock()
 	hasData := p.mPiece.buffer != nil
+	if hasData {
+		// Concurrent failures share the read lock. A completion takes the
+		// write lock and counts only once, even after several failures.
+		prev := p.failureState.Swap(pieceFailed)
+		pieceFailures.failures.Add(1)
+		if prev != 0 {
+			pieceFailures.repeats.Add(1)
+		}
+		if prev == pieceRecovered {
+			pieceFailures.afterCompletion.Add(1)
+		}
+	}
 	p.mPiece.mu.RUnlock()
 	if !hasData {
 		return nil

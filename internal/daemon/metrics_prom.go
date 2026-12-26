@@ -509,6 +509,13 @@ func collectReaderBudgetProm(w *promtext.Writer) {
 func collectReadAheadProm(w *promtext.Writer) {
 	ra := raCache.MemoryStats()
 	pieces := torrstor.CacheMemory()
+	failures := torrstor.PieceFailureCounts()
+	w.Counter("flodni_piece_failures_total", "Piece failures reported by storage while the piece had a buffer, including repeats.", promSample(failures.Failures))
+	w.Counter("flodni_piece_repeat_failures_total", "Failures of a piece that already failed in the same open torrent cache.", promSample(failures.Repeats))
+	w.Counter("flodni_piece_failures_after_completion_total", "Repeat failures with a successful piece check since the previous failure.", promSample(failures.AfterCompletion))
+	w.Counter("flodni_piece_completions_after_failure_total", "First successful piece checks following one or more failures in the same open torrent cache.", promSample(failures.Completions))
+	w.Counter("flodni_piece_failure_spans_total", "File spans mapped from failed pieces, counted once before cleanup.", promSample(pieceFailureSpans.Load()))
+	w.Counter("flodni_piece_failures_unmapped_total", "Piece failure callbacks that mapped to no file spans.", promSample(pieceFailuresUnmapped.Load()))
 	w.Gauge("flodni_piece_cache_budget_bytes", "Soft budget for piece buffers across open torrents, zero when disabled.", promSample(piecePressure.budget.Load()))
 	w.Gauge("flodni_piece_cache_pressure", "One when sampled piece buffer capacity remains at or above the shared budget after trimming.", promSample(int64(boolToInt(piecePressure.active.Load()))))
 	w.Counter("flodni_piece_cache_trimmed_bytes_total", "Spare piece buffer capacity released by the shared budget since startup.", promSample(piecePressure.trimmed.Load()))
