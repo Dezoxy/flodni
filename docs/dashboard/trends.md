@@ -25,8 +25,15 @@ refresh. Changing selections uses the same snapshot.
 
 **Jobs** counts new claims, including retries. Bridge records final client
 outcomes after job removal. These can land on a later day than admission.
-An unknown result means the evidence was missing or ambiguous. Unavailable
+A confirmed import requires matching client history for every target.
+Each failed job requires explicit failures for every target. Partial
+results cover only some targets. Mixed results include both imports and
+failures. Unknown means the evidence was missing or ambiguous. Unavailable
 checks include dropped checks from a full queue.
+
+The separate [removal counts](imports.md#since-bridge-started) reset on
+restart. Neither elapsed time nor the difference between staged and
+confirmed jobs tells you how many jobs were removed before staging.
 
 **Stages** covers submissions, deduplication, admission and saved job
 transitions. One job can contribute to several counters. A staging event

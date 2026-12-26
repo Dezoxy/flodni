@@ -201,3 +201,25 @@
   .un-plot, .un-column svg { height: 96px; }
   .un-axis, .un-column strong, .un-column span { font-size: .86rem; }
 }
+
+.un-admission > .un-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
+  gap: 12px;
+  padding-top: 14px;
+}
+.un-admission > .un-stats div { display: block; padding: 0; border: 0; }
+.un-admission > .un-stats dd { text-align: left; margin-top: 4px; font-size: 1.15rem; }
+.un-admission .panel-head span { font-size: .9rem; }
+.un-causes summary { padding: 12px var(--gutter); border-top: 1px solid var(--line); }
+.un-cause-groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  row-gap: 12px;
+}
+.un-cause-groups h3 { font-size: .95rem; padding: 0 var(--gutter); }
+@media (max-width: 520px) {
+  .un-admission > .un-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .un-admission > .un-stats div { display: flex; flex-direction: column; gap: 0; justify-content: flex-end; }
+  .un-admission > .un-stats dd { max-width: 100%; font-size: 1rem; }
+}

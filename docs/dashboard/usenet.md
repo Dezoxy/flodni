@@ -55,6 +55,35 @@ queue. Expand **Library reads** when Core reports read measurements.
 
 ## Reading Bridge
 
+### Bridge admission
+
+The optional **Bridge admission** panel resets on Bridge restart. It
+refreshes with Bridge history but stays available if history is missing.
+Its counts cover operations and attempts. Separate events can overlap
+on one job. Do not sum causes to derive a failed job count.
+
+- **Job slots** includes workers waiting for the single probe, staging
+  or saving. **Peak slots** shows the highest simultaneous use of the
+  two slots. Upload capacity is separate.
+- **Mean wait** runs from reserving a slot to starting the probe,
+  including the initial save and queue time. **Mean probe** includes
+  submitting the NZB to Core and checking its reply. Each divides its
+  total milliseconds by its completed count, including errors. Bridge
+  records both together. Neither mean appears before the first result.
+- **Retries** counts new claims with a matching saved failure still
+  present. **Refusals** precede acceptance and can include upload,
+  worker start or journal failures. A duplicate is not a retry.
+- Expand **Refusals and failure causes** for admission, Core and Bridge
+  details. A missing article requires an explicit Core reason. Provider
+  causes require an explicit signal on HTTP 502 or 504. Older Core
+  versions can leave those errors under generic Core responses.
+- **Conflict or storage full** combines manifest conflicts and storage
+  failures. A conflict alone cannot prove a full disk. Bridge space and
+  quota errors are a subset of staging, cleanup and journal failures.
+  Transport errors include local timeouts.
+
+### Daily Bridge history
+
 Choose today, seven days or thirty days. All windows include the current
 partial day according to Bridge's UTC date. Seven days is the default.
 Choose a category to see daily counts for Sonarr and Radarr combined.

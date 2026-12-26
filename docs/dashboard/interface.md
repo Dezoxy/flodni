@@ -22,7 +22,7 @@ in the browser.
 | Monitor | [Usenet](usenet.md) | `/#usenet` | Core and Bridge summaries |
 | Monitor | [Import trends](trends.md) | `/#trends` | Bridge history |
 | Library | [Movies and TV](movies-tv.md) | `/#movies-tv` | Selected Core list only |
-| Library | [Imports](imports.md) | `/#imports` | Current Bridge jobs |
+| Library | [Imports](imports.md) | `/#imports` | Current Bridge jobs and process counters |
 | System | Service health | `/#service-health` | Dashboard version and both summaries |
 | System | [Settings](administration.md) | `/#settings` | Core and engine settings for authorized administrators |
 
@@ -31,7 +31,7 @@ in the browser.
   the tab cancels these requests and timers. Returning starts a new check.
   Core normally samples the swarm every 15 seconds. The age shown at
   refresh describes that sample.
-- Usenet loads Bridge history separately on entry and manual refresh.
+- Usenet loads Bridge data separately on entry and manual refresh.
   The other views refresh manually. **Refresh view** repeats the current
   requests. Leaving a view cancels pending requests and stops polling.
 - Service health checks `GET /api/version`, `GET /api/core` and

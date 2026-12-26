@@ -44,7 +44,7 @@ verified by Core and included in its nonempty email allowlist.
 | `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.7"}` |
 | `GET /api/core` | Viewer | Core version, uptime, session count, swarm, memory and optional traffic, playback, cache and Usenet details |
 | `GET /api/artwork` | Viewer | Optional JPEG for a current `plex.artwork_key` supplied in the `X-Flodni-Artwork` header |
-| `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs, optional grouped totals and daily history |
+| `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs, optional grouped totals, process counters and daily history |
 | `GET /api/movies` | Viewer | Movie stubs from Core `GET /api/library/list?type=movies` |
 | `GET /api/tv` | Viewer | Episode stubs from Core `GET /api/library/list?type=tv` |
 
@@ -176,6 +176,10 @@ Optional [journal status](../bridge/dashboard.md#current-journal-status)
 provides the full grouped counts independently of the title limit.
 Only a torrent on hold can have the `readiness` reason.
 
+The optional [process counters](projection.md#bridge) for mounted
+observations, removals and Usenet activity reset on Bridge restart.
+They are independent of the current list and UTC history.
+
 Optional [history](../bridge/dashboard.md#dashboard-history) includes
 up to 120 daily rows by application and protocol across 30 UTC dates,
 including today. Only `ok` history supports [Import trends](trends.md)
@@ -186,7 +190,7 @@ Historical counters contain no detailed rejection codes.
 
 [Overview](overview.md) opens by default. Overview, Live network,
 Playback, Cache and Usenet poll Core every two seconds while visible.
-Usenet refreshes Bridge history on demand. The other views also load on
+Usenet refreshes Bridge data on demand. The other views also load on
 demand. A missing source or measurement is distinct from a measured zero.
 Dashboard never falls back to probing a service or scraping its operator
 pages when a version lacks a compatible endpoint.

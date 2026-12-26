@@ -359,9 +359,42 @@ async function cache(page) {
   await metric(page, 'Volume use', 'Unobserved');
 }
 
-async function usenet(page) {
+async function usenet(page, lab) {
+  assert.equal(await page.locator('.un-admission').count(), 0, 'older Bridge omits probe activity');
+  assert.equal(await page.locator('.un-measures [value=rejected] strong').innerText(), '5');
+  lab.journal = true;
+  lab.emptyProbes = true;
+  await page.locator('#refresh').click();
+  await page.waitForSelector('main[aria-busy=false] .un-admission');
+  await metric(page, 'Completed probes', '0');
+  assert.doesNotMatch(await page.locator('.un-admission').innerText(), /Mean wait|Mean probe/);
+  assert.match(await page.locator('main').innerText(), /omitted daily history/);
+  await page.setViewportSize({ width: 320, height: 844 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'large admission count overflow');
+  await page.setViewportSize({ width: 1440, height: 940 });
+  lab.expect(routes.usenet.api);
+  lab.emptyProbes = false;
+  await page.locator('#refresh').click();
+  await page.waitForSelector('main[aria-busy=false] .un-measures');
+  lab.expect(routes.usenet.api);
+  lab.journal = false;
   await disclose(page, '.un-storage');
   await metric(page, 'Releases', '76');
+  const activity = page.locator('.un-admission');
+  await metric(page, 'Job slots', '1 / 2', activity);
+  await metric(page, 'Completed probes', '2', activity);
+  assert.match(await activity.innerText(), /same completed probes/);
+  await metric(page, 'Mean wait', '25 ms', activity);
+  await metric(page, 'Mean probe', '375 ms', activity);
+  await disclose(page, '.un-causes');
+  await metric(page, 'Provider timeout', '1', activity);
+  await metric(page, 'Space or quota errors', '1', activity);
+  await page.setViewportSize({ width: 320, height: 844 });
+  await metric(page, 'Mean probe', '375 ms', activity);
+  const cells = activity.locator(':scope > .un-stats > div');
+  assert.equal((await cells.nth(0).boundingBox()).y, (await cells.nth(1).boundingBox()).y);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'admission overflow');
+  await page.setViewportSize({ width: 1440, height: 940 });
   const rejected = page.locator('.un-measures [value=rejected] strong');
   assert.equal(await rejected.innerText(), '5');
   await click(page, 'Today');
@@ -370,6 +403,8 @@ async function usenet(page) {
 
 async function trends(page) {
   const total = page.locator('.tr-total strong');
+  const note = page.locator('.tr-main .tr-note');
+  assert.match(await note.innerText(), /every target/);
   await disclose(page, '.tr-breakdown');
   await page.locator('.tr-table').waitFor();
   assert.equal(await total.innerText(), '17');
@@ -379,6 +414,8 @@ async function trends(page) {
   assert.equal(await total.innerText(), '12');
   await page.getByRole('button', { name: /Sonarr · Usenet/ }).click();
   assert.equal(await total.innerText(), '5');
+  await click(page, 'Stages');
+  assert.match(await note.innerText(), /Staging prepares links/);
   await click(page, 'Rows');
   await page.getByLabel('Recorded event').selectOption('client_failed_rows');
   assert.equal(await total.innerText(), '6');
@@ -415,10 +452,18 @@ async function library(page, lab) {
 async function journal(page, lab) {
   const status = page.locator('.import-status');
   assert.equal(await status.count(), 0, 'older Bridge has no full journal snapshot');
+  const activity = page.locator('.import-evidence');
+  assert.equal(await activity.count(), 0, 'older Bridge has no mounted or removal counters');
   lab.journal = true;
   await page.locator('#refresh').click();
   await status.waitFor();
   lab.expect(['bridge']);
+  await metric(page, 'Torrent', '3', activity);
+  await metric(page, 'Usenet', '0', activity);
+  await metric(page, 'First pass', '2 of 4', activity);
+  await metric(page, 'Follow-up', 'No results', activity);
+  await disclose(page, '.import-passes');
+  assert.match(await activity.innerText(), /Started\s+5\s+1/);
   const totals = () => status.locator('.import-totals dd').allTextContents();
   assert.deepEqual(await totals(), ['231', '1', '196', '33', '1']);
   assert.equal(await status.locator('time').innerText(), '2027-01-02 03:04:05 UTC');
@@ -437,15 +482,25 @@ async function journal(page, lab) {
   for (const width of [390, 320]) {
     await page.setViewportSize({ width, height: 844 });
     assert.ok(await held.isVisible());
+    await metric(page, 'First pass', '2 of 4', activity);
+    await metric(page, 'Torrent', '3', activity);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
       'journal overflow at ' + width);
   }
   await page.setViewportSize({ width: 1440, height: 940 });
   lab.expect([]);
   lab.journal = false;
+  lab.invalidBridgeVersion = true;
+  await page.locator('#refresh').click();
+  await page.locator('.import-message').filter({ hasText: 'Bridge unavailable' }).waitFor();
+  assert.equal(await activity.count(), 0);
+  assert.equal(await status.count(), 0);
+  lab.expect(['bridge']);
+  lab.invalidBridgeVersion = false;
   await page.locator('#refresh').click();
   await page.locator('.import-count').filter({ hasText: /^5 jobs$/ }).waitFor();
   assert.equal(await status.count(), 0);
+  assert.equal(await activity.count(), 0);
   lab.expect(['bridge']);
 }
 
@@ -1235,6 +1290,8 @@ async function visit(browser, lab, id) {
       if (!lab.safe(message.text())) errors.push('private console marker');
       if (message.type() !== 'error') return;
       // Chrome and WebKit can report the deliberately failed HTTP response.
+      if (lab.invalidBridgeVersion && message.location().url === lab.origin + '/api/bridge' &&
+          /^Failed to load resource: .*502/.test(message.text())) return;
       if (lab.failCore && message.location().url === lab.origin + '/api/core' &&
           /^Failed to load resource: .*502/.test(message.text())) return;
       if (lab.admin && message.location().url.startsWith(lab.origin + '/api/admin/') &&

@@ -84,6 +84,22 @@ counts against the total before displaying the groups. Invalid status
 leaves individual jobs available. A torrent readiness hold becomes
 `on_hold` with reason `readiness` in the projected list.
 
+The [process projection](../../dashboard/projection_bridge_activity.go)
+accepts three optional objects independently. Each contains only known,
+nonnegative integer counters up to 2^53 − 1. Unexpected fields, duplicate
+keys or inconsistent counts omit the affected object. Older Bridge
+versions can omit all three. No additional request fills a gap.
+
+- [Imports](imports.md#since-bridge-started) accepts `removals` with
+  `torrent_before_staging`, `usenet_before_staging` or both. Its
+  `mounted_activity` group requires eight slots, at most four delayed
+  checks and a 60-second minimum delay. Results cannot exceed attempts,
+  and only transient first results can lead to follow-ups.
+- [Usenet](usenet.md#bridge-admission) accepts `usenet_activity` with
+  two job slots, a peak no lower than active use and paired wait and
+  probe counts. Core responses cannot exceed completed probes. Bridge
+  storage errors must fit within staging and journal failures.
+
 The [history projection](../../dashboard/projection_history.go) adds
 optional [Bridge history](../bridge/dashboard.md#dashboard-history) to
 `GET /api/bridge`. It accepts at most 120 rows across 30 UTC dates ending

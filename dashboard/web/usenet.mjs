@@ -108,6 +108,36 @@ export function historySnapshot(bridge) {
   return days;
 }
 
+const refused = {
+  admission_unavailable: 'Not ready', invalid_upload: 'Invalid upload',
+  upload_busy: 'Upload slots full', slots_busy: 'Job slots full',
+};
+const responses = {
+  admission_rejected: 'Other rejection', article_missing: 'Missing article',
+  core_busy: 'Core busy', core_timeout: 'Core timeout', core_failure: 'Other Core response',
+  core_malformed: 'Invalid Core reply', core_storage: 'Conflict or storage full',
+  provider_timeout: 'Provider timeout', provider_other: 'Other provider error',
+};
+const operations = {
+  staging_failure: 'Staging or cleanup', journal_failure: 'Journal write',
+  bridge_storage: 'Space or quota errors', worker_failure: 'Worker', transport_failure: 'Transport',
+};
+
+function bridgeSnapshot(body) {
+  const history = historySnapshot(body);
+  const fields = ['slots_active', 'slots_peak', 'slots_limit', 'wait_ms', 'wait_count',
+    'probe_ms', 'probe_count', 'retries', 'refusals', ...Object.keys(refused),
+    ...Object.keys(responses), ...Object.keys(operations)];
+  const c = project(body?.usenet_activity, [], fields);
+  const sum = group => Object.keys(group).reduce((n, key) => n + c[key], 0);
+  if (!c || typeof body.version !== 'string' || !/^\d{4}\.([1-9]|1[0-2])\.\d{1,10}$/.test(body.version) ||
+      Object.keys(body.usenet_activity).length !== fields.length || c.slots_limit !== 2 ||
+      c.slots_active > c.slots_peak || c.slots_peak > c.slots_limit || c.wait_count !== c.probe_count ||
+      (!c.probe_count && (c.wait_ms || c.probe_ms)) || sum(refused) > c.refusals ||
+      sum(responses) > c.probe_count || c.bridge_storage > c.staging_failure + c.journal_failure) return history;
+  return { history, activity: c };
+}
+
 export function trend(snapshot, length) {
   if (![1, 7, 30].includes(length)) return;
   const days = snapshot.slice(-length);
@@ -150,7 +180,7 @@ export async function watchUsenet(signal, receiveCore, receiveBridge, visibility
       receive: updateCore,
     }),
     watchVisible(signal, visibility, {
-      read: child => read(child, '/api/bridge', 'Bridge', historySnapshot),
+      read: child => read(child, '/api/bridge', 'Bridge', bridgeSnapshot),
       receive: receiveBridge,
       once: true,
     }),
@@ -418,6 +448,32 @@ function chart(days, event, total) {
   return box;
 }
 
+function admissionPanel(c) {
+  const section = panel('Bridge admission');
+  section.classList.add('un-admission');
+  section.firstChild.append(el('span', 'muted', 'Since Bridge started'));
+  const rows = [['Job slots', c.slots_active + ' / ' + c.slots_limit], ['Peak slots', c.slots_peak],
+    ['Retries', c.retries], ['Refusals', c.refusals], ['Completed probes', c.probe_count]];
+  for (const [label, ms, n] of [['Mean wait', c.wait_ms, c.wait_count], ['Mean probe', c.probe_ms, c.probe_count]]) {
+    if (n) rows.push([label, ms && ms < n ? '<1 ms' : (ms / n).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' ms']);
+  }
+  const causes = el('details', 'un-causes');
+  const columns = el('div', 'un-cause-groups');
+  for (const [name, group] of [['Before acceptance', refused], ['Core replies', responses], ['Bridge operations', operations]]) {
+    const column = el('div', '');
+    column.append(el('h3', '', name), stats(Object.entries(group).map(([key, label]) => [label, c[key]])));
+    columns.append(column);
+  }
+  causes.append(el('summary', '', 'Refusals and failure causes'), columns,
+    el('p', 'un-note', 'Space or quota errors are included in staging and journal counts. ' +
+      'Provider errors require an explicit Core signal. ' +
+      'A retry is a new claim after a saved failure. Refusals happen before a job is accepted.'));
+  section.append(stats(rows), el('p', 'un-note', c.probe_count ?
+    'Both means cover the same completed probes, including errors. Wait runs from slot reservation to probe start.' :
+    'No completed probes to time.'), causes);
+  return section;
+}
+
 function historyPanel(snapshot) {
   const section = panel('Import failures & holds');
   if (snapshot.error) {
@@ -502,8 +558,10 @@ async function render(container, { signal }) {
     return 'Local Usenet status. ' + state(core)[0] + '.';
   }
   function showBridge(bridge) {
-    history.replaceWith(historyPanel(bridge));
-    return bridge.error || 'Bridge history refreshed.';
+    const daily = bridge.history ?? bridge;
+    if (bridge.activity) history.before(admissionPanel(bridge.activity));
+    history.replaceWith(historyPanel(daily));
+    return daily.error || 'Bridge history refreshed.';
   }
   const result = await watchUsenet(signal, showCore, showBridge);
   if (result) return [result.core, result.bridge].filter(Boolean).join(' ');
