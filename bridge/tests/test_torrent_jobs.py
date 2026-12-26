@@ -121,6 +121,8 @@ class TorrentJobChecks(LocalBridgeTest):
         }
         self.journal.write_text(json.dumps(rows))
         self.store = self.handler.store = self.bridge.Store(self.journal)
+        info = self.bridge.torrent_info(self.store.get(self.first))
+        self.assertEqual((info["added_on"], info["completion_on"]), (-1, -1))
         self.delete(self.first)
         self.assertTrue(link.is_symlink())
         self.assertEqual(self.store.get(self.second), rows[self.second])

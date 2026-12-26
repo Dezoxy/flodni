@@ -1154,22 +1154,14 @@ class TorrentAndImportChecks(LocalBridgeTest):
         bridge = self.bridge
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "torrents.json"
-            # A left-over entry from the old race: only a state and a message.
-            path.write_text(
-                json.dumps(
-                    {
-                        "aa": {
-                            "hash": "aa",
-                            "category": "sonarr-cloud",
-                            "state": "uploading",
-                        },
-                        "bb": {"state": "error", "message": "no metadata after 300s"},
-                    }
-                )
-            )
+            # A malformed orphan from the old race now blocks startup.
+            # Exercise deletion against a valid interrupted grab.
+            first = "a" * 40
+            row = bridge.Store.new_job(first, "Synthetic", "sonarr-cloud")
+            path.write_text(json.dumps({first: row}))
             store = bridge.Store(path)
-            self.assertEqual([t["hash"] for t in store.all()], ["aa"])
-            store.remove("aa")
+            self.assertEqual([t["hash"] for t in store.all()], [first])
+            store.remove(first)
             job = self.pending_job(store, "cc", "Synthetic", "radarr-cloud")
             # Sonarr deleted the grab; the filing thread then times out.
             store.remove("cc")

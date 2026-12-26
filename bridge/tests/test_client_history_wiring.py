@@ -185,7 +185,16 @@ class HistoryWiringChecks(LocalBridgeTest):
     def test_real_listener_deletes_while_live_check_waits_and_counts_one_final(self):
         b = self.bridge
         os.environ["BRIDGE_CLIENT_HISTORY"] = "1"
-        job = dict(staged_torrent(), completion_on=100)
+        job = dict(
+            staged_torrent(),
+            name="Synthetic",
+            size=1,
+            progress=1,
+            completion_on=100,
+            message="",
+            content_path=str(b.LINK_ROOT / "radarr-cloud" / "Synthetic"),
+            files=[{"name": "Sample.mkv", "size": 1}],
+        )
         (self.root / "torrents.json").write_text(json.dumps({TORRENT: job}))
         server = b.BridgeServer(("127.0.0.1", 0), b.Bridge)
         self.addCleanup(server.server_close)

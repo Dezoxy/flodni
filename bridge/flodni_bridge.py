@@ -24,6 +24,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 import queue
 import re
@@ -1877,13 +1878,25 @@ def submission(category, items):
 # --- torrent state --------------------------------------------------------------------
 
 
-def save_journal(path, rows, *, indent=None, guard=None):
+def save_journal(path, rows, *, indent=None, guard=None, limit=None):
     with tempfile.NamedTemporaryFile(
-        mode="w", dir=path.parent, prefix=f".{path.stem}-journal-", delete=False
+        mode="w",
+        encoding="utf-8",
+        dir=path.parent,
+        prefix=f".{path.stem}-journal-",
+        delete=False,
     ) as stream:
         temporary = Path(stream.name)
         try:
             json.dump(rows, stream, indent=indent)
+            if limit is not None and stream.tell() > limit:
+                # Older journals can fit on disk but grow during recovery.
+                # Retry without whitespace or ASCII escaping in the same temp file.
+                stream.seek(0)
+                stream.truncate()
+                json.dump(rows, stream, separators=(",", ":"), ensure_ascii=False)
+                if stream.tell() > limit:
+                    raise OSError("journal size limit")
             stream.close()
             if guard is not None and not guard():
                 raise FilingCancelled
@@ -2231,30 +2244,162 @@ class ReadinessGate:
             log("Torrent readiness publication unavailable")
 
 
+def torrent_text(value):
+    return isinstance(value, str) and not re.search(
+        r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", value
+    )
+
+
+def torrent_component(value):
+    return (
+        torrent_text(value)
+        and value not in ("", ".", "..")
+        and "/" not in value
+        and len(value.encode()) <= 255
+    )
+
+
+def torrent_integer(value):
+    return type(value) is int and 0 <= value < 2**63
+
+
+def torrent_file_size(files):
+    if not isinstance(files, list) or not files:
+        raise ValueError("invalid torrent files")
+    names = set()
+    total = 0
+    for entry in files:
+        if (
+            not isinstance(entry, dict)
+            or entry.keys() != {"name", "size"}
+            or not torrent_component(entry["name"])
+            or "\\" in entry["name"]
+            or entry["name"] in names
+            or not torrent_integer(entry["size"])
+        ):
+            raise ValueError("invalid torrent file")
+        names.add(entry["name"])
+        total += entry["size"]
+    if not torrent_integer(total):
+        raise ValueError("invalid torrent size")
+    return total
+
+
+def valid_torrent_row(key, job):
+    identity = {"hash", "name", "category", "state"}
+    if (
+        not isinstance(job, dict)
+        or not identity <= job.keys()
+        or not re.fullmatch("[a-f0-9]{40}", key)
+        or job["hash"] != key
+        or not torrent_text(job["name"])
+        or not isinstance(job["category"], str)
+        or job["category"] not in CATEGORIES
+        or not torrent_text(job.get("message", ""))
+    ):
+        return False
+    state = job["state"]
+    fields = identity | {"progress", "size", "added_on"}
+    if state == "stoppedUP":
+        staged = {"content_path", "files"}
+        if not staged <= job.keys() or not isinstance(job["content_path"], str):
+            return False
+        folder = Path(job["content_path"])
+        # A literal backslash in an old display-derived folder is a POSIX
+        # filename character. Still require one exact child of this category.
+        if (
+            folder.parent != LINK_ROOT / job["category"]
+            or str(folder) != job["content_path"]
+            or not torrent_component(folder.name)
+        ):
+            return False
+        size = torrent_file_size(job["files"])
+        # Early shared folders have no progress, size or timestamps. Later
+        # journals include progress but may omit the completion time and message.
+        if job.keys() == identity | staged:
+            return True
+        if (
+            job.keys() - (fields | staged | {"message", "completion_on"})
+            or job.get("size") != size
+            or not torrent_integer(job.get("completion_on", 0))
+        ):
+            return False
+    else:
+        fields.add("message")
+        if state not in ("metaDL", "error", "checkingDL", "stoppedDL"):
+            return False
+        if job.keys() - fields and not (
+            state == "checkingDL" and job.keys() == fields | {"readiness"}
+        ):
+            return False
+    return (
+        fields <= job.keys()
+        and torrent_integer(job["size"])
+        and torrent_integer(job["added_on"])
+        and type(job["progress"]) is int
+        and job["progress"] == int(state == "stoppedUP")
+    )
+
+
+def finite_number(raw):
+    number = float(raw)
+    if not math.isfinite(number):
+        raise ValueError("invalid journal number")
+    return number
+
+
+def load_torrents(path):
+    try:
+        data = read_journal(path)
+    except FileNotFoundError:
+        return {}
+    rows = json.loads(
+        data.decode(),
+        object_pairs_hook=unique_fields,
+        parse_constant=finite_number,
+        parse_float=finite_number,
+    )
+    if not isinstance(rows, dict) or not all(
+        valid_torrent_row(key, job) for key, job in rows.items()
+    ):
+        raise ValueError("invalid torrent journal")
+    return rows
+
+
+TORRENT_INTERRUPTED = "interrupted by a restart; grab it again"
+TORRENT_HELD = "Torrent readiness unconfirmed. Review manually."
+
+
+def recovery_reserve(rows):
+    # Pending jobs have an empty message. Both replacement states are one
+    # byte shorter. Dropping a saved readiness plan already frees more space
+    # than the hold message needs.
+    reserve = 0
+    for row in rows.values():
+        if row.get("state") == "metaDL":
+            reserve += len(TORRENT_INTERRUPTED) - 1
+        elif row.get("state") == "checkingDL" and "readiness" not in row:
+            reserve += len(TORRENT_HELD) - 1
+    return reserve
+
+
 class Store:
     """The bridge's torrents, persisted as JSON; every access holds the lock."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, recover=True):
         self.path = path
         self.lock = threading.Lock()
-        self.torrents = {}
+        self.torrents = load_torrents(path)
         self.outcomes = JournalOutcomes()
         self.pending = {}
         self.running = set()
         self.workers = 0
         self.readiness = None
         self.gate = ReadinessGate(self) if TORRENT_READINESS == "enforce" else None
-        if path.exists():
-            self.torrents = json.loads(
-                path.read_text(), object_pairs_hook=unique_fields if self.gate else None
-            )
-        # An update that once landed after its torrent was deleted left an entry
-        # with no hash or category, which broke every torrents/info call.
-        self.torrents = {
-            h: t
-            for h, t in self.torrents.items()
-            if t.get("hash") == h and t.get("category") in CATEGORIES
-        }
+        if recover:
+            self.recover()
+
+    def recover(self):
         interrupted = Counter()
         pending = 0
         for key, t in self.torrents.items():
@@ -2269,10 +2414,7 @@ class Store:
                     self.torrents[key] = self.held(t)
             if t["state"] == "metaDL":  # a filing cut short by a restart
                 interrupted[t["category"]] += 1
-                t["state"], t["message"] = (
-                    "error",
-                    "interrupted by a restart; grab it again",
-                )
+                t["state"], t["message"] = "error", TORRENT_INTERRUPTED
         self.save()
         for category, n in interrupted.items():
             count(category, interrupted=n)
@@ -2280,7 +2422,8 @@ class Store:
     def save(self, rows=None, *, guard=None):
         if rows is None:
             rows = self.torrents
-        save_journal(self.path, rows, indent=1, guard=guard)
+        limit = AUDIT_MAX_BYTES - recovery_reserve(rows)
+        save_journal(self.path, rows, indent=1, guard=guard, limit=limit)
         self.outcomes.committed(rows)
 
     def commit(self, rows):
@@ -2415,7 +2558,7 @@ class Store:
         held.update(
             state="stoppedDL",
             added_on=job["added_on"],
-            message="Torrent readiness unconfirmed. Review manually.",
+            message=TORRENT_HELD,
         )
         return held
 
@@ -2471,6 +2614,7 @@ class Store:
                 (Path(path).name for path in paths), files, strict=True
             )
         ]
+        size = torrent_file_size(entries)
         with self.outcomes.updating(self.lock):
             # Row identity distinguishes a re-grab of the same hash.
             if self.torrents.get(info_hash) is not job:
@@ -2484,7 +2628,7 @@ class Store:
                     **job,
                     "state": "stoppedUP",
                     "progress": 1,
-                    "size": sum(entry["size"] for entry in entries),
+                    "size": size,
                     "content_path": str(folder),
                     "completion_on": int(time.time()),
                     "files": entries,
@@ -3493,14 +3637,14 @@ def torrent_info(t):
         "content_path": ""
         if hidden
         else t.get("content_path") or str(folder / safe_name(t["name"])),
-        "added_on": t["added_on"],
+        "added_on": t.get("added_on", -1),
         "completion_on": t.get("completion_on", -1),
         "ratio": 0,
         "ratio_limit": -2,
         "seeding_time": 0,
         "seeding_time_limit": -2,
         "inactive_seeding_time_limit": -2,
-        "last_activity": t.get("completion_on", t["added_on"]),
+        "last_activity": t.get("completion_on", t.get("added_on", -1)),
         "dlspeed": 0,
         "upspeed": 0,
         "num_seeds": 0,
@@ -3799,13 +3943,19 @@ class Bridge(BaseHTTPRequestHandler):
         try:
             for _, data in files:
                 info_hash, name, _ = torrent_identity(data)
-                grabs.append((info_hash, name, data, None))
+                grabs.append(
+                    (info_hash, name if name.strip() else info_hash, data, None)
+                )
             for url in filter(None, fields.get("urls", "").splitlines()):
                 # Radarr and Sonarr fetch .torrent links themselves.
                 if not url.startswith("magnet:"):
                     raise ValueError("only magnets are accepted as URLs")
                 info_hash, name = magnet_identity(url)
-                grabs.append((info_hash, name or info_hash, None, url))
+                grabs.append(
+                    (info_hash, name if name.strip() else info_hash, None, url)
+                )
+            if any(not torrent_text(name) for _, name, _, _ in grabs):
+                raise ValueError("invalid torrent name")
         except ValueError:
             log("Torrent refused: invalid torrent or magnet")
             return self.reply("Fails.")
@@ -4229,14 +4379,19 @@ def unique_fields(pairs):
     return fields
 
 
-def audit_references(state, journal, categories):
+def read_journal(journal, *, directory=None):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(journal, flags, dir_fd=state), "rb") as stream:
+    with os.fdopen(os.open(journal, flags, dir_fd=directory), "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError("invalid journal")
         data = stream.read(AUDIT_MAX_BYTES + 1)
     if len(data) > AUDIT_MAX_BYTES:
         raise OSError("journal size limit")
+    return data
+
+
+def audit_references(state, journal, categories):
+    data = read_journal(journal, directory=state)
     rows = json.loads(data, object_pairs_hook=unique_fields)
     refs = {category: {} for category in categories}
     if journal == "usenet.json":
@@ -4487,8 +4642,7 @@ def main(args):
             sys.exit("Bridge state directory already in use")
         except OSError:
             sys.exit("Bridge state lock unavailable")
-        Bridge.counts = DailyCounts(directory)
-        server = start_server(port)
+        server = start_server(port, directory)
         lifetime.callback(server.server_close)
         lifetime.enter_context(
             status_listener(Bridge.store, Bridge.usenet, Bridge.password)
@@ -4527,7 +4681,14 @@ def main(args):
                 log("Client history worker still draining at shutdown")
 
 
-def start_server(port):
+def start_server(port, directory):
+    # Validate all rows under the writer lock before initializing statistics,
+    # creating staging directories or recovering either journal.
+    try:
+        store = Store(STATE_DIR / "torrents.json", recover=False)
+    except (OSError, ValueError, RecursionError):
+        sys.exit("Bridge torrent state unavailable")
+    Bridge.counts = DailyCounts(directory)
     try:
         LINK_ROOT.mkdir(parents=True, exist_ok=True)
         # Arr health checks expect category folders before the first grab.
@@ -4537,7 +4698,8 @@ def start_server(port):
     except OSError:
         sys.exit("Bridge staging unavailable")
     try:
-        Bridge.store = Store(STATE_DIR / "torrents.json")
+        store.recover()
+        Bridge.store = store
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         sys.exit("Bridge torrent state unavailable")
     Bridge.usenet = Usenet.from_env()
