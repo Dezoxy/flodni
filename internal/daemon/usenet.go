@@ -292,10 +292,18 @@ func newNZBHandler(runtime *usenetRuntime) http.HandlerFunc {
 				http.Error(w, "NZB manifest already exists on disk", http.StatusConflict)
 			case errors.Is(err, usenet.ErrCatalogFull), errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
 				http.Error(w, "NZB storage full", http.StatusInsufficientStorage)
-			case errors.Is(err, context.DeadlineExceeded), errors.Is(ctx.Err(), context.DeadlineExceeded):
-				http.Error(w, "NZB import timed out", http.StatusGatewayTimeout)
 			default:
-				http.Error(w, "NZB import failed", http.StatusBadGateway)
+				switch {
+				case errors.Is(err, usenet.ErrProviderTimeout):
+					w.Header().Set("X-Flodni-NZB-Failure", "provider_timeout")
+				case errors.Is(err, usenet.ErrProviderOther):
+					w.Header().Set("X-Flodni-NZB-Failure", "provider_other")
+				}
+				if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					http.Error(w, "NZB import timed out", http.StatusGatewayTimeout)
+				} else {
+					http.Error(w, "NZB import failed", http.StatusBadGateway)
+				}
 			}
 			return
 		}
