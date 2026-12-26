@@ -4,6 +4,32 @@ Nothing here is planned. An idea moves to [roadmap.md](roadmap.md) when
 the owner chooses it. The original list moved to the roadmap's "Ideas
 round (after v0.1.0)" section on 2026-11-14.
 
+## Release qualification
+
+These are optional experiments beyond the
+[playback reliability roadmap](roadmap.md#playback-reliability-and-import-accuracy).
+Use synthetic media and disposable state. No result or capacity guarantee
+is implied.
+
+- **Run for a full day.** [DESIGNED] Extend the
+  [six-hour soak](../tests/e2e/capacity.md#six-hour-soak) to 24 hours of
+  playback, imports and idle periods. Track retained memory, leaked readers,
+  open files, failed starts and stalls per confirmed playback hour.
+- **Mix sources and background work.** [DESIGNED] Run torrent and Usenet
+  playback together during metadata scans and import bursts. Measure each
+  viewer's progress, admission refusals and time spent waiting for slots.
+- **Interrupt state writes and fill a test disk.** [DESIGNED] Cap a scratch
+  volume, stop a write mid-flight and restart. Check the original journal,
+  cached bytes and retry behavior before considering automatic recovery.
+- **Compare a candidate against the deployed release.** [DESIGNED] Replay
+  identical workloads on the same host. Compare startup, steady reads,
+  failures, idle growth and recovery. Keep the results separate from the
+  Dashboard's observational release trends.
+- **Reproduce a mount startup freeze.** [DESIGNED] Trace process startup
+  and concurrent FUSE requests before changing mount initialization.
+- **Try stricter cache checks under damage.** [DESIGNED] Compare startup,
+  offline behavior and repair on damaged windows before changing defaults.
+
 ## Engine reliability options
 
 Use the [engine reliability and capacity tests][capacity] and the planned

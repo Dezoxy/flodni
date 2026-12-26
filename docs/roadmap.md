@@ -4,6 +4,73 @@ What is being worked on, in order. A step may span independently tested pull
 requests. Each merges only after review and all required checks pass.
 [ideas.md](ideas.md) holds what is not planned yet.
 
+## Playback reliability and import accuracy
+
+The numbers give the work order across Core, Bridge and Dashboard.
+Independent fixes can proceed together. The
+[longer qualification runs](ideas.md#release-qualification) remain optional.
+
+### Must fix
+
+1. **Scope Sonarr grabs to one attempt.** [DESIGNED] Ignore older grabs
+   for the same hash. Count distinct episodes, preserve real packs and
+   refuse ambiguous series or seasons before changing the library.
+2. **Interrupt a stream that is still opening.** [DESIGNED] Close the
+   gap between a hard seek and publication of its reader. Test cancellation,
+   partial reads, cleanup and the next open.
+3. **Validate the torrent journal before recovery.** [DESIGNED] Check all
+   rows before writing anything. Reject corrupt or ambiguous input without
+   losing the original, and keep valid older journals readable.
+4. **Count failed playback starts.** [DESIGNED] Separate failed reads from
+   slow successful reads. Distinguish a cached header from further progress,
+   measure the first swarm delivery and count each confirmed play once.
+
+**Dashboard rendering fix.** [DESIGNED] Keep the active Live network flow
+continuous at FUSE and the reader split, including at narrow widths.
+
+### Should improve
+
+5. **Forward aggregate engine metrics.** [DESIGNED] Allowlist bounded
+   series for Grafana and handle counter resets. Check the Plex sampler's
+   failed reads and source attribution. Review deployment separately.
+6. **Measure Usenet and temporary Bridge failures.** [DESIGNED] Attribute
+   playback to its source. Separate provider timeouts and missing articles
+   from admission, Core and storage problems. Measure waits, duration,
+   occupied slots, retries and refusals without increasing concurrency.
+7. **Warn only about active readers.** [DESIGNED] Exclude stopped, stale,
+   unmatched and finished readers from low-buffer warnings. Keep historical
+   playback confirmation and distinguish missing evidence from zero bytes.
+8. **Exercise resume on a slow swarm.** [DESIGNED] Block a previous pump
+   request across an index seek and resume. Change cancellation only if
+   obsolete work delays the resumed read. Check bytes and other readers.
+9. **Keep a bounded playback incident history.** [DESIGNED] Show anonymous
+   failures in the authenticated Dashboard across restarts. Store no viewer,
+   title, file path, tracker, provider or download identifiers.
+10. **Observe readiness after warming.** [DESIGNED] Sample delayed checks
+    with a bounded queue and counters. Keep staging independent of the
+    observations and stop checking removed or replaced jobs.
+11. **Trace repeated piece failures at file boundaries.** [DESIGNED] Count
+    a failed piece separately from affected file spans. Reproduce repeats
+    and check what a successful repair actually proves.
+12. **Accept Base32 magnet hashes consistently.** [DESIGNED] Normalize
+    equivalent BTIH forms through the full add path. Reject conflicting
+    identities and preserve private torrent discovery rules.
+
+### Nice to have
+
+13. **Show engine memory and contention.** [DESIGNED] Compare retained
+    buffers with payload and show fetch, retry and admission pressure.
+14. **Compare releases.** [DESIGNED] Keep bounded anonymous daily totals
+    by release. Show denominators and missing samples across restarts.
+15. **Chart read-ahead and pump gaps.** [DESIGNED] Show how contiguous
+    coverage and gap repairs change over time, including gaps in sampling.
+16. **Estimate playable seconds.** [DESIGNED] Use measured consumption and
+    contiguous bytes. Omit the estimate when the rate is unreliable.
+17. **Expire slow-read warnings consistently.** [DESIGNED] Give Playback
+    and Live network the same rule as samples age between refreshes.
+18. **Clarify import outcomes.** [DESIGNED] Separate staging from a
+    confirmed import or abandonment. Age alone cannot prove either outcome.
+
 ## Playback startup, recovery and cache integrity
 
 Each step is a separate pull request, in order.
@@ -140,8 +207,7 @@ are in engineering days. See the
    Core's dashboard and Prometheus endpoints. It requires verified reads
    between two request pairs and compares each viewer's steady p95.
 
-   [DESIGNED] Extend soak testing up to 24 hours and evaluate the
-   measurements on the intended hardware.
+   The [24-hour extension](ideas.md#release-qualification) remains an idea.
 
    Aim for first-byte p95 below 250 ms warm and 3 s cold, and steady read
    p99 below 500 ms. During an unrelated outage, aim for less than a 20%
