@@ -42,7 +42,7 @@ verified by Core and included in its nonempty email allowlist.
 | `GET /movies-tv.css`, `GET /movies-tv.mjs` | Viewer | Movies and TV assets |
 | `GET /imports.css`, `GET /imports.mjs` | Viewer | Imports assets |
 | `GET /settings.css`, `GET /settings.mjs` | Viewer | Static Settings assets without configuration data |
-| `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.7"}` |
+| `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.8"}` |
 | `GET /api/core` | Viewer | Core version, uptime, session count, swarm, memory and optional traffic, playback, cache, engine health and Usenet details |
 | `GET /api/artwork` | Viewer | Optional JPEG for a current `plex.artwork_key` supplied in the `X-Flodni-Artwork` header |
 | `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs, optional grouped totals, process counters and daily history |

@@ -36,10 +36,24 @@ using existing Core session data. No new credentials
 or media mounts are required. Without visible confirmed sessions,
 the diagram keeps the Readers total. Viewer names remain optional.
 
-Dashboard source `2026.12.7` adds [Screening Room](overview.md) to
+Dashboard `2026.12.7` added [Screening Room](overview.md) to
 Overview using the existing Core summary. Text and measurements need
 no new routes or tokens. Browsers without a saved theme start in
 **Dark**. Select **Auto** to follow the system appearance.
+
+Dashboard source `2026.12.8` adds [Reliability](reliability.md) and
+[engine health](cache.md#engine-memory-and-waits) using the existing
+Core summary. Playback and Live network can
+[estimate coverage](activity.md#reading-estimated-coverage) from measured
+delivery and contiguous bytes ahead. These estimates describe local file
+availability. The player has its own buffer.
+
+Bridge `2026.12.6` can supply
+[Usenet admission](usenet.md#bridge-admission) and
+[mounted checks and removals](imports.md#since-bridge-started). These
+counts reset on Bridge restart. Use [Import trends](trends.md) for daily
+staging events and final client outcomes. A removal before staging
+cannot establish why the job ended.
 
 The optional Dashboard image uses `ghcr.io/dezoxy/flodni-dashboard`.
 Each service has its own release process. The Dashboard
@@ -49,10 +63,16 @@ publication and the actual image digests separately before deployment.
 ### Upgrading an existing installation
 
 Upgrade each service independently. Keep the existing private origins
-and tokens. Dashboard accepts older summaries, but needs the new Core
-measurements for both download sources, delivery and the one-hour chart.
-Older viewers can omit these fields. Core restarts clear sample history.
-Allow two samples for rates to appear. A quiet interval can show zero.
+and tokens. Dashboard accepts older summaries. Missing optional fields
+leave the corresponding measurements unavailable. If your proxy lists
+individual assets, allow authenticated requests for `/reliability.css`
+and `/reliability.mjs` alongside the other [assets](contracts.md#http-contract).
+
+Core restarts clear the in-memory traffic and engine charts. Allow two
+samples for rates to appear. A quiet interval can show zero. A compatible
+Core can retain up to 30 UTC days of confirmed torrent outcomes across
+restarts. Reliability needs the optional `playback_history` field and
+permission to see sessions. Missing days have unknown coverage.
 
 After the upgrade, check [Service health](interface.md) for the installed
 Dashboard version and the expected versions of the connected sources.
