@@ -130,12 +130,16 @@ func (d *DB) LoadPlaybackStateByPath(path string) (*PlaybackRecord, error) {
 	return rec, nil
 }
 
-// UpdatePlaybackSeekOff updates only the last_seek_off column. Used to self-heal a
-// poisoned tail-probe value without clobbering the rest of the row (a full
-// SavePlaybackState would wipe the timestamps/flags of the previous session).
-func (d *DB) UpdatePlaybackSeekOff(path string, off int64) error {
-	_, err := d.db.Exec("UPDATE playback_states SET last_seek_off = ? WHERE path = ?", off, path)
-	return err
+// ClearPlaybackSeekOff repairs only the tail probe the pump observed.
+// A replacement or a more recent seek must keep its own position.
+func (d *DB) ClearPlaybackSeekOff(path, hash string, observed int64) (bool, error) {
+	result, err := d.db.Exec(`UPDATE playback_states SET last_seek_off = 0
+		WHERE path = ? AND hash = ? AND last_seek_off = ?`, path, hash, observed)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n != 0, err
 }
 
 // CleanupPlaybackStates removes entries older than maxAge.

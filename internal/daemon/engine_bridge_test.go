@@ -1348,8 +1348,9 @@ func TestResumeCorrectionSurvivesOlderDemandCompletion(t *testing.T) {
 	h := engineHandle("/test/resume-demand.mkv", probeSize)
 	h.isPrimaryHandle.Store(true)
 	h.pumpState = &NativePumpState{path: h.path}
-	app.playbackRegistry.Store(h.path, &PlaybackState{Path: h.path, IsHealthy: true})
-	if !h.seedResumeAnchor(nil, probeAt) {
+	ps := &PlaybackState{Path: h.path, Hash: h.hash, IsHealthy: true, LastSeekOff: probeAt}
+	app.playbackRegistry.Store(h.path, ps)
+	if !h.seedResumeAnchor(ps, probeAt) {
 		t.Fatal("expected a saved resume position")
 	}
 	const older, newer = 420 * mb, 404 * mb
@@ -1453,7 +1454,7 @@ func TestNativePumpCorrectsTheFirstResumeRead(t *testing.T) {
 			// Run after the pump has been cancelled and joined.
 			t.Cleanup(h.uncountOpen)
 			t.Cleanup(secondary.uncountOpen)
-			play := &PlaybackState{Path: s.path, IsHealthy: true, LastSeekOff: tc.seed}
+			play := &PlaybackState{Path: s.path, Hash: testHash, IsHealthy: true, LastSeekOff: tc.seed}
 			app.playbackRegistry.Store(s.path, play)
 			h.hasSlot.Store(false)
 			h.lastActivityTime = time.Now()

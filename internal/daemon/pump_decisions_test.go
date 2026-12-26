@@ -635,12 +635,12 @@ func TestTerminateOrphanPump(t *testing.T) {
 	const path = "/test/orphan.mkv"
 	t.Cleanup(func() { app.activePumps.Delete(path) })
 
-	if terminateOrphanPump(path) {
+	if terminateOrphanPump(path, pumpStateFor(path)) {
 		t.Error("no pump registered: must report false")
 	}
 	var cancelled atomic.Bool
 	app.activePumps.Store(path, &NativePumpState{cancel: func() { cancelled.Store(true) }})
-	if !terminateOrphanPump(path) {
+	if !terminateOrphanPump(path, pumpStateFor(path)) {
 		t.Fatal("registered pump: must report true")
 	}
 	if !cancelled.Load() {
@@ -650,7 +650,7 @@ func TestTerminateOrphanPump(t *testing.T) {
 		t.Error("the pump must be forgotten")
 	}
 	app.activePumps.Store(path, &NativePumpState{}) // nil cancel must not panic
-	if !terminateOrphanPump(path) {
+	if !terminateOrphanPump(path, pumpStateFor(path)) {
 		t.Error("a pump without a cancel func is still removed")
 	}
 }
@@ -682,7 +682,9 @@ func TestSeedResumeAnchor(t *testing.T) {
 	})
 	t.Run("a tail-zone position is not used and is cleared in memory", func(t *testing.T) {
 		h := newH()
-		ps := &PlaybackState{LastSeekOff: size - zone}
+		newTestApp(t)
+		ps := &PlaybackState{Path: h.path, Hash: h.hash, LastSeekOff: size - zone}
+		app.playbackRegistry.Store(h.path, ps)
 		if h.seedResumeAnchor(ps, size-zone) {
 			t.Error("a poisoned tail probe must not anchor")
 		}

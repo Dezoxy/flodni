@@ -226,30 +226,8 @@ func (cm *CleanupManager) runCleanup() {
 				lastActivity = act
 			}
 
-			if now.Sub(lastActivity) > 15*time.Minute {
-				// V238 Audit 1.B: Ensure Priority is OFF before deleting zombie registry entry
-				// V273: PeekTorrent instead of GetTorrent — cleanup is read-only monitoring,
-				// must NOT reactivate dormant torrents (same pattern as cache.go fix).
-				if ps.Hash != "" {
-					if t := torr.PeekTorrent(ps.Hash); t != nil && t.Torrent != nil && t.IsPriority.Load() {
-						t.IsPriority.Store(false)
-						t.SetAggressiveMode(false, 0)
-						cm.logger.Info(fmt.Sprintf("[V273] Force Priority OFF for zombie torrent: %s", ps.Hash[:8]), "hash", ps.Hash[:8])
-					}
-				}
-				app.playbackRegistry.Delete(key)
+			if now.Sub(lastActivity) > 15*time.Minute && cm.prunePlayback(path, ps, false, now) {
 				stats.PlaybackRegistryPruned++
-				// V750: Also remove from SQLite
-				if stateDB != nil {
-					if err := stateDB.DeletePlaybackState(path); err != nil {
-						cm.logger.Warn(fmt.Sprintf("[Cleanup] WARNING: delete playback state for %s failed: %v", filepath.Base(path), err), "file", filepath.Base(path), "err", err)
-					}
-				}
-				// F1 backstop: terminate any pump still registered for this path, otherwise it
-				// keeps its master slot and keeps fetching until the reader idle timeout.
-				if terminateOrphanPump(path) {
-					cm.logger.Info(fmt.Sprintf("[Cleanup] Force-terminated orphan pump for zombie path: %s", filepath.Base(path)), "file", filepath.Base(path))
-				}
 			}
 			return true
 		}
@@ -260,15 +238,8 @@ func (cm *CleanupManager) runCleanup() {
 		// Terminating it here would cut the data path under a live reader, and a leaked handle
 		// cannot be told apart from a long playback. Reclaiming is left to the idle handle
 		// reaper and to the 15-minute branch above, which runs once no handle is open.
-		if now.Sub(ps.GetOpenedAt()) > 24*time.Hour {
-			app.playbackRegistry.Delete(key)
+		if now.Sub(ps.GetOpenedAt()) > 24*time.Hour && cm.prunePlayback(path, ps, true, now) {
 			stats.PlaybackRegistryPruned++
-			// V750: Also remove from SQLite
-			if stateDB != nil {
-				if err := stateDB.DeletePlaybackState(path); err != nil {
-					cm.logger.Warn(fmt.Sprintf("[Cleanup] WARNING: delete playback state for %s failed: %v", filepath.Base(path), err), "file", filepath.Base(path), "err", err)
-				}
-			}
 		}
 		return true
 	})
@@ -285,6 +256,54 @@ func (cm *CleanupManager) runCleanup() {
 		stats.InodeMapPruned > 0 || stats.PlaybackRegistryPruned > 0 || stats.MetadataPruned > 0 || stats.HashesRemoved > 0 {
 		cm.logger.Info(fmt.Sprintf("Cleanup: hashes=%d offsets=%d acts=%d inodes=%d registry=%d meta=%d", stats.DeletedHashesRemoved, stats.OffsetsRemoved, stats.ActivitiesRemoved, stats.InodeMapPruned, stats.PlaybackRegistryPruned, stats.MetadataPruned), "deleted_hashes_removed", stats.DeletedHashesRemoved, "offsets_removed", stats.OffsetsRemoved, "activities_removed", stats.ActivitiesRemoved, "inode_map_pruned", stats.InodeMapPruned, "playback_registry_pruned", stats.PlaybackRegistryPruned, "metadata_pruned", stats.MetadataPruned)
 	}
+}
+
+func (cm *CleanupManager) prunePlayback(path string, ps *PlaybackState, active bool, now time.Time) bool {
+	// The sweep's handle set and timestamps are snapshots. Check the
+	// same owner again before removing it, with no logging or I/O locked.
+	pump := pumpStateFor(path)
+	ps.mu.Lock()
+	expired := now.Sub(ps.OpenedAt) > 24*time.Hour
+	if !active {
+		cm.activitiesMu.RLock()
+		expired = now.Sub(ps.OpenedAt) > 15*time.Minute &&
+			now.Sub(ps.ConfirmedAt) > 15*time.Minute &&
+			now.Sub(cm.fileActivities[path]) > 15*time.Minute
+	}
+	removed := expired && anyLiveHandleFor(path) == active && app.playbackRegistry.CompareAndDelete(path, ps)
+	if removed {
+		ps.removed.Store(true) // a delayed save must not recreate the expired row
+	}
+	if !active {
+		cm.activitiesMu.RUnlock()
+	}
+	ps.mu.Unlock()
+	if !removed {
+		return false
+	}
+	if !active && ps.Hash != "" {
+		// Peek only after claiming the owner. Cleanup must not wake a dormant torrent.
+		cm.dropExpiredPriority(ps.Hash, torr.PeekTorrent(ps.Hash))
+	}
+	forgetRemovedPlayback(path, ps.Hash)
+	if !active {
+		// Reclaim the orphan's slot only if it is still the captured pump.
+		if terminateOrphanPump(path, pump) {
+			cm.logger.Info(fmt.Sprintf("[Cleanup] Force-terminated orphan pump for zombie path: %s", filepath.Base(path)), "file", filepath.Base(path))
+		}
+	}
+	return true
+}
+
+func (cm *CleanupManager) dropExpiredPriority(hash string, t *torr.Torrent) {
+	// Priority spans the torrent. Count both sibling files and a reopen
+	// of the expired path during the lookup.
+	if t == nil || t.Torrent == nil || !t.IsPriority.Load() || anyLiveHandleForHashExcept(hash, "") {
+		return
+	}
+	t.IsPriority.Store(false)
+	t.SetAggressiveMode(false, 0)
+	cm.logger.Info(fmt.Sprintf("[V273] Force Priority OFF for zombie torrent: %s", hash[:8]), "hash", hash[:8])
 }
 
 // --- Deleted Hashes Management ---
