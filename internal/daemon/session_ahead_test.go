@@ -173,7 +173,7 @@ func TestAheadMetrics(t *testing.T) {
 
 func TestAheadHistogramBuckets(t *testing.T) {
 	want := []float64{1 << 20, 4 << 20, 16 << 20, 32 << 20, 64 << 20, 128 << 20, 256 << 20, 512 << 20, 768 << 20, 1024 << 20}
-	h, _ := aheadStats(nil)
+	h := aheadHistogram(nil)
 	if len(h.Bounds) != len(want) || len(h.Counts) != len(want)+1 {
 		t.Fatalf("bounds %v counts %v", h.Bounds, h.Counts)
 	}

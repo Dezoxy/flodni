@@ -198,13 +198,18 @@ Every label value is exported at 0 from the start. Durations are in seconds
 and the buckets are fixed (1 ms to 120 s). Series names and labels are meant
 to be stable; buckets and help text are not.
 
-Both buffer gauges require a live handle for the same file and torrent,
-with a read still pending or a successful nonempty FUSE reply within
-`warm_start_idle_seconds` (default 6 s). A player reading in bursts can
-drop out between bursts. Reopening a file alone does not count. A stop
-or a last read ending at EOF excludes the reader. A missing measurement
-cannot establish an empty buffer. The histogram still includes every
-open session with an `ahead_bytes` value.
+Both buffer gauges measure from the end of the last successful nonempty
+FUSE reply for the session, including any repaired bytes. A cancelled
+tail probe cannot move that position to EOF. The handle that delivered
+the reply must still be open, with another read pending or that delivery
+within `warm_start_idle_seconds` (default 6 s). A player reading in bursts
+can drop out between bursts. Reopening the file alone does not count.
+A stop or a delivered read ending at EOF excludes the reader. Missing
+coverage cannot establish an empty buffer.
+
+The histogram still counts every open session with an `ahead_bytes` value.
+Like `/api/sessions`, it measures from the last inner read, including
+bytes discarded before the final FUSE reply.
 
 By default, the session and its current playback record must both show
 confirmation. When you enable

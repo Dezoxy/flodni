@@ -35,6 +35,7 @@ func TestSessionPumpGapGauge(t *testing.T) {
 	cursor.Store(300)
 	checkPumpGapGauge(t, 0) // no completed read
 	s.recordRead(srcRACacheHit, time.Millisecond, 20, 30)
+	s.lastDelivery = deliveredRange{off: 30, end: 50, at: time.Now().UnixNano()}
 	// Last read ended at 50. The next byte is missing from both sources.
 	cursor.Store(49)
 	checkPumpGapGauge(t, 0)
@@ -186,9 +187,9 @@ func TestSessionPumpGapAtEOFHandoff(t *testing.T) {
 			b.isPrimaryHandle.Store(keep)
 			fill()
 			s := openAheadSession(a.path, a.size, 1, -1, time.Second)
-			liveAheadReader(t, s, a)
 			a.lastOff = start + 16*mb
 			s.recordRead(srcRACacheHit, time.Millisecond, 128<<10, a.lastOff-(128<<10))
+			liveAheadReader(t, s, a)
 			withAheadSources(t, &native.FilePieceMap{PieceLen: chunk, Complete: make([]bool, a.size/chunk)}, sessionCacheRun)
 			end := ps.pumpOff.Load()
 			run := raCache.CoveredRun(a.path, start, end)

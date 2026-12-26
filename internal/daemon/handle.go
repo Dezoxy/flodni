@@ -102,7 +102,6 @@ type MkvHandle struct {
 	openHash        string       // immutable stub hash, even while a cold read resolves h.hash
 	openedAt        time.Time    // set once at Open; who opened first decides a takeover (mayTakeOverStreamingPrimary)
 	lastRead        atomic.Int64 // UnixNano of the last read, primary or not; read without a lock by activeStreamingPrimary
-	lastDelivery    atomic.Int64 // UnixNano of the last positive FUSE reply on this open, for buffer observations
 	seqRun          atomic.Int32 // consecutive streaming advances, primary or not (feeds streamedOnce)
 	streamedOnce    atomic.Bool  // read sequentially like a player at least once
 	coldBoostTried  atomic.Bool  // engine_cold_boost was asked for at this handle's first player read
@@ -203,7 +202,11 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 			subtitleMetrics.firstRead[outcome].Add(time.Since(started))
 		}()
 	}
+	var bufferOwner *TTFFSession
 	if len(dest) > 0 && off >= 0 && off < h.size {
+		if current, ok := sessions.Load(h.path); ok {
+			bufferOwner = current.(*TTFFSession)
+		}
 		fuseReadsInFlight.Store(&started, h)
 	} else {
 		fuseReadsInFlight.Store(&started, struct{}{})
@@ -240,7 +243,7 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 				return
 			}
 			delivery.commit(result.Size())
-			h.lastDelivery.Store(time.Now().UnixNano())
+			delivery.recordBufferRange(h, bufferOwner, off, result.Size())
 		}
 	}()
 	fuseCtx = readCtx

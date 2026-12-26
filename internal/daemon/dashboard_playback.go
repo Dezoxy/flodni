@@ -84,10 +84,10 @@ func dashboardSessions(visible bool) (int, []sessionView) {
 		return openSessionCount(), nil
 	}
 	total := 0
-	views := openSessionViewsWhere(time.Now(), func(*TTFFSession) bool {
+	views := sessionViews(time.Now(), func(*TTFFSession) bool {
 		total++
 		return total <= dashboardSessionLimit
-	})
+	}, (*TTFFSession).fillDeliveredAhead)
 	return total, views
 }
 

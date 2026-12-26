@@ -32,6 +32,7 @@ func TestDashboardLastReadEnd(t *testing.T) {
 			s.hash = tc.hash
 			s.lastOff.Store(tc.offset)
 			s.lastEnd.Store(tc.end)
+			s.lastDelivery = deliveredRange{off: tc.offset, end: tc.end, at: time.Now().UnixNano()}
 			row := dashboardRows(t, 1, true)[0].(map[string]any)
 			end, ok := row["last_read_end"]
 			if ok != tc.present || ok && end != float64(tc.end) {

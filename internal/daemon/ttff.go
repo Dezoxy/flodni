@@ -177,7 +177,8 @@ type TTFFSession struct {
 	bytesWarmupHead atomic.Int64
 	bytesWarmupTail atomic.Int64
 	failedReads     atomic.Int64 // reads that gave up on the swarm, including live range deadlines
-	readRangeMu     sync.Mutex   // publish and snapshot lastOff and lastEnd together
+	readRangeMu     sync.Mutex   // protects the inner read pair and the successful FUSE range
+	lastDelivery    deliveredRange
 	lastOff         atomic.Int64 // start offset of previous read; -1 = none
 	lastEnd         atomic.Int64 // end of that read (offset + bytes returned); meaningful once lastOff >= 0
 	seekCount       atomic.Int64
