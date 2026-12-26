@@ -329,8 +329,11 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	traffic.Lock()
 	traffic.stats.ActiveTransfers--
 	traffic.Unlock()
-	if ctx.Err() != nil {
-		return Article{}, ctx.Err()
+	if cause := ctx.Err(); cause != nil {
+		if lane == nntppool.LanePriority && errors.Is(cause, context.DeadlineExceeded) {
+			return Article{}, transferTimeout{cause}
+		}
+		return Article{}, cause
 	}
 	// Only a definitive miss makes the NZB unusable. Timeouts and
 	// unconfirmed misses must not cause a release to be blocklisted.
@@ -339,7 +342,11 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	}
 	if err != nil {
 		// A provider error can contain the message ID or the full server reply.
-		return Article{}, reject(reasonArticleUnconfirmed, errors.New("NNTP article fetch failed"))
+		safe := reject(reasonArticleUnconfirmed, errors.New("NNTP article fetch failed"))
+		if cause, ok := errors.AsType[net.Error](err); lane == nntppool.LanePriority && ok && cause.Timeout() {
+			return Article{}, transferTimeout{safe}
+		}
+		return Article{}, safe
 	}
 	if body.Encoding != nntppool.EncodingYEnc || !body.CRCValid || len(data) == 0 || len(data) != body.BytesDecoded {
 		return Article{}, reject(reasonArticleInvalid, errors.New("invalid or unverified yEnc article"))
@@ -364,6 +371,28 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	p.remember(id, article, tenViewerCacheBytes)
 	p.mu.Unlock()
 	return article, nil
+}
+
+// Preserve the distinction between an expired local queue wait and a
+// transfer timeout without retaining a provider reply or changing errors.Is.
+type transferTimeout struct{ error }
+
+func (e transferTimeout) Unwrap() error { return e.error }
+
+// PlaybackFailure classifies a failed demand read for aggregate telemetry.
+// Only a definitive provider miss counts as a missing article.
+func PlaybackFailure(err error) string {
+	if _, ok := errors.AsType[transferTimeout](err); ok {
+		return "provider_timeout"
+	}
+	switch RejectionReason(err) {
+	case reasonArticleMissing:
+		return "article_missing"
+	case reasonArticleUnconfirmed, reasonArticleInvalid:
+		return "provider_other"
+	default:
+		return "local"
+	}
 }
 
 func confirmedMissingArticle(err error) bool {

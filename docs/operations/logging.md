@@ -97,6 +97,54 @@ and `[DeadSwarm]` lines are unchanged, and their wording is not a contract.
   kernel page cache can answer repeated reads without a new Flodni request.
 - The line carries the library path. Remove it before sharing a log.
 
+## Live reader quality
+
+[IMPLEMENTED] `GET /api/sessions/quality` returns a fresh JSON sample for a
+local playback monitor. Core disables this endpoint by default. Set
+`FLODNI_SESSION_QUALITY=1` on Core and restart to enable it. Only an
+[authenticated reader](../deploy/authentication.md) may request it. An open
+listener refuses access. Responses carry `Cache-Control: no-store`.
+
+This optional request reads in-memory counters without contacting Plex,
+the engine or an NNTP provider. It does not change `GET /api/sessions`,
+playback decisions, admission or concurrency limits.
+
+| JSON field | Type | Meaning |
+|---|---|---|
+| `key` | string | A fresh 32-byte random key in lowercase hexadecimal for this response only. |
+| `complete` | boolean | False means the sample cannot establish unique matches. Discard it. |
+| `readers` | array | Up to 64 current readers. Empty when incomplete or idle. No history. |
+| `readers[].source` | string | `torrent` or `usenet`. |
+| `readers[].file_key` | string | Lowercase hexadecimal HMAC-SHA256 of the relative virtual mount path. |
+| `readers[].id` | number | Positive process-local uint64 for the torrent session or Usenet handle. |
+| `readers[].opened_at` | string | UTC RFC3339Nano open time. |
+| `readers[].confirmed` | boolean | Torrent session has a current or restored confirmation and no observed stop. A live player still needs a separate match. Always false for Usenet. |
+| `readers[].stalls` | number | Reads taking over one second since open. Torrents count inner reads, so one FUSE request can add several stalls and can still fail. Usenet counts successful demand reads only. |
+| `readers[].stalls_after_seek` | number | Subset of stalls attributed to a seek. |
+| `readers[].failed_reads` | number | Torrent session failure observations can include both an exhausted refill and its parent. Usenet counts handle reads returning EIO or ETIMEDOUT. |
+
+Decode `key` to bytes before computing each HMAC locally. Use the exact
+UTF-8 path relative to the virtual mount, with slash separators and no
+leading slash. Preserve case and Unicode bytes. A Usenet path includes
+`usenet/<release-id>/<filename>`. A recipient can test guessed paths with
+the key. Keep paths, keys and reader records in memory and send only
+aggregates to monitoring. Never log the sample.
+
+Match only one live player to one reader with the same file key in the
+same complete sample. Duplicate Usenet opens keep distinct IDs and share
+a file key. Torrent handles sharing one session make that row ambiguous,
+so Core omits it and keeps unrelated rows. Closed or stopped sessions and
+sessions without a matching live handle are absent. An open handle alone
+does not establish playback. Reset counter baselines on a process restart,
+identity or open-time change, missing evidence or a counter decrease.
+
+Core returns an incomplete sample above 64 live handles across both
+sources, including duplicates, or if it encounters an unsafe path, visits
+over 128 torrent registry entries including releases, or detects Usenet
+handle churn while copying counters. A snapshot can race an open or close.
+The endpoint supplies no player details, filenames, hashes of torrents,
+provider errors or upstream identifiers.
+
 ## Logging
 
 The daemon logs through `log/slog` (`internal/flog`). The default output is

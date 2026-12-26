@@ -283,8 +283,12 @@ func (v *usenetVideo) Read(ctx context.Context, handle fs.FileHandle, dest []byt
 		return nil, syscall.EINTR
 	case ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded):
 		fuseReadTimeouts.Add(1)
+		usenetQuality.timeout.Add(1)
+		countUsenetPlaybackFailure(err)
 		return nil, syscall.ETIMEDOUT
 	case n != len(dest) || (err != nil && err != io.EOF):
+		usenetQuality.eio.Add(1)
+		countUsenetPlaybackFailure(err)
 		return nil, syscall.EIO
 	}
 	end = off + int64(n)

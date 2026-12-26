@@ -728,6 +728,7 @@ func Run() {
 	}
 
 	ctl.Sessions = handleSessions
+	ctl.SessionQuality = sessionQualityHandler(source)
 	ctl.Dashboard = handleDashboard
 	ctl.DashboardArtwork = handleDashboardArtwork
 	// Assigned only when the database is open: a nil *metadb.DB in the interface

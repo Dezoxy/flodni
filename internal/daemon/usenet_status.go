@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"net/http"
+	"sync/atomic"
 
 	"flodni/internal/promtext"
 	"flodni/internal/usenet"
@@ -112,7 +113,38 @@ func (u *usenetRuntime) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, u.status())
 }
 
+// Process counters survive handle release. Only the FUSE demand path counts
+// final failures, never individual retries, admission, or speculative fetches.
+var usenetQuality struct {
+	eio, timeout, seek, other                      atomic.Int64
+	missing, providerTimeout, providerOther, local atomic.Int64
+}
+
+func countUsenetPlaybackFailure(err error) {
+	switch usenet.PlaybackFailure(err) {
+	case "article_missing":
+		usenetQuality.missing.Add(1)
+	case "provider_timeout":
+		usenetQuality.providerTimeout.Add(1)
+	case "provider_other":
+		usenetQuality.providerOther.Add(1)
+	default:
+		usenetQuality.local.Add(1)
+	}
+}
+
 func collectUsenetProm(w *promtext.Writer) {
+	w.Counter("flodni_usenet_fuse_read_failures_total", "Failed Usenet demand reads by FUSE result.",
+		promSample(usenetQuality.eio.Load(), lbl("reason", "eio")),
+		promSample(usenetQuality.timeout.Load(), lbl("reason", "timeout")))
+	w.Counter("flodni_usenet_fuse_read_stalls_total", "Successful Usenet demand reads over the stall threshold.",
+		promSample(usenetQuality.seek.Load(), lbl("cause", "seek")),
+		promSample(usenetQuality.other.Load(), lbl("cause", "other")))
+	w.Counter("flodni_usenet_playback_failures_total", "Failed Usenet demand reads by underlying cause.",
+		promSample(usenetQuality.missing.Load(), lbl("reason", "article_missing")),
+		promSample(usenetQuality.providerTimeout.Load(), lbl("reason", "provider_timeout")),
+		promSample(usenetQuality.providerOther.Load(), lbl("reason", "provider_other")),
+		promSample(usenetQuality.local.Load(), lbl("reason", "local")))
 	var u *usenetRuntime
 	if app != nil {
 		u = app.usenet

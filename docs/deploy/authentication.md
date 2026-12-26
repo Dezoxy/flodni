@@ -58,6 +58,22 @@ The separate Dashboard administration routes under `/api/dashboard/admin/`
 also require a verified proxy identity on Core's administrator list.
 A bearer token alone cannot authorize them.
 
+The [live reader sample](../operations/logging.md#live-reader-quality) at
+`GET /api/sessions/quality` requires an authenticated identity with `read`.
+On an open listener Core refuses this request with HTTP 403, even if a
+client sends a bearer header. A metrics-only token cannot read this sample.
+The endpoint is off by default and returns HTTP 404 to authorized readers
+until enabled. For example, add this to the Core service in Compose and
+recreate the container.
+
+```yaml
+environment:
+  FLODNI_SESSION_QUALITY: "1"
+```
+
+Only the exact value `1` enables the endpoint. Removing the variable and
+recreating Core disables it. Aggregate metrics work independently.
+
 [Plex player labels](../dashboard/playback-api.md) are off by default.
 Setting `FLODNI_DASHBOARD_PLAYER_LABELS=1` on Core can expose a room or
 person's name to **every Core reader with the `read` scope** and every

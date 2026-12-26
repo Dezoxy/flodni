@@ -785,3 +785,35 @@ func TestProviderArticleCacheBackingBudget(t *testing.T) {
 	put("last@test", budget)
 	check(1, budget)
 }
+
+func TestPlaybackFailure(t *testing.T) {
+	addr, roots, requests := articleServer(t)
+	p, err := newProvider(t.Context(), addr, "reader", "fixture", DefaultProviderConnections, roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	for _, tc := range []struct {
+		id, want string
+	}{
+		{"missing@test", "article_missing"},
+		{"invalid@test", "provider_other"},
+		{"invalid id", "local"},
+	} {
+		_, err := p.FetchPlayback(t.Context(), tc.id)
+		if err == nil || PlaybackFailure(fmt.Errorf("read article: %w", err)) != tc.want {
+			t.Errorf("%s: got %v, want %s", tc.id, err, tc.want)
+		}
+	}
+	before := requests.Load()
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	_, err = p.FetchPlayback(ctx, "stall@test")
+	if requests.Load() <= before || !errors.Is(err, context.DeadlineExceeded) || PlaybackFailure(err) != "provider_timeout" {
+		t.Fatalf("in-flight deadline: %v", err)
+	}
+	_, err = p.FetchPlayback(ctx, "ok@test")
+	if !errors.Is(err, context.DeadlineExceeded) || PlaybackFailure(err) != "local" {
+		t.Fatalf("deadline before transfer: %v", err)
+	}
+}
