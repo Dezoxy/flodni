@@ -48,6 +48,31 @@ Exit `0` and `status=ok` describe a readable snapshot. It can be stale
 after a writer failure. A missing, unsafe or invalid snapshot produces
 `status=degraded` and exit `2`.
 
+## Removed before staging
+
+The authenticated [Dashboard snapshot](dashboard.md#removal-counters)
+counts client requests that successfully remove an in-progress job before
+Bridge starts staging it. A committed torrent claim in `metaDL` or
+`checkingDL` can qualify, including one awaiting a readiness check.
+A committed Usenet claim can qualify while `Queued`, including during a
+probe. A pack counts once. Bridge checks the original claim and the
+current job state under the journal lock. It increments the counter
+only after saving the deletion. A failed deletion can be retried.
+Repeating a successful deletion adds nothing. Removing a new claim for
+the same release can count again.
+
+These counts describe client actions. They cannot establish who requested
+removal, why, or whether the release was abandoned. Jobs recovered from
+disk, held or failed jobs and jobs that reached staging are excluded.
+Staging can create links before saving the completed row, so even a failed
+publication leaves too little evidence. Age and missing history never
+count as removals.
+
+Counters cover only this Bridge process. They work with client history
+checks off and leave `stats.json` and both job journals unchanged. Daily
+staging counts, final client outcomes and these removals cover different
+events and time windows. Subtracting them cannot reveal missing imports.
+
 ## Client history checks
 
 Set `BRIDGE_CLIENT_HISTORY=1` to let one background worker check Sonarr

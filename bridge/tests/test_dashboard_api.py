@@ -278,6 +278,10 @@ class DashboardChecks(LocalBridgeTest):
                         "worker_failure": 0,
                         "transport_failure": 0,
                     },
+                    "removals": {
+                        "torrent_before_staging": 0,
+                        "usenet_before_staging": 0,
+                    },
                     "truncated": False,
                     "status": {
                         "sampled_at": 1800000000,

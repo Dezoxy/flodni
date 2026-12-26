@@ -63,6 +63,19 @@ targets, including `GET /`, return 404. Missing or invalid credentials
 return 401, browser headers return 403 and unsupported methods return 405.
 [Loopback tests](../../bridge/tests/test_dashboard_api.py) use synthetic jobs.
 
+## Removal counters
+
+The optional top-level `removals` object reports jobs
+[removed before staging](history.md#removed-before-staging) since Bridge
+started. `torrent_before_staging` and `usenet_before_staging` are separate
+nonnegative integers capped at 2^53 − 1. Each journal supplies its own
+counter under its existing lock. A missing backend omits its field.
+Older versions omit the object. Missing evidence is unknown.
+
+Only an explicit removal saved for an eligible live claim counts. These
+totals reset on restart and do not depend on daily counters or client
+history checks. They cannot confirm import, failure or intent.
+
 ## Current journal status
 
 The optional `status` object summarizes **all** current jobs, including
