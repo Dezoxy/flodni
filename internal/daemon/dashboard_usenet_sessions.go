@@ -84,6 +84,9 @@ func (s *usenetSession) record(start time.Time, off, end int64, seek bool, errno
 		v.Stalls++
 		if seek {
 			v.StallsAfterSeek++
+			usenetQuality.seek.Add(1)
+		} else {
+			usenetQuality.other.Add(1)
 		}
 		v.MaxStallMS = max(v.MaxStallMS, d.Milliseconds())
 		s.activity.recordStall(now.UnixNano(), d.Milliseconds(), seek)

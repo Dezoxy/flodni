@@ -161,6 +161,9 @@ scraper on the same host or Docker network.
 | `flodni_readahead_evictions_near_player_total` | counter | none | Evictions of a chunk that starts within the player's fair share of the budget (the budget divided by the paths with a player, never under 32 MiB, the pump's lead floor), for a path whose player is known. The harmful kind, expected to stay near 0. 0 from start. |
 | `flodni_warmup_head_fill_duration_seconds` | histogram | none | Time from the first chunk to the last of a head fill, per file whose head completed. Buckets 2, 5, 10, 15, 30, 60 and 120 s. |
 | `flodni_fuse_oldest_in_flight_read_seconds` | gauge | none | Age of the oldest pending FUSE read, zero while idle. |
+| `flodni_usenet_fuse_read_failures_total` | counter | `reason` | Failed Usenet demand reads by FUSE result, `eio` or `timeout` (ETIMEDOUT). Caller interruptions are excluded. |
+| `flodni_usenet_fuse_read_stalls_total` | counter | `cause` | Successful Usenet demand reads exceeding one second, split into `seek` and `other`. |
+| `flodni_usenet_playback_failures_total` | counter | `reason` | The same failed demand reads classified once by cause. `article_missing` requires a definitive NNTP miss. `provider_timeout` covers a timeout during the provider fetch, including the caller's deadline during that fetch. `provider_other` covers invalid or unconfirmed provider replies. `local` includes queue deadlines, short reads and unclassified failures. Excludes admission, prefetch and warmup. |
 | `flodni_fuse_read_timeouts_total` | counter | none | Foreground reads that returned ETIMEDOUT at their deadline. |
 | `flodni_fuse_short_reads_total` | counter | none | Reads served with fewer bytes than requested away from EOF. |
 | `flodni_fuse_short_read_results_total` | counter | `result` | Outcome of the refill: `repaired` or `failed`. |

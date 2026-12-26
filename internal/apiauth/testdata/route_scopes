@@ -9,6 +9,7 @@ control GET /metrics/profiling - metrics
 control GET /metrics/prometheus - metrics
 control GET /metrics/ttff - metrics
 control GET /api/sessions - read
+control GET /api/sessions/quality - read
 control GET /api/dashboard/v1 - read
 control GET /api/dashboard/artwork - read
 control GET /api/dashboard/admin/access - admin
