@@ -22,6 +22,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from test_bridge import FLODNI_FIXTURE_TOKEN, LocalBridgeTest
+from test_client_history import START, TORRENT, page
+from test_sonarr_grabs import grab
 
 
 class QBitBoundaries(LocalBridgeTest):
@@ -354,40 +356,43 @@ class MetadataBoundaries(LocalBridgeTest):
 
     def test_grab_polling_retries_until_history_or_deadline(self):
         bridge = self.bridge
-        records = [{"episodeId": 2}, {"episodeId": 1}]
+        records = [grab(1), grab(2, 2)]
         with (
-            patch.object(bridge, "app_get", side_effect=[None, {"records": records}]),
+            patch.object(bridge, "app_get", side_effect=[page(), page(*records)]),
             patch.object(bridge.time, "monotonic", side_effect=[10, 11]),
             patch.object(bridge.time, "sleep") as sleep,
         ):
-            self.assertEqual(bridge.grab_history("sonarr", "a" * 40), records)
+            self.assertEqual(
+                bridge.grab_history("sonarr", TORRENT, added_on=START), records
+            )
             sleep.assert_called_once_with(3)
         with (
-            patch.object(bridge, "app_get", return_value={}),
+            patch.object(bridge, "app_get", return_value=page()),
             patch.object(
                 bridge.time, "monotonic", side_effect=[0, bridge.HISTORY_WAIT + 1]
             ),
             self.assertRaises(LookupError),
         ):
-            bridge.grab_history("sonarr", "a" * 40)
+            bridge.grab_history("sonarr", TORRENT, added_on=START)
 
     def test_sonarr_history_rechecks_one_row_after_settling(self):
         bridge = self.bridge
-        first = [{"episodeId": 2}]
-        complete = [{"episodeId": 3}, *first, {"episodeId": 1}]
+        first = [grab(2, 2)]
+        complete = [*first, grab(3, 3), grab(4)]
         for refreshed in (complete, first, []):
             with (
                 self.subTest(refreshed=refreshed),
                 patch.object(
                     bridge,
                     "app_get",
-                    side_effect=[{"records": first}, {"records": refreshed}],
+                    side_effect=[page(*first), page(*refreshed)],
                 ) as get,
                 patch.object(bridge.time, "monotonic", side_effect=[0, 100, 103]),
                 patch.object(bridge.time, "sleep") as sleep,
             ):
                 self.assertEqual(
-                    bridge.grab_history("sonarr", "a" * 40), refreshed or first
+                    bridge.grab_history("sonarr", TORRENT, added_on=START),
+                    refreshed or first,
                 )
                 self.assertEqual(get.call_count, 2)
                 self.assertEqual(get.call_args_list[1].args, get.call_args_list[0].args)
@@ -396,7 +401,7 @@ class MetadataBoundaries(LocalBridgeTest):
 
     def test_single_history_row_does_not_wait_for_radarr_or_past_deadline(self):
         bridge = self.bridge
-        records = [{"episodeId": 2}]
+        records = [grab(2, 2)]
         for app, times, delays in (
             ("radarr", [0], []),
             ("sonarr", [0, bridge.HISTORY_WAIT - 1], []),
@@ -404,13 +409,13 @@ class MetadataBoundaries(LocalBridgeTest):
         ):
             with (
                 self.subTest(app=app, times=times),
-                patch.object(
-                    bridge, "app_get", return_value={"records": records}
-                ) as get,
+                patch.object(bridge, "app_get", return_value=page(*records)) as get,
                 patch.object(bridge.time, "monotonic", side_effect=times),
                 patch.object(bridge.time, "sleep") as sleep,
             ):
-                self.assertEqual(bridge.grab_history(app, "a" * 40), records)
+                self.assertEqual(
+                    bridge.grab_history(app, TORRENT, added_on=START), records
+                )
                 get.assert_called_once()
                 self.assertEqual(
                     [call.args[0] for call in sleep.call_args_list], delays
@@ -418,7 +423,7 @@ class MetadataBoundaries(LocalBridgeTest):
 
     def test_optional_sonarr_history_refresh_preserves_row_on_transient_failures(self):
         bridge = self.bridge
-        records = [{"episodeId": 2}]
+        records = [grab(2, 2)]
         for error in (
             TimeoutError("synthetic private detail"),
             urllib.error.URLError("synthetic private detail"),
@@ -440,13 +445,13 @@ class MetadataBoundaries(LocalBridgeTest):
             bridge.log.reset_mock()
             with (
                 self.subTest(error=type(error), code=getattr(error, "code", None)),
-                patch.object(
-                    bridge, "app_get", side_effect=[{"records": records}, error]
-                ),
+                patch.object(bridge, "app_get", side_effect=[page(*records), error]),
                 patch.object(bridge.time, "monotonic", side_effect=[0, 100, 103]),
                 patch.object(bridge.time, "sleep"),
             ):
-                self.assertEqual(bridge.grab_history("sonarr", "a" * 40), records)
+                self.assertEqual(
+                    bridge.grab_history("sonarr", TORRENT, added_on=START), records
+                )
                 bridge.log.assert_called_once_with(
                     "Sonarr history refresh temporarily unavailable; using the initial grab record"
                 )
@@ -455,7 +460,7 @@ class MetadataBoundaries(LocalBridgeTest):
 
     def test_sonarr_history_keeps_initial_and_nontransient_errors_visible(self):
         bridge = self.bridge
-        records = [{"episodeId": 2}]
+        records = [grab(2, 2)]
         for first, error in (
             (True, TimeoutError("synthetic private detail")),
             (False, FileNotFoundError("synthetic missing key")),
@@ -472,7 +477,7 @@ class MetadataBoundaries(LocalBridgeTest):
                 ),
             ),
         ):
-            replies = [error] if first else [{"records": records}, error]
+            replies = [error] if first else [page(*records), error]
             with (
                 self.subTest(
                     first=first, error=type(error), code=getattr(error, "code", None)
@@ -482,20 +487,20 @@ class MetadataBoundaries(LocalBridgeTest):
                 patch.object(bridge.time, "sleep"),
                 self.assertRaises(type(error)),
             ):
-                bridge.grab_history("sonarr", "a" * 40)
+                bridge.grab_history("sonarr", TORRENT, added_on=START)
         bridge.log.assert_not_called()
 
     def test_library_metadata_requires_one_season_and_preserves_episode_identity(self):
         bridge = self.bridge
-        series = {"title": "Synthetic", "firstAired": "2020-03-04T00:00:00Z"}
-        ep = {"seasonNumber": 1, "episodeNumber": 3}
+        series = {"id": 7, "title": "Synthetic", "firstAired": "2020-03-04T00:00:00Z"}
+        ep = {"id": 1, "seriesId": 7, "seasonNumber": 1, "episodeNumber": 3}
         records = [{"seriesId": 7, "episodeId": 1}]
         with (
             patch.object(bridge, "grab_history", return_value=records),
             patch.object(bridge, "app_get", side_effect=[series, ep]),
         ):
             self.assertEqual(
-                bridge.library_request("sonarr", "a" * 40),
+                bridge.library_request("sonarr", TORRENT, added_on=START),
                 {
                     "type": "tv",
                     "title": "Synthetic",
@@ -505,19 +510,22 @@ class MetadataBoundaries(LocalBridgeTest):
                 },
             )
         records.append({"seriesId": 7, "episodeId": 2})
-        for episodes in ([ep, ep], [ep, {**ep, "seasonNumber": 2}]):
+        second = {**ep, "id": 2, "episodeNumber": 4}
+        for episodes in ([ep, second], [ep, {**second, "seasonNumber": 2}]):
             with (
                 patch.object(bridge, "grab_history", return_value=records),
                 patch.object(
-                    bridge, "app_get", side_effect=[{"title": "Synthetic"}, *episodes]
+                    bridge,
+                    "app_get",
+                    side_effect=[{"id": 7, "title": "Synthetic"}, *episodes],
                 ),
             ):
                 if episodes[0]["seasonNumber"] != episodes[1]["seasonNumber"]:
                     with self.assertRaises(ValueError):
-                        bridge.library_request("sonarr", "a" * 40)
+                        bridge.library_request("sonarr", TORRENT, added_on=START)
                 else:
                     self.assertEqual(
-                        bridge.library_request("sonarr", "a" * 40),
+                        bridge.library_request("sonarr", TORRENT, added_on=START),
                         {"type": "tv", "title": "Synthetic", "season": 1},
                     )
 
