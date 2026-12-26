@@ -31,3 +31,42 @@ the feature off by default. Review the
 [scoped endpoint](../reference/file-lifecycle.md#mounted-torrent-header-check)
 and [rollout steps](../bridge/readiness.md#enabling-torrent-readiness) before
 enabling it.
+
+## Playback reliability and import accuracy
+
+These steps cover Core `2026.12.35`,
+[Bridge `2026.12.6`](../bridge/compatibility.md) and Dashboard
+`2026.12.8`. Verify each release and its image digest separately. Keep the
+previous digests and configuration for rollback.
+
+- Pause new admissions, drain jobs and stop **Bridge**. If upgrading
+  Core too, do this before taking Core offline.
+  [Back up state and staging](../bridge/operations.md) together, preserving
+  symlinks. Run one writer. If journal validation stops startup, keep the
+  original and follow
+  [recovery steps](../bridge/operations.md#torrent-journal-recovery).
+- Wait for playback to stop, then shut down **Core** and
+  [back up its state](../operations/backup-and-recovery.md). By default,
+  [confirmed torrent history](../dashboard/core.md#anonymous-playback-history)
+  keeps up to 30 UTC days of totals and 32 recent incidents in
+  `playback-history.json` (mode `0600`). It contains no paths, titles or
+  viewer identifiers. Restoring Core does not require this file. Keep any
+  copies private. Backups retain observations until those copies expire.
+  The state directory must belong to the Core user and deny write access
+  to the group and everyone else. The authenticated
+  [live reader sample](../operations/logging.md#live-reader-quality)
+  requires a separate opt-in with `FLODNI_SESSION_QUALITY=1`.
+- When upgrading Core and Bridge together, restart Core and verify its
+  health and mount before restarting Bridge. Check client connections
+  before resuming admissions.
+- Serve all **Dashboard** [assets](../dashboard/contracts.md#http-contract)
+  from the same authenticated origin. If the proxy allows individual
+  paths, include `/reliability.css` and `/reliability.mjs`. Reload open
+  tabs and check the version, enabled sources and
+  [Reliability](../dashboard/reliability.md).
+
+If checks fail, restore the affected service's previous digest and
+configuration. Recheck the [Core mount](../deploy/upgrades.md), Bridge
+client connections and
+[Dashboard login](../dashboard/install.md#diagnose-and-roll-back).
+Reconcile newer jobs before restoring any Bridge snapshot.
