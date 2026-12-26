@@ -1,4 +1,7 @@
-import { watchVisible, safeText, plexDetails, sessionActivity } from './app.mjs';
+import {
+  watchVisible, safeText, plexDetails, sessionActivity, sessionStalls, readWarning,
+  fileCoverage, coverageExplanation, scanCap, duration,
+} from './app.mjs';
 
 export const view = {
   id: 'playback', title: 'Playback', group: 'Monitor', icon: 'playback', render,
@@ -29,32 +32,26 @@ function message(state, total = null) {
   return { state, total, confirmed: null, unconfirmed: null, playing: null, paused: null, attention: null, rows: [] };
 }
 
-function addDelivery(row, session, elapsedMs) {
+function addDelivery(row, session, elapsedMs, now) {
   const activity = sessionActivity(session, elapsedMs);
   if (!activity) return;
-  const { age_ms, delivery_bps, average_bps, buffer_seconds } = activity;
   row.activity = activity;
-  row.activityAge = age_ms + elapsedMs;
-  row.activityUntil = Date.now() + 6001 - age_ms - elapsedMs;
-  row.coverageSeconds = buffer_seconds;
-  if (row.source === 'torrent' && buffer_seconds === null && delivery_bps === 0 &&
-      average_bps > 0 && row.ahead_bytes !== null) {
-    row.coverageSeconds = Math.floor(row.ahead_bytes / average_bps);
-  }
+  row.activityAge = activity.age_ms + elapsedMs;
+  row.activityUntil = now + 6001 - row.activityAge;
+  const coverage = fileCoverage(session, activity, row.plex);
+  row.coverageSeconds = coverage?.seconds ?? null;
+  row.coverageText = coverage?.text ?? '—';
 }
 
-function addStalls(row, events) {
-  if (!Array.isArray(events) || !events.length || events.length > 8) return;
-  const stalls = [];
-  for (const event of events) {
-    if (count(event?.age_ms) === null || count(event.duration_ms) === null || event.duration_ms < 1000 ||
-        typeof event.after_seek !== 'boolean' || event.age_ms < (stalls.at(-1)?.age_ms ?? 0)) return;
-    stalls.push({ age_ms: event.age_ms, duration_ms: event.duration_ms, after_seek: event.after_seek });
-  }
-  row.recent_stalls = stalls;
+function attention(rows) {
+  return {
+    attention: rows.filter(row => row.warning).length,
+    unconfirmedAttention: rows.filter(row => !row.confirmed && row.warning).length,
+  };
 }
 
 export function playback(core, elapsedMs = 0) {
+  const now = Date.now();
   const total = count(core?.open_sessions);
   if (total === null) return message('invalid');
   const { sessions, sessions_visible: visible } = core;
@@ -84,10 +81,10 @@ export function playback(core, elapsedMs = 0) {
     const plex = plexDetails(session);
     if (plex) row.plex = plex;
     if (row.rate_bps !== null) row.swarmAge = age;
-    addDelivery(row, session, elapsedMs);
-    addStalls(row, session.recent_stalls);
-    if (row.failed_reads) row.warning = 'Failed read';
-    else if (row.recent_stalls?.[0].age_ms <= 30000) row.warning = 'Slow read';
+    addDelivery(row, session, elapsedMs, now);
+    Object.assign(row, sessionStalls(session.recent_stalls, elapsedMs, now));
+    if (row.recent_stalls) row.sampledAt = now - elapsedMs;
+    row.warning = readWarning(row.failed_reads, row.slowUntil, now);
     rows.push(row);
   }
   const confirmed = rows.filter(row => row.confirmed).length;
@@ -95,8 +92,7 @@ export function playback(core, elapsedMs = 0) {
     state: total ? 'ready' : 'empty', rows, total, confirmed, unconfirmed: rows.length - confirmed,
     playing: rows.filter(row => row.plex?.state === 'playing').length,
     paused: rows.filter(row => row.plex?.state === 'paused').length,
-    attention: rows.filter(row => row.warning).length,
-    unconfirmedAttention: rows.filter(row => !row.confirmed && row.warning).length,
+    ...attention(rows),
     partial: total > rows.length, age, fresh,
     expiresInMs: fresh ? (46 - sampleAge) * 1000 - elapsedMs : 0,
   };
@@ -145,14 +141,6 @@ export function formatBytes(n) {
   return (n / 1024 ** unit).toFixed(1) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'][unit];
 }
 
-function duration(seconds, compact = false) {
-  if (seconds === null) return '—';
-  const minutes = Math.floor(seconds / 60);
-  const [h, m, s] = compact ? ['h', 'm', 's'] : [' h', ' min', ' s'];
-  if (minutes >= 60) return Math.floor(minutes / 60) + h + ' ' + minutes % 60 + m;
-  return minutes ? minutes + m + ' ' + seconds % 60 + s : seconds + s;
-}
-
 function rate(bytes) {
   if (bytes === null) return '—';
   const bits = bytes * 8;
@@ -186,13 +174,24 @@ export function watchPlayback(signal, receive, visibility = document, request = 
       return 'Playback paused while hidden.';
     },
     receive(data, expire) {
-      if (data.fresh) {
-        expire(() => {
-          const rows = data.rows.map(row => ({ ...row, peers: null, seeders: null, rate_bps: null }));
-          receive({ ...data, rows, fresh: false, expiresInMs: 0 });
-        }, data.expiresInMs);
+      const swarmUntil = Date.now() + data.expiresInMs;
+      // Use the same cancellable timer for swarm and warning deadlines. A
+      // delayed poll must never revive an expired warning or a stale rate.
+      function publish(sample) {
+        const deadlines = sample.rows.filter(row => row.warning === 'Slow read').map(row => row.slowUntil);
+        if (sample.fresh) deadlines.push(swarmUntil);
+        if (deadlines.length) expire(() => {
+          const now = Date.now();
+          const fresh = sample.fresh && now < swarmUntil;
+          const rows = sample.rows.map(row => ({
+            ...row, warning: readWarning(row.failed_reads, row.slowUntil, now),
+            ...(!fresh && { peers: null, seeders: null, rate_bps: null }),
+          }));
+          publish({ ...sample, rows, ...attention(rows), fresh, expiresInMs: fresh ? swarmUntil - now : 0 });
+        }, Math.max(0, Math.min(...deadlines) - Date.now()));
+        return receive(sample);
       }
-      return receive(data);
+      return publish(data);
     },
   });
 }
@@ -217,7 +216,6 @@ function metric(label, value, className = '') {
 }
 
 // A read start, pump marker or served total cannot locate the end of a read.
-const scanCap = 1024 ** 3;
 export function bufferSegments(row) {
   const segments = [];
   const { last_read_offset: start, last_read_end: end, frontier_offset: frontier, ahead_bytes: ahead } = row;
@@ -254,15 +252,11 @@ function clock(ms) {
 
 const decisions = { directplay: 'Direct Play', copy: 'Stream copy', transcode: 'Transcode' };
 
-function estimate(coverage) {
-  return coverage === null ? '—' : !coverage ? '< 1 s' : '≈ ' + duration(coverage, true);
-}
-
-function delivery({ activity, coverageSeconds, activityAge, plex }) {
+function delivery({ activity, coverageText, activityAge, plex }) {
   const box = el('div', 'pb-delivery');
   const facts = el('dl', 'pb-rates');
   facts.append(metric('Delivery', rate(activity.delivery_bps)), metric('Recent average', rate(activity.average_bps)),
-    metric('Est. coverage', estimate(coverageSeconds)));
+    metric('Est. coverage', coverageText));
   box.append(facts);
   if (activity.ram_bytes !== null) {
     const split = el('div', 'pb-split');
@@ -280,14 +274,14 @@ function delivery({ activity, coverageSeconds, activityAge, plex }) {
   return box;
 }
 
-function recentStalls(events) {
+function recentStalls(events, sampledAt) {
   const box = el('div', 'pb-stalls');
-  box.append(el('strong', '', 'Recent stalls'));
+  box.append(el('strong', '', 'Recent stalls at ' + new Date(sampledAt).toLocaleTimeString()));
   const timeline = el('ol', 'pb-events');
   for (const event of events) {
     const item = el('li', event.after_seek ? 'pb-seek' : '');
     const age = Math.floor(event.age_ms / 1000);
-    item.append(el('span', 'muted', age ? duration(age) + ' ago' : '< 1 s ago'),
+    item.append(el('span', 'muted', age ? duration(age) + ' earlier' : '< 1 s earlier'),
       el('span', '', time(event.duration_ms) + (event.after_seek ? ' · seek' : '')));
     timeline.append(item);
   }
@@ -358,9 +352,10 @@ function diagnostics(row) {
     metric('Longest stall', time(row.max_stall_ms)),
   );
   card.append(ruler(row));
+  if (row.source === 'torrent') card.append(el('p', 'pb-coverage-note muted', coverageExplanation));
   if (row.activityUntil > Date.now()) card.append(delivery(row));
   card.append(stats);
-  if (row.recent_stalls) card.append(recentStalls(row.recent_stalls));
+  if (row.recent_stalls) card.append(recentStalls(row.recent_stalls, row.sampledAt));
   if (row.source === 'torrent') {
     const swarm = el('p', 'pb-swarm', 'Torrent download ' + rate(row.rate_bps) +
       ' · Peers ' + number(row.peers) + ' · Seeders ' + number(row.seeders));
@@ -431,7 +426,7 @@ function session(row, group, timers, toggleGroup) {
   const remaining = row.activityUntil - Date.now();
   if (remaining > 0) {
     speed.textContent = rate(row.activity.average_bps);
-    coverage.textContent = estimate(row.coverageSeconds);
+    coverage.textContent = row.coverageText;
     timers.push(setTimeout(() => {
       speed.textContent = coverage.textContent = '—';
       cell.querySelector('.pb-delivery')?.remove();
@@ -489,7 +484,7 @@ function render(container, { signal }) {
   const key = el('details', 'panel pb-key');
   key.append(el('summary', '', 'How to read these measurements'),
     el('p', '', 'One torrent session may represent several open handles. Each Usenet handle has its own row when supported by Core. Scans can open files too. Confirmation means Core matched playback.'),
-    el('p', '', 'Playing and Paused count only reported Plex states. Attention counts files with a failed read this session or a slow read within 30 seconds of the sample. Neither proves playback is buffering.'),
+    el('p', '', 'Playing and Paused count only reported Plex states. Attention counts files with a failed read this session or a slow read in the last 30 seconds. Neither proves playback is buffering.'),
     el('p', '', 'Files with the same displayed title, source, player and size expand together.'),
     el('p', '', 'Plex viewer names appear on matched sessions when enabled. Shared torrent means another open session uses the same torrent. File delivery and torrent download do not measure a viewer’s connection.'),
     el('p', '', 'Dots mark byte positions within the file. The pump follows the player offset. The frontier ends the consecutive verified pieces after the last read. Available ahead also includes RAM. Both checks look up to 1 GiB ahead.'),
@@ -566,6 +561,9 @@ function render(container, { signal }) {
       if (old?.count !== group.count || old.controls.length !== group.controls.length) continue;
       const index = old.controls.findIndex(control => control.toggle === document.activeElement);
       if (index >= 0) focus = group.controls[index].toggle;
+    }
+    if (!focus && filter === 'attention' && table.contains(document.activeElement)) {
+      focus = filters.querySelector('button[value=attention]');
     }
     table.replaceChildren(head, ...bodies);
     table.hidden = !bodies.length;

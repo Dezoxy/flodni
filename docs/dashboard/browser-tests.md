@@ -75,6 +75,10 @@ the same after the refreshed content appears.
   two matching hidden titles keep keyboard focus on the selected button.
   Between bursts of reads, the average and estimated coverage remain
   visible while the latest delivery rate in Details falls to zero.
+  Both views mark coverage at the scan limit and dismiss a slow-read
+  warning just after 30 seconds, without waiting for another response.
+  Playback checks the collapsed group count, Attention filter, focused
+  button and expanded details as warnings expire.
 - Playback and Live network check two named sessions sharing the same
   torrent rate with different file delivery rates. A Usenet viewer has
   no torrent rate. Both views drop missing matches and hidden sessions.

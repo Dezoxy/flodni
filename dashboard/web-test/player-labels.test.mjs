@@ -36,7 +36,7 @@ test('reader selection requires an unambiguous display match across refreshes', 
 });
 
 test('reader widths and details distinguish stale, paused, zero and measured reads', () => {
-  const row = { ...matched, ahead_bytes: 500000, failed_reads: 0, stalls: 1,
+  const row = { ...matched, size_bytes: 1000000, last_read_offset: 0, last_read_end: 250000, ahead_bytes: 500000, failed_reads: 0, stalls: 1,
     recent_stalls: [{ age_ms: 29900, duration_ms: 1500, after_seek: false }],
     activity: { ...activity, delivery_bps: 0, ram_bytes: 999, disk_bytes: 888, fetch_bytes: 777 } };
   const read = patch => snapshot({ ...sample, sessions: [{ ...row, ...patch }] }, 100).readers[0];

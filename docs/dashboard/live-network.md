@@ -80,14 +80,17 @@ line or a dash in a value means the rate is unavailable.
 Select a confirmed reader to highlight it and open details below the
 graph. **Other readers** opens the same details as the Readers total.
 When Plex reports a pause, the branch stops moving but still shows the
-measured rate. **Slow read** flags a slow read within the last 30 seconds.
+measured rate. **Slow read** flags a slow read within the last 30 seconds
+and expires between refreshes, including time spent waiting for Core.
 **Failed read** takes priority if a read failed during the session.
 Neither warning proves the player stopped to buffer.
 
-The recent average covers up to 30 seconds. Estimated coverage divides
-available bytes ahead by that average, even between bursts of torrent
-reads. This estimates file availability, which can differ from the
-player's buffer. For torrents, optional RAM, disk and fetch totals cover
+The recent average covers up to 30 seconds.
+[Estimated coverage](activity.md#reading-estimated-coverage) divides
+contiguous local bytes ahead by that average, even between bursts of
+torrent reads. `≥` marks the 1 GiB scan limit when more file remains.
+The player has its own buffer. A reported pause hides the estimate.
+For torrents, optional RAM, disk and fetch totals cover
 the session. They cannot identify which source supplied the latest read.
 Delivery, average, coverage and source totals expire together when
 the [activity sample](activity.md) is older than six seconds.

@@ -44,6 +44,25 @@ Core estimates `buffer_seconds` by dividing the current `ahead_bytes` by
 is zero. Reads can arrive in bursts, so this estimate can differ from
 the time a player can continue without more data.
 
+## Reading estimated coverage
+
+Playback and Live network use the same estimate for a torrent. Divide
+the contiguous local bytes after the last read by the recent average
+FUSE delivery rate in bytes per second. For example, 40 MiB at 2 MiB/s
+gives about 20 seconds. A gap in RAM and verified pieces ends coverage
+even if the pump has already passed it. The estimate describes local file
+availability at that rate. Plex playback time and data already buffered
+by the player are separate measurements.
+
+- `0 s` means zero available bytes ahead. `< 1 s` means some data is
+  available but less than one second at the recent average.
+- `≥` marks a lower bound when the scan reaches 1 GiB and more file
+  remains. Reaching EOF exactly at that limit gives a regular estimate.
+- Between bursts, a fresh zero delivery rate with a positive recent
+  average still supports an estimate. A missing or inconsistent position,
+  unknown coverage, a zero average, an expired activity sample or a
+  reported pause leaves a dash. The estimate ends at EOF.
+
 ## Recent stalls
 
 `recent_stalls` reports up to eight completed reads that took longer than
@@ -52,3 +71,8 @@ one second, newest first. Each entry gives `age_ms` since completion,
 classification used for `stalls_after_seek`. The array is absent when
 there are no recorded events. Events remain available independently of
 the delivery sampler. A slow read alone cannot establish a playback pause.
+
+Both views flag slow reads through age 30,000 ms, including request time
+and time since refresh. The warning expires even while the next request
+is pending. Failed reads take priority and remain flagged for the session.
+The event list in Playback keeps the sample time and ages for inspection.

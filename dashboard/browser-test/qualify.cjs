@@ -236,7 +236,7 @@ async function concurrentPlayback(page, lab) {
   assert.equal(await compact.first().evaluate(node => getComputedStyle(node).display), 'table-row');
   assert.equal(await winter.locator('.pb-state').innerText(), 'Playing');
   assert.equal(await winter.locator('.pb-rate').innerText(), '33.6 Mbps');
-  assert.equal(await winter.locator('.pb-coverage').innerText(), '≈ 4m 16s');
+  assert.equal(await winter.locator('.pb-coverage').innerText(), '≥ 4m 16s');
   assert.equal(await winter.locator('.pb-time').innerText(), '0:12:25 / 1:13:45');
   assert.equal(await rows.filter({ hasText: 'Paper Moons' }).locator('.pb-state').innerText(), 'Paused');
   await group.press('Enter');
@@ -277,7 +277,7 @@ async function concurrentPlayback(page, lab) {
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
   assert.ok(await details.isVisible());
   await metric(page, 'Delivery', '24.0 Mbps', details);
-  await metric(page, 'Est. coverage', '≈ 4m 16s', details);
+  await metric(page, 'Est. coverage', '≥ 4m 16s', details);
   const position = await toggle.evaluate(node => {
     node.scrollIntoView({ block: 'center' });
     return window.scrollY;
@@ -290,9 +290,9 @@ async function concurrentPlayback(page, lab) {
     await poll(page, lab);
     await previous.waitForElementState('hidden');
     assert.equal(await winter.locator('.pb-rate').innerText(), '33.6 Mbps');
-    assert.equal(await winter.locator('.pb-coverage').innerText(), '≈ 4m 16s');
+    assert.equal(await winter.locator('.pb-coverage').innerText(), '≥ 4m 16s');
     await metric(page, 'Delivery', latest, details);
-    await metric(page, 'Est. coverage', '≈ 4m 16s', details);
+    await metric(page, 'Est. coverage', '≥ 4m 16s', details);
   }
   assert.equal(await group.getAttribute('aria-expanded'), 'true');
   assert.equal(await page.evaluate(() => window.scrollY), position, 'expanded playback scroll after refresh');
@@ -315,6 +315,38 @@ async function concurrentPlayback(page, lab) {
   assert.equal(await hidden.locator('.pb-details:visible').count(), 2);
   await page.keyboard.press('Space');
   assert.equal(await expanded.count(), 0);
+
+  // Two different deadlines before the next refresh, including a hidden warning.
+  lab.concurrent = { expiring: true };
+  await poll(page, lab);
+  const attention = summary.locator('dd').last();
+  await attention.filter({ hasText: /^4$/ }).waitFor();
+  await group.press('Enter');
+  assert.equal(await group.locator('.pb-warning').innerText(), '2 read warnings');
+  await toggle.press('Enter');
+  assert.match(await details.innerText(), /pump can pass gaps/);
+  const captured = await details.locator('.pb-stalls').innerText();
+  await page.clock.runFor(500);
+  assert.equal(await attention.innerText(), '4');
+  await page.clock.runFor(1);
+  assert.equal(await attention.innerText(), '3');
+  assert.equal(await group.locator('.pb-warning').innerText(), '1 read warning');
+  assert.ok(await toggle.evaluate(node => node === document.activeElement));
+  assert.equal(await details.locator('.pb-stalls').innerText(), captured);
+  await click(page, 'Attention');
+  assert.equal(await rows.count(), 3);
+  assert.ok(await details.isVisible());
+  await toggle.focus();
+  await page.clock.runFor(499);
+  assert.equal(await winter.locator('.pb-warning').innerText(), 'Slow read');
+  await page.clock.runFor(1);
+  assert.equal(await attention.innerText(), '2');
+  assert.deepEqual(await rows.locator('.pb-warning').allTextContents(), ['Failed read', 'Failed read']);
+  assert.ok(await page.locator('.pb-filters button[value=attention]:focus').isVisible());
+  await click(page, 'All');
+  assert.ok(await details.isVisible());
+  assert.equal(await details.locator('.pb-stalls').innerText(), captured);
+  lab.expect([]);
 }
 
 async function cache(page) {
@@ -715,7 +747,7 @@ async function telemetry(page, lab) {
   await page.locator('.pb-toggle').click();
   assert.equal(await page.locator('.pb-codecs').innerText(), 'HEVC · EAC3');
   await metric(page, 'Delivery', '24.0 Mbps');
-  await metric(page, 'Est. coverage', '≈ 4m 16s');
+  await metric(page, 'Est. coverage', '≥ 4m 16s');
   await metric(page, 'RAM', '1.0 GiB');
   await metric(page, 'Disk', '768.0 MiB');
   await metric(page, 'Fetch', '256.0 MiB');
@@ -896,6 +928,21 @@ async function readerGroups(page, lab) {
   assert.equal(await buttons.count(), 64);
   assert.doesNotMatch(await details.innerText(), /River · Living room TV/);
   assert.ok(lab.safe(await page.content()), 'private DOM marker');
+
+  lab.viewers = { count: 1, expiring: true };
+  await poll(page, lab);
+  await page.locator('.net-readers').getByText('1 open', { exact: true }).waitFor();
+  await first.tap();
+  await metric(page, 'Est. coverage', '≥ 4m 16s', details);
+  assert.match(await details.innerText(), /pump can pass gaps/);
+  await page.clock.runFor(1000);
+  assert.match(await first.innerText(), /Slow read/);
+  assert.match(await details.innerText(), /Slow read/);
+  await page.clock.runFor(1);
+  assert.doesNotMatch(await first.innerText(), /Slow read/);
+  assert.doesNotMatch(await details.innerText(), /Slow read/);
+  assert.equal(await first.getAttribute('aria-pressed'), 'true');
+  lab.expect([]);
 }
 
 async function viewerRates(page, lab, id) {
@@ -1117,6 +1164,7 @@ async function settings(page, lab) {
   assert.equal(admin.engine.UseDisk, false);
 
   const restart = page.locator('#btn-restart');
+  await page.waitForSelector('#btn-restart:enabled');
   // Dashboard sanitizes Core's 503 into a 502. Retry only the config read.
   const beforeRestart = lab.traffic.length;
   await Promise.all([
