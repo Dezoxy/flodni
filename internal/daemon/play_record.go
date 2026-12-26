@@ -128,7 +128,7 @@ func (r *playReplay) includes(d *deliveryRequest) bool {
 
 // Caller holds PlaybackState.mu. Publish the session confirmation before
 // the healthy state can be observed, including while a handoff is pending.
-func confirmPlay(path string, started bool) {
+func confirmPlay(path, hash string, started bool) {
 	plays.mu.Lock()
 	defer plays.mu.Unlock()
 	v, ok := sessions.Load(path)
@@ -136,6 +136,9 @@ func confirmPlay(path string, started bool) {
 		return
 	}
 	s := v.(*TTFFSession)
+	if hash != "" && hash != s.hash {
+		return
+	}
 	s.confirmed.Store(true)
 	if !started || !s.playStopped.Load() {
 		return
@@ -211,23 +214,97 @@ func (a *playTotals) addSession(s *playCounters) {
 	a.bytesTail += s.bytesWarmupTail.Load()
 }
 
+// The open tracker counts pump references. A handle reading on demand
+// may never take one. Release sets its latch before ttffReleaseClose and
+// removes the handle from the registry later, in releaseResources.
+func livePlayReader(path, hash string) bool {
+	return anyLiveHandleMatching(path, func(h *MkvHandle) bool {
+		return !h.released.Load() && (h.openHash == "" || h.openHash == hash)
+	})
+}
+
 // Detach and fold together, before potentially slow verdict or logging work.
 // Nothing below consults the engine or takes resumeMu under the play lock.
-func (s *TTFFSession) closePlaySession() *playAcc {
-	plays.mu.Lock()
-	defer plays.mu.Unlock()
+func (s *TTFFSession) detachSessionLocked(probe bool) bool {
+	if s.closed.Load() {
+		return true // join the same closeOnce, even if its verdict is pending
+	}
+	// Registration increments opening under this lock. Once it drops the
+	// count the handle is visible, even without a pump or a webhook.
+	live := (probe || s.confirmed.Load()) && (s.opening.Load() != 0 ||
+		globalOpenTracker.IsPathOpen(s.path) || livePlayReader(s.path, s.hash))
+	if probe && (s.bytesRead.Load() != 0 || live) {
+		return false
+	}
 	s.closed.Store(true)
 	s.playMergeLocked()
-	var finished *playAcc
-	if s.confirmed.Load() && !globalOpenTracker.IsPathOpen(s.path) {
-		finished = takePlayLocked(s.path)
+	if s.confirmed.Load() && !live {
+		s.finishedPlay = takePlayLocked(s.path)
 	}
 	if sessions.CompareAndDelete(s.path, s) {
-		lastClosed.Store(s.path, closedInfo{id: s.id, size: s.size, hash: s.hash,
-			fileIndex: s.fileIndex, headReady: s.warmupHeadReady.Load(), tailReady: s.warmupTailReady.Load(),
-			playEnded: s.playStopped.Load() || finished != nil})
+		if probe {
+			lastClosed.Delete(s.path)
+		} else {
+			lastClosed.Store(s.path, closedInfo{id: s.id, size: s.size, hash: s.hash,
+				fileIndex: s.fileIndex, headReady: s.warmupHeadReady.Load(), tailReady: s.warmupTailReady.Load(),
+				playEnded: s.playStopped.Load() || s.finishedPlay != nil})
+		}
 	}
-	return finished
+	return true
+}
+
+// A removed stub cannot resume, even when a retired handle still owns
+// a pump reference. Detach the session and collect any idle play before
+// verdicts or logging can let a replacement reuse the path. Lock in the
+// same order as sessionForRead and publishSession.
+func finishRemovedPlay(path string, removed *PlaybackState) {
+	resumeMu.Lock()
+	if removed != nil {
+		removed.mu.Lock()
+	}
+	plays.mu.Lock()
+	if removed != nil {
+		removed.removed.Store(true)
+		app.playbackRegistry.CompareAndDelete(path, removed)
+	}
+	// A cold open can already have replaced the playback entry while
+	// force-close waited for readers. Never detach its session or play.
+	current, _ := app.playbackRegistry.Load(path)
+	next, _ := current.(*PlaybackState)
+	owns := func(hash string) bool {
+		if next != nil && (removed == nil || hash == next.Hash) {
+			return false
+		}
+		return removed == nil || removed.Hash == "" || hash == removed.Hash
+	}
+	var s *TTFFSession
+	if v, ok := sessions.Load(path); ok && owns(v.(*TTFFSession).hash) {
+		s = v.(*TTFFSession)
+		s.detachSessionLocked(false)
+	}
+	var a *playAcc
+	if pending := plays.m[path]; pending != nil && owns(pending.hash) {
+		a = takePlayLocked(path)
+	}
+	if v, ok := lastClosed.Load(path); ok && owns(v.(closedInfo).hash) {
+		lastClosed.Delete(path)
+	}
+	plays.mu.Unlock()
+	if removed != nil {
+		removed.mu.Unlock()
+	}
+	resumeMu.Unlock()
+
+	if removed != nil {
+		invalidateConfirmed()
+		forgetRemovedPlayback(path, removed.Hash)
+	}
+	if s != nil {
+		s.reportClose()
+	}
+	if a != nil {
+		a.emit()
+	}
 }
 
 // A release during an open session can be a seek. Only an already closed
@@ -236,19 +313,22 @@ func (h *MkvHandle) finishIdlePlay() {
 	if h.ram.Stale() {
 		return
 	}
-	h.mu.Lock()
-	hash := h.hash
-	h.mu.Unlock()
+	hash := h.openHash // also available on an unresolved cold handle
+	if hash == "" {
+		h.mu.Lock()
+		hash = h.hash
+		h.mu.Unlock()
+	}
 	plays.mu.Lock()
 	a := plays.m[h.path]
 	_, active := sessions.Load(h.path)
-	if a == nil || a.hash != hash || active || globalOpenTracker.IsPathOpen(h.path) {
+	if a == nil || a.hash != hash || active || globalOpenTracker.IsPathOpen(h.path) || livePlayReader(h.path, hash) {
 		plays.mu.Unlock()
 		return
 	}
 	delete(plays.m, h.path)
 	plays.mu.Unlock()
-	markPlayEnded(h.path)
+	markPlayEnded(h.path, a.hash)
 	a.emit()
 }
 
@@ -273,6 +353,10 @@ func (s *playCounters) noteStall(origin, role int, ev stallPeerEvidence, d time.
 // as confirmation. A later replay can start while this stop is logging.
 func (ps *PlaybackState) stopWebhook(path string) time.Time {
 	ps.mu.Lock()
+	if ps.superseded() {
+		ps.mu.Unlock()
+		return time.Time{}
+	}
 	plays.mu.Lock()
 	ps.IsStopped = true
 	ps.setHealthyLocked(false)
@@ -280,16 +364,19 @@ func (ps *PlaybackState) stopWebhook(path string) time.Time {
 	stoppedAt := ps.ConfirmedAt
 	if v, ok := sessions.Load(path); ok {
 		s := v.(*TTFFSession)
-		if s.confirmed.Load() {
+		if s.confirmed.Load() && (ps.Hash == "" || ps.Hash == s.hash) {
 			s.playStopped.Store(true)
 			s.playMergeLocked()
 		}
 	}
-	a := takePlayLocked(path)
+	var a *playAcc
+	if pending := plays.m[path]; pending != nil && (ps.Hash == "" || ps.Hash == pending.hash) {
+		a = takePlayLocked(path)
+	}
 	plays.mu.Unlock()
 	ps.mu.Unlock()
 	if a != nil {
-		markPlayEnded(path)
+		markPlayEnded(path, a.hash)
 		a.emit()
 	}
 	return stoppedAt
@@ -303,13 +390,13 @@ func takePlayLocked(path string) *playAcc {
 
 // markPlayEnded flags the path's last closed session as the end of a play, if a read
 // has not resumed it yet, so the next session on the path starts a new play.
-func markPlayEnded(path string) {
+func markPlayEnded(path, hash string) {
 	resumeMu.Lock()
 	defer resumeMu.Unlock()
-	if v, ok := lastClosed.Load(path); ok {
+	if v, ok := lastClosed.Load(path); ok && v.(closedInfo).hash == hash {
 		ci := v.(closedInfo)
 		ci.playEnded = true
-		lastClosed.Store(path, ci)
+		lastClosed.CompareAndSwap(path, v, ci)
 	}
 }
 
@@ -320,7 +407,7 @@ func finishAllPlays() {
 	plays.m = nil
 	plays.mu.Unlock()
 	for path, a := range pending {
-		markPlayEnded(path)
+		markPlayEnded(path, a.hash)
 		a.emit()
 	}
 }

@@ -481,7 +481,7 @@ func (d *VirtualDirNode) Getattr(ctx context.Context, f fs.FileHandle, out *fuse
 // forceCloseVirtualFile terminates the active pump and closes all open handles for a
 // virtual .mkv path. Without this, smbd D-states on a file with an active blocking read.
 // Shared by the FUSE Unlink handler and invalidateSyncRemovedPath.
-func forceCloseVirtualFile(fullPath string) {
+func forceCloseVirtualFile(fullPath string) *PlaybackState {
 	app.earlyPlex.invalidate(fullPath, time.Now())
 	// V-OpenTracker: attendi che i Read() in volo completino prima di cancellare
 	// la pump, per evitare nil-deref su nativeReader durante cancel concorrente.
@@ -528,9 +528,14 @@ func forceCloseVirtualFile(fullPath string) {
 		}
 		return true
 	})
-	// Retire the source after unregistering. This also fences opens
-	// still waiting for metadata and work scheduled before the removal.
+	// Capture the owner at retirement. An Open can finish publishing
+	// while we wait for readers, but cannot publish a retired source.
+	plays.mu.Lock()
+	raw, _ := app.playbackRegistry.Load(fullPath)
 	raCache.Retire(fullPath)
+	plays.mu.Unlock()
+	removed, _ := raw.(*PlaybackState)
+	return removed
 }
 
 // invalidateSyncRemovedPath drops FUSE-layer state for a stub removed out-of-band by the
@@ -540,16 +545,10 @@ func forceCloseVirtualFile(fullPath string) {
 // that later fails to play once the cache finally expires.
 func invalidateSyncRemovedPath(path string) {
 	if strings.HasSuffix(path, ".mkv") {
-		forceCloseVirtualFile(path)
-		// Close the session now, before the library clears the readability row: a session
-		// left open writes its row back when it closes. closeSession keeps its usual
-		// rules, so a young one gets no dead-swarm verdict.
-		if v, ok := sessions.Load(path); ok {
-			v.(*TTFFSession).closeSession()
-		}
-		// The stub is gone: a later read on this path must not resume the session
-		// that just closed (or one that closed earlier on idle).
-		lastClosed.Delete(path)
+		removed := forceCloseVirtualFile(path)
+		// Record the normal verdict before the library clears readability.
+		// A force-close alone (e.g. a refused unlink) is not a removal.
+		finishRemovedPlay(path, removed)
 		registry.RemoveFromRegistry(path)
 	}
 	// The directory listing is not the only way back to a removed stub: a lookup by
@@ -809,39 +808,13 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 
 	// Register only after activation and source validation. A failed Open
 	// has no Release, and this path may now belong to another session.
-	ttffRegister(n.vMeta.Path, n.vMeta.Size, hashStr, urlFileIdx, headReady, tailReady)
-	if caller, ok := fuse.FromContext(ctx); ok {
-		noteReaderCaller(n.vMeta.Path, caller.Pid, caller.Uid)
+	session := ttffRegisterOpening(n.vMeta.Path, n.vMeta.Size, hashStr, urlFileIdx, headReady, tailReady, source)
+	if hashStr != "" && session == nil {
+		return nil, 0, syscall.EIO
 	}
-
-	if val, exists := app.playbackRegistry.LoadOrStore(n.vMeta.Path, &PlaybackState{
-		Path:     n.vMeta.Path,
-		Hash:     hashStr,
-		ImdbID:   n.vMeta.ImdbID,
-		OpenedAt: time.Now(),
-	}); exists {
-		if val != nil {
-			state := val.(*PlaybackState)
-			state.mu.Lock()
-			state.OpenedAt = time.Now()
-			state.IsStopped = false
-			state.coldStub = nil
-
-			// Restore priority only if webhook confirmed recently (<30m) to avoid zombie torrents.
-			recentlyConfirmed := !state.ConfirmedAt.IsZero() && time.Since(state.ConfirmedAt) < 30*time.Minute
-			isHealthy := state.IsHealthy
-			state.mu.Unlock()
-
-			if isHealthy && recentlyConfirmed && state.Hash != "" {
-				hHash := metainfo.NewHashFromHex(state.Hash)
-				if t := web.BTS.GetTorrent(hHash); t != nil {
-					if !t.IsPriority.Load() {
-						t.IsPriority.Store(true)
-						logger.Info(fmt.Sprintf("[NativeBridge] Priority RESTORED for Silent Re-Open: %s", state.Hash), "hash", state.Hash)
-					}
-				}
-			}
-		}
+	if caller, ok := fuse.FromContext(ctx); ok && session != nil {
+		session.callerPid.Store(caller.Pid)
+		session.callerUID.Store(caller.Uid)
 	}
 
 	now := time.Now()
@@ -875,15 +848,31 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 		if !coldHeadReady && warmup.DiskWarmup != nil && (finalHash != hashStr || fileIdx != urlFileIdx) {
 			coldHeadReady = warmup.DiskWarmup.HeadReady(finalHash, fileIdx) // the resolved pair, not the stub's
 		}
-		markColdOpen(n.vMeta.Path, warmup.FileKey{Hash: finalHash, FileIdx: fileIdx}, coldHeadReady)
+		if session != nil && !coldHeadReady && fileStates.HasEvictedMark(warmup.FileKey{Hash: finalHash, FileIdx: fileIdx}) {
+			session.coldEvicted.Store(true)
+		}
 	}
 
 	// A delayed sender can discover this handle as soon as it is published.
 	// Fence that offer even when no pending start is visible yet.
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && !source.Stale() {
 		app.earlyPlex.invalidate(h.path, time.Now())
 	}
-	open := storeOpenHandle(h)
+	state := &PlaybackState{Path: h.path, Hash: hashStr, ImdbID: n.vMeta.ImdbID, OpenedAt: now}
+	open, restore, ok := publishOpenHandle(h, state, session)
+	session.handlePublished()
+	if !ok {
+		h.dropFile()
+		h.cancelSubtitleView()
+		return nil, 0, syscall.EIO
+	}
+	if restore {
+		hHash := metainfo.NewHashFromHex(hashStr)
+		if t := web.BTS.GetTorrent(hHash); t != nil && !t.IsPriority.Load() {
+			t.IsPriority.Store(true)
+			logger.Info(fmt.Sprintf("[NativeBridge] Priority RESTORED for Silent Re-Open: %s", hashStr), "hash", hashStr)
+		}
+	}
 	if isNative {
 		app.earlyPlex.consume(ctx, h)
 		// A parked play gets first use of pumpOnce, without waiting for
@@ -953,29 +942,57 @@ func (n *VirtualMkvNode) openCold(ctx context.Context, hash string, index int, s
 		h.subtitleView = newSubtitleView(n.subtitleMount)
 	}
 	state := &PlaybackState{Path: m.Path, Hash: hash, ImdbID: m.ImdbID, OpenedAt: now, coldStub: stub}
-	val, loaded := app.playbackRegistry.LoadOrStore(m.Path, state)
-	if loaded {
-		prior := val.(*PlaybackState)
-		prior.mu.Lock()
-		if prior.Hash != hash || (prior.coldStub != nil && *prior.coldStub != *stub) {
-			app.playbackRegistry.CompareAndSwap(m.Path, prior, state)
-		} else {
-			// Concurrent opens can take this lock in reverse start order.
-			if !now.Before(prior.OpenedAt) {
-				prior.OpenedAt = now
-			}
-			prior.IsStopped = false
-			prior.coldStub = stub
-			prior.coldConfirmed = prior.coldConfirmed || prior.IsHealthy
-		}
-		prior.mu.Unlock()
-	}
 	if caller, ok := fuse.FromContext(ctx); ok {
 		h.cold.pid, h.cold.uid = caller.Pid, caller.Uid
 	}
-	open := h.cold.register()
-	app.activeHandles.Store(h, true)
-	return h, openFlags(open), 0
+	open, _, ok := publishOpenHandle(h, state, nil)
+	if !ok {
+		h.cold.cancel()
+		h.cancelSubtitleView()
+		return nil, 0, syscall.EIO
+	}
+	return h, open, 0
+}
+
+// A delayed Open must not install a playback entry or a handle after the
+// source was retired. Publish both under the same lock as session handoff.
+func publishOpenHandle(h *MkvHandle, state *PlaybackState, session *TTFFSession) (flags uint32, restore, ok bool) {
+	prior := lockPlayPublication(h.path)
+	if prior != nil {
+		defer prior.mu.Unlock()
+	}
+	defer plays.mu.Unlock()
+	if h.ram.Stale() {
+		return 0, false, false
+	}
+	if session != nil {
+		if current, _ := sessions.Load(h.path); current != session {
+			return 0, false, false
+		}
+	}
+	if prior == nil || prior.Hash != state.Hash ||
+		(state.coldStub != nil && prior.coldStub != nil && *prior.coldStub != *state.coldStub) {
+		app.playbackRegistry.Store(h.path, state)
+	} else {
+		// Concurrent opens can take this lock in reverse start order.
+		if !state.OpenedAt.Before(prior.OpenedAt) {
+			prior.OpenedAt = state.OpenedAt
+		}
+		prior.IsStopped = false
+		prior.coldStub = state.coldStub
+		if h.cold != nil {
+			prior.coldConfirmed = prior.coldConfirmed || prior.IsHealthy
+		} else {
+			// Restore priority only for a recent confirmation.
+			restore = prior.IsHealthy && prior.Hash != "" && !prior.ConfirmedAt.IsZero() && time.Since(prior.ConfirmedAt) < 30*time.Minute
+		}
+	}
+	if h.cold != nil {
+		other := h.cold.register()
+		app.activeHandles.Store(h, true)
+		return openFlags(other), false, true
+	}
+	return storeOpenHandle(h), restore, true
 }
 
 // openFlags decides the FUSE open flags (Dezoxy fork). Without FOPEN_KEEP_CACHE the

@@ -22,9 +22,32 @@ var playOutcomeNames = [...]string{"failed_start", "interrupted", "served", "sho
 type playReads struct {
 	body, deepBody                     atomic.Int64
 	failures                           atomic.Int64
-	lastFailed                         atomic.Bool
+	lastFailure, lastProgress          atomic.Uint64
 	firstDeepSuccess, firstDeepFailure atomic.Int64
 	firstSwarm                         atomic.Int64
+}
+
+// Order terminal FUSE results, independent of wall-clock changes and the
+// order in which abandoned workers eventually supply failure evidence.
+var playResultSeq atomic.Uint64
+
+func (d *deliveryRequest) playResultOrder() uint64 {
+	if d == nil {
+		return playResultSeq.Add(1)
+	}
+	if order := d.resultOrder.Load(); order != 0 {
+		return order
+	}
+	d.resultOrder.CompareAndSwap(0, playResultSeq.Add(1))
+	return d.resultOrder.Load()
+}
+
+func latestResult(dst *atomic.Uint64, order uint64) {
+	for old := dst.Load(); order > old; old = dst.Load() {
+		if dst.CompareAndSwap(old, order) {
+			return
+		}
+	}
 }
 
 func earliestRead(dst *atomic.Int64, at int64) {
@@ -62,8 +85,8 @@ func (s *TTFFSession) notePlayFailure(ctx context.Context) {
 			earliestRead(&p.firstDeepFailure, d.startedAt)
 		}
 	}
+	latestResult(&p.lastFailure, d.playResultOrder())
 	p.failures.Add(1)
-	p.lastFailed.Store(true)
 }
 
 func (s *TTFFSession) deepRead(off int64) bool {
@@ -93,7 +116,7 @@ func (s *TTFFSession) notePlayDelivery(d *deliveryRequest, src ttffSource, n int
 	if d.off >= ttffDeepReadOff {
 		p.deepBody.Add(n)
 	}
-	p.lastFailed.Store(false)
+	latestResult(&p.lastProgress, d.playResultOrder())
 }
 
 // playSummary contains no path, hash or viewer identity.
@@ -103,7 +126,7 @@ type playSummary struct {
 	body, deepBody                     int64
 	cache, fetched                     int64
 	failures                           int64
-	lastFailed                         bool
+	lastFailure, lastProgress          uint64
 }
 
 func earlierRead(a, b int64) int64 {
@@ -125,13 +148,11 @@ func (a *playSummary) merge(s *TTFFSession) {
 	a.firstDeepFailure = earlierRead(a.firstDeepFailure, p.firstDeepFailure.Load())
 	a.cache += d.RAMBytes + d.WarmupHeadBytes + d.WarmupTailBytes
 	a.fetched += d.FetchBytes
-	body, failed := p.body.Load(), p.failures.Load()
-	a.body += body
+	a.body += p.body.Load()
 	a.deepBody += p.deepBody.Load()
-	a.failures += failed
-	if body > 0 || failed > 0 {
-		a.lastFailed = p.lastFailed.Load()
-	}
+	a.failures += p.failures.Load()
+	a.lastFailure = max(a.lastFailure, p.lastFailure.Load())
+	a.lastProgress = max(a.lastProgress, p.lastProgress.Load())
 }
 
 func (a playSummary) outcome() int {
@@ -140,7 +161,7 @@ func (a playSummary) outcome() int {
 		if !progress {
 			return playFailedStart
 		}
-		if a.lastFailed {
+		if a.lastFailure > a.lastProgress {
 			return playInterrupted
 		}
 	}

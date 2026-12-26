@@ -71,6 +71,7 @@ type deliveryRequest struct {
 	off, startedAt int64        // original FUSE request, including all its refills
 	owner          *TTFFSession // captured before dispatch, including delayed checked work
 	failed         atomic.Bool
+	resultOrder    atomic.Uint64
 	// A checked read completes the request, possibly from both windows and the engine.
 	parts [shortReadRefillAttempts + 3]deliveryPart
 	count int

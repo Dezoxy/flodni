@@ -507,3 +507,46 @@ func TestCheckedReadTimeoutAfterPause(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckedReadRecoveryBeforeTimeoutEvidence(t *testing.T) {
+	for _, recovered := range []bool{false, true} {
+		engine := useEngineReadPath(t)
+		resetSessionState(t)
+		h := engineHandle("/test/checked-retry.mkv", 100*mb)
+		useCheckedRead(t, h, 0)
+		ttffRegister(h.path, h.size, h.hash, h.fileID, false, false)
+		s := mustSession(t, h.path)
+		s.confirmed.Store(true)
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			defer close(release)
+			engine.blockFn = func(_ int, _ int64, _ []byte) (int, error) {
+				<-release
+				return 0, native.ErrLiveReadTimeout
+			}
+			serve := func() {
+				d := &deliveryRequest{startedAt: time.Now().UnixNano()}
+				ctx := context.WithValue(t.Context(), deliveryKey{}, d)
+				stageRead(ctx, h.path, srcRACacheHit, time.Millisecond, 1<<20, 0, stallRolePrimary)
+				d.commit(1 << 20)
+			}
+			serve()
+			if res, errno := h.Read(t.Context(), make([]byte, 4096), 0); res != nil || errno != syscall.ETIMEDOUT {
+				t.Fatalf("checked read returned %v, %v", res, errno)
+			}
+			if recovered {
+				serve() // the worker still has not returned the timeout evidence
+			}
+		})
+		var summary playSummary
+		summary.merge(s)
+		want := playInterrupted
+		if recovered {
+			want = playServed
+		}
+		if got := summary.outcome(); got != want || summary.failures != 1 || s.failedReads.Load() != 1 {
+			t.Errorf("recovered=%t: got %s, want %s, failures=%d, session failures=%d", recovered,
+				playOutcomeNames[got], playOutcomeNames[want], summary.failures, s.failedReads.Load())
+		}
+	}
+}

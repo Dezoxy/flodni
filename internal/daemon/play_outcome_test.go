@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -15,6 +16,11 @@ import (
 	"flodni/internal/warmup"
 	"github.com/hanwen/go-fuse/v2/fuse"
 )
+
+// Tests can register a synthetic session without a FUSE handle or RAM source.
+func ttffRegister(path string, size int64, hash string, fileIndex int, headReady, tailReady bool) {
+	ttffRegisterOpening(path, size, hash, fileIndex, headReady, tailReady, nil).handlePublished()
+}
 
 // A synthetic stop exercises the same transition without a live webhook.
 func stopPlay(path string) { new(PlaybackState).stopWebhook(path) }
@@ -350,7 +356,7 @@ func TestPlayOutcomeLateWorkStaysWithOldPlay(t *testing.T) {
 			stopPlay(playPath)
 			before := playCounts(t)
 			advance(20 * time.Second)
-			confirmPlay(playPath, true)
+			confirmPlay(playPath, s.hash, true)
 			old.commit(1 << 20)
 			ttffReadFailed(context.WithValue(t.Context(), deliveryKey{}, fail), playPath)
 			stageRead(context.WithValue(t.Context(), deliveryKey{}, late), playPath, srcFetchBlock, 2*time.Second, 1<<20, late.off, stallRolePrimary)
@@ -389,7 +395,7 @@ func TestPlayOutcomeReplayWatchStartsAtConfirmation(t *testing.T) {
 	serve()
 	stopPlay(playPath)
 	advance(20 * time.Second)
-	confirmPlay(playPath, true)
+	confirmPlay(playPath, s.hash, true)
 	advance(2 * time.Second)
 	serve()
 	advance(3 * time.Second)
@@ -449,15 +455,26 @@ func TestPlayOutcomeStopSideEffectsCannotEndReplay(t *testing.T) {
 	case <-done:
 		t.Fatal("stop did not reach the logging barrier")
 	}
+	replay, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pump := &NativePumpState{cancel: cancel}
 	func() {
 		defer func() { close(barrier.release); <-done }()
 		postWebhook(t, evPayload("media.play"))
+		app.activePumps.Store(path, pump)
+		t.Cleanup(func() { app.activePumps.Delete(path) })
 		ttffReadFailed(t.Context(), path)
 	}()
 	if rec.Code != http.StatusOK || s.playStopped.Load() {
 		t.Errorf("delayed stop ended replay, status %d, stopped %v", rec.Code, s.playStopped.Load())
 	}
+	if current, _ := app.activePumps.Load(path); current != pump || replay.Err() != nil {
+		t.Error("delayed stop cancelled the replay pump")
+	}
 	postWebhook(t, evPayload("media.stop"))
+	if _, active := app.activePumps.Load(path); active || replay.Err() == nil {
+		t.Error("the replay's own stop did not cancel its pump")
+	}
 	s.closeSession()
 	before.check(t, outcomeCounts{short: 1, failedStart: 1, failedReads: 1})
 }
@@ -561,5 +578,773 @@ func TestPlayOutcomeReadResumesAfterInflightClose(t *testing.T) {
 		current.unconfirmedSwarm.Load() != n || current.stallCount.Load() != 1 || current.stalledNS.Load() != int64(2*time.Second) {
 		t.Errorf("missing resumed credit: from=%d bytes=%d delivery=%d budget=%d stalls=%d", current.resumedFrom,
 			current.bytesRead.Load(), current.deliverySnapshot().FetchBytes, current.unconfirmedSwarm.Load(), current.stallCount.Load())
+	}
+}
+
+func TestPlayOutcomeConfirmationDuringPublication(t *testing.T) {
+	for _, method := range []string{"open", "resume"} {
+		t.Run(method, func(t *testing.T) {
+			playEnv(t, false)
+			ps := &PlaybackState{Path: playPath, Hash: rHash}
+			app.playbackRegistry.Store(playPath, ps)
+			if method == "resume" {
+				playStarted(t).closeSession()
+			}
+			before := playCounts(t)
+			// Confirm while the new session is being initialized, before it
+			// is visible to the webhook. No later webhook repairs the flag.
+			now := ttffNow
+			ttffNow = func() time.Time {
+				ttffNow = now
+				if _, exists := sessions.Load(playPath); exists || !ps.confirmWebhook(time.Now(), true, false) {
+					t.Fatal("confirmation did not precede publication")
+				}
+				return now()
+			}
+			if method == "open" {
+				ttffRegister(playPath, 1<<30, rHash, 1, false, false)
+			} else {
+				sessionForRead(playPath)
+			}
+			s := mustSession(t, playPath)
+			if !ps.GetStatus() || !s.confirmed.Load() {
+				t.Error("session missed confirmation during publication")
+			}
+			ttffReadFailed(t.Context(), playPath)
+			ps.stopWebhook(playPath)
+			s.closeSession()
+			before.check(t, outcomeCounts{failedStart: 1, failedReads: 1})
+		})
+	}
+}
+
+// A reader can stay on demand fetches throughout playback without ever
+// taking a pump slot or contributing to the pump's open count.
+func TestPlayOutcomeSlotlessHandles(t *testing.T) {
+	for _, end := range []string{"resume and stop", "last release", "unresolved last release", "release during close", "zero byte release"} {
+		t.Run(end, func(t *testing.T) {
+			newTestApp(t)
+			useTestGlobals(t)
+			lines, advance := playEnv(t, true)
+			t.Cleanup(func() { stopTimer(&app.priorityTimers, playPath) })
+			s := playStarted(t)
+			s.confirmed.Store(true)
+			first := &MkvHandle{path: playPath, hash: s.hash, openHash: s.hash, size: s.size}
+			last := &MkvHandle{path: playPath, hash: s.hash, openHash: s.hash, size: s.size}
+			if end == "unresolved last release" {
+				last.hash = ""
+				last.cold = newColdScan(&coldStub{hash: s.hash, path: s.path, size: s.size})
+			}
+			registerHandle(t, first, last)
+			before := playCounts(t)
+			want := outcomeCounts{served: 1}
+			if end == "zero byte release" {
+				ttffReadFailed(t.Context(), playPath)
+				want = outcomeCounts{failedStart: 1, failedReads: 1}
+				first.Release(t.Context())
+				before.check(t, outcomeCounts{})
+				if sessionForRead(playPath) == nil {
+					t.Error("sibling release lost the remaining reader's session")
+				}
+				last.Release(t.Context())
+			} else {
+				sessionActivePeers = func(string) int { return 1 }
+				playRead(t, srcFetchBlock, 0, 1<<20, false, nil)
+				switch end {
+				case "release during close":
+					first.Release(t.Context())
+					entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+					native.ReachabilityOutcome = func(native.Outcome) { close(entered); <-release }
+					go func() { defer close(done); s.closeSession() }()
+					select {
+					case <-entered: // session detached, verdict still in progress
+					case <-time.After(2 * time.Second):
+						close(release)
+						t.Fatal("close did not reach the verdict")
+					}
+					last.Release(t.Context())
+					before.check(t, outcomeCounts{served: 1, swarm: 1})
+					close(release)
+					<-done
+				default:
+					s.closeSession()
+					before.check(t, outcomeCounts{})
+					first.Release(t.Context())
+					before.check(t, outcomeCounts{})
+					if end == "resume and stop" {
+						advance(2 * time.Minute)
+						playRead(t, srcRACacheHit, 0, 1<<20, false, nil)
+						stopPlay(playPath)
+						mustSession(t, playPath).closeSession()
+					}
+					last.Release(t.Context())
+				}
+				want.swarm = 1
+			}
+			before.check(t, want)
+			stopPlay(playPath)
+			finishAllPlays()
+			before.check(t, want)
+			if end == "resume and stop" {
+				got := lines()
+				if len(got) != 1 {
+					t.Fatalf("got %d play lines, want one", len(got))
+				}
+				fields := playFields(t, got[0])
+				wantField(t, fields, "sessions", "2")
+				wantField(t, fields, "resumed", "true")
+			}
+		})
+	}
+}
+
+// Open asks for the caller first for readiness, then to attribute the
+// reader after TTFF registration. Interleave another operation at the latter.
+type openCallerContext struct {
+	context.Context
+	afterRegister func()
+	calls         int
+}
+
+func (ctx *openCallerContext) Value(key any) any {
+	v := ctx.Context.Value(key)
+	if _, ok := v.(*fuse.Caller); ok {
+		ctx.calls++
+		if ctx.calls == 2 {
+			ctx.afterRegister()
+		}
+	}
+	return v
+}
+
+func TestPlayOutcomeProbeReleaseBeforeConfirmation(t *testing.T) {
+	for _, when := range []string{"after open", "during open", "cold resolved", "cold unresolved"} {
+		t.Run(when, func(t *testing.T) {
+			cold := strings.HasPrefix(when, "cold")
+			node, _ := useColdScan(t, cold, 2)
+			playEnv(t, false)
+			cfg := *gc()
+			cfg.PumpOnOpen = false
+			globalConfig.Store(&cfg)
+			probe := openColdScan(t, node)
+			if cold && probe.prepareColdRead(t.Context(), 0, 4096) != 0 {
+				t.Fatal("cold probe did not resolve")
+			}
+			s := mustSession(t, probe.path)
+			before := playCounts(t)
+			var player *MkvHandle
+			if when == "during open" {
+				ctx := &openCallerContext{Context: fuse.NewContext(t.Context(), &fuse.Caller{Pid: 123}),
+					afterRegister: func() { _ = probe.Release(t.Context()) }}
+				fh, _, errno := node.Open(ctx, 0)
+				if errno != 0 {
+					t.Fatalf("Open = %v", errno)
+				}
+				player = fh.(*MkvHandle)
+				t.Cleanup(func() { _ = player.Release(context.Background()) })
+				if !probe.released.Load() {
+					t.Fatal("probe did not release during Open")
+				}
+			} else {
+				player = openColdScan(t, node)
+				if when == "cold resolved" && player.prepareColdRead(t.Context(), 0, 4096) != 0 {
+					t.Fatal("cold player did not resolve")
+				}
+				_ = probe.Release(t.Context())
+			}
+			if got, _ := sessions.Load(s.path); got != s {
+				t.Error("probe release lost the unconfirmed player's session")
+			}
+			raw, _ := app.playbackRegistry.Load(s.path)
+			ps := raw.(*PlaybackState)
+			ps.confirmWebhook(time.Now(), true, false)
+			if when == "cold unresolved" && player.prepareColdRead(t.Context(), 0, 4096) != 0 {
+				t.Fatal("cold player did not resolve")
+			}
+			ttffReadFailed(t.Context(), s.path)
+			ps.stopWebhook(s.path)
+			_ = player.Release(t.Context())
+			if _, active := sessions.Load(s.path); active {
+				t.Error("last probe release left the session active")
+			}
+			if _, resumable := lastClosed.Load(s.path); resumable {
+				t.Error("last probe release left a resume record")
+			}
+			before.check(t, outcomeCounts{failedStart: 1, failedReads: 1})
+		})
+	}
+}
+
+func TestPlayOutcomeRemovedBeforeReplacement(t *testing.T) {
+	for _, when := range []string{"idle", "open", "stopped", "pump reference", "during verdict"} {
+		t.Run(when, func(t *testing.T) {
+			newTestApp(t)
+			useFreshReadPath(t)
+			withDirCache(t)
+			playEnv(t, false)
+			t.Cleanup(func() { stopTimer(&app.priorityTimers, playPath) })
+			s := playStarted(t)
+			h := &MkvHandle{path: playPath, hash: s.hash, openHash: s.hash, size: s.size,
+				ram: raCache.OpenSource(playPath, s.hash, 1, s.size)}
+			registerHandle(t, h)
+			old := &PlaybackState{Path: s.path, Hash: s.hash}
+			app.playbackRegistry.Store(playPath, old)
+			old.confirmWebhook(time.Now(), true, false)
+			before := playCounts(t)
+			playRead(t, srcRACacheHit, 0, 1<<20, false, nil)
+			next := &PlaybackState{Path: playPath, Hash: kaHashB}
+			var replacement *TTFFSession
+			openReplacement := func() {
+				// Regular Open registers a session before installing a playback state.
+				ttffRegister(playPath, s.size, next.Hash, 2, false, false)
+				replacement = mustSession(t, playPath)
+				if replacement.confirmed.Load() {
+					t.Error("replacement inherited the removed file's confirmation")
+				}
+				if _, exists := app.playbackRegistry.LoadOrStore(playPath, next); exists {
+					t.Error("removed playback state still owns the path")
+					app.playbackRegistry.Store(playPath, next)
+				}
+			}
+			switch when {
+			case "idle":
+				s.closeSession()
+				before.check(t, outcomeCounts{})
+			case "stopped":
+				old.stopWebhook(playPath)
+				s.closeSession()
+			case "pump reference":
+				h.countOpen()
+			case "during verdict":
+				s.servedByNet.Store(true)
+				native.ReachabilityOutcome = func(native.Outcome) {
+					openReplacement()
+					replacement.closeSession()
+				}
+			}
+			invalidateSyncRemovedPath(playPath)
+			before.check(t, outcomeCounts{served: 1})
+			if when == "during verdict" {
+				if got := sessionForRead(playPath); got == nil || got.resumedFrom != replacement.id {
+					t.Fatal("removal discarded the replacement's resume record")
+				} else {
+					replacement = got
+				}
+			} else {
+				openReplacement()
+			}
+			if !h.ram.Stale() {
+				t.Fatal("old handle was not retired")
+			}
+			_ = h.Release(t.Context())
+			late, cancel := context.WithCancelCause(context.WithValue(t.Context(), deliveryKey{}, &deliveryRequest{owner: s}))
+			cancel(errFuseReadTimeout)
+			h.noteLiveReadTimeout(late, 0, native.ErrLiveReadTimeout)
+			old.confirmWebhook(time.Now(), true, false)
+			if replacement.confirmed.Load() || replacement.failedReads.Load() != 0 {
+				t.Error("removed source credited the replacement")
+			}
+			next.confirmWebhook(time.Now(), true, false)
+			old.stopWebhook(playPath)
+			if replacement.playStopped.Load() {
+				t.Error("old stop ended the replacement")
+			}
+			ttffReadFailed(t.Context(), playPath)
+			next.stopWebhook(playPath)
+			replacement.closeSession()
+			finishAllPlays()
+			before.check(t, outcomeCounts{served: 1, failedStart: 1, failedReads: 1})
+		})
+	}
+}
+
+func TestPlayOutcomeRemovedWhileStopLogging(t *testing.T) {
+	useFreshReadPath(t)
+	withDirCache(t)
+	playEnv(t, false)
+	path, _ := playedEnv(t)
+	postWebhook(t, evPayload("media.play"))
+	barrier := &stopLogBarrier{logger.Handler(), make(chan struct{}), make(chan struct{})}
+	logger = slog.New(barrier)
+	req := httptest.NewRequest(http.MethodPost, "/plex/webhook", strings.NewReader(evPayload("media.stop")))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handlePlexWebhook(rec, req)
+	}()
+	select {
+	case <-barrier.reached:
+	case <-done:
+		t.Fatal("stop did not reach the logging barrier")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	func() {
+		defer func() { close(barrier.release); <-done }()
+		invalidateSyncRemovedPath(path)
+		app.playbackRegistry.Store(path, &PlaybackState{Path: path, Hash: kaHashB})
+		app.activePumps.Store(path, &NativePumpState{cancel: cancel})
+		t.Cleanup(func() { app.activePumps.Delete(path) })
+	}()
+	if rec.Code != http.StatusOK || ctx.Err() != nil {
+		t.Errorf("delayed stop cancelled the replacement pump, status %d, err %v", rec.Code, ctx.Err())
+	}
+}
+
+func TestPlayOutcomeRemovedAfterReplacementPublished(t *testing.T) {
+	newTestApp(t)
+	playEnv(t, false)
+	s := playStarted(t)
+	old := &PlaybackState{Path: s.path, Hash: s.hash}
+	app.playbackRegistry.Store(s.path, old)
+	old.confirmWebhook(time.Now(), true, false)
+	probe := &MkvHandle{path: s.path, openHash: s.hash}
+	registerHandle(t, probe)
+	before := playCounts(t)
+	ttffReadFailed(t.Context(), s.path)
+	s.closeSession()
+	// A cold open can replace the playback entry while the old handles
+	// are being closed. Its first read registers a new session.
+	next := &PlaybackState{Path: s.path, Hash: kaHashB}
+	app.playbackRegistry.Store(s.path, next)
+	ttffRegister(s.path, s.size, next.Hash, 2, false, false)
+	fresh := mustSession(t, s.path)
+	next.confirmWebhook(time.Now(), true, false)
+	finishRemovedPlay(s.path, old)
+	before.check(t, outcomeCounts{failedStart: 1, failedReads: 1})
+	if got, _ := app.playbackRegistry.Load(s.path); got != next || fresh.closed.Load() {
+		t.Fatal("late invalidation ended the replacement")
+	}
+	// A delayed cleanup save holding the retired state must not replace
+	// the new file's persisted confirmation.
+	prev := stateDB
+	stateDB = testStore(t, t.TempDir()+"/playback.db")
+	t.Cleanup(func() { stateDB = prev })
+	savePlaybackStateToDB(next)
+	savePlaybackStateToDB(old)
+	if row, err := stateDB.LoadPlaybackStateByPath(s.path); err != nil || row == nil || row.Hash != next.Hash {
+		t.Errorf("replacement save lost: row %+v, err %v", row, err)
+	}
+	next.stopWebhook(s.path)
+	fresh.closeSession()
+	before.check(t, outcomeCounts{failedStart: 1, failedReads: 1, short: 1})
+}
+
+func TestPlayOutcomeReplacementBeforeRetirement(t *testing.T) {
+	for _, order := range []string{"cold open", "regular open", "idle"} {
+		t.Run(order, func(t *testing.T) {
+			newTestApp(t)
+			playEnv(t, false)
+			s := playStarted(t)
+			old := &PlaybackState{Path: s.path, Hash: s.hash}
+			app.playbackRegistry.Store(s.path, old)
+			old.confirmWebhook(time.Now(), true, false)
+			registerHandle(t, &MkvHandle{path: s.path, openHash: s.hash})
+			before := playCounts(t)
+			ttffReadFailed(t.Context(), s.path)
+			if order == "idle" {
+				s.closeSession()
+			}
+			next := &PlaybackState{Path: s.path, Hash: kaHashB}
+			if order != "regular open" {
+				app.playbackRegistry.Store(s.path, next)
+			}
+			ttffRegister(s.path, s.size, next.Hash, 2, false, false)
+			if order == "regular open" {
+				if _, exists := app.playbackRegistry.LoadOrStore(s.path, next); exists {
+					t.Error("old state still owns a different hash")
+					app.playbackRegistry.Store(s.path, next)
+				}
+			}
+			fresh := mustSession(t, s.path)
+			if fresh == s || fresh.hash != next.Hash || fresh.confirmed.Load() {
+				t.Error("replacement reused the removed session or its confirmation")
+			}
+			old.confirmWebhook(time.Now(), true, false)
+			if fresh.confirmed.Load() {
+				t.Error("old confirmation joined the replacement before retirement")
+			}
+			next.confirmWebhook(time.Now(), true, false)
+			old.stopWebhook(s.path)
+			if fresh.playStopped.Load() {
+				t.Error("old stop ended the replacement before retirement")
+			}
+			playRead(t, srcRACacheHit, 0, 1<<20, false, nil)
+			next.stopWebhook(s.path)
+			want := outcomeCounts{failedStart: 1, failedReads: 1, served: 1}
+			before.check(t, want)
+			finishRemovedPlay(s.path, old)
+			s.closeSession()
+			fresh.closeSession()
+			finishAllPlays()
+			before.check(t, want)
+		})
+	}
+}
+
+func TestPlayRemovedStatePersistence(t *testing.T) {
+	for _, order := range []string{"healthy", "in flight", "replacement saved"} {
+		t.Run(order, func(t *testing.T) {
+			newTestApp(t)
+			useFreshReadPath(t)
+			withDirCache(t)
+			playEnv(t, false)
+			prev := stateDB
+			db := testStore(t, t.TempDir()+"/playback.db")
+			stateDB = db
+			t.Cleanup(func() { stateDB = prev })
+			s := playStarted(t)
+			old := &PlaybackState{Path: s.path, Hash: s.hash, OpenedAt: time.Now()}
+			app.playbackRegistry.Store(s.path, old)
+			old.confirmWebhook(time.Now(), true, false)
+			savePlaybackStateToDB(old)
+			if row, err := db.LoadPlaybackStateByPath(s.path); err != nil || row == nil || !row.IsHealthy {
+				t.Fatalf("healthy save = %+v, %v", row, err)
+			}
+			switch order {
+			case "in flight":
+				// Stop a save after snapshotting the old state, before SQL.
+				conn, err := db.SQL().Conn(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				waiting := db.SQL().Stats().WaitCount
+				saved, removed := make(chan struct{}), make(chan struct{})
+				go func() { defer close(saved); savePlaybackStateToDB(old) }()
+				func() {
+					defer func() { _ = conn.Close(); <-saved }()
+					waitUntil(t, "save queued at SQLite", func() bool { return db.SQL().Stats().WaitCount > waiting })
+					go func() { defer close(removed); invalidateSyncRemovedPath(s.path) }()
+					waitUntil(t, "old state to retire", old.removed.Load)
+				}()
+				<-removed
+			case "replacement saved":
+				next := &PlaybackState{Path: s.path, Hash: kaHashB, OpenedAt: time.Now(), LastSeekOff: 64 * mb, IsStopped: true}
+				app.playbackRegistry.Store(s.path, next)
+				savePlaybackStateToDB(next)
+				finishRemovedPlay(s.path, old)
+				row, err := db.LoadPlaybackStateByPath(s.path)
+				if err != nil || row == nil || row.Hash != next.Hash || row.LastSeekOff != next.LastSeekOff {
+					t.Fatalf("replacement save lost: %+v, %v", row, err)
+				}
+				return
+			default:
+				invalidateSyncRemovedPath(s.path)
+			}
+			if row, err := db.LoadPlaybackStateByPath(s.path); err != nil || row != nil {
+				t.Fatalf("retired playback survived removal: %+v, %v", row, err)
+			}
+			restorePlaybackStates(db)
+			if _, restored := app.playbackRegistry.Load(s.path); restored {
+				t.Error("restart restored the removed source")
+			}
+		})
+	}
+}
+
+func TestPlayReplacementIgnoresOldPumpAnchor(t *testing.T) {
+	n, engine, _ := earlyPlexFixture(t)
+	cfg := *gc()
+	cfg.PumpOnOpen = true
+	globalConfig.Store(&cfg)
+	prev := stateDB
+	stateDB = testStore(t, t.TempDir()+"/playback.db")
+	t.Cleanup(func() { stateDB = prev })
+	savePlaybackStateToDB(&PlaybackState{Path: n.vMeta.Path, Hash: kaHashB, LastSeekOff: 64 * mb, IsStopped: true})
+	_ = openColdScan(t, n)
+	waitUntil(t, "replacement pump read", func() bool { return len(engine.readers[0].readCalls()) > 0 })
+	if off := engine.readers[0].readCalls()[0].off; off != 0 {
+		t.Errorf("replacement pump inherited the old hash's offset %d", off)
+	}
+}
+
+func TestPlayOutcomeRetiredOpenCannotReplaceNewSession(t *testing.T) {
+	for _, cold := range []bool{false, true} {
+		t.Run("cold="+strconv.FormatBool(cold), func(t *testing.T) {
+			node, _ := useColdScan(t, cold, 2)
+			withDirCache(t)
+			playEnv(t, false)
+			cfg := *gc()
+			cfg.PumpOnOpen = false
+			globalConfig.Store(&cfg)
+			path := node.vMeta.Path
+			before := playCounts(t)
+			var original *MkvHandle
+			if cold {
+				original = openColdScan(t, node)
+			}
+			var replacement *TTFFSession
+			var owner *PlaybackState
+			now := ttffNow
+			ttffNow = func() time.Time {
+				// A has bound its RAM source but has not published a session.
+				ttffNow = now
+				if cold {
+					// Cold resolution holds its handle lock. Retire the source
+					// directly, without waiting to force-close that handle.
+					raCache.Retire(path)
+				} else {
+					invalidateSyncRemovedPath(path)
+				}
+				meta := *node.vMeta
+				meta.URL = strings.Replace(meta.URL, testHash, kaHashB, 1)
+				player := openColdScan(t, &VirtualMkvNode{vMeta: &meta})
+				replacement = mustSession(t, path)
+				raw, _ := app.playbackRegistry.Load(path)
+				owner = raw.(*PlaybackState)
+				if player.hash != kaHashB || owner.Hash != kaHashB || !owner.confirmWebhook(time.Now(), true, false) {
+					t.Fatal("replacement did not open and confirm")
+				}
+				return now()
+			}
+			if cold {
+				if errno := original.prepareColdRead(t.Context(), 0, 4096); errno != syscall.EIO || original.hash != "" {
+					t.Errorf("retired cold target returned %v, hash %q", errno, original.hash)
+				}
+			} else if fh, _, errno := node.Open(t.Context(), 0); errno != syscall.EIO || fh != nil {
+				t.Errorf("retired Open returned %v, handle present %t", errno, fh != nil)
+				if fh != nil {
+					_ = fh.(*MkvHandle).Release(t.Context())
+				}
+			}
+			if got, _ := sessions.Load(path); got != replacement || replacement == nil || replacement.closed.Load() || !replacement.confirmed.Load() {
+				t.Error("retired Open displaced the confirmed replacement session")
+			}
+			if got, _ := app.playbackRegistry.Load(path); got != owner || owner == nil || owner.superseded() {
+				t.Fatal("retired Open displaced the replacement playback state")
+			}
+			before.check(t, outcomeCounts{})
+			ttffReadFailed(t.Context(), path)
+			owner.stopWebhook(path)
+			before.check(t, outcomeCounts{failedStart: 1, failedReads: 1})
+		})
+	}
+}
+
+func TestPlayOutcomeRetiredOpenCannotPublishPlayback(t *testing.T) {
+	for _, order := range []string{"before replacement state", "after stopped replacement", "after cold replacement", "retired cold open"} {
+		t.Run(order, func(t *testing.T) {
+			node, _ := useColdScan(t, false, 2)
+			withDirCache(t)
+			playEnv(t, false)
+			cfg := *gc()
+			cfg.PumpOnOpen = false
+			globalConfig.Store(&cfg)
+			path := node.vMeta.Path
+			meta := *node.vMeta
+			meta.URL = strings.Replace(meta.URL, testHash, kaHashB, 1)
+			next := &VirtualMkvNode{vMeta: &meta}
+			t.Cleanup(func() { stopTimer(&app.priorityTimers, path); tailFillTargets.Delete(path); forgetPathFiles(path) })
+			var resume func()
+			if order == "retired cold open" {
+				// Open has already checked the source before entering openCold.
+				source := raCache.OpenSource(path, testHash, 2, meta.Size)
+				resume = func() {
+					fh, _, errno := node.openCold(t.Context(), testHash, 2, source)
+					if errno != syscall.EIO || fh != nil {
+						t.Errorf("retired cold open returned %v", errno)
+					}
+					if fh != nil {
+						_ = fh.(*MkvHandle).Release(t.Context())
+					} else {
+						source.Release()
+					}
+				}
+			} else {
+				entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				ctx := &openCallerContext{Context: fuse.NewContext(t.Context(), &fuse.Caller{Pid: 111}),
+					afterRegister: func() { close(entered); <-release }}
+				go func() {
+					defer close(done)
+					fh, _, errno := node.Open(ctx, 0)
+					if errno != syscall.EIO || fh != nil {
+						t.Errorf("retired open returned %v", errno)
+					}
+					if fh != nil {
+						_ = fh.(*MkvHandle).Release(t.Context())
+					}
+				}()
+				resume = sync.OnceFunc(func() { close(release); <-done })
+				defer resume()
+				select {
+				case <-entered:
+				case <-done:
+					t.Fatal("original open did not reach caller attribution")
+				}
+			}
+			invalidateSyncRemovedPath(path)
+			if order == "after cold replacement" {
+				coldRelease = func(hash string) bool { return hash == kaHashB }
+			}
+			ctx := &openCallerContext{Context: fuse.NewContext(t.Context(), &fuse.Caller{Pid: 222}),
+				afterRegister: func() {
+					if order == "before replacement state" {
+						resume()
+					}
+				}}
+			fh, _, errno := next.Open(ctx, 0)
+			if errno != 0 {
+				t.Fatalf("replacement open = %v", errno)
+			}
+			player := fh.(*MkvHandle)
+			defer func() { _ = player.Release(t.Context()) }()
+			raw, _ := app.playbackRegistry.Load(path)
+			owner := raw.(*PlaybackState)
+			owner.stopWebhook(path)
+			resume()
+			var stub *coldStub
+			if player.cold != nil {
+				stub = player.cold.stub
+			}
+			if got, _ := app.playbackRegistry.Load(path); got != owner || owner.Hash != kaHashB || !owner.IsStopped || owner.coldStub != stub {
+				t.Fatal("retired open changed replacement playback state")
+			}
+			if player.cold == nil {
+				s := mustSession(t, path)
+				owner.confirmWebhook(time.Now(), true, false)
+				if !s.confirmed.Load() || s.callerPid.Load() != 222 {
+					t.Fatal("replacement lost confirmation or caller attribution")
+				}
+			}
+		})
+	}
+}
+
+func TestPlayIdleSweepRechecksReopen(t *testing.T) {
+	for _, order := range []string{"during publication", "after publication", "slow open"} {
+		t.Run(order, func(t *testing.T) {
+			node, _ := useColdScan(t, false, 2)
+			_, advance := playEnv(t, false)
+			cfg := *gc()
+			cfg.PumpOnOpen = false
+			globalConfig.Store(&cfg)
+			first := openColdScan(t, node)
+			s := mustSession(t, first.path)
+			advance(ttffIdleClose + time.Second)
+			sweep := ttffNow()
+			if sweep.UnixNano()-s.lastReadAt.Load() <= int64(ttffIdleClose) {
+				t.Fatal("sweep did not select the idle session")
+			}
+			ctx := &openCallerContext{Context: fuse.NewContext(t.Context(), &fuse.Caller{Pid: 123}),
+				afterRegister: func() {
+					switch order {
+					case "during publication":
+						s.closeIdleSession(sweep.UnixNano(), ttffIdleClose)
+					case "slow open":
+						s.closeIdleSession(sweep.Add(ttffIdleClose+time.Second).UnixNano(), ttffIdleClose)
+					}
+				}}
+			fh, _, errno := node.Open(ctx, 0)
+			if errno != 0 {
+				t.Fatalf("idle sweep rejected a valid reopen: %v", errno)
+			}
+			defer func() { _ = fh.(*MkvHandle).Release(t.Context()) }()
+			if order == "after publication" {
+				s.closeIdleSession(sweep.UnixNano(), ttffIdleClose)
+			}
+			if got, _ := sessions.Load(first.path); got != s || s.closed.Load() {
+				t.Fatal("idle sweep detached the refreshed session")
+			}
+			s.closeIdleSession(sweep.Add(ttffIdleClose+time.Second).UnixNano(), ttffIdleClose)
+			if !s.closed.Load() {
+				t.Fatal("genuinely idle session did not close")
+			}
+		})
+	}
+}
+
+func TestPlayConfirmationSaveCannotCreditReplacement(t *testing.T) {
+	playEnv(t, false)
+	path, old := playedEnv(t)
+	raw, _ := app.playbackRegistry.Load(path)
+	ps := raw.(*PlaybackState)
+	ps.Hash = rHash
+	mustSession(t, path).hash = rHash
+	tailFillTargets.Store(path, tailFillTarget{hash: rHash, fileID: old.FileIdx, size: 1 << 30})
+	prev := stateDB
+	db := testStore(t, t.TempDir()+"/playback.db")
+	stateDB = db
+	t.Cleanup(func() { stateDB = prev })
+	conn, err := db.SQL().Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting := db.SQL().Stats().WaitCount
+	req := httptest.NewRequest(http.MethodPost, "/plex/webhook", strings.NewReader(evPayload("media.play")))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { defer close(done); handlePlexWebhook(rec, req) }()
+	var fresh *TTFFSession
+	next := &PlaybackState{Path: path, Hash: kaHashB, OpenedAt: time.Now()}
+	key := warmup.FileKey{Hash: kaHashB, FileIdx: 2}
+	func() {
+		defer func() { _ = conn.Close(); <-done }()
+		waitUntil(t, "confirmed webhook saving", func() bool {
+			return ps.GetStatus() && db.SQL().Stats().WaitCount > waiting
+		})
+		app.playbackRegistry.Store(path, next)
+		tailFillTargets.Store(path, tailFillTarget{hash: next.Hash, fileID: key.FileIdx, size: 1 << 30})
+		ttffRegister(path, 1<<30, next.Hash, key.FileIdx, false, false)
+		fresh = mustSession(t, path)
+		fresh.unconfirmedSwarm.Store(4096)
+		fresh.unconfirmedFill.Store(8192)
+		fresh.refusedReads.Store(1)
+	}()
+	if rec.Code != http.StatusOK || fresh.confirmed.Load() || fresh.budgetFloor.Load() != 0 || fresh.fillFloor.Load() != 0 || fresh.confirmedAfterRefusal.Load() {
+		t.Errorf("delayed confirmation reset replacement budget: status %d, floor %d, fill %d", rec.Code, fresh.budgetFloor.Load(), fresh.fillFloor.Load())
+	}
+	if fileStates.EverPlayed(key) {
+		t.Error("delayed confirmation marked the replacement played")
+	}
+}
+
+func TestPlayRemovalWhileFirstOpenPublishes(t *testing.T) {
+	node, _ := useColdScan(t, false, 2)
+	withDirCache(t)
+	playEnv(t, false)
+	cfg := *gc()
+	cfg.PumpOnOpen = false
+	globalConfig.Store(&cfg)
+	path := node.vMeta.Path
+	t.Cleanup(func() { stopTimer(&app.priorityTimers, path); tailFillTargets.Delete(path); forgetPathFiles(path) })
+	gate, done := make(chan struct{}), make(chan struct{})
+	ctx := &openCallerContext{Context: fuse.NewContext(t.Context(), &fuse.Caller{Pid: 123}),
+		afterRegister: func() {
+			// Hold removal in early-start cancellation, before retiring RAM.
+			e := &app.earlyPlex
+			start := time.Now()
+			e.mu.Lock()
+			e.pending = map[string]*earlyPlexStart{path: {done: gate, received: start}}
+			e.mu.Unlock()
+			go func() { defer close(done); invalidateSyncRemovedPath(path) }()
+			waitUntil(t, "invalidation cancelling handoffs", func() bool {
+				e.mu.Lock()
+				defer e.mu.Unlock()
+				if e.barrier.Before(start) {
+					return false
+				}
+				delete(e.pending, path)
+				return true
+			})
+		}}
+	fh, _, errno := node.Open(ctx, 0)
+	close(gate)
+	<-done
+	if errno != 0 {
+		t.Fatalf("first open = %v", errno)
+	}
+	h := fh.(*MkvHandle)
+	defer func() { _ = h.Release(t.Context()) }()
+	if !h.ram.Stale() {
+		t.Fatal("removal did not retire the handle")
+	}
+	if _, ok := app.playbackRegistry.Load(path); ok {
+		t.Error("removed first open left a playback owner")
+	}
+	if _, ok := sessions.Load(path); ok {
+		t.Error("removed first open left an active session")
 	}
 }

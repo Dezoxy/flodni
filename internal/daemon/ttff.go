@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"flodni/internal/gostorm/native"
+	"flodni/internal/readahead"
 	"flodni/internal/warmup"
 	"fmt"
 	"os"
@@ -235,8 +236,10 @@ type TTFFSession struct {
 	refusedReads          atomic.Int64
 	confirmedAfterRefusal atomic.Bool
 
-	closeOnce sync.Once
-	closed    atomic.Bool
+	opening      atomic.Int32 // registered Opens not yet visible in activeHandles
+	closeOnce    sync.Once
+	closed       atomic.Bool
+	finishedPlay *playAcc // set at detach under plays.mu, consumed by closeOnce
 
 	// blockedNS is the sum of the durations of the session's served reads from open up to and
 	// including the first deep read (reads after it add nothing); deepConfirmed is the
@@ -465,8 +468,22 @@ func (s *TTFFSession) reportSwarmVerdict() bool {
 // aggregates it into the global histograms and logs one [TTFF] line (real
 // playbacks only). Idempotent via closeOnce. Removes itself from the registry.
 func (s *TTFFSession) closeSession() {
+	s.closeSessionIf(false)
+}
+
+func (s *TTFFSession) closeSessionIf(probe bool) {
+	plays.mu.Lock()
+	detached := s.detachSessionLocked(probe)
+	plays.mu.Unlock()
+	if detached {
+		s.reportClose()
+	}
+}
+
+func (s *TTFFSession) reportClose() {
 	s.closeOnce.Do(func() {
-		finished := s.closePlaySession()
+		finished := s.finishedPlay
+		s.finishedPlay = nil
 		s.expirePlayer(time.Now())
 		s.resolveReaderBudget()
 		dead := s.reportSwarmVerdict()
@@ -556,7 +573,7 @@ type ttffAgg struct {
 
 var ttffStats ttffAgg
 
-// ttffNow is the clock of recordRead; tests replace it.
+// ttffNow is the session clock; tests replace it.
 var ttffNow = time.Now
 
 // seekStallWindow caps how long after a jump a stall still counts as a seek stall, so
@@ -578,33 +595,27 @@ func countSessionClosed(outcome string) {
 	}
 }
 
-// ttffRegister opens (or reopens) the session for a path. Reopening refreshes
+// ttffRegisterOpening opens or reopens the session for a path. Reopening refreshes
 // lastReadAt and the warmup flags, but openedAt is refreshed only while the
 // session has not served data yet (probe-then-player): refreshing it after the
 // first read would produce a negative or distorted openToHeader (observed
 // header=-75ms: a second Open mid-session refreshed openedAt past firstDataAt).
 // Non-torrent files (hash=="") are skipped.
-func ttffRegister(path string, size int64, hash string, fileIndex int, headReady, tailReady bool) {
+// A regular Open must keep the session alive until storeOpenHandle.
+func ttffRegisterOpening(path string, size int64, hash string, fileIndex int, headReady, tailReady bool, source *readahead.Source) *TTFFSession {
 	if hash == "" {
-		return
+		return nil
 	}
-	nowN := time.Now().UnixNano()
 	ns := &TTFFSession{path: path, size: size, hash: hash, fileIndex: fileIndex, id: sessionSeq.Add(1)}
-	confirmed := playbackConfirmed(path)
-	ns.confirmed.Store(confirmed)
+	ns.opening.Store(1)
 	ns.warmupHeadReady.Store(headReady)
 	ns.warmupTailReady.Store(tailReady)
+	nowN := ttffNow().UnixNano()
 	ns.openedAt.Store(nowN)
 	ns.lastReadAt.Store(nowN)
 	ns.lastOff.Store(-1)
-	// A fresh open is not a continuation of whatever closed before it.
-	lastClosed.Delete(path)
-	if actual, loaded := sessions.LoadOrStore(path, ns); loaded {
-		s := actual.(*TTFFSession)
-		if s.closed.Load() {
-			sessions.Store(path, ns) // resurrect after close
-			return
-		}
+	s := publishSession(ns, source)
+	if s != nil && s != ns {
 		s.setPlayer(time.Now(), nil, "")
 		s.readRangeMu.Lock()
 		if s.firstDataAt.Load() == 0 {
@@ -615,10 +626,93 @@ func ttffRegister(path string, size int64, hash string, fileIndex int, headReady
 		s.lastReadAt.Store(nowN)
 		s.warmupHeadReady.Store(headReady)
 		s.warmupTailReady.Store(tailReady)
-		if confirmed {
-			s.confirmed.Store(true)
+	}
+	return s
+}
+
+func (s *TTFFSession) handlePublished() {
+	if s != nil {
+		s.opening.Add(-1)
+	}
+}
+
+// Lock in webhook order, only at Open and idle resume. If the owner
+// changed while acquiring the locks, retry with its new identity.
+// The caller unlocks plays.mu first, then the returned state if present.
+func lockPlayPublication(path string) *PlaybackState {
+	for {
+		v, _ := app.playbackRegistry.Load(path)
+		ps, _ := v.(*PlaybackState)
+		if ps != nil {
+			ps.mu.Lock()
+		}
+		plays.mu.Lock()
+		if current, _ := app.playbackRegistry.Load(path); current == v {
+			return ps
+		}
+		plays.mu.Unlock()
+		if ps != nil {
+			ps.mu.Unlock()
 		}
 	}
+}
+
+// A webhook either sees the published session or leaves the healthy flag for us.
+func publishSession(ns *TTFFSession, source *readahead.Source) *TTFFSession {
+	ps := lockPlayPublication(ns.path)
+	// A replacement may open before the old removal finishes. Separate
+	// both the active session and any idle play before publishing it.
+	// Report only after releasing the play and playback locks.
+	var old *TTFFSession
+	var finished *playAcc
+	defer func() {
+		if old != nil {
+			old.reportClose()
+		}
+		if finished != nil {
+			finished.emit()
+		}
+	}()
+	if ps != nil {
+		defer ps.mu.Unlock()
+	}
+	defer plays.mu.Unlock()
+	if ns.opening.Load() != 0 {
+		// Bind can precede a replacement. Recheck under the publication
+		// lock before this Open can displace the new owner.
+		if source.Stale() {
+			return nil
+		}
+		if ps != nil && ps.Hash != "" && ps.Hash != ns.hash {
+			ps.removed.Store(true)
+			app.playbackRegistry.CompareAndDelete(ns.path, ps)
+			ps = nil
+		}
+		if v, ok := sessions.Load(ns.path); ok && v.(*TTFFSession).hash != ns.hash {
+			old = v.(*TTFFSession)
+			old.detachSessionLocked(false)
+		}
+		if a := plays.m[ns.path]; a != nil && a.hash != ns.hash {
+			finished = takePlayLocked(ns.path)
+		}
+		lastClosed.Delete(ns.path)
+	} else if ps != nil && ps.Hash != "" && ps.Hash != ns.hash {
+		return nil // the paused handle belongs to a replaced file
+	}
+	if v, ok := sessions.Load(ns.path); ok {
+		s := v.(*TTFFSession)
+		if s.hash != ns.hash {
+			return nil // a new Open won the race with a resume
+		}
+		s.opening.Add(ns.opening.Load())
+		if ps != nil && ps.IsHealthy {
+			s.confirmed.Store(true)
+		}
+		return s
+	}
+	ns.confirmed.Store(ps != nil && ps.IsHealthy)
+	sessions.Store(ns.path, ns)
+	return ns
 }
 
 // stageRead records one inner read and stages its bytes until the final
@@ -748,35 +842,23 @@ func sessionForRead(path string) *TTFFSession {
 		return nil
 	}
 	ci := v.(closedInfo)
-	nowN := time.Now().UnixNano()
 	ns := &TTFFSession{path: path, size: ci.size, hash: ci.hash, fileIndex: ci.fileIndex,
 		id: sessionSeq.Add(1), resumedFrom: ci.id, afterPlayEnd: ci.playEnded}
-	ns.confirmed.Store(playbackConfirmed(path))
 	ns.warmupHeadReady.Store(ci.headReady)
 	ns.warmupTailReady.Store(ci.tailReady)
+	nowN := ttffNow().UnixNano()
 	ns.openedAt.Store(nowN)
 	ns.lastReadAt.Store(nowN)
 	ns.lastOff.Store(-1)
-	sessions.Store(path, ns)
-	return ns
+	return publishSession(ns, nil)
 }
 
-// ttffReleaseClose closes the session immediately on Release when nothing was
-// ever read (scan probe). Guarded by the open-handle tracker: a probe handle
-// releasing while a player has the same path open (even with 0 bytes read —
-// cold-start Wake window) must not kill the player's session; those sessions
-// are reaped by ttffCleanupLoop instead. Note: at this point the releasing
-// handle is still counted by the tracker (Dec runs later in Release), so only
-// slot-less probes close immediately — exactly the intended behavior.
+// A slotless probe can close immediately. Check its siblings under the
+// same lock as session publication, before discarding the resume record.
 func ttffReleaseClose(path string) {
-	if globalOpenTracker.IsPathOpen(path) {
-		return
-	}
 	if val, ok := sessions.Load(path); ok {
 		if s := val.(*TTFFSession); s.bytesRead.Load() == 0 {
-			s.closeSession()
-			// Nobody has the path open: nothing is left to resume.
-			lastClosed.Delete(s.path)
+			s.closeSessionIf(true)
 		}
 	}
 }
@@ -849,13 +931,28 @@ func ttffCleanupLoop() {
 		sessions.Range(func(key, val interface{}) bool {
 			s := val.(*TTFFSession)
 			s.expirePlayer(now)
-			idle := nowN - s.lastReadAt.Load()
-			if idle > int64(idleClose) ||
-				(idle > int64(30*time.Second) && nowN-s.openedAt.Load() > int64(ttffMaxLife)) {
-				s.closeSession()
+			if s.idleAt(nowN, idleClose) {
+				s.closeIdleSession(nowN, idleClose)
 			}
 			return true
 		})
+	}
+}
+
+func (s *TTFFSession) idleAt(nowN int64, idleClose time.Duration) bool {
+	idle := nowN - s.lastReadAt.Load()
+	return idle > int64(idleClose) ||
+		(idle > int64(30*time.Second) && nowN-s.openedAt.Load() > int64(ttffMaxLife))
+}
+
+// An Open can refresh the session after the sweep selected it. Let
+// publication finish even when the Open itself outlasts the idle window.
+func (s *TTFFSession) closeIdleSession(nowN int64, idleClose time.Duration) {
+	plays.mu.Lock()
+	detached := s.opening.Load() == 0 && s.idleAt(nowN, idleClose) && s.detachSessionLocked(false)
+	plays.mu.Unlock()
+	if detached {
+		s.reportClose()
 	}
 }
 

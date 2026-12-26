@@ -167,15 +167,20 @@ func (h *MkvHandle) prepareColdRead(ctx context.Context, off int64, size int) sy
 	if !rememberOpenTarget(h.ram, h.path, target.Hash, target.FileIndex, h.size, true) {
 		return syscall.EIO
 	}
-	h.hash, h.fileID = target.Hash, target.FileIndex
-	h.resolvedAt = time.Now()
-	h.holdFile(h.hash, h.fileID)
+	h.holdFile(target.Hash, target.FileIndex)
 	headReady, tailReady := false, false
 	if warmup.DiskWarmup != nil {
-		headReady = warmup.DiskWarmup.HeadReady(h.hash, h.fileID)
-		tailReady = warmup.DiskWarmup.TailReady(h.hash, h.fileID)
+		headReady = warmup.DiskWarmup.HeadReady(target.Hash, target.FileIndex)
+		tailReady = warmup.DiskWarmup.TailReady(target.Hash, target.FileIndex)
 	}
-	ttffRegister(h.path, h.size, h.hash, h.fileID, headReady, tailReady)
+	session := ttffRegisterOpening(h.path, h.size, target.Hash, target.FileIndex, headReady, tailReady, h.ram)
+	if session == nil {
+		h.dropFile()
+		return syscall.EIO
+	}
+	session.handlePublished() // cold handles are live before their first read
+	h.hash, h.fileID = target.Hash, target.FileIndex
+	h.resolvedAt = time.Now()
 	noteReaderCaller(h.path, s.pid, s.uid)
 	markColdOpen(h.path, warmup.FileKey{Hash: h.hash, FileIdx: h.fileID}, headReady)
 	raCache.SwitchContext(h.path)

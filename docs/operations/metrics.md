@@ -290,10 +290,15 @@ to be stable; buckets and help text are not.
 ## Confirmed play outcomes
 
 [IMPLEMENTED] Count each chain of confirmed sessions on a path once. It
-ends at a stop webhook, shutdown, or when both the session has closed and
-the last handle has been released. Pauses can span sessions. The stop
-takes a snapshot of the open session. This includes evidence from before
-its initial confirmation and excludes results reported after the snapshot.
+ends at a stop webhook, shutdown, successful library removal, or when both
+the session has closed and the last handle has been released. Removal also
+ends a paused play whose handles have been retired. A webhook already
+matched to the removed file cannot close its replacement's play. A new
+webhook naming only a reused path cannot distinguish the two files.
+
+Pauses can span sessions. A stop takes a snapshot of the open session.
+It includes evidence from before initial confirmation and excludes results
+reported after the snapshot.
 A fresh playback confirmation after a stop on the same open session starts
 a new interval at reconfirmation. Requests started earlier cannot add
 bytes, failures or a swarm sample to this interval, even if they finish
@@ -318,8 +323,11 @@ estimate progress from bytes served and cannot establish what was watched.
 
 A failed read is an exhausted demand fetch, an unfillable short read or a
 live range deadline with zero bytes. A refill and its parent count once
-here. The session's `failed_reads` retains its raw observations and can
-include both. A short or failed engine fetch during a checked repair also
+here. A timeout counts in FUSE completion order. If a checked worker
+reports it after a successful retry, that retry still counts as recovery.
+Only evidence available at the snapshot counts. The session's
+`failed_reads` retains its raw observations and can include both a refill
+and its parent. A short or failed engine fetch during a checked repair also
 counts here, without adding a session failure or changing the swarm
 verdict. A missing local proof alone does not count. Caller cancellations,
 budget and wake refusals, and time spent waiting for a slot do not count.

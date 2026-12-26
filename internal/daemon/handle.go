@@ -220,6 +220,7 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 	var unresolvedProjection bool
 	defer func() {
 		if context.Cause(readCtx) == errFuseReadTimeout {
+			delivery.playResultOrder() // a checked worker may report the timeout later
 			fuseReadTimeouts.Add(1)
 			if budget == fuseScanReadBudget {
 				until := time.Now().Add(fuseScanRetryGuard)
@@ -1310,6 +1311,9 @@ func (h *MkvHandle) releaseResources() syscall.Errno {
 	// without slot, replaced pump) would otherwise leak this entry, and both the live
 	// handle checks (anyLiveHandleFor*) and cleanup's activePaths trust the map.
 	app.activeHandles.Delete(h)
+	// Recheck after dropping the pump reference, even if a cold handle
+	// releases before resolution and has no reference to drop.
+	defer h.finishIdlePlay()
 	h.mu.Lock()
 	repair := h.pumpState.repairFor(h)
 	h.mu.Unlock()
@@ -1329,10 +1333,6 @@ func (h *MkvHandle) releaseResources() syscall.Errno {
 		h.uncountOpen()
 		return 0
 	}
-
-	// An idle session can already have folded its play. Recheck after
-	// dropping this handle's count, including on the early returns below.
-	defer h.finishIdlePlay()
 
 	// A handle that counted itself open when it took a pump reference and has lost the pump
 	// since (a creator whose pump ended, an attached handle whose pump is gone) gives the

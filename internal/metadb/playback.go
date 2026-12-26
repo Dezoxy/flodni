@@ -89,6 +89,13 @@ func (d *DB) DeletePlaybackState(path string) error {
 	return err
 }
 
+// DeletePlaybackStateForHash retires only the removed source. A new
+// file may already have saved its own playback at the same path.
+func (d *DB) DeletePlaybackStateForHash(path, hash string) error {
+	_, err := d.db.Exec("DELETE FROM playback_states WHERE path = ? AND hash = ?", path, hash)
+	return err
+}
+
 // LoadPlaybackStateByPath returns a single playback state row regardless of age.
 // The boot-time restore (restorePlaybackStates) keeps only IsHealthy rows, so a
 // cleanly-stopped session's resume position is still available here for pump

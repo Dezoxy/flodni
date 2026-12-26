@@ -209,8 +209,23 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		app.playbackWebhookRules[matchRule].Add(1)
 		if exactMatch != "" && exactState != nil {
 			started := app.earlyPlex.confirmMatched(exactMatch, exactState, received, payload.Event == "media.play")
+			if exactState.superseded() {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			// A save can outlive the matched source. Capture the session
+			// before SQLite and never reset a replacement's budget by path.
+			raw, _ := sessions.Load(exactMatch)
+			confirmed, _ := raw.(*TTFFSession)
 			savePlaybackStateToDB(exactState)
-			noteConfirmedLate(exactMatch)
+			if current, _ := app.playbackRegistry.Load(exactMatch); current != exactState {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if confirmed != nil && !confirmed.closed.Load() && confirmed.confirmed.Load() &&
+				(exactState.Hash == "" || confirmed.hash == exactState.Hash) {
+				confirmed.noteConfirmedLate()
+			}
 			var player string
 			if len(files) == 1 && (matchRule == ruleBasename || matchRule == rulePathMap) {
 				player = string(payload.Player)
@@ -230,6 +245,10 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 					season: payload.Metadata.ParentIndex, episode: payload.Metadata.Index,
 					linked: snap,
 				}, playedCandidates())
+				if exactState.superseded() || (ok && chosen.path == exactMatch && exactState.Hash != "" && chosen.key.Hash != exactState.Hash) {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
 				countConfirmedPlay(chosen.path, chosen.key, ok)
 				if ok && warmNext != nil {
 					go warmNext.onConfirmedPlay(chosen.key)
@@ -360,14 +379,29 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 			logger.Info(fmt.Sprintf("[PLEX] STOP ignored for %s: fuzzy or ambiguous match with handle still open", filepath.Base(stopMatch)), "file", filepath.Base(stopMatch))
 		} else if stopMatch != "" && stopState != nil {
 			stoppedAt := stopState.stopWebhook(stopMatch)
-			if v, ok := sessions.Load(stopMatch); ok {
-				v.(*TTFFSession).setPlayer(stoppedAt, nil, "")
+			session, active := sessions.Load(stopMatch)
+			if stopState.superseded() {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if active {
+				session.(*TTFFSession).setPlayer(stoppedAt, nil, "")
 			}
 			savePlaybackStateToDB(stopState)
 			invalidateConfirmed() // the keep-alive releases the torrent at once
 			logger.Info(fmt.Sprintf("[PLEX] STOP applied for: %s (Event: %s)", filepath.Base(stopMatch), payload.Event), "file", filepath.Base(stopMatch), "event", payload.Event)
 
-			if val, ok := app.activePumps.Load(stopMatch); ok {
+			// A replay or replacement can publish a different pump while
+			// this stop persists or logs. Check after capturing the pump.
+			val, pumping := app.activePumps.Load(stopMatch)
+			stopState.mu.RLock()
+			stillStopped := stopState.IsStopped && stopState.ConfirmedAt.Equal(stoppedAt)
+			stopState.mu.RUnlock()
+			if !stillStopped || stopState.superseded() {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if pumping {
 				ps := val.(*NativePumpState)
 				if ps.cancel != nil {
 					ps.cancel()
