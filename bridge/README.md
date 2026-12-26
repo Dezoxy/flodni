@@ -83,8 +83,12 @@ application imports, mounted reads and recovery checks.
 
 ## Releases and licence
 
-This tree builds [Bridge 2026.12.5](VERSION), which removes the standalone
-[Bridge page](../docs/bridge/status.md). Torrent readiness first shipped in
+This tree builds [Bridge 2026.12.6](VERSION). Before upgrading, review
+[torrent journal recovery](../docs/bridge/operations.md#torrent-journal-recovery).
+An invalid or oversized journal can prevent Bridge from starting.
+Bridge 2026.12.5 removed the standalone [Bridge page](../docs/bridge/status.md).
+
+Torrent readiness first shipped in
 [Bridge 2026.12.4](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.4)
 and
 [Core 2026.12.32](https://github.com/Dezoxy/flodni/releases/tag/core-v2026.12.32).

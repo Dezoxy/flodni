@@ -6,9 +6,28 @@ The bridge reports its own [build version](../../bridge/VERSION) with
 `--version`. The versions advertised by its qBittorrent and SABnzbd endpoints
 describe protocol compatibility and stay independent of that build.
 
-**Source change.** The current Bridge tree retires the standalone HTML
-page. Check [migration requirements](status.md) before upgrading. The
-readiness pairing below predates that change.
+**Bridge 2026.12.6 source candidate.** Bridge checks `torrents.json`
+before recovery and stops on invalid state or files over 16 MiB. Keep
+the original intact. Follow
+[torrent journal recovery](operations.md#torrent-journal-recovery)
+to repair a copy offline or restore a matching backup.
+
+- [Sonarr matching](matching.md#sonarr-episode-matching) rejects conflicting
+  grab evidence and counts repeated episode IDs once. Keep clocks in sync.
+- [Magnet admission](admission.md) treats base32 and hex forms of a BTIH
+  as one identity. Hybrid magnets must list the v1 BTIH first.
+- [Mounted observations](readiness.md#mounted-torrent-observations) can
+  recheck a transient result once after at least 60 seconds without
+  delaying staging.
+- The private Dashboard API adds optional counters for
+  [mounted checks](dashboard.md#mounted-activity),
+  [Usenet timing and failure causes](dashboard.md#usenet-activity) and
+  [removals before staging](history.md#removed-before-staging). These reset
+  on restart and leave daily history unchanged.
+
+Bridge 2026.12.5 retired the standalone HTML page. Check
+[migration requirements](status.md) if upgrading from an earlier version.
+The readiness pairing below predates that change.
 
 The torrent readiness pairing is
 [`bridge-v2026.12.4`](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.4)
