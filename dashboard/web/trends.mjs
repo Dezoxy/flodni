@@ -17,9 +17,9 @@ export const groups = {
 };
 
 const notes = {
-  Jobs: 'New jobs include retries. Final client checks run after removal and may be off. Unavailable checks include queue overflow.',
-  Stages: 'These events can overlap. Staging makes files available for import. Only a client check can confirm an import.',
-  Rows: 'Matching client history rows can include several episodes from a single job. Checks may be off.',
+  Jobs: 'New jobs include retries. Final checks run after removal. Confirmed imports require every target.',
+  Stages: 'Staging prepares links. Only client history can confirm an import. One job can have several events.',
+  Rows: 'A single job can produce several episode rows. These counts cannot establish how many jobs imported.',
 };
 const sources = {
   'sonarr-torrent': 'Sonarr · Torrent', 'sonarr-usenet': 'Sonarr · Usenet',
@@ -267,7 +267,8 @@ async function render(container, { signal }) {
   const table = el('div');
   const note = el('p', 'tr-note muted');
   const detail = el('details', 'panel tr-breakdown');
-  detail.append(el('summary', '', 'Breakdown'), note, table);
+  plot.node.append(note);
+  detail.append(el('summary', '', 'Breakdown'), table);
   function showBreakdown() {
     if (detail.open) breakdown(table, data, span, group, source, metric);
   }
@@ -288,7 +289,7 @@ async function render(container, { signal }) {
       button.querySelector('svg')?.remove();
       button.append(bar(count, totals.all, true));
     }
-    note.textContent = notes[group] + ' A dash means no observations. Gaps can follow restarts.';
+    note.textContent = notes[group] + ' A dash means no observations. Restarts or disabled checks can leave gaps.';
     showBreakdown();
   }
   container.classList.add('tr-view');

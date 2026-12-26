@@ -235,6 +235,16 @@ function journalSnapshot() {
   }));
   groups.push({ app: 'radarr', protocol: 'torrent', stage: 'on_hold', reason: 'readiness', outcome: 'unknown', count: 32 });
   return { ...bridge, total_jobs: 231, truncated: true, jobs: [...jobs, hold, ...Array(194).fill(jobs[1])],
+    usenet_activity: { slots_active: 1, slots_peak: 2, slots_limit: 2, wait_ms: 50, wait_count: 2,
+      probe_ms: 750, probe_count: 2, retries: 1, refusals: 1, admission_unavailable: 0, invalid_upload: 0,
+      upload_busy: 0, slots_busy: 1, admission_rejected: 0, article_missing: 0, core_busy: 0, core_timeout: 0,
+      core_failure: 0, core_malformed: 0, core_storage: 0, provider_timeout: 1, provider_other: 0,
+      staging_failure: 1, bridge_storage: 1, journal_failure: 0, worker_failure: 0, transport_failure: 0 },
+    removals: { torrent_before_staging: 3, usenet_before_staging: 0 },
+    mounted_activity: { pending: 2, delayed: 1, limit: 8, delay_seconds: 60, refused: 0, followup_skipped: 0,
+      first_attempts: 5, first_sampled: 2, first_busy: 1, first_timeout: 1, first_unavailable: 0, first_mismatch: 0,
+      followup_attempts: 1, followup_sampled: 0, followup_busy: 0, followup_timeout: 0,
+      followup_unavailable: 0, followup_mismatch: 0 },
     status: { sampled_at: 1798859045, usenet: 'enabled', history_checks: true, groups, private: marker } };
 }
 
@@ -355,6 +365,12 @@ function source(name, token, lab) {
     res.writeHead(failed ? 503 : 200, { 'Content-Type': 'application/json', 'Set-Cookie': marker });
     let data = responses[route];
     if (route === 'bridge' && lab.journal) data = journalSnapshot();
+    if (route === 'bridge' && lab.invalidBridgeVersion) data = { ...journalSnapshot(), version: 'unsupported' };
+    if (route === 'bridge' && lab.emptyProbes) {
+      data = { ...data, history: undefined, usenet_activity: { ...data.usenet_activity,
+        wait_ms: 0, wait_count: 0, probe_ms: 0, probe_count: 0,
+        provider_timeout: 0, retries: Number.MAX_SAFE_INTEGER } };
+    }
     if (route === 'core' && lab.telemetry) data = telemetryCore(lab.telemetry);
     if (route === 'core' && lab.concurrent) data = concurrentCore(lab.concurrent);
     if (route === 'core' && lab.viewers) data = lab.viewers.count ? readerGroup(lab.viewers) : viewerCore(lab.viewers);
@@ -410,7 +426,10 @@ async function withDashboard(binary, run, { admin = false } = {}) {
         const expected = [...extra, ...api.map(s => '/api/' + s)];
         assert.deepEqual(this.traffic.map(r => r.path).sort(), expected.sort(), 'unexpected viewer traffic');
         assert.deepEqual(this.sources.slice().sort(), api.filter(s => s !== 'version').sort(), 'unexpected source traffic');
-        assert.ok(this.traffic.every(r => r.status === (this.failCore && r.path === '/api/core' ? 502 : 200)));
+        for (const { path, status } of this.traffic) {
+          const failed = (this.failCore && path === '/api/core') || (this.invalidBridgeVersion && path === '/api/bridge');
+          assert.equal(status, failed ? 502 : 200);
+        }
         this.traffic.length = this.sources.length = 0;
       },
     };

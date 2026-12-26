@@ -50,8 +50,30 @@ filters. Filtering sends no requests.
   reports a job count.
 
 This view has no background polling, persistent search history or job
-actions. It shows current jobs only. It cannot establish historical
-import rates or count individual episode imports.
+actions. It cannot establish historical import rates or count individual
+episode imports.
+
+## Since Bridge started
+
+Optional process counts reset when Bridge restarts. A missing group or
+protocol means the snapshot has no evidence for it.
+
+**Removed before staging** counts explicit, saved removals of eligible
+in-progress jobs by protocol. It excludes removals after staging. A hold,
+failure, old age or disappearance alone cannot establish a removal.
+This counter cannot tell you who requested removal or why.
+
+**Mounted checks sampled** compares successful checks with completed
+checks in each pass. A pack contributes at most one result per pass.
+**No results** means there is no denominator. Expand **Mounted checks
+and capacity** for passes started, results and pressure on the eight
+observation slots. At most four can wait for a follow-up.
+
+In mounted observation mode only, a busy, timed out or unavailable check
+can get one follow-up at least 60 seconds later. Removed or replaced jobs
+can leave a pass without a result. The follow-up group covers a subset
+of initial checks. It cannot establish readiness for all staged jobs,
+confirm an import or show how many jobs were abandoned.
 
 Run `node --test dashboard/web-test/imports.test.mjs` from the repository
 root for the [filter tests](../../dashboard/web-test/imports.test.mjs).

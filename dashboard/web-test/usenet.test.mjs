@@ -238,3 +238,26 @@ test('the initial announcement uses the latest Core panel when Bridge finishes',
     c.abort();
   }
 });
+
+test('Bridge probe activity is independent of the daily store, with bounded counts and no invented means', async () => {
+  const activity = { slots_active: 1, slots_peak: 2, slots_limit: 2, wait_ms: 0, wait_count: 0,
+    probe_ms: 0, probe_count: 0, retries: 0, refusals: 1, admission_unavailable: 0, invalid_upload: 0,
+    upload_busy: 1, slots_busy: 0, admission_rejected: 0, article_missing: 0, core_busy: 0, core_timeout: 0,
+    core_failure: 0, core_malformed: 0, core_storage: 0, provider_timeout: 0, provider_other: 0, staging_failure: 1,
+    bridge_storage: 1, journal_failure: 0, worker_failure: 0, transport_failure: 0 };
+  const read = async patch => (await loadUsenet(new AbortController().signal,
+    async path => Response.json(path === '/api/core' ? { usenet } :
+      { version: '2026.12.1', history, usenet_activity: activity, ...patch }))).bridge;
+  const result = await read({ history: undefined });
+  assert.match(result.history.error, /omitted/i);
+  assert.deepEqual(result.activity, activity);
+  const completed = { ...activity, wait_count: 2, wait_ms: 5, probe_count: 2, probe_ms: 500, core_busy: 2 };
+  assert.deepEqual(await read({ usenet_activity: completed }), { history: historySnapshot({ history }), activity: completed });
+  for (const bad of [{ private: 'private' }, { probe_ms: 1 }, { wait_ms: 1 }, { wait_count: 1 }, { probe_count: 1 },
+    { slots_active: 3 }, { slots_peak: 3 }, { slots_limit: 3 }, { retries: 2 ** 53 }, { slots_busy: 1 },
+    { provider_other: 1 }, { bridge_storage: 2 }, { probe_count: null }, { slots_busy: -1 }]) {
+    assert.deepEqual(await read({ usenet_activity: { ...activity, ...bad } }), historySnapshot({ history }));
+  }
+  assert.deepEqual(await read({ usenet_activity: undefined }), historySnapshot({ history }));
+  assert.deepEqual(await read({ version: 'unsupported' }), historySnapshot({ history }));
+});

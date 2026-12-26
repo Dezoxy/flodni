@@ -87,7 +87,9 @@ the same after the refreshed content appears.
   disk space. The diagnostics show head and tail counts. Without a
   filesystem sample they report volume use as unobserved.
 - `#usenet` combines Core catalog counts and connection limits with Bridge
-  rejection totals for today and seven UTC days.
+  rejection totals for today and seven UTC days. It checks slot use,
+  probe timings and provider errors at desktop and mobile widths, plus
+  the absence of means before any completed probe without daily history.
 - `#trends` opens the breakdown and compares one, seven and thirty UTC days.
   It selects a source and a row counter and checks that missing
   observations show a dash.
@@ -99,7 +101,10 @@ the same after the refreshed content appears.
 - `#imports` orders Bridge jobs by priority and hides an unsafe title.
   The suite combines quick filters with local search and resets both.
   It checks complete journal totals alongside a capped title list and
-  identifies a torrent waiting for readiness confirmation.
+  identifies a torrent waiting for readiness confirmation. It checks
+  pre-staging removals and initial and delayed observations down to
+  320 pixels. An unsupported Bridge version returns HTTP 502 without
+  retaining previous figures.
 - `#service-health` checks all three versions and opens the recent checks.
   A pending check becomes a Core failure while Bridge stays online.
   A manual refresh recovers after the fault clears.

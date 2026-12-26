@@ -117,6 +117,32 @@ function journalStatus(status, remaining) {
   if (!remaining) return { sampled_at, usenet, history_checks, groups };
 }
 
+const passResults = {
+  sampled: 'Sampled', busy: 'Busy', timeout: 'Timed out', unavailable: 'Unavailable', mismatch: 'Mismatch',
+};
+
+function processCounts(value, fields) {
+  if (!value || !fields.length || Object.keys(value).length !== fields.length ||
+      fields.some(key => !Number.isSafeInteger(value[key]) || value[key] < 0)) return;
+  return Object.fromEntries(fields.map(key => [key, value[key]]));
+}
+
+function completed(c, phase) {
+  return Object.keys(passResults).reduce((n, key) => n + c[phase + '_' + key], 0);
+}
+
+function mountedActivity(value) {
+  const keys = ['pending', 'delayed', 'limit', 'delay_seconds', 'refused', 'followup_skipped'];
+  for (const phase of ['first', 'followup']) {
+    for (const field of ['attempts', ...Object.keys(passResults)]) keys.push(phase + '_' + field);
+  }
+  const c = processCounts(value, keys);
+  if (!c || c.limit !== 8 || c.delay_seconds !== 60 || c.pending > c.limit || c.delayed > Math.min(4, c.pending) ||
+      completed(c, 'first') > c.first_attempts || completed(c, 'followup') > c.followup_attempts ||
+      c.followup_attempts + c.followup_skipped + c.delayed > c.first_busy + c.first_timeout + c.first_unavailable) return;
+  return c;
+}
+
 function validSnapshot(data) {
   return typeof data?.version === 'string' && /^\d{4}\.([1-9]|1[0-2])\.\d{1,10}$/.test(data.version) &&
     Number.isSafeInteger(data.total_jobs) && Array.isArray(data.jobs) &&
@@ -145,6 +171,11 @@ export async function loadImports(signal, request = fetch) {
     const result = { version, total_jobs, truncated, jobs };
     const status = journalStatus(data.status, total_jobs);
     if (status) result.status = status;
+    const removals = processCounts(data.removals, ['torrent_before_staging', 'usenet_before_staging']
+      .filter(key => Object.hasOwn(data.removals ?? {}, key)));
+    if (removals) result.removals = removals;
+    const mounted = mountedActivity(data.mounted_activity);
+    if (mounted) result.mounted_activity = mounted;
     return result;
   } catch (error) {
     if (signal.aborted) return;
@@ -215,6 +246,71 @@ function element(tag, className = '', text = '') {
   node.className = className;
   node.textContent = text;
   return node;
+}
+
+function evidenceGroup(label, pairs) {
+  const group = element('div');
+  const list = element('dl');
+  for (const [name, value] of pairs) {
+    const item = element('div');
+    item.append(element('dt', 'muted', name), element('dd', '', value));
+    list.append(item);
+  }
+  group.append(element('h3', '', label), list);
+  return group;
+}
+
+function passDetails(c) {
+  const details = element('details', 'import-passes');
+  const table = element('table');
+  const header = table.createTHead().insertRow();
+  for (const name of ['Mounted checks', 'First', 'Follow-up']) {
+    const th = element('th', '', name);
+    th.scope = 'col';
+    header.append(th);
+  }
+  const body = table.createTBody();
+  for (const [key, label] of Object.entries({ attempts: 'Started', ...passResults })) {
+    const row = body.insertRow();
+    const th = element('th', '', label);
+    th.scope = 'row';
+    row.append(th);
+    for (const phase of ['first', 'followup']) row.insertCell().textContent = c[phase + '_' + key].toLocaleString();
+  }
+  details.append(element('summary', '', 'Mounted checks and capacity'), table,
+    element('p', 'muted', c.pending + ' of ' + c.limit + ' slots occupied, including ' + c.delayed +
+      ' waiting. Bridge refused ' + c.refused.toLocaleString() +
+      ' initial checks and skipped ' + c.followup_skipped.toLocaleString() + ' follow-ups.'),
+    element('p', 'muted', 'Only busy, timed out or unavailable checks qualify for one follow-up after at least ' +
+      c.delay_seconds + ' seconds. Totals above cover completed checks. Running or cancelled checks may lack a result. ' +
+      'Sampling cannot confirm an import.'));
+  return details;
+}
+
+function evidencePanel({ removals, mounted_activity: c }) {
+  const panel = element('section', 'panel import-evidence');
+  const head = element('header', 'panel-head');
+  head.append(element('h2', '', 'Since Bridge started'));
+  const groups = element('div', 'import-figures');
+  if (removals) {
+    const pairs = [];
+    for (const [key, label] of Object.entries(protocols)) {
+      const n = removals[key + '_before_staging'];
+      if (n !== undefined) pairs.push([label, n.toLocaleString()]);
+    }
+    groups.append(evidenceGroup('Removed before staging', pairs));
+  }
+  if (c) {
+    function sampled(phase) {
+      const results = completed(c, phase);
+      return results ? c[phase + '_sampled'].toLocaleString() + ' of ' + results.toLocaleString() : 'No results';
+    }
+    groups.append(evidenceGroup('Mounted checks sampled',
+      [['First pass', sampled('first')], ['Follow-up', sampled('followup')]]));
+  }
+  panel.append(head, groups);
+  if (c) panel.append(passDetails(c));
+  return panel;
 }
 
 function statusTable(groups) {
@@ -398,7 +494,9 @@ async function render(container, { signal }) {
     panel.append(info);
     message = 'Bridge. ' + jobCount(snapshot, snapshot.jobs.length) + '.';
   }
-  if (snapshot.status) container.replaceChildren(journalPanel(snapshot), panel);
-  else container.replaceChildren(panel);
+  const panels = [];
+  if (snapshot.status) panels.push(journalPanel(snapshot));
+  if (snapshot.removals || snapshot.mounted_activity) panels.push(evidencePanel(snapshot));
+  container.replaceChildren(...panels, panel);
   return message;
 }

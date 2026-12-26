@@ -214,3 +214,26 @@ test('titles and filters stay local text without HTML injection, logging or stor
   const source = await readFile(new URL('../web/imports.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|localStorage|sessionStorage|console\.|setInterval/);
 });
+
+test('process observations and removals are optional, independent and bounded', async () => {
+  const removals = { torrent_before_staging: 5, usenet_before_staging: 0 };
+  const mounted_activity = { pending: 5, delayed: 1, limit: 8, delay_seconds: 60, refused: 0, followup_skipped: 0,
+    first_attempts: 5, first_sampled: 2, first_busy: 1, first_timeout: 1, first_unavailable: 0, first_mismatch: 0,
+    followup_attempts: 1, followup_sampled: 0, followup_busy: 0, followup_timeout: 0,
+    followup_unavailable: 0, followup_mismatch: 0 };
+  const body = { ...snapshot, status, removals, mounted_activity };
+  assert.deepEqual(await load(body), body);
+  assert.deepEqual((await load({ ...body, removals: { torrent_before_staging: 2 } })).removals,
+    { torrent_before_staging: 2 });
+  for (const bad of [null, {}, { torrent_before_staging: -1 }, { usenet_before_staging: false },
+    { ...removals, private: 'private' }, { torrent_before_staging: 2 ** 53 }]) {
+    assert.deepEqual(await load({ ...body, removals: bad }), { ...snapshot, status, mounted_activity });
+  }
+  for (const bad of [{ pending: 9 }, { delayed: 5 }, { delayed: 2 }, { delay_seconds: 10 },
+    { first_busy: 4 }, { followup_sampled: 2 }, { first_busy: null }, { first_timeout: 1.5 },
+    { refused: -1 }, { followup_skipped: 1 }, { private: 'private' }]) {
+    assert.deepEqual(await load({ ...body, mounted_activity: { ...mounted_activity, ...bad } }),
+      { ...snapshot, status, removals });
+  }
+  assert.deepEqual(await load({ ...body, version: 'unsupported' }), { error: 'Invalid Bridge response' });
+});
