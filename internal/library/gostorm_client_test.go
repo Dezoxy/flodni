@@ -2,12 +2,16 @@ package library
 
 import (
 	"context"
+	"encoding/base32"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	apiutils "flodni/internal/gostorm/web/api/utils"
 )
 
 // authRecorder answers every route with just enough for the client to succeed
@@ -130,5 +134,114 @@ func TestAddTorrentWaitsLongerThanTheGeneralTimeout(t *testing.T) {
 	c.addTimeout = 100 * time.Millisecond
 	if _, _, err := c.AddTorrentConfirmed(context.Background(), "magnet:?xt=urn:btih:"+testHash, "t"); err == nil {
 		t.Fatal("an add that outlasts its own limit succeeded")
+	}
+}
+
+// Exercise both the library HTTP client and the engine's actual magnet parser.
+// No torrent is started. Only the identity may change on the wire.
+func TestBase32MagnetAddThroughGoStorm(t *testing.T) {
+	const params = "&dn=Movie+Title&tr=https%3a%2f%2ft.example%2Fann%3Fk%3DA%252Bb%26x%3D2&tr=udp://t.example:80/a"
+	encoded := base32.StdEncoding.EncodeToString(mustHex(t, hex40))
+	for _, tc := range []struct{ name, btih, extra, wantExtra string }{
+		{"equivalent duplicates", strings.ToLower(encoded), "&amp;xt=urn:btih:" + strings.ToUpper(hex40), "&amp;xt=urn:btih:" + hex40},
+		{"hex hybrid", hex40, "&" + hybridV2, "&" + hybridV2},
+		{"Base32 hybrid", strings.ToLower(encoded), "&" + hybridV2, "&" + hybridV2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			magnet := "magnet:?xt=urn:btih:" + tc.btih + tc.extra + params
+			want := "magnet:?xt=urn:btih:" + hex40 + tc.wantExtra + params
+			checkGoStormMagnetAdd(t, magnet, want, encoded)
+		})
+	}
+}
+
+func checkGoStormMagnetAdd(t *testing.T, magnet, want, encoded string) {
+	t.Helper()
+	var calls []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		var req struct {
+			Action, Link, Hash string
+			Save               bool `json:"save_to_db"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		calls = append(calls, req.Action)
+		switch req.Action {
+		case "add":
+			if !req.Save || req.Link != want {
+				t.Errorf("add changed tracker parameters or failed to canonicalize the identity: %+v", req)
+			}
+			spec, err := apiutils.ParseLink(strings.ReplaceAll(req.Link, "&amp;", "&"))
+			if err != nil || spec.InfoHash.HexString() != hex40 || len(spec.Trackers) != 1 || len(spec.Trackers[0]) != 2 {
+				t.Errorf("engine parsed %+v, %v", spec, err)
+				w.WriteHeader(400)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"hash": spec.InfoHash.HexString()})
+		case "get":
+			if req.Hash != hex40 {
+				t.Errorf("get hash = %q", req.Hash)
+			}
+			_ = json.NewEncoder(w).Encode(TorrentStats{Hash: hex40, FileStats: movieTorrent})
+		default:
+			t.Errorf("unexpected action %q", req.Action)
+		}
+	}))
+	defer srv.Close()
+	m := New(Config{MoviesDir: t.TempDir(), GoStormURL: srv.URL, GoStorm: NewGoStormClient(srv.URL, "")})
+	req := AddRequest{Title: "Movie", Year: 2020, Hash: hex40, Magnet: magnet, MetadataWait: 1}
+	resp, err := m.Add(t.Context(), req)
+	if err != nil || resp.Hash != hex40 || len(resp.Files) != 1 {
+		t.Fatalf("add = %+v, %v", resp, err)
+	}
+	stub := readFile(t, resp.Files[0].Path)
+	if !strings.Contains(stub, `"magnet":"magnet:?xt=urn:btih:`+hex40+`"`) || strings.Contains(stub, "t.example") {
+		t.Errorf("stub = %s", stub)
+	}
+	req.Hash, req.Magnet = encoded, "magnet:?xt=urn:btih:"+hex40
+	retry, err := m.Add(t.Context(), req)
+	if err != nil || !retry.AlreadyPresent || retry.Hash != hex40 {
+		t.Fatalf("retry = %+v, %v", retry, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(calls, ",") != "add,get" {
+		t.Fatalf("engine calls = %v", calls)
+	}
+}
+
+func TestBase32MagnetConfirmation(t *testing.T) {
+	encoded := base32.StdEncoding.EncodeToString(mustHex(t, hex40))
+	for _, tc := range []struct {
+		reply   string
+		invalid bool
+	}{
+		{"", false}, {encoded, false}, {" " + strings.ToUpper(hex40) + " ", false},
+		{"wrong", true}, {strings.Repeat("b", 40), true},
+		{strings.Replace(encoded, "K", "\u212a", 1), true},
+		{strings.Replace(encoded, "I", "\u0130", 1), true},
+	} {
+		reply := tc.reply
+		t.Run(reply, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]string{"hash": reply})
+			}))
+			defer srv.Close()
+			client := NewGoStormClient(srv.URL, "")
+			got, confirmed, err := client.AddTorrentConfirmed(t.Context(), "magnet:?xt=urn:btih:"+encoded, "")
+			if tc.invalid {
+				if err == nil || confirmed {
+					t.Fatalf("confirmed invalid reply: %q, %v, %v", got, confirmed, err)
+				}
+			} else if err != nil || got != hex40 || confirmed != (reply != "") {
+				t.Fatalf("confirmation = %q, %v, %v", got, confirmed, err)
+			}
+		})
 	}
 }

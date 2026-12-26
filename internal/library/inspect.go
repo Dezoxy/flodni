@@ -41,8 +41,6 @@ func (m *Manager) Inspect(ctx context.Context, req InspectRequest) (*InspectResp
 	if title == "" {
 		return nil, errf(http.StatusBadRequest, "title is required")
 	}
-	// Identity resolution mirrors validate(): a magnet's own info hash wins, so
-	// cleanup later removes the torrent the engine was actually asked to add.
 	hash, magnet, err := resolveIdentity(req.Hash, req.Magnet)
 	if err != nil {
 		return nil, err

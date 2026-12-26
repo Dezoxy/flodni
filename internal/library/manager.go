@@ -773,25 +773,11 @@ func (m *Manager) validate(req *AddRequest) (string, string, error) {
 		req.ReleaseDate = fmt.Sprintf("%d", req.Year)
 	}
 
-	hash := strings.ToLower(strings.TrimSpace(req.Hash))
-	// Before anything can reach the engine, and on the text as sent: a magnet with a
-	// leading space is not a magnet link.
-	if err := CheckMagnet(req.Magnet); err != nil {
+	hash, magnet, err := resolveIdentity(req.Hash, req.Magnet)
+	if err != nil {
 		return "", "", err
 	}
-	if req.Magnet != "" {
-		if h := HashFromMagnet(req.Magnet); h != "" {
-			hash = h
-		} else if hash == "" {
-			return "", "", errf(http.StatusBadRequest, "magnet carries no info hash")
-		}
-	}
-	if hash == "" {
-		return "", "", errf(http.StatusBadRequest, "hash or magnet is required")
-	}
-	if !reInfoHash.MatchString(hash) {
-		return "", "", errf(http.StatusBadRequest, "malformed info hash %q", hash)
-	}
+	req.Magnet = magnet
 
 	if kind == "tv" {
 		if req.Episode <= 0 && req.FileIndex > 0 {
@@ -815,7 +801,7 @@ func (m *Manager) validate(req *AddRequest) (string, string, error) {
 	} else if m.cfg.MoviesDir == "" {
 		return "", "", errf(http.StatusServiceUnavailable, "no movies directory configured")
 	}
-	return kind, canonicalHashKey(hash), nil
+	return kind, hash, nil
 }
 
 func (m *Manager) addMovie(req AddRequest, hash string, info *TorrentStats, prepare func() error) ([]AddedFile, error) {

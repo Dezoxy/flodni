@@ -13,6 +13,11 @@ The bridge connects directly to its configured services and ignores
 proxy environment variables. Make sure those addresses are reachable
 from its private network.
 
+Bridge checks [magnet identities](../library/filing.md#engine-add-semantics)
+before reserving jobs. Base32 and hex spellings of the same hash use one
+slot. Hybrid magnets must list the v1 BTIH first. A malformed or
+conflicting identity rejects the whole batch.
+
 Submit the original torrent file for private releases. A bare magnet
 cannot establish privacy before the engine obtains metadata. The
 bridge adds no trackers to magnets and performs no seeder check on them.

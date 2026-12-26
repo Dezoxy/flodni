@@ -311,9 +311,10 @@ marked "every mode". Read these before the first start of v0.3.0:
   `api_token`.
 - `api_token` together with `auth_tokens_file` stops the start; see the
   migration order above.
-- The library add and inspect routes accept only a `magnet:` link whose first
-  `xt` is an anchored 40-hex or 32-base32 hash, in every mode; any other link,
-  `http(s)` and `file:` included, is 400 before the engine is called.
+- In every mode the library add and inspect routes require a `magnet:` link
+  with a [v1 BTIH first](../library/filing.md#engine-add-semantics) when a
+  link is supplied. Invalid or conflicting links, including `http(s)` and
+  `file:`, return HTTP 400 before the engine is called.
 - `POST /torrents` (the engine port) no longer reads a `file:` path: the
   link is refused as an unknown scheme. An `http(s)` link is the only fetch an
   add makes: at most 10 MiB, 60 s in all, up to 3 redirects and only on the

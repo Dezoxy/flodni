@@ -52,9 +52,10 @@ continuous at FUSE and the reader split, including at narrow widths.
 11. **Trace repeated piece failures at file boundaries.** [DESIGNED] Count
     a failed piece separately from affected file spans. Reproduce repeats
     and check what a successful repair actually proves.
-12. **Accept Base32 magnet hashes consistently.** [DESIGNED] Normalize
-    equivalent BTIH forms through the full add path. Reject conflicting
-    identities and preserve private torrent discovery rules.
+12. **Accept Base32 magnet hashes consistently.** [IMPLEMENTED] Bridge and
+    the library [normalize BTIH forms](library/filing.md#engine-add-semantics)
+    before an add. Conflicting identities are refused. Private torrent
+    discovery rules are unchanged.
 
 ### Nice to have
 

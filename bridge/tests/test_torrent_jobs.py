@@ -1,5 +1,6 @@
 """Deterministic tests for concurrent torrent jobs and staging ownership."""
 
+import base64
 import json
 import os
 import stat
@@ -76,6 +77,89 @@ class TorrentJobChecks(LocalBridgeTest):
             self.assertTrue(started.wait(5))
             workers[0].join(5)
             self.assertFalse(workers[0].is_alive())
+
+    def test_magnet_identity_is_checked_before_claiming_any_job(self):
+        valid = f"magnet:?xt=urn:btih:{self.first}"
+        v2 = "xt=urn:btmh:1220" + "aB" * 32
+        for invalid in (
+            f"magnet:?{v2}",
+            f"magnet:?{v2}&xt=urn:btih:{self.first}",
+            f"magnet:?dn=x&amp;{v2}&xt=urn:btih:{self.first}",
+            f"magnet:?dn=x&amp;xt=urn:btih:{self.first}&{v2}&xt=urn:btih:{self.first}",
+            valid + f"&dn={v2}",
+            valid + "&%78t=urn:btmh:1220" + "a" * 64,
+            valid + f"&{v2}a",
+            valid + f"&{v2}&xt=urn:btmh:1220" + "b" * 64,
+            valid + f"&{v2}&amp;xt=urn:btih:{self.second}",
+            f"https://example.invalid/?xt=urn:btih:{self.first}",
+            f"magnet://example.invalid/?xt=urn:btih:{self.first}",
+            f"magnet:?xt=urn%3Abtih%3A{self.first}",
+            f"magnet:?dn=xt=urn:btih:{self.second}&xt=urn:btih:{self.first}",
+            valid + f"&xt=urn:btih:{self.second}",
+            valid + f"&amp;xt=urn:btih:{self.second}",
+            valid + f"&amp;%78t=urn%3Abtih%3A{self.second}",
+            valid + f"&xt=urn:btmh:{self.second}",
+            valid + "&xt",
+            valid + "&xt=urn:btih:%zz",
+            valid + "&xt=urn:btih:bad",
+            "magnet:?xt=urn:btih:" + "A" * 31 + "=",
+            "magnet:?xt=urn:btih:" + "A" * 31 + "0",
+        ):
+            with (
+                self.subTest(invalid=invalid),
+                patch.object(self.store, "claim") as claim,
+            ):
+                with self.assertRaises(ValueError):
+                    self.bridge.magnet_identity(invalid)
+                fields = {"category": self.category, "urls": valid + "\n" + invalid}
+                self.assertEqual(
+                    self.bridge.Bridge.add(self.handler, fields, []), "Fails."
+                )
+                claim.assert_not_called()
+
+    def test_v1_first_hybrids_preserve_supplementary_hash_and_trackers(self):
+        encoded = base64.b32encode(bytes.fromhex(self.first)).decode().lower()
+        extra = (
+            "&xt=urn:btmh:1220"
+            + "aB" * 32
+            + "&tr=https%3a%2f%2ft.example%2Fann%3Fk%3DA%252Bb%26x%3D2&tr=udp://t.example:80/a"
+        )
+        for btih in (self.first, encoded):
+            with self.subTest(btih=btih), patch.object(self.store, "claim") as claim:
+                magnet = f"magnet:?xt=urn:btih:{btih}{extra}"
+                fields = {"category": self.category, "urls": magnet}
+                self.assertEqual(self.bridge.magnet_identity(magnet), (self.first, ""))
+                self.assertEqual(
+                    self.bridge.Bridge.add(self.handler, fields, []), "Ok."
+                )
+                expected = f"magnet:?xt=urn:btih:{self.first}{extra}"
+                claim.assert_called_once_with(
+                    [(self.first, self.first, None, expected)], self.category
+                )
+
+    def test_base32_magnet_files_once_and_keeps_tracker_bytes(self):
+        encoded = base64.b32encode(bytes.fromhex(self.first)).decode().lower()
+        params = "&dn=Synthetic&tr=https%3a%2f%2ft.example%2Fann%3Fk%3DA%252Bb%26x%3D2&tr=udp://t.example:80/a"
+        magnet = f"magnet:?xt=urn:btih:{encoded}{params}&amp;xt=urn:btih:{self.first.upper()}"
+        self.assertEqual(self.bridge.magnet_identity(magnet), (self.first, "Synthetic"))
+        fields = {
+            "category": self.category,
+            "urls": magnet + f"\nmagnet:?xt=urn:btih:{self.first}",
+        }
+        with patch.object(threading.Thread, "start"):
+            self.assertEqual(self.bridge.Bridge.add(self.handler, fields, []), "Ok.")
+        with patch.object(
+            self.bridge, "request", return_value=self.answer("movie")
+        ) as request:
+            self.store.drain()
+            self.assertEqual(self.store.get(self.first)["state"], "stoppedUP")
+            request.assert_called_once()
+            payload = request.call_args.args[1]
+            self.assertEqual(payload["hash"], self.first)
+            self.assertEqual(
+                payload["magnet"],
+                f"magnet:?xt=urn:btih:{self.first}{params}&amp;xt=urn:btih:{self.first}",
+            )
 
     def test_colliding_jobs_each_own_an_exclusive_folder(self):
         legacy = self.stage / "Synthetic"

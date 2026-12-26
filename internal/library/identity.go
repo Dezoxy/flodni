@@ -25,36 +25,26 @@ func canonicalHashKey(hash string) string {
 	return hex.EncodeToString(raw)
 }
 
-// resolveIdentity reconciles the hash and magnet a request carries. The magnet's
-// own BTIH stays authoritative when no hash is supplied, but a hash that disagrees with
-// it is refused: the alternative is waking and mutating a torrent the caller never named.
-// Comparison uses the canonical spelling so a base32 magnet and its hex hash are one
-// torrent, not a mismatch.
+// resolveIdentity gives add and inspect one identity for locking, filing and
+// cleanup. Check the original magnet without trimming it before scheme validation.
 func resolveIdentity(reqHash, reqMagnet string) (hash, magnet string, err error) {
-	hash = strings.ToLower(strings.TrimSpace(reqHash))
-	magnet = strings.TrimSpace(reqMagnet)
-	if err := CheckMagnet(magnet); err != nil {
-		return "", "", err
+	reqHash = strings.TrimSpace(reqHash)
+	if reqHash != "" && !reBareBtih.MatchString(reqHash) {
+		return "", "", errf(http.StatusBadRequest, "malformed info hash %q", reqHash)
 	}
-	fromMagnet := ""
-	if magnet != "" {
-		fromMagnet = HashFromMagnet(magnet)
-	}
-	if fromMagnet != "" && hash != "" && canonicalHashKey(fromMagnet) != canonicalHashKey(hash) {
-		return "", "", errf(http.StatusBadRequest,
-			"hash_magnet_mismatch: hash %s but magnet carries %s", hash, fromMagnet)
-	}
-	switch {
-	case fromMagnet != "":
-		hash = fromMagnet
-	case magnet != "" && hash == "":
-		return "", "", errf(http.StatusBadRequest, "magnet carries no info hash")
+	hash = canonicalHashKey(reqHash)
+	if reqMagnet != "" {
+		fromMagnet, normalized, err := normalizeMagnet(reqMagnet)
+		if err != nil {
+			return "", "", err
+		}
+		if hash != "" && hash != fromMagnet {
+			return "", "", errf(http.StatusBadRequest, "hash_magnet_mismatch: hash and magnet disagree")
+		}
+		return fromMagnet, normalized, nil
 	}
 	if hash == "" {
 		return "", "", errf(http.StatusBadRequest, "hash or magnet is required")
 	}
-	if !reInfoHash.MatchString(hash) {
-		return "", "", errf(http.StatusBadRequest, "malformed info hash %q", hash)
-	}
-	return hash, magnet, nil
+	return hash, "", nil
 }
