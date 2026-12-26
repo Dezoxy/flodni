@@ -96,3 +96,51 @@ func TestMarkNotCompleteDoesNotWaitForTheHook(t *testing.T) {
 		t.Fatal("MarkNotComplete waited for the hook")
 	}
 }
+
+// A repeat belongs to one piece in one open cache. Eviction and fresh
+// bytes alone give no evidence of another successful piece check.
+func TestPieceFailureCountsFollowOnlyTheFailedPiece(t *testing.T) {
+	c, _ := failHookCache(t)
+	before := PieceFailureCounts()
+	check := func(failures, repeats, afterCompletion, completions int64) {
+		t.Helper()
+		got := PieceFailureCounts()
+		if got.Failures-before.Failures != failures || got.Repeats-before.Repeats != repeats ||
+			got.AfterCompletion-before.AfterCompletion != afterCompletion || got.Completions-before.Completions != completions {
+			t.Fatalf("counts moved from %+v to %+v, want deltas %d %d %d %d", before, got, failures, repeats, afterCompletion, completions)
+		}
+	}
+	p := c.pieces[1]
+	_ = p.MarkNotComplete() // no data
+	check(0, 0, 0, 0)
+	data := make([]byte, c.pieceLength)
+	_, _ = p.WriteAt(data, 0)
+	_ = p.MarkComplete()
+	p.Release()
+	_ = p.MarkNotComplete() // eviction
+	_, _ = p.WriteAt(data, 0)
+	_ = p.MarkComplete()
+	check(0, 0, 0, 0)
+	_ = p.MarkNotComplete()
+	_, _ = p.WriteAt(data, 0)
+	_ = c.pieces[2].MarkComplete()
+	check(1, 0, 0, 0)
+
+	other, _ := failHookCache(t)
+	fresh := other.pieces[1]
+	_, _ = fresh.WriteAt(data, 0)
+	_ = fresh.MarkComplete()
+	_ = fresh.MarkNotComplete()
+	fresh.Release()
+	_ = fresh.MarkComplete() // no buffer left to certify
+	check(2, 0, 0, 0)
+	_ = p.MarkComplete()
+	_ = p.MarkComplete()
+	check(2, 0, 0, 1)
+	p.Release()
+	_ = p.MarkNotComplete()
+	check(2, 0, 0, 1)
+	_, _ = p.WriteAt(data, 0)
+	_ = p.MarkNotComplete()
+	check(3, 1, 1, 1)
+}

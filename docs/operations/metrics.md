@@ -133,6 +133,12 @@ scraper on the same host or Docker network.
 | `flodni_tracker_scrape_evidence_total` | counter | `result` | Experimental. Failure-evidence events by what the opt-in `scrape_on_failure` did: `started` (a one-torrent scrape pass), `rate_limited` (one pass per torrent per hour), `busy` (a pass was running), `disabled` (switch off, scrape not running, or the pass could not start). All values present from 0. See [Tracker scrape](../reference/readability.md#tracker-scrape-experimental). |
 | `flodni_tracker_scrape_pass_running` | gauge | none | Experimental. 1 while a scrape pass runs. |
 | `flodni_tracker_scrape_last_pass_finished_timestamp_seconds` | gauge | none | Experimental. Unix time the last finished full pass ended; absent before the first. |
+| `flodni_piece_failures_total` | counter | none | Storage marked a piece with a resident buffer incomplete. Includes repeats. See [Piece failures](#piece-failures). |
+| `flodni_piece_repeat_failures_total` | counter | none | Failures of a piece that already failed in the same open torrent cache. |
+| `flodni_piece_failures_after_completion_total` | counter | none | Subset of repeats where the piece passed a check since its previous failure. |
+| `flodni_piece_completions_after_failure_total` | counter | none | First successful piece check after one or more failures in the same open cache, with the buffer still present. |
+| `flodni_piece_failure_spans_total` | counter | none | File spans mapped from failed pieces, counted once before cleanup. |
+| `flodni_piece_failures_unmapped_total` | counter | none | Failure callbacks that found no file spans, for example after the torrent closed. |
 | `flodni_piece_cache_budget_bytes` | gauge | none | Soft budget for piece buffers across open torrents. Zero by default disables sampling. |
 | `flodni_piece_cache_pressure` | gauge | none | 1 when the last sample still met or exceeded the shared budget after trimming, 0 otherwise. |
 | `flodni_piece_cache_trimmed_bytes_total` | counter | none | Cumulative spare piece buffer capacity released by the sampler since startup. |
@@ -367,3 +373,25 @@ the verdicts as `stalls_peers_*` and the full-slot count as `stalls_slots_full`.
 by the stalls with a known verdict for a mean), and
 `flodni_read_stall_willing_idle_total` counts stalls where willing peers had
 the piece and none of the peers with it delivered: scheduling, not capacity.
+
+## Piece failures
+
+One piece can cover both a video tail and a subtitle file. If that piece
+fails once, Core counts one failure and two spans. Each span gets a
+`[HashFail]` log line on the immediate pass and another on the delayed
+pass that removes late fills. Those four lines describe one event.
+Mapping runs asynchronously, so the span and unmapped counters can lag
+the storage counters. A failure alone cannot identify the affected file
+as the source of the bad bytes or establish peer fault.
+
+Core tracks repeats for the lifetime of each piece in its open torrent
+cache. Eviction alone adds no failure. Reopening the torrent starts fresh
+for that piece. Two consecutive failures followed by a successful check
+count as two failures, one repeat and one completion after failure. Further
+successful checks add no completion until the piece fails again. If it
+does fail again, both repeat counters increase.
+
+A completion records a passing torrent piece check in RAM. Writing fresh
+bytes or running either cleanup pass gives no such evidence. Even a passing
+check cannot establish that an entire file is sound, that SSD copies were
+repaired or that bytes already sent to a reader were correct.
