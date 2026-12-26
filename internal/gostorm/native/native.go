@@ -351,9 +351,9 @@ type NativeReader struct {
 	pipeReader       *io.PipeReader
 	pipeWriter       *io.PipeWriter
 	cancelFunc       context.CancelFunc
-	closed           bool
+	closed           atomic.Bool
 	lastActivity     time.Time
-	interrupted      atomic.Bool // V286: set by Interrupt(), cleared by next startStream
+	interrupted      atomic.Bool // set by Interrupt and consumed by readAtOnce
 	pipeReaderAtomic atomic.Pointer[io.PipeReader]
 	pipeWriterAtomic atomic.Pointer[io.PipeWriter] // Close loads it without mu
 	pieceLen         atomic.Int64
@@ -527,7 +527,7 @@ func (r *NativeReader) readAtOnce(p []byte, off int64) (n int, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.closed {
+	if r.closed.Load() {
 		return 0, io.ErrClosedPipe
 	}
 
@@ -586,7 +586,7 @@ func (r *NativeReader) readAtOnce(p []byte, off int64) (n int, err error) {
 		}
 	}
 
-	// V286: Final interrupt check before Hard Seek
+	// Avoid opening a new stream for an interrupted read.
 	if r.interrupted.Swap(false) {
 		if r.pipeReader != nil {
 			r.closeStream()
@@ -599,12 +599,29 @@ func (r *NativeReader) readAtOnce(p []byte, off int64) (n int, err error) {
 		r.closeStream()
 	}
 
-	if err := startStreamFn(r, off); err != nil {
+	err = startStreamFn(r, off)
+	// Interrupt may have found no pipe to close while the stream was opening.
+	// Consume it here even if opening failed, before it can affect the next read.
+	if r.interrupted.Swap(false) {
+		r.closeStream()
+		return 0, ErrInterrupted
+	}
+	// Close may also have missed the new pipe while waiting for mu.
+	if r.closed.Load() {
+		r.closeStream()
+		return 0, io.ErrClosedPipe
+	}
+	if err != nil {
 		return 0, err
 	}
 
 	n, err = io.ReadFull(r.pipeReader, p)
 	r.offset += int64(n)
+	if r.interrupted.Swap(false) {
+		r.closeStream()
+		// A seek keeps the prefix. ReadAt discards it on invalidation.
+		return n, ErrInterrupted
+	}
 	if err == io.ErrUnexpectedEOF {
 		if n < len(p) {
 			shortReadStream.Add(1)
@@ -690,13 +707,14 @@ func (r *NativeReader) closeStream() {
 }
 
 func (r *NativeReader) Close() error {
-	// Close pipeWriter BEFORE lock to unblock io.ReadFull in ReadAt goroutine
+	// Mark the reader closed before looking up the writer. If we miss a new
+	// pipe, the opener sees the mark before it can block in ReadFull with mu held.
+	r.closed.Store(true)
 	if pw := r.pipeWriterAtomic.Load(); pw != nil {
 		pw.Close()
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.closed = true
 	r.closeStream()
 	return nil
 }

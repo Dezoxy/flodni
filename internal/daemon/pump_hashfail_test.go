@@ -10,13 +10,9 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 )
 
-// A read the pump's own Interrupt cut short (a seek) returns the bytes it had gathered with
-// ErrInterrupted: native.NativeReader.ReadAt returns (total, err) from its refill loop,
-// where an earlier readAtOnce delivered bytes and a later one saw the interrupt (a single
-// readAtOnce returns 0 with it). A seek is not an invalidation, so the pump keeps them and
-// still tells the error from no other: it stops, but the n bytes go to the RAM cache and
-// the SSD. A read cut short by an invalidation returns (0, ErrInterrupted), which the
-// native tests pin.
+// A seek can return ErrInterrupted with bytes gathered during a hard seek or
+// earlier in the refill loop. The pump stops and keeps those bytes in RAM and
+// on the SSD. An invalidation returns (0, ErrInterrupted), as the native tests pin.
 //
 // The SSD half runs with the verification gate open (RangeVerified nil, as without a
 // warmup_dir); with the gate wired, those bytes wait for their pieces like any other.

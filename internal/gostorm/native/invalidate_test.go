@@ -1,8 +1,11 @@
 package native
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -42,9 +45,7 @@ func blockedRead(t *testing.T, hash string, fileID int, off int64, size, have in
 	case <-time.After(2 * time.Second):
 		t.Fatal("the stream never delivered its bytes")
 	}
-	// ReadAt registers its range before it reads, so the range is in place by now; give the
-	// reader a moment to be parked on the pipe.
-	time.Sleep(20 * time.Millisecond)
+	// io.Pipe is synchronous. The write finished only after ReadFull took the bytes.
 	return r, out, releaseStream
 }
 
@@ -135,15 +136,128 @@ func TestInvalidateReachesTheStreamReadAheadPastTheRead(t *testing.T) {
 	}
 }
 
-// A seek interrupt is not an invalidation: it keeps handing back what was gathered, as
-// before.
+// A seek can arrive after the last pre-open check but before the new pipe is visible.
+// The new stream delivers nothing, so only the reader can break the wait.
+func TestInterruptDuringHardSeekOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		invalidate bool
+		openErr    error
+	}{
+		{name: "seek"},
+		{name: "invalidation", invalidate: true},
+		{name: "failed open", openErr: errors.New("open failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := startStreamFn
+			t.Cleanup(func() { startStreamFn = old })
+			r := &NativeReader{hash: "abcd", fileID: 2}
+			defer r.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			startStreamFn = func(r *NativeReader, off int64) error {
+				if tc.invalidate {
+					r.Invalidate(r.hash, r.fileID, off, off+1)
+				} else {
+					r.Interrupt()
+				}
+				if tc.openErr != nil {
+					return tc.openErr
+				}
+				r.cancelFunc = cancel
+				return fakeStartStream(func(http.ResponseWriter) { <-ctx.Done() })(r, off)
+			}
+
+			res := readWithin(t, r, 0)
+			if res.n != 0 || !errors.Is(res.err, ErrInterrupted) {
+				t.Errorf("ReadAt = (%d, %v), want (0, ErrInterrupted)", res.n, res.err)
+			}
+			if tc.openErr == nil && ctx.Err() == nil {
+				t.Error("interrupted stream still running")
+			}
+			checkFreshReadAfterInterrupt(t, r)
+		})
+	}
+}
+
+// Close cannot see the writer until the opener publishes it, and cannot
+// acquire mu until ReadAt returns. The new stream stalls until cancelled.
+func TestCloseDuringHardSeekOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		act  func(*NativeReader)
+		want error
+	}{
+		{"close", nil, io.ErrClosedPipe},
+		{"seek", (*NativeReader).Interrupt, ErrInterrupted},
+		{"invalidation", func(r *NativeReader) { r.Invalidate(r.hash, r.fileID, 0, 1) }, ErrInterrupted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := startStreamFn
+			t.Cleanup(func() { startStreamFn = old })
+			r := &NativeReader{hash: "abcd", fileID: 2}
+			defer r.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			closed := make(chan error, 1)
+			startStreamFn = func(r *NativeReader, off int64) error {
+				go func() { closed <- r.Close() }()
+				// Wait for Close to start, without assuming when it gets scheduled.
+				for !r.closed.Load() && ctx.Err() == nil {
+					runtime.Gosched()
+				}
+				if tc.act != nil {
+					tc.act(r)
+				}
+				r.cancelFunc = cancel
+				return fakeStartStream(func(http.ResponseWriter) { <-ctx.Done() })(r, off)
+			}
+			res := readWithin(t, r, 0)
+			if res.n != 0 || !errors.Is(res.err, tc.want) {
+				t.Errorf("ReadAt = (%d, %v), want (0, %v)", res.n, res.err, tc.want)
+			}
+			select {
+			case err := <-closed:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("Close still blocked after ReadAt")
+			}
+			if ctx.Err() == nil || r.pipeReaderAtomic.Load() != nil || r.pipeWriterAtomic.Load() != nil {
+				t.Error("Close left a replacement stream running")
+			}
+			if res := readWithin(t, r, 0); res.n != 0 || !errors.Is(res.err, io.ErrClosedPipe) {
+				t.Errorf("next ReadAt = (%d, %v), want (0, ErrClosedPipe)", res.n, res.err)
+			}
+		})
+	}
+}
+
+// A seek keeps any bytes gathered before the pipe closed. Invalidation discards them.
 func TestPlainInterruptStillReturnsTheGatheredBytes(t *testing.T) {
-	r, out, release := blockedRead(t, "abcd", 2, 0, 4096, 100)
-	defer release()
-	r.Interrupt()
-	res := awaitRead(t, out)
-	if res.n != 100 || res.err == nil {
-		t.Fatalf("ReadAt = (%d, %v), want the 100 gathered bytes and an error", res.n, res.err)
+	for _, have := range []int{0, 100} {
+		r, out, release := blockedRead(t, "abcd", 2, 0, 4096, have)
+		r.Interrupt()
+		res := awaitRead(t, out)
+		release()
+		if res.n != have || !errors.Is(res.err, ErrInterrupted) {
+			t.Errorf("ReadAt = (%d, %v), want (%d, ErrInterrupted)", res.n, res.err, have)
+		}
+		checkFreshReadAfterInterrupt(t, r)
+	}
+}
+
+func checkFreshReadAfterInterrupt(t *testing.T, r *NativeReader) {
+	t.Helper()
+	if r.pipeReaderAtomic.Load() != nil || r.pipeWriterAtomic.Load() != nil {
+		t.Error("interrupted stream still published")
+	}
+	startStreamFn = fakeStartStream(func(w http.ResponseWriter) {
+		_, _ = w.Write(make([]byte, 64))
+	})
+	if res := readWithin(t, r, 0); res.n != 64 || res.err != nil {
+		t.Errorf("next ReadAt = (%d, %v), want (64, nil)", res.n, res.err)
 	}
 }
 
