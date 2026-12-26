@@ -115,6 +115,7 @@
 .pb-details td { padding: 0; }
 .pb-diagnostics { padding: 12px var(--gutter) 18px; color: var(--ink); border-top: 1px solid var(--line); }
 .pb-diagnostics > p { font-size: .9rem; }
+.pb-coverage-note { margin-bottom: 10px; }
 .pb-line, .pb-delivery, .pb-events, .pb-stalls { display: flex; flex-wrap: wrap; align-items: center; }
 .pb-line, .pb-stalls, .pb-delivery { gap: 8px 16px; }
 .pb-line, .pb-stalls { font-size: .86rem; }

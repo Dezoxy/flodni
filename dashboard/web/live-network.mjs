@@ -1,4 +1,7 @@
-import { watchVisible, safeText, plexDetails, sessionActivity } from './app.mjs';
+import {
+  watchVisible, safeText, plexDetails, sessionActivity, sessionStalls, readWarning,
+  fileCoverage, coverageExplanation,
+} from './app.mjs';
 
 export const view = {
   id: 'live-network', title: 'Live network', group: 'Monitor', icon: 'live-network', render,
@@ -24,16 +27,15 @@ function sessionLabels(core, swarm, elapsedMs) {
     const client = plex?.client && plex.client !== 'unknown' ? plex.client : null;
     const activity = sessionActivity(row, elapsedMs);
     const deliveryAge = activity ? activity.age_ms + elapsedMs : null;
-    const stall = Array.isArray(row.recent_stalls) && row.recent_stalls.length <= 8 && row.recent_stalls[0];
-    const slow = count(stall?.age_ms) !== null && count(stall.duration_ms) >= 1000 &&
-      typeof stall.after_seek === 'boolean' && stall.age_ms + elapsedMs <= 30000;
+    const stalls = sessionStalls(row.recent_stalls, elapsedMs, now);
     const reader = {
       name: plex?.viewer_label ?? null, device: plex?.player_label ?? player ?? client, client,
       title: safeText(row.title, 160) ? row.title : 'Hidden title',
       source: row.source, state: plex?.state, size: count(row.size_bytes),
       ahead: row.source === 'torrent' ? count(row.ahead_bytes) : null,
       stalls: count(row.stalls), failed: count(row.failed_reads),
-      slowUntil: slow ? now + 30001 - stall.age_ms - elapsedMs : null,
+      slowUntil: stalls?.slowUntil ?? null,
+      estimate: fileCoverage(row, activity, plex),
       activity,
       delivery: activity?.delivery_bps ?? null, deliveryAge,
       deliveryUntil: activity ? now + 6001 - deliveryAge : null,
@@ -61,14 +63,12 @@ export function readerMatch(reader, previous, current) {
 export function readerReading(reader, now = Date.now()) {
   const activity = reader.deliveryUntil > now ? reader.activity : null;
   const delivery = activity?.delivery_bps ?? null;
-  let coverage = activity?.buffer_seconds ?? null;
-  if (delivery === 0 && activity.average_bps > 0 && reader.ahead !== null) {
-    coverage = Math.floor(reader.ahead / activity.average_bps);
-  }
+  const estimate = activity && reader.estimate;
   const state = { playing: 'Playing', paused: 'Paused' }[reader.state] ?? 'Unknown';
-  const warning = reader.failed ? 'Failed read' : reader.slowUntil > now ? 'Slow read' : null;
+  const warning = readWarning(reader.failed, reader.slowUntil, now);
   const width = delivery ? Math.min(12, 3 + 3 * Math.log10(1 + delivery / 125000)) : 1.8;
-  return { activity, delivery, coverage, state, warning, width };
+  return { activity, delivery, coverage: estimate?.seconds ?? null, coverageText: estimate?.text ?? '—',
+    state, warning, width };
 }
 
 const shareWidth = share => 3 + 9 * share;
@@ -767,7 +767,7 @@ function viewerList(signal) {
 }
 
 function readerDetails(reader, name, explanation, facts) {
-  const { activity, delivery, coverage, state, warning } = readerReading(reader);
+  const { activity, delivery, coverageText, state, warning } = readerReading(reader);
   name.textContent = [reader.name ?? 'Reader', reader.device ?? 'Unknown device'].join(' · ');
   explanation.textContent = [reader.title, reader.source === 'torrent' ? 'Torrent' : 'Usenet',
     'Plex ' + state.toLowerCase(), warning].filter(Boolean).join(' · ');
@@ -779,7 +779,7 @@ function readerDetails(reader, name, explanation, facts) {
   fact('FUSE delivery', formatRate(delivery));
   fact('Recent average', formatRate(activity?.average_bps ?? null));
   fact('Available ahead', size(reader.ahead));
-  fact('Est. coverage', coverage === null ? '—' : !coverage ? '< 1 s' : '≈ ' + number(coverage) + ' s');
+  fact('Est. coverage', coverageText);
   fact('Stalls', number(reader.stalls));
   fact('Failed reads', number(reader.failed));
   if (activity?.ram_bytes != null) {
@@ -825,7 +825,8 @@ function render(container, { signal }) {
   const name = el('summary');
   const explanation = el('p', 'muted');
   const facts = el('dl', 'net-measures net-reader-facts');
-  details.append(name, explanation, facts);
+  const coverageNote = el('p', 'muted', coverageExplanation);
+  details.append(name, explanation, facts, coverageNote);
   panel.append(heading, rates, graph, legend, scale, breakdown.list, details, metrics.list,
     viewers.section, routesPanel.current, routesPanel.history);
   container.replaceChildren(panel);
@@ -838,6 +839,7 @@ function render(container, { signal }) {
     readers.highlight(key);
     facts.replaceChildren();
     facts.hidden = typeof key === 'string';
+    coverageNote.hidden = key?.source !== 'torrent';
     if (!facts.hidden) return readerDetails(key, name, explanation, facts);
     name.textContent = nodes.find(node => node.key === key).name + ' details';
     explanation.textContent = values[key][1];

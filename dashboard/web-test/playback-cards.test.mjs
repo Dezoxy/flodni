@@ -126,17 +126,20 @@ test('delivery expires with request latency and preserves zero and unknown separ
   }
 });
 
+const active = (patch, elapsed) => row({ plex: { ...plex, state: 'playing' },
+  last_read_offset: 1, last_read_end: 10, ...patch }, elapsed);
+
 test('torrent coverage uses the recent average between reads without changing the sample', () => {
   const quiet = { ...activity, delivery_bps: 0, buffer_seconds: null };
-  const current = row({ activity: quiet }, 5900);
+  const current = active({ activity: quiet }, 5900);
   assert.deepEqual(current.activity, quiet);
   assert.equal(current.coverageSeconds, 3);
-  assert.equal(row().coverageSeconds, 3);
+  assert.equal(active().coverageSeconds, 3);
   for (const ahead_bytes of [0, 9]) {
-    assert.equal(row({ ahead_bytes, activity: quiet }).coverageSeconds, 0);
+    assert.equal(active({ ahead_bytes, activity: quiet }).coverageSeconds, 0);
   }
-  assert.equal(row({ activity: quiet }, 5901).coverageSeconds, undefined);
-  assert.ok(!row({ activity: { ...quiet, buffer_seconds: 3 } }).activity);
+  assert.equal(active({ activity: quiet }, 5901).coverageSeconds, undefined);
+  assert.ok(!active({ activity: { ...quiet, buffer_seconds: 3 } }).activity);
 });
 
 test('coverage stays unknown without a torrent, known bytes ahead or a positive average', () => {
@@ -144,7 +147,7 @@ test('coverage stays unknown without a torrent, known bytes ahead or a positive 
     ram_bytes: null, disk_bytes: null, fetch_bytes: null };
   for (const patch of [{ source: 'usenet' }, { source: 'unknown' }, { ahead_bytes: null },
     { activity: { ...quiet, average_bps: 0 } }, { activity: { ...activity, buffer_seconds: null } }]) {
-    assert.equal(row({ activity: quiet, ...patch }).coverageSeconds, null);
+    assert.equal(active({ activity: quiet, ...patch }).coverageSeconds, null);
   }
 });
 

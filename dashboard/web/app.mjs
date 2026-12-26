@@ -120,12 +120,63 @@ export function sessionActivity({ activity, source, ahead_bytes }, elapsedMs) {
   if (!activity) return;
   const { age_ms, interval_ms, delivery_bps, average_bps, buffer_seconds, ram_bytes, disk_bytes, fetch_bytes } = activity;
   const sources = [ram_bytes, disk_bytes, fetch_bytes];
-  if (![age_ms, interval_ms, delivery_bps, average_bps].every(n => count(n) !== null) ||
+  if (count(elapsedMs) === null || ![age_ms, interval_ms, delivery_bps, average_bps].every(n => count(n) !== null) ||
       age_ms + elapsedMs > 6000 || !interval_ms || interval_ms > 6000 ||
       !(sources.every(n => n === null) || (source === 'torrent' && sources.every(n => count(n) !== null)))) return;
   if (buffer_seconds !== null && (count(ahead_bytes) === null || !delivery_bps || !average_bps ||
       buffer_seconds !== Math.floor(ahead_bytes / average_bps))) return;
   return { age_ms, interval_ms, delivery_bps, average_bps, buffer_seconds, ram_bytes, disk_bytes, fetch_bytes };
+}
+
+export function duration(seconds, compact = false) {
+  if (seconds === null) return '—';
+  const minutes = Math.floor(seconds / 60);
+  const [h, m, s] = compact ? ['h', 'm', 's'] : [' h', ' min', ' s'];
+  if (minutes >= 60) return Math.floor(minutes / 60) + h + ' ' + minutes % 60 + m;
+  return minutes ? minutes + m + ' ' + seconds % 60 + s : seconds + s;
+}
+
+export const scanCap = 1024 ** 3;
+export const coverageExplanation = 'Coverage uses contiguous local bytes ahead at the recent average FUSE rate. ' +
+  'The pump can pass gaps. Plex time and the player’s buffer are separate. ' +
+  '≥ means more data may be ready beyond the 1 GiB scan.';
+
+// Only a fresh positive average can bridge a quiet delivery interval. An
+// explicit null during active delivery means Core withheld the estimate.
+export function fileCoverage(session, activity, plex) {
+  const { source, size_bytes: size, ahead_bytes: ahead, last_read_offset: start, last_read_end: end } = session;
+  if (source !== 'torrent' || !activity?.average_bps || (session.plex && plex?.state !== 'playing') ||
+      (activity.delivery_bps && activity.buffer_seconds === null)) return null;
+  const frontier = session.frontier_offset;
+  if ([size, ahead, start, end].some(value => count(value) === null) ||
+      start > end || end >= size || ahead > Math.min(scanCap, size - end) ||
+      (frontier != null && (count(frontier) === null || frontier < end || frontier - end > ahead))) return null;
+  const seconds = Math.floor(ahead / activity.average_bps);
+  const limited = ahead === scanCap && size - end > scanCap;
+  let text;
+  if (!ahead) text = '0 s';
+  else if (seconds) text = (limited ? '≥ ' : '≈ ') + duration(seconds, true);
+  else if (limited) {
+    const ms = Math.floor(ahead * 1000 / activity.average_bps);
+    text = ms ? '≥ ' + ms + ' ms' : '> 0 s';
+  } else text = '< 1 s';
+  return { seconds, text };
+}
+
+export function sessionStalls(events, elapsedMs, now) {
+  if (count(elapsedMs) === null || !Array.isArray(events) || !events.length || events.length > 8) return;
+  const stalls = [];
+  for (const event of events) {
+    if (count(event?.age_ms) === null || count(event.duration_ms) === null || event.duration_ms < 1000 ||
+        typeof event.after_seek !== 'boolean' || event.age_ms < (stalls.at(-1)?.age_ms ?? 0)) return;
+    stalls.push({ age_ms: event.age_ms, duration_ms: event.duration_ms, after_seek: event.after_seek });
+  }
+  const age = stalls[0].age_ms + elapsedMs;
+  return { recent_stalls: stalls, slowUntil: age <= 30000 ? now + 30001 - age : null };
+}
+
+export function readWarning(failed, slowUntil, now) {
+  return failed ? 'Failed read' : slowUntil > now ? 'Slow read' : null;
 }
 
 export const views = [

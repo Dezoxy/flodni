@@ -27,9 +27,10 @@ In either case, the other counts stay unknown.
   [Plex sessions](playback-api.md#optional-plex-sessions). A confirmed
   session can have no known Plex state.
 - **Attention** counts each sampled session once if any read has failed
-  since it opened or the sample shows a slow read at most 30 seconds old.
-  The 30-second limit applies only to slow reads. Neither signal proves
-  that the player is buffering.
+  since it opened or a slow read completed in the last 30 seconds.
+  Request time counts toward that limit. The badge, count and filter
+  update together between refreshes. Neither signal proves that the
+  player is buffering.
 
 ## Comparing sessions
 
@@ -96,19 +97,19 @@ uniquely identify a session.
   30 seconds. Expand a row to compare **Delivery** for the latest interval
   with that **Recent average**. A quiet interval can show zero between
   bursts of reads.
-- **Est. coverage** divides available bytes ahead by the recent average.
-  When a torrent has a quiet interval, Dashboard uses the fresh byte count
-  and average to estimate coverage even if Core omits the estimate. A dash
-  means the byte count is unknown or the average has reached zero. This
-  estimate can differ from how long the player can keep playing. The
-  delivery panel expires when the sample exceeds six seconds in age.
+- [**Est. coverage**](activity.md#reading-estimated-coverage) divides
+  contiguous local bytes ahead by the recent average FUSE delivery rate.
+  It can span a quiet interval between bursts. The pump can pass gaps.
+  `≥` marks the 1 GiB scan limit when more file remains. A dash means
+  there is no reliable estimate. The delivery panel expires when the
+  sample exceeds six seconds in age.
 - **RAM**, **Disk** and **Fetch** show cumulative bytes delivered through
   each torrent read path. Disk covers warm head and tail windows. Fetch
   can include engine cache hits. The split appears only when all three
   counts are known.
 - **Recent stalls** lists up to eight slow reads, newest first. Each shows
-  its age at refresh, duration and any seek association. A slow read alone
-  cannot establish a playback pause.
+  its age at the displayed sample time, duration and any seek association.
+  A slow read alone cannot establish a playback pause.
 - Download speed and peer and seeder counts cover the whole torrent.
   Several rows may share one swarm. The view drops those figures when
   the sample is missing or more than 45 whole seconds old. Sample age

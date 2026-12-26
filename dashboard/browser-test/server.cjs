@@ -118,7 +118,7 @@ function telemetryCore({ active, age, delivering = true, routes = false }) {
 
 // Keep playback confirmation, Plex state and read trouble independent.
 // Core omits the coverage estimate during a quiet interval, even with a recent average.
-function concurrentCore({ delivery = 3000000 }) {
+function concurrentCore({ delivery = 3000000, expiring }) {
   const [torrent, usenet] = telemetryCore({ active: true, age: 0 }).sessions;
   const clean = { ...session, failed_reads: 0, stalls: 0, stalls_after_seek: 0, max_stall_ms: 0 };
   const sessions = [
@@ -139,12 +139,16 @@ function concurrentCore({ delivery = 3000000 }) {
       reads: 1, failed_reads: 1 },
     { ...core.sessions[1], source: 'usenet', peers: null, rate_bps: null },
   ];
+  if (expiring) {
+    sessions[0].recent_stalls[0].age_ms = 29000;
+    sessions[5].recent_stalls[0].age_ms = 29500;
+  }
   return { ...core, open_sessions: sessions.length, sessions };
 }
 
 // One profile on two devices, a missing match, an expired sample and
 // measured zero. The remaining sessions fill out the visible row limit.
-function readerGroup({ count, reverse, duplicate, ramOnly }) {
+function readerGroup({ count, reverse, duplicate, ramOnly, expiring }) {
   const [torrent, paused, unmatched] = concurrentCore({}).sessions;
   const sessions = Array.from({ length: count }, (_, i) => {
     if (i === 1) return {
@@ -160,6 +164,7 @@ function readerGroup({ count, reverse, duplicate, ramOnly }) {
         delivery_bps: i === 4 ? 0 : 3000000, buffer_seconds: i === 4 ? null : 256 },
     };
   });
+  if (expiring) sessions[0].recent_stalls[0].age_ms = 29000;
   if (duplicate) sessions[1] = sessions[0];
   if (reverse) sessions.reverse();
   if (ramOnly) {
