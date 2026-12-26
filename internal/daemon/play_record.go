@@ -326,7 +326,7 @@ func (h *MkvHandle) finishIdlePlay() {
 		plays.mu.Unlock()
 		return
 	}
-	delete(plays.m, h.path)
+	a = takePlayLocked(h.path)
 	plays.mu.Unlock()
 	markPlayEnded(h.path, a.hash)
 	a.emit()
@@ -382,10 +382,32 @@ func (ps *PlaybackState) stopWebhook(path string) time.Time {
 	return stoppedAt
 }
 
+// Capture the anonymous result at the ownership transfer, before a verdict
+// or log can block and leave shutdown unable to find the play. record only
+// updates bounded memory and signals the writer. It never waits for disk.
+func (a *playAcc) recordHistoryLocked() {
+	processPlaybackHistory.Load().record(playHistoryEvent{
+		outcome: playOutcomeNames[a.summary.outcome()], failures: a.summary.failures,
+		eligible: a.sessions > 0, stalls: a.stalls(), stallMS: time.Duration(a.stalledNS).Milliseconds(),
+	})
+}
+
 func takePlayLocked(path string) *playAcc {
 	a := plays.m[path]
-	delete(plays.m, path)
+	if a != nil {
+		a.recordHistoryLocked()
+		delete(plays.m, path)
+	}
 	return a
+}
+
+func takeAllPlaysLocked() map[string]*playAcc {
+	pending := plays.m
+	for _, a := range pending {
+		a.recordHistoryLocked()
+	}
+	plays.m = nil
+	return pending
 }
 
 // markPlayEnded flags the path's last closed session as the end of a play, if a read
@@ -403,8 +425,7 @@ func markPlayEnded(path, hash string) {
 // finishAllPlays ends every play in progress at shutdown, after the sessions are closed.
 func finishAllPlays() {
 	plays.mu.Lock()
-	pending := plays.m
-	plays.m = nil
+	pending := takeAllPlaysLocked()
 	plays.mu.Unlock()
 	for path, a := range pending {
 		markPlayEnded(path, a.hash)
