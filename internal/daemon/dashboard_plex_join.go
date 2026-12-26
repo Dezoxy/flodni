@@ -51,10 +51,16 @@ func newDashboardPlexSource(source, mount string) *dashboardPlexPoller {
 	if err != nil {
 		return nil
 	}
-	return newDashboardPlexPoller(func() []dashboardPlexOpen {
-		var opens []dashboardPlexOpen
+	census := func(limit int) []dashboardPlexOpen {
+		opens := []dashboardPlexOpen{} // nil is reserved for an incomplete census
 		complete := true
+		visited := 0
 		app.activeHandles.Range(func(k, _ any) bool {
+			visited++
+			if limit > 0 && visited > limit {
+				complete = false
+				return false
+			}
 			h := k.(*MkvHandle)
 			if h.released.Load() {
 				return true
@@ -88,7 +94,10 @@ func newDashboardPlexSource(source, mount string) *dashboardPlexPoller {
 			})
 		}
 		return opens
-	})
+	}
+	p := newDashboardPlexPoller(func() []dashboardPlexOpen { return census(0) })
+	p.openWithin = census
+	return p
 }
 
 func dashboardPlexRows(visible bool) dashboardPlexMatches {

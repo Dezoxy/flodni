@@ -599,6 +599,8 @@ func Run() {
 	go runLinkedWalker(&app.linked, linkedRoots, backgroundStopChan, linkedWalkInterval, linkedWalkDebounce)
 	startSwarmSnapshot(engineSwarmSource, backgroundStopChan, logger)
 	go runDashboardActivity(backgroundStopChan)
+	// MemoryStats reads the recycled-buffer pool anchored above.
+	go processEngineHealth.run(backgroundStopChan)
 	if net, err := torr.ScrapeNetwork(); err != nil {
 		// Fail closed: with a proxy that cannot be used, a scrape would leave from the real address.
 		logger.Info(fmt.Sprintf("[Scrape] tracker scrape not started: %v", err), "err", err)
