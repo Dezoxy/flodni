@@ -68,6 +68,10 @@ type deliveryKey struct{}
 // The original read and its bounded refills run serially in one request.
 // Concurrent reads of the same handle each have their own request.
 type deliveryRequest struct {
+	off, startedAt int64        // original FUSE request, including all its refills
+	owner          *TTFFSession // captured before dispatch, including delayed checked work
+	failed         atomic.Bool
+	resultOrder    atomic.Uint64
 	// A checked read completes the request, possibly from both windows and the engine.
 	parts [shortReadRefillAttempts + 3]deliveryPart
 	count int
@@ -91,6 +95,9 @@ func (d *deliveryRequest) commit(size int) {
 		deliveredTorrent[part.src].Add(int64(n))
 		if part.session != nil {
 			part.session.delivered[part.src].Add(int64(n))
+			if n > 0 {
+				part.session.notePlayDelivery(d, part.src, int64(n))
+			}
 		}
 		size -= n
 	}

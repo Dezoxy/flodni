@@ -100,7 +100,7 @@ func TestResumedSessionVerdictFloor(t *testing.T) {
 			first.closeSession()
 			kinds = nil
 
-			ttffReadFailed(path) // the first read after the close fails
+			ttffReadFailed(t.Context(), path) // the first read after the close fails
 			ns := mustSession(t, path)
 			if ns.resumedFrom != first.id || !ns.readFailed.Load() {
 				t.Fatalf("failed read did not open a linked session: %+v", ns.record(time.Time{}, false))

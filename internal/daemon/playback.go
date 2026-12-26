@@ -8,13 +8,16 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anacrolix/torrent/metainfo"
+	"github.com/cespare/xxhash/v2"
 )
 
 // PlaybackState traccia lo stato di una sessione di visione reale
 type PlaybackState struct {
+	removed     atomic.Bool // a matched webhook can outlive library invalidation
 	mu          sync.RWMutex
 	Path        string
 	Hash        string // InfoHash for GoStorm priority management
@@ -39,6 +42,13 @@ type PlaybackState struct {
 	coldConfirmed  bool      // a play/resume was confirmed, so a later stop must be persisted
 }
 
+// A cold open can replace the registry entry before invalidation retires
+// the previous state. A matched webhook or delayed save still holds it.
+func (ps *PlaybackState) superseded() bool {
+	current, ok := app.playbackRegistry.Load(ps.Path)
+	return ps.removed.Load() || (ok && current != ps)
+}
+
 func (ps *PlaybackState) SetHealthy(healthy bool) {
 	ps.mu.Lock()
 	ps.setHealthyLocked(healthy)
@@ -56,10 +66,14 @@ func (ps *PlaybackState) confirmWebhook(received time.Time, play, early bool) bo
 func (ps *PlaybackState) confirmSource(received time.Time, play, early bool, generation uint64) bool {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
+	if ps.superseded() {
+		return false
+	}
 	started := !ps.IsHealthy
 	if early && (!started || !received.After(ps.ConfirmedAt)) {
 		return false
 	}
+	confirmPlay(ps.Path, ps.Hash, started)
 	ps.IsStopped = false
 	ps.setHealthyLocked(true)
 	// Order retry evidence by receipt. A delayed play must neither
@@ -485,12 +499,42 @@ func shouldDropTorrentPriority(hash, excludePath string) bool {
 	return hash != "" && !anyLiveHandleForHashExcept(hash, excludePath)
 }
 
+// Only persistence takes these bounded path locks. A save already
+// queued at SQLite must finish before the removed source is forgotten.
+var playbackWrites [64]sync.Mutex
+
+func playbackWriteLock(path string) *sync.Mutex {
+	return &playbackWrites[xxhash.Sum64String(path)%uint64(len(playbackWrites))]
+}
+
+func forgetRemovedPlayback(path, hash string) {
+	if stateDB == nil || hash == "" {
+		return
+	}
+	mu := playbackWriteLock(path)
+	mu.Lock()
+	defer mu.Unlock()
+	if current, ok := app.playbackRegistry.Load(path); ok && current.(*PlaybackState).Hash == hash {
+		return // a new owner of the same hash can already have saved
+	}
+	if err := stateDB.DeletePlaybackStateForHash(path, hash); err != nil {
+		logger.Warn("Failed to retire playback state", "file", filepath.Base(path), "err", err)
+	}
+}
+
 // V750: Persist a PlaybackState to SQLite (best-effort)
 func savePlaybackStateToDB(ps *PlaybackState) {
 	if stateDB == nil {
 		return
 	}
+	mu := playbackWriteLock(ps.Path)
+	mu.Lock()
+	defer mu.Unlock()
 	ps.mu.RLock()
+	if ps.superseded() {
+		ps.mu.RUnlock()
+		return // a delayed save must not overwrite the replacement
+	}
 	if ps.coldStub != nil && !ps.coldConfirmed {
 		ps.mu.RUnlock()
 		return // a cold scan must not turn thousands of untouched files into playback rows

@@ -66,6 +66,11 @@ scraper on the same host or Docker network.
 | `flodni_sessions_closed_total` | counter | `outcome` | Closed sessions: `served`, `probe`, `unserved`, `dead_swarm`. |
 | `flodni_plays_total` | counter | `stalled` | Confirmed plays that ended, one per `[Play]` line (see [Logging](logging.md#logging)). `stalled` is `true` when the play had at least one stall. Both from 0. |
 | `flodni_play_start_seconds` | histogram | none | Open to the first raw byte of the first session of each confirmed play that ended, in seconds. Recorded before subtitle projection. |
+| `flodni_play_outcomes_total` | counter | `outcome` | All [confirmed play outcomes](#confirmed-play-outcomes), including zero-byte starts. |
+| `flodni_play_failed_reads_total` | counter | none | Failed demand requests in ended confirmed plays, including recovered failures. |
+| `flodni_play_first_deep_read_failures_total` | counter | none | Confirmed plays whose first observed deep or tail request failed. |
+| `flodni_play_cache_only_failures_total` | counter | none | Failed starts that delivered only RAM or SSD bytes. |
+| `flodni_play_time_to_first_swarm_byte_seconds` | histogram | none | First session open to the first positive unchecked engine fetch with active peers. A proxy for swarm delivery. |
 | `flodni_dead_swarm_verdicts_total` | counter | `reason`, `source` | Dead-swarm verdicts by failure reason and source (`mount`, `wake` or `probe`). |
 | `flodni_swarm_probes_total` | counter | `outcome`, `reason` | Library probes by verdict and reason. No hash or path labels. |
 | `flodni_swarm_probe_duration_seconds` | histogram | `outcome` | Time spent checking swarm readability, including the wake. |
@@ -312,6 +317,65 @@ budgets and playback controls unchanged.
   there. Records of torrents that left the library are not subtracted (a
   startup prune removes them), and `never_read` stops at 0 rather than
   going negative.
+
+## Confirmed play outcomes
+
+[IMPLEMENTED] Count each chain of confirmed sessions on a path once. It
+ends at a stop webhook, shutdown, successful library removal, or when both
+the session has closed and the last handle has been released. Removal also
+ends a paused play whose handles have been retired. A webhook already
+matched to the removed file cannot close its replacement's play. A new
+webhook naming only a reused path cannot distinguish the two files.
+
+Pauses can span sessions. A stop takes a snapshot of the open session.
+It includes evidence from before initial confirmation and excludes results
+reported after the snapshot.
+A fresh playback confirmation after a stop on the same open session starts
+a new interval at reconfirmation. Requests started earlier cannot add
+bytes, failures or a swarm sample to this interval, even if they finish
+later. A worker that finishes after its session closes cannot add a
+failure to a new session on the same path. Repeated notifications during
+a play keep the current interval. An unconfirmed scan contributes nothing.
+A webhook with no matching session has no read evidence to count.
+
+Progress requires successful FUSE replies from RAM or the engine, totaling
+at least 1 MiB or more than 64 KiB from requests starting at 8 MiB or
+later. Requests starting in a separate tail window and bytes from either
+SSD warmup window add no progress. This excludes even a large cached SSD
+header. RAM can contain pump data or repeated header reads. The thresholds
+estimate progress from bytes served and cannot establish what was watched.
+
+| `outcome` | Observation |
+| --- | --- |
+| `failed_start` | A failed read and insufficient progress by the end. |
+| `interrupted` | Progress, then a failure with no later qualifying RAM or engine delivery. |
+| `served` | Progress and either no failures or a later qualifying delivery after the last failure. |
+| `short` | Insufficient progress and no failed read, including a stop before any data. |
+
+A failed read is an exhausted demand fetch, an unfillable short read or a
+live range deadline with zero bytes. A refill and its parent count once
+here. A timeout counts in FUSE completion order. If a checked worker
+reports it after a successful retry, that retry still counts as recovery.
+Only evidence available at the snapshot counts. The session's
+`failed_reads` retains its raw observations and can include both a refill
+and its parent. A short or failed engine fetch during a checked repair also
+counts here, without adding a session failure or changing the swarm
+verdict. A missing local proof alone does not count. Caller cancellations,
+budget and wake refusals, and time spent waiting for a slot do not count.
+A slow success can still count as a stall. Recovery leaves the failed-read
+count intact. For the first deep failure, compare
+the start times of completed or failed requests beginning at 8 MiB or
+later or in the tail. A discarded prefix cannot turn a failure into a
+successful reply. Cache-only failures require some delivered cache bytes
+and no delivered engine bytes.
+
+The swarm histogram uses the earliest positive raw fetch while the engine
+reports active peers. It includes pauses since the first session opened.
+An engine fetch can return resident bytes or a prefix later discarded by
+FUSE. The observation cannot prove a peer supplied those bytes. RAM, SSD
+and checked repairs never produce this sample. Plays without such evidence
+add no observation. The [play log](logging.md#logging) and the existing
+stall and start metrics keep their original playback filter.
 
 ## Stall cause
 

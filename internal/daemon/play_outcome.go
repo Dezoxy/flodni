@@ -1,0 +1,187 @@
+package daemon
+
+import (
+	"context"
+	"sync/atomic"
+	"time"
+
+	"flodni/internal/warmup"
+)
+
+const (
+	playFailedStart = iota
+	playInterrupted
+	playServed
+	playShort
+)
+
+var playOutcomeNames = [...]string{"failed_start", "interrupted", "served", "short"}
+
+// The read path only publishes counters and timestamps. Only a final FUSE
+// reply advances playback. A short inner read can still end in EIO.
+type playReads struct {
+	body, deepBody                     atomic.Int64
+	failures                           atomic.Int64
+	lastFailure, lastProgress          atomic.Uint64
+	firstDeepSuccess, firstDeepFailure atomic.Int64
+	firstSwarm                         atomic.Int64
+}
+
+// Order terminal FUSE results, independent of wall-clock changes and the
+// order in which abandoned workers eventually supply failure evidence.
+var playResultSeq atomic.Uint64
+
+func (d *deliveryRequest) playResultOrder() uint64 {
+	if d == nil {
+		return playResultSeq.Add(1)
+	}
+	if order := d.resultOrder.Load(); order != 0 {
+		return order
+	}
+	d.resultOrder.CompareAndSwap(0, playResultSeq.Add(1))
+	return d.resultOrder.Load()
+}
+
+func latestResult(dst *atomic.Uint64, order uint64) {
+	for old := dst.Load(); order > old; old = dst.Load() {
+		if dst.CompareAndSwap(old, order) {
+			return
+		}
+	}
+}
+
+func earliestRead(dst *atomic.Int64, at int64) {
+	for old := dst.Load(); old == 0 || at < old; old = dst.Load() {
+		if dst.CompareAndSwap(old, at) {
+			return
+		}
+	}
+}
+
+func (s *TTFFSession) playInterval(d *deliveryRequest) *playCounters {
+	if r := s.replay.Load(); r != nil {
+		if !r.includes(d) {
+			return nil
+		}
+		return &r.playCounters
+	}
+	return &s.playCounters
+}
+
+// A failed refill and the outer unfillable read are one failed FUSE request.
+// The worker of a timed-out checked read can report its evidence asynchronously.
+func (s *TTFFSession) notePlayFailure(ctx context.Context) {
+	d, _ := ctx.Value(deliveryKey{}).(*deliveryRequest)
+	c := s.playInterval(d)
+	if c == nil {
+		return
+	}
+	p := &c.play
+	if d != nil {
+		if d.failed.Swap(true) {
+			return
+		}
+		if s.deepRead(d.off) {
+			earliestRead(&p.firstDeepFailure, d.startedAt)
+		}
+	}
+	latestResult(&p.lastFailure, d.playResultOrder())
+	p.failures.Add(1)
+}
+
+func (s *TTFFSession) deepRead(off int64) bool {
+	return off >= ttffDeepReadOff || (s.size > 0 && off >= warmup.TailStart(s.size))
+}
+
+func (s *TTFFSession) notePlayDelivery(d *deliveryRequest, src ttffSource, n int64) {
+	c := s.playInterval(d)
+	if c == nil {
+		return
+	}
+	if c != &s.playCounters {
+		c.delivered[src].Add(n)
+	}
+	p := &c.play
+	if s.deepRead(d.off) {
+		earliestRead(&p.firstDeepSuccess, d.startedAt)
+	}
+	if src != srcFetchBlock && src != srcRACacheHit {
+		return
+	}
+	// The warmup windows and a tail seek alone cannot establish progress.
+	if tail := warmup.TailStart(s.size); tail > 0 && d.off >= tail {
+		return
+	}
+	p.body.Add(n)
+	if d.off >= ttffDeepReadOff {
+		p.deepBody.Add(n)
+	}
+	latestResult(&p.lastProgress, d.playResultOrder())
+}
+
+// playSummary contains no path, hash or viewer identity.
+type playSummary struct {
+	openedAt, firstSwarm               int64
+	firstDeepSuccess, firstDeepFailure int64
+	body, deepBody                     int64
+	cache, fetched                     int64
+	failures                           int64
+	lastFailure, lastProgress          uint64
+}
+
+func earlierRead(a, b int64) int64 {
+	if a == 0 || b > 0 && b < a {
+		return b
+	}
+	return a
+}
+
+func (a *playSummary) merge(s *TTFFSession) {
+	c, opened := &s.playCounters, s.openedAt.Load()
+	if r := s.replay.Load(); r != nil {
+		c, opened = &r.playCounters, r.openedAt
+	}
+	p, d := &c.play, c.delivered.snapshot()
+	a.openedAt = earlierRead(a.openedAt, opened)
+	a.firstSwarm = earlierRead(a.firstSwarm, p.firstSwarm.Load())
+	a.firstDeepSuccess = earlierRead(a.firstDeepSuccess, p.firstDeepSuccess.Load())
+	a.firstDeepFailure = earlierRead(a.firstDeepFailure, p.firstDeepFailure.Load())
+	a.cache += d.RAMBytes + d.WarmupHeadBytes + d.WarmupTailBytes
+	a.fetched += d.FetchBytes
+	a.body += p.body.Load()
+	a.deepBody += p.deepBody.Load()
+	a.failures += p.failures.Load()
+	a.lastFailure = max(a.lastFailure, p.lastFailure.Load())
+	a.lastProgress = max(a.lastProgress, p.lastProgress.Load())
+}
+
+func (a playSummary) outcome() int {
+	progress := a.body >= ttffProbeMinRead || a.deepBody > ttffTailMinRead
+	if a.failures > 0 {
+		if !progress {
+			return playFailedStart
+		}
+		if a.lastFailure > a.lastProgress {
+			return playInterrupted
+		}
+	}
+	if progress {
+		return playServed
+	}
+	return playShort
+}
+
+func (a playSummary) count() {
+	outcome := a.outcome()
+	playStats.outcomes[outcome].Add(1)
+	playStats.failedReads.Add(a.failures)
+	if a.firstDeepFailure > 0 && (a.firstDeepSuccess == 0 || a.firstDeepFailure < a.firstDeepSuccess) {
+		playStats.deepFailures.Add(1)
+	}
+	if outcome == playFailedStart && a.cache > 0 && a.fetched == 0 {
+		playStats.cacheFailures.Add(1)
+	}
+	if a.firstSwarm > 0 && a.openedAt > 0 {
+		playStats.firstSwarm.Add(time.Duration(a.firstSwarm - a.openedAt))
+	}
+}

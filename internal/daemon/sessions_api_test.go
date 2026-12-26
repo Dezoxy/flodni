@@ -231,7 +231,7 @@ func TestCloseSessionOutcome(t *testing.T) {
 			sessions.Store(s.path, s)
 			s.recordRead(srcWarmupHead, time.Millisecond, 0, 0)
 			if tt.fail {
-				ttffReadFailed(s.path)
+				ttffReadFailed(t.Context(), s.path)
 			}
 			s.closeSession()
 			got := closedSessions.newestFirst()
@@ -265,7 +265,7 @@ func TestSessionRecordKeepaliveFields(t *testing.T) {
 	// A webhook confirms the path while the session is open: the flag sticks, also
 	// after a stop webhook clears the state.
 	ps, _ := app.playbackRegistry.Load(s.path)
-	ps.(*PlaybackState).SetHealthy(true)
+	ps.(*PlaybackState).confirmWebhook(time.Now(), true, false)
 	noteConfirmedLate(s.path)
 	ps.(*PlaybackState).IsHealthy = false
 	ps.(*PlaybackState).IsStopped = true
@@ -307,7 +307,7 @@ func TestCloseAllSessions(t *testing.T) {
 		s.lastOff.Store(-1)
 		sessions.Store(path, s)
 		if fail {
-			ttffReadFailed(path)
+			ttffReadFailed(t.Context(), path)
 		}
 		return s
 	}

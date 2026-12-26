@@ -303,7 +303,7 @@ func (h *MkvHandle) startPumpWithResume(finalHash string, fileIdx int, useDB boo
 			// DB so a mid-file resume still anchors the pump at the real position instead
 			// of starting from 0 while the player is served entirely by FetchBlock.
 			if !seeded && useDB && stateDB != nil {
-				if rec, err := stateDB.LoadPlaybackStateByPath(h.path); err == nil && rec != nil && rec.LastSeekOff > 0 {
+				if rec, err := stateDB.LoadPlaybackStateByPath(h.path); err == nil && rec != nil && rec.Hash == finalHash && rec.LastSeekOff > 0 {
 					if h.seedResumeAnchor(nil, rec.LastSeekOff) {
 						logger.Info(fmt.Sprintf("[ResumeAnchor] Seeded pump start from DB: %.1fMB", float64(rec.LastSeekOff)/(1<<20)))
 					}

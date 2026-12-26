@@ -175,6 +175,16 @@ func collectProm(w *promtext.Writer) {
 		"Open to the first byte served, for the first session of each confirmed play that ended: how long the viewer waited for it to start.",
 		promHistogram(&playStats.start))
 
+	outcomes := make([]promtext.Sample, 0, len(playOutcomeNames))
+	for i, name := range playOutcomeNames {
+		outcomes = append(outcomes, promSample(playStats.outcomes[i].Load(), lbl("outcome", name)))
+	}
+	w.Counter("flodni_play_outcomes_total", "Confirmed plays by final read outcome, including plays below the playback threshold.", outcomes...)
+	w.Counter("flodni_play_failed_reads_total", "Failed demand reads in ended confirmed plays, including failures followed by recovery.", promSample(playStats.failedReads.Load()))
+	w.Counter("flodni_play_first_deep_read_failures_total", "Confirmed plays whose first observed deep or tail request failed.", promSample(playStats.deepFailures.Load()))
+	w.Counter("flodni_play_cache_only_failures_total", "Failed starts with cache replies and no delivered engine bytes.", promSample(playStats.cacheFailures.Load()))
+	w.Histogram("flodni_play_time_to_first_swarm_byte_seconds", "First confirmed session open to the first positive unchecked engine fetch with active peers, a proxy for swarm delivery.", promHistogram(&playStats.firstSwarm))
+
 	closed := make([]promtext.Sample, 0, len(sessionOutcomes))
 	for i, o := range sessionOutcomes {
 		closed = append(closed, promSample(sessionsClosedByOutcome[i].Load(), lbl("outcome", o)))

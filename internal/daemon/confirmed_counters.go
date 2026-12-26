@@ -161,7 +161,7 @@ const watchCreditStep = time.Second
 // on the read path, so it is reached once per step only; the reads in between cost one
 // atomic load. The time only moves forward (a compare-and-swap loop), so reads racing on
 // the session credit each stretch once, and nothing is allocated here.
-func (s *TTFFSession) creditWatchTime(nowN int64) {
+func (s *TTFFSession) creditWatchTime(nowN int64, replay *playReplay) {
 	for {
 		prev := s.watchPrevAt.Load()
 		if prev != 0 && nowN-prev < int64(watchCreditStep) {
@@ -176,6 +176,9 @@ func (s *TTFFSession) creditWatchTime(nowN int64) {
 		if gap := min(time.Duration(nowN-prev), watchCreditCap); hashConfirmed(s.hash) {
 			confirmedPlaybackNS.Add(int64(gap))
 			s.watchNS.Add(int64(gap))
+			if replay != nil {
+				replay.watchNS.Add(min(int64(gap), max(nowN-replay.openedAt, 0)))
+			}
 		}
 		return
 	}
@@ -296,11 +299,9 @@ func countReopen(path, hash string) {
 // of the path: the session's hash, else the registry state's, by cause, origin and role, and
 // again by origin, peer verdict and slots. off and n are the read's offset and returned bytes, d
 // how long it took.
-func countStall(path string, cause, role int, off int64, n int, d time.Duration) {
+func countStall(path string, cause, role int, off int64, n int, d time.Duration, sess *TTFFSession, replay *playReplay) {
 	hash, fileIdx := "", 0
-	var sess *TTFFSession
-	if v, ok := sessions.Load(path); ok {
-		sess = v.(*TTFFSession)
+	if sess != nil {
 		hash, fileIdx = sess.hash, sess.fileIndex
 	}
 	if hash == "" {
@@ -325,5 +326,8 @@ func countStall(path string, cause, role int, off int64, n int, d time.Duration)
 	}
 	if sess != nil {
 		sess.noteStall(origin, role, ev, d)
+	}
+	if replay != nil {
+		replay.noteStall(origin, role, ev, d)
 	}
 }
