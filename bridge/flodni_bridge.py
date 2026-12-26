@@ -3044,8 +3044,95 @@ NZB_DETAILS = {
 }
 
 
+USENET_JOB_LIMIT = 2
+NZB_REPLY_LIMIT = 128 * 1024
+ACTIVITY_MAX = (1 << 53) - 1
+
+
+class UsenetActivity:
+    """Fixed process counters, independent of daily statistics and job recovery."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.values = dict.fromkeys(
+            (
+                "slots_active",
+                "slots_peak",
+                "wait_ms",
+                "wait_count",
+                "probe_ms",
+                "probe_count",
+                "retries",
+                "refusals",
+                "admission_unavailable",
+                "invalid_upload",
+                "upload_busy",
+                "slots_busy",
+                "admission_rejected",
+                "article_missing",
+                "core_busy",
+                "core_timeout",
+                "core_failure",
+                "core_malformed",
+                "core_storage",
+                "provider_timeout",
+                "provider_other",
+                "staging_failure",
+                "bridge_storage",
+                "journal_failure",
+                "worker_failure",
+                "transport_failure",
+            ),
+            0,
+        )
+
+    def record(self, **increments):
+        # Never acquire a journal or semaphore, do I/O or call out under this lock.
+        with self.lock:
+            for name, amount in increments.items():
+                self.values[name] = min(ACTIVITY_MAX, self.values[name] + amount)
+            self.values["slots_peak"] = max(
+                self.values["slots_peak"], self.values["slots_active"]
+            )
+
+    def local_failure(self, operation, error):
+        full = isinstance(error, OSError) and error.errno in (
+            errno.ENOSPC,
+            errno.EDQUOT,
+        )
+        self.record(bridge_storage=int(full), **{operation: 1})
+
+    def snapshot(self):
+        if not self.lock.acquire(blocking=False):
+            return None
+        try:
+            return self.values | {"slots_limit": USENET_JOB_LIMIT}
+        finally:
+            self.lock.release()
+
+
 class UnsupportedNZB(Exception):
-    pass
+    def __init__(self, message, *, missing=False):
+        super().__init__(message)
+        self.missing = missing
+
+
+class TemporaryNZBError(OSError):
+    """Only a status-checked, fixed cause crosses the transport boundary."""
+
+    def __init__(self, reply):
+        cause = {
+            429: "core_busy",
+            409: "core_storage",
+            507: "core_storage",
+            504: "core_timeout",
+        }.get(reply.status, "core_failure")
+        if reply.status in (502, 504):
+            codes = reply.headers.get_all("X-Flodni-NZB-Failure", [])
+            if len(codes) == 1 and codes[0] in ("provider_timeout", "provider_other"):
+                cause = codes[0]
+        self.cause = cause
+        super().__init__(cause)
 
 
 def usenet_ready(*, require_archive_key=False):
@@ -3159,6 +3246,31 @@ def check_running_usenet(*, require_archive_key=False):
         return False
 
 
+def _nzb_reply(reply, deadline):
+    lengths = reply.headers.get_all("Content-Length", [])
+    encodings = reply.headers.get_all("Transfer-Encoding", [])
+    if encodings and (lengths or len(encodings) != 1 or not reply.chunked):
+        raise ValueError("ambiguous NZB response framing")
+    if lengths and (
+        len(lengths) != 1
+        or not re.fullmatch("[0-9]+", lengths[0])
+        or int(lengths[0]) > NZB_REPLY_LIMIT
+    ):
+        raise ValueError("invalid NZB response length")
+    try:
+        raw = _bounded_body(reply, deadline, NZB_REPLY_LIMIT)
+    except http.client.IncompleteRead:
+        raise ValueError("incomplete NZB response") from None
+    if lengths and int(lengths[0]) != len(raw):
+        raise ValueError("incomplete NZB response")
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=unique_fields,
+        parse_constant=finite_number,
+        parse_float=finite_number,
+    )
+
+
 def submit_nzb(data):
     # A fixed endpoint, no redirects and no response text in errors or history.
     url = urllib.parse.urlsplit(FLODNI_URL)
@@ -3167,6 +3279,7 @@ def submit_nzb(data):
         if url.scheme == "https"
         else http.client.HTTPConnection
     )
+    deadline = time.monotonic() + 330
     with contextlib.closing(client(url.netloc, timeout=330)) as conn:
         conn.request(
             "POST",
@@ -3196,11 +3309,12 @@ def submit_nzb(data):
                         f"Usenet NZB rejected status={reply.status} reason={code}{log_detail}"
                     )
                 raise UnsupportedNZB(
-                    f"{message} (Flodni HTTP {reply.status}, {code}{history_detail})"
+                    f"{message} (Flodni HTTP {reply.status}, {code}{history_detail})",
+                    missing=reply.status == 422 and code == "article_missing",
                 )
             if reply.status != 201:
-                raise OSError
-            return json.loads(reply.read(128 * 1024))
+                raise TemporaryNZBError(reply)
+            return _nzb_reply(reply, deadline)
 
 
 def nzb_files(answer):
@@ -3309,7 +3423,8 @@ class Usenet:
         self.lock = threading.Lock()
         # Flodni admits one probe at a time. Hold at most one more NZB in memory.
         self.probe = threading.Lock()
-        self.slots = threading.BoundedSemaphore(2)
+        self.slots = threading.BoundedSemaphore(USENET_JOB_LIMIT)
+        self.activity = UsenetActivity()
         self.uploads = threading.BoundedSemaphore(2)
         self.path = STATE_DIR / "usenet.json"
         self.jobs = self.load_jobs()
@@ -3386,19 +3501,28 @@ class Usenet:
                 raise ValueError("invalid Usenet job journal")
         return rows
 
-    @staticmethod
-    def clean_held_staging(job):
+    def clean_held_staging(self, job):
         try:
             job_links(job)
         except FileNotFoundError:
             pass
-        except OSError:
+        except OSError as error:
+            self.activity.local_failure("staging_failure", error)
             # Leave the hold in place. Removing it requires successful cleanup.
             log("Usenet held job staging cleanup unavailable")
 
     def save(self):
-        save_journal(self.path, self.jobs)
+        try:
+            save_journal(self.path, self.jobs)
+        except Exception as error:
+            self.activity.local_failure("journal_failure", error)
+            raise
         self.outcomes.committed(self.jobs)
+
+    def release_slot(self):
+        # Decrement first so a newly admitted worker cannot inflate the peak.
+        self.activity.record(slots_active=-1)
+        self.slots.release()
 
     def add(self, category, filename, data):
         digest = hashlib.sha256(data).hexdigest()
@@ -3412,8 +3536,11 @@ class Usenet:
                     return job["nzo_id"]
                 retry = retry or job["nzo_id"] not in self.outcomes.pending
             if not self.slots.acquire(blocking=False):
+                self.activity.record(refusals=1, slots_busy=1)
                 delta["saturated"] += 1
                 return None
+            queued_at = time.monotonic_ns()
+            self.activity.record(slots_active=1)
             # Start before publishing. Until the journal commits, add owns
             # the slot and the worker cannot submit or release it.
             committed = False
@@ -3422,10 +3549,12 @@ class Usenet:
                 with self.lock:
                     if not committed:
                         return
-                self.file(uid, data)
+                self.file(uid, data, queued_at)
 
-            uid = uuid.uuid4().hex
+            uid = None
+            started = False
             try:
+                uid = uuid.uuid4().hex
                 self.jobs[uid] = {
                     "nzo_id": uid,
                     "category": category,
@@ -3438,16 +3567,53 @@ class Usenet:
                 threading.Thread(
                     target=file_if_committed, args=(uid, data), daemon=True
                 ).start()
+                started = True
                 self.save()
             except Exception:
                 self.jobs.pop(uid, None)
-                self.slots.release()
+                self.activity.record(refusals=1, worker_failure=int(not started))
+                self.release_slot()
                 raise
             committed = True
+            if retry:
+                self.activity.record(retries=1)
             delta.update(jobs=1, retries=int(retry))
             return uid
 
-    def file(self, uid, data):
+    def timed_probe(self, data, queued_at):
+        """One completion per actual request, independent of later removal or staging."""
+        start = time.monotonic_ns()
+        cause = None
+        try:
+            return nzb_files(submit_nzb(data))
+        except UnsupportedNZB as error:
+            cause = "article_missing" if error.missing else "admission_rejected"
+            raise
+        except TemporaryNZBError as error:
+            cause = error.cause
+            raise
+        except (OSError, http.client.HTTPException):
+            cause = "transport_failure"
+            raise
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            cause = "core_malformed"
+            raise
+        except Exception:
+            cause = "worker_failure"
+            raise
+        finally:
+            elapsed = time.monotonic_ns() - start
+            self.activity.record(
+                wait_count=1,
+                wait_ms=max(0, start - queued_at) // 1_000_000,
+                probe_count=1,
+                probe_ms=max(0, elapsed) // 1_000_000,
+                **({cause: 1} if cause else {}),
+            )
+
+    def file(self, uid, data, queued_at=None):
+        if queued_at is None:
+            queued_at = time.monotonic_ns()
         rejection_message = ""
         try:
             try:
@@ -3455,12 +3621,16 @@ class Usenet:
                     with self.lock:
                         if uid not in self.jobs:
                             return
-                    paths, size = nzb_files(submit_nzb(data))
+                    paths, size = self.timed_probe(data, queued_at)
                 with self.outcomes.updating(self.lock):
                     job = self.jobs.get(uid)
                     if job is None:  # removed while the request was in flight
                         return
-                    job_links(job, paths)
+                    try:
+                        job_links(job, paths)
+                    except Exception as error:
+                        self.activity.local_failure("staging_failure", error)
+                        raise
                     job.update(status="Completed", bytes=size)
                     try:
                         self.save()
@@ -3495,7 +3665,7 @@ class Usenet:
         except OSError:
             log("Usenet job state could not be saved")
         finally:
-            self.slots.release()
+            self.release_slot()
 
     def poll(self, mode, fields):
         category = fields.get("category")
@@ -3572,13 +3742,13 @@ class Usenet:
                 # behind but cannot resurrect a Completed job with no file.
                 self.clean_removed_staging(job)
 
-    @staticmethod
-    def clean_removed_staging(job):
+    def clean_removed_staging(self, job):
         try:
             job_links(job)
         except FileNotFoundError:
             pass
-        except OSError:
+        except OSError as error:
+            self.activity.local_failure("staging_failure", error)
             log("Usenet job removed; staging cleanup incomplete")
 
 
@@ -3788,6 +3958,8 @@ class Bridge(BaseHTTPRequestHandler):
         if (
             mode in ("version", "get_config", "fullstatus") or admission
         ) and not usenet_ready():
+            if admission:
+                backend.activity.record(refusals=1, admission_unavailable=1)
             return self.reply({"status": False, "error": "Usenet unavailable"}, 503)
         if mode == "version":
             return self.reply({"version": "4.3.0"})
@@ -3816,12 +3988,18 @@ class Bridge(BaseHTTPRequestHandler):
                 return self.reply(backend.poll(mode, fields))
             category = fields.get("cat")
             if admission:
-                length = int(self.headers.get("Content-Length", 0))
+                try:
+                    length = int(self.headers.get("Content-Length", 0))
+                except ValueError:
+                    backend.activity.record(refusals=1, invalid_upload=1)
+                    raise
                 if not 0 < length <= NZB_LIMIT + 65536:
+                    backend.activity.record(refusals=1, invalid_upload=1)
                     if length > NZB_LIMIT + 65536:
                         count(category, oversized_uploads=1)
                     return self.reply("invalid size", 413)
                 if not backend.uploads.acquire(blocking=False):
+                    backend.activity.record(refusals=1, upload_busy=1)
                     count(category, busy_uploads=1)
                     return self.reply("busy", 503)
                 try:
@@ -3837,6 +4015,13 @@ class Bridge(BaseHTTPRequestHandler):
                         if len(data) > NZB_LIMIT:
                             count(category, oversized_uploads=1)
                         raise ValueError
+                except ValueError:
+                    backend.activity.record(refusals=1, invalid_upload=1)
+                    raise
+                except (OSError, http.client.HTTPException):
+                    backend.activity.record(refusals=1, transport_failure=1)
+                    raise
+                else:
                     uid = backend.add(category, filename, data)
                 finally:
                     backend.uploads.release()
@@ -4179,7 +4364,7 @@ def dashboard_snapshot(server, history):
         else ("unavailable" if usenet_enabled() else "disabled")
     )
     take = min(len(torrents), DASHBOARD_LIMIT - min(len(news), DASHBOARD_LIMIT // 2))
-    return {
+    snapshot = {
         "version": server.bridge_version,
         "jobs": torrents[:take] + news[: DASHBOARD_LIMIT - take],
         "total_jobs": total,
@@ -4201,6 +4386,11 @@ def dashboard_snapshot(server, history):
             ],
         },
     }
+    if server.usenet is not None:
+        activity = server.usenet.activity.snapshot()
+        if activity is not None:
+            snapshot["usenet_activity"] = activity
+    return snapshot
 
 
 class StatusHandler(BaseHTTPRequestHandler):

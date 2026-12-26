@@ -249,6 +249,35 @@ class DashboardChecks(LocalBridgeTest):
                 {
                     "version": version,
                     "total_jobs": 2,
+                    "usenet_activity": {
+                        "slots_limit": 2,
+                        "slots_active": 0,
+                        "slots_peak": 0,
+                        "wait_ms": 0,
+                        "wait_count": 0,
+                        "probe_ms": 0,
+                        "probe_count": 0,
+                        "retries": 0,
+                        "refusals": 0,
+                        "admission_unavailable": 0,
+                        "invalid_upload": 0,
+                        "upload_busy": 0,
+                        "slots_busy": 0,
+                        "admission_rejected": 0,
+                        "article_missing": 0,
+                        "core_busy": 0,
+                        "core_timeout": 0,
+                        "core_failure": 0,
+                        "core_malformed": 0,
+                        "core_storage": 0,
+                        "provider_timeout": 0,
+                        "provider_other": 0,
+                        "staging_failure": 0,
+                        "bridge_storage": 0,
+                        "journal_failure": 0,
+                        "worker_failure": 0,
+                        "transport_failure": 0,
+                    },
                     "truncated": False,
                     "status": {
                         "sampled_at": 1800000000,
@@ -448,7 +477,9 @@ class DashboardChecks(LocalBridgeTest):
         with self.listener():
             for enabled, expected in (("0", "disabled"), ("1", "unavailable")):
                 with patch.dict(os.environ, FLODNI_USENET_ENABLED=enabled):
-                    status = self.read()["status"]
+                    snapshot = self.read()
+                    self.assertNotIn("usenet_activity", snapshot)
+                    status = snapshot["status"]
                     self.assertEqual(status["usenet"], expected)
                     self.assertIs(status["history_checks"], False)
                     self.assertEqual(status["groups"], [])
@@ -660,6 +691,7 @@ class DashboardChecks(LocalBridgeTest):
         def unlocked(*args, **kwargs):
             self.assertFalse(self.store.lock.locked())
             self.assertFalse(self.news.lock.locked())
+            self.assertFalse(self.news.activity.lock.locked())
             return encode(*args, **kwargs)
 
         with (

@@ -616,8 +616,14 @@ class UsenetBridgeChecks(LocalBridgeTest):
         self.add(nzb=b"second")
         self.assertEqual(self.add(nzb=b"third"), 503)
         self.assertEqual(self.calls, [self.nzb])
+        activity = self.bridge.Bridge.usenet.activity
+        busy = activity.snapshot()
+        self.assertEqual((busy["slots_active"], busy["slots_peak"]), (2, 2))
+        self.assertEqual((busy["slots_busy"], busy["refusals"]), (1, 1))
+        self.assertEqual(busy["probe_count"], 0)
         self.finish.set()
         self.assertEqual(len(self.history()), 2)
+        self.assertEqual(activity.snapshot()["probe_count"], 2)
         self.assertEqual(self.calls, [self.nzb, b"second"])
 
     def test_api_contract_and_auth(self):
