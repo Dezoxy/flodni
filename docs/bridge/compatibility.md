@@ -6,9 +6,10 @@ The bridge reports its own [build version](../../bridge/VERSION) with
 `--version`. The versions advertised by its qBittorrent and SABnzbd endpoints
 describe protocol compatibility and stay independent of that build.
 
-**Bridge 2026.12.6 source candidate.** Bridge checks `torrents.json`
-before recovery and stops on invalid state or files over 16 MiB. Keep
-the original intact. Follow
+Bridge
+[2026.12.6](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.6)
+is published. It checks `torrents.json` before recovery and stops on
+invalid state or files over 16 MiB. Keep the original intact. Follow
 [torrent journal recovery](operations.md#torrent-journal-recovery)
 to repair a copy offline or restore a matching backup.
 
@@ -43,8 +44,8 @@ Migrating to the new image repository requires no changes
 to service DNS names, `FLODNI_URL`, `GOSTORM_URL` or API paths.
 
 The [isolated tests](../../bridge/TESTING.md#torrent-readiness) below cover
-source candidates. They do not qualify release images or a deployment. The
-mounted and application tests ran separately. The automated application
+each version's source. They do not qualify release images or a deployment.
+The mounted and application tests ran separately. The automated application
 runs cover recovery before expiry.
 
 In an additional local run outside CI, simulated Core kept one header
@@ -64,6 +65,7 @@ and `extended` suites passed with the repository fixtures. The earlier
 
 | Bridge | Counterpart | Coverage |
 |---|---|---|
+| [2026.12.6 release workflow](https://github.com/Dezoxy/flodni/actions/runs/51943251420) | Sonarr 4.0.20.3014 and Radarr 7.0.3.10918 | The initial Sonarr season-pack import timed out in default mode. The rerun passed in both default and enforced readiness modes. |
 | 2026.12.4 source candidate | Linux Core and FUSE | Enforced completion passed with a private local seeder and warm-on-add. The harness checked the scoped sample, rejected two changed identities, compared staged headers and verified imported byte ranges. Application requests were simulated. |
 | 2026.12.4 source candidate | Sonarr 4.0.20.3014 and Radarr 7.0.3.10918 | A simulated Core withheld one header. Three Sonarr queue rows shared one two-file pack. Radarr queued one movie. Both applications showed the full size remaining and imported the same grabs after fresh samples succeeded. The generated media stayed readable. |
 | 2026.12.4 pending journal | Bridge rebuilt from `bridge-v2026.12.3` | The older binary retained `checkingDL` and showed fallback paths without staging links. |

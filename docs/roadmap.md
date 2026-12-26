@@ -6,52 +6,77 @@ requests. Each merges only after review and all required checks pass.
 
 ## Playback reliability and import accuracy
 
-The numbers give the work order across Core, Bridge and Dashboard.
-Independent fixes can proceed together. The
-[longer qualification runs](ideas.md#release-qualification) remain optional.
+These numbers preserve the work order across Core, Bridge and Dashboard.
+The [longer qualification runs](ideas.md#release-qualification) remain
+optional.
 
 ### Must fix
 
-1. **Scope Sonarr grabs to one attempt.** [DESIGNED] Ignore older grabs
-   for the same hash. Count distinct episodes, preserve real packs and
-   refuse ambiguous series or seasons before changing the library.
-2. **Interrupt a stream that is still opening.** [DESIGNED] Close the
-   gap between a hard seek and publication of its reader. Test cancellation,
-   partial reads, cleanup and the next open.
-3. **Validate the torrent journal before recovery.** [DESIGNED] Check all
-   rows before writing anything. Reject corrupt or ambiguous input without
-   losing the original, and keep valid older journals readable.
-4. **Count failed playback starts.** [DESIGNED] Separate failed reads from
-   slow successful reads. Distinguish a cached header from further progress,
-   measure the first swarm delivery and count each confirmed play once.
+1. **Scope Sonarr grabs to one attempt.** [IMPLEMENTED] Bridge filters
+   [grab history](bridge/matching.md#sonarr-episode-matching) by admission
+   time, counts each episode once and checks pack metadata. Conflicting
+   series or seasons stop filing before Core changes the library.
+2. **Interrupt a stream that is still opening.** [IMPLEMENTED] During a
+   hard seek, the reader checks for an interrupt, invalidation or close
+   as soon as the new stream opens. A seek keeps partial bytes. Invalidation
+   discards them. The
+   [reader tests](../internal/gostorm/native/invalidate_test.go) cover
+   cleanup and the next read.
+3. **Validate the torrent journal before recovery.** [IMPLEMENTED] Bridge
+   checks the entire journal before writing. If validation fails, startup
+   stops and the original stays intact. See
+   [torrent journal recovery](bridge/operations.md#torrent-journal-recovery).
+4. **Count failed playback starts.** [IMPLEMENTED] Core records one
+   [outcome](operations/metrics.md#confirmed-play-outcomes) per confirmed
+   torrent play, including zero-byte failures. SSD headers alone cannot
+   establish progress. Core separates failed reads from stalls and estimates
+   time to first swarm delivery. On resume, the pump rechecks the live
+   file, playback record and saved offset. It uses compare-and-swap to
+   preserve a newer read position. Repairs clear only the matching offset.
 
-**Dashboard rendering fix.** [DESIGNED] Keep the active Live network flow
-continuous at FUSE and the reader split, including at narrow widths.
+**Dashboard rendering fix.** [IMPLEMENTED] Active paths in
+[Live network](dashboard/live-network.md) stay connected through FUSE
+and the reader split on wide and narrow screens.
 
 ### Should improve
 
-5. **Forward aggregate engine metrics.** [DESIGNED] Allowlist bounded
-   series for Grafana and handle counter resets. Check the Plex sampler's
-   failed reads and source attribution. Review deployment separately.
-6. **Measure Usenet and temporary Bridge failures.** [DESIGNED] Attribute
-   playback to its source. Separate provider timeouts and missing articles
-   from admission, Core and storage problems. Measure waits, duration,
-   occupied slots, retries and refusals without increasing concurrency.
-7. **Warn only about active readers.** [DESIGNED] Exclude stopped, stale,
-   unmatched and finished readers from low-buffer warnings. Keep historical
-   playback confirmation and distinguish missing evidence from zero bytes.
-8. **Exercise resume on a slow swarm.** [DESIGNED] Block a previous pump
-   request across an index seek and resume. Change cancellation only if
-   obsolete work delays the resumed read. Check bytes and other readers.
-9. **Keep a bounded playback incident history.** [DESIGNED] Show anonymous
-   failures in the authenticated Dashboard across restarts. Store no viewer,
-   title, file path, tracker, provider or download identifiers.
-10. **Observe readiness after warming.** [DESIGNED] Sample delayed checks
-    with a bounded queue and counters. Keep staging independent of the
-    observations and stop checking removed or replaced jobs.
-11. **Trace repeated piece failures at file boundaries.** [DESIGNED] Count
-    a failed piece separately from affected file spans. Reproduce repeats
-    and check what a successful repair actually proves.
+5. **Forward aggregate engine metrics.** [IMPLEMENTED] Core's
+   [Prometheus exporter](operations/metrics.md) exposes aggregate metrics.
+   The optional authenticated
+   [live reader sample](operations/logging.md#live-reader-quality) supports
+   local matching. The external Grafana configuration and playback sampler
+   were reviewed for aggregate reporting. Rollout is a separate step.
+6. **Measure Usenet and temporary Bridge failures.** [IMPLEMENTED] Core
+   separates local read failures, provider errors and slow Usenet reads.
+   The [Usenet view](dashboard/usenet.md#bridge-admission) shows Bridge
+   slot use, wait and probe times, retries and refusals. Explicit provider
+   timeouts and missing articles appear separately from Core and storage
+   problems.
+7. **Warn only about active readers.** [IMPLEMENTED] Core's
+   [buffer gauges](operations/metrics.md) require current playback and
+   recent or pending reads on a live handle. The minimum reports the fewest
+   known bytes ahead among active torrent sessions open for at least 60
+   seconds. A measured gap can report zero. Unknown coverage is excluded.
+8. **Exercise resume on a slow swarm.** [SIMULATED] A
+   [blocked source](../internal/daemon/pump_resume_test.go) holds the old
+   pump read across index and header probes. The resumed reader and a
+   second reader both fetch the expected bytes before the pump resumes.
+   Cancellation policy is unchanged.
+9. **Keep a bounded playback incident history.** [IMPLEMENTED] Core saves
+   up to 32 anonymous [incidents](dashboard/core.md#anonymous-playback-history)
+   from confirmed torrent plays across restarts. Authenticated readers
+   can inspect failed reads and stalls in
+   [Reliability](dashboard/reliability.md#inspect-recent-incidents).
+10. **Observe readiness after warming.** [IMPLEMENTED] Bridge can repeat
+    a [mounted check](bridge/readiness.md#mounted-torrent-observations)
+    once after a busy, timeout or unavailable result. The delay is at
+    least 60 seconds. Up to four jobs can wait without delaying staging.
+    Bridge discards late results for removed or replaced jobs.
+    [Imports](dashboard/imports.md#since-bridge-started) shows both passes.
+11. **Trace repeated piece failures at file boundaries.** [IMPLEMENTED]
+    Core counts [piece failures](operations/metrics.md#piece-failures),
+    repeats and affected file spans separately. A later passing check
+    verifies only that piece in RAM.
 12. **Accept Base32 magnet hashes consistently.** [IMPLEMENTED] Bridge and
     the library [normalize BTIH forms](library/filing.md#engine-add-semantics)
     before an add. Conflicting identities are refused. Private torrent
@@ -59,18 +84,34 @@ continuous at FUSE and the reader split, including at narrow widths.
 
 ### Nice to have
 
-13. **Show engine memory and contention.** [DESIGNED] Compare retained
-    buffers with payload and show fetch, retry and admission pressure.
-14. **Compare releases.** [DESIGNED] Keep bounded anonymous daily totals
-    by release. Show denominators and missing samples across restarts.
-15. **Chart read-ahead and pump gaps.** [DESIGNED] Show how contiguous
-    coverage and gap repairs change over time, including gaps in sampling.
-16. **Estimate playable seconds.** [DESIGNED] Use measured consumption and
-    contiguous bytes. Omit the estimate when the rate is unreliable.
-17. **Expire slow-read warnings consistently.** [DESIGNED] Give Playback
-    and Live network the same rule as samples age between refreshes.
-18. **Clarify import outcomes.** [DESIGNED] Separate staging from a
-    confirmed import or abandonment. Age alone cannot prove either outcome.
+13. **Show engine memory and contention.** [IMPLEMENTED] Dashboard's
+    [Cache view](dashboard/cache.md#engine-memory-and-waits) compares
+    payload with retained buffer capacity and shows demand fetches,
+    retries, waiting callers and mean waits.
+14. **Compare releases.** [IMPLEMENTED] [Reliability](dashboard/reliability.md)
+    compares confirmed torrent attempts by Core release over 30 UTC days.
+    It shows observed days, gaps and incomplete history. The stall rate
+    uses only plays eligible for stall measurement.
+15. **Chart read-ahead and pump gaps.** [IMPLEMENTED] The
+    [Cache chart](dashboard/cache.md#read-ahead-and-pump-gaps) shows up to
+    60 samples from the last hour. It separates coverage, readers with
+    gaps, repair attempts and accepted fills. Missing samples stay blank.
+16. **Estimate playable seconds.** [IMPLEMENTED] Playback and Live network
+    [estimate coverage](dashboard/activity.md#reading-estimated-coverage)
+    for torrents from contiguous bytes and recent FUSE delivery. A pause
+    or missing rate hides the estimate. It excludes the player's own buffer.
+17. **Expire slow-read warnings consistently.** [IMPLEMENTED]
+    [Playback](dashboard/playback.md#reading-the-sample) and
+    [Live network](dashboard/live-network.md#inspect-a-reader) expire
+    slow-read warnings after 30 seconds, including time spent waiting
+    for a response.
+18. **Clarify import outcomes.** [IMPLEMENTED] The
+    [Import trends](dashboard/trends.md#reading-the-counters) view separates
+    staging from final client outcomes, including partial and unknown
+    results. [Imports](dashboard/imports.md#since-bridge-started) counts
+    eligible jobs only when Bridge saves a client-requested removal before
+    staging. A pack counts once. Counts reset at restart. Age alone cannot
+    prove removal, and removal cannot prove abandonment.
 
 ## Playback startup, recovery and cache integrity
 
