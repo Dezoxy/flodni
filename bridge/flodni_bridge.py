@@ -4985,19 +4985,63 @@ def status_listener(store, usenet, api_password):
 
 AUDIT_MAX_BYTES = 16 * 1024 * 1024
 AUDIT_MAX_ENTRIES = 100_000
+AUDIT_MAX_DEPTH = 32
+AUDIT_MAX_TARGET_BYTES = 16 * 1024 * 1024
+
+
+class AuditInputChanged(Exception):
+    """The report cannot retain evidence collected from a changing tree."""
 
 
 @contextlib.contextmanager
-def audit_root(path):
+def audit_directory(name, *, parent, verify, check_times=True):
+    with open_directory(name, parent=parent) as fd:
+        if not verify:
+            yield fd
+            return
+        before = os.fstat(fd)
+        try:
+            yield fd
+        finally:
+            # Recheck the parent's binding, not just the still-open descriptor.
+            try:
+                after = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except OSError as exc:
+                raise AuditInputChanged from exc
+            if not os.path.samestat(before, after) or (
+                check_times
+                and (
+                    before.st_mtime_ns != after.st_mtime_ns
+                    or before.st_ctime_ns != after.st_ctime_ns
+                )
+            ):
+                raise AuditInputChanged
+
+
+@contextlib.contextmanager
+def audit_root(path, *, excluded=(), verify=False):
     # O_NOFOLLOW protects only the last component of each open.
     if len(path.parts) > 64:
         raise OverflowError
     with contextlib.ExitStack() as stack:
         parent = None
-        for part in path.parts or (".",):
+        for index, part in enumerate(path.parts or (".",)):
             if part == "..":
                 raise ValueError("invalid root")
-            parent = stack.enter_context(open_directory(part, parent=parent))
+            parent = stack.enter_context(
+                audit_directory(
+                    part,
+                    parent=parent,
+                    # Retain each binding until its children finish. Only the
+                    # scanned root needs stable contents, not its ancestors.
+                    verify=verify and parent is not None,
+                    check_times=index == len(path.parts) - 1,
+                )
+            )
+            if excluded and any(
+                os.path.samestat(os.fstat(parent), item) for item in excluded
+            ):
+                raise ValueError("overlapping roots")
         yield parent
 
 
@@ -5008,10 +5052,11 @@ def unique_fields(pairs):
     return fields
 
 
-def read_journal(journal, *, directory=None):
+def read_journal(journal, *, directory=None, single_link=False):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(journal, flags, dir_fd=directory), "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or (single_link and info.st_nlink != 1):
             raise ValueError("invalid journal")
         data = stream.read(AUDIT_MAX_BYTES + 1)
     if len(data) > AUDIT_MAX_BYTES:
@@ -5019,9 +5064,46 @@ def read_journal(journal, *, directory=None):
     return data
 
 
-def audit_references(state, journal, categories):
-    data = read_journal(journal, directory=state)
-    rows = json.loads(data, object_pairs_hook=unique_fields)
+@contextlib.contextmanager
+def audit_journal_binding(state, name):
+    """Cover in-place writes, which need not change the state directory's times."""
+
+    def stamp():
+        try:
+            info = os.stat(name, dir_fd=state, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_nlink,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    before = stamp()
+    try:
+        yield
+    finally:
+        try:
+            if stamp() != before:
+                raise AuditInputChanged
+        except OSError as exc:
+            raise AuditInputChanged from exc
+
+
+def audit_references(state, journal, categories, *, strict=False):
+    data = read_journal(journal, directory=state, single_link=strict)
+    if strict:
+        rows = json.loads(
+            data.decode(),
+            object_pairs_hook=unique_fields,
+            parse_constant=finite_number,
+            parse_float=finite_number,
+        )
+    else:
+        rows = json.loads(data, object_pairs_hook=unique_fields)
     refs = {category: {} for category in categories}
     if journal == "usenet.json":
         for job in Usenet.validate_jobs(rows).values():
@@ -5030,6 +5112,8 @@ def audit_references(state, journal, categories):
         return refs
 
     for key, job in rows.items():
+        if strict and not valid_torrent_row(key, job):
+            raise ValueError("invalid torrent row")
         category = job["category"]
         if (
             not re.fullmatch("[a-f0-9]{40}", key)
@@ -5084,7 +5168,159 @@ def audit_entries(fd, counts):
             yield entry.name
 
 
-def audit_links(fd, names, usenet, counts):
+def audit_virtual_target(target):
+    """Only direct, canonical virtual media targets can give positive evidence."""
+    relative = target.removeprefix(f"{CLOUD_ROOT}/")
+    parts = relative.split("/")
+    if (
+        relative == target
+        or not relative.isprintable()
+        or "\\" in relative
+        or any(
+            not part or part.startswith(".") or len(part.encode()) > 255
+            for part in parts
+        )
+    ):
+        return False
+    if parts[0] == "usenet":
+        return (
+            len(parts) == 3
+            and re.fullmatch("[a-f0-9]{64}", parts[1]) is not None
+            and parts[-1].lower().endswith((".mkv", ".mp4"))
+        )
+    return (
+        len(parts) >= 2
+        and parts[0] in ("movies", "tv")
+        and parts[-1].lower().endswith((".mkv", ".mp4", ".avi", ".mov", ".m4v"))
+    )
+
+
+def audit_target(fd, name, entry):
+    if not stat.S_ISLNK(entry.st_mode):
+        raise ValueError("invalid audit link")
+    target = os.readlink(name, dir_fd=fd)
+    after = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if not os.path.samestat(entry, after) or entry.st_ctime_ns != after.st_ctime_ns:
+        raise ValueError("changed audit link")
+    return target
+
+
+def audit_library(root, excluded):
+    """Collect link text only. Discard partial results on traversal errors."""
+    targets = set()
+    budget = Counter()
+    device = os.fstat(root).st_dev
+
+    def visit(fd, depth):
+        info = os.fstat(fd)
+        if info.st_dev != device or any(
+            os.path.samestat(info, item) for item in excluded
+        ):
+            raise ValueError("unsafe library subtree")
+        for name in audit_entries(fd, budget):
+            entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(entry.st_mode):
+                if entry.st_dev != device:
+                    raise ValueError("unsafe library subtree")
+                if depth >= AUDIT_MAX_DEPTH:
+                    raise OverflowError
+                with audit_directory(name, parent=fd, verify=True) as child:
+                    if not os.path.samestat(entry, os.fstat(child)):
+                        raise ValueError("changed library subtree")
+                    visit(child, depth + 1)
+            elif stat.S_ISLNK(entry.st_mode):
+                target = audit_target(fd, name, entry)
+                if audit_virtual_target(target) and target not in targets:
+                    budget["bytes"] += len(os.fsencode(target))
+                    if budget["bytes"] > AUDIT_MAX_TARGET_BYTES:
+                        raise OverflowError
+                    targets.add(target)
+
+    visit(root, 0)
+    return targets
+
+
+class StagingReport:
+    """Fixed groups only. No path, timestamp, target or job identifier is emitted."""
+
+    def __init__(self, library):
+        self.library = library
+        self.status = "not_requested" if library is None else "incomplete"
+        self.now = time.time_ns()
+        self.targets = set()
+        self.groups = Counter()
+
+    def validate_roots(self):
+        roots = [STATE_DIR, LINK_ROOT, Path(CLOUD_ROOT)]
+        if self.library is not None:
+            library = Path(self.library)
+            if str(library) != self.library:
+                raise ValueError("noncanonical library root")
+            roots.append(library)
+        for i, root in enumerate(roots):
+            if (
+                root.anchor != "/"
+                or len(root.parts) < 2
+                or root.parts[1] in ("proc", "dev", "sys")
+                or ".." in root.parts
+                or any(
+                    root.is_relative_to(other) or other.is_relative_to(root)
+                    for other in roots[:i]
+                )
+            ):
+                raise ValueError("unsafe audit root")
+
+    def scan(self, state, root, counts):
+        if self.library is None:
+            return
+        excluded = os.fstat(state), os.fstat(root)
+        try:
+            with (
+                audit_root(
+                    Path(self.library), excluded=excluded, verify=True
+                ) as library,
+                audit_errors(counts),
+            ):
+                self.targets = audit_library(library, excluded)
+                self.status = "scanned"
+        except AuditInputChanged:
+            self.targets.clear()
+            self.status = "incomplete"
+            counts["unsafe"] += 1
+        except (FileNotFoundError, PermissionError, OverflowError):
+            counts["unreadable"] += 1
+
+    def record(self, category, kind, journal, *, mtime=0, target=None, count=1):
+        if not count:
+            return
+        age = "unknown"
+        if 0 < mtime <= self.now:
+            days = (self.now - mtime) // (86400 * 10**9)
+            age = ("under_1d", "1_to_6d", "7_to_29d", "30d_or_more")[
+                (days >= 1) + (days >= 7) + (days >= 30)
+            ]
+        library = "matched" if target in self.targets else "unknown"
+        self.groups[category, kind, age, journal, library] += count
+
+    def output(self, counts):
+        rows = [
+            {
+                "category": category,
+                "kind": kind,
+                "age": age,
+                "journal": journal,
+                "library": library,
+                "count": n,
+            }
+            for (category, kind, age, journal, library), n in sorted(
+                self.groups.items()
+            )
+        ]
+        return {"version": 1, "counts": counts, "library": self.status, "rows": rows}
+
+
+def audit_links(fd, names, category, counts, report):
+    usenet = category in USENET_CATEGORIES
     # Usenet records only the completed folder, so individual names are unknown.
     seen = False
     for name in audit_entries(fd, counts):
@@ -5093,7 +5329,11 @@ def audit_links(fd, names, usenet, counts):
         if referenced:
             names.remove(name)
         with audit_errors(counts):
-            target = os.readlink(name, dir_fd=fd)
+            if report is not None:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                target = audit_target(fd, name, info)
+            else:
+                target = os.readlink(name, dir_fd=fd)
             prefix = f"{CLOUD_ROOT}/usenet/" if usenet else f"{CLOUD_ROOT}/"
             relative = target.removeprefix(prefix)
             if (
@@ -5103,52 +5343,90 @@ def audit_links(fd, names, usenet, counts):
                 or ".." in Path(relative).parts
             ):
                 raise ValueError("invalid staging link")
+            if report is not None:
+                match = "matched" if referenced else "unmatched"
+                if usenet and names is not None:
+                    match = "folder_only"
+                report.record(
+                    category, "link", match, mtime=info.st_mtime_ns, target=target
+                )
             if usenet and names is not None:
                 counts["observed_usenet_links"] += 1
             else:
                 counts["referenced_links" if referenced else "unreferenced_links"] += 1
     if names is not None:
+        if report is not None:
+            report.record(category, "link", "missing", count=len(names))
         counts["missing_links"] += len(names)
         if usenet and not seen:
             counts["empty_usenet_folders"] += 1
 
 
-def audit_category(root, category, refs, counts):
+def audit_category(root, category, refs, counts, report):
     with contextlib.ExitStack() as stack:
         try:
-            parent = stack.enter_context(open_directory(category, parent=root))
+            parent = stack.enter_context(
+                audit_directory(category, parent=root, verify=report is not None)
+            )
         except FileNotFoundError:
             pass
         else:
             for folder in audit_entries(parent, counts):
                 names = refs.pop(folder, None)
-                with audit_errors(counts), open_directory(folder, parent=parent) as fd:
+                with (
+                    audit_errors(counts),
+                    audit_directory(
+                        folder, parent=parent, verify=report is not None
+                    ) as fd,
+                ):
                     key = (
                         "unreferenced_folders"
                         if names is None
                         else "referenced_folders"
                     )
                     counts[key] += 1
-                    audit_links(fd, names, category in USENET_CATEGORIES, counts)
+                    if report is not None:
+                        match = "unmatched" if names is None else "matched"
+                        report.record(
+                            category, "folder", match, mtime=os.fstat(fd).st_mtime_ns
+                        )
+                    audit_links(fd, names, category, counts, report)
+    missing = sum(map(len, refs.values()))
     counts["missing_folders"] += len(refs)
-    counts["missing_links"] += sum(map(len, refs.values()))
+    counts["missing_links"] += missing
+    if report is not None:
+        report.record(category, "folder", "missing", count=len(refs))
+        report.record(category, "link", "missing", count=missing)
 
 
-def check_staging():
+def check_staging(report=None):
     counts = Counter()
     try:
-        with (
-            audit_errors(counts),
-            audit_root(STATE_DIR) as state,
-            audit_root(LINK_ROOT) as root,
-        ):
-            for journal, categories in (
+        with audit_errors(counts), contextlib.ExitStack() as stack:
+            if report is not None:
+                report.validate_roots()
+            state = stack.enter_context(
+                audit_root(STATE_DIR, verify=report is not None)
+            )
+            journals = (
                 ("torrents.json", CATEGORIES),
                 ("usenet.json", USENET_CATEGORIES),
-            ):
+            )
+            if report is not None:
+                for journal, _ in journals:
+                    stack.enter_context(audit_journal_binding(state, journal))
+            excluded = (os.fstat(state),) if report is not None else ()
+            root = stack.enter_context(
+                audit_root(LINK_ROOT, excluded=excluded, verify=report is not None)
+            )
+            if report is not None:
+                report.scan(state, root, counts)
+            for journal, categories in journals:
                 with audit_errors(counts):
                     try:
-                        refs = audit_references(state, journal, categories)
+                        refs = audit_references(
+                            state, journal, categories, strict=report is not None
+                        )
                     except FileNotFoundError:
                         if journal != "usenet.json" or usenet_enabled():
                             raise
@@ -5167,7 +5445,15 @@ def check_staging():
                         continue
                     for category in categories:
                         with audit_errors(counts):
-                            audit_category(root, category, refs[category], counts)
+                            audit_category(
+                                root, category, refs[category], counts, report
+                            )
+    except AuditInputChanged:
+        # Changed state or staging invalidates the grouped and overall counts.
+        counts = Counter(unsafe=counts["unsafe"] + 1, unreadable=counts["unreadable"])
+        report.groups.clear()
+        if report.library is not None:
+            report.status = "incomplete"
     except OverflowError:
         counts["unreadable"] += 1
 
@@ -5190,7 +5476,14 @@ def check_staging():
         "unsafe",
         "unreadable",
     )
-    print(" ".join(f"{key}={counts[key]}" for key in fields))
+    if report is None:
+        print(" ".join(f"{key}={counts[key]}" for key in fields))
+    else:
+        print(
+            json.dumps(
+                report.output({key: counts[key] for key in fields}), sort_keys=True
+            )
+        )
     if counts["unsafe"] or counts["unreadable"]:
         return 2
     return int(any(counts[key] for key in discrepancies))
@@ -5231,12 +5524,19 @@ def main(args):
         return
     if args == ["--stats"]:
         return show_counts()
-    usage = "flodni-bridge [--version | --stats | --check-staging | --check-usenet [--require-archive-key]]"
+    usage = (
+        "flodni-bridge [--version | --stats | --check-staging | "
+        "--staging-report [--library-root PATH] | --check-usenet [--require-archive-key]]"
+    )
     if args in (["-h"], ["--help"]):
         print(usage)
         return
     if args == ["--check-staging"]:
         sys.exit(check_staging())
+    if args == ["--staging-report"] or (
+        len(args) == 3 and args[:2] == ["--staging-report", "--library-root"]
+    ):
+        sys.exit(check_staging(StagingReport(args[2] if len(args) == 3 else None)))
     if args in (["--check-usenet"], ["--check-usenet", "--require-archive-key"]):
         if not check_running_usenet(require_archive_key=len(args) == 2):
             sys.exit("Running Usenet bridge or Flodni capability unavailable")
