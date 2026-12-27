@@ -128,10 +128,22 @@ func TestPieceDropRepeatedBoundaryFailures(t *testing.T) {
 		})
 	}
 	base := readPieceCounts(t, pieceCounts{})
+	start := dashboardEvidence(t, "integrity")
 	check := func(want pieceCounts) {
 		t.Helper()
 		if got := readPieceCounts(t, base); got != want {
 			t.Fatalf("piece counters = %+v, want %+v", got, want)
+		}
+		sample := dashboardEvidence(t, "integrity")
+		for name, delta := range map[string]int64{
+			"failures": want.failures, "repeats": want.repeats,
+			"failures_after_completion": want.afterCompletion, "completions_after_failure": want.completions,
+			"file_spans": want.spans, "unmapped": want.unmapped,
+			"ram_chunks_dropped": 2 * want.spans, // one per span on each pass
+		} {
+			if got := sample[name] - start[name]; got != delta {
+				t.Fatalf("%s increased by %d, want %d", name, got, delta)
+			}
 		}
 	}
 	bad := bytes.Clone(good)

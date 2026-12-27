@@ -90,6 +90,7 @@ scraper on the same host or Docker network.
 | `flodni_warm_next_episode_total` | counter | `outcome` | Confirmed plays of a library episode seen with `warm_next_episode` on: `queued`, `no_next`, `same_torrent`, `no_room`, `already_warm`, `in_flight`, `error`; every value present from 0. See ["Warm the next episode"](../playback/warmup.md#warm-the-next-episode-built-off-by-default). |
 | `flodni_warm_fill_bytes_total` | counter | `trigger`, `window` | Bytes the warmer wrote, `window` `head` or `tail`, also by fills that did not finish. |
 | `flodni_warm_cache_failures_total` | counter | `reason` | Warm on add and catch-up attempts that lost a window or could not write it: `lost` or `write_failed`. |
+| `flodni_warm_retries_total` | counter | `stage` | Automatic cache-side retries. `scheduled` counts backoff timers, `started` counts worker attempts and `exhausted` counts eligible failures with no remaining delay. |
 | `flodni_warm_policy_cold_files` | gauge | none | Distinct filed files with the cold release policy, including those cached by reads. |
 | `flodni_warm_policy_skipped_total` | counter | `trigger` | Automatic warming skipped for cold content, by `add`, `catchup`, `next` or `tail`. A file can be skipped on more than one pass. |
 | `flodni_warm_queue_files` | gauge | none | Files waiting for warm on add or catch-up. |
@@ -144,6 +145,10 @@ scraper on the same host or Docker network.
 | `flodni_piece_completions_after_failure_total` | counter | none | First successful piece check after one or more failures in the same open cache, with the buffer still present. |
 | `flodni_piece_failure_spans_total` | counter | none | File spans mapped from failed pieces, counted once before cleanup. |
 | `flodni_piece_failures_unmapped_total` | counter | none | Failure callbacks that found no file spans, for example after the torrent closed. |
+| `flodni_piece_fuse_read_overlaps_total` | counter | none | In-flight torrent FUSE requests overlapping a failed file span at first cleanup. |
+| `flodni_piece_incomplete_scans_total` | counter | none | First cleanup passes that exceeded the 128-request scan limit. These contribute no overlap count. |
+| `flodni_piece_pump_invalidations_total` | counter | none | Invalidation signals sent to active pump reads on the first cleanup pass, including repeats. |
+| `flodni_piece_ram_chunks_dropped_total` | counter | none | Read-ahead chunks removed on both cleanup passes, including late fills. |
 | `flodni_piece_cache_budget_bytes` | gauge | none | Soft budget for piece buffers across open torrents. Zero by default disables sampling. |
 | `flodni_piece_cache_pressure` | gauge | none | 1 when the last sample still met or exceeded the shared budget after trimming, 0 otherwise. |
 | `flodni_piece_cache_trimmed_bytes_total` | counter | none | Cumulative spare piece buffer capacity released by the sampler since startup. |
@@ -459,3 +464,29 @@ A completion records a passing torrent piece check in RAM. Writing fresh
 bytes or running either cleanup pass gives no such evidence. Even a passing
 check cannot establish that an entire file is sound, that SSD copies were
 repaired or that bytes already sent to a reader were correct.
+
+Core compares each mapped span with in-flight FUSE request ranges once,
+on the first cleanup pass. Only a resolved handle holding the same torrent
+and file can match. A request can overlap several failing pieces. Kernel
+read-ahead and probes can contribute. A scan that visits more than 128
+in-flight requests across both sources discards its overlap sample. All
+cleanup still runs. Requests can finish before the asynchronous hook or
+start after the failure, so this observation cannot establish delivery,
+playback damage or the absence of either.
+
+On the first cleanup pass, Core signals active pump reads whose ranges
+intersect the failed span. The pump range includes 1 MiB beyond the
+requested bytes to cover stream read-ahead. Several failures can signal
+one read before it returns. Marking an idle stream stale adds no signal.
+The RAM chunk counter includes drops on both cleanup passes.
+
+## Automatic warmup retries
+
+After a lost window without a quota eviction mark or a write failure,
+warm on add and catch-up can schedule a retry after 10 minutes, then one
+hour, then six hours. A timer may be cancelled, refused by a full queue
+or merged into existing work. Only a retry that reaches the worker counts
+as started. Resuming that attempt after a pause adds no second start.
+Another eligible failure after the last delay counts as exhausted.
+Next-episode fills and manual requests do not use this backoff. The
+counters reset on restart and cannot establish current file readiness.

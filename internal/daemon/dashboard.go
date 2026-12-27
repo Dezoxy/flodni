@@ -6,12 +6,15 @@ import (
 	"time"
 
 	"flodni/internal/apiauth"
+	"flodni/internal/warmer"
 	"flodni/internal/warmup"
 )
 
 type dashboardSummary struct {
 	dashboardTrafficSummary
 	EngineHealth    *dashboardEngineHealth    `json:"engine_health,omitempty"`
+	Integrity       map[string]int64          `json:"integrity,omitempty"`
+	WarmupOutcomes  map[string]int64          `json:"warmup_outcomes,omitempty"`
 	PlaybackHistory *dashboardPlaybackHistory `json:"playback_history,omitempty"`
 
 	Cache           *dashboardCache    `json:"cache,omitempty"`
@@ -76,7 +79,16 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 	visible := ok && id.Scopes.Has(apiauth.ScopeRead)
 	var engineHealth *dashboardEngineHealth
 	var history *dashboardPlaybackHistory
+	var integrity, outcomes map[string]int64
+	var work warmer.Stats
+	if warmup.DiskWarmup != nil && addWarmer != nil {
+		work = addWarmer.Stats()
+	}
 	if visible {
+		integrity = summarizeIntegrity()
+		if work.Fills != nil {
+			outcomes = summarizeWarmupOutcomes(work)
+		}
 		engineHealth = processEngineHealth.snapshot(time.Now())
 		history = processPlaybackHistory.Load().snapshot()
 	}
@@ -97,11 +109,13 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 		EngineHealth:            engineHealth,
 		PlaybackHistory:         history,
 
-		Cache:         summarizeCache(warmup.Started()),
-		Usenet:        summarizeUsenet(),
-		Version:       AppVersion,
-		UptimeSeconds: int64(time.Since(startTime) / time.Second),
-		Swarm:         swarm,
+		Integrity:      integrity,
+		WarmupOutcomes: outcomes,
+		Cache:          summarizeCache(warmup.Started(), work),
+		Usenet:         summarizeUsenet(),
+		Version:        AppVersion,
+		UptimeSeconds:  int64(time.Since(startTime) / time.Second),
+		Swarm:          swarm,
 		Memory: dashboardMemory{
 			UsedBytes: used, ActiveBytes: active,
 			BudgetBytes: gc().ReadAheadBudget, Entries: entries,

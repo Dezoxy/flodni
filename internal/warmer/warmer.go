@@ -212,6 +212,8 @@ type Stats struct {
 	CacheFailures map[string]int64 // by reason; every reason present
 	QueueFiles    int
 	Paused        bool // playback pause only
+
+	RetriesScheduled, RetriesStarted, RetriesExhausted int64
 }
 
 type file struct {
@@ -221,6 +223,8 @@ type file struct {
 	trigger   string    // Trigger or TriggerCatchup; it stays with the file across requeues and retries
 	delivered time.Time // latest swarm delivery seen for this file, across attempts
 	retries   int
+
+	retryPending bool // consume once when the worker starts, even if it later pauses
 }
 
 type job struct {
@@ -300,6 +304,8 @@ type Warmer struct {
 	headBytes     map[string]int64            // by trigger
 	tailBytes     map[string]int64
 	cacheFailures map[string]int64
+
+	retriesScheduled, retriesStarted, retriesExhausted atomic.Int64
 }
 
 // New starts the workers. They end when d.Stop closes.
@@ -763,6 +769,9 @@ func (w *Warmer) Stats() Stats {
 	w.mu.Lock()
 	st.QueueFiles, st.Paused = w.queued, w.playbackPaused
 	w.mu.Unlock()
+	st.RetriesStarted = w.retriesStarted.Load()
+	st.RetriesScheduled = w.retriesScheduled.Load()
+	st.RetriesExhausted = w.retriesExhausted.Load()
 	return st
 }
 
@@ -1143,10 +1152,13 @@ func (w *Warmer) requeue(j *job) {
 // schedule is spent.
 func (w *Warmer) scheduleRetry(j *job, f *file) {
 	if f.retries >= len(w.d.RetryDelays) {
+		w.retriesExhausted.Add(1)
 		return
 	}
 	delay := w.d.RetryDelays[f.retries]
 	f.retries++
+	f.retryPending = true
+	w.retriesScheduled.Add(1)
 	time.AfterFunc(delay, func() {
 		w.mu.Lock()
 		defer w.mu.Unlock()
@@ -1373,6 +1385,10 @@ func (w *Warmer) catchupNoRoom(f *file, line *logLine, started time.Time) action
 func (w *Warmer) attempt(j *job, f *file) action {
 	if w.cancelled(j) {
 		return actCancelled
+	}
+	if f.retryPending {
+		f.retryPending = false
+		w.retriesStarted.Add(1)
 	}
 	key := warmup.FileKey{Hash: j.hash, FileIdx: f.idx}
 	started := time.Now()

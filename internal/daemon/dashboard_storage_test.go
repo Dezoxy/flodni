@@ -139,7 +139,7 @@ func TestDashboardStorageReady(t *testing.T) {
 
 func TestDashboardStorageLegacyFailure(t *testing.T) {
 	setupDashboardStorage(t)
-	cache := summarizeCache(warmup.StartInfo{LegacyRequested: true})
+	cache := summarizeCache(warmup.StartInfo{LegacyRequested: true}, addWarmer.Stats())
 	if !cache.Enabled || !cache.Degraded || cache.Ready || cache.TrackedBytes != nil {
 		t.Fatalf("legacy disk failure: %+v", cache)
 	}
@@ -150,7 +150,7 @@ func TestDashboardStorageOmitsOnlyBusyBlock(t *testing.T) {
 	for _, busy := range []string{"cache", "usenet"} {
 		var summary dashboardSummary
 		if busy != "cache" {
-			summary.Cache = summarizeCache(warmup.StartInfo{})
+			summary.Cache = summarizeCache(warmup.StartInfo{}, addWarmer.Stats())
 		}
 		if busy != "usenet" {
 			summary.Usenet = summarizeUsenet()

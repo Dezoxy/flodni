@@ -3,6 +3,7 @@ package daemon
 import (
 	"time"
 
+	"flodni/internal/gostorm/torr/storage/torrstor"
 	"flodni/internal/usenet"
 	"flodni/internal/warmer"
 	"flodni/internal/warmup"
@@ -41,7 +42,7 @@ type dashboardVolume struct {
 	Refusals        uint64 `json:"refusals"`
 }
 
-func summarizeCache(start warmup.StartInfo) *dashboardCache {
+func summarizeCache(start warmup.StartInfo, work warmer.Stats) *dashboardCache {
 	v, ok := app.cacheVolume.TryCounters()
 	if !ok {
 		return nil
@@ -71,7 +72,6 @@ func summarizeCache(start warmup.StartInfo) *dashboardCache {
 	out.Heads, out.Tails = d.WarmCounts()
 	out.EvictedHeads, out.EvictedTails = st.EvictedHeads, st.EvictedTails
 	out.UnverifiedDrops, out.WriteQueueDrops = warmup.UnverifiedDrops(), st.WriteQueueDrops
-	work := addWarmer.Stats()
 	out.Queued, out.Paused = work.QueueFiles, work.Paused
 	out.Warmed = work.Fills[warmer.OutcomeWarmed]
 	out.Failed = work.Fills[warmer.OutcomeFailed]
@@ -170,4 +170,44 @@ func summarizeUsenet() *dashboardUsenet {
 		out.WindowCache.UsedBytes = &w.UsedBytes
 	}
 	return out
+}
+
+func safeDashboardCounts(values map[string]int64) map[string]int64 {
+	for _, n := range values {
+		if n < 0 || n > maxEngineInteger {
+			return nil
+		}
+	}
+	return values
+}
+
+func summarizeIntegrity() map[string]int64 {
+	st := torrstor.PieceFailureCounts()
+	return safeDashboardCounts(map[string]int64{
+		"failures":                  st.Failures,
+		"repeats":                   st.Repeats,
+		"failures_after_completion": st.AfterCompletion,
+		"completions_after_failure": st.Completions,
+		"file_spans":                pieceFailureSpans.Load(),
+		"unmapped":                  pieceFailuresUnmapped.Load(),
+		"fuse_read_overlaps":        pieceReadOverlaps.Load(),
+		"incomplete_scans":          pieceIncompleteScans.Load(),
+		"pump_invalidations":        piecePumpInvalidations.Load(),
+		"ram_chunks_dropped":        pieceChunksDropped.Load(),
+	})
+}
+
+func summarizeWarmupOutcomes(st warmer.Stats) map[string]int64 {
+	return safeDashboardCounts(map[string]int64{
+		"timeouts":           st.Fills[warmer.OutcomeFailed],
+		"wake_errors":        st.Fills[warmer.OutcomeWakeError],
+		"lost":               st.Fills[warmer.OutcomeLost],
+		"write_failed":       st.Fills[warmer.OutcomeWriteFailed],
+		"index_mismatch":     st.Fills[warmer.OutcomeIndexMismatch],
+		"no_room":            st.Fills[warmer.OutcomeNoRoom],
+		"dropped_queue_full": st.Fills[warmer.OutcomeDroppedQueueFull],
+		"retries_scheduled":  st.RetriesScheduled,
+		"retries_started":    st.RetriesStarted,
+		"retries_exhausted":  st.RetriesExhausted,
+	})
 }

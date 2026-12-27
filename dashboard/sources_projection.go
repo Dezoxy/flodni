@@ -188,6 +188,7 @@ func coreFields(in fields, out output, secrets []string) bool {
 	}
 	if visible {
 		projectEngineHealth(in, out)
+		projectIntegrity(in, out)
 	}
 	out["sessions_visible"], out["sessions"] = visible, sessions
 	if visible {

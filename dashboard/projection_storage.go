@@ -63,3 +63,14 @@ func usenetProjection(in fields) output {
 	local["catalog"], local["window_cache"], local["window_warmup"] = catalog, cache, warmup
 	return local
 }
+
+// Each optional diagnostic group stands alone, including on older Core releases.
+func projectIntegrity(in fields, out output) {
+	integrity, warm := output{}, output{}
+	if object(in["integrity"]).counts(integrity, "failures repeats failures_after_completion completions_after_failure file_spans unmapped fuse_read_overlaps incomplete_scans pump_invalidations ram_chunks_dropped", false) {
+		out["integrity"] = integrity
+	}
+	if object(in["warmup_outcomes"]).counts(warm, "timeouts wake_errors lost write_failed index_mismatch no_room dropped_queue_full retries_scheduled retries_started retries_exhausted", false) {
+		out["warmup_outcomes"] = warm
+	}
+}
