@@ -56,6 +56,28 @@ queue. Expand **Library reads** when Core reports read measurements.
   decoded payloads. The cache and warmup event counters accumulate since
   Core started. Expand **More warmup counters** for additional outcomes.
 
+### Article transfers
+
+The [Core transfer window](core.md#usenet-article-transfers) shows up to
+64 completed BODY fetches. The panel reports the latest outcome and the
+last verified payload separately. A verified transfer may predate the
+window. Each bar shows that outcome’s share of the displayed sample.
+
+- **Missing** requires a confirmed article miss. **Invalid** means Core
+  received explicit evidence of a bad payload. **Unconfirmed** includes
+  inconclusive misses and other failures.
+- **Timeouts** include local deadlines. **Canceled** includes preempted
+  background work. Neither identifies a provider outage.
+- **Past activity** marks a latest completion at least five minutes old
+  at refresh. It labels the age of the evidence only. A zero age means a
+  completion within the last second.
+- **No completed transfers** means the window is empty. **Transfer history
+  unavailable** means the group was omitted or invalid. Older Core versions
+  and listeners without authenticated session visibility can omit it.
+
+The window uses the existing Core refresh. It sends no test request and
+cannot establish that another article will be available.
+
 ## Reading Bridge
 
 ### Bridge admission

@@ -82,6 +82,38 @@ individual rows.
 These measurements can change independently while Core builds the summary.
 The response contains no paths, hashes, addresses or session IDs.
 
+## Usenet article transfers
+
+**Implemented in Core.** The optional `usenet_body` group requires a
+reader with the `read` scope and an enabled, ready Usenet library backed by
+the configured NNTP provider. A busy catalog omits both Usenet groups.
+Older Core versions can omit this group independently.
+
+The provider retains the last 64 completed BODY fetch outcomes across
+playback, admission and background work in memory. Restarting Core resets
+the window. One pool fetch counts once, including internal retries. An
+explicit retry that starts another fetch counts again. Cache hits, STAT
+checks, waiting for another caller, cancellation before transfer and
+in-flight fetches add no outcome.
+
+| Field | Meaning |
+|---|---|
+| `samples` | Number of retained outcomes, from 0 to 64 |
+| `verified` | Decoded article passed CRC, length and span checks |
+| `missing` | Definitive article miss |
+| `timeout` | Transfer timed out, including local deadlines and pool timeouts |
+| `canceled` | Canceled transfer, including preemption of background work |
+| `invalid` | Explicit CRC failure or encoding, length or span rejected after fetching the payload |
+| `unconfirmed` | Any remaining fetch error, including an inconclusive miss |
+| `latest` | One of the six outcome names, or `none` before the first completion |
+| `age_seconds` | Whole seconds since the latest completion, or null before the first |
+| `verified_age_seconds` | Whole seconds since the last verified fetch, including a success before the window. Null if none has ever completed |
+
+Ages refer to the snapshot. A zero age means less than one second.
+Neither a timeout nor a canceled fetch establishes a provider fault.
+The window has no identifiers, error text or absolute times. The request
+performs no probe.
+
 ## Integrity and torrent warmup
 
 Two optional groups report process totals for authenticated callers with

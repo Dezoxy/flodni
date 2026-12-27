@@ -445,6 +445,15 @@ function source(name, token, lab) {
           wait_ms: 0, wait_count: 0, probe_ms: 0, probe_count: 0,
           provider_timeout: 0, retries: Number.MAX_SAFE_INTEGER } };
     }
+    if (route === 'core' && lab.bodyEvidence) {
+      const idle = { samples: 0, verified: 0, missing: 0, timeout: 0, canceled: 0, invalid: 0, unconfirmed: 0,
+        latest: 'none', age_seconds: null, verified_age_seconds: null };
+      const recent = { samples: 64, verified: 58, missing: 2, timeout: 1, canceled: 2, invalid: 0, unconfirmed: 1,
+        latest: 'missing', age_seconds: 0, verified_age_seconds: 19 };
+      const fixture = { idle, recent, old: { ...recent, age_seconds: 300, verified_age_seconds: 3600 },
+        malformed: { ...recent, latest: marker } };
+      data = { ...core, usenet_body: fixture[lab.bodyEvidence] };
+    }
     if (route === 'core' && lab.reliability) {
       const fixture = {
         missing: { playback_history: undefined },

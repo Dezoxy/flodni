@@ -48,6 +48,33 @@ function readTraffic(local, { io, traffic }, elapsedMs) {
   local.io = totals;
 }
 
+const bodyOutcomes = {
+  verified: ['Verified', 'Verified payload'], missing: ['Missing', 'Missing article'],
+  timeout: ['Timeouts', 'Transfer timeout'], canceled: ['Canceled', 'Canceled transfer'],
+  invalid: ['Invalid', 'Invalid payload'], unconfirmed: ['Unconfirmed', 'Unconfirmed failure'],
+};
+
+function bodySnapshot(data, uptime) {
+  if (!count(uptime)) return;
+  const keys = Object.keys(bodyOutcomes);
+  const values = project(data, [], ['samples', ...keys]);
+  if (!values || Object.keys(data).length !== 10 || values.samples > 64 ||
+      values.samples !== keys.reduce((sum, key) => sum + values[key], 0)) return;
+  const { latest, age_seconds: age, verified_age_seconds: verifiedAge } = data;
+  if (!values.samples) {
+    if (latest !== 'none' || age !== null || verifiedAge !== null) return;
+  } else {
+    if (typeof latest !== 'string' || !Object.hasOwn(bodyOutcomes, latest) || !values[latest] ||
+        !count(age) || age > uptime) return;
+    if (verifiedAge === null) {
+      if (values.verified) return;
+    } else if (!count(verifiedAge) || verifiedAge > uptime || verifiedAge < age ||
+        (!values.verified && values.samples < 64) ||
+        (latest === 'verified' && verifiedAge !== age)) return;
+  }
+  return { ...values, latest, age_seconds: age, verified_age_seconds: verifiedAge };
+}
+
 export function usenetSnapshot(core, elapsedMs = 0) {
   if (core?.usenet === undefined) return { error: 'Core omitted Usenet statistics. Check the Core version.' };
   const u = core.usenet;
@@ -61,7 +88,11 @@ export function usenetSnapshot(core, elapsedMs = 0) {
     ['queued', 'enqueued', 'dropped', 'completed', 'skipped', 'failed', 'pauses', 'canceled',
       'fetch_starts', 'estimated_bytes', 'fetched_bytes']);
   if (!catalog || !window_cache || !window_warmup) return invalid('Core');
-  if (local.enabled && local.ready) readTraffic(local, core, elapsedMs);
+  if (local.enabled && local.ready) {
+    readTraffic(local, core, elapsedMs);
+    const body = core.sessions_visible === true && bodySnapshot(core.usenet_body, core.uptime_seconds);
+    if (body) local.body = body;
+  }
   return { ...local, catalog, window_cache, window_warmup };
 }
 
@@ -328,6 +359,49 @@ function provider(io, traffic, fresh) {
     list.append(pair);
   }
   return list;
+}
+
+function transferAge(seconds) {
+  if (seconds === null) return 'None recorded';
+  if (seconds < 60) return seconds + ' s ago';
+  if (seconds < 3600) return Math.floor(seconds / 60) + ' min ago';
+  if (seconds < 86400) return Math.floor(seconds / 3600) + ' h ago';
+  return Math.floor(seconds / 86400).toLocaleString() + ' d ago';
+}
+
+function bodyPanel(body) {
+  const section = panel('Article transfers');
+  section.classList.add('un-body');
+  if (!body?.samples) {
+    section.append(el('p', 'un-note', body ? 'No completed transfers' : 'Transfer history unavailable'));
+    return section;
+  }
+  const older = body.age_seconds >= 300;
+  if (older) section.classList.add('un-past');
+  const label = el('span', 'muted', body.samples + ' of 64 · At refresh');
+  section.firstChild.append(label);
+  const latest = el('div', 'un-latest');
+  if (older) latest.append(el('strong', 'un-past-label', 'Past activity'));
+  latest.append(el('span', 'muted', 'Latest'), el('strong', '', bodyOutcomes[body.latest][1]),
+    el('span', '', transferAge(body.age_seconds)), el('span', 'muted', 'Last verified'),
+    el('strong', '', transferAge(body.verified_age_seconds)));
+  const list = el('dl', 'un-outcomes');
+  for (const [key, [title]] of Object.entries(bodyOutcomes)) {
+    const row = el('div', 'un-outcome-' + key);
+    const value = el('dd', '', String(body[key]));
+    value.append(meter(body[key], body.samples));
+    row.append(el('dt', '', title), value);
+    list.append(row);
+  }
+  const help = el('details', 'un-body-help');
+  help.append(el('summary', '', 'How to read these outcomes'),
+    el('p', 'un-note', 'Core counts completed BODY fetches across all lanes, excluding cache hits and STAT checks. ' +
+      'A missing article was confirmed absent. Invalid payloads failed verification. Timeouts include local deadlines. ' +
+      'Cancellation includes interrupted background work. Other failures remain unconfirmed.'),
+    el('p', 'un-note', 'Ages are measured at refresh. Past activity means the latest fetch ended at least five minutes ago. ' +
+      'The last verified transfer can predate this window. These observations cannot establish current availability.'));
+  section.append(latest, list, help);
+  return section;
 }
 
 function lookup(label, hits, misses) {
@@ -623,7 +697,7 @@ async function render(container, { signal }) {
   function showCore(core) {
     clearTimeout(expiry);
     let focused;
-    for (const selector of ['.un-storage', '.un-extra', '.un-library']) {
+    for (const selector of ['.un-storage', '.un-extra', '.un-library', '.un-body-help']) {
       const details = local.querySelector(selector);
       if (!details) continue;
       expanded.set(selector, details.open);
@@ -641,6 +715,7 @@ async function render(container, { signal }) {
     if (core.sampleUntil) {
       expiry = setTimeout(() => local.firstChild.replaceWith(localPanel(core)), Math.max(0, core.sampleUntil - Date.now()));
     }
+    if (core.enabled && core.ready) local.append(bodyPanel(core.body));
     if (core.enabled) local.append(storage(core));
     if (core.io) local.append(libraryReads(core));
     for (const [selector, open] of expanded) {
