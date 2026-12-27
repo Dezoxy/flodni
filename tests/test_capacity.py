@@ -46,7 +46,15 @@ def matrix_sample(count=4, rate=25, layout="shared"):
 def shared_sample(phase):
     data = matrix_sample(2, 25, "shared")
     scan = phase == "scan"
-    data["shared"] = {"phase": phase, "opens": 4 if scan else 0, "known": 3, "empty": 1}
+    data["shared"] = {
+        "phase": phase, "opens": 4 if scan else 0, "known": 36, "empty": 6,
+        "regions": {
+            "A": {"samples": 20, "known": 12 if scan else 16, "empty": 3 if scan else 0},
+            "B": {"samples": 20, "known": 16 if scan else 18, "empty": 0 if scan else 6},
+            "scanner": {"samples": 8 if scan else 0, "known": 8 if scan else 0, "empty": 3 if scan else 0},
+            "other": {"samples": 0 if scan else 8, "known": 0 if scan else 2, "empty": 0},
+        },
+    }
     if scan:
         data["scan_bytes"] = 16 << 20
     for row, seek in zip(data["viewers"], (160, 48)):
@@ -87,12 +95,35 @@ def matrix_metrics(*, idle=False):
 
 
 class Results(unittest.TestCase):
+    def test_shared_seek_coverage(self):
+        for phase in ("baseline", "scan"):
+            result = cap.validate(shared_sample(phase), "matrix", cap.MATRIX["2-25-shared"], shared=phase)
+            a, b = result["viewers"]
+            self.assertEqual(a["shared"]["seek_empty_fraction"], 0 if phase == "baseline" else 0.25)
+            self.assertEqual(b["shared"]["seek_empty_fraction"], 1 / 3 if phase == "baseline" else 0)
+        data = shared_sample("baseline")
+        regions = data["shared"]["regions"]
+        regions["scanner"], regions["other"] = regions["other"], regions["scanner"]
+        with self.assertRaises(cap.Failure):
+            cap.validate(data, "matrix", cap.MATRIX["2-25-shared"], shared="baseline")
+
     def test_shared_seek_rejects_bad_evidence(self):
         for change in (
             lambda d: d.pop("shared"), lambda d: d.update(scan_bytes=0),
             lambda d: d["shared"].update(phase="baseline"), lambda d: d["shared"].update(opens=3),
             lambda d: d["shared"].update(empty=4), lambda d: d["shared"].update(known=0, empty=0),
             lambda d: d["shared"].update(private="synthetic"),
+            lambda d: d["shared"].pop("regions"),
+            lambda d: d["shared"]["regions"].pop("scanner"),
+            lambda d: d["shared"]["regions"].update(extra={}),
+            lambda d: d["shared"]["regions"]["other"].update(samples=1),
+            lambda d: d["shared"]["regions"]["other"].update(known=False),
+            lambda d: d["shared"]["regions"]["other"].update(empty=-1),
+            lambda d: d["shared"]["regions"]["A"].update(samples=11),
+            lambda d: d["shared"]["regions"]["A"].update(known=21),
+            lambda d: d["shared"]["regions"]["A"].update(empty=13),
+            lambda d: d["shared"]["regions"]["A"].update(extra="private"),
+            lambda d: d["shared"].update(known=35),
             lambda d: d["viewers"][1].update(bytes=12 << 20), lambda d: d["viewers"][1].update(seek_ms=0),
             lambda d: d["viewers"][0]["shared"].update(seek_mib=48),
             lambda d: d["viewers"][0]["shared"].update(post_seek_overlap=1),
@@ -385,7 +416,7 @@ class Runner(unittest.TestCase):
         for event in cases:
             self.assertEqual(event["layout"], "shared")
             self.assertEqual(event["viewer_count"], 2)
-            self.assertEqual(event["shared"]["empty"], 1)
+            self.assertEqual(event["shared"]["empty"], 6)
             self.assertEqual(event["core"]["pump_behind_stalls"], 8)
         comparisons = [e for e in events if e["event"] == "comparison"]
         self.assertEqual(len(comparisons), 5)
@@ -394,6 +425,7 @@ class Runner(unittest.TestCase):
             for row in comparison["viewers"]:
                 self.assertAlmostEqual(row["stalls_per_observed_hour_delta"], 3600 / 8.388608)
                 self.assertEqual(row["longest_ms_delta"], 400)
+                self.assertAlmostEqual(row["seek_empty_fraction_delta"], 0.25 if row["id"] == "A" else -1 / 3)
         nets = [a[-1] for a in self.commands if a[:2] == ("network", "create")]
         self.assertEqual(len(set(nets)), 10)
         self.assertEqual(self.commands.count(("network", "rm", "owned")), 10)
@@ -405,6 +437,7 @@ class Runner(unittest.TestCase):
     def test_shared_seek_errors_are_scoped_and_redacted(self):
         for reason, known in (
             ("shared coverage unavailable", True), ("insufficient shared progress", True),
+            ("no complete poll during shared scan", True), ("no complete poll during shared scan file", False),
             ("shared polls outside viewer window", True), ("shared polls outside viewer window file", False),
             ("viewer B: read 192: wrong bytes", True), ("viewer B: read 193: wrong bytes", False),
             ("shared scan: read 32: short read", True), ("shared scan: read 33: short read", False),
@@ -421,7 +454,10 @@ class Runner(unittest.TestCase):
 
         def bad_scan(stage, *args, **kwargs):
             if stage == "read" and "CAPACITY_SHARED_SEEK=scan" in args:
-                return json.dumps(matrix_sample(2, 25, "shared"))
+                data = shared_sample("scan")
+                data["shared"]["regions"]["B"]["known"] = 0
+                data["shared"]["known"] -= 16
+                return json.dumps(data)
             return fake(stage, *args, **kwargs)
 
         with patch.object(self, "fake", bad_scan), patch.object(cap, "local_image_ids", return_value=["core:test", "source:test"]):

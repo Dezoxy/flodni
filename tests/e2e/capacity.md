@@ -115,16 +115,43 @@ two complete reads per viewer during this span, including the pauses.
 This simulates forward scans and reopens without parsing subtitles.
 No play webhook or media server is involved.
 
-Both phases sample Core's open session on loopback four times, before
-each section in the scan phase, with the same pauses in the baseline.
-In both phases, the entire interval from the first poll request through
-the fourth response must fit inside the common post-seek interval.
-The session describes the file's last read, which could be the scanner's.
-`shared.known` counts usable `ahead_bytes` observations before EOF.
-`shared.empty` counts zeros among them. Missing coverage cannot count as
-zero and at least one sample must be known. `core.pump_behind_stalls`
-sums Core's served reads over one second classified as pump behind.
-Both measurements apply to the shared file. Neither identifies a viewer.
+Both phases poll Core's open session on loopback 48 times after both
+verified seeks. Each request starts at least 67 ms after the preceding
+request started. A slow response delays the next poll. Polls run
+independently of the scanner and its pauses. The entire interval from
+the first request through the final response must fit inside the common
+post-seek interval. This takes at least 3.149 seconds. In the scan phase,
+at least one entire request and response must also fit between the first
+scanner read's start and the last scanner read's end, including pauses.
+That snapshot can describe any region of the file.
+
+Each snapshot describes the file's last read. `shared.known` counts usable
+`ahead_bytes` observations before EOF. `shared.empty` counts zeros among
+them. The four entries in `shared.regions` partition the 48 samples by the
+half-open byte range from `last_read_offset` to `last_read_end`.
+
+- `A` and `B` count positive-length reads wholly within [160, 178) MiB
+  and [48, 66) MiB respectively.
+- `scanner` counts reads wholly within one of the four scanned sections
+  during the scan phase.
+- `other` includes reads crossing a boundary or outside these regions.
+
+Each region reports `samples`, `known` and `empty`. Missing coverage
+equals `samples - known` and never counts as zero bytes. Both seek regions
+must have at least one known sample per phase or the comparison fails.
+Each viewer's `shared.seek_empty_fraction` is the fraction of known
+samples in its seek region with zero bytes ready ahead. Both fractions
+use the full sampling run, including polls outside the scanner's read
+interval. A positive `seek_empty_fraction_delta` means more frequent sampled
+gaps in the run with the scan. Compare the denominators as well as the
+fractions.
+
+This proxy measures coverage by position on one shared file. Kernel
+read-ahead can extend beyond application requests and polls may observe
+the same read repeatedly. The counts cannot identify a handle, establish
+independent gap events or prove a viewer stalled. File-wide
+`core.pump_behind_stalls` counts served reads over one second classified
+as pump behind.
 
 In the JSON Lines report, each viewer's `shared` fields include the seek
 destination, overlap counts, longest wait, slow reads over 100 ms and

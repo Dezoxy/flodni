@@ -413,7 +413,7 @@ func capacityReaders(root *os.Root, out string, report capacityReport) ([]capaci
 		}
 		r.tail = r.seek && mixedCase(report.Case)
 		if report.Shared != nil {
-			r.jump = [2]int64{160 << 20, 48 << 20}[id]
+			r.jump = [2]int64{sharedA, sharedB}[id]
 			r.expected = append(capacityDigests(0, r.offset, capacityPrefix, false), capacityDigests(0, r.jump, count-capacityPrefix, false)...)
 		} else if r.tail {
 			r.expected = mixedSeekDigests()
