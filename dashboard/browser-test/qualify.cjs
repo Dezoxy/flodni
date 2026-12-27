@@ -547,10 +547,6 @@ async function usenet(page, lab) {
   lab.bodyEvidence = null;
   assert.equal(await page.locator('.un-admission').count(), 0, 'older Bridge omits probe activity');
   assert.equal(await page.locator('.un-measures [value=rejected] strong').innerText(), '5');
-  const ignored = page.getByRole('button', { name: /With ignored events/ });
-  const oldest = page.getByRole('button', { name: 'Oldest first' });
-  assert.equal(await ignored.count(), 0, 'older Bridge lacks ignored event evidence');
-  assert.equal(await oldest.count(), 0, 'older Bridge lacks job ages');
   lab.journal = true;
   lab.emptyProbes = true;
   await page.locator('#refresh').click();
@@ -767,8 +763,9 @@ async function journal(page, lab) {
   await oldest.tap();
   assert.equal(await oldest.getAttribute('aria-pressed'), 'true');
   assert.match(await page.locator('.import-list tbody tr').first().innerText(), /Age 1d/);
-  assert.match(await page.locator('.import-list tbody tr').nth(1).innerText(), /Age 0s/);
-  assert.match(await page.locator('.import-list tbody tr').nth(2).innerText(), /Age unknown/);
+  assert.match(await page.locator('.import-list tbody tr').nth(1).innerText(), /Usenet · Age 1m/);
+  assert.match(await page.locator('.import-list tbody tr').nth(2).innerText(), /Age 0s/);
+  assert.match(await page.locator('.import-list tbody tr').nth(3).innerText(), /Usenet · Age unknown/);
   await page.getByRole('button', { name: 'Reset', exact: true }).tap();
   assert.equal(await oldest.getAttribute('aria-pressed'), 'false');
   await page.locator('.import-quick button[value=held]').click();

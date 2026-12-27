@@ -216,16 +216,15 @@ test('quick filters use both Bridge and client outcomes without reordering the s
 
 test('job age distinguishes missing, invalid and fresh observations', async () => {
   for (const [seconds, age] of [[undefined, 'Age unknown'], [0, 'Age 0s'], [70, 'Age 1m'], [90000, 'Age 1d']]) {
-    const job = seconds === undefined ? show : { ...show, age_seconds: seconds };
-    const body = { ...snapshot, jobs: [job, film] };
-    const result = await load(body);
-    assert.deepEqual(result, body);
-    assert.equal(jobStatus(result.jobs[0]).age, age);
+    const jobs = snapshot.jobs.map(job => seconds === undefined ? job : { ...job, age_seconds: seconds });
+    const result = await load({ ...snapshot, jobs });
+    assert.deepEqual(result.jobs, jobs);
+    for (const job of result.jobs) assert.equal(jobStatus(job).age, age);
   }
   for (const age_seconds of [-1, null, false, 1.1, 'private', 253402300800]) {
-    assert.deepEqual(await load({ ...snapshot, jobs: [{ ...show, age_seconds }, film] }), snapshot);
+    const jobs = snapshot.jobs.map(job => ({ ...job, age_seconds, admitted_at: 123 }));
+    assert.deepEqual(await load({ ...snapshot, jobs }), snapshot);
   }
-  assert.deepEqual(await load({ ...snapshot, jobs: [show, { ...film, age_seconds: 10 }] }), snapshot);
 });
 
 test('target imports, explicit failures and ignored events stay distinct in each job', async () => {

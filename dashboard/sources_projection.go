@@ -235,7 +235,7 @@ func bridgeFields(in fields, out output, secrets []string) bool {
 		for key, value := range job {
 			projected[key] = value
 		}
-		if age, valid := read[int64](row["age_seconds"]); valid && job["protocol"] == "torrent" && age >= 0 && age < 253402300800 {
+		if age, valid := read[int64](row["age_seconds"]); valid && age >= 0 && age < 253402300800 {
 			projected["age_seconds"] = age
 		}
 		if job["stage"] == "staged" {

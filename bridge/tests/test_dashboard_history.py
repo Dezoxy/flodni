@@ -192,11 +192,14 @@ class DashboardHistoryChecks(LocalBridgeTest):
                 "status": "Failed",
                 "fail_message": b.USENET_REJECTED,
             }
+            self.news.admitted_at[i] = 1
             self.news.rejection_messages[i] = (
                 b.NZB_DETAILS["nzb_no_supported_video"]["opaque_or_ambiguous"]
                 + " (Flodni HTTP 422, nzb_no_supported_video, opaque_or_ambiguous)"
             )
         snapshot = self.read()
+        for row in snapshot["jobs"]:
+            self.assertEqual(row["age_seconds"], snapshot["status"]["sampled_at"] - 1)
         admission = snapshot["usenet_admission"]
         self.assertEqual(
             admission["counts"], dict.fromkeys(b.ADMISSION_EVENTS, largest)
@@ -220,6 +223,7 @@ class DashboardHistoryChecks(LocalBridgeTest):
         # Exercise the actual listener and cache projection with every optional
         # section enabled and a full page of history evidence per loaded job.
         self.news.jobs.clear()
+        self.news.admitted_at.clear()
         self.store.readiness = mounted = b.MountedObserver(self.store)
         mounted.pending = b.MOUNTED_CAPACITY
         # Keep follow-ups within eligible results and reasons within unavailable.

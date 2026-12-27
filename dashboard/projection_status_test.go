@@ -148,12 +148,15 @@ func TestImportEvidenceProjection(t *testing.T) {
 			t.Errorf("wrong projection for %s", extra)
 		}
 	}
-	check(job, "", "")
-	check(job, `"age_seconds":0`, `"age_seconds":0`)
-	for _, bad := range []string{"-1", "null", "true", "1.5", "253402300800", `"private"`} {
-		check(job, `"age_seconds":`+bad, "")
+	for _, row := range []string{job, jobJSON} {
+		check(row, "", "")
+		check(row, `"age_seconds":0`, `"age_seconds":0`)
+		check(row, `"age_seconds":70,"admitted_at":123`, `"age_seconds":70`)
+		for _, bad := range []string{"-1", "null", "true", "1.5", "253402300800", `"private"`} {
+			check(row, `"age_seconds":`+bad, "")
+		}
 	}
-	check(jobJSON, `"age_seconds":0,`+counts, "")
+	check(jobJSON, `"age_seconds":0,`+counts, `"age_seconds":0`)
 	check(job, counts, counts)
 	for _, bad := range []string{
 		strings.Replace(counts, "{", `{"private":1,`, 1),

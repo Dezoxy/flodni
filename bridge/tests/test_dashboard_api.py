@@ -272,6 +272,8 @@ class DashboardChecks(LocalBridgeTest):
             self.listener(),
             patch.object(self.bridge.time, "time", return_value=100.25),
         ):
+            # A field injected into a Usenet row cannot establish age.
+            self.assertNotIn("age_seconds", self.read()["jobs"][1])
             for stamp, age in (
                 (99, 1),
                 (100, 0),
@@ -284,9 +286,73 @@ class DashboardChecks(LocalBridgeTest):
             ):
                 with self.subTest(stamp=stamp):
                     job["added_on"] = stamp
+                    self.news.admitted_at["u"] = stamp
                     torrent, news = self.read()["jobs"]
                     self.assertEqual(torrent.get("age_seconds"), age)
-                    self.assertNotIn("age_seconds", news)
+                    self.assertEqual(news.get("age_seconds"), age)
+
+    def test_usenet_age_tracks_committed_jobs_until_removal_or_restart(self):
+        b = self.bridge
+        news = self.news
+        args = ("sonarr-usenet", "Fixture.nzb", b"fixture")
+        with (
+            self.listener(),
+            patch.object(b.time, "time", return_value=100.25) as clock,
+            patch.object(threading.Thread, "start"),
+            patch.object(b, "submit_nzb", side_effect=b.UnsupportedNZB("private")),
+        ):
+            first = news.add(*args)
+            self.assertEqual(self.read()["jobs"][0].get("age_seconds"), 0)
+            clock.return_value = 110
+            self.assertEqual(news.add(*args), first)
+            self.assertEqual(self.read()["jobs"][0]["age_seconds"], 10)
+            news.file(first, args[2])
+            retry = news.add(*args)
+            self.assertNotEqual(retry, first)
+            clock.return_value = 115
+            news.file(retry, args[2])
+            rows = self.read()["jobs"]
+            self.assertEqual([row["age_seconds"] for row in rows], [5, 15])
+            for private in (first, retry, "private", "admitted_at"):
+                self.assertNotIn(private, json.dumps(rows))
+            with (
+                patch.object(news, "save", side_effect=OSError),
+                self.assertRaises(OSError),
+            ):
+                news.remove({"value": retry})
+            self.assertEqual(self.read()["jobs"][0]["age_seconds"], 5)
+            news.remove({"value": retry})
+            self.assertEqual(news.admitted_at, {first: 100})
+            self.assertEqual(self.read()["jobs"][0]["age_seconds"], 15)
+
+        saved = news.path.read_bytes()
+        self.assertNotIn(b"admitted_at", saved)
+        self.assertNotIn(b"age_seconds", saved)
+        self.news = b.Usenet(news.key)
+        self.assertEqual(self.news.path.read_bytes(), saved)
+        with self.listener():
+            self.assertNotIn("age_seconds", self.read()["jobs"][0])
+
+    def test_usenet_age_omits_unsaved_admissions(self):
+        with (
+            patch.object(threading.Thread, "start"),
+            patch.object(self.news, "save", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.news.add("sonarr-usenet", "Fixture.nzb", b"fixture")
+        self.assertEqual(self.news.admitted_at, {})
+
+    def test_usenet_clock_failure_cannot_refuse_a_committed_job(self):
+        with (
+            patch.object(threading.Thread, "start"),
+            patch.object(self.bridge, "time", wraps=time) as clock,
+        ):
+            clock.time.side_effect = OSError
+            uid = self.news.add("sonarr-usenet", "Fixture.nzb", b"fixture")
+        self.assertIn(uid, self.news.jobs)
+        self.assertNotIn(uid, self.news.admitted_at)
+        with self.listener():
+            self.assertNotIn("age_seconds", self.read()["jobs"][0])
 
     def test_snapshot_uses_only_fresh_matching_aggregate_evidence(self):
         b = self.bridge
