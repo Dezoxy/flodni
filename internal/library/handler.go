@@ -112,7 +112,7 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, gaps)
 		return
 	}
-	items, err := h.mgr.List(r.URL.Query().Get("type"))
+	items, err := h.mgr.list(r.URL.Query().Get("type"), true)
 	if err != nil {
 		writeAPIError(w, err)
 		return

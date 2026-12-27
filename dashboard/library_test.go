@@ -231,3 +231,35 @@ func TestLibraryRowBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestLibraryEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, row, evidence, windows, read, age string
+	}{
+		{"complete", libraryMovie, `"windows":"complete","readability":"warmed","read_age":"under_day"`, "complete", "warmed", "under_day"},
+		{"failed", libraryMovie, `"windows":"partial","readability":"failed","read_age":"older"`, "partial", "failed", "older"},
+		{"conflict", libraryMovie, `"windows":"size_mismatch","readability":"warmed","read_age":"under_day"`, "size_mismatch", "", ""},
+		{"legacy", libraryMovie, `"readability":"present","read_age":"older"`, "", "present", ""},
+		{"unknown", libraryMovie, `"windows":"private","readability":{"private":true},"read_age":"older"`, "", "", ""},
+		{"bad age", libraryMovie, `"readability":"failed","read_age":"private"`, "", "failed", ""},
+		{"no size", libraryTV, `"file_index":1,"windows":"complete","readability":"warmed"`, "", "", ""},
+		{"no index", strings.Replace(libraryMovie, `"file_index":10`, `"file_index":0`, 1), `"windows":"complete","readability":"warmed"`, "", "", ""},
+		{"bad hash", strings.Replace(libraryMovie, libraryHash, "invalid", 1), `"windows":"complete","readability":"warmed"`, "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := "[" + strings.TrimSuffix(tc.row, "}") + "," + tc.evidence + "}]"
+			data, ok := projectLibrary(t.Context(), strings.NewReader(raw), "movies", nil)
+			var result struct{ Items []map[string]any }
+			if !ok || json.Unmarshal(data, &result) != nil || len(result.Items) != 1 || bytes.Contains(data, []byte("private")) ||
+				bytes.Contains(data, []byte("file_index")) || bytes.Contains(data, []byte(libraryHash)) {
+				t.Fatalf("unsafe or unavailable response: %s", data)
+			}
+			for key, want := range map[string]string{"windows": tc.windows, "readability": tc.read, "read_age": tc.age} {
+				got, exists := result.Items[0][key]
+				if exists != (want != "") || exists && got != want {
+					t.Errorf("%s = %v, want %q", key, got, want)
+				}
+			}
+		})
+	}
+}

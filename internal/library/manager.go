@@ -98,6 +98,9 @@ type Config struct {
 	// FileState, when set, reports the daemon's per-file facts (warm record, played and
 	// eviction marks, an open session) for GET /api/library/file; nil reads as none.
 	FileState func(hash string, fileIndex int) FileFacts
+	// ListEvidence supplies bounded, memory-only observations for HTTP listings.
+	// Unlike FileState it must never inspect playback sessions.
+	ListEvidence func(hash string, fileIndex int, size int64) ListEvidence
 	// Probe checks a filed torrent directly, without opening the virtual file.
 	Probe func(context.Context, Item) ProbeResult
 	// Confirm, when set, records a play of the file the way a play webhook does for the
@@ -367,6 +370,14 @@ type RemoveResponse struct {
 	Warnings []string `json:"warnings,omitempty"`
 }
 
+// ListEvidence keeps index coverage separate from a past read observation.
+// Missing fields mean unknown, including records from older Core versions.
+type ListEvidence struct {
+	Windows     string `json:"windows,omitempty"`
+	Readability string `json:"readability,omitempty"`
+	ReadAge     string `json:"read_age,omitempty"`
+}
+
 // Item is one stub as reported by List.
 type Item struct {
 	Path       string `json:"path"`
@@ -384,6 +395,7 @@ type Item struct {
 	// Linked is true when a library symlink points at this stub's base name, false when
 	// none does, and null (nil) when there is no linked set to say.
 	Linked *bool `json:"linked"`
+	*ListEvidence
 }
 
 // StoredRecord is a torrent record the engine stores: its hash (lower-case hex) and
@@ -1907,6 +1919,25 @@ func (m *Manager) parentResolvesInside(clean string) (inside, missing bool) {
 // List reports the stubs on disk. It is how a client with no filesystem access knows
 // what the library already holds.
 func (m *Manager) List(kind string) ([]Item, error) {
+	return m.list(kind, false)
+}
+
+// The parser accepts old and malformed URLs for compatibility. Require an
+// explicit file from a canonical stream URL before associating observations.
+// Match the Dashboard display cap without truncating the Core list itself.
+func (m *Manager) listEvidence(st stub, url string, row int) *ListEvidence {
+	if m.cfg.ListEvidence == nil || row >= 50000 || st.Hash == "" || st.FileIndex <= 0 ||
+		st.Size <= 0 || st.Size > 1<<53-1 || !strings.EqualFold(url, m.streamURL(st.Hash, st.FileIndex)) {
+		return nil
+	}
+	e := m.cfg.ListEvidence(st.Hash, st.FileIndex, st.Size)
+	if e == (ListEvidence{}) {
+		return nil
+	}
+	return &e
+}
+
+func (m *Manager) list(kind string, withEvidence bool) ([]Item, error) {
 	dir := m.cfg.MoviesDir
 	if strings.HasPrefix(strings.ToLower(kind), "tv") {
 		dir = m.cfg.TVDir
@@ -1925,7 +1956,7 @@ func (m *Manager) List(kind string) ([]Item, error) {
 	}
 	unlinked := 0
 	err := walkStubPaths(dir, func(path string, info fs.FileInfo) error {
-		st, rerr := readStub(path)
+		st, url, rerr := readStubURL(path)
 		if errors.Is(rerr, fs.ErrNotExist) {
 			return nil
 		}
@@ -1936,6 +1967,9 @@ func (m *Manager) List(kind string) ([]Item, error) {
 			ModTime: info.ModTime(),
 		}
 		it.WarmPolicy = m.cfg.WarmPolicies.policy(st.Hash)
+		if withEvidence && rerr == nil {
+			it.ListEvidence = m.listEvidence(st, url, len(items))
+		}
 		if linked != nil {
 			_, ok := linked[filepath.Base(path)]
 			it.Linked = &ok
@@ -1996,14 +2030,24 @@ func (m *Manager) tvStubIndex(path string) int {
 // read or is JSON that does not parse: such a stub is unknown, which is not the same as
 // a stub that reads fine and links to no hash (a nil error with an empty Hash).
 func readStub(path string) (stub, error) {
+	st, _, err := readStubURL(path)
+	return st, err
+}
+
+func readStubURL(path string) (stub, string, error) {
 	data, _, err := vfs.ReadStubBytes(path)
 	if err != nil {
-		return stub{}, err
+		return stub{}, "", err
 	}
-	return parseStub(data)
+	return parseStubURL(data)
 }
 
 func parseStub(data []byte) (stub, error) {
+	st, _, err := parseStubURL(data)
+	return st, err
+}
+
+func parseStubURL(data []byte) (stub, string, error) {
 	content := strings.TrimSpace(string(data))
 	url := ""
 	out := stub{}
@@ -2014,7 +2058,7 @@ func parseStub(data []byte) (stub, error) {
 			IMDB string `json:"imdb"`
 		}
 		if err := json.Unmarshal(data, &obj); err != nil {
-			return stub{}, err
+			return stub{}, "", err
 		}
 		url, out.Size, out.IMDB = obj.URL, obj.Size, obj.IMDB
 	} else {
@@ -2042,7 +2086,7 @@ func parseStub(data []byte) (stub, error) {
 	if m := reStubIndex.FindStringSubmatch(url); len(m) > 1 {
 		out.FileIndex, _ = strconv.Atoi(m[1])
 	}
-	return out, nil
+	return out, url, nil
 }
 
 // minVideoSize is the size below which a file named as a sample is dropped: a fixed

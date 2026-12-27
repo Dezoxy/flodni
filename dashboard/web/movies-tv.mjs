@@ -2,6 +2,14 @@ export const view = { id: 'movies-tv', title: 'Movies and TV', group: 'Library',
 
 const links = { linked: 'Linked', unlinked: 'Unlinked', unknown: 'Link unknown' };
 const policies = { normal: 'Normal', cold: 'Cold', unknown: 'Unknown' };
+const windows = { complete: 'Both windows indexed', partial: 'Partial coverage', size_mismatch: 'Size mismatch', unknown: 'Coverage unknown' };
+const readings = { warmed: 'Swarm delivery recorded', present: 'Windows previously present', failed: 'Failed attempt recorded', unknown: 'No record available' };
+const ages = { under_day: 'Under 24 hours', older: '24 hours or older', unknown: 'Age unknown' };
+const evidenceFilters = {
+  complete: 'Both windows indexed', partial: 'Partial coverage', size_mismatch: 'Size mismatch',
+  failed: 'Failed attempt', older: 'Age 24 h or older', unknown: 'No evidence',
+};
+const known = (labels, value) => typeof value === 'string' && Object.hasOwn(labels, value) ? value : 'unknown';
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const encoder = new TextEncoder();
 const invalid = () => ({ error: 'Invalid library response. Check the Dashboard and Core versions.' });
@@ -33,7 +41,10 @@ export function project(data) {
         !Object.hasOwn(policies, row.warm_policy)) return invalid();
     const title = safeTitle(row.title);
     const tag = episodeTag(row);
-    items.push({ title, tag, size: row.size_bytes, linked: row.linked, policy: row.warm_policy,
+    const coverage = row.size_bytes ? known(windows, row.windows) : 'unknown';
+    const readability = row.size_bytes && coverage !== 'size_mismatch' ? known(readings, row.readability) : 'unknown';
+    const age = ['warmed', 'failed'].includes(readability) ? known(ages, row.read_age) : 'unknown';
+    items.push({ title, tag, windows: coverage, readability, age, size: row.size_bytes, linked: row.linked, policy: row.warm_policy,
       search: fold(title + ' ' + tag) });
   }
   return { items, truncated: data.truncated };
@@ -66,11 +77,19 @@ export async function readLibrary(type, signal, request = fetch) {
 
 const linkState = item => item.linked === null ? 'unknown' : item.linked ? 'linked' : 'unlinked';
 
-export function filterItems(items, text, link = '', policy = '') {
+function matchesEvidence(item, filter) {
+  if (!filter) return true;
+  if (filter === 'unknown') return item.windows === 'unknown' && item.readability === 'unknown';
+  if (filter === 'failed') return item.readability === 'failed';
+  if (filter === 'older') return item.age === 'older';
+  return item.windows === filter;
+}
+
+export function filterItems(items, text, link = '', policy = '', evidence = '') {
   const query = fold(text.trim());
-  if (!query && !link && !policy) return items;
+  if (!query && !link && !policy && !evidence) return items;
   return items.filter(item => (!link || linkState(item) === link) && (!policy || item.policy === policy) &&
-    item.search.includes(query));
+    item.search.includes(query) && matchesEvidence(item, evidence));
 }
 
 export function pageOf(items, requested) {
@@ -150,6 +169,54 @@ function cover(item) {
   return image;
 }
 
+function fileDetails(item, trigger) {
+  const dialog = el('dialog', 'mv-details');
+  dialog.setAttribute('aria-labelledby', 'mv-detail-title');
+  const top = el('div', 'mv-detail-bar');
+  const close = button('Close', () => dialog.close());
+  top.append(el('span', '', 'File details'), close);
+  const hero = el('div', 'mv-detail-hero');
+  const info = el('div');
+  const heading = el('h3', '', item.title);
+  heading.id = 'mv-detail-title';
+  const tags = [item.tag, size(item.size), links[linkState(item)]].filter(Boolean);
+  info.append(heading, el('p', 'muted', tags.join(' · ')));
+  hero.append(cover(item), info);
+  const facts = el('dl', 'mv-detail-facts');
+  function fact(label, value, note, state = '') {
+    const row = el('div');
+    const desc = el('dd', state, value);
+    if (note) desc.append(el('span', 'muted', note));
+    row.append(el('dt', '', label), desc);
+    facts.append(row);
+  }
+  const conflict = item.windows === 'size_mismatch';
+  const coverageNotes = {
+    complete: 'The index covers the start and end of this file.',
+    partial: 'The index covers some bytes, with gaps in one or both windows.',
+    size_mismatch: 'Indexed and listed sizes differ. Read history is withheld.',
+    unknown: 'No size-matched coverage is available for this entry.',
+  };
+  const readNotes = {
+    warmed: 'The swarm delivered data for the warmup windows.',
+    failed: 'A warmup attempt timed out. The last attempt may be a later check.',
+    present: 'Core found the windows complete without a delivery time.',
+    unknown: 'Core supplied no usable read history for this file.',
+  };
+  fact('Warm policy', policies[item.policy]);
+  fact('Warmup cache', windows[item.windows], coverageNotes[item.windows], 'mv-' + item.windows);
+  fact('Read history', conflict ? 'Withheld' : readings[item.readability],
+    conflict ? '' : readNotes[item.readability], 'mv-' + item.readability);
+  if (item.readability === 'failed') fact('Last attempt', ages[item.age]);
+  if (item.readability === 'warmed') fact('Last delivery', ages[item.age]);
+  dialog.append(top, hero, facts, el('p', 'mv-note',
+    'Snapshot at list load. No playback check was run. Indexed bytes and past reads cannot guarantee playback.'));
+  dialog.onclose = () => dialog.remove();
+  trigger.closest('.mv-results').append(dialog);
+  trigger.focus({ preventScroll: true });
+  dialog.showModal();
+}
+
 function card(item) {
   const node = el('li', 'mv-card');
   const poster = el('div', 'mv-poster');
@@ -158,8 +225,13 @@ function card(item) {
   const meta = el('div', 'mv-meta');
   meta.append(el('span', 'mv-' + state, links[state]), el('span', '', size(item.size)));
   const body = el('div', 'mv-caption');
-  body.append(el('h3', '', item.title), meta, el('p', 'muted', 'Warm policy · ' + policies[item.policy]));
-  node.append(poster, body);
+  const coverage = el('span', 'mv-coverage mv-' + item.windows, windows[item.windows]);
+  const details = button('Details', () => fileDetails(item, details));
+  details.className = 'mv-open';
+  details.setAttribute('aria-label', 'File details for ' + item.title);
+  details.setAttribute('aria-haspopup', 'dialog');
+  body.append(el('h3', '', item.title), meta, el('p', 'muted', 'Warm policy · ' + policies[item.policy]), coverage);
+  node.append(poster, body, details);
   if (item.tag) node.append(el('span', 'mv-tag', item.tag));
   return node;
 }
@@ -201,12 +273,13 @@ function browserPanel(result, type) {
   search.spellcheck = false;
   const link = select('Link state', 'All link states', links);
   const policy = select('Warm policy', 'All policies', policies);
+  const evidence = select('File evidence', 'All evidence', evidenceFilters);
   const reset = button('Reset', () => {
-    search.value = link.value = policy.value = '';
+    search.value = link.value = policy.value = evidence.value = '';
     filter();
     search.focus();
   });
-  tools.append(search, link, policy, reset);
+  tools.append(search, link, policy, evidence, reset);
   const list = el('ul');
   const layouts = el('div', 'mv-types mv-layouts');
   layouts.setAttribute('role', 'group');
@@ -270,11 +343,11 @@ function browserPanel(result, type) {
     empty.hidden = Boolean(items.length);
   }
   function filter() {
-    matches = filterItems(result.items, search.value, link.value, policy.value);
-    reset.disabled = !search.value && !link.value && !policy.value;
+    matches = filterItems(result.items, search.value, link.value, policy.value, evidence.value);
+    reset.disabled = !search.value && !link.value && !policy.value && !evidence.value;
     show(1);
   }
-  search.oninput = link.onchange = policy.onchange = filter;
+  search.oninput = link.onchange = policy.onchange = evidence.onchange = filter;
   filter();
   return panel;
 }

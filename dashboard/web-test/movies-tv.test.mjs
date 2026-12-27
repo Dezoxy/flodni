@@ -135,3 +135,27 @@ test('local covers use no remote images, timers or raw HTML', async () => {
   assert.doesNotMatch(js, /innerHTML|insertAdjacentHTML|setInterval|localStorage|new Image|createElement\(['"]img/);
   assert.doesNotMatch(css, /url\(|@import/);
 });
+
+test('file evidence stays allowlisted, age-qualified and independent of link and policy', () => {
+  const rows = [
+    { ...movie, windows: 'complete', readability: 'warmed', read_age: 'older' },
+    { ...episode, windows: 'partial', readability: 'failed', read_age: 'under_day' },
+    { ...episode, windows: 'size_mismatch', readability: 'warmed', read_age: 'under_day' },
+    { ...movie, readability: 'present', read_age: 'older' },
+    { ...movie, windows: 'constructor', readability: ['failed'], read_age: 'private' },
+    { ...movie, size_bytes: 0, windows: 'complete', readability: 'warmed' },
+    movie,
+  ];
+  const { items } = project({ items: rows, truncated: false });
+  assert.deepEqual(items.map(i => [i.windows, i.readability, i.age]), [
+    ['complete', 'warmed', 'older'], ['partial', 'failed', 'under_day'],
+    ['size_mismatch', 'unknown', 'unknown'], ['unknown', 'present', 'unknown'],
+    ...Array(3).fill(['unknown', 'unknown', 'unknown']),
+  ]);
+  assert.doesNotMatch(JSON.stringify(items), /constructor|private/);
+  assert.deepEqual(filterItems(items, 'TELI UT', 'unknown', 'cold', 'failed'), [items[1]]);
+  assert.deepEqual(filterItems(items, '', '', '', 'older'), [items[0]]);
+  assert.deepEqual(filterItems(items, '', '', '', 'size_mismatch'), [items[2]]);
+  assert.deepEqual(filterItems(items, '', '', '', 'unknown'), items.slice(4));
+  assert.deepEqual(filterItems(items, '', '', '', 'complete'), [items[0]]);
+});

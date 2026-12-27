@@ -93,6 +93,32 @@ extra file. Report only: nothing is removed or changed because a stub is
 unlinked, and a stub linked by a link outside the `plex_path_map` targets reads
 as `false`.
 
+For the first 50,000 entries the HTTP list can also include three optional
+fields. This limit applies only to the extra observations. The list still
+returns all stubs. The stream URL must match the configured format with an
+explicit file index, a full hash and a positive, JavaScript-safe stub size.
+A legacy or ambiguous URL can leave these fields absent.
+
+- `windows` reports `complete` when the memory indexes cover both configured
+  warmup windows or `partial` for some indexed bytes with gaps. Both require
+  the tail tracker to know the same media size as the stub. A head index
+  alone lacks that size. A known conflict returns `size_mismatch` and
+  suppresses the other observations.
+- `readability` reports the historical record for this torrent and file
+  index. `warmed` means swarm delivery was recorded, `present` means the
+  windows were complete without a delivery time, and `failed` records a
+  failed warmup attempt. History can survive eviction and carries no size
+  of its own.
+- `read_age` is `under_day` or `older` at 24 hours or more. It refers to
+  the last delivery for `warmed` and the last attempt for `failed`. A later
+  check can update the attempt time without changing readability. Age is
+  absent for `present`, missing times and future times.
+
+These independent observations can change as Core lists files. They use
+only in-memory lookups and never probe media, wake a torrent or enumerate
+sessions. Missing evidence is unknown. A complete index does not establish
+integrity, current swarm availability or playback readiness.
+
 ## Auditing stubs against the engine's file list
 
 `GET /api/library/audit` (control port, behind `api_token` like the other

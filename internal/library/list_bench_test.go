@@ -115,3 +115,48 @@ func BenchmarkLibraryList(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkLibraryListEvidence measures the HTTP handler with the longest
+// valid combination of evidence labels on every synthetic stub. The callback
+// isolates list and encoding costs from daemon cache activity. The body limit
+// applies to these fixtures only. Longer real paths can still exceed it.
+func BenchmarkLibraryListEvidence(b *testing.B) {
+	for _, kind := range []string{"movies", "tv"} {
+		for _, n := range []int{10000, 50000} {
+			b.Run(fmt.Sprintf("%s/%d/Handler", kind, n), func(b *testing.B) {
+				m := listFixture(b, kind, n)
+				h := NewHandler(m)
+				req := httptest.NewRequest(http.MethodGet, "/api/library/list?type="+kind, nil)
+				first := httptest.NewRecorder()
+				h.List(first, req)
+				base := first.Body.Len()
+				want := ListEvidence{Windows: "complete", Readability: "warmed", ReadAge: "under_day"}
+				m.cfg.ListEvidence = func(string, int, int64) ListEvidence { return want }
+				first.Body.Reset()
+				h.List(first, req)
+				size := first.Body.Len()
+				var items []Item
+				if err := json.Unmarshal(first.Body.Bytes(), &items); err != nil || len(items) != n || size <= base || size > 32<<20 {
+					b.Fatalf("got %d items in %d bytes (base %d), err %v", len(items), size, base, err)
+				}
+				for i, item := range items {
+					if item.ListEvidence == nil || *item.ListEvidence != want {
+						b.Fatalf("missing evidence at row %d", i)
+					}
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					rec := httptest.NewRecorder()
+					rec.Body = first.Body
+					rec.Body.Reset()
+					h.List(rec, req)
+					if rec.Code != http.StatusOK || rec.Body.Len() != size {
+						b.Fatalf("status %d, response %d bytes, want %d", rec.Code, rec.Body.Len(), size)
+					}
+				}
+				b.ReportMetric(float64(size), "response-B/op")
+				b.ReportMetric(float64(size-base)/float64(n), "extra-B/row")
+			})
+		}
+	}
+}

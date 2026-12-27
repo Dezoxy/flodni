@@ -28,7 +28,10 @@ A synthetic TV response shows the available fields.
       "season": 1,
       "episode": 2,
       "linked": null,
-      "warm_policy": "normal"
+      "warm_policy": "normal",
+      "windows": "partial",
+      "readability": "warmed",
+      "read_age": "older"
     }
   ],
   "truncated": false
@@ -46,6 +49,21 @@ A synthetic TV response shows the available fields.
   null when Core has no link inventory.
 - `warm_policy` is `normal` or `cold`. An absent or unfamiliar policy
   string becomes `unknown`. Policy does not indicate cache occupancy.
+
+Three optional fields retain only fixed values from the
+[Core list](../library/stubs.md#listing-stubs). They require a positive
+size, a hash in the expected format and an explicit positive file index.
+Dashboard discards paths, hashes, indices and exact times.
+
+| Field | Values |
+|---|---|
+| `windows` | `complete` or `partial` for the indexed start and end windows, `size_mismatch` on a size conflict |
+| `readability` | `warmed` for a recorded swarm delivery, `present` for previously complete windows without a delivery time, `failed` for a failed warmup attempt |
+| `read_age` | `under_day` or `older` for the last delivery with `warmed`, or the last attempt with `failed`. Exactly 24 hours counts as `older`. |
+
+A size conflict suppresses history and age. Missing or unfamiliar values
+give no evidence for that field. Older Core versions still work. These are
+observations at list load. They make no claim of current playback readiness.
 
 ## Limits and failures
 

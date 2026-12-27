@@ -111,3 +111,31 @@ func (d *DiskWarmupCache) WindowsComplete(key FileKey) (bool, int64) {
 	}
 	return true, size
 }
+
+// IndexedWindows looks up one file without reading the cache, creating a
+// tracker or walking all spans. Only the tail index knows the media size.
+// As with Windows, an index observation can race an eviction or a write.
+func (d *DiskWarmupCache) IndexedWindows(key FileKey) (size int64, anyBytes, complete bool) {
+	if d == nil {
+		return 0, false, false
+	}
+	val, ok := d.tailCoverage.Load(d.tailPath(key.Hash, key.FileIdx))
+	if !ok {
+		return 0, false, false
+	}
+	tr := val.(*tailRange)
+	tr.mu.Lock()
+	size = tr.size
+	// Sorted, merged spans can cover the entire window only in the first span.
+	tail := len(tr.ranges) > 0
+	full := tail && tr.window > 0 && tr.ranges[0].start == 0 && tr.ranges[0].end >= tr.window
+	tr.mu.Unlock()
+	if size <= 0 {
+		return 0, false, false
+	}
+	var head int64
+	if entry, ok := d.sizeCache.Load(d.filePath(key.Hash, key.FileIdx)); ok {
+		head = entry.(sizeEntry).size
+	}
+	return size, tail || head > 0, full && head >= min(FileSize, size)
+}

@@ -16,9 +16,9 @@ Each section opens in **List** mode, with alternating rows on wide screens
 and bordered cards on narrow screens. Choose **Grid** for larger local
 illustrations. Switching layouts keeps the current page and filters.
 
-Search by title or episode code and narrow the results by link state and
-warm policy. Search ignores case and accents. Page through 24 entries at a
-time or enter a page number. Layout changes, search, filters and paging
+Search by title or episode code and narrow the results by link state,
+warm policy and file evidence. Search ignores case and accents. Page through
+24 entries at a time or enter a page number. Layout changes, filters and paging
 use the loaded snapshot. **Partial list** means the server omitted entries,
 so a missing match may still exist in Core. The view accepts up to 50,000
 entries.
@@ -38,6 +38,31 @@ does not fetch artwork, look up metadata or open media.
 - **Normal** uses the regular warming rules. **Cold** disables automatic
   warming for the release. **Unknown** means the policy is unavailable.
   The policy alone says nothing about current cache contents.
+
+## Checking one file
+
+Open **Details** from either layout. Press Enter on the button to open the
+dialog and Escape to return to the same entry. This uses the loaded list.
+**Refresh view** requests a new snapshot.
+
+- **Both windows indexed** means Core counted the configured start and end
+  windows as complete at this file size. **Partial coverage** means at least
+  one window is incomplete. Neither measures the middle of the file or
+  verifies the bytes. A write or eviction can change the index at any time.
+- **Coverage unknown** includes a head index without a matching file size
+  and older Core versions. **Size mismatch** means the cache and stub sizes
+  conflict. The dialog withholds history for that entry.
+- **Read history** describes a prior swarm delivery, windows found complete
+  without a delivery time, or a failed warmup attempt. A later check can
+  update the last attempt time without changing the prior outcome. Missing
+  or future times have unknown age. **Age 24 h or older** filters on the
+  last delivery or last attempt at list load.
+- **No evidence** finds entries with neither a known coverage state nor a
+  usable read record. Missing observations do not mean a file failed.
+
+The dialog runs no playback test. Historical delivery can survive eviction,
+and indexed windows cannot establish current swarm availability. See the
+[API fields](library-api.md#response) for the exact values.
 
 A disabled source, failed request or invalid response has its own message.
 An empty snapshot and an empty filter result have separate messages too.
