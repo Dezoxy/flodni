@@ -161,6 +161,82 @@ export function submission(form, data, values) {
   return updated;
 }
 
+// GoStorm applies these defaults to nonpositive inputs before comparing
+// settings. Keep the submitted values and existing confirmation checks intact.
+const engineDefaults = { ConnectionsLimit: 25, TorrentDisconnectTimeout: 30 };
+const privateRule = 'Private torrents still exclude DHT, PEX and public tracker fallback.';
+
+// Mirror Core's reload boundary and GoStorm's field classes. These describe
+// what a successful save can affect, not an observation of the running service.
+function impact({ form, key }) {
+  if (form === 'config') {
+    return ['read_ahead_budget_mb', 'streaming_threshold_kb', 'log_level', 'warm_catchup_evict_never_played'].includes(key)
+      ? 'On reload' : 'Restart Core';
+  }
+  if (clientKeys.includes(key)) return 'Engine restart';
+  return ({
+    CacheSize: 'New caches', ReaderReadAHead: 'Next calculation', ResponsiveMode: 'New readers',
+    AdaptiveShield: 'Next piece', RetrackersMode: 'New torrents', TorrentDisconnectTimeout: 'Next idle timer',
+    UseDisk: 'Engine cleanup', TorrentsSavePath: 'Engine cleanup',
+  })[key] || 'Unknown';
+}
+
+// Only numbers, switches and known choices may be echoed. Even a path can
+// contain credentials. Never carry the original field value into a DOM node.
+function previewValue({ key, type, choices, unlimited }, value, next) {
+  if (type === 'password') return next ? 'Replace' : 'Hidden';
+  if (type === 'text') return !value ? 'Empty' : next ? 'New value hidden' : 'Hidden';
+  if (type === 'checkbox') return (negative.includes(key) ? !value : value) ? 'On' : 'Off';
+  if (key === 'log_level') return choices.includes(value) ? value : 'Other';
+  if (key === 'RetrackersMode') return choices[value] ?? 'Other';
+  if (key === 'CacheSize') return value % mib ? value + ' bytes' : value / mib + ' MB';
+  if (key === 'ReaderReadAHead') return value + '%';
+  if (unlimited && !value) return 'Unlimited';
+  if (key === 'PeersListenPort' && !value) return 'Random';
+  if (next && value <= 0 && engineDefaults[key]) return value + ' (uses ' + engineDefaults[key] + ')';
+  return String(value);
+}
+
+export function previewChanges(kind, original, submitted, core) {
+  const rows = [];
+  const notes = [];
+  let disruptive = false;
+  let warmup = false;
+  for (const field of fields) {
+    const { form, key, label, name } = field;
+    if (form !== kind) continue;
+    const read = data => key.startsWith('plex.') ? data.plex[key.slice(5)] : data[key];
+    const before = read(original);
+    const after = read(submitted);
+    if (before === after) continue;
+    const unchanged = typeof after === 'number' && after <= 0 && engineDefaults[key] === before;
+    rows.push({ name, label, from: previewValue(field, before, false),
+      to: previewValue(field, after, true), impact: unchanged ? 'Same limit' : impact(field) });
+    if (unchanged && key === 'ConnectionsLimit') {
+      notes.push('The default matches the loaded limit. Changing the submitted value still requires confirmation.');
+    }
+    disruptive ||= !unchanged && clientKeys.includes(key);
+    warmup ||= key === 'UseDisk' || key === 'TorrentsSavePath';
+    if (key === 'log_level' && after === 'ERROR') notes.push('Core treats ERROR as INFO.');
+    if (key === 'plex.token' && original.plex_token_source === 'env') {
+      notes.push('The environment token still takes precedence over the new file value.');
+    }
+    if (key === 'metrics_port') notes.push('Update DASHBOARD_CORE_URL and restart Dashboard after Core.');
+    if (['DisableDHT', 'DisablePEX', 'RetrackersMode'].includes(key)) {
+      if (!notes.includes(privateRule)) notes.push(privateRule);
+    }
+  }
+  if (disruptive) notes.unshift('An engine restart drops active torrents and interrupts playback. Confirmation required.');
+  if (warmup) {
+    notes.push(typeof core?.warmup_dir !== 'string'
+      ? 'Core warmup precedence is unknown. Check warmup_dir before restarting.'
+      : core.warmup_dir ? 'Core reports warmup_dir. It takes precedence over both engine controls at startup.'
+      : 'Restart Core to read these warmup settings. The running Core cache stays unchanged.');
+    notes.push('GoStorm can delete files in the engine warmup directory. Use a dedicated cache directory.');
+  }
+  return { rows, notes, disruptive };
+}
+
 export function rangeBounds(value, min, max, step) {
   min = Math.min(value, min);
   return { min, max: Math.max(value, max), step: (value - min) % step ? 1 : step };
@@ -384,6 +460,78 @@ function makeField(field, showMode) {
   return { group, input, populate, warning, clearError };
 }
 
+function formSubmission(panel) {
+  const values = Object.fromEntries(Object.entries(panel.controls).map(([name, { input }]) =>
+    [name, input.type === 'checkbox' ? input.checked : input.value]));
+  return submission(panel.kind, panel.data, values);
+}
+
+function changePreview(id, config, controls, showMode) {
+  const section = element('section', 'settings-preview', '', id + '-preview');
+  const title = element('h3', '', config ? 'Core changes' : 'Engine changes', id + '-preview-title');
+  section.tabIndex = -1;
+  section.setAttribute('aria-labelledby', title.id);
+  const review = button('Review changes', id + '-review');
+  review.setAttribute('aria-controls', section.id);
+  review.onclick = () => {
+    section.focus({ preventScroll: true });
+    section.scrollIntoView({ block: 'center' });
+  };
+  const count = status(id + '-summary');
+  const list = element('ul');
+  const details = element('div', 'settings-notes');
+  section.append(title, count, list, details);
+
+  function row({ label, name, from, to, impact }) {
+    const item = element('li');
+    const edit = button(label);
+    const { input, group } = controls[name];
+    if (impact === 'Engine restart' || impact === 'Restart Core') item.classList.add('needs-restart');
+    edit.onclick = () => {
+      if (group.hidden) showMode('advanced');
+      const target = input.disabled ? group : input;
+      if (input.disabled) group.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: 'center' });
+    };
+    const delta = element('span', 'settings-delta');
+    delta.append(element('span', 'muted', from), element('span', '', ' → '), element('strong', '', to));
+    item.append(edit, delta, element('small', '', impact));
+    return item;
+  }
+
+  function update(panel, core) {
+    let draft;
+    if (panel.data && !panel.busy && !panel.save.disabled) {
+      try {
+        if (Object.values(controls).every(({ input }) => input.validity.valid)) {
+          draft = previewChanges(panel.kind, panel.data, formSubmission(panel), core);
+        }
+      } catch {
+        // Invalid drafts must never leave the last valid preview visible.
+      }
+    }
+    const size = draft?.rows.length;
+    const invalid = !panel.save.disabled && !draft;
+    const summary = panel.save.disabled ? 'Preview unavailable' : invalid ? 'Check the form to preview changes.'
+      : size ? size + (size === 1 ? ' change' : ' changes') : 'No changes';
+    if (count.textContent !== summary) count.textContent = summary;
+    count.classList.toggle('settings-warning', invalid);
+    section.classList.toggle('has-changes', !!size);
+    review.disabled = !size;
+    list.replaceChildren(...(draft?.rows.map(row) ?? []));
+    details.replaceChildren();
+    if (!size) return;
+    for (const [index, note] of draft.notes.entries()) {
+      details.append(element('p', draft.disruptive && !index ? 'settings-warning' : '', note));
+    }
+    details.append(element('p', 'muted', config
+      ? 'Save writes the file and reloads Core configuration. Startup settings wait for a separate restart. Environment overrides still apply.'
+      : 'Apply saves this form only. A successful save confirms storage. Activation depends on when the engine reads each setting.'));
+  }
+  return { section, review, update };
+}
+
 function makeForm(kind, showMode) {
   const config = kind === 'config';
   const id = config ? 'flodni' : 'gostorm';
@@ -410,14 +558,18 @@ function makeForm(kind, showMode) {
     if (name === 'Cache & Data') group.append(element('p', 'muted', '', 'readahead-metric'));
     form.append(group);
   }
+  const preview = changePreview(id, config, controls, showMode);
+  heading.append(preview.review);
+  form.append(preview.section);
   const save = button(config ? 'Save Config' : 'Apply Settings');
   save.type = 'submit';
+  save.setAttribute('aria-describedby', id + '-summary');
   save.disabled = true;
   const message = status(id + '-status');
   const actions = element('div', 'settings-actions');
   actions.append(save, message);
   form.append(actions);
-  return { kind, form, controls, message, save, busy: false, data: null };
+  return { kind, form, controls, message, save, preview, busy: false, data: null };
 }
 
 function syncToken(panel) {
@@ -517,7 +669,9 @@ async function render(container, { signal, denySettings }) {
       for (const { input } of Object.values(panel.controls)) input.disabled = disabled;
     }
     syncEngine(engine);
+    if (config.data) syncToken(config);
     updateMetric(container, config, engine);
+    for (const panel of panels) panel.preview.update(panel, config.data);
   }
 
   function report(message, text, failed = false) {
@@ -553,11 +707,9 @@ async function render(container, { signal, denySettings }) {
 
   async function save(panel) {
     if (panel.save.disabled || signal.aborted) return;
-    const values = Object.fromEntries(Object.entries(panel.controls).map(([name, { input }]) =>
-      [name, input.type === 'checkbox' ? input.checked : input.value]));
     let data;
     try {
-      data = submission(panel.kind, panel.data, values);
+      data = formSubmission(panel);
     } catch {
       report(panel.message, 'Check the settings and enter valid values.', true);
       return;
@@ -604,6 +756,7 @@ async function render(container, { signal, denySettings }) {
       if (panel === config) syncToken(config);
       else syncEngine(engine);
       updateMetric(container, config, engine);
+      panel.preview.update(panel, config.data);
     };
     panel.form.onsubmit = event => {
       event.preventDefault();
