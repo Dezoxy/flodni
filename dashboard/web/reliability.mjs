@@ -53,6 +53,16 @@ function takeIncident(remaining, row) {
   return fields.every(key => r[key] >= 0);
 }
 
+function addCounts(total, counts) {
+  for (const key of fields) total[key] = total[key] === undefined ? counts[key] : total[key] + counts[key];
+}
+
+function level(counts) {
+  if (counts.failedStart || counts.interrupted) return 'failure';
+  if (counts.recovered || counts.stalled) return 'warning';
+  return counts.served ? 'served' : 'short';
+}
+
 export function reliability(body) {
   if (body?.sessions_visible === false) return { error: 'Session visibility is restricted. History is hidden.' };
   const h = body?.playback_history;
@@ -62,7 +72,8 @@ export function reliability(body) {
     return unavailable();
   }
   const start = midnight(h.today) - 29 * dayMs;
-  const releases = new Map(), remaining = new Map(), observed = new Set();
+  const releases = new Map(), remaining = new Map(), days = new Map();
+  const totals = {};
   let previous = '';
   for (const row of h.daily) {
     if (!Array.isArray(row) || row.length !== 13) return unavailable();
@@ -73,15 +84,18 @@ export function reliability(body) {
       return unavailable();
     }
     previous = day + release;
-    observed.add(day);
+    // Keep the daily evidence independent of the bounded incident list.
     remaining.set(previous, counts);
-    const total = releases.get(release);
-    if (!total) releases.set(release, { release, days: 1, last: day, ...counts });
-    else {
-      total.days++;
-      total.last = day;
-      for (const key of fields) total[key] += counts[key];
-    }
+    const bucket = days.get(day) ?? { day, releases: [] };
+    bucket.releases.push(release);
+    addCounts(bucket, counts);
+    days.set(day, bucket);
+    const total = releases.get(release) ?? { release, days: 0 };
+    total.days++;
+    total.last = day;
+    addCounts(total, counts);
+    releases.set(release, total);
+    addCounts(totals, counts);
   }
   const incidents = [];
   previous = '';
@@ -94,7 +108,13 @@ export function reliability(body) {
     if (fields.some(key => rest[key]) && !validCounts(rest)) return unavailable();
     if (!h.truncated && !h.degraded && (rest.failedReads || rest.stalls)) return unavailable();
   }
-  return { today: h.today, start, days: observed.size, observed, degraded: h.degraded, truncated: h.truncated,
+  const calendar = Array.from({ length: 30 }, (_, i) => {
+    const day = date(start + i * dayMs);
+    const bucket = days.get(day);
+    return bucket ? { ...bucket, level: level(bucket) } : { day, level: 'gap' };
+  });
+  return { today: h.today, start, days: days.size, observed: new Set(days.keys()), calendar,
+    totals: days.size ? totals : null, degraded: h.degraded, truncated: h.truncated,
     releases: [...releases.values()].sort((a, b) => b.last.localeCompare(a.last)), incidents: incidents.reverse() };
 }
 
@@ -149,6 +169,98 @@ const number = n => n.toLocaleString();
 const share = (n, denominator) => denominator ? number(n) + ' of ' + number(denominator) : '—';
 const date = ms => new Date(ms).toISOString().slice(0, 10);
 
+const levels = {
+  failure: ['!', 'Failed start or interruption'],
+  warning: ['~', 'Stall or recovery'],
+  served: ['✓', 'Served without a recorded issue'],
+  short: ['·', 'Short only'],
+  gap: ['–', 'No observations'],
+};
+
+function outcomesSummary(totals) {
+  const list = el('dl', 'rel-totals');
+  for (const [label, value, tone] of [
+    ['Attempts', number(totals.attempts)], ['Served', number(totals.served), 'served'],
+    ['Short', number(totals.short)], ['Failed starts', number(totals.failedStart), totals.failedStart && 'failure'],
+    ['Interrupted', number(totals.interrupted), totals.interrupted && 'failure'],
+    ['Stalled / eligible', share(totals.stalled, totals.eligible), totals.stalled && 'warning'],
+  ]) {
+    const item = el('div');
+    if (tone) item.dataset.level = tone;
+    item.append(el('dt', '', label), el('dd', '', value));
+    list.append(item);
+  }
+  return list;
+}
+
+function heatmap(data) {
+  const coverage = el('div', 'rel-coverage');
+  const heading = el('div', 'rel-coverage-head');
+  heading.append(el('strong', '', data.days + ' of 30 days observed'),
+    el('span', 'muted', (30 - data.days) + ' without observations · Today is partial'));
+  const strip = el('div', 'rel-days');
+  strip.setAttribute('role', 'group');
+  strip.setAttribute('aria-label', 'Observed UTC dates include ' + [...data.observed].join(', '));
+  const detail = el('div', 'rel-day-detail');
+  detail.setAttribute('role', 'status');
+  const legend = el('div', 'rel-legend');
+  for (const [key, [symbol, label]] of Object.entries(levels)) {
+    const entry = el('span');
+    entry.dataset.level = key;
+    entry.append(el('b', '', symbol), ' ' + label);
+    legend.append(entry);
+  }
+  function select(index, focus) {
+    const record = data.calendar[index];
+    const label = levels[record.level][1];
+    const dateLabel = record.day + ' UTC' + (record.day === data.today ? ' · Partial day' : '');
+    detail.dataset.level = record.level;
+    detail.replaceChildren(el('strong', '', dateLabel), el('span', 'rel-signal', label));
+    if (record.level === 'gap') {
+      detail.append(el('span', 'muted', 'No attempt count is available for this date.'));
+    } else {
+      const stalled = record.eligible ? share(record.stalled, record.eligible) + ' eligible plays stalled' :
+        'No stall-eligible plays';
+      detail.append(el('span', 'muted', record.releases.join(' · ')),
+        el('span', 'rel-day-counts', [number(record.attempts) + (record.attempts === 1 ? ' attempt' : ' attempts'),
+          number(record.served) + ' served', number(record.recovered) + ' recovered', number(record.short) + ' short',
+          number(record.failedStart) + (record.failedStart === 1 ? ' failed start' : ' failed starts'),
+          number(record.interrupted) + ' interrupted', stalled].join(' · ')));
+    }
+    for (const [i, button] of Array.from(strip.children).entries()) {
+      button.setAttribute('aria-pressed', i === index);
+      button.tabIndex = i === index ? 0 : -1;
+    }
+    if (focus) strip.children[index].focus();
+  }
+  for (const [i, record] of data.calendar.entries()) {
+    const button = el('button');
+    button.type = 'button';
+    button.dataset.level = record.level;
+    const [symbol, label] = levels[record.level];
+    button.title = record.day + ' UTC · ' + label;
+    button.setAttribute('aria-label', button.title);
+    button.append(el('span', '', record.day.slice(-2)), el('b', '', symbol));
+    button.onclick = () => select(i, false);
+    button.onkeydown = event => {
+      let next;
+      switch (event.key) {
+        case 'Home': next = 0; break;
+        case 'End': next = 29; break;
+        case 'ArrowLeft': case 'ArrowUp': next = Math.max(0, i - 1); break;
+        case 'ArrowRight': case 'ArrowDown': next = Math.min(29, i + 1); break;
+        default: return;
+      }
+      event.preventDefault();
+      select(next, true);
+    };
+    strip.append(button);
+  }
+  select(data.calendar.findLastIndex(record => record.level !== 'gap'), false);
+  coverage.append(heading, strip, legend, detail);
+  return coverage;
+}
+
 function summary(data) {
   const range = data.error ? null : el('span', 'muted', date(data.start) + ' – ' + data.today + ' UTC');
   const panel = section('Confirmed torrent plays', 'rel-summary', range);
@@ -162,21 +274,8 @@ function summary(data) {
     panel.append(note('No confirmed torrent plays recorded in these 30 UTC days.'));
     return panel;
   }
-  const coverage = el('div', 'rel-coverage');
-  coverage.append(el('strong', '', data.days + ' of 30 days observed'));
-  const strip = el('div', 'rel-days');
-  strip.setAttribute('role', 'img');
-  strip.setAttribute('aria-label', 'Observed UTC dates include ' + [...data.observed].join(', '));
-  for (let i = 0; i < 30; i++) {
-    const day = date(data.start + i * dayMs);
-    const seen = data.observed.has(day);
-    const mark = el('span', seen ? 'rel-seen' : '');
-    mark.title = day + (seen ? ' · Observed' : ' · No observations');
-    strip.append(mark);
-  }
-  coverage.append(strip);
-  panel.append(coverage, note('Filled days have observations. Gaps are unknown. Today is partial. ' +
-    'Core records finished attempts and cannot verify what reached the player.'));
+  panel.append(outcomesSummary(data.totals), heatmap(data),
+    note('Select a UTC day to inspect its outcomes. Core records finished attempts and cannot verify what reached the player.'));
   return panel;
 }
 
@@ -198,7 +297,8 @@ function table(label, columns, rows, cls = '') {
     values.forEach((value, i) => {
       const cell = row.insertCell();
       cell.dataset.label = columns[i + 1];
-      cell.textContent = value;
+      if (typeof value === 'string') cell.textContent = value;
+      else cell.append(value);
     });
   }
   return grid;
@@ -221,6 +321,14 @@ function comparison(releases) {
   return panel;
 }
 
+function incidentOutcome(outcome, reads) {
+  const failed = outcome === 'failed_start' || outcome === 'interrupted';
+  const label = outcome === 'served' && reads ? 'Served · Recovered' : outcomes[outcome];
+  const signal = el('span', 'rel-signal', label);
+  signal.dataset.level = failed ? 'failure' : 'warning';
+  return signal;
+}
+
 function recent(data) {
   const filter = el('select', 'rel-filter');
   filter.setAttribute('aria-label', 'Incident release');
@@ -239,7 +347,7 @@ function recent(data) {
     if (rows.length) content.append(table('Anonymous incidents',
       ['Minute (UTC)', 'Release', 'Outcome', 'Failed reads', 'Stalls', 'Stall time'],
       rows.map(([minute, release, outcome, reads, stalls, ms]) =>
-        [minute.slice(0, 16).replace('T', ' '), release, outcomes[outcome], number(reads),
+        [minute.slice(0, 16).replace('T', ' '), release, incidentOutcome(outcome, reads), number(reads),
           stalls === null ? 'Ineligible' : number(stalls), ms === null ? '—' : duration(BigInt(ms))])));
   }
   filter.onchange = display;

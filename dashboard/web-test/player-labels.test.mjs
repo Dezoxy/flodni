@@ -21,7 +21,8 @@ const matched = { ...session, title: 'Winter Atlas', rate_bps: 500000, plex, act
 const sample = { ...core, sessions: [matched], swarm: { age_seconds: 45, rate_bps: 999999 } };
 
 test('reader selection requires an unambiguous display match across refreshes', () => {
-  const one = snapshot(sample).readers[0];
+  const one = snapshot({ ...sample, uptime_seconds: 100,
+    sessions: [{ ...matched, size_bytes: 555, session_age_seconds: 12 }] }).readers[0];
   const next = { ...one, delivery: 0, state: 'paused' };
   const other = { ...one, name: 'Another' };
   assert.equal(readerMatch(one, [one, other], [other, next]), next);
@@ -33,6 +34,70 @@ test('reader selection requires an unambiguous display match across refreshes', 
     assert.equal(readerMatch(one, [one], [{ ...one, ...patch }]), null);
   }
   assert.equal(readerMatch(one, [one], []), null);
+});
+
+test('promoted anonymous readers cannot inherit focus from indistinguishable confirmed files', () => {
+  const anonymous = { source: 'torrent', confirmed: true, title: 'Winter Atlas', size_bytes: 555 };
+  const probe = { ...anonymous, confirmed: false };
+  const read = (rows, advance) => snapshot({ ...core, uptime_seconds: 100 + advance, open_sessions: rows.length,
+    sessions: rows.map(row => ({ session_age_seconds: 12 + advance, ...row })) }, advance ? 0 : 2000).readers;
+  function follow(before, after) {
+    const previous = read(before, 0), current = read(after, 2);
+    assert.equal(previous.length, 1);
+    assert.equal(current.length, 1);
+    return readerMatch(previous[0], previous, current);
+  }
+  for (const duplicate of [[anonymous, probe], [probe, anonymous], [probe, anonymous, probe]]) {
+    assert.equal(follow(duplicate, [anonymous]), null);
+    assert.equal(follow([anonymous], duplicate), null);
+    assert.equal(follow(duplicate, duplicate), null);
+  }
+  assert.ok(follow([anonymous, { ...probe, size_bytes: 556 }], [anonymous]));
+});
+
+test('a reader selection cannot follow an incomplete sample or detectable same-label reopen', () => {
+  const read = (core = {}, row = {}, delay = 0) => snapshot({
+    ...sample, uptime_seconds: 100, sessions: [{ ...matched, size_bytes: 555, session_age_seconds: 12, ...row }],
+    ...core,
+  }, delay).readers[0];
+  const first = read({}, {}, 2000);
+  const next = read({ uptime_seconds: 102 }, { session_age_seconds: 14 });
+  const match = (a, b) => readerMatch(a, [a], [b]);
+  assert.equal(match(first, next), next);
+  for (const bad of [read({ uptime_seconds: 99 }), read({}, { session_age_seconds: 0 }),
+    read({ uptime_seconds: 102 }, { session_age_seconds: 12 })]) {
+    assert.equal(match(first, bad), null);
+  }
+  for (const bad of [read({ uptime_seconds: null }),
+    read({}, { session_age_seconds: undefined }), read({ open_sessions: 2 }),
+    read({}, { title: 'Hidden title' }), read({}, { size_bytes: null }), read({}, {}, 6001)]) {
+    assert.equal(match(first, bad), null);
+    assert.equal(match(bad, { ...bad }), null);
+    // Expiring a rate within the same sample does not change the selected row.
+    assert.equal(match(bad, bad), bad);
+  }
+});
+
+test('reader evidence separates local coverage, current reads and recent trouble', () => {
+  const read = ({ ahead_bytes = 0, ...patch } = {}) => snapshot({ ...sample, sessions: [{
+    ...matched, size_bytes: 555, last_read_offset: 1, last_read_end: 7, ahead_bytes, failed_reads: 1,
+    activity: { ...activity, delivery_bps: 0 },
+    recent_stalls: [{ age_ms: 29900, duration_ms: 1500, after_seek: true }],
+    ...patch,
+  }] }).readers[0];
+  const reader = read();
+  const evidence = (row, now = 0) => readerReading(row, now).evidence.join(' ');
+  assert.match(evidence(reader), /1 failed read since open/);
+  assert.match(evidence(reader), /1500 ms after a seek/);
+  assert.match(evidence(reader), /No contiguous bytes ahead/);
+  assert.match(evidence(reader), /No bytes delivered/);
+  assert.doesNotMatch(evidence(read({ ahead_bytes: 1 })), /No contiguous/);
+  assert.doesNotMatch(evidence(read({ source: 'usenet' })), /No contiguous/);
+  assert.doesNotMatch(evidence(reader, reader.slowUntil), /1500 ms/);
+  const stale = evidence(reader, reader.deliveryUntil);
+  assert.match(stale, /No fresh delivery sample/);
+  assert.doesNotMatch(stale, /No contiguous|No bytes delivered/);
+  assert.match(stale, /1 failed read since open/);
 });
 
 test('reader widths and details distinguish stale, paused, zero and measured reads', () => {

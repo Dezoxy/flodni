@@ -77,13 +77,24 @@ line or a dash in a value means the rate is unavailable.
 
 ## Inspect a reader
 
-Select a confirmed reader to highlight it and open details below the
-graph. **Other readers** opens the same details as the Readers total.
+Select a confirmed reader to highlight its source, FUSE and its own
+branch. Details open directly below the diagram. Only the final branch
+measures that file. The upstream stages show totals across readers and
+background work. The diagram does not assign shared download or cache
+rates to a viewer. Direct HTTP streams bypass the FUSE measurement.
+**Other readers** opens the same details as the Readers total.
 When Plex reports a pause, the branch stops moving but still shows the
 measured rate. **Slow read** flags a slow read within the last 30 seconds
 and expires between refreshes, including time spent waiting for Core.
 **Failed read** takes priority if a read failed during the session.
-Neither warning proves the player stopped to buffer.
+The detail view shows both observations when they overlap, including
+the latest slow read's duration and whether it followed a seek. Neither
+warning proves the player stopped to buffer.
+
+A quiet interval, a missing sample and a lack of contiguous local bytes
+ahead are distinct. A positive amount of data covering less than a
+second still counts as available. An expired sample clears the coverage
+assessment independently of failed reads recorded since open.
 
 The recent average covers up to 30 seconds.
 [Estimated coverage](activity.md#reading-estimated-coverage) divides
@@ -96,9 +107,16 @@ Delivery, average, coverage and source totals expire together when
 the [activity sample](activity.md) is older than six seconds.
 
 Dashboard has no persistent reader ID. A selection survives a refresh
-only when the viewer name, device, source, title and file size form a
-unique match in both samples. Otherwise the panel returns to **Readers**.
-The graph uses the existing Core response for all readers.
+only when the viewer name and device still match and the source, title
+and size identify a unique file in both complete samples. This includes
+unconfirmed readers that may become confirmed on the next poll.
+Core uptime and session age must
+also advance consistently with each other and the elapsed request
+windows. A hidden title, missing clocks, long gap or detectable restart
+returns the panel and any focused reader button to **Readers**. An
+indistinguishable reopen within the clocks' rounding window can still
+look continuous. These comparisons use only the existing Core response
+and stay in memory while the view is open.
 
 ## Cache and engine activity
 

@@ -1,6 +1,6 @@
 import {
   watchVisible, safeText, plexDetails, sessionActivity, sessionStalls, readWarning,
-  fileCoverage, coverageExplanation,
+  fileCoverage, coverageExplanation, fileKey, continuesSession,
 } from './app.mjs';
 
 export const view = {
@@ -34,7 +34,14 @@ function sessionLabels(core, swarm, elapsedMs) {
       source: row.source, state: plex?.state, size: count(row.size_bytes),
       ahead: row.source === 'torrent' ? count(row.ahead_bytes) : null,
       stalls: count(row.stalls), failed: count(row.failed_reads),
-      slowUntil: stalls?.slowUntil ?? null,
+      slowUntil: stalls?.slowUntil ?? null, slowRead: stalls?.recent_stalls[0],
+      age: count(row.session_age_seconds), uptime: count(core.uptime_seconds),
+      sampledAt: now - elapsedMs, receivedAt: now,
+      // An unconfirmed handle can acquire the same display labels on
+      // promotion. Require the file itself to be unique in the full sample.
+      complete: rows.length === core.open_sessions && elapsedMs <= 6000 &&
+        !rows.some(other => other !== row && other?.source === row.source &&
+          other.title === row.title && other.size_bytes === row.size_bytes),
       estimate: fileCoverage(row, activity, plex),
       activity,
       delivery: activity?.delivery_bps ?? null, deliveryAge,
@@ -51,13 +58,21 @@ function sessionLabels(core, swarm, elapsedMs) {
 
 // Keep a selection across refreshes only when both samples distinguish it.
 // Neither the slot number nor transient measurements identify a playback.
+function readerTarget(reader) {
+  if (!reader.complete || reader.title === 'Hidden title' || reader.size === null ||
+      reader.age === null || reader.uptime === null) return null;
+  const key = fileKey({ ...reader, size_bytes: reader.size, player_label: reader.device });
+  return { ...reader, key, viewer: reader.name };
+}
+
 export function readerMatch(reader, previous, current) {
   if (!reader) return null;
   if (current.includes(reader)) return reader;
   const matches = row => row.name === reader.name && row.device === reader.device &&
     row.title === reader.title && row.size === reader.size && row.source === reader.source;
   const candidates = current.filter(matches);
-  return candidates.length === 1 && previous.filter(matches).length === 1 ? candidates[0] : null;
+  if (candidates.length !== 1 || previous.filter(matches).length !== 1) return null;
+  return continuesSession(readerTarget(reader), readerTarget(candidates[0])) ? candidates[0] : null;
 }
 
 export function readerReading(reader, now = Date.now()) {
@@ -66,9 +81,19 @@ export function readerReading(reader, now = Date.now()) {
   const estimate = activity && reader.estimate;
   const state = { playing: 'Playing', paused: 'Paused' }[reader.state] ?? 'Unknown';
   const warning = readWarning(reader.failed, reader.slowUntil, now);
+  const evidence = [];
+  if (reader.failed) evidence.push(reader.failed + ' failed read' + (reader.failed === 1 ? '' : 's') + ' since open');
+  if (reader.slowUntil > now) {
+    const slow = reader.slowRead;
+    evidence.push('Slow read · ' + slow.duration_ms + ' ms' + (slow.after_seek ? ' after a seek' : ''));
+  }
+  if (estimate && reader.ahead === 0) evidence.push('No contiguous bytes ahead at the last read');
+  if (!activity) evidence.push('No fresh delivery sample');
+  else if (!delivery) evidence.push('No bytes delivered in this interval');
+  else evidence.push('Successful reads in this interval');
   const width = delivery ? Math.min(12, 3 + 3 * Math.log10(1 + delivery / 125000)) : 1.8;
   return { activity, delivery, coverage: estimate?.seconds ?? null, coverageText: estimate?.text ?? '—',
-    state, warning, width };
+    state, warning, width, evidence };
 }
 
 const shareWidth = share => 3 + 9 * share;
@@ -517,10 +542,13 @@ function readerBranches(graph, map, heading, total, activate) {
     return current;
   }
   return { update, highlight(selected) {
+    if (selected.source) graph.dataset.readerSource = selected.source;
+    else delete graph.dataset.readerSource;
     for (const s of slots) {
       const active = s.reader === selected;
       s.button.setAttribute('aria-pressed', active);
       s.branch.edge.classList.toggle('net-selected', active);
+      s.bend.edge.classList.toggle('net-selected', active);
     }
   } };
 }
@@ -766,11 +794,17 @@ function viewerList(signal) {
   } };
 }
 
-function readerDetails(reader, name, explanation, facts) {
-  const { activity, delivery, coverageText, state, warning } = readerReading(reader);
+function readerDetails(reader, name, explanation, focus, facts) {
+  const { activity, delivery, coverageText, state, evidence } = readerReading(reader);
   name.textContent = [reader.name ?? 'Reader', reader.device ?? 'Unknown device'].join(' · ');
-  explanation.textContent = [reader.title, reader.source === 'torrent' ? 'Torrent' : 'Usenet',
-    'Plex ' + state.toLowerCase(), warning].filter(Boolean).join(' · ');
+  explanation.textContent = reader.title + ' · Plex ' + state.toLowerCase();
+  const path = el('ol', 'net-path');
+  path.setAttribute('aria-label', 'File read path');
+  path.append(el('li', '', reader.source === 'torrent' ? 'Torrent' : 'Usenet'),
+    el('li', '', 'FUSE'), el('li', '', 'Selected file'));
+  const observations = el('ul', 'net-observations');
+  for (const text of evidence) observations.append(el('li', '', text));
+  focus.append(path, observations);
   function fact(label, value) {
     const item = el('div');
     item.append(el('dt', '', label), el('dd', '', value));
@@ -793,7 +827,7 @@ function render(container, { signal }) {
   const panel = el('section', 'panel net-panel');
   const heading = el('header', 'panel-head');
   const summary = el('span', 'net-summary', 'Checking Core…');
-  heading.append(el('h2', '', 'Live network'), summary);
+  heading.append(el('h2', '', 'Aggregate traffic'), summary);
   const rates = el('dl', 'net-rates');
   const graph = el('div', 'net-graph');
   graph.setAttribute('role', 'group');
@@ -824,10 +858,12 @@ function render(container, { signal }) {
   details.id = 'net-details';
   const name = el('summary');
   const explanation = el('p', 'muted');
+  const focus = el('div', 'net-focus');
   const facts = el('dl', 'net-measures net-reader-facts');
   const coverageNote = el('p', 'muted', coverageExplanation);
-  details.append(name, explanation, facts, coverageNote);
-  panel.append(heading, rates, graph, legend, scale, breakdown.list, details, metrics.list,
+  details.append(name, explanation, focus, facts, coverageNote);
+  const scope = el('p', 'net-scope');
+  panel.append(heading, rates, scope, graph, details, legend, scale, breakdown.list, metrics.list,
     viewers.section, routesPanel.current, routesPanel.history);
   container.replaceChildren(panel);
 
@@ -838,9 +874,10 @@ function render(container, { signal }) {
     for (const node of nodes) node.button.setAttribute('aria-pressed', node.key === key);
     readers.highlight(key);
     facts.replaceChildren();
-    facts.hidden = typeof key === 'string';
+    focus.replaceChildren();
+    focus.hidden = facts.hidden = typeof key === 'string';
     coverageNote.hidden = key?.source !== 'torrent';
-    if (!facts.hidden) return readerDetails(key, name, explanation, facts);
+    if (!facts.hidden) return readerDetails(key, name, explanation, focus, facts);
     name.textContent = nodes.find(node => node.key === key).name + ' details';
     explanation.textContent = values[key][1];
     if (key === 'readers' && players.length) {
@@ -883,6 +920,8 @@ function render(container, { signal }) {
       item.append(el('dt', '', label), el('dd', '', value));
       return item;
     }));
+    scope.textContent = (data.readers.length ? 'Select a reader to inspect file reads. ' : '') +
+      'Downloads include background work. FUSE excludes direct HTTP streams.';
     breakdown.update(flow);
     metrics.update(flow, data);
     routesPanel.update(flow, data.requestedAt);

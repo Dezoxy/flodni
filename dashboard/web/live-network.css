@@ -1,6 +1,8 @@
 .net-panel {
   container-type: inline-size;
   --intake: var(--focus);
+  --file: light-dark(#106d66, #63d7c8);
+  --news: light-dark(#6650b0, #afa3fa);
   --wire: color-mix(in srgb, var(--muted), var(--edge) 60%);
 }
 .net-panel .panel-head { flex-wrap: wrap; }
@@ -16,8 +18,19 @@
 .net-rates > div { padding: 14px var(--gutter); }
 .net-rates > div + div { border-left: 1px solid var(--line); }
 .net-rates dt { color: var(--muted); font-size: .94rem; font-weight: 500; }
-.net-rates dd { margin-top: 5px; font: 600 clamp(1.2rem, 2.4cqw, 1.65rem)/1.3 var(--mono); }
-.net-rates > div:first-child dd { color: var(--focus); }
+.net-rates dd {
+  margin-top: 4px;
+  color: var(--intake);
+  font: 600 clamp(1.2rem, 2.4cqw, 1.65rem)/1.3 var(--display);
+  letter-spacing: -.025em;
+}
+.net-rates > div:first-child, .net-fuse, .net-reader, .net-mobile-branch, .net-branches, .net-elbow,
+.net-routes :is([data-route="delivery"], [data-route="ram"], [data-route="disk"],
+  [data-route="fetch"], [data-route="usenetDelivery"]) { --intake: var(--file); }
+.net-rates > div:last-child:nth-child(3), .net-usenet, .net-nntp, .net-routes [data-route="usenet"] {
+  --intake: var(--news);
+}
+.net-scope { padding: 10px var(--gutter) 0; color: var(--muted); font-size: .88rem; }
 .net-graph {
   position: relative;
   display: flex;
@@ -80,6 +93,14 @@
   border-radius: 50%;
   box-shadow: 0 0 0 4px var(--surface), 0 0 0 5px var(--line);
 }
+.net-graph[data-reader-source] .net-fuse,
+.net-graph[data-reader-source="torrent"] .net-engine,
+.net-graph[data-reader-source="usenet"] .net-usenet {
+  color: var(--intake);
+  border-color: currentColor;
+  box-shadow: 0 0 0 6px color-mix(in srgb, currentColor 12%, var(--surface));
+}
+.net-graph[data-reader-source] .net-mobile-branch .net-edge:not(.net-selected, .net-trunk) { opacity: .48; }
 .net-other .net-reader-icon { color: var(--muted); border-style: dashed; }
 .net-other .net-reader-icon svg { stroke-width: 4; }
 .net-reader-caption { min-width: 0; font-size: .88rem; line-height: 1.5; }
@@ -296,7 +317,18 @@
   border: 1px solid var(--edge);
 }
 .net-details { border-top: 1px solid var(--line); scroll-margin-block: var(--gap); overflow-wrap: anywhere; }
-.net-details .net-reader-facts { grid-template-columns: repeat(auto-fit, minmax(126px, 1fr)); padding-top: 0; }
+.net-details[open] { background: var(--input); }
+.net-details .net-reader-facts { grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); padding-top: 0; }
+.net-reader-facts dt { font-size: .86rem; color: var(--muted); }
+.net-focus, .net-path, .net-observations { display: flex; align-items: baseline; flex-wrap: wrap; }
+.net-focus { margin: 0 var(--gutter) 16px; gap: 8px 20px; font-size: .92rem; }
+.net-path, .net-observations { list-style: none; padding: 0; margin: 0; }
+.net-path { font-weight: 600; color: var(--file); }
+.net-path li + li::before { content: '→'; margin: 0 8px; color: var(--muted); }
+.net-observations { gap: 5px 16px; }
+.net-observations li { border-inline-start: 2px solid var(--focus); padding-left: 8px; }
+.net-observations li:last-child { border-color: var(--edge); }
+.net-details summary:has(~ .net-focus:not([hidden])) { font-size: 1.08rem; }
 .net-panel summary { padding: 14px var(--gutter); color: var(--focus); font-weight: 600; cursor: pointer; }
 .net-panel summary:hover { background: var(--input); }
 .net-details p { padding: 0 var(--gutter) 16px; font-size: .95rem; overflow-wrap: anywhere; }
@@ -413,5 +445,5 @@
   .net-legend { min-height: 46px; gap: 8px 18px; padding-block: 7px; }
   .net-motion { height: 32px; padding: 4px 10px; }
   .net-rates > div, .net-metrics, .net-details summary { padding-block: 10px; }
-  .net-details p { max-width: 92ch; }
+  .net-details p { max-width: 120ch; }
 }
