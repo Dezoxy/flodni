@@ -132,6 +132,7 @@ def core_exit_reason(container):
 
 
 class Stack:
+    certificate_days = 1
     labels = ()  # Optional ownership label for cleanup after a Docker CLI timeout.
     container_flags = ()  # Applies to services and one-shot helpers alike.
 
@@ -295,7 +296,7 @@ class Stack:
             "rsa:2048",
             "-nodes",
             "-days",
-            "1",
+            str(self.certificate_days),
             "-subj",
             "/CN=fixtures",
             "-addext",

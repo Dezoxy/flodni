@@ -397,6 +397,85 @@ can remain cached, gauges can straddle ownership transfers and heap use
 can vary with garbage collection. The test sets no leak threshold and
 does not simulate six hours of continuous streaming.
 
+## Mixed 24-hour qualification
+
+This manual workload uses the
+[Bridge mounted-read setup](../../bridge/e2e/README.md)
+and requires cgroup v2. Build the three local images there first. Keep
+the host awake and allow time for startup, the last cycle and cleanup.
+Run each profile separately and save standard output as JSON Lines.
+
+```bash
+python3 -B tests/e2e/mixed_day.py --profile smoke
+python3 -B tests/e2e/mixed_day.py --profile 1h
+python3 -B tests/e2e/mixed_day.py --profile 24h
+```
+
+Pass `--core IMAGE --seeder IMAGE --bridge IMAGE` to select other local
+images. The runner resolves content IDs once and never pulls. Each run
+starts fresh volumes and a private internal network with no published
+ports. Memory limits are 2 GiB for Core, 1 GiB for the seeder and 256 MiB
+each for Bridge and the simulated services. Core alone gets FUSE access.
+The ordinary Bridge token stays scoped to library and upload. The local
+observer uses a separate temporary metrics and webhook token inside Core.
+The synthetic TLS certificate lasts two days to cover the final cycle.
+
+One stack stays up across all cycles. The fixture imports the private
+torrent and an original NZB through the real Bridge and `cloud-import`.
+Each cycle then does the following.
+
+1. Open both library links on the Core mount. Read the entire torrent
+   video (150 MiB plus 12,345 bytes) in 1 MiB blocks and the 1.25 MiB
+   news video in 8 KiB blocks, with 160 ms between reads. Require the
+   mounted lengths and SHA-256 digests to match the independent seeder
+   and generated article data. The local tracker canary must stay silent
+   between its positive controls.
+2. Send a simulated play webhook for the torrent. In parallel, scan that
+   video at the head, middle and tail, re-submit the torrent and submit
+   the upgrade NZB. Require completed jobs, correct staging and importer
+   results, history cleanup and verified bytes through separate imported
+   links. Reuse the synthetic releases but require a new, absent destination
+   for each import. Cycle numbers keep the links distinct on the disposable
+   library volume. Both viewers must finish reads before, during and after
+   each of two windows. The import window runs from submission to the
+   later of the two verified importer acknowledgements, excluding subsequent
+   history cleanup. The scan window covers the separate torrent comparison.
+   Each viewer reports `reads_during_imports` and `reads_during_scan` for
+   reads started and finished within the respective window.
+3. Require observed piece pressure under an 8 MiB soft budget. The data
+   slot limit is one. Record waits and wait seconds for data slots and
+   wake lifecycle admission, including counts of cancellations and
+   timeouts. Record refused wakes, unconfirmed reads, cache volume
+   admissions and Usenet window writes separately. These counts can be
+   zero. The test does not enable reader refusal or force an outage.
+4. Send a stop webhook. After 130 seconds idle, check service identities,
+   process start times, restart counts, OOM events and memory limits.
+   Require no open media descriptors, sessions, pumps, outstanding reads,
+   fetches, waiters or borrowed buffers. Report process RSS and descriptor
+   counts, cgroup memory, Core heap usage and cache holders. Compare each
+   idle sample with the first in `idle_change`. Review growth across cycles.
+   Garbage collection and cached data can affect these values. The test
+   sets no arbitrary RSS or descriptor growth threshold.
+
+Each viewer reports open through first block, steady p95 and p99 and
+longest latency in milliseconds. These timings include `dd` and pipe
+overhead inside Core. Throughput in Mbps includes pacing. The counters
+use Core's webhook-confirmed torrent time for failed starts and stalls
+per confirmed hour. Each cycle requires positive confirmed time and one
+served play. The final rates use summed counts and seconds. Usenet FUSE
+failures and stalls are separate because that path has no equivalent
+confirmed-time counter. These results cover delivery of synthetic bytes.
+Codec playback and production capacity remain untested.
+
+Only `mixed-day-24h` can qualify a full day. Smoke runs exactly two
+cycles. The one-hour validation and full profile finish a complete cycle
+after both monotonic and wall time reach the selected duration. Reject
+clock divergence over ten seconds, idle waits outside 130–145 seconds
+and cycles over five minutes. Require exit zero and a final `complete`
+event after successful cleanup. A `failure` event identifies the phase
+without exposing service replies or credentials. A short run, an
+interrupted report or several reports added together cannot qualify.
+
 ## Independent privacy checks
 
 The capacity workloads use private torrents on an internal network.
