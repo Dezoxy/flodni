@@ -59,12 +59,19 @@ No IDs, titles, hashes, responses or individual timings enter this file.
 
 A background writer checks for changes every 30 seconds. It writes a
 private replacement file outside the job and activity locks and tries a
-final flush when the server loop returns or unwinds. That path waits up
-to one second for the writer. A routine container stop sends `SIGTERM`,
-which can end the process without running that flush. As with a crash,
-this can lose the current batch, normally up to 30 seconds of counts.
-Slow writes can increase the gap. Bridge keeps its existing signal
-handling so statistics do not change how filing workers shut down.
+final flush when the server loop returns or unwinds.
+
+During normal service, a container stop sends `SIGTERM`. Bridge marks a
+stop request and leaves the loop at the next server poll, normally within
+half a second. Cleanup waits up to one second for the admission writer.
+Repeated `SIGTERM` requests during that wait do not cut it short. These
+intervals do not bound the full shutdown time. An embedding process that
+already handles or ignores `SIGTERM` keeps that behavior.
+
+The final write covers the batch available when the writer takes its
+snapshot. Filing workers can still report events after that point. A
+crash, forced kill or stalled write can lose pending counts, normally up
+to 30 seconds of activity and potentially more if storage is slow.
 
 The snapshot can include counts still awaiting a write. These observations
 are independent of journal commits and cannot reconstruct missing history.

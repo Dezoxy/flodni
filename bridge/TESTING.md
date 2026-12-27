@@ -86,10 +86,21 @@ the maximum. Keep the two-slot limit until representative measurements
 justify a change.
 
 The [admission tests](tests/test_usenet_admission.py) also exercise a
-periodic flush, a normal server-loop return and a blocked final write.
-A routine container stop can deliver `SIGTERM` without unwinding the loop
-and lose the [pending counts](../docs/bridge/history.md#usenet-admission-counts).
-The normal-return test does not cover that signal path.
+periodic flush, normal server-loop return, `KeyboardInterrupt` and a
+blocked final write. Run the stop checks from the repository root.
+
+```sh
+python3 -B bridge/tests/test_usenet_admission.py -k sigterm
+```
+
+The test starts a loopback-only Bridge child with a pending synthetic
+batch. It sends `SIGTERM` to that child, repeats the signal during the
+final write and requires a clean exit within five seconds. A fresh
+reader checks the
+[saved counts](../docs/bridge/history.md#usenet-admission-counts).
+This deadline applies to the isolated test. It gives no guarantee for
+stalled storage, forced termination or events recorded after the final
+snapshot.
 
 ### Torrent readiness
 

@@ -4,7 +4,11 @@ import errno
 import fcntl
 import json
 import os
+import select
+import signal
 import stat
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -13,7 +17,7 @@ from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from test_bridge import LocalBridgeTest
+from test_bridge import BRIDGE_DIR, LocalBridgeTest
 
 
 class AdmissionChecks(LocalBridgeTest):
@@ -364,6 +368,88 @@ class AdmissionChecks(LocalBridgeTest):
         self.restart()
         totals = self.snapshot()["counts"]
         self.assertEqual((totals["core_busy"], totals["provider_timeout"]), (1, 1))
+
+    def test_sigterm_flushes_pending_batch_before_exit(self):
+        (self.root / "cloud-bridge-usenet-key").write_text("a" * 32)
+        (self.root / "cloud-bridge-password").write_text("synthetic")
+        # Use the real main loop and writer, isolated from the test runner.
+        # Mark the batch dirty only once the loop has begun serving.
+        run = """
+import signal
+import flodni_bridge as bridge
+
+class Loopback(bridge.BridgeServer):
+    ready = False
+
+    def __init__(self, address, handler):
+        super().__init__(("127.0.0.1", 0), handler)
+
+    def service_actions(self):
+        if not self.ready:
+            self.ready = True
+            bridge.Bridge.usenet.activity.record(core_busy=2)
+            print("ready", flush=True)
+        super().service_actions()
+
+replace = bridge.replace_stats
+def final_write(directory, filename, days, stamp):
+    if filename == bridge.ADMISSION_FILE:
+        # A second stop during cleanup must not interrupt this write.
+        signal.raise_signal(signal.SIGTERM)
+    return replace(directory, filename, days, stamp)
+
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+bridge.BridgeServer = Loopback
+bridge.stats_day = lambda: bridge.date(2027, 1, 1)
+bridge.replace_stats = final_write
+bridge.log = lambda message: None
+bridge.main([])
+assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+"""
+        with subprocess.Popen(
+            [sys.executable, "-B", "-c", run],
+            cwd=BRIDGE_DIR,
+            env={**os.environ, "FLODNI_USENET_ENABLED": "1"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as child:
+            try:
+                self.assertTrue(select.select([child.stdout], [], [], 5)[0])
+                self.assertEqual(child.stdout.readline(), b"ready\n")
+                self.assertFalse(self.path.exists())
+                child.terminate()
+                self.assertEqual(child.wait(timeout=5), 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        self.restart()
+        self.assertEqual(self.snapshot()["counts"]["core_busy"], 2)
+
+    def test_keyboard_interrupt_preserves_inherited_sigterm_and_flushes(self):
+        b = self.bridge
+        os.environ["FLODNI_USENET_ENABLED"] = "1"
+        (self.root / "cloud-bridge-usenet-key").write_text("a" * 32)
+        (self.root / "cloud-bridge-password").write_text("synthetic")
+
+        def serve():
+            b.Bridge.usenet.activity.record(provider_timeout=1)
+            raise KeyboardInterrupt
+
+        with (
+            patch.object(b, "BridgeServer") as server,
+            patch.object(signal, "getsignal", return_value=signal.SIG_IGN),
+            patch.object(signal, "signal") as install,
+        ):
+            server.return_value.serve_forever.side_effect = serve
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    b.main([])
+            finally:
+                os.close(b.Bridge.counts.directory)
+            install.assert_not_called()
+        self.restart()
+        self.assertEqual(self.snapshot()["counts"]["provider_timeout"], 1)
 
     def test_slow_writer_keeps_its_own_locked_descriptor(self):
         b = self.bridge
