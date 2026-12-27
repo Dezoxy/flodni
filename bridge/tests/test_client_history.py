@@ -20,6 +20,7 @@ OBSERVED = START + 10
 GRAB = "grabbed"
 IMPORT = "downloadFolderImported"
 FAIL = "downloadFailed"
+IGNORE = "downloadIgnored"
 
 
 def row(number, event, target=1, second=1, **fields):
@@ -47,40 +48,153 @@ def outcome(code, grabs=0, imports=0, failures=0):
     return {"outcome": code, "grabbed": grabs, "imported": imports, "failed": failures}
 
 
+def matched(code, grabs, imports=0, failures=0):
+    return {
+        **outcome(code, grabs, imports, failures),
+        "import_evidence": {
+            "targets": grabs,
+            "imported": imports,
+            "failed": failures,
+            "ignored": 0,
+        },
+    }
+
+
 class ClientHistoryChecks(LocalBridgeTest):
     def sonarr(self, *rows):
         return self.bridge.classify_client_history(
             "sonarr-usenet", NZB, page(*rows), observed_at=OBSERVED
         )
 
+    def test_ignored_rows_are_not_terminal_and_count_only_verified_targets(self):
+        grabs = [row(1, GRAB), row(2, GRAB, 2), row(3, GRAB, 3)]
+        ignored = row(4, IGNORE)
+        imported = row(5, IMPORT)
+        failed = row(6, FAIL, 2)
+        for events, code, imports, failures, count in (
+            ([], "unknown", 0, 0, 0),
+            ([ignored, dict(ignored), row(7, IGNORE)], "unknown", 0, 0, 2),
+            ([ignored, row(7, IGNORE, 2)], "unknown", 0, 0, 2),
+            ([ignored, imported], "partial", 1, 0, 1),
+            ([ignored, failed], "partial", 0, 1, 1),
+            ([ignored, imported, failed], "mixed", 1, 1, 1),
+            (
+                [imported, row(6, IMPORT, 2), row(7, IMPORT, 3), row(8, IGNORE)],
+                "imported",
+                3,
+                0,
+                1,
+            ),
+        ):
+            with self.subTest(events=events):
+                result = self.sonarr(*grabs, *events)
+                self.assertEqual(result["outcome"], code)
+                self.assertEqual(
+                    result["import_evidence"],
+                    {
+                        "targets": 3,
+                        "imported": imports,
+                        "failed": failures,
+                        "ignored": count,
+                    },
+                )
+        for rows in (
+            [ignored],
+            [*grabs, ignored, imported, row(6, FAIL)],
+            [*grabs, ignored, imported, row(6, IMPORT)],
+            [*grabs, ignored, imported, row(6, GRAB)],
+            [*grabs, ignored, imported, row(6, IMPORT, 4)],
+            [*grabs, ignored, imported, row(6, IMPORT, 2, second=11)],
+        ):
+            with self.subTest(rows=rows):
+                result = self.sonarr(*rows)
+                self.assertEqual(result["outcome"], "unknown")
+                self.assertNotIn("import_evidence", result)
+
+    def test_unattributed_ignored_row_cannot_override_a_valid_import(self):
+        no_target = row(4, IGNORE, second=4)
+        del no_target["episodeId"]
+        for ignored in (
+            no_target,
+            row(1, IGNORE, second=4),
+            row(4, IGNORE, second=1),
+            row(4, IGNORE, second=10),
+            row(4, IGNORE, target=2, second=4),
+            row(4, IGNORE, target=True, second=4),
+            row(4, IGNORE, downloadId="a" * 32, second=4),
+            row(4, IGNORE, date="private"),
+        ):
+            with self.subTest(ignored=ignored):
+                got = self.sonarr(
+                    row(2, GRAB, second=2), row(3, IMPORT, second=3), ignored
+                )
+                self.assertEqual(got["outcome"], "imported")
+                self.assertEqual(got["import_evidence"]["ignored"], 0)
+
+    def test_ignored_rows_do_not_bypass_invalid_page_or_download_identity(self):
+        for ignored in (
+            row(3, IGNORE, downloadId="private"),
+            row(3, IGNORE, downloadId=True),
+            row(3, IGNORE, id=False),
+            row(2, IGNORE),
+        ):
+            with self.subTest(ignored=ignored):
+                self.assertEqual(
+                    self.sonarr(row(1, GRAB), row(2, IMPORT), ignored),
+                    outcome("unavailable"),
+                )
+
+    def test_reused_movie_hash_excludes_previous_and_late_ignored_rows(self):
+        rows = [
+            row(1, GRAB),
+            row(2, IGNORE, second=2),
+            row(3, GRAB, second=4),
+            row(4, IGNORE, second=5),
+            row(5, IMPORT, second=6),
+            row(6, IGNORE, second=10),
+        ]
+        got = self.bridge.classify_client_history(
+            "radarr-cloud",
+            TORRENT,
+            page(*(dict(item, movieId=4, downloadId=TORRENT) for item in rows)),
+            added_on=START + 3,
+            completion_on=START + 4,
+            observed_at=OBSERVED,
+        )
+        self.assertEqual(got["outcome"], "imported")
+        self.assertEqual(
+            got["import_evidence"],
+            {"targets": 1, "imported": 1, "failed": 0, "ignored": 1},
+        )
+
     def test_season_pack_needs_all_grabbed_episodes_and_counts_rows_once(self):
         grabs = [row(1, GRAB), row(2, GRAB, 2)]
         first, second = row(3, IMPORT), row(4, IMPORT, 2)
         self.assertEqual(self.sonarr(), outcome("unknown"))
-        self.assertEqual(self.sonarr(*grabs), outcome("unknown", 2))
-        self.assertEqual(self.sonarr(*grabs, first), outcome("partial", 2, 1))
-        self.assertEqual(self.sonarr(*grabs, row(3, FAIL)), outcome("partial", 2, 0, 1))
+        self.assertEqual(self.sonarr(*grabs), matched("unknown", 2))
+        self.assertEqual(self.sonarr(*grabs, first), matched("partial", 2, 1))
+        self.assertEqual(self.sonarr(*grabs, row(3, FAIL)), matched("partial", 2, 0, 1))
         self.assertEqual(
             self.sonarr(second, first, *grabs, dict(first), dict(grabs[0])),
-            outcome("imported", 2, 2),
+            matched("imported", 2, 2),
         )
         self.assertEqual(
-            self.sonarr(*grabs, first, row(4, FAIL, 2)), outcome("mixed", 2, 1, 1)
+            self.sonarr(*grabs, first, row(4, FAIL, 2)), matched("mixed", 2, 1, 1)
         )
         self.assertEqual(
             self.sonarr(*grabs, row(3, FAIL), row(4, FAIL, 2)),
-            outcome("failed", 2, 0, 2),
+            matched("failed", 2, 0, 2),
         )
 
     def test_radarr_requires_one_matching_movie_and_exact_download(self):
         grab = row(1, GRAB, movieId=4)
         imported = row(2, IMPORT, movieId=4, downloadId=NZB)
         for rows, expected in (
-            ([grab, imported], outcome("imported", 1, 1)),
+            ([grab, imported], matched("imported", 1, 1)),
             ([grab, row(2, IMPORT, movieId=3)], outcome("unknown", 1, 1)),
             (
                 [grab, row(2, IMPORT, movieId=4, downloadId="a" * 32)],
-                outcome("unknown", 1),
+                matched("unknown", 1),
             ),
             (
                 [
@@ -136,7 +250,7 @@ class ClientHistoryChecks(LocalBridgeTest):
         old = [row(1, GRAB), row(2, FAIL, second=2)]
         current = [row(3, GRAB, second=4), row(4, IMPORT, second=5)]
         self.assertEqual(classify(*old), outcome("unknown"))
-        self.assertEqual(classify(*old, *current), outcome("imported", 1, 1))
+        self.assertEqual(classify(*old, *current), matched("imported", 1, 1))
         for edge in ("03Z", "03.999Z"):
             self.assertEqual(
                 classify(
@@ -148,7 +262,7 @@ class ClientHistoryChecks(LocalBridgeTest):
             )
         self.assertEqual(
             classify(current[0], row(4, IMPORT, date="2024-01-01T00:00:10.123+00:00")),
-            outcome("imported", 1, 1),
+            matched("imported", 1, 1),
         )
         for edge in ("10Z", "10.500Z", "10.999Z", "11Z"):
             self.assertEqual(
@@ -183,9 +297,9 @@ class ClientHistoryChecks(LocalBridgeTest):
         for completion in (None, True, START + 1, START + 4.0, START + 6, OBSERVED):
             with self.subTest(completion=completion):
                 self.assertEqual(classify(completion), outcome("unknown", 1))
-        self.assertEqual(classify(START + 4), outcome("imported", 1, 1))
-        self.assertEqual(classify(START + 5), outcome("imported", 1, 1))
-        self.assertEqual(classify(None, FAIL), outcome("failed", 1, 0, 1))
+        self.assertEqual(classify(START + 4), matched("imported", 1, 1))
+        self.assertEqual(classify(START + 5), matched("imported", 1, 1))
+        self.assertEqual(classify(None, FAIL), matched("failed", 1, 0, 1))
 
     def test_admission_second_grabs_need_complete_uncontested_later_imports(self):
         def classify(*events, completion=START + 4):
@@ -200,9 +314,9 @@ class ClientHistoryChecks(LocalBridgeTest):
 
         grabs = [row(3, GRAB, second=3), row(4, GRAB, 2, second=3)]
         imports = [row(5, IMPORT, second=5), row(6, IMPORT, 2, second=6)]
-        self.assertEqual(classify(*grabs, *imports), outcome("imported", 2, 2))
+        self.assertEqual(classify(*grabs, *imports), matched("imported", 2, 2))
         self.assertEqual(
-            classify(*grabs, *imports, completion=START + 3), outcome("imported", 2, 2)
+            classify(*grabs, *imports, completion=START + 3), matched("imported", 2, 2)
         )
         for completion in (
             None,
@@ -320,7 +434,7 @@ class ClientHistoryChecks(LocalBridgeTest):
     def test_complete_page_can_fill_the_cap_but_must_never_truncate(self):
         grabs = [row(i, GRAB, i) for i in range(1, 126)]
         imports = [row(i + 125, IMPORT, i) for i in range(1, 126)]
-        self.assertEqual(self.sonarr(*grabs, *imports), outcome("imported", 125, 125))
+        self.assertEqual(self.sonarr(*grabs, *imports), matched("imported", 125, 125))
         self.assertEqual(
             self.sonarr(*grabs, *imports, row(251, FAIL)), outcome("unavailable")
         )
@@ -434,7 +548,7 @@ class ClientHistoryChecks(LocalBridgeTest):
         (self.root / "sonarr-key").write_text("synthetic\n")
         self.assertEqual(
             self.bridge.client_history("sonarr-usenet", NZB.upper()),
-            outcome("imported", 1, 1),
+            matched("imported", 1, 1),
         )
         self.assertEqual(
             self.bridge.client_history("sonarr-usenet", NZB.upper()),
@@ -467,7 +581,7 @@ class ClientHistoryChecks(LocalBridgeTest):
                 self.bridge.client_history(
                     "radarr-cloud", TORRENT, added_on=START, observed_at=OBSERVED
                 ),
-                outcome("failed", 1, 0, 1),
+                matched("failed", 1, 0, 1),
             )
             send.assert_called_once()
             self.assertLessEqual(send.call_args.kwargs["timeout"], 5)

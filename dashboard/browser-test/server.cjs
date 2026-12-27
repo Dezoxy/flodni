@@ -278,12 +278,14 @@ function journalSnapshot() {
   // Bridge keeps the legacy unknown stage on the wire for older viewers.
   const hold = { ...jobs[1], title: 'Moonlit Cove', stage: 'unknown', reason: 'unknown',
     outcome: 'unknown', readiness_hold: true };
-  const groups = jobs.map(({ app, protocol, stage, reason, outcome }) => ({
+  const current = jobs.with(2, { ...jobs[2], app: 'sonarr', outcome: 'partial', age_seconds: 0,
+    import_evidence: { targets: 3, imported: 1, failed: 0, ignored: 2 } });
+  const groups = current.map(({ app, protocol, stage, reason, outcome }) => ({
     app, protocol, stage, reason: stage === 'on_hold' ? reason : 'none', outcome,
     count: outcome === 'imported' ? 195 : 1, private: marker,
   }));
   groups.push({ app: 'radarr', protocol: 'torrent', stage: 'on_hold', reason: 'readiness', outcome: 'unknown', count: 32 });
-  return { ...bridge, total_jobs: 231, truncated: true, jobs: [...jobs, hold, ...Array(194).fill(jobs[1])],
+  return { ...bridge, total_jobs: 231, truncated: true, jobs: [...current, hold, ...Array(194).fill(jobs[1])],
     usenet_admission: { status: 'ok', today, days: 30, samples: 2, window: 256,
       wait_p95_ms: 50, wait_p99_ms: 50, probe_p95_ms: 550, probe_p99_ms: 550,
       counts: { new_jobs: 45, retries: 5, deduplicated_posts: 2, refused_retries: 3, refusals: 8,

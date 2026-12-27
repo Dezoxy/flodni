@@ -664,6 +664,9 @@ async function journal(page, lab) {
   const held = groups.filter({ hasText: 'Readiness unconfirmed' });
   assert.equal(await held.locator('td:last-child').textContent(), '32');
   assert.equal(await page.locator('.import-count').innerText(), '200 of 231 jobs loaded');
+  const pack = page.locator('.import-list tbody tr').filter({ hasText: 'Northern Lights' });
+  assert.match(await pack.innerText(), /Age 0s/);
+  assert.match(await pack.innerText(), /1 of 3 episodes imported · 2 unconfirmed · 2 ignored events/);
   await page.locator('.import-quick button[value=held]').click();
   assert.equal(await page.locator('.import-list tbody tr').count(), 2);
   assert.match(await page.locator('.import-list tbody').innerText(), /readiness unconfirmed/i);
@@ -696,6 +699,7 @@ async function journal(page, lab) {
 async function navigation(page, lab) {
   const search = page.getByRole('searchbox', { name: 'Search titles' });
   assert.ok((await page.locator('main').textContent()).includes('Hidden title'));
+  assert.match(await page.locator('.import-list tbody').innerText(), /Age unknown/);
   const groups = () => page.locator('.import-list tbody tr').evaluateAll(rows => rows.map(row => row.dataset.group));
   const priority = ['failed', 'held', 'active', 'unresolved', 'imported'];
   assert.deepEqual(await groups(), priority);

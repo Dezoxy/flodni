@@ -214,6 +214,30 @@ class DashboardHistoryChecks(LocalBridgeTest):
         self.assertLessEqual(
             len(json.dumps(snapshot, ensure_ascii=False).encode()), 256 << 10
         )
+        # Also bound the larger staged rows when all titles have current
+        # evidence from a full pack and a known admission time.
+        packs = [
+            dict(
+                row,
+                protocol="torrent",
+                stage="staged",
+                reason="none",
+                detail="",
+                outcome="partial",
+                age_seconds=253402300799,
+                import_evidence={
+                    "targets": 125,
+                    "imported": 100,
+                    "failed": 0,
+                    "ignored": 25,
+                },
+            )
+            for row in snapshot["jobs"]
+        ]
+        self.assertLessEqual(
+            len(json.dumps(dict(snapshot, jobs=packs), ensure_ascii=False).encode()),
+            256 << 10,
+        )
         self.assertEqual(len(snapshot["jobs"]), 200)
         self.assertEqual(
             snapshot["jobs"][0]["detail"], "nzb_no_supported_video.opaque_or_ambiguous"
@@ -286,10 +310,12 @@ class DashboardHistoryChecks(LocalBridgeTest):
             patch.object(bridge.Bridge, "history") as history,
         ):
             for value in (*bridge.CLIENT_OUTCOMES, "<private>"):
-                history.outcome.return_value = value
+                history.observation.return_value = {"outcome": value}
                 snapshot = self.read()
-                history.outcome.assert_called_once_with(self.news.jobs[0], evict=False)
-                history.outcome.reset_mock()
+                history.observation.assert_called_once_with(
+                    self.news.jobs[0], evict=False
+                )
+                history.observation.reset_mock()
                 expected = value if value in bridge.CLIENT_OUTCOMES else "unknown"
                 for group in snapshot["status"]["groups"]:
                     self.assertEqual(

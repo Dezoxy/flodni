@@ -211,7 +211,7 @@ func bridgeFields(in fields, out output, secrets []string) bool {
 	if truncated != (total > 200) || int64(len(rows)) != min(total, 200) {
 		return false
 	}
-	jobs := make([]map[string]string, len(rows))
+	jobs := make([]output, len(rows))
 	for i, raw := range rows {
 		row := object(raw)
 		job := map[string]string{}
@@ -230,7 +230,19 @@ func bridgeFields(in fields, out output, secrets []string) bool {
 			job["stage"], job["reason"] = "on_hold", "readiness"
 		}
 		job["title"] = safeTitle(job["title"], secrets)
-		jobs[i] = job
+		projected := output{}
+		for key, value := range job {
+			projected[key] = value
+		}
+		if age, valid := read[int64](row["age_seconds"]); valid && job["protocol"] == "torrent" && age >= 0 && age < 253402300800 {
+			projected["age_seconds"] = age
+		}
+		if job["stage"] == "staged" {
+			if counts := importEvidence(object(row["import_evidence"]), job["app"], job["outcome"]); counts != nil {
+				projected["import_evidence"] = counts
+			}
+		}
+		jobs[i] = projected
 	}
 	out["jobs"], out["truncated"] = jobs, truncated
 	if status := statusProjection(object(in["status"]), total); status != nil {

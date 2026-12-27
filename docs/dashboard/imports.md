@@ -19,6 +19,21 @@ groups. Filtering titles leaves these totals unchanged. Without this
 extension, Dashboard cannot infer full counts from a truncated list.
 See [Import trends](trends.md) for historical outcomes.
 
+**Age** runs from Bridge admission to snapshot time, rounded down to
+seconds, minutes, hours or days. Refresh to update it. **Age 0s** means
+the job arrived during the snapshot second. **Age unknown** covers
+Usenet jobs, missing or invalid admission times and older snapshots.
+Age does not measure time since staging.
+
+When client history identifies the grabbed targets, each staged row
+shows how many movies or episodes were imported, failed or remain
+unconfirmed. For example, one matched import and one explicit failure
+across three grabbed episodes gives **Mixed** with one unconfirmed.
+One import and no failures gives **Partial**. Ignored events count
+separately. Several can refer to the same episode, even one that was
+later imported. Ignored events alone leave the job **Unconfirmed**.
+If history is missing, ambiguous or stale, the row omits these counts.
+
 **All** lists jobs in the following order. Within each group, jobs keep
 their Bridge order. Choose a quick filter to isolate one group.
 

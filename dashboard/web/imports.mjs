@@ -89,6 +89,22 @@ function validJob(job) {
   return job.reason === (['in_progress', 'staged'].includes(job.stage) ? 'none' : 'unknown');
 }
 
+function importJob({ title, app, protocol, stage, outcome, reason, detail, age_seconds, import_evidence }) {
+  const job = { title, app, protocol, stage, outcome, reason, detail };
+  if (protocol === 'torrent' && Number.isSafeInteger(age_seconds) && age_seconds >= 0 && age_seconds < 253402300800) {
+    job.age_seconds = age_seconds;
+  }
+  const counts = processCounts(import_evidence, ['targets', 'imported', 'failed', 'ignored']);
+  if (stage !== 'staged' || !counts) return job;
+  const { targets, imported, failed, ignored } = counts;
+  if (!targets || imported + failed > targets || targets + imported + failed + ignored > 250 ||
+      (app === 'radarr' && targets !== 1)) return job;
+  const expected = imported === targets ? 'imported' : failed === targets ? 'failed' :
+    imported && failed ? 'mixed' : imported || failed ? 'partial' : 'unknown';
+  if (expected === outcome) job.import_evidence = counts;
+  return job;
+}
+
 // Keep optional journal totals independent of the capped list of titles.
 // The fixed combinations in projection_status.go allow at most 56 groups.
 function journalStatus(status, remaining) {
@@ -184,8 +200,7 @@ export async function loadImports(signal, request = fetch) {
     if (signal.aborted) return;
     if (!validSnapshot(data)) return { error: 'Invalid Bridge response' };
     const { version, total_jobs, truncated } = data;
-    const jobs = data.jobs.map(({ title, app, protocol, stage, outcome, reason, detail }) =>
-      ({ title, app, protocol, stage, outcome, reason, detail }));
+    const jobs = data.jobs.map(importJob);
     const result = { version, total_jobs, truncated, jobs };
     const status = journalStatus(data.status, total_jobs);
     if (status) result.status = status;
@@ -222,11 +237,30 @@ const historyNotes = {
   unknown: 'Links ready. No confirmed import yet.',
 };
 
+function jobAge(seconds) {
+  if (seconds === undefined) return 'Age unknown';
+  for (const [unit, scale] of [['d', 86400], ['h', 3600], ['m', 60], ['s', 1]]) {
+    if (seconds >= scale || scale === 1) return 'Age ' + Math.floor(seconds / scale).toLocaleString() + unit;
+  }
+}
+
+function importNote(job) {
+  if (!job.import_evidence) return historyNotes[job.outcome];
+  const { targets, imported, failed, ignored } = job.import_evidence;
+  const unit = job.app === 'radarr' ? 'movie' : targets === 1 ? 'episode' : 'episodes';
+  const parts = [imported + ' of ' + targets + ' ' + unit + ' imported'];
+  if (failed) parts.push(failed + ' failed');
+  const unresolved = targets - imported - failed;
+  if (unresolved) parts.push(unresolved + ' unconfirmed');
+  parts.push(ignored + (ignored === 1 ? ' ignored event' : ' ignored events'));
+  return parts.join(' · ');
+}
+
 export function jobStatus(job) {
   const outcome = labels[outcomeKey(job)];
   let note = 'No further information.';
   if (job.stage === 'in_progress') note = 'Bridge is preparing the release.';
-  if (job.stage === 'staged') note = historyNotes[job.outcome];
+  if (job.stage === 'staged') note = importNote(job);
   if (job.stage === 'failed') {
     note = job.reason !== 'rejected' ? 'Check the job in the download client.'
       : Object.hasOwn(rejections, job.detail) ? rejections[job.detail] : 'NZB rejected. No detail available.';
@@ -237,7 +271,7 @@ export function jobStatus(job) {
     else if (job.reason === 'interrupted') note = 'Interrupted by a restart. Review the held job.';
     else note = 'Hold reason unavailable. Check the client queue.';
   }
-  return { outcome, note };
+  return { outcome, note, age: jobAge(job.age_seconds) };
 }
 
 function jobGroup(job) {
@@ -423,11 +457,11 @@ function jobRow(job) {
     : 'M3 3h18v18H3zM7 3v18M17 3v18M3 9h4M3 15h4M17 9h4M17 15h4M7 12h10');
   icon.append(path);
   const title = element('div', '', job.title);
-  title.append(element('span', 'muted', apps[job.app] + ' · ' + protocols[job.protocol]));
+  const { outcome, note, age } = jobStatus(job);
+  title.append(element('span', 'muted', apps[job.app] + ' · ' + protocols[job.protocol] + ' · ' + age));
   name.append(icon, title);
   release.append(name);
   row.append(release);
-  const { outcome, note } = jobStatus(job);
   const stage = element('span', 'state', stages[job.stage]);
   stage.dataset.stage = job.stage;
   const result = element('span', '', outcome);
