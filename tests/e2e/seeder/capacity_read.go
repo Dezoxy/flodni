@@ -27,18 +27,20 @@ const (
 
 type capacitySpan struct{ start, end time.Time }
 type capacityViewer struct {
-	ID         string  `json:"id"`
-	Bytes      int     `json:"bytes"`
-	FirstMS    float64 `json:"first_ms"`
-	SeekMS     float64 `json:"seek_ms"`
-	P95MS      float64 `json:"p95_ms"`
-	P99MS      float64 `json:"p99_ms"`
-	Mbps       float64 `json:"mbps"`
-	Stalls     int     `json:"stalls"`
-	MaxGapMS   float64 `json:"max_gap_ms"`
-	DuringHold int     `json:"during_hold"`
+	Shared     *sharedViewer `json:"shared,omitempty"`
+	ID         string        `json:"id"`
+	Bytes      int           `json:"bytes"`
+	FirstMS    float64       `json:"first_ms"`
+	SeekMS     float64       `json:"seek_ms"`
+	P95MS      float64       `json:"p95_ms"`
+	P99MS      float64       `json:"p99_ms"`
+	Mbps       float64       `json:"mbps"`
+	Stalls     int           `json:"stalls"`
+	MaxGapMS   float64       `json:"max_gap_ms"`
+	DuringHold int           `json:"during_hold"`
 }
 type capacityReport struct {
+	Shared    *sharedSummary   `json:"shared,omitempty"`
 	Case      string           `json:"case"`
 	HoldMS    *float64         `json:"hold_ms,omitempty"`
 	ColdMS    *float64         `json:"cold_ms,omitempty"`
@@ -100,7 +102,7 @@ func (reader *capacityReader) measure(hold capacitySpan) capacityViewer {
 		case i == 0:
 			delay = r.end.Sub(open)
 			m.FirstMS = milliseconds(delay)
-		case reader.seek && i == capacityPrefix:
+		case (reader.seek || reader.jump != 0) && i == capacityPrefix:
 			m.SeekMS = milliseconds(delay)
 		default:
 			steady = append(steady, delay)
@@ -173,6 +175,7 @@ func beginCapacitySeek(out string) error {
 }
 
 type capacityReader struct {
+	jump     int64
 	label    string
 	name     string
 	info     os.FileInfo
@@ -186,6 +189,8 @@ type capacityReader struct {
 }
 
 type capacityPhases struct {
+	sought                                        chan struct{}
+	strictClose                                   bool
 	start, prefixDone, proceed, seeking, seekDone chan struct{}
 	matrix                                        bool
 	overload                                      bool
@@ -225,7 +230,7 @@ func (r *capacityReader) read(ctx context.Context, root *os.Root, out string, p 
 		return errors.New("open failed")
 	}
 	defer func() {
-		if closeErr := f.Close(); closeErr != nil && p.overload &&
+		if closeErr := f.Close(); closeErr != nil && (p.overload || p.strictClose) &&
 			(err == nil || errors.Is(err, errCapacityRead) || errors.Is(err, context.Canceled)) {
 			err = errors.New("close failed")
 		}
@@ -249,6 +254,9 @@ func (r *capacityReader) read(ctx context.Context, root *os.Root, out string, p 
 			}
 		}
 		off := r.readOffset(i)
+		if r.jump != 0 && i >= capacityPrefix {
+			off = r.jump + int64(i-capacityPrefix)*capacityChunk
+		}
 		if r.seek && i == capacityPrefix {
 			if err := beginCapacitySeek(out); err != nil {
 				return err
@@ -275,6 +283,9 @@ func (r *capacityReader) read(ctx context.Context, root *os.Root, out string, p 
 		}
 		if err := verifyCapacityRead(buf, n, readErr, r.expected[i]); err != nil {
 			return fmt.Errorf("read %d: %w", i+1, err)
+		}
+		if p.sought != nil && i == capacityPrefix {
+			p.sought <- struct{}{}
 		}
 		if r.tail && i == capacityPrefix {
 			if err := writeAtomic(filepath.Join(out, "viewer.received"), "1"); err != nil {
@@ -363,7 +374,7 @@ func capacityHold(ctx context.Context, mode, out string, seekDone <-chan struct{
 
 func capacityReaders(root *os.Root, out string, report capacityReport) ([]capacityReader, error) {
 	count, mbps := capacityReads, 25
-	if report.Case == "matrix" {
+	if report.Case == "matrix" && report.Shared == nil {
 		count, mbps = matrixReads, report.Mbps
 	}
 	readers := make([]capacityReader, len(report.Viewers))
@@ -401,7 +412,10 @@ func capacityReaders(root *os.Root, out string, report capacityReport) ([]capaci
 			r.offset = 80 << 20
 		}
 		r.tail = r.seek && mixedCase(report.Case)
-		if r.tail {
+		if report.Shared != nil {
+			r.jump = [2]int64{160 << 20, 48 << 20}[id]
+			r.expected = append(capacityDigests(0, r.offset, capacityPrefix, false), capacityDigests(0, r.jump, count-capacityPrefix, false)...)
+		} else if r.tail {
 			r.expected = mixedSeekDigests()
 		} else {
 			r.expected = capacityDigests(fixture, r.offset, count, r.seek)
@@ -466,6 +480,12 @@ func readCapacityWithPoll(ctx context.Context, mode, out, mount string, client *
 	if poll && (flag != "1" || mode != "matrix" || viewers != 4 || report.Layout != "separate" || report.Mbps != 25) {
 		return report, errors.New("invalid CAPACITY_POLL")
 	}
+	if phase, set := os.LookupEnv("CAPACITY_SHARED_SEEK"); set {
+		if (phase != "baseline" && phase != "scan") || mode != "matrix" || viewers != 2 || report.Layout != "shared" || report.Mbps != 25 {
+			return report, errors.New("invalid CAPACITY_SHARED_SEEK")
+		}
+		report.Shared = &sharedSummary{Phase: phase}
+	}
 	report.Viewers = make([]capacityViewer, viewers)
 	if err := waitForFile(ctx, filepath.Join(out, "source.ready")); err != nil {
 		return report, errors.New("source ready timeout")
@@ -490,6 +510,14 @@ func readCapacityWithPoll(ctx context.Context, mode, out, mount string, client *
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	phases := newCapacityPhases(mode, viewers)
+	var sections []capacityReader
+	if report.Shared != nil {
+		phases.strictClose = true
+		phases.sought = make(chan struct{}, 2)
+		if report.Shared.Phase == "scan" {
+			sections = sharedSections(&readers[0])
+		}
+	}
 	var ready sync.WaitGroup
 	ready.Add(len(readers))
 	done := make(chan error, viewers)
@@ -527,6 +555,16 @@ func readCapacityWithPoll(ctx context.Context, mode, out, mount string, client *
 			}
 		}
 		close(phases.proceed)
+	}
+	var sharedTiming sharedWindow
+	if report.Shared != nil {
+		sharedTiming, err = report.Shared.observe(ctx, root, client, readers[0].name, phases.sought, sections)
+		if ctx.Err() != nil {
+			return report, context.Cause(ctx)
+		}
+		if err != nil {
+			return report, err
+		}
 	}
 	var evidence pollEvidence
 	if poll {
@@ -582,6 +620,18 @@ func readCapacityWithPoll(ctx context.Context, mode, out, mount string, client *
 	if phases.matrix {
 		if err := checkMatrixOverlap(readers); err != nil {
 			return report, err
+		}
+		if report.Shared != nil {
+			proof, err := sharedEvidence(readers, sharedTiming)
+			if err != nil {
+				return report, err
+			}
+			for i := range readers {
+				report.Viewers[i].Shared = &proof[i]
+			}
+			for _, section := range sections {
+				report.ScanBytes += len(section.reads) * capacityChunk
+			}
 		}
 		if poll {
 			report.Poll, err = evidence.report(readers)

@@ -79,6 +79,14 @@ def docker(stage, *args, timeout=20):
         # replay the log, an arbitrary viewer ID or an unbounded read number.
         reason = (exc.stderr or "").strip().rpartition("FAIL: ")[2]
         matrix = "CAPACITY_CASE=matrix" in args
+        shared = matrix and any("CAPACITY_SHARED_SEEK=" + phase in args for phase in ("baseline", "scan"))
+        if stage == "read" and shared and re.fullmatch(
+            r"shared session unavailable|invalid shared coverage|shared coverage unavailable|"
+            r"insufficient shared progress|shared (?:scan|polls) outside viewer window|viewer [AB]: close failed|"
+            r"shared scan: (?:open failed|close failed|fixture changed at open|"
+            r"read (?:[1-9]|[12][0-9]|3[0-2]): (?:read error|short read|wrong bytes|unexpected read status))", reason,
+        ):
+            raise Failure("read " + reason) from None
         if stage == "read" and matrix and "CAPACITY_POLL=1" in args and reason in (
             "invalid CAPACITY_POLL", "dashboard poll failed", "prometheus poll failed", "insufficient poll overlap",
         ):
@@ -92,13 +100,13 @@ def docker(stage, *args, timeout=20):
             r"(?:read error|short read|wrong bytes|unexpected read status)", reason,
         ):
             raise Failure("read " + reason) from None
-        viewer = "[A-H]" if matrix else "[A-D]"
+        viewer = "[AB]" if shared else "[A-H]" if matrix else "[A-D]"
         for count in (16, 32):
             if matrix and f"CAPACITY_VIEWERS={count}" in args:
                 viewer = "(?:" + "|".join(viewer_ids(count)) + ")"
                 if stage == "read" and re.fullmatch(rf"viewer {viewer}: close failed", reason):
                     raise Failure("read " + reason) from None
-        ordinal = "[1-9]|[1-8][0-9]|9[0-6]" if matrix else "[1-9][0-9]?|1[0-8][0-9]|19[0-2]"
+        ordinal = "[1-9]|[1-8][0-9]|9[0-6]" if matrix and not shared else "[1-9][0-9]?|1[0-8][0-9]|19[0-2]"
         if stage == "read" and re.fullmatch(
             r"capacity reader timeout|source ready timeout|virtual mount unavailable|"
             r"source hold too short|source hold check failed|release marker failed|"
@@ -234,7 +242,39 @@ def poll_evidence(proof):
     return proof
 
 
-def validate(data, case, matrix=None, *, poll=False):
+def shared_summary(summary, phase):
+    require(isinstance(summary, dict) and summary.keys() == {"phase", "opens", "known", "empty"},
+            "shared session fields")
+    require(summary["phase"] == phase and phase in ("baseline", "scan"), "shared phase")
+    require(all(type(summary[k]) is int for k in ("opens", "known", "empty"))
+            and summary["opens"] == (4 if phase == "scan" else 0)
+            and 0 <= summary["empty"] <= summary["known"] <= 4 and summary["known"] > 0,
+            "shared session evidence")
+    return summary
+
+
+def shared_viewer(proof, row, phase):
+    limits = {
+        "seek_mib": (160, 160) if row["id"] == "A" else (48, 48),
+        "slow_reads": (row["stalls"], 192), "deadline_misses": (0, 190),
+        "post_seek_overlap": (2, 143), "during_scan": (2, 143) if phase == "scan" else (0, 0),
+    }
+    require(isinstance(proof, dict) and proof.keys() == limits.keys() | {"observed_seconds", "longest_ms"},
+            "shared viewer fields")
+    for key, (low, high) in limits.items():
+        require(type(proof[key]) is int and low <= proof[key] <= high, "shared " + key)
+    require(proof["during_scan"] <= proof["post_seek_overlap"], "shared scan overlap")
+    seconds, longest = proof["observed_seconds"], proof["longest_ms"]
+    require(type(seconds) in (float, int) and 8 <= seconds <= 90 and
+            math.isclose(row["mbps"], row["bytes"] * 8 / seconds / 1e6), "shared playback time")
+    require(type(longest) in (float, int) and max(row["first_ms"], row["seek_ms"], row["p99_ms"]) <= longest <= seconds * 1000
+            and (longest > 500) == bool(row["stalls"]) and (longest > 100) == bool(proof["slow_reads"]),
+            "shared longest wait")
+    require(row["seek_ms"] > 0 and row["during_hold"] == 0, "shared seek")
+    return proof | {"stalls_per_observed_hour": row["stalls"] * 3600 / seconds}
+
+
+def validate(data, case, matrix=None, *, poll=False, shared=None):
     require(isinstance(data, dict) and data.get("case") == case, "reader case")
     result = {"case": case}
     mixed = case in MIXED
@@ -242,16 +282,26 @@ def validate(data, case, matrix=None, *, poll=False):
     if poll:
         require(case == "matrix" and matrix == MATRIX["4-25-separate"], "poll workload")
         result["poll"] = poll_evidence(data.get("poll"))
+    if shared is not None:
+        require(case == "matrix" and matrix == MATRIX["2-25-shared"], "shared workload")
+        result["shared"] = shared_summary(data.get("shared"), shared)
     if matrix:
         count, rate, layout = matrix
         fields = {"case", "layout", "mbps", "viewers"}
+        if shared:
+            fields.add("shared")
+            if shared == "scan":
+                fields.add("scan_bytes")
+                require(type(data.get("scan_bytes")) is int and data["scan_bytes"] == 16 << 20,
+                        "shared scan length")
+                result["scan_bytes"] = data["scan_bytes"]
         if poll:
             fields.add("poll")
         require(data.keys() == fields, "matrix fields")
         require(type(data.get("mbps")) is int and data["mbps"] == rate
                 and data.get("layout") == layout, "matrix workload")
         result.update(viewer_count=count, mbps=rate, layout=layout)
-        reads = 96
+        reads = 192 if shared else 96
     else:
         count, reads = 4, 192
         hold = data.get("hold_ms")
@@ -290,11 +340,13 @@ def validate(data, case, matrix=None, *, poll=False):
         require(clean["bytes"] == reads * 131072 and clean["mbps"] > 0, "short or stalled reader")
         require(clean["p95_ms"] <= clean["p99_ms"] and clean["during_hold"] <= reads,
                 "reader statistics")
+        if shared:
+            clean["shared"] = shared_viewer(row.get("shared"), clean, shared)
         if matrix or mixed:
             require(row.keys() == clean.keys() and clean["stalls"] <= reads, "viewer fields")
         if mixed and key != "D":
             require(clean["seek_ms"] == 0, "unexpected seek")
-        if matrix:
+        if matrix and not shared:
             require(clean["seek_ms"] == clean["during_hold"] == 0, "matrix statistics")
         elif key == "D":
             require(clean["seek_ms"] > 0 and clean["seek_ms"] >= hold and
@@ -460,7 +512,9 @@ def run_case(core_image, source_image, case, matrix=None, *, redial=False, poll=
         return read_batch(*resources, case, matrix, redial=redial, poll=poll)
 
 
-def read_batch(core, source, env, case, matrix, *, redial=False, poll=False):
+def read_batch(core, source, env, case, matrix, *, redial=False, poll=False, shared=None):
+    if shared:
+        env += ("-e", "CAPACITY_SHARED_SEEK=" + shared)
     if poll:
         env += ("-e", "CAPACITY_POLL=1")
     if matrix:
@@ -498,17 +552,24 @@ def read_batch(core, source, env, case, matrix, *, redial=False, poll=False):
         docker("proof", "exec", core, "sh", "-ec",
                'test "$(cat /e2e/source.held)" = 1 && test "$(cat /e2e/source.resumed)" = 1')
     try:
-        result = validate(json.loads(raw, object_pairs_hook=unique_fields), case, matrix, poll=poll)
+        result = validate(json.loads(raw, object_pairs_hook=unique_fields), case, matrix, poll=poll, shared=shared)
     except (ValueError, RecursionError, OverflowError):
         raise Failure("reader JSON") from None
     if matrix in OVERLOAD.values():
         result.update(rate_sample)
         return overload_sample(core, source, result)
-    snapshot = docker("memory", "exec", core, "bash", "-ec", MEMORY)
+    query = MEMORY.replace("engine_peer_redials_total", "engine_peer_redials_total|read_stalls_total") if shared else MEMORY
+    snapshot = docker("memory", "exec", core, "bash", "-ec", query)
     result.update(memory(snapshot))
     if matrix:
         result.update(rate_sample)
         result["core"] = matrix_stats(snapshot)
+        if shared:
+            result["core"]["pump_behind_stalls"] = sum(
+                gauge(snapshot, f'flodni_read_stalls_total{{confirmed="{confirmed}",cause="{cause}",origin="pump_behind",role="{role}"}}')
+                for confirmed in ("true", "false") for cause in ("seek", "playback")
+                for role in ("primary", "second")
+            )
     elif case in MIXED:
         count = mixed_redials(snapshot, case, redial)
         result["core"] = dict(matrix_stats(snapshot), peer_redials=count)
@@ -655,6 +716,34 @@ def run_soak(core, source, mode):
     emit("complete", profile=profile, cycles=cycle, elapsed_seconds=elapsed)
 
 
+def run_shared_seek(core, source, repeats):
+    core, source = local_image_ids((core, source), 2)
+    profile = "shared-seek"
+    workload = MATRIX["2-25-shared"]
+    environment(core, source, profile=profile, target_mbps=25, cases=2, repeats=repeats,
+                core_image=core, seeder_image=source)
+    for repeat in range(1, repeats + 1):
+        outcomes = {}
+        # Alternate order to distribute host warm-up effects between phases.
+        phases = ("baseline", "scan") if repeat % 2 else ("scan", "baseline")
+        for phase in phases:
+            try:
+                with stack(core, source, "matrix", workload) as resources:
+                    result = read_batch(*resources, "matrix", workload, shared=phase)
+            except Failure as exc:
+                raise Failure(f"{profile} repeat {repeat} {phase} {exc}") from None
+            emit("case", profile=profile, repeat=repeat, **result)
+            outcomes[phase] = result["viewers"]
+        rows = []
+        for baseline, scan in zip(outcomes["baseline"], outcomes["scan"]):
+            row = {"id": baseline["id"], "mbps_delta": scan["mbps"] - baseline["mbps"]}
+            for key in ("longest_ms", "slow_reads", "deadline_misses", "stalls_per_observed_hour"):
+                row[key + "_delta"] = scan["shared"][key] - baseline["shared"][key]
+            rows.append(row)
+        emit("comparison", profile=profile, repeat=repeat, viewers=rows)
+    emit("complete", profile=profile, cases=2, repeats=repeats)
+
+
 def run_poll(core, source, repeats):
     environment(core, source, profile="poll", target_mbps=25, cases=2, repeats=repeats)
     for repeat in range(1, repeats + 1):
@@ -711,6 +800,7 @@ def main(argv=None):
     mode.add_argument("--pairs", type=int, choices=(1, 5), default=5)
     mode.add_argument("--matrix", action="store_true")
     mode.add_argument("--overload", action="store_true")
+    mode.add_argument("--shared-seek", action="store_true", help="two viewers seeking apart with and without a scan")
     mode.add_argument("--poll", action="store_true", help="compare four viewers with and without Core polling")
     mode.add_argument("--soak", choices=("smoke", "6h"), nargs="?", const="6h")
     mode.add_argument("--mixed", action="store_true", help="mixed workload with dropped-peer redial enabled")
@@ -722,11 +812,13 @@ def main(argv=None):
         parser.error("--case requires --matrix or --overload")
     if args.case and args.case != "all" and args.case not in (OVERLOAD if args.overload else MATRIX):
         parser.error("--case does not match the selected workload")
-    if args.repeats and not (args.matrix or args.overload or args.poll or args.mixed or args.mixed_default):
-        parser.error("--repeats requires --matrix, --overload, --poll, --mixed or --mixed-default")
+    if args.repeats and not (args.matrix or args.overload or args.poll or args.shared_seek or args.mixed or args.mixed_default):
+        parser.error("--repeats requires --matrix, --overload, --poll, --shared-seek, --mixed or --mixed-default")
     try:
         if args.matrix or args.overload:
             run_matrix(args.core, args.seeder, args.case or "all", args.repeats or 5, overload=args.overload)
+        elif args.shared_seek:
+            run_shared_seek(args.core, args.seeder, args.repeats or 5)
         elif args.poll:
             run_poll(args.core, args.seeder, args.repeats or 5)
         elif args.soak:

@@ -43,6 +43,22 @@ def matrix_sample(count=4, rate=25, layout="shared"):
     }
 
 
+def shared_sample(phase):
+    data = matrix_sample(2, 25, "shared")
+    scan = phase == "scan"
+    data["shared"] = {"phase": phase, "opens": 4 if scan else 0, "known": 3, "empty": 1}
+    if scan:
+        data["scan_bytes"] = 16 << 20
+    for row, seek in zip(data["viewers"], (160, 48)):
+        row.update(bytes=24 << 20, mbps=24, seek_ms=30, stalls=int(scan))
+        row["shared"] = {
+            "seek_mib": seek, "post_seek_overlap": 140, "during_scan": 8 if scan else 0,
+            "observed_seconds": 8.388608, "longest_ms": 600 if scan else 200,
+            "slow_reads": 3, "deadline_misses": 5,
+        }
+    return data
+
+
 def poll_sample():
     return {"pairs": 2, "open_sessions": 4, "gap_ms": 2000, "min_reads": 2,
             "dashboard_bytes": 116, "prometheus_bytes": 46}
@@ -71,6 +87,32 @@ def matrix_metrics(*, idle=False):
 
 
 class Results(unittest.TestCase):
+    def test_shared_seek_rejects_bad_evidence(self):
+        for change in (
+            lambda d: d.pop("shared"), lambda d: d.update(scan_bytes=0),
+            lambda d: d["shared"].update(phase="baseline"), lambda d: d["shared"].update(opens=3),
+            lambda d: d["shared"].update(empty=4), lambda d: d["shared"].update(known=0, empty=0),
+            lambda d: d["shared"].update(private="synthetic"),
+            lambda d: d["viewers"][1].update(bytes=12 << 20), lambda d: d["viewers"][1].update(seek_ms=0),
+            lambda d: d["viewers"][0]["shared"].update(seek_mib=48),
+            lambda d: d["viewers"][0]["shared"].update(post_seek_overlap=1),
+            lambda d: d["viewers"][1]["shared"].update(during_scan=1),
+            lambda d: d["viewers"][1]["shared"].update(during_scan=141),
+            lambda d: d["viewers"][1]["shared"].update(longest_ms=499),
+            lambda d: d["viewers"][1]["shared"].update(slow_reads=0),
+            lambda d: d["viewers"][1]["shared"].update(deadline_misses=True),
+            lambda d: d["viewers"][1]["shared"].update(observed_seconds=float("nan")),
+            lambda d: d["viewers"][1]["shared"].update(observed_seconds=3),
+            lambda d: d["viewers"][1]["shared"].update(extra="synthetic"),
+        ):
+            data = shared_sample("scan")
+            change(data)
+            with self.assertRaises(cap.Failure):
+                cap.validate(data, "matrix", cap.MATRIX["2-25-shared"], shared="scan")
+        for workload in (cap.MATRIX["2-25-separate"], cap.MATRIX["4-25-shared"]):
+            with self.assertRaises(cap.Failure):
+                cap.validate(shared_sample("scan"), "matrix", workload, shared="scan")
+
     def test_mixed_requires_verified_start_scan_hold_and_recovery(self):
         for case in ("mixed-slow", "mixed-cut"):
             for change in (
@@ -257,6 +299,8 @@ class Runner(unittest.TestCase):
         if stage == "read" and "CAPACITY_CASE=matrix" in args:
             env = dict(item.split("=", 1) for item in args if item.startswith("CAPACITY_"))
             data = matrix_sample(int(env["CAPACITY_VIEWERS"]), int(env["CAPACITY_MBPS"]), env["CAPACITY_LAYOUT"])
+            if "CAPACITY_SHARED_SEEK" in env:
+                data = shared_sample(env["CAPACITY_SHARED_SEEK"])
             if self.p95 is not None:
                 data["viewers"][-1]["p95_ms"] = next(self.p95)
             if env.get("CAPACITY_POLL") == "1":
@@ -278,6 +322,12 @@ class Runner(unittest.TestCase):
             return answer
         if stage == "memory":
             metrics = matrix_metrics(idle=kwargs.get("idle", False))
+            if args and "read_stalls_total" in args[-1]:
+                metrics += "".join(
+                    f'\nflodni_read_stalls_total{{confirmed="{confirmed}",cause="{cause}",origin="pump_behind",role="{role}"}} 1'
+                    for confirmed in ("true", "false") for cause in ("seek", "playback")
+                    for role in ("primary", "second")
+                )
             if self.mixed_case:
                 self.assertIn("engine_peer_redials_total", args[-1])
                 fallback = int(self.mixed_case == "mixed-cut" and self.configs[-1].get("redial_dropped_peer", False))
@@ -324,6 +374,61 @@ class Runner(unittest.TestCase):
         self.diagnostic = errors.getvalue()
         self.assertNotIn("private-fixture", output.getvalue() + errors.getvalue())
         return [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def test_shared_seek_uses_fresh_stacks_and_matching_viewers(self):
+        with patch.object(cap, "local_image_ids", return_value=["core:test", "source:test"]):
+            events = self.matrix_run(mode="--shared-seek")
+        self.assertEqual(events[-1], {"event": "complete", "profile": "shared-seek", "cases": 2, "repeats": 5})
+        cases = [e for e in events if e["event"] == "case"]
+        self.assertEqual([e["shared"]["phase"] for e in cases],
+                         ["baseline", "scan", "scan", "baseline"] * 2 + ["baseline", "scan"])
+        for event in cases:
+            self.assertEqual(event["layout"], "shared")
+            self.assertEqual(event["viewer_count"], 2)
+            self.assertEqual(event["shared"]["empty"], 1)
+            self.assertEqual(event["core"]["pump_behind_stalls"], 8)
+        comparisons = [e for e in events if e["event"] == "comparison"]
+        self.assertEqual(len(comparisons), 5)
+        for comparison in comparisons:
+            self.assertEqual([v["id"] for v in comparison["viewers"]], ["A", "B"])
+            for row in comparison["viewers"]:
+                self.assertAlmostEqual(row["stalls_per_observed_hour_delta"], 3600 / 8.388608)
+                self.assertEqual(row["longest_ms_delta"], 400)
+        nets = [a[-1] for a in self.commands if a[:2] == ("network", "create")]
+        self.assertEqual(len(set(nets)), 10)
+        self.assertEqual(self.commands.count(("network", "rm", "owned")), 10)
+        for args in self.commands:
+            if any(arg.startswith("CAPACITY_SHARED_SEEK=") for arg in args):
+                self.assertIn("capacity-read", args)
+                self.assertIn("CAPACITY_LAYOUT=shared", args)
+
+    def test_shared_seek_errors_are_scoped_and_redacted(self):
+        for reason, known in (
+            ("shared coverage unavailable", True), ("insufficient shared progress", True),
+            ("shared polls outside viewer window", True), ("shared polls outside viewer window file", False),
+            ("viewer B: read 192: wrong bytes", True), ("viewer B: read 193: wrong bytes", False),
+            ("shared scan: read 32: short read", True), ("shared scan: read 33: short read", False),
+            ("shared session unavailable private-fixture", False),
+        ):
+            error = subprocess.CalledProcessError(1, "private-fixture", stderr=f"FAIL: {reason}")
+            for flags in ([], ["-e", "CAPACITY_SHARED_SEEK=scan"]):
+                with patch.object(cap.subprocess, "run", side_effect=error), self.assertRaises(cap.Failure) as raised:
+                    cap.docker("read", "exec", "-e", "CAPACITY_CASE=matrix", *flags)
+                self.assertEqual(str(raised.exception), "read " + reason if known and flags else "read exited 1")
+
+    def test_shared_seek_fails_closed_before_comparison(self):
+        fake = self.fake
+
+        def bad_scan(stage, *args, **kwargs):
+            if stage == "read" and "CAPACITY_SHARED_SEEK=scan" in args:
+                return json.dumps(matrix_sample(2, 25, "shared"))
+            return fake(stage, *args, **kwargs)
+
+        with patch.object(self, "fake", bad_scan), patch.object(cap, "local_image_ids", return_value=["core:test", "source:test"]):
+            events = self.matrix_run("--repeats", "1", mode="--shared-seek", expected=1)
+        self.assertEqual([e["event"] for e in events], ["environment", "case"])
+        self.assertIn("shared-seek repeat 1 scan", self.diagnostic)
+        self.assertEqual(self.commands.count(("network", "rm", "owned")), 2)
 
     def test_mixed_uses_matching_baselines_and_fresh_stacks(self):
         events = self.mixed_run()

@@ -85,6 +85,64 @@ demand and current waiters can change after the snapshot. Require a zero
 exit and a final `complete` event. This short matrix cannot establish safe
 sustained load or memory use after an idle period.
 
+## Two viewers seeking apart
+
+Use the local Core and seeder images from the short capacity matrix,
+built from the revision under test. The reader runs inside Core and is
+copied from the seeder image. Run one pair for a smoke check or omit
+`--repeats` for five pairs.
+
+```bash
+python3 -B tests/e2e/capacity.py flodni:capacity flodni-e2e-seeder:capacity \
+  --shared-seek --repeats 1
+```
+
+Each phase gets a fresh isolated stack with one private torrent. A and B
+open distinct handles to the same pinned file. Both finish a first read
+before either continues. They start at 0 and 2 MiB respectively, read
+6 MiB each, then seek on their existing handles to 160 and 48 MiB and
+read another 18 MiB each. Each viewer targets 25 Mbps. Every 128 KiB
+read must match the deterministic fixture. Both viewers must finish at
+least two further reads between the later seek completion and the earlier
+final read completion.
+
+The scan phase adds a simulated subtitle extractor after both seeks.
+It opens the same file four more times, at 80, 112, 144 and 192 MiB.
+Each handle reads 4 MiB at full speed with the same byte checks, then
+closes. The scanner pauses 250 ms between sections. Its first through
+last reads must fit inside the common post-seek interval, with at least
+two complete reads per viewer during this span, including the pauses.
+This simulates forward scans and reopens without parsing subtitles.
+No play webhook or media server is involved.
+
+Both phases sample Core's open session on loopback four times, before
+each section in the scan phase, with the same pauses in the baseline.
+In both phases, the entire interval from the first poll request through
+the fourth response must fit inside the common post-seek interval.
+The session describes the file's last read, which could be the scanner's.
+`shared.known` counts usable `ahead_bytes` observations before EOF.
+`shared.empty` counts zeros among them. Missing coverage cannot count as
+zero and at least one sample must be known. `core.pump_behind_stalls`
+sums Core's served reads over one second classified as pump behind.
+Both measurements apply to the shared file. Neither identifies a viewer.
+
+In the JSON Lines report, each viewer's `shared` fields include the seek
+destination, overlap counts, longest wait, slow reads over 100 ms and
+stalls per observed hour. As in the matrix, a stall takes over 500 ms.
+These counts and the longest wait include the initial open and the seek.
+Steady p95, p99 and `deadline_misses` exclude both. A miss means the read
+itself exceeded the 25 Mbps block interval, about 42 ms. This measures
+delivery against the requested pace. It cannot prove a cache gap.
+Throughput and the stall rate use elapsed time from open to final read,
+including pacing and the first-read barrier. Rates extrapolated from a
+few seconds of synthetic playback are sensitive to individual delays.
+
+The runner pins both image IDs and alternates phase order across repeats.
+Each comparison reports scan minus baseline for each viewer. A positive
+wait delta means a longer wait. A negative throughput delta means slower
+delivery. Require exit zero and a final `complete` event after cleanup.
+These measurements set no performance policy or threshold.
+
 ## Background polling
 
 With the two local images from `make e2e-matrix` built from this revision,
