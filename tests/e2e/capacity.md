@@ -466,6 +466,8 @@ Run each profile separately and save standard output as JSON Lines.
 ```bash
 python3 -B tests/e2e/mixed_day.py --profile smoke
 python3 -B tests/e2e/mixed_day.py --profile 1h
+python3 -B tests/e2e/mixed_day.py --profile 6h
+python3 -B tests/e2e/mixed_day.py --profile 12h
 python3 -B tests/e2e/mixed_day.py --profile 24h
 ```
 
@@ -526,13 +528,44 @@ confirmed-time counter. These results cover delivery of synthetic bytes.
 Codec playback and production capacity remain untested.
 
 Only `mixed-day-24h` can qualify a full day. Smoke runs exactly two
-cycles. The one-hour validation and full profile finish a complete cycle
+cycles. The `1h`, `6h` and `12h` profiles are separate shorter validations
+using the same checks. Each timed profile finishes a complete cycle
 after both monotonic and wall time reach the selected duration. Reject
 clock divergence over ten seconds, idle waits outside 130–145 seconds
 and cycles over five minutes. Require exit zero and a final `complete`
-event after successful cleanup. A `failure` event identifies the phase
-without exposing service replies or credentials. A short run, an
-interrupted report or several reports added together cannot qualify.
+event after successful cleanup. A short run, an interrupted report or
+several reports added together cannot qualify.
+
+A `failure` event includes `stage`, a fixed `reason` and, once cycling
+begins, the current `cycle`. When available, `role` identifies the service
+or viewer and `observed` gives the failing measurement. For example, an
+idle check on cycle 18 could report the following synthetic result.
+
+```json
+{"event":"failure","profile":"mixed-day-6h","stage":"idle","cycle":18,"reason":"borrowed_pump_bytes","role":"flodni","observed":1024}
+```
+
+- `service_sample_unavailable`, `process_sample_unavailable`,
+  `core_sample_unavailable` and `counter_sample_unavailable` mean the
+  named evidence was missing, malformed or could not be collected.
+  `service_restarted` reports Docker's restart count. `container_identity`
+  and `process_identity` indicate a changed container or process start
+  relative to baseline. Neither exposes IDs or timestamps.
+- `media_descriptors`, `sessions_open`, `playing_pumps`, `demand_in_flight`
+  and waiter failures report counts. `read_in_flight` reports the oldest
+  FUSE read age in seconds. Borrowed buffer reasons give the holder and
+  bytes. A positive idle sample alone cannot prove a persistent leak.
+- `idle_interval` and `cycle_interval` report seconds. `clock_divergence`
+  reports elapsed wall seconds minus elapsed monotonic seconds.
+- Import, scan, pressure and viewer failures identify which check failed.
+  For example, `viewer_progress_imports` means the viewer completed no
+  full read inside the import window. `operation_failed` is the fallback
+  for an unclassified error. `interrupted` means the run was stopped.
+
+If cleanup also fails, `cleanup_failed` is true and the original failure
+remains visible. The runner omits exception text, service replies, paths
+and credentials. It omits nonfinite observations and numbers outside
+the exact integer range of common JSON readers.
 
 ## Independent privacy checks
 
