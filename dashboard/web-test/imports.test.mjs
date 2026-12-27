@@ -170,6 +170,27 @@ test('search is literal and combines with all four independent filters', () => {
   }), [imported]);
 });
 
+test('ignored events narrow any group without changing the client outcome', () => {
+  const unknown = { ...show, import_evidence: { targets: 3, imported: 0, failed: 0, ignored: 2 } };
+  const clean = { ...show, import_evidence: { ...unknown.import_evidence, ignored: 0 } };
+  const success = { ...show, outcome: 'imported', import_evidence: { ...unknown.import_evidence, imported: 3 } };
+  const jobs = [show, clean, success, unknown, film];
+  assert.deepEqual(filterJobs(jobs, { ignored: true }), [unknown, success]);
+  assert.deepEqual(filterJobs(jobs, { ignored: true, group: 'unresolved' }), [unknown]);
+  assert.deepEqual(filterJobs(jobs, { ignored: true, outcome: 'imported' }), [success]);
+  assert.deepEqual(filterJobs(jobs, { ignored: true, protocol: 'usenet' }), []);
+});
+
+test('oldest first keeps zero ahead of unknown ages and preserves ties in Bridge order', () => {
+  const newest = { ...show, age_seconds: 0 };
+  const old = { ...show, age_seconds: 90000, outcome: 'imported' };
+  const tied = { ...show, age_seconds: 90000 };
+  const jobs = [film, newest, show, old, tied];
+  assert.deepEqual(filterJobs(jobs, { oldest: true }), [old, tied, newest, film, show]);
+  assert.deepEqual(filterJobs(jobs, { oldest: true, group: 'unresolved' }), [tied, newest, show]);
+  assert.deepEqual(jobs, [film, newest, show, old, tied]);
+});
+
 test('quick filters use both Bridge and client outcomes without reordering the snapshot', () => {
   const active = { ...show, stage: 'in_progress' };
   const held = { ...film, stage: 'on_hold', reason: 'temporary', detail: '' };
