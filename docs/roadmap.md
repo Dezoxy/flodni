@@ -16,11 +16,13 @@ remain pending.
    age of the oldest pending read. It defaults off. The playback guard
    is unchanged.
    [SIMULATED] A separate comparison sampler outside Flodni remains
-   unmerged and disabled. It matches one player to one reader, compares
-   Plex buffering with stalls, stalls after seeks, failed reads and
-   pending reads, and exports only aggregates. Startup, steady playback,
-   seek, ambiguity and gap checks passed with synthetic player states and
-   real Core and FUSE in isolation. Coincidence cannot establish cause.
+   unmerged and disabled. It matches one player to one reader and exports
+   only aggregates. It uses player data and stalls after seeks to identify
+   seek intervals and excludes them from attribution. It compares Plex
+   buffering with stalls and with pending or failed reads during startup
+   and steady playback. Isolated checks with synthetic player states,
+   Core and FUSE covered startup, playback, seeks, ambiguity and gaps.
+   Coincidence cannot establish cause.
 2. **Follow a session from Overview to Playback.** [IMPLEMENTED]
    [Overview](dashboard/overview.md) pairs featured sessions with service
    status and traffic. A unique match opens the
@@ -94,10 +96,14 @@ remain pending.
     combines torrent and Usenet reads, imports, scans, pressure and idle
     periods. It checks bytes, imports and idle resources and reports
     waits, refusals, failed starts, stalls per confirmed torrent hour,
-    viewer latency and memory growth. [SIMULATED] Smoke and a separate
-    one-hour run used earlier revisions. [DESIGNED] Full-day qualification
-    requires one uninterrupted 24-hour run through successful cleanup.
-    Shorter runs cannot be combined.
+    viewer latency and memory growth. [SIMULATED] Independent mixed smoke
+    and one-hour runs on merged code passed through cleanup in isolation.
+    The one-hour run completed 23 cycles, 46 imports and 23 scans in 3,620
+    seconds of wall time. Confirmed torrent reads accounted for 557 seconds
+    with no failed starts or confirmed stalls. A separate four-viewer smoke
+    run verified 96 MiB over two cycles with no reads over 500 ms.
+    [DESIGNED] Full-day qualification requires one uninterrupted 24-hour
+    run through successful cleanup. Shorter runs cannot be combined.
 
 [diagnostics]: #playback-diagnostics-import-reliability-and-dashboard-design
 
