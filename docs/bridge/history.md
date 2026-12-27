@@ -48,6 +48,35 @@ Exit `0` and `status=ok` describe a readable snapshot. It can be stale
 after a writer failure. A missing, unsafe or invalid snapshot produces
 `status=degraded` and exit `2`.
 
+## Usenet admission counts
+
+When Usenet is available, Bridge keeps a separate version 1
+`admission.json` in the locked state directory. It holds a `days` object
+with up to 30 UTC dates, each mapping fixed events to positive counts.
+The [Dashboard snapshot](dashboard.md#usenet-admission-window) reports
+totals across both applications for today and the previous 29 dates.
+No IDs, titles, hashes, responses or individual timings enter this file.
+
+A background writer checks for changes every 30 seconds. It writes a
+private replacement file outside the job and activity locks and tries a
+final flush when the server loop returns or unwinds. That path waits up
+to one second for the writer. A routine container stop sends `SIGTERM`,
+which can end the process without running that flush. As with a crash,
+this can lose the current batch, normally up to 30 seconds of counts.
+Slow writes can increase the gap. Bridge keeps its existing signal
+handling so statistics do not change how filing workers shut down.
+
+The snapshot can include counts still awaiting a write. These observations
+are independent of journal commits and cannot reconstruct missing history.
+Timing samples reset at restart.
+
+If the file is unsafe, invalid, unexpectedly replaced or unwritable,
+Bridge logs `Bridge admission statistics degraded` and stops saving these
+counts until restart. Preserve the file privately before investigating.
+Filing, process timings, `stats.json` and `--stats` remain independent.
+Older versions ignore `admission.json` during rollback. Time spent running
+them leaves gaps in this history.
+
 ## Removed before staging
 
 The authenticated [Dashboard snapshot](dashboard.md#removal-counters)

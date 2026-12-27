@@ -1720,10 +1720,10 @@ def retained_days(days, today):
     return kept
 
 
-def read_counts(directory):
+def read_stats(directory, filename):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     for _ in range(3):
-        with os.fdopen(os.open(STATS_FILE, flags, dir_fd=directory), "rb") as stream:
+        with os.fdopen(os.open(filename, flags, dir_fd=directory), "rb") as stream:
             info = os.fstat(stream.fileno())
             if stat.S_ISREG(info.st_mode) and info.st_nlink == 0:
                 # A writer replaced the snapshot between open and fstat.
@@ -1745,7 +1745,12 @@ def read_counts(directory):
         or len(result["days"]) > 30
     ):
         raise ValueError
-    for rows in result["days"].values():
+    return result["days"], stamp
+
+
+def read_counts(directory):
+    days, stamp = read_stats(directory, STATS_FILE)
+    for rows in days.values():
         if (
             not isinstance(rows, dict)
             or not rows
@@ -1754,7 +1759,28 @@ def read_counts(directory):
             )
         ):
             raise ValueError
-    return result["days"], stamp
+    return days, stamp
+
+
+def replace_stats(directory, filename, days, stamp):
+    temporary = ".stats-" + secrets.token_hex(16)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+    fd = os.open(temporary, flags, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump({"version": 1, "days": days}, stream)
+        current = None
+        with contextlib.suppress(FileNotFoundError):
+            current = stats_stamp(
+                os.stat(filename, dir_fd=directory, follow_symlinks=False)
+            )
+        if current != stamp:
+            raise ValueError
+        os.replace(temporary, filename, src_dir_fd=directory, dst_dir_fd=directory)
+        return stats_stamp(os.stat(filename, dir_fd=directory, follow_symlinks=False))
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory)
 
 
 def show_counts():
@@ -1803,32 +1829,8 @@ class DailyCounts:
             log("Bridge statistics degraded")
 
     def save(self):
-        temporary = ".stats-" + secrets.token_hex(16)
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
-        fd = os.open(temporary, flags, 0o600, dir_fd=self.directory)
-        try:
-            with os.fdopen(fd, "w") as stream:
-                json.dump({"version": 1, "days": self.days}, stream)
-            current = None
-            with contextlib.suppress(FileNotFoundError):
-                current = stats_stamp(
-                    os.stat(STATS_FILE, dir_fd=self.directory, follow_symlinks=False)
-                )
-            if current != self.stamp:
-                raise ValueError
-            os.replace(
-                temporary,
-                STATS_FILE,
-                src_dir_fd=self.directory,
-                dst_dir_fd=self.directory,
-            )
-            self.stamp = stats_stamp(
-                os.stat(STATS_FILE, dir_fd=self.directory, follow_symlinks=False)
-            )
-            self.dirty = False
-        finally:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(temporary, dir_fd=self.directory)
+        self.stamp = replace_stats(self.directory, STATS_FILE, self.days, self.stamp)
+        self.dirty = False
 
     def flush_polls(self):
         with self.lock:
@@ -3279,12 +3281,66 @@ NZB_DETAILS = {
 USENET_JOB_LIMIT = 2
 NZB_REPLY_LIMIT = 128 * 1024
 ACTIVITY_MAX = (1 << 53) - 1
+ADMISSION_FILE = "admission.json"
+ADMISSION_FLUSH = 30
+ADMISSION_WINDOW = 256
+ACTIVITY_EVENTS = (
+    "retries",
+    "refusals",
+    "admission_unavailable",
+    "invalid_upload",
+    "upload_busy",
+    "slots_busy",
+    "admission_rejected",
+    "article_missing",
+    "core_busy",
+    "core_timeout",
+    "core_failure",
+    "core_malformed",
+    "core_storage",
+    "provider_timeout",
+    "provider_other",
+    "staging_failure",
+    "bridge_storage",
+    "journal_failure",
+    "worker_failure",
+    "transport_failure",
+)
+ADMISSION_EVENTS = frozenset(
+    (*ACTIVITY_EVENTS, "new_jobs", "deduplicated_posts", "refused_retries")
+)
+
+
+def admission_totals(days):
+    totals = dict.fromkeys(ADMISSION_EVENTS, 0)
+    for row in days.values():
+        if not isinstance(row, dict) or not row:
+            raise ValueError
+        for key, n in row.items():
+            if key not in totals or type(n) is not int or not 0 < n <= ACTIVITY_MAX:
+                raise ValueError
+            totals[key] = min(ACTIVITY_MAX, totals[key] + n)
+        refused = (
+            "admission_unavailable",
+            "invalid_upload",
+            "upload_busy",
+            "slots_busy",
+        )
+        if (
+            row.get("refused_retries", 0) > row.get("slots_busy", 0)
+            or min(ACTIVITY_MAX, sum(row.get(k, 0) for k in refused))
+            > row.get("refusals", 0)
+            or row.get("bridge_storage", 0)
+            > row.get("journal_failure", 0) + row.get("staging_failure", 0)
+        ):
+            raise ValueError
+    return totals
 
 
 class UsenetActivity:
-    """Fixed process counters, independent of daily statistics and job recovery."""
+    """Process counters and bounded observations, independent of job recovery."""
 
-    def __init__(self):
+    def __init__(self, directory=None):
         self.lock = threading.Lock()
         self.values = dict.fromkeys(
             (
@@ -3294,38 +3350,144 @@ class UsenetActivity:
                 "wait_count",
                 "probe_ms",
                 "probe_count",
-                "retries",
-                "refusals",
-                "admission_unavailable",
-                "invalid_upload",
-                "upload_busy",
-                "slots_busy",
-                "admission_rejected",
-                "article_missing",
-                "core_busy",
-                "core_timeout",
-                "core_failure",
-                "core_malformed",
-                "core_storage",
-                "provider_timeout",
-                "provider_other",
-                "staging_failure",
-                "bridge_storage",
-                "journal_failure",
-                "worker_failure",
-                "transport_failure",
+                *ACTIVITY_EVENTS,
             ),
             0,
         )
+        self.samples = deque(maxlen=ADMISSION_WINDOW)
+        self.directory = directory
+        self.days = {}
+        self.stamp = None
+        self.dirty = self.degraded = False
+        if directory is not None:
+            try:
+                days, self.stamp = read_stats(directory, ADMISSION_FILE)
+                admission_totals(days)
+                self.days = retained_days(days, stats_day())
+                self.dirty = len(self.days) != len(days)
+            except FileNotFoundError:
+                pass
+            except STATS_ERRORS:
+                self.degrade()
+
+    def degrade(self):
+        with self.lock:
+            self.degraded = True
+        with contextlib.suppress(OSError, ValueError):
+            log("Bridge admission statistics degraded")
 
     def record(self, **increments):
-        # Never acquire a journal or semaphore, do I/O or call out under this lock.
+        # Never acquire a journal or semaphore or do I/O under this lock.
+        changes = {
+            k: n for k, n in increments.items() if k in ADMISSION_EVENTS and n > 0
+        }
+        day = stats_day().isoformat() if changes else None
         with self.lock:
             for name, amount in increments.items():
-                self.values[name] = min(ACTIVITY_MAX, self.values[name] + amount)
+                if name in self.values:
+                    self.values[name] = min(ACTIVITY_MAX, self.values[name] + amount)
             self.values["slots_peak"] = max(
                 self.values["slots_peak"], self.values["slots_active"]
             )
+            if increments.get("probe_count"):
+                self.samples.append(
+                    (
+                        min(ACTIVITY_MAX, increments["wait_ms"]),
+                        min(ACTIVITY_MAX, increments["probe_ms"]),
+                    )
+                )
+            if changes and not self.degraded:
+                # Replace whole rows so a writer or reader can keep a shallow copy.
+                row = self.days.get(day, {}).copy()
+                for key, n in changes.items():
+                    row[key] = min(ACTIVITY_MAX, row.get(key, 0) + n)
+                self.days[day] = row
+                if len(self.days) > 30:
+                    del self.days[min(self.days)]
+                self.dirty = True
+
+    def flush(self, directory=None):
+        """One writer. Events arriving during replacement dirty the next batch."""
+        try:
+            with self.lock:
+                if self.degraded:
+                    return
+                days = retained_days(self.days, stats_day())
+                if not self.dirty and len(days) == len(self.days):
+                    return
+                self.days = days.copy()
+                self.dirty = False
+            self.stamp = replace_stats(
+                self.directory if directory is None else directory,
+                ADMISSION_FILE,
+                days,
+                self.stamp,
+            )
+        except STATS_ERRORS:
+            self.degrade()
+
+    @contextlib.contextmanager
+    def writer(self):
+        stop = threading.Event()
+
+        def run():
+            try:
+                while not stop.wait(ADMISSION_FLUSH):
+                    self.flush(directory)
+                    if self.degraded:
+                        return
+                self.flush(directory)
+            finally:
+                os.close(directory)
+
+        directory = None
+        try:
+            # A slow final flush must retain the writer lock and its own fd.
+            directory = os.dup(self.directory)
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+        except (OSError, RuntimeError):
+            if directory is not None:
+                os.close(directory)
+            self.degrade()
+            yield
+            return
+        try:
+            yield
+        finally:
+            stop.set()
+            worker.join(1)
+            if worker.is_alive():
+                with contextlib.suppress(OSError, ValueError):
+                    log("Bridge admission statistics still draining at shutdown")
+
+    def admission_snapshot(self):
+        if self.directory is None or not self.lock.acquire(blocking=False):
+            return None
+        try:
+            samples = tuple(self.samples)
+            days = None if self.degraded else self.days.copy()
+        finally:
+            self.lock.release()
+        today = stats_day()
+        result = {
+            "today": today.isoformat(),
+            "days": 30,
+            "window": ADMISSION_WINDOW,
+            "samples": len(samples),
+        }
+        for index, name in enumerate(("wait", "probe")):
+            values = sorted(pair[index] for pair in samples)
+            for percentile in (95, 99):
+                rank = (percentile * len(values) + 99) // 100
+                result[f"{name}_p{percentile}_ms"] = values[rank - 1] if rank else None
+        if days is not None:
+            try:
+                totals = admission_totals(retained_days(days, today))
+                return result | {"status": "ok", "counts": totals}
+            except (TypeError, ValueError):
+                pass
+        return result | {"status": "degraded", "counts": {}}
 
     def local_failure(self, operation, error):
         full = isinstance(error, OSError) and error.errno in (
@@ -3625,7 +3787,7 @@ class Usenet:
     """Only job metadata survives restart. Neither NZBs nor provider responses do."""
 
     @classmethod
-    def from_env(cls):
+    def from_env(cls, directory=None):
         if not usenet_enabled():
             return None
         try:
@@ -3643,20 +3805,20 @@ class Usenet:
             log("Usenet unavailable: check category folders and restart the bridge")
             return None
         try:
-            return cls(key)
+            return cls(key, directory)
         except (OSError, ValueError, RecursionError):
             log(
                 "Usenet unavailable: check the private job journal and restart the bridge"
             )
             return None
 
-    def __init__(self, key):
+    def __init__(self, key, directory=None):
         self.key = key
         self.lock = threading.Lock()
         # Flodni admits one probe at a time. Hold at most one more NZB in memory.
         self.probe = threading.Lock()
         self.slots = threading.BoundedSemaphore(USENET_JOB_LIMIT)
-        self.activity = UsenetActivity()
+        self.activity = UsenetActivity(directory)
         self.uploads = threading.BoundedSemaphore(2)
         self.path = STATE_DIR / "usenet.json"
         self.jobs = self.load_jobs()
@@ -3765,10 +3927,13 @@ class Usenet:
                     continue
                 if job["status"] != "Failed":
                     delta.update(deduplicated_posts=1, deduplicated_items=1)
+                    self.activity.record(deduplicated_posts=1)
                     return job["nzo_id"]
                 retry = retry or job["nzo_id"] not in self.outcomes.pending
             if not self.slots.acquire(blocking=False):
-                self.activity.record(refusals=1, slots_busy=1)
+                self.activity.record(
+                    refusals=1, slots_busy=1, refused_retries=int(retry)
+                )
                 delta["saturated"] += 1
                 return None
             queued_at = time.monotonic_ns()
@@ -3808,8 +3973,7 @@ class Usenet:
                 raise
             self.outcomes.unstaged[uid] = self.jobs[uid]
             committed = True
-            if retry:
-                self.activity.record(retries=1)
+            self.activity.record(retries=int(retry), new_jobs=int(not retry))
             delta.update(jobs=1, retries=int(retry))
             return uid
 
@@ -4637,6 +4801,9 @@ def dashboard_snapshot(server, history):
         activity = server.usenet.activity.snapshot()
         if activity is not None:
             snapshot["usenet_activity"] = activity
+        admission = server.usenet.activity.admission_snapshot()
+        if admission is not None:
+            snapshot["usenet_admission"] = admission
     return snapshot
 
 
@@ -5109,6 +5276,8 @@ def main(args):
         # Daemon writers can outlive serve_forever() during exception
         # handling. Only the OS may close this descriptor after startup.
         startup.pop_all()
+        if Bridge.usenet is not None and not Bridge.usenet.activity.degraded:
+            lifetime.enter_context(Bridge.usenet.activity.writer())
         try:
             log(f"Bridge listening on port {port}")
             server.serve_forever()
@@ -5139,7 +5308,7 @@ def start_server(port, directory):
         Bridge.store = store
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         sys.exit("Bridge torrent state unavailable")
-    Bridge.usenet = Usenet.from_env()
+    Bridge.usenet = Usenet.from_env(directory)
     try:
         Bridge.password = (KEY_DIR / "cloud-bridge-password").read_text().strip()
     except (OSError, ValueError):
