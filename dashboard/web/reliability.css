@@ -37,7 +37,9 @@
 .rel-days { display: grid; grid-template-columns: repeat(30, minmax(0, 1fr)); gap: 5px; }
 .rel-days button {
   width: 100%;
-  height: 55px;
+  height: auto;
+  min-height: 55px;
+  line-height: 1.15;
   gap: 3px;
   padding-block: 6px;
   border: 1px solid color-mix(in srgb, var(--signal) 45%, transparent);
@@ -76,7 +78,7 @@
 }
 @container (max-width: 490px) {
   .rel-days { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 5px; }
-  .rel-days button { height: 46px; padding-block: 4px; }
+  .rel-days button { min-height: 46px; padding-block: 4px 6px; gap: 2px; }
   .rel-totals { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .rel-totals dt { font-size: .84rem; }
   .rel-legend { gap: 6px 10px; }

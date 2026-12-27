@@ -491,6 +491,9 @@ async function reliability(page, lab) {
   await filter.selectOption('');
   for (const width of [768, 320]) {
     await page.setViewportSize({ width, height: 844 });
+    assert.ok(await days.evaluateAll(nodes => nodes.every(node =>
+      node.querySelector('b').getBoundingClientRect().bottom <= node.getBoundingClientRect().bottom - 4)),
+      'day symbols fit above the selection marker at ' + width);
     assert.ok(await incidents.first().isVisible());
     assert.ok(await releases.last().isVisible());
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'history overflow at ' + width);
@@ -1194,15 +1197,25 @@ async function readerGroups(page, lab) {
   await first.tap();
   const details = page.locator('#net-details[open]');
   assert.match(await details.innerText(), /River · Living room TV/);
+  const focus = details.locator('.net-focus');
+  assert.match(await focus.innerText(), /Torrent[\s\S]*FUSE[\s\S]*Selected file/);
+  assert.match(await focus.innerText(), /1825 ms after a seek/);
+  await buttons.nth(1).tap();
+  assert.match(await focus.innerText(), /Usenet[\s\S]*FUSE[\s\S]*Selected file/);
+  assert.doesNotMatch(await details.innerText(), /RAM this session|1825 ms/);
+  await first.tap();
   await first.focus();
   lab.viewers.reverse = true;
+  lab.viewers.advance = 2;
   await poll(page, lab);
   await buttons.last().getByText('Living room TV', { exact: true }).waitFor();
   assert.equal(await page.locator('.net-reader:last-child button:focus[aria-pressed=true]').count(), 1);
   assert.match(await details.innerText(), /River · Living room TV/);
   lab.viewers.duplicate = true;
+  lab.viewers.advance = 4;
   await poll(page, lab);
   await page.locator('.net-readers:focus[aria-pressed=true]').waitFor();
+  assert.ok(await focus.isHidden());
   assert.equal(await buttons.count(), 64);
   assert.doesNotMatch(await details.innerText(), /River · Living room TV/);
   assert.ok(lab.safe(await page.content()), 'private DOM marker');
@@ -1218,7 +1231,7 @@ async function readerGroups(page, lab) {
   assert.match(await details.innerText(), /Slow read/);
   await page.clock.runFor(1);
   assert.doesNotMatch(await first.innerText(), /Slow read/);
-  assert.doesNotMatch(await details.innerText(), /Slow read/);
+  assert.doesNotMatch(await details.innerText(), /Slow read|1825 ms/);
   assert.equal(await first.getAttribute('aria-pressed'), 'true');
   lab.expect([]);
 }
