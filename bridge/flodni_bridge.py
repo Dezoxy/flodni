@@ -29,6 +29,7 @@ import os
 import queue
 import re
 import secrets
+import signal
 import socket
 import socketserver
 import stat
@@ -5576,7 +5577,21 @@ def staged_jobs(offset, limit):
     return batch
 
 
+class _StopServing(Exception):
+    """Leave serve_forever at its normal poll, never from a signal handler."""
+
+
 class BridgeServer(ThreadingHTTPServer):
+    stop_requested = False
+
+    def request_stop(self, _signum, _frame):
+        self.stop_requested = True
+
+    def service_actions(self):
+        # shutdown() would wait for this same thread to leave serve_forever.
+        if self.stop_requested:
+            raise _StopServing
+
     def handle_error(self, request, client_address):
         log("Bridge connection failed")
 
@@ -5639,6 +5654,13 @@ def main(args):
             sys.exit("Bridge state lock unavailable")
         server = start_server(port, directory)
         lifetime.callback(server.server_close)
+        if (
+            threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        ):
+            # Keep repeated stops harmless through the writer's bounded drain.
+            previous = signal.signal(signal.SIGTERM, server.request_stop)
+            lifetime.callback(signal.signal, signal.SIGTERM, previous)
         lifetime.enter_context(
             status_listener(Bridge.store, Bridge.usenet, Bridge.password)
         )
@@ -5672,6 +5694,8 @@ def main(args):
         try:
             log(f"Bridge listening on port {port}")
             server.serve_forever()
+        except _StopServing:
+            pass
         finally:
             observer, Bridge.history = Bridge.history, None
             if observer and not observer.close():
