@@ -22,8 +22,8 @@ identity in addition to the viewer login. Core persists the changes.
 ## Views
 
 Open Overview for **Screening Room**. It highlights up to two confirmed
-file sessions and keeps the full list below the summary. Compare file
-delivery with downloads or open Playback to inspect a session.
+file sessions and keeps the full list below traffic and service status.
+Select a featured file to inspect its timeline in Playback.
 
 | View | What to check | Source |
 |---|---|---|

@@ -25,8 +25,8 @@ async function loaded(page, id) {
   assert.ok((await page.locator('main').textContent()).includes(evidence), 'missing data for ' + id);
   assert.equal(await page.locator('#views a[aria-current=page]').getAttribute('href'), '#' + id);
   if (id === 'overview') {
-    assert.equal(await page.locator('.ov-summary .ov-open dd').innerText(), '2');
-    await verticalOrder(page, ['.ov-summary', '.ov-session', '.ov-grid-panels']);
+    assert.equal(await page.locator('.ov-open dd').innerText(), '2');
+    await verticalOrder(page, ['.ov-grid-panels', '.ov-session', '.ov-resources']);
     assert.match(await page.locator('.ov-service p').innerText(), /^v2026\.12\.29 · Uptime /);
   }
   if (id === 'live-network') {
@@ -69,11 +69,16 @@ async function metric(page, label, expected, scope = page) {
 async function screeningRoom(page, lab) {
   const cards = page.locator('.ov-feature');
   const rates = cards.locator('.ov-feature-rate');
-  const playback = page.locator('.ov-features a[href="#playback"]');
+  const playback = page.locator('main a[href="#playback"]');
   assert.equal(await page.locator('#title').textContent(), 'Screening Room');
   assert.equal(await cards.count(), 1);
   assert.match(await cards.textContent(), /Confirmed/);
   assert.equal(await rates.innerText(), 'FUSE —');
+  assert.match(await cards.innerText(), /First byte 79 ms/);
+  assert.match(await cards.innerText(), /1.0 GiB ahead/);
+  assert.ok(await cards.locator('.ov-landscape').isVisible());
+  assert.deepEqual(await page.locator('.ov-fallback .ov-flow-rate strong').allTextContents(), ['—', '58.2', '—']);
+  assert.match(await page.locator('.ov-fallback').innerText(), /One sample/);
   assert.equal(await cards.locator('progress').count(), 0);
   assert.equal(await page.locator('.ov-session').count(), 2);
   await playback.focus();
@@ -123,6 +128,75 @@ async function screeningRoom(page, lab) {
   await poll(page, lab);
   await cards.first().waitFor();
   await loaded(page, 'overview');
+  await inspection(page, lab);
+}
+
+async function inspection(page, lab) {
+  const health = page.locator('.ov-health');
+  assert.equal(await health.getByText('Not checked', { exact: true }).count(), 2);
+  await health.getByRole('link', { name: /Check now/ }).press('Enter');
+  await loaded(page, 'service-health');
+  lab.expect(['version', 'core', 'bridge']);
+  await page.locator('#shortcuts a[href="#overview"]').tap();
+  await loaded(page, 'overview');
+  lab.expect(['core']);
+  assert.match(await health.innerText(), /Last check/);
+  assert.match(await page.locator('.ov-feature').innerText(), /1 failed read/);
+  lab.viewers = { count: 2, duplicate: true };
+  await poll(page, lab);
+  const fallback = page.locator('.ov-feature .ov-inspect').last();
+  await fallback.focus();
+  assert.equal(await fallback.getAttribute('aria-label'), 'Choose a file in Playback');
+  const previous = await fallback.elementHandle();
+  await poll(page, lab);
+  await previous.waitForElementState('hidden');
+  assert.ok(await fallback.evaluate(button => button === document.activeElement));
+  lab.viewers.duplicate = false;
+  await poll(page, lab);
+  await page.locator('main a[href="#playback"]:focus').waitFor();
+  const inspect = page.locator('.ov-feature .ov-inspect').first();
+  await inspect.focus();
+  await poll(page, lab);
+  await page.locator('.ov-inspect:focus').waitFor();
+  lab.viewers.reverse = true;
+  await inspect.press('Enter');
+  await page.locator('main[aria-busy=false] .pb-toggle[aria-expanded=true]:focus').waitFor();
+  lab.expect(['core']);
+  assert.equal(new URL(page.url()).hash, '#playback');
+  assert.ok(!await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes('Winter Atlas')));
+  const selected = page.locator('.pb-session:has(.pb-toggle[aria-expanded=true])');
+  assert.match(await selected.innerText(), /Winter Atlas Episode 1/);
+  const timeline = selected.locator('.pb-history');
+  assert.match(await timeline.innerText(), /First byte/);
+  assert.match(await timeline.innerText(), /seek/);
+  assert.ok(await timeline.evaluate(el => el.getBoundingClientRect().top < innerHeight));
+  lab.viewers.reverse = false;
+  await poll(page, lab);
+  await page.locator('.pb-session:first-of-type .pb-toggle:focus').waitFor();
+  assert.match(await selected.innerText(), /Winter Atlas Episode 1/);
+  lab.viewers.duplicate = true;
+  await poll(page, lab);
+  await page.locator('.pb-match-note:not([hidden])').waitFor();
+  assert.equal(await selected.count(), 0);
+  assert.ok(await page.locator('.pb-filters [value=all]:focus').isVisible());
+
+  // A poll losing the same match must not steal focus from outside the table.
+  lab.viewers.duplicate = false;
+  await page.locator('#shortcuts a[href="#overview"]').tap();
+  await inspect.waitFor();
+  lab.expect(['core']);
+  await inspect.press('Enter');
+  await page.locator('main[aria-busy=false] .pb-toggle[aria-expanded=true]:focus').waitFor();
+  lab.expect(['core']);
+  await page.locator('#refresh').focus();
+  lab.viewers.duplicate = true;
+  await poll(page, lab);
+  await page.locator('.pb-match-note:not([hidden])').waitFor();
+  assert.ok(await page.locator('#refresh:focus').isVisible());
+  lab.viewers = null;
+  await page.locator('#shortcuts a[href="#overview"]').tap();
+  await loaded(page, 'overview');
+  lab.expect(['core']);
 }
 
 async function artwork(page, lab) {
@@ -142,6 +216,7 @@ async function artwork(page, lab) {
   const first = await images.first().elementHandle();
   const url = await first.getAttribute('src');
   assert.ok(url.startsWith('blob:'));
+  assert.ok(await page.locator('.ov-landscape').first().isHidden());
   assert.equal(await images.last().getAttribute('src'), url);
   assert.ok(!(await page.content()).includes(key));
   assert.ok(!await page.evaluate(k => JSON.stringify([localStorage, sessionStorage]).includes(k), key));
@@ -151,7 +226,11 @@ async function artwork(page, lab) {
     await page.setViewportSize({ width, height: 844 });
     const picture = await images.first().boundingBox();
     const title = await page.locator('.ov-feature h3').first().boundingBox();
-    assert.ok(width === 1440 ? picture.x + picture.width <= title.x : picture.y + picture.height <= title.y);
+    const card = await page.locator('.ov-feature').first().boundingBox();
+    assert.ok(picture.width >= card.width - 3 && picture.height >= card.height - 3);
+    assert.ok(picture.x < title.x && picture.y < title.y && picture.y + picture.height > title.y + title.height);
+    const second = await images.last().boundingBox();
+    assert.ok(width === 1440 ? second.x > picture.x + picture.width : second.y > picture.y + picture.height);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   }
   await click(page, 'Hide artwork');
@@ -169,7 +248,7 @@ async function artwork(page, lab) {
   await page.locator('#refresh').click();
   await original.waitForElementState('hidden');
   await hidden();
-  await page.locator('.ov-features a[href="#playback"]').click();
+  await page.locator('main a[href="#playback"]').click();
   await loaded(page, 'playback');
   lab.expect(['core'], assets('playback'));
   await page.locator('#shortcuts a[href="#overview"]').tap();
@@ -897,7 +976,18 @@ async function telemetry(page, lab) {
   await click(page, '5 min');
   assert.equal(await plot.getAttribute('aria-valuemax'), '300000');
   await page.setViewportSize({ width: 1440, height: 940 });
-  await navigate('playback');
+  await page.locator('.ov-feature .ov-inspect').click();
+  await loaded(page, 'playback');
+  lab.expect(['core'], assets('playback'));
+  assert.equal(await page.evaluate(() => window.scrollY), 0);
+  assert.ok(await page.locator('.pb-toggle[aria-expanded=true]:focus').isVisible());
+  assert.match(await page.locator('.pb-history').innerText(), /Estimated coverage ≥ 4m 16s/);
+  await page.locator('.pb-toggle').click();
+  await page.setViewportSize({ width: 320, height: 844 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert.equal(await page.locator('a[href="#settings"]').count(), 0);
+  assert.ok(lab.safe(await page.content()), 'private DOM marker');
+  await page.setViewportSize({ width: 1440, height: 940 });
   await click(page, 'Confirmed');
   assert.equal(await page.locator('.pb-player').innerText(), 'Living room TV');
   assert.equal(await page.locator('.pb-client').innerText(), 'Plex for Android (TV)');

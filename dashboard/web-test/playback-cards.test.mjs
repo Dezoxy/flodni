@@ -202,3 +202,53 @@ test('file segments require a measured read end and distinguish verified from ad
   assert.deepEqual(bufferSegments(row({ ...offsets, last_read_end: 1000, frontier_offset: 1000, ahead_bytes: 0 })),
     [{ kind: 'read', start: 100, end: 1000 }]);
 });
+
+test('handoff follows a unique row after reordering and drops stale or conflicting matches', async t => {
+  const { summary } = await import('../web/overview.mjs');
+  const { matchSession } = await import('../web/playback.mjs');
+  t.mock.timers.enable({ apis: ['Date'], now: 10000 });
+  const first = { title: 'Winter Atlas', confirmed: true, source: 'torrent', first_byte_ms: 0,
+    player_offset: null, ahead_bytes: 0, size_bytes: 5000, session_age_seconds: 24, plex };
+  const other = { ...first, title: 'Moon' };
+  const core = { version: 'dev', uptime_seconds: 300, open_sessions: 2, sessions_visible: true,
+    sessions: [first, other], memory: { used_bytes: 12, active_bytes: 4, budget_bytes: 50, entries: 2 }, swarm: null };
+  const target = summary(core).features[0].target;
+  const next = playback({ ...core, sessions: [other, { ...first, reads: 800, rate_bps: 0 }] });
+  assert.equal(matchSession(target, next), next.rows[1]);
+  for (const patch of [{ confirmed: false }, { source: 'usenet' }, { size_bytes: 0 }, { session_age_seconds: 1 },
+    { plex: { ...plex, player_label: 'Office' } }, { plex: { ...plex, viewer_label: 'River' } }]) {
+    assert.equal(matchSession(target, playback({ ...core, sessions: [{ ...first, ...patch }, other] })), null);
+  }
+  assert.equal(matchSession(target, playback({ ...core, sessions: [first, first] })), null);
+  assert.equal(matchSession(target, playback({ ...core, sessions: [first] })), null);
+  t.mock.timers.tick(6001);
+  assert.equal(matchSession(target, next), null);
+});
+
+test('a same-file open at age zero cannot survive a Core restart or missing uptime', async () => {
+  const { summary } = await import('../web/overview.mjs');
+  const { matchSession } = await import('../web/playback.mjs');
+  const first = { title: 'Winter Atlas', confirmed: true, source: 'torrent', first_byte_ms: 0,
+    player_offset: null, ahead_bytes: 0, size_bytes: 5000, session_age_seconds: 0, plex };
+  const core = { version: 'dev', uptime_seconds: 7200, open_sessions: 1, sessions_visible: true,
+    sessions: [first], memory: { used_bytes: 12, active_bytes: 4, budget_bytes: 50, entries: 2 }, swarm: null };
+  const target = summary(core).features[0].target;
+  assert.ok(matchSession(target, playback(core)));
+  for (const uptime_seconds of [1, 7199, undefined, -1, null]) {
+    assert.equal(matchSession(target, playback({ ...core, uptime_seconds })), null);
+  }
+});
+
+test('file age must advance with Core uptime within one second of rounding', async t => {
+  const { continuesSession } = await import('../web/app.mjs');
+  t.mock.timers.enable({ apis: ['Date'], now: 10000 });
+  const start = { key: 'sample', age: 0, uptime: 100, sampledAt: Date.now() };
+  t.mock.timers.tick(4000);
+  const follows = (age, uptime) => continuesSession(start, { ...start, age, uptime });
+  assert.equal(follows(0, 104), false);
+  assert.equal(follows(2, 104), false);
+  assert.equal(follows(3, 104), true);
+  assert.equal(follows(4, 104), true);
+  assert.equal(follows(5, 104), true);
+  assert.equal(follows(5, 103), false);
+});

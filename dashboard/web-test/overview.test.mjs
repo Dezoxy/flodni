@@ -318,3 +318,50 @@ test('Overview subtracts partial seconds in transit from the swarm lifetime', as
   assert.equal(seen.at(-1).stale, true);
   assert.equal(seen.at(-1).swarm, null);
 });
+
+test('featured warnings keep failed reads separate from fresh stalls and reject malformed events', () => {
+  const recent_stalls = [{ duration_ms: 1200, age_ms: 29950, after_seek: true }];
+  const current = (patch, elapsed = 0) => summary({ ...core, sessions: [{ ...row, ...patch }] }, elapsed).features[0];
+  assert.ok(current({ recent_stalls }).slowUntil > Date.now());
+  assert.equal(current({ recent_stalls }, .051).slowUntil, null);
+  assert.equal(current({ recent_stalls: [{ duration_ms: 3000 }] }).slowUntil, null);
+  assert.equal(current({ first_byte_ms: 0 }).firstByte, 0);
+  assert.equal(current({ ahead_bytes: 0 }).ahead, 0);
+  assert.equal(current({ first_byte_ms: null }).firstByte, null);
+  assert.equal(current({ ahead_bytes: null }).ahead, null);
+  assert.equal(current({ failed_reads: 0 }).failed, 0);
+  assert.equal(current({ failed_reads: 1 }).failed, 1);
+  assert.equal(current({ failed_reads: 'private' }).failed, null);
+});
+
+test('Overview hands off only one confirmed, named file in a complete snapshot', () => {
+  const first = { ...row, plex, session_age_seconds: 4, extra: 'private' };
+  const last = { ...row, title: 'Moon', confirmed: false };
+  const find = sessions => summary({ ...core, open_sessions: sessions.length, sessions }).features[0].target;
+  const target = find([last, first]);
+  assert.ok(target);
+  assert.doesNotMatch(JSON.stringify(target), /private/);
+  assert.equal(find([first, last, first]), null);
+  assert.equal(find([{ ...first, title: '/private' }]), null);
+  assert.equal(summary({ ...core, sessions: [first] }).features[0].target, null);
+  assert.equal(summary({ ...core, sessions: [first, last] }, 6.001).features[0].target, null);
+});
+
+test('keyboard focus stays on a generic action but never follows a changed viewer or restarted session', async () => {
+  const { featureFocus } = await import('../web/overview.mjs');
+  const first = { ...row, plex, session_age_seconds: 24 };
+  const last = { ...row, title: 'Moon', session_age_seconds: 0 };
+  const cards = (sessions, patch) => summary({ ...core, sessions, ...patch }).features;
+  const previous = cards([first, last]);
+  assert.equal(featureFocus(previous[0], 0, cards([last, first])), 1);
+  for (const patch of [{ session_age_seconds: 0 }, { plex: { ...plex, viewer_label: 'New' } }]) {
+    assert.equal(featureFocus(previous[0], 0, cards([{ ...first, ...patch }, last])), -1);
+  }
+  assert.equal(featureFocus(previous[0], 0, cards([first, last], { uptime_seconds: 20 })), -1);
+  for (const rows of [[first], [first, first], [{ ...first, title: '/private' }, last]]) {
+    const unmatched = cards(rows);
+    assert.equal(unmatched[0].target, null);
+    assert.equal(featureFocus(unmatched[0], 0, cards(rows)), 0);
+    assert.equal(featureFocus(unmatched[0], 0, previous), -1);
+  }
+});

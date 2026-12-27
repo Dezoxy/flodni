@@ -1,4 +1,4 @@
-import { watchVisible, plexDetails, safeText, sessionActivity } from './app.mjs';
+import { watchVisible, plexDetails, safeText, sessionActivity, sessionStalls, fileKey, continuesSession, lastCheck } from './app.mjs';
 
 export const view = { id: 'overview', title: 'Overview', group: 'Monitor', icon: 'overview', render };
 
@@ -32,14 +32,17 @@ function session(row) {
 
 // Use labels and readings from the same confirmed file. The webhook
 // label is torrent-only, and confirmation alone says nothing about pause.
-function feature(row, source, elapsedMs) {
+function feature(row, source, elapsedMs, target) {
   const plex = plexDetails(source);
   const known = value => value === 'unknown' ? null : value ?? null;
   const player = row.source === 'torrent' && safeText(source.player_label, 64) ? source.player_label : null;
   const activity = sessionActivity(source, elapsedMs);
   const key = plex && source.plex.artwork_key;
   return {
-    title: row.title, source: row.source,
+    title: row.title, source: row.source, target,
+    firstByte: row.first_byte_ms, ahead: row.ahead_bytes,
+    failed: count(source.failed_reads) ? source.failed_reads : null,
+    slowUntil: sessionStalls(source.recent_stalls, elapsedMs, Date.now())?.slowUntil ?? null,
     artwork: elapsedMs <= 6000 && typeof key === 'string' && /^[a-f0-9]{32}$/.test(key) ? key : null,
     artworkUntil: Date.now() + 6001 - elapsedMs,
     viewer: plex?.viewer_label ?? null, device: plex?.player_label ?? player ?? known(plex?.client),
@@ -65,9 +68,22 @@ export function summary(core, elapsed = 0) {
     if (core.sessions_visible) {
       rows = core.sessions.map(session);
       if (rows.includes(null)) return null;
+      const elapsedMs = Math.round(elapsed * 1000);
+      const keys = rows.map((row, i) => {
+        const original = core.sessions[i];
+        const player = row.confirmed && row.source === 'torrent' && safeText(original.player_label, 64)
+          ? original.player_label : undefined;
+        return fileKey({ ...row, plex: plexDetails(original), player_label: player });
+      });
       for (const [i, row] of rows.entries()) {
         if (!row.confirmed || row.source === 'unknown') continue;
-        features.push(feature(row, core.sessions[i], Math.round(elapsed * 1000)));
+        const original = core.sessions[i];
+        const key = keys[i];
+        const unique = rows.length === core.open_sessions && keys.indexOf(key) === keys.lastIndexOf(key);
+        const target = unique && row.title !== 'Hidden title' && count(original.session_age_seconds) && elapsedMs <= 6000
+          ? { key, age: original.session_age_seconds, uptime: core.uptime_seconds, viewer: plexDetails(original)?.viewer_label,
+            sampledAt: Date.now() - elapsedMs } : null;
+        features.push(feature(row, original, elapsedMs, target));
         if (features.length === 2) break;
       }
     }
@@ -238,14 +254,24 @@ function chart(runs, time) {
 function download(body, data) {
   const time = now();
   const runs = record(time, data?.swarm, data?.uptime);
-  const headline = el('div', 'ov-speed');
-  const [value, unit] = rateLabel(data?.swarm?.rate).split(' ');
-  headline.append(el('strong', '', value), el('span', 'muted', unit));
+  const headline = el('dl', 'ov-chart-key');
+  for (const [i, label] of series.entries()) {
+    const item = el('div', 'ov-series-' + i);
+    const [value, unit] = rateLabel(i === 1 ? data?.swarm?.rate : null).split(' ');
+    const rate = el('dd', 'ov-flow-rate');
+    rate.append(el('strong', '', value), el('span', 'muted', unit));
+    item.append(el('dt', '', label), rate);
+    headline.append(item);
+  }
   const note = data?.stale ? 'Stale sample' : !data?.swarm ? 'No sample' :
     'Swarm age at refresh · ' + data.swarm.age + ' s';
   const foot = el('div', 'ov-between');
   foot.append(el('span', 'muted', 'Useful torrent data · This tab'), el('span', data?.stale ? 'ov-alert' : '', note));
-  body.replaceChildren(headline, chart(runs, time), foot);
+  const graph = chart(runs, time);
+  if (runs.flat().length === 1) {
+    graph.append(el('span', 'ov-single', 'One sample · Waiting for history'));
+  }
+  body.replaceChildren(headline, graph, foot);
 }
 
 function resources(body, data) {
@@ -372,19 +398,44 @@ export function artworkStore(changed, request = fetch) {
 // the current Overview and are released when the view is left.
 let showArtwork = true;
 
-function featuredSessions(signal, playback) {
+// The fallback is decorative and unrelated to any file, player or network.
+function landscape() {
+  const backdrop = el('div', 'ov-landscape');
+  backdrop.setAttribute('aria-hidden', 'true');
+  const peaks = svg('svg', { viewBox: '0 0 720 240', preserveAspectRatio: 'none' });
+  // Distant ridge, lit slopes and two darker silhouettes.
+  for (const [fill, d] of [
+    ['#bed0d2', 'M0 180L90 147 130 153 212 110 236 114 326 72 345 86 372 90 427 130 525 96 560 101 627 68 670 82 720 52V240H0Z'],
+    ['#8299a8', 'M0 210L124 156 203 148 311 101 361 112 421 70 447 62 468 43 480 48 488 60 510 69 571 112 650 135 720 85V240H0Z'],
+    ['#eff1ed', 'M468 43L447 62 421 70 388 94 444 75 436 86 459 67 456 83 470 58 492 76 488 60 480 48Z'],
+    ['#526d7c', 'M468 43L496 121 476 93 496 145 571 112 510 69 488 60 480 48Z'],
+    ['#36505e', 'M0 176L110 124 155 139 185 128 275 151 378 144 413 136 470 141 538 116 590 105 676 57 720 40V240H0Z'],
+    ['#142c3c', 'M0 126L90 134 146 159 280 172 372 154 466 179 529 147 592 132 668 87 720 88V240H0Z'],
+    ['#101d2c', 'M0 162L145 174 211 192 357 201 457 188 510 201 599 166 680 142 720 141V240H0Z'],
+  ]) peaks.append(svg('path', { fill, d }));
+  backdrop.append(peaks);
+  return backdrop;
+}
+
+export function featureFocus(previous, index, rows) {
+  if (previous.target) return rows.findIndex(row => continuesSession(previous.target, row.target));
+  // An unmatched action opens the list only. Preserve its keyboard slot
+  // while its visible labels stay unchanged, never upgrade it to a match.
+  const next = rows[index];
+  return next && !next.target && ['title', 'source', 'device', 'viewer'].every(key => previous[key] === next[key])
+    ? index : -1;
+}
+
+function featuredSessions(signal, playback, inspectSession) {
   const node = el('section', 'ov-features');
   node.hidden = true;
-  const title = el('h2', '', 'Featured sessions');
+  const title = el('h2', 'visually-hidden', 'Featured sessions');
   title.id = 'ov-feature-title';
   node.setAttribute('aria-labelledby', title.id);
-  const header = el('div', 'ov-between');
-  const details = link('playback', 'Playback details');
   const toggle = el('button', 'ov-art-toggle');
   toggle.type = 'button';
-  header.append(title, toggle, details);
   const cards = el('div', 'ov-feature-list');
-  node.append(header, cards);
+  node.append(title, toggle, cards);
 
   const timers = [];
   function stop() {
@@ -414,7 +465,7 @@ function featuredSessions(signal, playback) {
     clearTimeout(expiry);
     const now = Date.now();
     const current = rows.filter(row => row.artwork && row.artworkUntil > now);
-    if (!current.length && toggle === document.activeElement) details.focus({ preventScroll: true });
+    if (!current.length && toggle === document.activeElement) playback.focus({ preventScroll: true });
     toggle.hidden = !current.length;
     toggle.textContent = showArtwork ? 'Hide artwork' : 'Show artwork';
     keys = rows.map(row => showArtwork && current.includes(row) ? row.artwork : null);
@@ -433,11 +484,27 @@ function featuredSessions(signal, playback) {
 
   function card(row) {
     const item = el('div', 'ov-feature-info');
+    const top = el('div', 'ov-feature-top');
     const state = { playing: 'Now playing', paused: 'Paused' }[row.state] ?? 'Confirmed';
     const decision = { directplay: 'Direct Play', copy: 'Stream copy', transcode: 'Transcode' }[row.decision];
     const spec = [row.source === 'torrent' ? 'Torrent' : 'Usenet', decision,
       row.codec?.toUpperCase(), row.resolution?.toUpperCase()].filter(Boolean).join(' · ');
-    item.append(el('span', 'ov-feature-state', state), el('h3', '', row.title), el('span', 'ov-feature-spec', spec));
+    const status = el('span', 'ov-feature-state', state);
+    const symbol = svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
+    const path = row.state === 'paused' ? 'M6 4h4v16H6z M14 4h4v16h-4z' :
+      row.state === 'playing' ? 'M6 4v16l13-8z' : 'M3 5h18v13H3z';
+    symbol.append(svg('path', { d: path }));
+    status.prepend(symbol);
+    top.append(status);
+    if (row.failed) top.append(el('span', 'ov-failure', number(row.failed) +
+      (row.failed === 1 ? ' failed read' : ' failed reads')));
+    const until = row.slowUntil - Date.now();
+    if (until > 0) {
+      const slow = el('span', 'ov-slow', 'Recent slow read');
+      top.append(slow);
+      timers.push(setTimeout(() => slow.remove(), until));
+    }
+    item.append(top, el('h3', '', row.title), el('span', 'ov-feature-spec', spec));
     const meta = el('div', 'ov-feature-meta');
     if (row.viewer) meta.append(el('span', '', row.viewer));
     if (row.device) meta.append(el('span', '', row.device));
@@ -447,10 +514,9 @@ function featuredSessions(signal, playback) {
       rate.textContent = 'FUSE ' + flowRate(row.delivery);
       timers.push(setTimeout(() => { rate.textContent = 'FUSE —'; }, remaining));
     }
-    meta.append(rate);
-    item.append(meta);
+    if (meta.childElementCount) item.append(meta);
+    const time = el('div', 'ov-feature-time');
     if (row.position !== null) {
-      const time = el('div', 'ov-feature-time');
       if (row.duration !== null) {
         const progress = el('progress');
         progress.setAttribute('aria-label', 'Plex playback progress');
@@ -459,15 +525,31 @@ function featuredSessions(signal, playback) {
         time.append(progress);
       }
       time.append(el('span', '', mediaTime(row.position) + (row.duration === null ? '' : ' / ' + mediaTime(row.duration))));
-      item.append(time);
     }
+    if (row.position === null) {
+      if (row.firstByte !== null) time.append(el('span', '', 'First byte ' + number(row.firstByte) + ' ms'));
+      if (row.ahead !== null) time.append(el('span', '', size(row.ahead) + ' ahead'));
+    }
+    time.append(rate);
+    item.append(time);
+    const inspect = el('button', 'ov-inspect');
+    inspect.type = 'button';
+    const name = row.target ? 'Inspect ' + row.title : 'Choose a file in Playback';
+    inspect.setAttribute('aria-label', name);
+    inspect.title = name;
+    const arrow = svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
+    arrow.append(svg('path', { d: 'M5 19 19 5M6 5h13v13' }));
+    inspect.append(arrow);
+    inspect.onclick = () => inspectSession(row.target);
+    item.append(inspect);
     return item;
   }
 
   return { node, update(next = []) {
+    const focused = rows.findIndex((_, i) => cards.children[i].contains(document.activeElement));
+    const previous = rows[focused];
     rows = next;
     stop();
-    if (!rows.length && header.contains(document.activeElement)) playback.focus({ preventScroll: true });
     node.hidden = !rows.length;
     // Keep an unchanged image node in place across two-second updates.
     while (cards.children.length > rows.length) cards.lastChild.remove();
@@ -476,37 +558,78 @@ function featuredSessions(signal, playback) {
       if (item) item.lastChild.replaceWith(card(row));
       else {
         const article = el('article', 'ov-feature');
-        article.append(card(row));
+        article.append(landscape(), card(row));
         cards.append(article);
       }
     });
     sync();
+    if (focused >= 0) {
+      const index = featureFocus(previous, focused, rows);
+      const button = cards.children[index]?.querySelector('.ov-inspect');
+      (button ?? playback).focus({ preventScroll: true });
+    }
   } };
 }
 
-function render(container, { signal }) {
+function serviceStatus() {
+  const panelView = panel('Service health', link('service-health', 'Check now'));
+  panelView.node.classList.add('ov-health');
+  const services = [
+    ['Core', 'M6 6h12v12H6zM9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3M10 10h4v4h-4z'],
+    ['Bridge', 'M2 17h20M4 6v14M20 6v14M4 7q8 14 16 0M9 13v4M15 13v4'],
+    ['Dashboard', 'M3 4h18v16H3z M3 9h18M10 9v11'],
+  ];
+  const rows = services.map(([name, path]) => {
+    const row = el('div', 'ov-health-row');
+    const icon = svg('svg', { class: 'ov-icon', viewBox: '0 0 24 24', 'aria-hidden': 'true' });
+    icon.append(svg('path', { d: path }));
+    const heading = el('div');
+    const detail = el('small', 'muted');
+    const status = el('span', 'state');
+    heading.append(el('strong', '', name), detail);
+    row.append(icon, heading, status);
+    panelView.body.append(row);
+    const last = lastCheck(name);
+    detail.textContent = last ? 'Last check ' + last.time + ' · ' + last.duration : 'In this tab';
+    status.textContent = last?.status ?? 'Not checked';
+    return { status, detail };
+  });
+  panelView.body.append(el('p', 'muted', 'API checks only. Playback is measured separately.'));
+  const { status, detail } = rows[0];
+  return { node: panelView.node, update(data) {
+    status.dataset.state = data ? 'online' : 'off';
+    status.textContent = data ? 'Reachable' : 'Unknown';
+    detail.textContent = data ? 'Summary · ' + data.version : 'No current summary';
+  } };
+}
+
+function render(container, { signal, inspectSession }) {
   const warning = el('p', 'panel issue');
   warning.hidden = true;
   warning.setAttribute('role', 'status');
   const grid = el('div', 'ov-grid-panels');
-  const speed = panel('Download speed', el('span', 'ov-range muted', 'Swarm only · 5 min'));
+  const speed = panel('Traffic', el('span', 'ov-range muted', 'Swarm only · 5 min'));
+  speed.node.classList.add('ov-fallback');
   const traffic = trafficPanel(signal);
-  const overview = el('dl', 'panel ov-summary ov-legend');
+  const overview = el('dl', 'ov-summary ov-legend');
+  const health = serviceStatus();
   const open = el('div', 'ov-open');
   const total = el('dd');
   open.append(el('dt', '', 'Open sessions'), total);
-  overview.append(open, ...traffic.readings);
+  overview.append(open);
   traffic.node.hidden = true;
   let aggregate = false;
   const activity = panel('Torrents', link('live-network', 'Live network'));
   const playback = link('playback', 'Playback');
-  const featured = featuredSessions(signal, playback);
+  activity.node.classList.add('ov-resources');
+  const featured = featuredSessions(signal, playback, inspectSession);
   const files = panel('File sessions', playback);
+  files.node.querySelector('header').insertBefore(overview, playback);
   const footer = el('div', 'ov-between ov-footer muted');
   footer.append(el('span', '', 'Open files can include scans. Offsets measure file position in bytes.'),
     link('service-health', 'Service health'));
-  grid.append(speed.node, traffic.node, activity.node);
-  container.replaceChildren(warning, featured.node, overview, files.node, grid, footer);
+  grid.append(speed.node, traffic.node, health.node);
+  container.replaceChildren(warning, featured.node, grid, files.node, activity.node, footer);
 
   function display(data, error) {
     warning.hidden = !error;
@@ -517,6 +640,7 @@ function render(container, { signal }) {
     speed.node.hidden = aggregate;
     traffic.node.hidden = !aggregate;
     total.textContent = number(data?.total);
+    health.update(data);
     featured.update(data?.features);
     traffic.update(data?.traffic);
     if (!aggregate) download(speed.body, data);
@@ -640,19 +764,17 @@ function trafficPanel(signal) {
   const { node, body } = panel('Traffic', controls);
   node.classList.add('ov-traffic');
   const notice = el('p', 'ov-missing muted');
-  const legend = el('dl', 'ov-chart-key');
+  const legend = el('dl', 'ov-summary ov-chart-key');
   const metrics = series.map((name, i) => {
     const item = el('div', 'ov-series-' + i);
-    const reading = el('div', 'ov-series-' + i);
     const value = el('dd', 'ov-flow-rate');
     const amount = el('strong');
     const unit = el('span', 'muted');
     const stats = el('dd', 'ov-flow-stats muted');
     value.append(amount, unit);
-    reading.append(el('dt', '', name), value);
-    item.append(el('dt', '', name), stats);
+    item.append(el('dt', '', name), value, stats);
     legend.append(item);
-    return { reading, amount, unit, stats };
+    return { amount, unit, stats };
   });
   const chart = el('div', 'ov-plot');
   const area = el('div', 'ov-history');
@@ -670,7 +792,7 @@ function trafficPanel(signal) {
   const state = el('span');
   const detail = el('span', 'muted');
   footer.append(state, detail);
-  body.append(notice, legend, chart, footer);
+  body.append(legend, notice, chart, footer);
 
   let span = fiveMinutes, sample, view, expiry, selection;
   for (const [label, period] of [['5 min', fiveMinutes], ['1 h', oneHour]]) {
@@ -748,7 +870,8 @@ function trafficPanel(signal) {
     }
     for (const button of controls.children) button.setAttribute('aria-pressed', Number(button.value) === span);
     notice.hidden = fresh;
-    legend.hidden = chart.hidden = footer.hidden = !fresh;
+    chart.hidden = footer.hidden = !fresh;
+    for (const metric of metrics) metric.stats.hidden = !fresh;
     if (!fresh) {
       selection = view = undefined;
       plot.replaceChildren();
@@ -767,5 +890,5 @@ function trafficPanel(signal) {
     expiry = setTimeout(() => update({ state: 'stale' }), remaining);
   }
   signal.addEventListener('abort', () => clearTimeout(expiry), { once: true });
-  return { node, readings: metrics.map(metric => metric.reading), update };
+  return { node, update };
 }

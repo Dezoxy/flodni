@@ -1,6 +1,6 @@
 import {
   watchVisible, safeText, plexDetails, sessionActivity, sessionStalls, readWarning,
-  fileCoverage, coverageExplanation, scanCap, duration,
+  fileCoverage, coverageExplanation, scanCap, duration, fileKey as displayKey, continuesSession,
 } from './app.mjs';
 
 export const view = {
@@ -89,11 +89,11 @@ export function playback(core, elapsedMs = 0) {
   }
   const confirmed = rows.filter(row => row.confirmed).length;
   return {
-    state: total ? 'ready' : 'empty', rows, total, confirmed, unconfirmed: rows.length - confirmed,
+    state: total ? 'ready' : 'empty', rows, total, sampledAt: now - elapsedMs, confirmed, unconfirmed: rows.length - confirmed,
     playing: rows.filter(row => row.plex?.state === 'playing').length,
     paused: rows.filter(row => row.plex?.state === 'paused').length,
     ...attention(rows),
-    partial: total > rows.length, age, fresh,
+    partial: total > rows.length, age, fresh, uptime: count(core.uptime_seconds),
     expiresInMs: fresh ? (46 - sampleAge) * 1000 - elapsedMs : 0,
   };
 }
@@ -107,7 +107,17 @@ export function visibleRows(data, filter, unconfirmedOpen = false) {
 }
 
 const playerLabel = row => row.plex?.player_label ?? row.player_label;
-const displayKey = row => JSON.stringify([row.title, row.source, playerLabel(row), row.size_bytes]);
+
+// Never infer continuity from list order, changing speeds or playback offsets.
+// A missing, incomplete, restarted or ambiguous sample ends automatic focus.
+export function matchSession(target, data) {
+  if (!target || data.partial || data.state !== 'ready') return null;
+  const matches = data.rows.filter(row => displayKey(row) === target.key);
+  const [row] = matches;
+  if (matches.length !== 1 || !row.confirmed) return null;
+  return continuesSession(target, { key: displayKey(row), viewer: row.plex?.viewer_label,
+    age: row.session_age_seconds, uptime: data.uptime }) ? row : null;
+}
 
 // Keep only the current sample. Indistinguishable rows share one disclosure
 // and a change in group size resets it. Neither position nor rates identify a file.
@@ -289,6 +299,30 @@ function recentStalls(events, sampledAt) {
   return box;
 }
 
+function history(row) {
+  const box = el('section', 'pb-history');
+  const header = el('div', 'pb-line');
+  header.append(el('h4', '', 'Session timeline'), el('span', 'muted', 'Open ' + duration(row.session_age_seconds)));
+  const start = el('div', 'pb-start');
+  start.append(el('strong', '', 'First byte'), el('span', '', time(row.first_byte_ms)));
+  box.append(header, start);
+  if (row.recent_stalls) box.append(recentStalls(row.recent_stalls, row.sampledAt));
+  const summary = el('div', 'pb-history-summary');
+  if (row.failed_reads !== null) {
+    summary.append(el('span', row.failed_reads ? 'pb-alert' : '',
+      number(row.failed_reads) + (row.failed_reads === 1 ? ' failed read' : ' failed reads') + ' since open'));
+  }
+  if (row.stalls_after_seek !== null) {
+    summary.append(el('span', '', number(row.stalls_after_seek) +
+      (row.stalls_after_seek === 1 ? ' stall after a seek' : ' stalls after seeks')));
+  }
+  if (row.activityUntil > Date.now() && row.coverageSeconds !== null) {
+    summary.append(el('span', 'pb-current-coverage', 'Estimated coverage ' + row.coverageText));
+  }
+  if (summary.childElementCount) box.append(summary);
+  return box;
+}
+
 function ruler(row) {
   const box = el('div', 'pb-offsets');
   const scale = svg('svg', { class: 'pb-scale', 'aria-hidden': 'true', height: 32, width: '100%' });
@@ -338,12 +372,12 @@ function ruler(row) {
 
 function diagnostics(row) {
   const card = el('div', 'pb-diagnostics');
-  const file = el('p', 'muted', formatBytes(row.size_bytes) + ' · Open ' + duration(row.session_age_seconds));
+  const file = el('p', 'muted', formatBytes(row.size_bytes));
   if (row.plex) {
     const codecs = [row.plex.video_codec, row.plex.audio_codec].filter(value => value !== 'unknown');
     if (codecs.length) file.append(' · ', el('span', 'pb-codecs', codecs.join(' · ').toUpperCase()));
   }
-  card.append(file);
+  card.append(history(row), file);
   const stats = el('dl', 'pb-stats');
   stats.append(
     metric('First byte', time(row.first_byte_ms)), metric('Served', formatBytes(row.bytes_served)),
@@ -355,7 +389,6 @@ function diagnostics(row) {
   if (row.source === 'torrent') card.append(el('p', 'pb-coverage-note muted', coverageExplanation));
   if (row.activityUntil > Date.now()) card.append(delivery(row));
   card.append(stats);
-  if (row.recent_stalls) card.append(recentStalls(row.recent_stalls, row.sampledAt));
   if (row.source === 'torrent') {
     const swarm = el('p', 'pb-swarm', 'Torrent download ' + rate(row.rate_bps) +
       ' · Peers ' + number(row.peers) + ' · Seeders ' + number(row.seeders));
@@ -430,6 +463,7 @@ function session(row, group, timers, toggleGroup) {
     timers.push(setTimeout(() => {
       speed.textContent = coverage.textContent = '—';
       cell.querySelector('.pb-delivery')?.remove();
+      cell.querySelector('.pb-current-coverage')?.remove();
     }, remaining));
   }
   function update() {
@@ -442,13 +476,22 @@ function session(row, group, timers, toggleGroup) {
   return body;
 }
 
-function render(container, { signal }) {
+function render(container, { signal, target, rememberSession }) {
+  const matchNote = el('p', 'panel pb-match-note', 'The selected file could not be matched uniquely. Choose a file below.');
+  matchNote.setAttribute('role', 'status');
+  matchNote.hidden = true;
+  let opening = target !== undefined;
+  function releaseSelection() {
+    target = undefined;
+    rememberSession?.(undefined);
+  }
   const overview = el('section', 'panel pb-summary');
   const header = el('header', 'panel-head');
   const status = el('span', 'muted');
   header.append(el('h2', '', 'Session activity'), status);
   const counts = el('dl', 'metrics');
   const note = el('p', 'pb-note');
+  note.tabIndex = -1;
   overview.append(header, counts, note);
 
   const list = el('section', 'panel pb-list');
@@ -492,7 +535,7 @@ function render(container, { signal }) {
     el('p', '', 'Avg. delivery measures successful file reads over up to 30 seconds. Delivery in Details shows the latest interval. Estimated coverage divides available bytes ahead by the recent average, even between bursts of torrent reads.'),
     el('p', '', 'RAM, disk and fetch are cumulative delivery paths. Fetch can include engine cache hits. Recent stalls are slow reads at refresh, including those after a seek.'),
     el('p', '', 'These offsets do not measure viewing time. Rereads can push served bytes past the file size. After seek counts a subset of stalls. Swarm figures cover the entire torrent and may repeat across open files. A dash means unavailable.'));
-  container.replaceChildren(overview, list, key);
+  container.replaceChildren(matchNote, overview, list, key);
 
   const timers = [];
   function clearDeliveryTimers() {
@@ -521,10 +564,14 @@ function render(container, { signal }) {
     for (const control of group.controls) control.update();
   }
   function toggleGroup(group) {
+    if (target && disclosures.get(target.key) === group) releaseSelection();
+    matchNote.hidden = true;
     setExpanded(group, !group.expanded);
     updateAll();
   }
   all.onclick = () => {
+    releaseSelection();
+    matchNote.hidden = true;
     const expand = !allExpanded;
     if (hasGroup() && !unconfirmedOpen) {
       unconfirmedOpen = true;
@@ -535,7 +582,7 @@ function render(container, { signal }) {
     }
     updateAll();
   };
-  function showRows() {
+  function showRows(selected) {
     for (const button of filters.children) {
       button.setAttribute('aria-pressed', button.value === filter);
     }
@@ -544,6 +591,7 @@ function render(container, { signal }) {
     const previous = disclosures;
     disclosures = detailGroups(data.rows, previous);
     for (const group of disclosures.values()) group.controls = [];
+    if (selected) disclosures.get(displayKey(selected)).expanded = true;
     const bodies = rows.map(row => session(row, disclosures.get(displayKey(row)), timers, toggleGroup));
     if (hasGroup()) {
       groupToggle.setAttribute('aria-expanded', unconfirmedOpen);
@@ -562,13 +610,23 @@ function render(container, { signal }) {
       const index = old.controls.findIndex(control => control.toggle === document.activeElement);
       if (index >= 0) focus = group.controls[index].toggle;
     }
-    if (!focus && filter === 'attention' && table.contains(document.activeElement)) {
-      focus = filters.querySelector('button[value=attention]');
+    // If the focused row disappeared or lost its match, stay in the
+    // session controls without following a different file.
+    if (!focus && table.contains(document.activeElement)) {
+      focus = filters.querySelector('button[aria-pressed=true]');
     }
     table.replaceChildren(head, ...bodies);
     table.hidden = !bodies.length;
     empty.hidden = !!bodies.length;
     updateAll();
+    if (selected) {
+      focus = disclosures.get(displayKey(selected)).controls[0].toggle;
+      const body = focus.closest('tbody');
+      const bottom = body.querySelector('.pb-history').getBoundingClientRect().bottom;
+      if (bottom > window.innerHeight || document.getElementById('shortcuts').offsetHeight) {
+        body.scrollIntoView({ block: 'start' });
+      }
+    }
     focus?.focus({ preventScroll: true });
   }
   for (const label of ['All', 'Confirmed', 'Unconfirmed', 'Attention']) {
@@ -577,6 +635,7 @@ function render(container, { signal }) {
     button.value = label.toLowerCase();
     button.onclick = () => {
       filter = button.value;
+      matchNote.hidden = true;
       showRows();
     };
     filters.append(button);
@@ -584,12 +643,27 @@ function render(container, { signal }) {
 
   return watchPlayback(signal, next => {
     data = next;
+    let selected;
+    if (data.state !== 'loading' && (opening || target)) {
+      const match = matchSession(target, data);
+      if (match) {
+        target = { ...target, age: match.session_age_seconds, uptime: data.uptime, sampledAt: data.sampledAt };
+        rememberSession?.(target);
+        if (opening) selected = match;
+      } else {
+        if (target) disclosures.delete(target.key);
+        matchNote.hidden = data.state !== 'ready';
+        releaseSelection();
+      }
+      opening = false;
+    } else if (!opening && data.state === 'loading') releaseSelection();
     counts.hidden = data.total === null;
     counts.replaceChildren(metric('Open sessions', number(data.total)),
       metric('Playing', number(data.playing)), metric('Paused', number(data.paused)),
       metric('Attention', number(data.attention), data.attention ? 'pb-alert' : ''));
     groups.replaceChildren(el('span', 'pb-group', 'Confirmed · ' + number(data.confirmed)),
       el('span', 'pb-group', 'Unconfirmed · ' + number(data.unconfirmed)));
+    const tableFocused = table.contains(document.activeElement);
     list.hidden = data.state !== 'ready';
     note.textContent = messages[data.state] || (data.partial ?
       'Core returned ' + data.rows.length + ' of ' + data.total + ' open sessions. The selection can change on refresh.' :
@@ -600,7 +674,8 @@ function render(container, { signal }) {
       clearDeliveryTimers();
       disclosures.clear();
       table.replaceChildren();
-    } else showRows();
+      if (tableFocused) note.focus({ preventScroll: true });
+    } else showRows(selected);
     return messages[data.state] || 'Playback refreshed. ' + data.total + ' open sessions. ' +
       data.confirmed + ' confirmed in this sample.';
   });

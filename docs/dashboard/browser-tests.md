@@ -30,11 +30,16 @@ the suite scrolls down at 390 × 700 and checks that the position stays
 the same after the refreshed content appears.
 
 - `/` opens Overview with the **Screening Room** heading. A five-session
-  sample shows two text-only featured sessions and keeps all five file
-  rows. The suite checks playing and paused states, Plex progress,
+  sample shows two featured sessions without Plex artwork and keeps all
+  five file rows. The suite checks playing and paused states, Plex progress,
   per-file delivery expiry, hidden sessions and keyboard focus across
   polls. It checks wide labels and visible rates at 1440, 768, 390 and
-  320 pixels. The summary precedes the full list and charts follow it.
+  320 pixels. Traffic and service status precede the full list. Resource
+  usage follows it. A keyboard selection opens the correct timeline
+  after the rows reorder. Duplicate rows clear that selection. Checking
+  service health explicitly supplies the previous results on return.
+  A swarm-only sample shows one torrent measurement and two unavailable
+  readings. Optional artwork replaces the built-in illustration.
   Inspecting an older chart interval leaves the current rates unchanged.
 - A separate Overview sample uses a synthetic JPEG. The suite checks
   that two rows sharing a handle reuse one request and one object URL.

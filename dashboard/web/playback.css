@@ -323,3 +323,30 @@
   .pb-stats { padding-top: 9px; }
   .pb-key summary { padding-block: 10px; }
 }
+
+.pb-session { scroll-margin-top: 12px; }
+.pb-match-note { padding: 14px var(--gutter); color: var(--focus); }
+.pb-history {
+  display: grid;
+  padding: 16px;
+  gap: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--canvas);
+  margin-bottom: 12px;
+}
+.pb-history h4 { margin: 0; font-size: 1.05rem; font-weight: 600; }
+.pb-history .pb-line { justify-content: space-between; }
+.pb-history .pb-stalls { margin: 0; }
+.pb-history .pb-events { gap: 9px 16px; }
+.pb-start, .pb-history-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: .9rem;
+}
+.pb-start::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--focus); }
+.pb-history-summary { border-top: 1px solid var(--line); padding-top: 10px; color: var(--muted); }
+.pb-history-summary .pb-alert { color: var(--bad); }
+.pb-current-coverage { color: var(--ink); }
