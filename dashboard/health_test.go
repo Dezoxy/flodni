@@ -263,3 +263,30 @@ func TestHealthPayloadLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestHealthLibraryShortResponse(t *testing.T) {
+	resetSources(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("type") == "movies" {
+			// Valid JSON, but the upstream closes before sending the advertised body.
+			w.Header().Set("Content-Length", "100")
+			_, _ = io.WriteString(w, "[]")
+			return
+		}
+		// The HTTP body is complete. Only the JSON decoder sees an unexpected EOF.
+		_, _ = io.WriteString(w, `[{"size":`)
+	}))
+	defer server.Close()
+	configure(t, "CORE", server.URL, "fl_"+strings.Repeat("x", 43))
+	h := configured(t)
+	for name, want := range map[string]string{"movies": "transport", "tv": "invalid"} {
+		if got := viewer(t.Context(), h, "/api/"+name); got.Code != 502 || got.Body.String() != "Source unavailable\n" {
+			t.Fatal("unexpected failed list response")
+		}
+		row := healthRows(t, h)[name]
+		if row.Last != nil || row.Samples != 1 || len(row.History) != 1 || row.History[0][want] != 1 {
+			t.Errorf("%s history = %v, want one %s failure", name, row.History, want)
+		}
+	}
+}

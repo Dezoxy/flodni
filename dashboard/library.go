@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"path"
 	"regexp"
@@ -117,22 +116,36 @@ func projectLibrary(ctx context.Context, body io.Reader, kind string, secrets []
 	return data, result == routeOK
 }
 
-// Preserve cancellation and transport errors at the streaming decoder boundary.
-func libraryFailure(ctx context.Context, err error) routeResult {
+// A short HTTP body and malformed JSON can both return io.ErrUnexpectedEOF.
+// Capture the underlying read outcome before the decoder can obscure it.
+type libraryBody struct {
+	io.Reader
+	failure routeResult
+}
+
+func (b *libraryBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err != nil && err != io.EOF && b.failure == routeOK {
+		b.failure = requestFailure(err)
+	}
+	return n, err
+}
+
+func (b *libraryBody) decodeFailure(ctx context.Context) routeResult {
 	if ctx.Err() != nil {
 		return requestFailure(ctx.Err())
 	}
-	var syntax *json.SyntaxError
-	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &syntax) {
-		return routeInvalid
+	if b.failure != routeOK {
+		return b.failure
 	}
-	return requestFailure(err)
+	return routeInvalid
 }
 
 func loadLibrary(ctx context.Context, body io.Reader, kind string, secrets []string) ([]byte, routeResult) {
-	dec := json.NewDecoder(body)
+	stream := &libraryBody{Reader: body}
+	dec := json.NewDecoder(stream)
 	if start, err := dec.Token(); err != nil || start != json.Delim('[') {
-		return nil, libraryFailure(ctx, err)
+		return nil, stream.decodeFailure(ctx)
 	}
 	items := []libraryItem{}
 	truncated := false
@@ -142,17 +155,17 @@ func loadLibrary(ctx context.Context, body io.Reader, kind string, secrets []str
 			return nil, requestFailure(ctx.Err())
 		}
 		if err := dec.Decode(&raw); err != nil {
-			return nil, libraryFailure(ctx, err)
+			return nil, stream.decodeFailure(ctx)
 		}
 		if len(raw) > maxLibraryRow {
 			return nil, routeLarge
 		}
 		if !utf8.Valid(raw) {
-			return nil, routeInvalid
+			return nil, stream.decodeFailure(ctx)
 		}
 		row, ok := libraryRow(object(raw), kind, secrets)
 		if !ok {
-			return nil, routeInvalid
+			return nil, stream.decodeFailure(ctx)
 		}
 		if len(items) == maxLibraryItems {
 			truncated = true
@@ -161,10 +174,10 @@ func loadLibrary(ctx context.Context, body io.Reader, kind string, secrets []str
 		items = append(items, row)
 	}
 	if end, err := dec.Token(); err != nil || end != json.Delim(']') {
-		return nil, libraryFailure(ctx, err)
+		return nil, stream.decodeFailure(ctx)
 	}
 	if _, err := dec.Token(); err != io.EOF || ctx.Err() != nil {
-		return nil, libraryFailure(ctx, err)
+		return nil, stream.decodeFailure(ctx)
 	}
 	data, err := json.Marshal(output{"items": items, "truncated": truncated})
 	if err != nil {
