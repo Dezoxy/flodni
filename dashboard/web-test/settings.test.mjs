@@ -258,7 +258,7 @@ test('preview discloses no free text or unrecognized select values and explains 
   const marker = 'fixture-marker';
   const original = { ...config, log_level: marker, plex_token_source: 'env' };
   const draft = preview('config', original, { plex_token: marker, plex_url: 'https://example.org',
-    physical_source_path: marker, gostorm_url: marker, log_level: 'DEBUG' });
+    physical_source_path: marker, gostorm_url: 'http://localhost/' + marker, log_level: 'DEBUG' });
   assert.equal(draft.rows.length, 5);
   assert.ok(!/fixture-marker|example\./.test(JSON.stringify(draft)));
   assert.match(draft.notes.join(' '), /environment token/);
@@ -301,4 +301,45 @@ test('Plex address and credential changes can reach an active poll before a libr
   }
   assert.deepEqual(preview('config', config, { plex_library_id: '2' }).notes, []);
   assert.deepEqual(preview('config', config, { plex_url: '', plex_token: '' }).notes, []);
+});
+
+test('GoStorm edits keep the loopback boundary, never expose addresses and distinguish startup', () => {
+  const running = { ...config, gostorm_url: 'http://127.0.0.1:8090' };
+  const blank = preview('config', running, { gostorm_url: '' });
+  assert.deepEqual(blank.rows, []);
+  assert.deepEqual(blank.notes, []);
+  assert.match(matches('gostorm_url')[0].hint, /blank.*running/i);
+  for (const address of ['http://localhost:8091', 'https://127.255.0.1:8080', 'http://[::1]',
+    'http://[0:0:0:0:0:0:0:1]', 'http://[::ffff:127.0.0.2]/fixture-marker']) {
+    const draft = preview('config', running, { gostorm_url: address });
+    assert.equal(draft.rows[0].impact, 'Next health check');
+    assert.match(draft.notes[0], /health check.*fail.*before.*restart/i);
+    assert.match(draft.notes[0], /library.*restart/i);
+    assert.ok(!/https?:|fixture-marker|localhost|127\./.test(JSON.stringify(draft)));
+  }
+  for (const address of ['invalid', ' ', 'http://example.org', 'http://localhost.example.org',
+    'http://127.1', 'http://128.0.0.1', 'http://[::2]', 'http://[::ffff:128.0.0.1]']) {
+    assert.throws(() => preview('config', running, { gostorm_url: address }), /loopback/);
+  }
+});
+
+test('mixed activation keeps both immediate risks and the fixed startup concurrency visible', () => {
+  const draft = preview('config', config, { gostorm_url: 'http://localhost:8090',
+    master_concurrency_limit: '31', plex_url: config.plex.url + '/alternate' });
+  assert.deepEqual(draft.rows.map(row => row.impact), ['Cache priority and restart', 'Next health check', 'Next active poll']);
+  const notes = draft.notes.join(' ');
+  assert.match(notes, /aggressive cache.*priority/i);
+  assert.match(notes, /FUSE.*restart/);
+  assert.match(notes, /health check.*fail/i);
+  assert.match(notes, /next active poll/);
+});
+
+test('GoStorm path escapes require two hexadecimal digits and preserve encoded bytes', () => {
+  for (const path of ['/%zz', '/end%', '/end%a', '/%20%2x', '/bad%/next']) {
+    assert.throws(() => preview('config', config, { gostorm_url: 'http://localhost' + path }), /loopback/);
+  }
+  for (const path of ['/two%20words', '/%2f%25%AF', '/%E2%82%AC']) {
+    const address = 'http://localhost' + path;
+    assert.equal(submission('config', config, { ...baseline('config', config), gostorm_url: address }).gostorm_url, address);
+  }
 });

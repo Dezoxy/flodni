@@ -1476,6 +1476,18 @@ async function settings(page, lab) {
   assert.equal(await page.locator('#search-results button').count(), 1);
   await search.press('Enter');
   await page.waitForSelector('[name=peersListenPort]:focus');
+  const destination = field('gostorm_url');
+  await destination.fill('https://example.org');
+  assert.match(await coreDraft.innerText(), /Check the form/);
+  await config.click();
+  assert.equal(await destination.getAttribute('aria-invalid'), 'true');
+  assert.equal(admin.calls.length, beforeEdits);
+  await destination.fill('http://127.0.0.1:8091/fixture-marker');
+  await field('master_concurrency_limit').fill('31');
+  assert.match(await coreDraft.innerText(), /health check.*fail.*before.*restart/i);
+  assert.match(await coreDraft.innerText(), /aggressive cache.*priority/i);
+  assert.equal(await coreDraft.locator('.settings-notes .settings-warning').count(), 2);
+  assert.ok(!/fixture-marker|example\.|127\./.test(await coreDraft.innerHTML()));
   for (const theme of ['Light', 'Dark']) {
     await page.setViewportSize({ width: 1440, height: 844 });
     await page.getByText(theme, { exact: true }).click();
@@ -1490,6 +1502,8 @@ async function settings(page, lab) {
   }
   await page.locator('#flodni-review').tap();
   assert.ok(await coreDraft.evaluate(node => node === document.activeElement));
+  await destination.fill('');
+  await field('master_concurrency_limit').fill(String(admin.config.master_concurrency_limit));
   await field('plex_url').fill(admin.config.plex.url);
   await field('plex_token').fill('');
   assert.equal(await plexWarning.textContent(), '');

@@ -101,6 +101,17 @@ settings can override the saved URL or token. Re-entering a token does
 not replace an environment token. The library client keeps the address,
 token and section IDs from startup until Core restarts.
 
+**GoStorm URL** must use a loopback host in scoped mode. Leave it blank
+to keep the running value. For edits, use HTTP or HTTPS with `localhost`,
+a full IPv4 address in `127.0.0.0/8` or IPv6 loopback. Core uses the
+effective address on its next health check. An unreachable destination
+can make that check fail before any restart. The library client keeps its
+startup address until Core restarts.
+
+**Master Concurrency** can affect aggressive cache priority the next time
+Core enables it. The number of data request slots and the FUSE background
+request limit change only after a Core restart.
+
 ### Warmup and restart impact
 
 The engine preview uses Core's reported `warmup_dir` to explain precedence.
