@@ -303,3 +303,31 @@ test('provider evidence separates active transfers, quiet intervals and unavaila
   assert.equal(providerSignal({ ...idle, traffic: undefined }, 99), 'Rates unavailable');
   assert.equal(providerSignal(idle, 100), 'Rates unavailable');
 });
+
+test('BODY observations are optional, visibility gated and checked as a single bounded window', () => {
+  const full = { samples: 64, verified: 0, missing: 60, timeout: 1, canceled: 1, invalid: 1, unconfirmed: 1,
+    latest: 'missing', age_seconds: 0, verified_age_seconds: 400 };
+  const idle = { samples: 0, verified: 0, missing: 0, timeout: 0, canceled: 0, invalid: 0, unconfirmed: 0,
+    latest: 'none', age_seconds: null, verified_age_seconds: null };
+  const first = { ...idle, samples: 1, latest: 'verified', verified: 1, age_seconds: 0, verified_age_seconds: 0 };
+  const read = (body, extra = {}) => usenetSnapshot({ usenet, uptime_seconds: 500, sessions_visible: true, usenet_body: body, ...extra });
+  for (const body of [idle, first, full, { ...full, verified_age_seconds: null }]) {
+    assert.deepEqual(read(body).body, body);
+  }
+  for (const body of [null, {}, { ...full, latest: 'constructor' }, { ...full, latest: 'verified' },
+    { ...full, latest: ['missing'] }, { ...full, latest: 'private' }, { ...full, timeout: -1 },
+    { ...full, missing: 61, samples: 65 }, { ...full, timeout: 0.1 }, { ...full, age_seconds: 401 },
+    { ...full, age_seconds: null }, { ...full, canceled: '0' }, { ...full, unconfirmed: 0 },
+    { ...first, verified_age_seconds: null }, { ...first, verified_age_seconds: 1 },
+    { ...idle, age_seconds: 0 }, { ...idle, verified_age_seconds: 1 }, { ...first, extra: 'private' }]) {
+    assert.deepEqual(read(body), usenet);
+  }
+  for (const body of [full, { ...full, age_seconds: 400, verified_age_seconds: null }]) {
+    for (const uptime_seconds of [400, 401]) assert.deepEqual(read(body, { uptime_seconds }).body, body);
+    for (const uptime_seconds of [399, undefined, '400']) assert.deepEqual(read(body, { uptime_seconds }), usenet);
+  }
+  assert.deepEqual(read(first, { uptime_seconds: 0 }).body, first);
+  assert.deepEqual(read(first, { sessions_visible: false }), usenet);
+  assert.deepEqual(read(first, { sessions_visible: undefined }), usenet);
+  assert.equal(read(first, { usenet: { ...usenet, ready: false } }).body, undefined);
+});

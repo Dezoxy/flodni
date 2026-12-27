@@ -104,6 +104,8 @@ the same after the refreshed content appears.
   rejection totals for today and seven UTC days. It checks slot use,
   probe timings and provider errors at desktop and mobile widths, plus
   the absence of means before any completed probe without daily history.
+  Core refreshes exercise missing, empty, recent, old and malformed BODY
+  transfer windows. Keyboard focus stays on the expanded explanation.
 - `#trends` opens the breakdown and compares one, seven and thirty UTC days.
   It selects a source and a row counter and checks that missing
   observations show a dash.

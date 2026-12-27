@@ -6,12 +6,14 @@ import (
 	"time"
 
 	"flodni/internal/apiauth"
+	"flodni/internal/usenet"
 	"flodni/internal/warmer"
 	"flodni/internal/warmup"
 )
 
 type dashboardSummary struct {
 	dashboardTrafficSummary
+	UsenetBody      *usenet.BodySummary       `json:"usenet_body,omitempty"`
 	EngineHealth    *dashboardEngineHealth    `json:"engine_health,omitempty"`
 	Integrity       map[string]int64          `json:"integrity,omitempty"`
 	WarmupOutcomes  map[string]int64          `json:"warmup_outcomes,omitempty"`
@@ -103,6 +105,11 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 	plex := dashboardPlexRows(visible)
 	plex.applyTorrents(total, views, rows)
 	usenetTotal, rows := dashboardUsenetPlayback(visible, rows, plex)
+	local := summarizeUsenet()
+	var body *usenet.BodySummary
+	if visible && local != nil && local.Enabled && local.Ready {
+		body = app.usenet.library.BodyEvidence()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(dashboardSummary{
 		dashboardTrafficSummary: processTraffic.snapshot(time.Now()),
@@ -112,7 +119,8 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 		Integrity:      integrity,
 		WarmupOutcomes: outcomes,
 		Cache:          summarizeCache(warmup.Started(), work),
-		Usenet:         summarizeUsenet(),
+		Usenet:         local,
+		UsenetBody:     body,
 		Version:        AppVersion,
 		UptimeSeconds:  int64(time.Since(startTime) / time.Second),
 		Swarm:          swarm,

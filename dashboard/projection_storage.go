@@ -74,3 +74,50 @@ func projectIntegrity(in fields, out output) {
 		out["warmup_outcomes"] = warm
 	}
 }
+
+// projectUsenetBody accepts only a coherent window. The last verified
+// completion can precede every retained outcome once the window is full.
+func projectUsenetBody(in fields, out output) {
+	local, ok := out["usenet"].(output)
+	if !ok || local["enabled"] != true || local["ready"] != true {
+		return
+	}
+	raw := object(in["usenet_body"])
+	body := output{}
+	const outcomes = "verified missing timeout canceled invalid unconfirmed"
+	if len(raw) != 10 || !raw.counts(body, "samples "+outcomes, false) ||
+		!raw.counts(body, "age_seconds verified_age_seconds", true) {
+		return
+	}
+	samples := body["samples"].(int64)
+	var total int64
+	for _, name := range strings.Fields(outcomes) {
+		total += body[name].(int64)
+	}
+	if samples > 64 || samples != total {
+		return
+	}
+	latest, _ := read[string](raw["latest"])
+	age, dated := body["age_seconds"].(int64)
+	verifiedAge, seen := body["verified_age_seconds"].(int64)
+	uptime, ok := out["uptime_seconds"].(int64)
+	if !ok || age > uptime || verifiedAge > uptime {
+		return
+	}
+	if samples == 0 {
+		if latest != "none" || dated || seen {
+			return
+		}
+	} else {
+		if !oneOf(latest, strings.Fields(outcomes)...) || body[latest] == int64(0) || !dated {
+			return
+		}
+		verified := body["verified"].(int64)
+		if (verified > 0 && !seen) || (seen && verified == 0 && samples < 64) ||
+			(seen && verifiedAge < age) || (latest == "verified" && verifiedAge != age) {
+			return
+		}
+	}
+	body["latest"] = latest
+	out["usenet_body"] = body
+}

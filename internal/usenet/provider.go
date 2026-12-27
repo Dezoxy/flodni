@@ -43,6 +43,7 @@ type Provider struct {
 	lifetime    context.Context
 	stop        context.CancelFunc
 	background  sync.WaitGroup
+	bodies      bodyHistory
 
 	connections int
 	mu          sync.Mutex
@@ -330,6 +331,7 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	traffic.stats.ActiveTransfers--
 	traffic.Unlock()
 	if cause := ctx.Err(); cause != nil {
+		p.bodies.note(bodyFailure(cause))
 		if lane == nntppool.LanePriority && errors.Is(cause, context.DeadlineExceeded) {
 			return Article{}, providerFailure{cause, ErrProviderTimeout}
 		}
@@ -338,9 +340,11 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	// Only a definitive miss makes the NZB unusable. Timeouts and
 	// unconfirmed misses must not cause a release to be blocklisted.
 	if confirmedMissingArticle(err) {
+		p.bodies.note(bodyMissing)
 		return Article{}, reject(reasonArticleMissing, ErrUnsupported)
 	}
 	if err != nil {
+		p.bodies.note(bodyFailure(err))
 		// A provider error can contain the message ID or the full server reply.
 		safe := reject(reasonArticleUnconfirmed, errors.New("NNTP article fetch failed"))
 		if lane == nntppool.LaneNormal {
@@ -352,6 +356,7 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 		return Article{}, safe
 	}
 	if body.Encoding != nntppool.EncodingYEnc || !body.CRCValid || len(data) == 0 || len(data) != body.BytesDecoded {
+		p.bodies.note(bodyInvalid)
 		return Article{}, invalidArticle(lane, "invalid or unverified yEnc article")
 	}
 	m := body.YEnc
@@ -363,6 +368,7 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	if m.Part < 1 || m.Total < 0 || (m.Total != 0 && m.Part > m.Total) ||
 		m.PartSize != int64(len(data)) || m.PartBegin < 0 || m.FileSize < m.PartSize ||
 		m.PartBegin > m.FileSize-m.PartSize || (m.Part == 1) != (m.PartBegin == 0) {
+		p.bodies.note(bodyInvalid)
 		return Article{}, invalidArticle(lane, "inconsistent yEnc span")
 	}
 	traffic.Lock()
@@ -373,6 +379,7 @@ func (p *Provider) transfer(ctx context.Context, id string, lane nntppool.Lane, 
 	p.mu.Lock()
 	p.remember(id, article, tenViewerCacheBytes)
 	p.mu.Unlock()
+	p.bodies.note(bodyVerified)
 	return article, nil
 }
 

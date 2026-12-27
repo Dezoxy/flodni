@@ -516,6 +516,35 @@ async function reliability(page, lab) {
 }
 
 async function usenet(page, lab) {
+  const transfers = page.locator('.un-body');
+  assert.match(await transfers.innerText(), /Transfer history unavailable/);
+  lab.bodyEvidence = 'idle';
+  await poll(page, lab);
+  await transfers.getByText('No completed transfers').waitFor();
+  assert.equal(await transfers.locator('progress').count(), 0);
+  lab.bodyEvidence = 'recent';
+  await poll(page, lab);
+  await transfers.getByText('Missing article', { exact: true }).waitFor();
+  await metric(page, 'Verified', '58', transfers);
+  await metric(page, 'Missing', '2', transfers);
+  await metric(page, 'Invalid', '0', transfers);
+  assert.match(await transfers.innerText(), /19 s ago/);
+  assert.match(await transfers.innerText(), /0 s ago/);
+  await disclose(page, '.un-body-help');
+  lab.bodyEvidence = 'old';
+  await poll(page, lab);
+  await transfers.getByText('Past activity', { exact: true }).waitFor();
+  await page.waitForSelector('.un-body-help[open] summary:focus');
+  assert.match(await transfers.innerText(), /5 min ago/);
+  await page.setViewportSize({ width: 320, height: 844 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'transfer overflow');
+  await page.setViewportSize({ width: 1440, height: 940 });
+  lab.bodyEvidence = 'malformed';
+  await poll(page, lab);
+  await transfers.getByText('Transfer history unavailable').waitFor();
+  assert.equal(await transfers.locator('progress').count(), 0);
+  assert.ok(lab.safe(await page.content()));
+  lab.bodyEvidence = null;
   assert.equal(await page.locator('.un-admission').count(), 0, 'older Bridge omits probe activity');
   assert.equal(await page.locator('.un-measures [value=rejected] strong').innerText(), '5');
   const ignored = page.getByRole('button', { name: /With ignored events/ });

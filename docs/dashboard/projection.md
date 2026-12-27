@@ -106,6 +106,14 @@ data. A missing block cannot establish that a component is disabled.
   catalog, window cache and warmup. A ready library can also be degraded.
   Catalog usage requires `usage_known`. Window usage requires a ready
   cache. Unknown byte counts remain null and measured zeros stay zero.
+- [`usenet_body`](core.md#usenet-article-transfers) requires
+  `sessions_visible: true` and an enabled, ready `usenet` block. The six
+  counts must sum to `samples` and fit the 64-transfer window. A nonempty
+  window requires a counted latest outcome and age. A verified transfer
+  requires a verified age at least as old as the latest outcome. With no
+  verified transfer in the window, only a full window can retain a prior
+  verified age. Neither age can exceed Core’s uptime in the same snapshot.
+  Invalid or extra fields omit this group alone.
 
 ## Bridge
 
