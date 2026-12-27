@@ -261,3 +261,45 @@ test('Bridge probe activity is independent of the daily store, with bounded coun
   assert.deepEqual(await read({ usenet_activity: undefined }), historySnapshot({ history }));
   assert.deepEqual(await read({ version: 'unsupported' }), historySnapshot({ history }));
 });
+
+test('retained admission is independent of daily rows, process counters and recent samples', async () => {
+  const counts = { new_jobs: 0, retries: 1, refused_retries: 1, deduplicated_posts: 2,
+    refusals: 1, admission_unavailable: 0, invalid_upload: 0, upload_busy: 0, slots_busy: 1,
+    admission_rejected: 0, article_missing: 0, core_busy: 0, core_timeout: 0, core_failure: 0,
+    core_malformed: 0, core_storage: 0, provider_timeout: 2, provider_other: 0, staging_failure: 1,
+    bridge_storage: 1, journal_failure: 0, worker_failure: 0, transport_failure: 0 };
+  const full = { today, days: 30, status: 'ok', counts, samples: 256, window: 256,
+    wait_p95_ms: 0, wait_p99_ms: 1, probe_p95_ms: 50, probe_p99_ms: Number.MAX_SAFE_INTEGER };
+  const read = async (patch, extra = {}) => (await loadUsenet(new AbortController().signal,
+    async path => Response.json(path === '/api/core' ? { usenet } :
+      { version: '2026.12.1', usenet_admission: { ...full, ...patch }, ...extra }))).bridge;
+  const valid = await read({});
+  assert.deepEqual(valid.admission, full);
+  assert.match(valid.history.error, /omitted/i);
+  assert.equal(valid.activity, undefined);
+  const degraded = { ...full, status: 'degraded', counts: {} };
+  assert.deepEqual((await read(degraded)).admission, degraded);
+  const empty = { ...full, samples: 0, wait_p95_ms: null, wait_p99_ms: null, probe_p95_ms: null, probe_p99_ms: null };
+  assert.deepEqual((await read(empty)).admission, empty);
+  const saturated = { ...counts, slots_busy: Number.MAX_SAFE_INTEGER, refusals: Number.MAX_SAFE_INTEGER, upload_busy: 5 };
+  assert.deepEqual((await read({ counts: saturated })).admission.counts, saturated);
+  for (const bad of [{ samples: 257 }, { samples: 1 }, { samples: 0 }, { ...empty, wait_p99_ms: 0 },
+    { today: '2027-02-29' }, { window: 257 }, { days: 29 }, { private: 1 }, { status: 'busy' },
+    { status: 'degraded' }, { counts: {} }, { status: 'degraded', counts: [] }, { wait_p95_ms: 3 },
+    { probe_p99_ms: 2 ** 53 }, { probe_p95_ms: null }, { wait_p99_ms: -1 }, { samples: 1.5 },
+    ...[{ new_jobs: 2 ** 53 }, { deduplicated_posts: -1 }, { private: 1 }, { refused_retries: 2 },
+      { slots_busy: 2 }, { provider_timeout: undefined }, { bridge_storage: 2 }].map(patch => ({ counts: { ...counts, ...patch } }))]) {
+    assert.deepEqual(await read(bad, { history }), historySnapshot({ history }));
+  }
+});
+
+test('provider evidence separates active transfers, quiet intervals and unavailable rates', async () => {
+  const { providerSignal } = await import('../web/usenet.mjs');
+  const idle = { ...usenet, io: { connected_sockets: 8, active_transfers: 0 }, sampleUntil: 100,
+    traffic: { usenet_bps: 0, usenet_delivery_bps: 400 } };
+  assert.equal(providerSignal(idle, 99), 'No payload this interval');
+  assert.equal(providerSignal({ ...idle, io: { active_transfers: 4 } }, 99), 'Requests outstanding');
+  assert.equal(providerSignal({ ...idle, traffic: { usenet_bps: 2 } }, 99), 'Receiving payload');
+  assert.equal(providerSignal({ ...idle, traffic: undefined }, 99), 'Rates unavailable');
+  assert.equal(providerSignal(idle, 100), 'Rates unavailable');
+});

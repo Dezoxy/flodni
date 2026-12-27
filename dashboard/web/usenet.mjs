@@ -123,19 +123,44 @@ const operations = {
   bridge_storage: 'Space or quota errors', worker_failure: 'Worker', transport_failure: 'Transport',
 };
 
+const activityKeys = ['retries', 'refusals', ...Object.keys(refused), ...Object.keys(responses), ...Object.keys(operations)];
+const sum = (c, group) => Object.keys(group).reduce((n, key) => n + c[key], 0);
+
+function admissionWindow(data) {
+  if (!data || Object.keys(data).length !== 10 || utc(data.today) === null || data.today.startsWith('0000') ||
+      data.days !== 30 || data.window !== 256 || !count(data.samples) || data.samples > data.window) return;
+  const { counts, samples } = data;
+  if (!counts || typeof counts !== 'object' || Array.isArray(counts)) return;
+  for (const name of ['wait', 'probe']) {
+    const p95 = data[name + '_p95_ms'], p99 = data[name + '_p99_ms'];
+    if (!samples) {
+      if (p95 !== null || p99 !== null) return;
+    } else if (!count(p95) || !count(p99) || p95 > p99 ||
+        (Math.ceil(samples * 95 / 100) === Math.ceil(samples * 99 / 100) && p95 !== p99)) return;
+  }
+  if (data.status === 'degraded' && !Object.keys(counts).length) return data;
+  const fields = [...activityKeys, 'new_jobs', 'deduplicated_posts', 'refused_retries'];
+  if (data.status !== 'ok' || Object.keys(counts).length !== fields.length || !project(counts, [], fields) ||
+      counts.refused_retries > counts.slots_busy || Math.min(Number.MAX_SAFE_INTEGER, sum(counts, refused)) > counts.refusals ||
+      counts.bridge_storage > counts.staging_failure + counts.journal_failure) return;
+  return data;
+}
+
 function bridgeSnapshot(body) {
   const history = historySnapshot(body);
+  if (typeof body?.version !== 'string' || !/^\d{4}\.([1-9]|1[0-2])\.\d{1,10}$/.test(body.version)) return history;
+  const admission = admissionWindow(body.usenet_admission);
+  const result = admission ? { history, admission } : { history };
   const fields = ['slots_active', 'slots_peak', 'slots_limit', 'wait_ms', 'wait_count',
-    'probe_ms', 'probe_count', 'retries', 'refusals', ...Object.keys(refused),
-    ...Object.keys(responses), ...Object.keys(operations)];
-  const c = project(body?.usenet_activity, [], fields);
-  const sum = group => Object.keys(group).reduce((n, key) => n + c[key], 0);
-  if (!c || typeof body.version !== 'string' || !/^\d{4}\.([1-9]|1[0-2])\.\d{1,10}$/.test(body.version) ||
-      Object.keys(body.usenet_activity).length !== fields.length || c.slots_limit !== 2 ||
+    'probe_ms', 'probe_count', ...activityKeys];
+  const c = project(body.usenet_activity, [], fields);
+  if (!c || Object.keys(body.usenet_activity).length !== fields.length || c.slots_limit !== 2 ||
       c.slots_active > c.slots_peak || c.slots_peak > c.slots_limit || c.wait_count !== c.probe_count ||
-      (!c.probe_count && (c.wait_ms || c.probe_ms)) || sum(refused) > c.refusals ||
-      sum(responses) > c.probe_count || c.bridge_storage > c.staging_failure + c.journal_failure) return history;
-  return { history, activity: c };
+      (!c.probe_count && (c.wait_ms || c.probe_ms)) || sum(c, refused) > c.refusals ||
+      sum(c, responses) > c.probe_count || c.bridge_storage > c.staging_failure + c.journal_failure) {
+    return admission ? result : history;
+  }
+  return { ...result, activity: c };
 }
 
 export function trend(snapshot, length) {
@@ -282,6 +307,12 @@ function meter(value, limit) {
   return bar;
 }
 
+export function providerSignal(u, now = Date.now()) {
+  if (!(now < u.sampleUntil) || !u.traffic) return 'Rates unavailable';
+  if (u.traffic.usenet_bps) return 'Receiving payload';
+  return u.io?.active_transfers ? 'Requests outstanding' : 'No payload this interval';
+}
+
 function provider(io, traffic, fresh) {
   const list = el('dl', 'un-provider');
   for (const [label, value, note] of [
@@ -339,17 +370,21 @@ function libraryReads(u) {
 }
 
 function localPanel(u) {
-  const section = panel('Local readiness', ...state(u));
+  const [labelState, tone] = state(u);
+  const section = panel('Provider activity', 'Library · ' + labelState, tone);
   const content = el('div', 'un-local');
   // A slow Bridge response can delay the first paint after Core responds.
   const fresh = Date.now() < u.sampleUntil;
   const traffic = fresh ? u.traffic : undefined;
   const sampled = u.io || traffic;
   const label = traffic ? 'At refresh · ' + traffic.interval_ms + ' ms sample' : 'At refresh · rates unavailable';
-  content.append(el('p', '', sampled ? label + ' · Totals since Core started' : 'This check does not test the provider or playback.'),
-    el('p', '', 'Connection limit · ' + (u.connections || 'Unknown')));
+  const status = el('div', 'un-signal');
+  const message = !u.enabled ? 'Usenet disabled' : !u.ready ? 'Local library unavailable' : providerSignal(u);
+  status.append(el('strong', '', message), el('span', '', sampled ? label : 'No rate sample'));
+  content.append(status, el('p', '', 'Connection limit · ' + (u.connections || 'Unknown')));
   section.append(content);
-  if (sampled) section.append(provider(u.io, traffic, fresh));
+  if (u.enabled && u.ready) section.append(provider(u.io, traffic, fresh));
+  section.append(el('p', 'un-note', 'Totals since Core started. Socket counts cannot establish provider health or playback.'));
   const issues = currentIssues(u);
   if (issues.length) {
     const list = el('ul', 'un-issues');
@@ -457,7 +492,19 @@ function admissionPanel(c) {
   for (const [label, ms, n] of [['Mean wait', c.wait_ms, c.wait_count], ['Mean probe', c.probe_ms, c.probe_count]]) {
     if (n) rows.push([label, ms && ms < n ? '<1 ms' : (ms / n).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' ms']);
   }
-  const causes = el('details', 'un-causes');
+  const pressure = c.slots_active === c.slots_limit ? 'Job slots full at refresh' : 'Job slots in use at refresh';
+  const occupancy = el('div', 'un-slots');
+  const slots = meter(c.slots_active, c.slots_limit);
+  if (c.slots_active === c.slots_limit) slots.className = 'un-saturated';
+  occupancy.append(slots, el('span', '', pressure));
+  section.append(occupancy, stats(rows), el('p', 'un-note', c.probe_count ?
+    'Both means cover the same completed probes, including errors. Wait runs from slot reservation to probe start.' :
+    'No completed probes to time.'), causeDetails(c));
+  return section;
+}
+
+function causeDetails(c) {
+  const causes = el('details', 'un-causes ' + (c.slots_limit ? 'un-process-causes' : 'un-retained-causes'));
   const columns = el('div', 'un-cause-groups');
   for (const [name, group] of [['Before acceptance', refused], ['Core replies', responses], ['Bridge operations', operations]]) {
     const column = el('div', '');
@@ -468,9 +515,50 @@ function admissionPanel(c) {
     el('p', 'un-note', 'Space or quota errors are included in staging and journal counts. ' +
       'Provider errors require an explicit Core signal. ' +
       'A retry is a new claim after a saved failure. Refusals happen before a job is accepted.'));
-  section.append(stats(rows), el('p', 'un-note', c.probe_count ?
-    'Both means cover the same completed probes, including errors. Wait runs from slot reservation to probe start.' :
-    'No completed probes to time.'), causes);
+  return causes;
+}
+
+function retainedPanel(data) {
+  const section = panel('Admission events');
+  section.classList.add('un-retained');
+  section.firstChild.append(el('span', 'muted', '30 UTC days through ' + data.today));
+  if (data.status === 'degraded') {
+    section.append(el('p', 'un-note', 'Counter store degraded. Retained counts are unavailable.'));
+    return section;
+  }
+  const c = data.counts;
+  const rows = [['New jobs', c.new_jobs], ['Retries', c.retries], ['Duplicate posts', c.deduplicated_posts],
+    ['Refusals', c.refusals], ['Refused retries', c.refused_retries]];
+  section.append(stats(rows));
+  const signals = el('dl', 'un-signals');
+  for (const [key, title] of [['slots_busy', 'Job slot refusals'], ['upload_busy', 'Upload slot refusals'],
+    ['provider_timeout', 'Provider timeouts'], ['provider_other', 'Other provider errors']]) {
+    const item = el('div', '');
+    item.append(el('dt', '', title), el('dd', c[key] ? 'un-observed' : '', c[key].toLocaleString()));
+    signals.append(item);
+  }
+  section.append(signals, el('p', 'un-note', 'New jobs exclude retries. Refused retries are a subset of job slot refusals. ' +
+    'Counts can overlap and have gaps. Today is partial.'), causeDetails(c));
+  return section;
+}
+
+function timingPanel(data) {
+  const section = panel('Recent probes');
+  section.classList.add('un-times');
+  section.firstChild.append(el('span', 'muted', data.samples + ' of 256 · This process'));
+  if (!data.samples) {
+    section.append(el('p', 'un-note', 'No completed probes in this process.'));
+    return section;
+  }
+  const peak = Math.max(data.wait_p99_ms, data.probe_p99_ms);
+  const values = [['Wait p95', data.wait_p95_ms], ['Wait p99', data.wait_p99_ms],
+    ['Probe p95', data.probe_p95_ms], ['Probe p99', data.probe_p99_ms]];
+  const rows = stats(values.map(([label, ms]) => [label, ms.toLocaleString() + ' ms']));
+  if (peak) {
+    for (const [i, row] of Array.from(rows.children).entries()) row.append(meter(values[i][1], peak));
+  }
+  section.append(rows, el('p', 'un-note', 'Wait starts at slot reservation. Probe covers submission to Core and reply validation, including errors. ' +
+    'Bars share the largest p99 as their scale.'));
   return section;
 }
 
@@ -524,13 +612,16 @@ function historyPanel(snapshot) {
 }
 
 async function render(container, { signal }) {
-  const local = el('div', 'view');
+  const local = el('div', 'view un-core');
   const history = el('p', 'muted', 'Checking Bridge…');
   local.append(el('p', 'muted', 'Checking Core…'));
   container.replaceChildren(local, history);
 
   const expanded = new Map();
+  let expiry;
+  signal.addEventListener('abort', () => clearTimeout(expiry), { once: true });
   function showCore(core) {
+    clearTimeout(expiry);
     let focused;
     for (const selector of ['.un-storage', '.un-extra', '.un-library']) {
       const details = local.querySelector(selector);
@@ -547,6 +638,9 @@ async function render(container, { signal }) {
       return core.error;
     }
     local.replaceChildren(localPanel(core));
+    if (core.sampleUntil) {
+      expiry = setTimeout(() => local.firstChild.replaceWith(localPanel(core)), Math.max(0, core.sampleUntil - Date.now()));
+    }
     if (core.enabled) local.append(storage(core));
     if (core.io) local.append(libraryReads(core));
     for (const [selector, open] of expanded) {
@@ -560,6 +654,16 @@ async function render(container, { signal }) {
   function showBridge(bridge) {
     const daily = bridge.history ?? bridge;
     if (bridge.activity) history.before(admissionPanel(bridge.activity));
+    if (bridge.admission) {
+      const row = el('div', 'un-window');
+      row.append(retainedPanel(bridge.admission), timingPanel(bridge.admission));
+      history.before(row);
+    }
+    if (!bridge.activity || !bridge.admission) {
+      const missing = [!bridge.activity && 'Process counters', !bridge.admission && 'Retained counts and recent timings']
+        .filter(Boolean).join(' · ');
+      history.before(el('p', 'un-missing muted', 'Bridge admission unavailable · ' + missing));
+    }
     history.replaceWith(historyPanel(daily));
     return daily.error || 'Bridge history refreshed.';
   }

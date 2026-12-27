@@ -263,9 +263,13 @@ const jobs = [
 const today = '2027-01-02';
 const bridge = { version: '2026.12.1', total_jobs: jobs.length, truncated: false, jobs,
   history: { status: 'ok', today, rows: [
-    { day: today, app: 'sonarr', protocol: 'usenet', counts: { jobs: 5, rejected: 2, client_failed_rows: 6 } },
-    { day: today, app: 'radarr', protocol: 'torrent', counts: { jobs: 7 } },
-    { day: '2026-12-27', app: 'sonarr', protocol: 'usenet', counts: { jobs: 5, rejected: 3 } },
+    { day: today, app: 'sonarr', protocol: 'usenet', counts: { jobs: 5, rejected: 2, client_failed_rows: 6, staged: 4, client_imported_jobs: 1 } },
+    { day: today, app: 'radarr', protocol: 'torrent', counts: { jobs: 7, staged: 5, client_imported_jobs: 3 } },
+    { day: '2027-01-01', app: 'sonarr', protocol: 'usenet', counts: { client_imported_jobs: 6 } },
+    { day: '2026-12-31', app: 'radarr', protocol: 'torrent', counts: { staged: 8, client_imported_jobs: 5 } },
+    { day: '2026-12-29', app: 'sonarr', protocol: 'usenet', counts: { staged: 3, client_imported_jobs: 2 } },
+    { day: '2026-12-28', app: 'radarr', protocol: 'torrent', counts: { staged: 7, client_imported_jobs: 2 } },
+    { day: '2026-12-27', app: 'sonarr', protocol: 'usenet', counts: { jobs: 5, rejected: 3, staged: 4 } },
     { day: '2026-12-26', app: 'sonarr', protocol: 'usenet', counts: { jobs: 11 } },
   ] },
 };
@@ -280,6 +284,13 @@ function journalSnapshot() {
   }));
   groups.push({ app: 'radarr', protocol: 'torrent', stage: 'on_hold', reason: 'readiness', outcome: 'unknown', count: 32 });
   return { ...bridge, total_jobs: 231, truncated: true, jobs: [...jobs, hold, ...Array(194).fill(jobs[1])],
+    usenet_admission: { status: 'ok', today, days: 30, samples: 2, window: 256,
+      wait_p95_ms: 50, wait_p99_ms: 50, probe_p95_ms: 550, probe_p99_ms: 550,
+      counts: { new_jobs: 45, retries: 5, deduplicated_posts: 2, refused_retries: 3, refusals: 8,
+        admission_unavailable: 0, invalid_upload: 1, upload_busy: 1, slots_busy: 6, admission_rejected: 1,
+        article_missing: 3, core_busy: 2, core_timeout: 0, core_failure: 0, core_malformed: 0, core_storage: 0,
+        provider_timeout: 4, provider_other: 1, staging_failure: 2, bridge_storage: 1, journal_failure: 0,
+        worker_failure: 0, transport_failure: 0 } },
     usenet_activity: { slots_active: 1, slots_peak: 2, slots_limit: 2, wait_ms: 50, wait_count: 2,
       probe_ms: 750, probe_count: 2, retries: 1, refusals: 1, admission_unavailable: 0, invalid_upload: 0,
       upload_busy: 0, slots_busy: 1, admission_rejected: 0, article_missing: 0, core_busy: 0, core_timeout: 0,
@@ -414,9 +425,12 @@ function source(name, token, lab) {
     if (route === 'bridge' && lab.journal) data = journalSnapshot();
     if (route === 'bridge' && lab.invalidBridgeVersion) data = { ...journalSnapshot(), version: 'unsupported' };
     if (route === 'bridge' && lab.emptyProbes) {
-      data = { ...data, history: undefined, usenet_activity: { ...data.usenet_activity,
-        wait_ms: 0, wait_count: 0, probe_ms: 0, probe_count: 0,
-        provider_timeout: 0, retries: Number.MAX_SAFE_INTEGER } };
+      data = { ...data, history: undefined,
+        usenet_admission: { ...data.usenet_admission, status: 'degraded', counts: {}, samples: 0,
+          wait_p95_ms: null, wait_p99_ms: null, probe_p95_ms: null, probe_p99_ms: null },
+        usenet_activity: { ...data.usenet_activity,
+          wait_ms: 0, wait_count: 0, probe_ms: 0, probe_count: 0,
+          provider_timeout: 0, retries: Number.MAX_SAFE_INTEGER } };
     }
     if (route === 'core' && lab.reliability) {
       const fixture = {

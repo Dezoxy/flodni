@@ -85,6 +85,14 @@ export function series(data, span, metric, source = 'all') {
   return { total, days };
 }
 
+// These events can describe different jobs, including checks for earlier stages.
+export function comparison(data, span, source) {
+  const stages = series(data, span, 'staged', source);
+  const checks = series(data, span, 'client_imported_jobs', source);
+  const days = stages.days.map(({ day, count }, i) => ({ day, staged: count, confirmed: checks.days[i].count }));
+  return { days, staged: stages.total, confirmed: checks.total };
+}
+
 export function sourceTotals(data, span, metric) {
   return Object.fromEntries(Object.keys(columns).map(key => [key, series(data, span, metric, key).total]));
 }
@@ -133,6 +141,71 @@ function bar(value, max, horizontal = false) {
     svg.append(rect);
   }
   return svg;
+}
+
+function compareChart(container, { days, staged, confirmed }) {
+  const peak = days.reduce((max, row) => [row.staged, row.confirmed].reduce((n, value) =>
+    value > n ? value : n, max), 0n);
+  const totals = el('dl', 'tr-pair-totals');
+  for (const [label, count] of [['Staging events', staged], ['Confirmed imports', confirmed]]) {
+    const pair = el('div');
+    pair.append(el('dt', '', label), el('dd', '', format(count)));
+    totals.append(pair);
+  }
+  const note = el('p', 'muted', 'Staging prepares links. Client checks confirm every target after removal, ' +
+    'sometimes on a later day. These counts can describe different jobs. A dash means no recorded event.');
+  if (!peak) {
+    container.replaceChildren(totals, el('p', 'tr-empty muted', 'No staging or final import observations for this selection.'), note);
+    return;
+  }
+  const strip = el('div', 'tr-pairs');
+  strip.setAttribute('role', 'group');
+  strip.setAttribute('aria-label', 'Staging events and confirmed imports by UTC date');
+  const inspection = el('div', 'tr-inspect');
+  inspection.setAttribute('role', 'status');
+  const chart = el('div', 'tr-compare-chart');
+  const axis = el('div', 'tr-axis');
+  axis.setAttribute('aria-hidden', 'true');
+  axis.append(el('span', '', format(peak)), el('span', '', '0'));
+  function choose(i, focus) {
+    const row = days[i];
+    for (const [j, button] of Array.from(strip.children).entries()) {
+      button.setAttribute('aria-pressed', i === j);
+      button.tabIndex = i === j ? 0 : -1;
+    }
+    inspection.replaceChildren(el('strong', '', row.day + ' UTC' + (i === days.length - 1 ? ' · Partial' : '')),
+      el('span', '', 'Staged · ' + format(row.staged)), el('span', '', 'Confirmed · ' + format(row.confirmed)));
+    if (focus) strip.children[i].focus();
+  }
+  days.forEach((row, i) => {
+    const button = el('button', 'tr-pair');
+    button.type = 'button';
+    const value = n => n === null ? 'unobserved' : format(n);
+    button.setAttribute('aria-label', row.day + ' UTC · Staged ' + value(row.staged) + ' · Confirmed ' + value(row.confirmed));
+    const bars = el('span', 'tr-twin');
+    for (const n of [row.staged, row.confirmed]) {
+      bars.append(n === null ? el('span', 'tr-unobserved', '–') : bar(n, peak));
+    }
+    button.append(bars, el('span', 'tr-day', days.length === 30 ? row.day.slice(-2) : shortDate.format(midnight(row.day))));
+    button.onclick = () => choose(i, false);
+    button.onkeydown = event => {
+      let next;
+      switch (event.key) {
+        case 'Home': next = 0; break;
+        case 'End': next = days.length - 1; break;
+        case 'ArrowLeft': next = Math.max(0, i - 1); break;
+        case 'ArrowRight': next = Math.min(days.length - 1, i + 1); break;
+        default: return;
+      }
+      event.preventDefault();
+      choose(next, true);
+    };
+    strip.append(button);
+  });
+  chart.append(axis, strip);
+  choose(days.length - 1, false);
+  container.replaceChildren(totals, chart, inspection, note);
+  strip.scrollLeft = strip.scrollWidth;
 }
 
 function chart(container, days) {
@@ -237,16 +310,24 @@ async function render(container, { signal }) {
     metric = selector.value;
   }
   resetMetric();
-  controls.append(choices('Event group', { Jobs: 'Jobs', Stages: 'Stages', Rows: 'Rows' }, group, key => {
+  const sourceSelect = el('select', 'tr-select');
+  sourceSelect.setAttribute('aria-label', 'Source for both charts');
+  sourceSelect.append(...Object.entries(columns).map(([key, title]) => new Option(title, key)));
+  sourceSelect.onchange = () => { source = sourceSelect.value; display(); };
+  const comparisonPanel = panel('Staging and confirmed imports', sourceSelect);
+  comparisonPanel.node.classList.add('tr-comparison');
+  const eventGroup = choices('Event group', { Jobs: 'Jobs', Stages: 'Stages', Rows: 'Rows' }, group, key => {
     group = key;
     resetMetric();
     display();
-  }), range, choices('UTC days', { 1: 'Today', 7: '7 days', 30: '30 days' }, String(span), key => {
+  });
+  controls.append(range, choices('UTC days', { 1: 'Today', 7: '7 days', 30: '30 days' }, String(span), key => {
     span = Number(key);
     display();
   }));
   const main = el('div', 'tr-main');
   const plot = panel('Daily trend', selector);
+  plot.node.firstChild.insertBefore(eventGroup, selector);
   const headline = el('div', 'tr-total');
   headline.setAttribute('role', 'status');
   const drawing = el('div', 'tr-drawing');
@@ -274,7 +355,14 @@ async function render(container, { signal }) {
   }
   detail.ontoggle = showBreakdown;
 
+  let previousSpan, previousSource;
   function display() {
+    if (span !== previousSpan || source !== previousSource) {
+      sourceSelect.value = source;
+      compareChart(comparisonPanel.body, comparison(data, span, source));
+      previousSpan = span;
+      previousSource = source;
+    }
     const totals = sourceTotals(data, span, metric);
     const { total, days } = series(data, span, metric, source);
     range.textContent = (span === 1 ? '' : shortDate.format(midnight(days[0].day)) + ' – ') +
@@ -293,7 +381,7 @@ async function render(container, { signal }) {
     showBreakdown();
   }
   container.classList.add('tr-view');
-  container.replaceChildren(controls, main, detail);
+  container.replaceChildren(controls, comparisonPanel.node, main, detail);
   display();
   return data.rows.size ? 'Import trends refreshed. Seven UTC days, including today so far.' :
     'No events recorded in the last 30 UTC days.';
