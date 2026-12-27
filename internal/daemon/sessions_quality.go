@@ -92,7 +92,7 @@ func pendingReadAges(now time.Time) (qualityPending, bool) {
 		if visited > 2*dashboardSessionLimit {
 			return false
 		}
-		ages[owner] = max(ages[owner], now.Sub(*key.(*time.Time)).Milliseconds())
+		ages[owner] = max(ages[owner], now.Sub(fuseReadStart(key)).Milliseconds())
 		return true
 	})
 	return ages, visited <= 2*dashboardSessionLimit

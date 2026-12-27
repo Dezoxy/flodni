@@ -139,14 +139,28 @@ var (
 	errFuseRefillTimeout = errors.New("FUSE refill deadline exceeded")
 )
 
+// Torrent reads publish their immutable requested range along with the
+// existing start time. The owner resolves separately, sometimes mid-read.
+type torrentRead struct {
+	started  time.Time
+	off, end int64
+}
+
 // Each request holds its own start time so completing one of several reads
 // of the same handle advances the oldest-read gauge correctly.
-var fuseReadsInFlight sync.Map // *time.Time -> *MkvHandle or *usenetSession for demand, struct{} otherwise
+var fuseReadsInFlight sync.Map // *torrentRead -> *MkvHandle or struct{}, *time.Time -> *usenetSession
+
+func fuseReadStart(key any) time.Time {
+	if r, ok := key.(*torrentRead); ok {
+		return r.started
+	}
+	return *key.(*time.Time)
+}
 
 func oldestFuseRead(now time.Time) time.Duration {
 	var oldest time.Duration
 	fuseReadsInFlight.Range(func(key, _ any) bool {
-		oldest = max(oldest, now.Sub(*key.(*time.Time)))
+		oldest = max(oldest, now.Sub(fuseReadStart(key)))
 		return true
 	})
 	return oldest
@@ -203,15 +217,17 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 		}()
 	}
 	var bufferOwner *TTFFSession
+	request := &torrentRead{started: started, off: off}
 	if len(dest) > 0 && off >= 0 && off < h.size {
 		if current, ok := sessions.Load(h.path); ok {
 			bufferOwner = current.(*TTFFSession)
 		}
-		fuseReadsInFlight.Store(&started, h)
+		request.end = off + min(int64(len(dest)), h.size-off)
+		fuseReadsInFlight.Store(request, h)
 	} else {
-		fuseReadsInFlight.Store(&started, struct{}{})
+		fuseReadsInFlight.Store(request, struct{}{})
 	}
-	defer fuseReadsInFlight.Delete(&started)
+	defer fuseReadsInFlight.Delete(request)
 	until := h.scanRetryUntil.Load()
 	scanRetryGuarded := until != nil && started.Before(*until)
 	budget := h.readBudget(scanRetryGuarded)

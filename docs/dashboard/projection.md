@@ -28,6 +28,12 @@ The [engine projection](../../dashboard/projection_engine.go) accepts
 at most 45 seconds. It rebuilds the memory, fetch, data slot and wake
 lifecycle groups from nonnegative safe integers. Piece pressure is 0 or 1.
 
+The [integrity and warmup](core.md#integrity-and-torrent-warmup) groups
+`integrity` and `warmup_outcomes` also require `sessions_visible: true`.
+Each group accepts only its ten named nonnegative safe integer counts.
+An invalid or missing group leaves the other summaries available. Unknown
+fields are discarded.
+
 The [Cache history](cache.md#read-ahead-and-pump-gaps) accepts up to 60
 seven-value rows in chronological order within the last hour. Each row
 holds age and interval in milliseconds, active readers, minimum bytes

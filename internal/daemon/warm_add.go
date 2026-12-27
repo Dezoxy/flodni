@@ -194,6 +194,10 @@ func collectAddWarmProm(w *promtext.Writer, st warmer.Stats) {
 	w.Counter("flodni_warm_cache_failures_total",
 		"Warm on add and catch-up attempts that lost a window or could not write it, by reason: lost (windows gone with no quota eviction mark) and write_failed. Retried at 10 minutes, 1 hour and 6 hours.",
 		cf...)
+	w.Counter("flodni_warm_retries_total", "Cache-side retry timers scheduled, worker retries started and failures with no remaining delay.",
+		promSample(st.RetriesScheduled, lbl("stage", "scheduled")),
+		promSample(st.RetriesStarted, lbl("stage", "started")),
+		promSample(st.RetriesExhausted, lbl("stage", "exhausted")))
 	w.Gauge("flodni_warm_queue_files", "Files waiting for warm on add or catch-up.", promSample(int64(st.QueueFiles)))
 	paused := int64(0)
 	if st.Paused {

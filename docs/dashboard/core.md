@@ -82,6 +82,32 @@ individual rows.
 These measurements can change independently while Core builds the summary.
 The response contains no paths, hashes, addresses or session IDs.
 
+## Integrity and torrent warmup
+
+Two optional groups report process totals for authenticated callers with
+`read`. Older releases omit them. Neither establishes file readiness.
+
+- `integrity` reports [piece failures](../operations/metrics.md#piece-failures).
+  `failures` includes `repeats`. The subset `failures_after_completion`
+  follows a passing check since the previous failure.
+  `completions_after_failure` counts first passing checks in RAM after
+  failure. `file_spans` can exceed failures when a piece crosses a file
+  boundary. `unmapped` counts callbacks without a file mapping.
+  `fuse_read_overlaps` counts overlapping in-flight requests observed at
+  the first asynchronous cleanup pass. `incomplete_scans` counts discarded
+  request scans. `pump_invalidations` counts signals to active pump reads
+  on that pass. Their ranges include 1 MiB of stream read-ahead, and
+  several failures can signal the same read. `ram_chunks_dropped` counts
+  cleanup on both passes. None of these observations establishes what
+  reached a player.
+- `warmup_outcomes` requires a running disk cache and a torrent warmer.
+  Across worker triggers it reports `timeouts`, `wake_errors`, `lost`,
+  `write_failed`, `index_mismatch`, `no_room` and `dropped_queue_full`.
+  `lost` means a window disappeared without a recorded quota eviction.
+  `retries_scheduled`, `retries_started` and `retries_exhausted` describe
+  [automatic backoff](../operations/metrics.md#automatic-warmup-retries).
+  A retry can itself increase a failure count.
+
 ## Engine memory, waits and reader history
 
 Core includes `engine_health` only for authenticated readers with the `read`

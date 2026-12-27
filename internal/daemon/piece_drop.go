@@ -53,6 +53,53 @@ const pieceDropMargin = 500 * time.Millisecond
 
 // Count the mapping once per failure, outside both cleanup passes.
 var pieceFailureSpans, pieceFailuresUnmapped atomic.Int64
+var pieceReadOverlaps, pieceIncompleteScans, piecePumpInvalidations, pieceChunksDropped atomic.Int64
+
+type pendingPieceReads map[*openFileCount][]*torrentRead
+
+// Reuse the resolved file identity held for quota protection. A path or
+// stub index alone cannot establish what a late-resolving handle reads.
+// Limit this extra work independently of the mandatory cleanup below.
+func piecePendingReads() pendingPieceReads {
+	reads := make(pendingPieceReads)
+	visited := 0
+	fuseReadsInFlight.Range(func(key, owner any) bool {
+		visited++
+		if visited > 2*dashboardSessionLimit {
+			return false
+		}
+		h, ok := owner.(*MkvHandle)
+		r, ranged := key.(*torrentRead)
+		if ok && ranged && !h.released.Load() {
+			if file := h.openFile.Load(); file != nil && file != handleReleased {
+				reads[file] = append(reads[file], r)
+			}
+		}
+		return true
+	})
+	if visited > 2*dashboardSessionLimit {
+		pieceIncompleteScans.Add(1)
+		return nil
+	}
+	return reads
+}
+
+func (reads pendingPieceReads) overlaps(hash string, sp torr.FileSpan) int64 {
+	if len(reads) == 0 {
+		return 0
+	}
+	file, ok := openFiles.Load(warmup.FileKey{Hash: hash, FileIdx: sp.FileID})
+	if !ok {
+		return 0
+	}
+	var count int64
+	for _, r := range reads[file.(*openFileCount)] {
+		if r.off < sp.Hi && r.end > sp.Lo {
+			count++
+		}
+	}
+	return count
+}
 
 // onPieceHashFailed is the torrstor hook: the piece covering [off, off+n) of the torrent hash
 // held data and failed its hash.
@@ -71,12 +118,19 @@ func onPieceHashFailed(hash metainfo.Hash, off, n int64) {
 // dropPieceCopies drops the copies of each span. abort ends the pump reads over it; the second
 // pass leaves them be, since what they read then is the refetch.
 func dropPieceCopies(hash string, spans []torr.FileSpan, abort bool) {
+	var reads pendingPieceReads
+	if abort {
+		reads = piecePendingReads()
+	}
 	for _, sp := range spans {
 		aborted := 0
 		if abort {
+			pieceReadOverlaps.Add(reads.overlaps(hash, sp))
 			aborted = abortPumpReads(hash, sp)
+			piecePumpInvalidations.Add(int64(aborted))
 		}
 		chunks, ramBytes := dropReadAhead(hash, sp)
+		pieceChunksDropped.Add(int64(chunks))
 		var headCut int64
 		var tail bool
 		ssd := "kept (index mode)"
@@ -98,7 +152,8 @@ func shortHash(hash string) string {
 	return hash
 }
 
-// abortPumpReads ends the pump reads of the file that the range concerns.
+// abortPumpReads counts signals to active reads. Invalidate includes stream
+// read-ahead slack and may signal the same read again before it returns.
 func abortPumpReads(hash string, sp torr.FileSpan) (aborted int) {
 	app.activePumps.Range(func(_, v any) bool {
 		if ps, ok := v.(*NativePumpState); ok && ps != nil && ps.reader != nil && ps.reader.Invalidate(hash, sp.FileID, sp.Lo, sp.Hi) {

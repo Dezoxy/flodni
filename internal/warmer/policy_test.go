@@ -164,6 +164,9 @@ func TestColdPolicyCancelsCacheRetryAcrossAQuickTransition(t *testing.T) {
 	if n := e.nFills(); n != 1 {
 		t.Fatalf("got %d fills, a stale retry was revived", n)
 	}
+	if st := e.w.Stats(); st.RetriesScheduled != 1 || st.RetriesStarted != 0 || st.RetriesExhausted != 0 {
+		t.Errorf("cancelled retry: %+v", st)
+	}
 }
 
 func TestColdPolicyInvalidatesQueuedNextForEitherRelease(t *testing.T) {
