@@ -442,11 +442,11 @@ func TestOutcomeMapping(t *testing.T) {
 			e.w.Add("aa", []File{f(1), f(2)})
 			wantFills := 1
 			if r.skipsRest {
-				e.until("the failure", func() bool { return e.fills(OutcomeFailed) == 1 })
+				e.until("the failure record", func() bool { return e.nRecs() == 1 && e.fills(OutcomeFailed) == 1 })
 				e.quiet(1, 1) // the second file of the job is skipped, unrecorded
 			} else if r.retry {
 				wantFills = 4 // file 1, file 2, then each once more
-				e.until("the retries", func() bool { return e.nFills() == 4 })
+				e.until("the retry records", func() bool { return e.nRecs() == 4 })
 				e.quiet(4, 4)
 			} else {
 				wantFills = 2
