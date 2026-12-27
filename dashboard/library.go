@@ -3,8 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
-	"net/http"
 	"path"
 	"regexp"
 	"strings"
@@ -19,11 +19,12 @@ const (
 
 // The two fixed list routes share one slot, independent of summary traffic.
 // They retain Core's transport, cancellation, deadline and credential checks.
-func (s *source) registerLibrary(mux *http.ServeMux) {
+func (s *source) registerLibrary(mux *dashboardRoutes) {
 	slot := make(chan struct{}, 1)
 	for _, kind := range []string{"movies", "tv"} {
 		list := *s
 		list.library, list.slots = kind, slot
+		list.health = mux.monitor(kind)
 		mux.Handle("GET /api/"+kind, &list)
 	}
 }
@@ -112,20 +113,46 @@ func libraryRow(in fields, kind string, secrets []string) (libraryItem, bool) {
 // Read a bare Core list one item at a time. Even when the display cap is
 // reached, require a complete, well-formed response before publishing it.
 func projectLibrary(ctx context.Context, body io.Reader, kind string, secrets []string) ([]byte, bool) {
+	data, result := loadLibrary(ctx, body, kind, secrets)
+	return data, result == routeOK
+}
+
+// Preserve cancellation and transport errors at the streaming decoder boundary.
+func libraryFailure(ctx context.Context, err error) routeResult {
+	if ctx.Err() != nil {
+		return requestFailure(ctx.Err())
+	}
+	var syntax *json.SyntaxError
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &syntax) {
+		return routeInvalid
+	}
+	return requestFailure(err)
+}
+
+func loadLibrary(ctx context.Context, body io.Reader, kind string, secrets []string) ([]byte, routeResult) {
 	dec := json.NewDecoder(body)
 	if start, err := dec.Token(); err != nil || start != json.Delim('[') {
-		return nil, false
+		return nil, libraryFailure(ctx, err)
 	}
 	items := []libraryItem{}
 	truncated := false
 	var raw json.RawMessage
 	for dec.More() {
-		if ctx.Err() != nil || dec.Decode(&raw) != nil || len(raw) > maxLibraryRow || !utf8.Valid(raw) {
-			return nil, false
+		if ctx.Err() != nil {
+			return nil, requestFailure(ctx.Err())
+		}
+		if err := dec.Decode(&raw); err != nil {
+			return nil, libraryFailure(ctx, err)
+		}
+		if len(raw) > maxLibraryRow {
+			return nil, routeLarge
+		}
+		if !utf8.Valid(raw) {
+			return nil, routeInvalid
 		}
 		row, ok := libraryRow(object(raw), kind, secrets)
 		if !ok {
-			return nil, false
+			return nil, routeInvalid
 		}
 		if len(items) == maxLibraryItems {
 			truncated = true
@@ -134,11 +161,14 @@ func projectLibrary(ctx context.Context, body io.Reader, kind string, secrets []
 		items = append(items, row)
 	}
 	if end, err := dec.Token(); err != nil || end != json.Delim(']') {
-		return nil, false
+		return nil, libraryFailure(ctx, err)
 	}
 	if _, err := dec.Token(); err != io.EOF || ctx.Err() != nil {
-		return nil, false
+		return nil, libraryFailure(ctx, err)
 	}
 	data, err := json.Marshal(output{"items": items, "truncated": truncated})
-	return data, err == nil
+	if err != nil {
+		return nil, routeInvalid
+	}
+	return data, routeOK
 }

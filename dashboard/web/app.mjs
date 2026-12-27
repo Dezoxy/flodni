@@ -266,6 +266,47 @@ const services = [
   { name: 'Bridge', path: '/api/bridge', version: /^\d{4}\.([1-9]|1[0-2])\.\d{1,10}$/ },
 ];
 
+const routeLabels = {
+  core: 'Core summary', bridge: 'Bridge summary', movies: 'Movies', tv: 'TV', artwork: 'Artwork',
+};
+const failureLabels = {
+  timeout: 'Timed out', busy: 'Busy', invalid: 'Invalid payload', too_large: 'Too large',
+  upstream: 'Upstream response', transport: 'Transport error', canceled: 'Canceled',
+};
+
+function readRoute(row) {
+  if (!row || typeof row !== 'object') return;
+  const { samples, p95_ms, last_success_unix, history } = row;
+  if (count(samples) === null || samples > 64 || !Array.isArray(history) || history.length !== Math.ceil(samples / 8) ||
+      (samples ? count(p95_ms) === null : p95_ms !== null) ||
+      (last_success_unix !== null && (!samples || !count(last_success_unix) || last_success_unix > 253402300799))) return;
+  const groups = [];
+  for (const [index, group] of history.entries()) {
+    if (group?.samples !== Math.min(8, samples - index * 8)) return;
+    let failed = 0;
+    const clean = { samples: group.samples };
+    for (const [key, value] of Object.entries(group)) {
+      if (key === 'samples') continue;
+      if (!Object.hasOwn(failureLabels, key) || !count(value)) return;
+      failed += value;
+      clean[key] = value;
+    }
+    if (failed > group.samples || (failed < group.samples && last_success_unix === null)) return;
+    groups.push(clean);
+  }
+  return { samples, p95_ms, last_success_unix, history: groups };
+}
+
+function readRoutes(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+  const routes = {};
+  for (const name of Object.keys(routeLabels)) {
+    const row = readRoute(data[name]);
+    if (row) routes[name] = row;
+  }
+  if (Object.keys(routes).length || !Object.keys(data).length) return routes;
+}
+
 export function checkVersion(signal, request = fetch) {
   return readVersion(services[0], signal, request);
 }
@@ -273,6 +314,7 @@ export function checkVersion(signal, request = fetch) {
 async function readVersion(service, signal, request) {
   try {
     const response = await request(service.path, {
+      ...(service === services[0] ? { headers: { 'X-Flodni-Health': '1' } } : {}),
       mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
     });
@@ -284,7 +326,10 @@ async function readVersion(service, signal, request) {
     if (typeof data?.version !== 'string' || !service.version.test(data.version)) {
       return { status: 'Invalid response' };
     }
-    return { status: 'Online', version: data.version };
+    const result = { status: 'Online', version: data.version };
+    const routes = service === services[0] ? readRoutes(data.routes) : undefined;
+    if (routes) result.routes = routes;
+    return result;
   } catch (error) {
     if (error.name === 'TimeoutError') return { status: 'Timed out' };
     if (error.name === 'SyntaxError') return { status: 'Invalid response' };
@@ -359,7 +404,9 @@ export function healthSummary(results) {
 function updateSummary(panel, results) {
   const { title, detail, failures, state } = healthSummary(results);
   panel.dataset.state = state;
-  panel.replaceChildren(element('h2', 'state', title), element('p', 'muted', detail));
+  const heading = element('div');
+  heading.append(element('p', 'health-kicker', 'Browser checks'), element('h2', 'state', title));
+  panel.replaceChildren(heading, element('p', 'health-total', detail));
   for (const result of failures) {
     const message = element('p', 'health-failure');
     message.append(element('strong', '', result.name + ' · ' + result.status), ' ', help[result.status]);
@@ -381,7 +428,7 @@ function healthCard(result) {
   const metrics = element('dl', 'metrics');
   for (const [label, value] of [
     ['Version', result.version ?? '—'],
-    ['Response time', result.duration],
+    ['Browser time', result.duration],
     ['Last checked', result.time],
   ]) {
     const metric = element('div');
@@ -419,6 +466,71 @@ function healthHistory() {
   return history;
 }
 
+function routeTime(seconds) {
+  if (seconds === null) return 'None yet';
+  return new Date(seconds * 1000).toLocaleString([], {
+    day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  });
+}
+
+function routeHistory(name, row) {
+  const details = element('details', 'health-route');
+  const summary = element('summary');
+  const list = element('ol', 'health-groups');
+  list.setAttribute('aria-label', 'Attempts from oldest to newest');
+  const strip = element('span', 'health-strip');
+  strip.setAttribute('aria-hidden', 'true');
+  let failed = 0;
+  for (let empty = row.history.length; empty < 8; empty++) strip.append(element('span'));
+  for (const [index, group] of row.history.entries()) {
+    let total = 0;
+    const classes = [];
+    for (const [key, label] of Object.entries(failureLabels)) {
+      if (!group[key]) continue;
+      total += group[key];
+      classes.push(label + ' × ' + group[key]);
+    }
+    failed += total;
+    strip.append(element('span', total ? 'health-miss' : 'health-hit', String(total)));
+    const entry = element('li');
+    const start = index * 8 + 1;
+    const label = group.samples === 1 ? 'Attempt ' + start : 'Attempts ' + start + '–' + (start + group.samples - 1);
+    entry.append(element('span', 'muted', label), element('span', total ? 'health-errors' : '', classes.join(' · ') || 'All succeeded'));
+    list.append(entry);
+  }
+  const metrics = [
+    ['Samples', String(row.samples)], ['P95', row.samples ? row.p95_ms + ' ms' : '—'],
+    ['Last success', routeTime(row.last_success_unix)], ['Failures', row.samples ? String(failed) : '—'],
+  ];
+  summary.append(element('strong', '', routeLabels[name]));
+  for (const [label, value] of metrics) {
+    const cell = element('span', label === 'Failures' && failed ? 'health-errors' : '');
+    cell.append(element('span', 'health-caption', label), value);
+    summary.append(cell);
+  }
+  strip.setAttribute('title', 'Failures per group, oldest to newest');
+  summary.append(strip);
+  details.append(summary, row.samples ? list : element('p', 'health-note muted', 'No requests since Dashboard started.'));
+  return details;
+}
+
+function routePanel(panel, routes) {
+  const head = element('header', 'panel-head');
+  head.append(element('h2', '', 'Server timing'), element('span', 'muted', 'Latest 64 attempts per route'));
+  panel.replaceChildren(head);
+  if (!routes || !Object.keys(routes).length) {
+    panel.append(element('p', 'health-note muted', routes ? 'No viewer sources configured.' :
+      'Route history unavailable. Check the Dashboard version and refresh.'));
+    return;
+  }
+  const labels = element('div', 'health-labels muted');
+  labels.setAttribute('aria-hidden', 'true');
+  for (const text of ['Route', 'Samples', 'P95', 'Last success', 'Failures', 'Older → Newer']) labels.append(element('span', '', text));
+  panel.append(labels);
+  for (const [name, row] of Object.entries(routes)) panel.append(routeHistory(name, row));
+  panel.append(element('p', 'health-note muted', 'Dashboard measures all attempts through validation. Each block counts failures in up to eight attempts. Expand a route for causes. The snapshot can precede this browser check.'));
+}
+
 async function renderHealth(container, { signal }) {
   const summary = element('section', 'panel health-summary');
   const completed = [];
@@ -430,13 +542,17 @@ async function renderHealth(container, { signal }) {
     pending.set(name, slot);
     cards.append(slot);
   }
-  container.append(summary, cards);
+  const panel = element('section', 'panel health-routes');
+  panel.append(element('p', 'health-note muted', 'Loading server timing…'));
+  container.append(summary, cards, panel);
   const results = await checkServices(signal, result => {
     completed.push(result);
     updateSummary(summary, completed);
     pending.get(result.name).replaceWith(healthCard(result));
-    checks = rememberCheck(checks, result);
+    const { routes, ...check } = result;
+    checks = rememberCheck(checks, check);
     if (result.name === 'Dashboard') {
+      routePanel(panel, routes);
       const connection = byId('connection');
       state(connection, result, 'Dashboard ' + (result.version ? 'online' : 'unavailable'));
       connection.hidden = false;
