@@ -192,7 +192,7 @@ function concurrentCore({ delivery = 3000000, expiring }) {
 
 // One profile on two devices, a missing match, an expired sample and
 // measured zero. The remaining sessions fill out the visible row limit.
-function readerGroup({ count, reverse, duplicate, ramOnly, expiring }) {
+function readerGroup({ count, reverse, duplicate, ramOnly, expiring, advance = 0 }) {
   const [torrent, paused, unmatched] = concurrentCore({}).sessions;
   const sessions = Array.from({ length: count }, (_, i) => {
     if (i === 1) return {
@@ -208,6 +208,7 @@ function readerGroup({ count, reverse, duplicate, ramOnly, expiring }) {
         delivery_bps: i === 4 ? 0 : 3000000, buffer_seconds: i === 4 ? null : 256 },
     };
   });
+  for (const session of sessions) session.session_age_seconds += advance;
   if (expiring) sessions[0].recent_stalls[0].age_ms = 29000;
   if (duplicate) sessions[1] = sessions[0];
   if (reverse) sessions.reverse();
@@ -220,7 +221,7 @@ function readerGroup({ count, reverse, duplicate, ramOnly, expiring }) {
       ...s, activity: { ...paused.activity, delivery_bps: i === (reverse ? count - 1 : 0) ? rate : 0, buffer_seconds: null },
     })) };
   }
-  return { ...core, open_sessions: count, sessions };
+  return { ...core, uptime_seconds: core.uptime_seconds + advance, open_sessions: count, sessions };
 }
 
 // Two viewers share a torrent but have different file delivery rates.

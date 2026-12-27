@@ -116,6 +116,28 @@ export function plexDetails({ confirmed, source, plex: match }) {
   return plex;
 }
 
+// Only screened display fields cross the Overview → Playback boundary.
+// Never serialize this comparison into navigation, markup or browser storage.
+export function fileKey(row) {
+  const player = row.plex?.player_label ?? row.player_label;
+  return JSON.stringify([row.title, row.source, player, row.size_bytes]);
+}
+
+// A snapshot can occur anywhere between request start and response.
+// Only the gap outside both requests is guaranteed. Allow a second for
+// whole-second counters, but never let both clocks stand still across a gap.
+export function continuesSession(target, next) {
+  if (!target || !next || target.key !== next.key || target.viewer !== next.viewer) return false;
+  const elapsed = Date.now() - target.sampledAt;
+  if (elapsed < 0 || elapsed > 6000 || count(next.age) === null || count(next.uptime) === null) return false;
+  const minimum = Math.max(0, Math.ceil((next.sampledAt - target.receivedAt) / 1000) - 1);
+  const maximum = Math.ceil((next.receivedAt - target.sampledAt) / 1000) + 1;
+  const age = next.age - target.age;
+  const uptime = next.uptime - target.uptime;
+  return age >= minimum && age <= maximum && uptime >= minimum && uptime <= maximum &&
+    Math.abs(age - uptime) <= 1;
+}
+
 export function sessionActivity({ activity, source, ahead_bytes }, elapsedMs) {
   if (!activity) return;
   const { age_ms, interval_ms, delivery_bps, average_bps, buffer_seconds, ram_bytes, disk_bytes, fetch_bytes } = activity;
@@ -312,6 +334,10 @@ export function healthAnnouncement(result) {
 }
 
 let checks = [];
+
+export function lastCheck(name) {
+  return checks.find(check => check.name === name);
+}
 
 export function healthSummary(results) {
   const pending = services.length - results.length;
@@ -603,7 +629,11 @@ function start() {
   const content = byId('content');
   const refresh = byId('refresh');
   const announcement = byId('announcement');
-  let active, currentView;
+  let active, currentView, selection;
+  function inspectSession(target) {
+    selection = target;
+    location.hash = 'playback';
+  }
   function denySettings() {
     active.abort();
     views.splice(views.findIndex(view => view.id === 'settings'), 1);
@@ -617,6 +647,7 @@ function start() {
   }
   async function render() {
     const view = resolveView(location.hash);
+    if (view.id !== 'playback') selection = undefined;
     active?.abort();
     // Cached views can replace a long page without ever shrinking the document.
     if (currentView && currentView !== view) window.scrollTo(0, 0);
@@ -643,7 +674,12 @@ function start() {
     const container = element('div', 'view');
     content.replaceChildren(container);
     try {
-      const message = await view.render(container, { signal, denySettings });
+      const target = selection;
+      selection = undefined;
+      const message = await view.render(container, {
+        signal, denySettings, inspectSession, target,
+        rememberSession(next) { if (!signal.aborted) selection = next; },
+      });
       if (!signal.aborted) announcement.textContent = message || view.title + ' refreshed.';
     } catch {
       if (!signal.aborted) {

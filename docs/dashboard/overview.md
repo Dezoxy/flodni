@@ -12,6 +12,11 @@ entry, on manual refresh and every two seconds while visible. Changing
 views or hiding the tab stops requests. **Reachable** means Dashboard
 returned a valid summary. It says nothing about a particular media file.
 
+**Service health** uses the current Core summary. Bridge and Dashboard
+show the last check in this tab or **Not checked**. Choose **Check now**
+to open Service health and check all three APIs. Overview never polls
+Bridge or tests a media file.
+
 ## Featured sessions
 
 **Screening Room** highlights the first two visible confirmed torrent
@@ -30,10 +35,19 @@ The text comes from the same summary as the full **File sessions** list.
   zero can appear while Plex plays from its buffer. A dash means the
   rate is missing or older than six seconds, including request time.
   This rate expires independently of the torrent download sample.
+- A failed read count covers the current file session. **Recent slow read**
+  means a slow read completed in the last 30 seconds. Neither observation
+  proves that a player buffered.
+
+Select a featured file to open its
+[session timeline](playback.md#session-timeline).
+If the current sample cannot identify one matching file, select a row
+manually in Playback.
 
 With [Plex artwork](playback-api.md#optional-plex-artwork) enabled on Core,
-Overview can show a backdrop alongside each featured session. Text and
-measurements remain available if the image is missing or fails to load.
+Overview can show a backdrop behind each featured session. Text and
+measurements remain available without artwork. A decorative landscape
+appears when the picture is absent, hidden or fails to load.
 **Hide artwork** removes both pictures and stops image requests on this
 page. The choice survives **Refresh view** and switching views. Select
 **Show artwork** or reload the page to restore pictures. Hiding them
@@ -41,20 +55,21 @@ does not disable Core's background work or restrict other viewers.
 
 ## Summary and file sessions
 
-The summary shows **Open sessions** across Core and the latest measured
-file delivery, torrent and Usenet rates. A dash means unavailable. A zero
-means Core observed no traffic on that path. Inspecting an earlier chart
-interval leaves these current rates unchanged.
+The traffic chart shows the latest measured file delivery, torrent and
+Usenet rates. A dash means unavailable. A zero means Core observed no
+traffic on that path. Inspecting an earlier chart interval leaves these
+current rates unchanged.
 
-Compare open files below the summary. Alternating rows separate sessions
-on desktop. On phones each file has its own card. Follow **Playback** for
-read failures, stalls and other diagnostics. Traffic history and resource
-usage follow the sessions.
+Compare open files below the chart. **Open sessions** counts all open
+sessions across Core. Alternating rows separate sessions on desktop.
+On phones each file has its own card. Follow **Playback** for read
+failures, stalls and other diagnostics. Resource usage follows the list.
 
-- **Download speed** is the fallback for older Core summaries. It shows
-  useful torrent payload in decimal bits per second. The chart keeps up
-  to five minutes of rate observations in this tab. Reloading clears
-  them. The first sample appears as a dot.
+- **Swarm only** is the fallback for older Core summaries. It shows
+  useful torrent payload in decimal bits per second. File delivery and
+  Usenet are unavailable. The chart keeps up to five minutes of rate
+  observations in this tab. Reloading clears them. The first sample
+  appears as a dot until more measurements arrive.
   The swarm age at refresh reflects Core's separate sampling cycle,
   normally 15 seconds. The chart identifies samples by subtracting the
   reported sample age from Core uptime, allowing one second for rounding.
@@ -81,7 +96,7 @@ usage follow the sessions.
 ## Traffic
 
 With aggregate rates from Core, **Traffic** replaces the swarm-only
-**Download speed** chart. Its three lines use decimal bits per second.
+chart. Its three lines use decimal bits per second.
 
 - **File delivery** counts successful filesystem replies, including scans
   and rereads. Cached data can keep this line high with no downloads.

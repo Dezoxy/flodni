@@ -51,6 +51,29 @@ the list. The summary stays the same and filtering makes no extra request.
 **Unconfirmed** and **Attention** show matches directly even when the
 group is collapsed. **Attention** can include both kinds of session.
 
+## Session timeline
+
+Open a file from [Overview](overview.md#featured-sessions) or expand
+**Details**. The timeline shows the age of the open file and the delay
+to its first byte. Recent stalls show when each slow read finished
+relative to the sample. A seek marker means the slow read followed a
+seek. Core does not provide a complete list of seeks or individual
+failure times. Failed reads and stalls after seeks are session totals.
+Estimated coverage describes local data available at the latest sample.
+
+For a featured file, Dashboard compares the screened title, source,
+player label and file size in two complete samples. It also checks
+confirmation and the optional viewer label. Session age and Core uptime
+must advance together within one second of rounding. Only the gap
+between the previous response and the next request counts toward the
+minimum advance. A slow response can contain an earlier observation.
+
+The comparison stays in memory. The address remains `/#playback`.
+Hidden titles, ambiguous matches, a gap over six seconds or missing
+evidence stop automatic selection. A quick restart with identical labels
+and indistinguishable clock readings can still look like the same file.
+Choose a row manually if needed.
+
 ## Reading each file
 
 Expand a row or card to inspect its diagnostics. Choose **Show all details**
