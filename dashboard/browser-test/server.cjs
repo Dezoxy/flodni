@@ -340,6 +340,7 @@ async function listen(server) {
 const responses = { core, bridge, movies, tv };
 
 const config = {
+  warmup_dir: '/cache/core',
   read_ahead_budget_mb: 256, master_concurrency_limit: 20, streaming_threshold_kb: 128,
   physical_source_path: '', fuse_mount_path: '', hide_embedded_subtitles: true,
   persist_subtitle_plans: false, prepare_subtitle_plans_on_add: false, gostorm_url: '',

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { adminAccess, findViews, resolveView } from '../web/app.mjs';
 import {
   matches, baseline, submission, originChanged, rangeBounds, readahead, applyEngine, engineSaveMessage,
-  restartCore, saveStatus,
+  restartCore, saveStatus, previewChanges,
 } from '../web/settings.mjs';
 
 const config = {
@@ -217,4 +217,129 @@ test('restart cancellation sends nothing, accepted restarts poll until ready, re
   }, async () => true, wait), 'unconfirmed');
   assert.equal(attempts, 1);
   assert.equal(await restartCore(() => true, async () => 502, async () => true, wait), 'unconfirmed');
+});
+
+function preview(form, data, edits, core) {
+  const submitted = submission(form, data, { ...baseline(form, data), ...edits });
+  return previewChanges(form, data, submitted, core);
+}
+
+test('preview compares the exact independent submissions, including implicit changes and reversions', () => {
+  for (const [form, data] of [['config', config], ['engine', engine]]) {
+    assert.deepEqual(preview(form, data, baseline(form, data)).rows, []);
+  }
+  assert.deepEqual(preview('config', config, { metrics_port: '09080', plex_url: '' }).rows, []);
+  assert.deepEqual(preview('engine', engine, { uploadRateLimit: '0', connectionsLimit: '' }).rows, []);
+  const result = preview('engine', engine, { disableDHT: true, downloadRateLimit: '', responsiveMode: false });
+  assert.equal(result.disruptive, true);
+  assert.deepEqual(result.rows.map(row => [row.name, row.from, row.to]), [
+    ['downloadRateLimit', '50', 'Unlimited'], ['disableDHT', 'Off', 'On'],
+    ['responsiveMode', 'On', 'Off'], ['adaptiveShield', 'On', 'Off'],
+  ]);
+  assert.match(result.notes.join(' '), /drops active torrents/);
+  assert.throws(() => preview('config', config, { metrics_port: '65536' }));
+  assert.throws(() => preview('engine', engine, { torrentsSavePath: '' }));
+});
+
+test('preview reports activation boundaries, engine normalization and precise cache sizes', () => {
+  const core = preview('config', config, { log_level: 'ERROR', metrics_port: '8081', streaming_threshold_kb: '512' });
+  assert.deepEqual(core.rows.map(row => row.impact), ['On reload', 'Restart Core', 'On reload']);
+  assert.match(core.notes.join(' '), /INFO/);
+  const result = preview('engine', engine, {
+    connectionsLimit: '0', torrentDisconnectTimeout: '-1', cacheSize: '256', retrackersMode: '2',
+  });
+  assert.deepEqual(result.rows.map(row => row.to), ['256 MB', '0 (uses 25)', '-1 (uses 30)', 'Remove']);
+  assert.match(result.rows[0].from, /134217736 bytes/);
+  assert.equal(result.rows[0].impact, 'New caches');
+  assert.equal(result.rows[1].impact, 'Engine restart');
+});
+
+test('preview discloses no free text or unrecognized select values and explains overrides', () => {
+  const marker = 'fixture-marker';
+  const original = { ...config, log_level: marker, plex_token_source: 'env' };
+  const draft = preview('config', original, { plex_token: marker, plex_url: 'https://example.org',
+    physical_source_path: marker, gostorm_url: 'http://localhost/' + marker, log_level: 'DEBUG' });
+  assert.equal(draft.rows.length, 5);
+  assert.ok(!/fixture-marker|example\./.test(JSON.stringify(draft)));
+  assert.match(draft.notes.join(' '), /environment token/);
+  for (const [core, expected] of [[null, /precedence is unknown/], [{}, /precedence is unknown/],
+    [{ warmup_dir: '' }, /Restart Core/], [{ warmup_dir: marker }, /takes precedence/]]) {
+    const result = preview('engine', engine, { torrentsSavePath: marker }, core);
+    assert.ok(!JSON.stringify(result).includes(marker));
+    assert.equal(result.disruptive, false);
+    assert.match(result.notes.join(' '), expected);
+    assert.match(result.notes.join(' '), /delete files/);
+  }
+});
+
+test('engine default matching the loaded client still prompts without predicting a rebuild', () => {
+  const result = preview('engine', { ...engine, ConnectionsLimit: 25 }, { connectionsLimit: '0' });
+  assert.equal(result.rows[0].to, '0 (uses 25)');
+  assert.equal(result.rows[0].impact, 'Same limit');
+  assert.equal(result.disruptive, false);
+  assert.match(result.notes.join(' '), /confirmation/i);
+  assert.doesNotMatch(result.notes.join(' '), /drops active torrents/);
+});
+
+test('Plex address and credential changes can reach an active poll before a library restart', () => {
+  const marker = 'fixture-marker';
+  const original = { ...config, plex_token_source: 'env' };
+  const draft = preview('config', original, { plex_url: 'https://example.org', plex_token: marker,
+    plex_library_id: '3', plex_tv_library_id: '4', log_level: 'DEBUG' });
+  assert.deepEqual(draft.rows.map(row => row.impact), [
+    'On reload', 'Next active poll', 'Next active poll', 'Restart Core', 'Restart Core',
+  ]);
+  assert.match(draft.notes[0], /effective token.*changed destination.*next active poll.*before.*restart/i);
+  assert.match(draft.notes[0], /environment token/);
+  assert.match(draft.notes[0], /address.*environment|environment.*address/i);
+  assert.match(draft.notes[0], /library.*restart/i);
+  assert.ok(!/fixture-marker|example\./.test(JSON.stringify(draft)));
+  for (const edit of [{ plex_url: config.plex.url + '/alternate' }, { plex_token: marker }]) {
+    const single = preview('config', original, edit);
+    assert.match(single.notes[0], /next active poll/);
+    assert.ok(!/alternate|fixture-marker|example\./.test(JSON.stringify(single)));
+  }
+  assert.deepEqual(preview('config', config, { plex_library_id: '2' }).notes, []);
+  assert.deepEqual(preview('config', config, { plex_url: '', plex_token: '' }).notes, []);
+});
+
+test('GoStorm edits keep the loopback boundary, never expose addresses and distinguish startup', () => {
+  const running = { ...config, gostorm_url: 'http://127.0.0.1:8090' };
+  const blank = preview('config', running, { gostorm_url: '' });
+  assert.deepEqual(blank.rows, []);
+  assert.deepEqual(blank.notes, []);
+  assert.match(matches('gostorm_url')[0].hint, /blank.*running/i);
+  for (const address of ['http://localhost:8091', 'https://127.255.0.1:8080', 'http://[::1]',
+    'http://[0:0:0:0:0:0:0:1]', 'http://[::ffff:127.0.0.2]/fixture-marker']) {
+    const draft = preview('config', running, { gostorm_url: address });
+    assert.equal(draft.rows[0].impact, 'Next health check');
+    assert.match(draft.notes[0], /health check.*fail.*before.*restart/i);
+    assert.match(draft.notes[0], /library.*restart/i);
+    assert.ok(!/https?:|fixture-marker|localhost|127\./.test(JSON.stringify(draft)));
+  }
+  for (const address of ['invalid', ' ', 'http://example.org', 'http://localhost.example.org',
+    'http://127.1', 'http://128.0.0.1', 'http://[::2]', 'http://[::ffff:128.0.0.1]']) {
+    assert.throws(() => preview('config', running, { gostorm_url: address }), /loopback/);
+  }
+});
+
+test('mixed activation keeps both immediate risks and the fixed startup concurrency visible', () => {
+  const draft = preview('config', config, { gostorm_url: 'http://localhost:8090',
+    master_concurrency_limit: '31', plex_url: config.plex.url + '/alternate' });
+  assert.deepEqual(draft.rows.map(row => row.impact), ['Cache priority and restart', 'Next health check', 'Next active poll']);
+  const notes = draft.notes.join(' ');
+  assert.match(notes, /aggressive cache.*priority/i);
+  assert.match(notes, /FUSE.*restart/);
+  assert.match(notes, /health check.*fail/i);
+  assert.match(notes, /next active poll/);
+});
+
+test('GoStorm path escapes require two hexadecimal digits and preserve encoded bytes', () => {
+  for (const path of ['/%zz', '/end%', '/end%a', '/%20%2x', '/bad%/next']) {
+    assert.throws(() => preview('config', config, { gostorm_url: 'http://localhost' + path }), /loopback/);
+  }
+  for (const path of ['/two%20words', '/%2f%25%AF', '/%E2%82%AC']) {
+    const address = 'http://localhost' + path;
+    assert.equal(submission('config', config, { ...baseline('config', config), gostorm_url: address }).gostorm_url, address);
+  }
 });

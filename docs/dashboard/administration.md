@@ -72,6 +72,51 @@ form must load successfully before it can save. Core owns the SSD warmup
 quota. Leave the Plex token blank to retain the stored credential.
 Changing the Plex server address can require a replacement token.
 
+### Review changes before saving
+
+Each form compares its own submission with the last loaded values. Choose
+**Review changes** to jump to the preview above the save button. Select
+a field there to return to its control, including advanced options. The
+preview includes automatic changes such as switching off Adaptive Shield
+when Smart Responsive Mode is off. Reverting an edit removes it. Invalid
+input clears the preview until corrected. Editing and reviewing send no
+requests. Paths, URLs and credentials stay out of the preview.
+
+The comparison cannot detect another administrator's edits or pending
+file changes. A successful save confirms storage. Check activation separately.
+
+- **Save Config** reloads Core configuration. Logging and read thresholds
+  can change on reload. Restart Core separately for startup settings
+  such as mount paths, the listener port and SSD quota. Environment
+  overrides can still take precedence after a save.
+- **Apply Settings** can affect new readers or new caches while existing
+  ones retain their previous settings. Changes that rebuild GoStorm
+  require confirmation and can interrupt playback. Private torrents
+  still exclude DHT, PEX and public tracker fallback.
+
+**Verify the Plex destination before saving.** With Dashboard Plex polling
+enabled and readers open, Core can send the effective token to a changed
+destination on the next active poll, before any restart. Environment
+settings can override the saved URL or token. Re-entering a token does
+not replace an environment token. The library client keeps the address,
+token and section IDs from startup until Core restarts.
+
+**GoStorm URL** must use a loopback host in scoped mode. Leave it blank
+to keep the running value. For edits, use HTTP or HTTPS with `localhost`,
+a full IPv4 address in `127.0.0.0/8` or IPv6 loopback. Core uses the
+effective address on its next health check. An unreachable destination
+can make that check fail before any restart. The library client keeps its
+startup address until Core restarts.
+
+**Master Concurrency** can affect aggressive cache priority the next time
+Core enables it. The number of data request slots and the FUSE background
+request limit change only after a Core restart.
+
+### Warmup and restart impact
+
+The engine preview uses Core's reported `warmup_dir` to explain precedence.
+If Core settings are unavailable, check the file before restarting.
+
 Core reads **Use Warmup Cache** and **Warmup files path** at startup.
 When Core sets `warmup_dir`, that directory takes precedence and Core
 ignores both engine controls. Otherwise, restart Core after changing

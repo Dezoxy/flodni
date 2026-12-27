@@ -34,7 +34,8 @@ section('config', 'Paths', [
   ['prepare_subtitle_plans_on_add', 'Prepare subtitle plans during warm on add', 'checkbox', 'Use verified local data. Requires warm on add and persistent subtitle plans.'],
 ]);
 section('config', 'Connectivity & Rescue', [
-  ['gostorm_url', 'GoStorm URL', 'text', '', advanced],
+  ['gostorm_url', 'GoStorm URL', 'text',
+    'Use a loopback address. Leave blank to keep the running value. A bad address can break health checks immediately.', advanced],
   ['metrics_port', 'Metrics Port', 'number',
     'If you change this port, update DASHBOARD_CORE_URL and restart Dashboard after restarting Core.',
     { ...port, min: 1 }],
@@ -131,10 +132,29 @@ export function baseline(form, data) {
   return values;
 }
 
+// Core checks the host again on save. Require the full IPv4 literal here
+// because browsers also resolve short forms that Go rejects as non-loopback.
+function engineAddressError(value, original) {
+  if (!value || value === original) return '';
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1];
+  // Check escapes before the browser normalizes away any dot segments.
+  const malformedEscape = /%(?![0-9a-f]{2})/i.test(value.split(/[?#]/, 1)[0]);
+  if (authority && !malformedEscape && URL.canParse(value)) {
+    const { hostname } = new URL(value);
+    const host = authority.replace(/:\d+$/, '');
+    if (host === hostname && (host === 'localhost' || /^127\.\d+\.\d+\.\d+$/.test(host))) return '';
+    if (host.startsWith('[') && host.endsWith(']') &&
+        (hostname === '[::1]' || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(hostname))) return '';
+  }
+  return 'Enter an HTTP or HTTPS loopback address or leave this field blank.';
+}
+
 export function submission(form, data, values) {
   const previous = baseline(form, data);
   const updated = { ...data };
   if (form === 'config') {
+    const error = engineAddressError(values.gostorm_url, data.gostorm_url);
+    if (error) throw Error(error);
     delete updated.plex_token_source;
     updated.plex = { ...data.plex };
     if (originChanged(values.plex_url, data.plex.url) && !values.plex_token.trim()) {
@@ -159,6 +179,103 @@ export function submission(form, data, values) {
     if (!updated.ResponsiveMode) updated.AdaptiveShield = false;
   }
   return updated;
+}
+
+// GoStorm applies these defaults to nonpositive inputs before comparing
+// settings. Keep the submitted values and existing confirmation checks intact.
+const engineDefaults = { ConnectionsLimit: 25, TorrentDisconnectTimeout: 30 };
+const privateRule = 'Private torrents still exclude DHT, PEX and public tracker fallback.';
+
+// Mirror Core's reload boundary and GoStorm's field classes. These describe
+// what a successful save can affect, not an observation of the running service.
+function impact({ form, key }) {
+  if (form === 'config') {
+    if (key === 'gostorm_url') return 'Next health check';
+    if (key === 'master_concurrency_limit') return 'Cache priority and restart';
+    if (key === 'plex.url' || key === 'plex.token') return 'Next active poll';
+    return ['read_ahead_budget_mb', 'streaming_threshold_kb', 'log_level', 'warm_catchup_evict_never_played'].includes(key)
+      ? 'On reload' : 'Restart Core';
+  }
+  if (clientKeys.includes(key)) return 'Engine restart';
+  return ({
+    CacheSize: 'New caches', ReaderReadAHead: 'Next calculation', ResponsiveMode: 'New readers',
+    AdaptiveShield: 'Next piece', RetrackersMode: 'New torrents', TorrentDisconnectTimeout: 'Next idle timer',
+    UseDisk: 'Engine cleanup', TorrentsSavePath: 'Engine cleanup',
+  })[key] || 'Unknown';
+}
+
+// Only numbers, switches and known choices may be echoed. Even a path can
+// contain credentials. Never carry the original field value into a DOM node.
+function previewValue({ key, type, choices, unlimited }, value, next) {
+  if (type === 'password') return next ? 'Replace' : 'Hidden';
+  if (type === 'text') return !value ? 'Empty' : next ? 'New value hidden' : 'Hidden';
+  if (type === 'checkbox') return (negative.includes(key) ? !value : value) ? 'On' : 'Off';
+  if (key === 'log_level') return choices.includes(value) ? value : 'Other';
+  if (key === 'RetrackersMode') return choices[value] ?? 'Other';
+  if (key === 'CacheSize') return value % mib ? value + ' bytes' : value / mib + ' MB';
+  if (key === 'ReaderReadAHead') return value + '%';
+  if (unlimited && !value) return 'Unlimited';
+  if (key === 'PeersListenPort' && !value) return 'Random';
+  if (next && value <= 0 && engineDefaults[key]) return value + ' (uses ' + engineDefaults[key] + ')';
+  return String(value);
+}
+
+function plexWarning(original, url, token) {
+  const changed = url && url !== original.plex.url;
+  if (!changed && !token) return '';
+  const destination = changed ? 'a changed destination' : 'the configured server';
+  const override = original.plex_token_source === 'env'
+    ? 'The environment token takes precedence. The environment can also override the address.'
+    : 'Environment settings can override the address and token.';
+  return 'After saving, Core can send the effective token to ' + destination +
+    ' on the next active poll, before any restart. ' + override +
+    ' The library client keeps its startup settings until Core restarts.';
+}
+
+export function previewChanges(kind, original, submitted, core) {
+  const rows = [];
+  const notes = [];
+  const warnings = [];
+  let disruptive = false;
+  let warmup = false;
+  for (const field of fields) {
+    const { form, key, label, name } = field;
+    if (form !== kind) continue;
+    const read = data => key.startsWith('plex.') ? data.plex[key.slice(5)] : data[key];
+    const before = read(original);
+    const after = read(submitted);
+    if (before === after) continue;
+    const unchanged = typeof after === 'number' && after <= 0 && engineDefaults[key] === before;
+    rows.push({ name, label, from: previewValue(field, before, false),
+      to: previewValue(field, after, true), impact: unchanged ? 'Same limit' : impact(field) });
+    if (unchanged && key === 'ConnectionsLimit') {
+      notes.push('The default matches the loaded limit. Changing the submitted value still requires confirmation.');
+    }
+    disruptive ||= !unchanged && clientKeys.includes(key);
+    warmup ||= key === 'UseDisk' || key === 'TorrentsSavePath';
+    if (key === 'log_level' && after === 'ERROR') notes.push('Core treats ERROR as INFO.');
+    if (key === 'gostorm_url') {
+      warnings.push('The next health check can fail immediately after saving, before a restart. The library keeps its startup address until Core restarts.');
+    }
+    if (key === 'master_concurrency_limit') {
+      notes.push('New aggressive cache priority decisions can use the reloaded limit. Request slots and FUSE concurrency stay fixed until Core restarts.');
+    }
+    if (key === 'metrics_port') notes.push('Update DASHBOARD_CORE_URL and restart Dashboard after Core.');
+    if (['DisableDHT', 'DisablePEX', 'RetrackersMode'].includes(key)) {
+      if (!notes.includes(privateRule)) notes.push(privateRule);
+    }
+  }
+  const pollWarning = kind === 'config' && plexWarning(original, submitted.plex.url, submitted.plex.token);
+  if (pollWarning) warnings.push(pollWarning);
+  if (disruptive) warnings.push('An engine restart drops active torrents and interrupts playback. Confirmation required.');
+  if (warmup) {
+    notes.push(typeof core?.warmup_dir !== 'string'
+      ? 'Core warmup precedence is unknown. Check warmup_dir before restarting.'
+      : core.warmup_dir ? 'Core reports warmup_dir. It takes precedence over both engine controls at startup.'
+      : 'Restart Core to read these warmup settings. The running Core cache stays unchanged.');
+    notes.push('GoStorm can delete files in the engine warmup directory. Use a dedicated cache directory.');
+  }
+  return { rows, notes: [...warnings, ...notes], disruptive, warningCount: warnings.length };
 }
 
 export function rangeBounds(value, min, max, step) {
@@ -343,6 +460,7 @@ function makeField(field, showMode) {
   }
   input.oninvalid = () => {
     if (field.advanced) showMode('advanced');
+    if (key === 'gostorm_url') warning.textContent = '';
     error.textContent = input.validity.valueMissing ? 'This field is required.'
       : input.validity.rangeUnderflow ? 'Enter at least ' + input.min + '.'
       : input.validity.rangeOverflow ? 'Enter at most ' + input.max + '.'
@@ -384,6 +502,78 @@ function makeField(field, showMode) {
   return { group, input, populate, warning, clearError };
 }
 
+function formSubmission(panel) {
+  const values = Object.fromEntries(Object.entries(panel.controls).map(([name, { input }]) =>
+    [name, input.type === 'checkbox' ? input.checked : input.value]));
+  return submission(panel.kind, panel.data, values);
+}
+
+function changePreview(id, config, controls, showMode) {
+  const section = element('section', 'settings-preview', '', id + '-preview');
+  const title = element('h3', '', config ? 'Core changes' : 'Engine changes', id + '-preview-title');
+  section.tabIndex = -1;
+  section.setAttribute('aria-labelledby', title.id);
+  const review = button('Review changes', id + '-review');
+  review.setAttribute('aria-controls', section.id);
+  review.onclick = () => {
+    section.focus({ preventScroll: true });
+    section.scrollIntoView({ block: 'center' });
+  };
+  const count = status(id + '-summary');
+  const list = element('ul');
+  const details = element('div', 'settings-notes');
+  section.append(title, count, list, details);
+
+  function row({ label, name, from, to, impact }) {
+    const item = element('li');
+    const edit = button(label);
+    const { input, group } = controls[name];
+    if (impact === 'Engine restart' || impact === 'Restart Core') item.classList.add('needs-restart');
+    edit.onclick = () => {
+      if (group.hidden) showMode('advanced');
+      const target = input.disabled ? group : input;
+      if (input.disabled) group.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: 'center' });
+    };
+    const delta = element('span', 'settings-delta');
+    delta.append(element('span', 'muted', from), element('span', '', ' → '), element('strong', '', to));
+    item.append(edit, delta, element('small', '', impact));
+    return item;
+  }
+
+  function update(panel, core) {
+    let draft;
+    if (panel.data && !panel.busy && !panel.save.disabled) {
+      try {
+        if (Object.values(controls).every(({ input }) => input.validity.valid)) {
+          draft = previewChanges(panel.kind, panel.data, formSubmission(panel), core);
+        }
+      } catch {
+        // Invalid drafts must never leave the last valid preview visible.
+      }
+    }
+    const size = draft?.rows.length;
+    const invalid = !panel.save.disabled && !draft;
+    const summary = panel.save.disabled ? 'Preview unavailable' : invalid ? 'Check the form to preview changes.'
+      : size ? size + (size === 1 ? ' change' : ' changes') : 'No changes';
+    if (count.textContent !== summary) count.textContent = summary;
+    count.classList.toggle('settings-warning', invalid);
+    section.classList.toggle('has-changes', !!size);
+    review.disabled = !size;
+    list.replaceChildren(...(draft?.rows.map(row) ?? []));
+    details.replaceChildren();
+    if (!size) return;
+    for (const [index, note] of draft.notes.entries()) {
+      details.append(element('p', index < draft.warningCount ? 'settings-warning' : '', note));
+    }
+    details.append(element('p', 'muted', config
+      ? 'Save writes the file and reloads Core configuration. Startup settings wait for a separate restart. Environment overrides still apply.'
+      : 'Apply saves this form only. A successful save confirms storage. Activation depends on when the engine reads each setting.'));
+  }
+  return { section, review, update };
+}
+
 function makeForm(kind, showMode) {
   const config = kind === 'config';
   const id = config ? 'flodni' : 'gostorm';
@@ -392,7 +582,7 @@ function makeForm(kind, showMode) {
   const heading = element('header', 'panel-head');
   const title = element('h2', '', config ? 'Core · Flodni FUSE' : 'GoStorm Engine', id + '-title');
   form.setAttribute('aria-labelledby', title.id);
-  heading.append(title, element('p', 'muted', config ? 'Restart Core after saving to apply all changes.'
+  heading.append(title, element('p', 'muted', config ? 'Some changes take effect on save. Restart Core separately for startup settings.'
     : 'Some changes restart the engine. Core reads warmup settings at startup.'));
   form.append(heading);
   const controls = {};
@@ -410,18 +600,32 @@ function makeForm(kind, showMode) {
     if (name === 'Cache & Data') group.append(element('p', 'muted', '', 'readahead-metric'));
     form.append(group);
   }
+  if (config) {
+    const { plex_url: url, plex_token: token } = controls;
+    url.warning.setAttribute('role', 'status');
+    token.input.setAttribute('aria-describedby', token.input.getAttribute('aria-describedby') + ' ' + url.warning.id);
+  }
+  const preview = changePreview(id, config, controls, showMode);
+  heading.append(preview.review);
+  form.append(preview.section);
   const save = button(config ? 'Save Config' : 'Apply Settings');
   save.type = 'submit';
+  save.setAttribute('aria-describedby', id + '-summary');
   save.disabled = true;
   const message = status(id + '-status');
   const actions = element('div', 'settings-actions');
   actions.append(save, message);
   form.append(actions);
-  return { kind, form, controls, message, save, busy: false, data: null };
+  return { kind, form, controls, message, save, preview, busy: false, data: null };
 }
 
-function syncToken(panel) {
-  const { plex_url: url, plex_token: token } = panel.controls;
+function syncConfig(panel) {
+  const { gostorm_url: engine, plex_url: url, plex_token: token } = panel.controls;
+  const addressError = engineAddressError(engine.input.value, panel.data.gostorm_url);
+  engine.input.setCustomValidity(addressError);
+  if (!engine.input.hasAttribute('aria-invalid')) engine.warning.textContent = addressError;
+  const warning = plexWarning(panel.data, url.input.value, token.input.value);
+  if (url.warning.textContent !== warning) url.warning.textContent = warning;
   const changed = originChanged(url.input.value, panel.data.plex.url);
   token.input.required = changed;
   token.input.setCustomValidity(changed && token.input.value && !token.input.value.trim()
@@ -517,7 +721,9 @@ async function render(container, { signal, denySettings }) {
       for (const { input } of Object.values(panel.controls)) input.disabled = disabled;
     }
     syncEngine(engine);
+    if (config.data) syncConfig(config);
     updateMetric(container, config, engine);
+    for (const panel of panels) panel.preview.update(panel, config.data);
   }
 
   function report(message, text, failed = false) {
@@ -539,7 +745,7 @@ async function render(container, { signal, denySettings }) {
         control.populate(values[name], data.plex_token_source);
       }
       panel.data = data;
-      if (panel === config) syncToken(config);
+      if (panel === config) syncConfig(config);
       report(panel.message, success);
     } catch {
       if (!signal.aborted) {
@@ -553,11 +759,9 @@ async function render(container, { signal, denySettings }) {
 
   async function save(panel) {
     if (panel.save.disabled || signal.aborted) return;
-    const values = Object.fromEntries(Object.entries(panel.controls).map(([name, { input }]) =>
-      [name, input.type === 'checkbox' ? input.checked : input.value]));
     let data;
     try {
-      data = submission(panel.kind, panel.data, values);
+      data = formSubmission(panel);
     } catch {
       report(panel.message, 'Check the settings and enter valid values.', true);
       return;
@@ -578,7 +782,7 @@ async function render(container, { signal, denySettings }) {
       if (signal.aborted) return;
       if (result === null) report(panel.message, 'Apply cancelled.');
       else if (result === 200) {
-        await load(panel, panel === config ? 'Config saved. Restart Core to apply.' : engineSaveMessage(panel.data, data));
+        await load(panel, panel === config ? 'Config saved. Restart Core for startup settings.' : engineSaveMessage(panel.data, data));
       } else report(panel.message, result === 409 && panel === config
         ? 'Config conflict. Check the file and re-enter the Plex token if the server changed.'
         : 'Save refused (HTTP ' + result + '). Check your settings.', true);
@@ -601,9 +805,10 @@ async function render(container, { signal, denySettings }) {
     panel.form.oninput = () => {
       if (!panel.data || panel.busy) return;
       report(panel.message, '');
-      if (panel === config) syncToken(config);
+      if (panel === config) syncConfig(config);
       else syncEngine(engine);
       updateMetric(container, config, engine);
+      panel.preview.update(panel, config.data);
     };
     panel.form.onsubmit = event => {
       event.preventDefault();

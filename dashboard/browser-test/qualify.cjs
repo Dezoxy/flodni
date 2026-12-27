@@ -1559,6 +1559,7 @@ async function settings(page, lab) {
     lab.traffic.length = lab.sources.length = admin.calls.length = 0;
   }
   admin.identity = 'approved';
+  admin.config = { ...admin.config, plex_token_source: 'env' };
   await page.reload();
   await page.waitForSelector('#gostorm-form button[type=submit]:enabled');
   await page.waitForSelector('#flodni-form button[type=submit]:enabled');
@@ -1569,15 +1570,69 @@ async function settings(page, lab) {
   assert.equal(await field('disableDHT').isChecked(), false);
   assert.match(await page.locator('#readahead-metric').innerText(), /96 MB .*256 MB/);
 
+  const coreDraft = page.locator('#flodni-preview');
+  const engineDraft = page.locator('#gostorm-preview');
+  const beforeEdits = admin.calls.length;
+  assert.match(await coreDraft.innerText(), /No changes/);
+  assert.match(await engineDraft.innerText(), /No changes/);
+  await field('disk_warmup_quota_gb').fill('26');
+  await field('disableDHT').check();
+  await field('plex_url').fill('https://example.org');
+  const plexWarning = page.locator('#setting-plex_url-warning');
+  assert.match(await plexWarning.innerText(), /environment token/);
+  assert.match(await coreDraft.innerText(), /Check the form/);
+  assert.equal(await coreDraft.locator('li').count(), 0);
+  await field('plex_token').fill('fixture-marker');
+  assert.equal(await coreDraft.locator('li').count(), 3);
+  assert.match(await coreDraft.locator('.settings-notes .settings-warning').innerText(),
+    /changed destination.*next active poll.*before.*restart/);
+  assert.ok(!/fixture-marker|example\./.test(await plexWarning.innerHTML()));
+  assert.ok(!/fixture-marker|example\./.test(await coreDraft.innerHTML()));
+  assert.match(await engineDraft.innerText(), /drops active torrents/);
+  await page.locator('#gostorm-review').press('Enter');
+  assert.ok(await engineDraft.evaluate(node => node === document.activeElement));
+  await engineDraft.getByRole('button', { name: /Enable DHT/ }).press('Enter');
+  assert.ok(await field('disableDHT').evaluate(node => node === document.activeElement));
   await search.fill('network PeersListenPort');
   assert.equal(await page.locator('#search-results button').count(), 1);
   await search.press('Enter');
   await page.waitForSelector('[name=peersListenPort]:focus');
-  for (const width of [1440, 390, 320]) {
-    await page.setViewportSize({ width, height: 844 });
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= width,
-      'settings overflow at ' + width);
+  const destination = field('gostorm_url');
+  await destination.fill('https://example.org');
+  assert.match(await coreDraft.innerText(), /Check the form/);
+  await config.click();
+  assert.equal(await destination.getAttribute('aria-invalid'), 'true');
+  assert.equal(admin.calls.length, beforeEdits);
+  await destination.fill('http://127.0.0.1:8091/fixture-marker');
+  await field('master_concurrency_limit').fill('31');
+  assert.match(await coreDraft.innerText(), /health check.*fail.*before.*restart/i);
+  assert.match(await coreDraft.innerText(), /aggressive cache.*priority/i);
+  assert.equal(await coreDraft.locator('.settings-notes .settings-warning').count(), 2);
+  assert.ok(!/fixture-marker|example\.|127\./.test(await coreDraft.innerHTML()));
+  for (const theme of ['Light', 'Dark']) {
+    await page.setViewportSize({ width: 1440, height: 844 });
+    await page.getByText(theme, { exact: true }).click();
+    for (const width of [1440, 390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= width,
+        'settings overflow at ' + width);
+      for (const draft of [coreDraft, engineDraft]) {
+        assert.ok(await draft.evaluate(node => node.scrollWidth <= node.clientWidth));
+      }
+    }
   }
+  await page.locator('#flodni-review').tap();
+  assert.ok(await coreDraft.evaluate(node => node === document.activeElement));
+  await destination.fill('');
+  await field('master_concurrency_limit').fill(String(admin.config.master_concurrency_limit));
+  await field('plex_url').fill(admin.config.plex.url);
+  await field('plex_token').fill('');
+  assert.equal(await plexWarning.textContent(), '');
+  await field('disk_warmup_quota_gb').fill('15');
+  await field('disableDHT').uncheck();
+  assert.match(await coreDraft.innerText(), /No changes/);
+  assert.match(await engineDraft.innerText(), /No changes/);
+  assert.equal(admin.calls.length, beforeEdits);
   await page.locator('[data-mode=simple]').click();
   assert.ok(await field('peersListenPort').isHidden());
   await search.fill('ssd quota');
@@ -1591,10 +1646,11 @@ async function settings(page, lab) {
   assert.equal(await field('disk_warmup_quota_gb').inputValue(), '36');
   assert.equal(await field('plex_token').inputValue(), '');
   assert.equal(admin.config.disk_warmup_quota_gb, 15);
+  assert.equal(await coreDraft.locator('li').count(), 1);
   admin.refuseConfig = false;
   await field('disk_warmup_quota_gb').fill('37');
   await config.click();
-  await page.locator('#flodni-status', { hasText: 'Config saved. Restart Core to apply.' }).waitFor();
+  await page.locator('#flodni-status', { hasText: 'Config saved. Restart Core for startup settings.' }).waitFor();
   assert.equal(admin.config.disk_warmup_quota_gb, 37);
   assert.equal(admin.config.plex.token, '');
   assert.equal(admin.config.dynamic_cache_quota, true);
@@ -1606,9 +1662,19 @@ async function settings(page, lab) {
     if (consent) await dialog.accept();
     else await dialog.dismiss();
   });
+  await page.waitForSelector('#flodni-form button[type=submit]:enabled');
+  assert.match(await coreDraft.innerText(), /No changes/);
+  await field('enableIPv6').check();
+  await engine.click();
+  await page.locator('#gostorm-status', { hasText: 'Apply cancelled.' }).waitFor();
+  assert.match(prompts.shift(), /EnableIPv6/);
+  assert.deepEqual(admin.forced, []);
+  assert.equal(await engineDraft.locator('li').count(), 1);
+  await field('enableIPv6').uncheck();
   const warmupPath = field('torrentsSavePath');
   for (const blank of ['', '   ']) {
     await warmupPath.fill(blank);
+    assert.match(await engineDraft.innerText(), /Check the form/);
     await engine.click();
     assert.equal(await warmupPath.getAttribute('aria-invalid'), 'true');
     assert.deepEqual(admin.forced, []);
@@ -1620,13 +1686,17 @@ async function settings(page, lab) {
   await warmupPath.fill(admin.engine.TorrentsSavePath);
   await field('responsiveMode').uncheck();
   assert.ok(await field('adaptiveShield').isDisabled());
+  assert.equal(await engineDraft.locator('li').count(), 2);
   await engine.click();
   await page.locator('#gostorm-status', { hasText: /^Engine settings saved\.$/ }).waitFor();
   assert.equal(admin.engine.AdaptiveShield, false);
   assert.equal(admin.engine.CacheSize, 128 * 1048576 + 8);
   assert.deepEqual(prompts, []);
+  await page.waitForSelector('#gostorm-form button[type=submit]:enabled');
+  assert.match(await engineDraft.innerText(), /No changes/);
   admin.conflict = true;
   await field('useDisk').uncheck();
+  assert.match(await engineDraft.innerText(), /takes precedence/);
   await engine.click();
   await page.locator('#gostorm-status', { hasText: 'Apply cancelled.' }).waitFor();
   assert.match(prompts.shift(), /active playback/);
@@ -1638,6 +1708,12 @@ async function settings(page, lab) {
   assert.match(prompts.shift(), /active playback/);
   assert.deepEqual(admin.forced, [false, false, false, true]);
   assert.equal(admin.engine.UseDisk, false);
+  await field('enableIPv6').check();
+  await engine.click();
+  await page.locator('#gostorm-status', { hasText: /^Engine settings saved\.$/ }).waitFor();
+  assert.match(prompts.shift(), /EnableIPv6/);
+  assert.deepEqual(admin.forced, [false, false, false, true, true]);
+  assert.equal(admin.engine.EnableIPv6, true);
 
   const restart = page.locator('#btn-restart');
   await page.waitForSelector('#btn-restart:enabled');
