@@ -28,7 +28,7 @@ var (
 	ErrInvalidNZB  = errors.New("invalid or oversized NZB")
 	ErrUnsupported = errors.New("unsupported Usenet release")
 	archiveVolume  = regexp.MustCompile(`(?i)\.(` + archiveSuffix + `)$`)
-	rarName        = regexp.MustCompile(`(?i)^(.+?)\.(?:(?:part([0-9]+)\.)?rar|r([0-9]{2}))$`)
+	rarName        = regexp.MustCompile(`(?i)^(.+?)\.(?:(?:part([0-9]+)\.)?rar|r([0-9]{2})|(?-i:[sS])([0-9]{2}))$`)
 	sample         = regexp.MustCompile(`(?i)(^|[ ._-])sample([ ._-]|$)`)
 	yencSuffix     = regexp.MustCompile(`(?i)\s+yenc\b.*$`)
 	countedMarker  = regexp.MustCompile(`(?i)^\[[0-9]+/[0-9]+\] | [0-9]+ bytes yenc\b`)
@@ -167,9 +167,10 @@ func skippedNameDetail(current rejectionDetail, extension string) rejectionDetai
 }
 
 // orderedRAR accepts one family. Modern sets start at part1.rar and old
-// sets start at .rar, followed by .r00 through .r99. Place each whole record
-// by number so gaps, repeats and aliases like part1 and part01 fail closed.
-func orderedRAR(records []record) ([]record, error) {
+// sets start at .rar, followed by .r00 through .r99 and optionally .s00
+// through .s26. Place whole records by number to reject gaps and aliases.
+func orderedRAR(records []record, allowExtended bool) ([]record, error) {
+	const oldRARCount = 101 // .rar and .r00 through .r99
 	if len(records) < 2 || len(records) > maxVolumes {
 		return nil, reject(reasonNZBArchiveVolumes, ErrUnsupported)
 	}
@@ -186,6 +187,12 @@ func orderedRAR(records []record) ([]record, error) {
 		} else if !strings.EqualFold(base, match[1]) || modern != (match[2] != "") {
 			return nil, reject(reasonNZBArchiveVolumes, ErrUnsupported)
 		}
+		// Keep the longer legacy layout limited to one exact, untagged
+		// family without skipped unknown files or ambiguous embedded names.
+		if !modern && len(records) > oldRARCount &&
+			(!allowExtended || match[1] != base || !safeFlatName(base) || hasEmbeddedSuffix(r.Name)) {
+			return nil, reject(reasonNZBArchiveVolumes, ErrUnsupported)
+		}
 		n := 1
 		if modern {
 			part, err := strconv.Atoi(match[2])
@@ -196,6 +203,9 @@ func orderedRAR(records []record) ([]record, error) {
 		} else if match[3] != "" {
 			suffix, _ := strconv.Atoi(match[3]) // exactly two digits
 			n = suffix + 2
+		} else if match[4] != "" {
+			suffix, _ := strconv.Atoi(match[4]) // exactly two digits
+			n = oldRARCount + 1 + suffix
 		}
 		if n < 1 || n > len(out) || out[n-1].Name != "" {
 			return nil, reject(reasonNZBArchiveVolumes, ErrUnsupported)
@@ -446,7 +456,7 @@ func (a *nzbAdmission) parse(data []byte, acceptPassword bool) ([]record, error)
 		return nil, reject(reasonNZBPassword, ErrUnsupported)
 	}
 	if archive {
-		ordered, err := orderedRAR(records)
+		ordered, err := orderedRAR(records, !passwordTag && !otherFile)
 		if err != nil {
 			return nil, err
 		}

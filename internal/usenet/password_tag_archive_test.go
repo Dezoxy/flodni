@@ -40,7 +40,12 @@ func taggedArchiveVideo(extension string) []byte {
 }
 
 func rar5TaggedFixtureVolumes(name string, video []byte, fault string) [][]byte {
-	split := []int{0, taggedArchiveSplit1, taggedArchiveSplit2, len(video)}
+	return rar5FixtureVolumes(name, video, fault, taggedArchiveSplit1, taggedArchiveSplit2)
+}
+
+func rar5FixtureVolumes(name string, video []byte, fault string, split ...int) [][]byte {
+	split = append([]int{0}, split...)
+	split = append(split, len(video))
 	var volumes [][]byte
 	for i := range len(split) - 1 {
 		part := video[split[i]:split[i+1]]

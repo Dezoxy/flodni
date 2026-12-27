@@ -153,7 +153,7 @@ handle an absent or unrecognized code using the existing status rules.
 |---|---|
 | `nzb_invalid`, `nzb_too_large`, `nzb_body_unreadable`, `nzb_segment_gap` | Invalid or unreadable request, oversized input, or noncontiguous NZB segment numbers. |
 | `nzb_subject_unsupported`, `nzb_no_supported_video`, `nzb_mixed_layout`, `nzb_archive_volumes`, `nzb_password_layout` | The NZB declaration does not describe a supported selection. |
-| `boundary_geometry`, `boundary_video_signature`, `plaintext_video_unverified` | The verified endpoint articles do not prove the expected byte layout, video signature or clear video. |
+| `boundary_geometry`, `boundary_video_signature`, `plaintext_video_unverified` | The verified articles do not prove the expected byte layout, video signature or clear video. |
 | `archive_header`, `archive_member`, `archive_compression`, `archive_span`, `archive_tail` | The archive headers, selected member, storage method or byte offsets do not meet admission rules. |
 | `archive_encryption`, `archive_password_unavailable`, `archive_password_unverified`, `archive_kdf_limit` | Flodni could not establish supported encrypted access using the NZB password and its configured key. |
 | `manifest_layout` | The verified selection does not form a valid manifest. |
@@ -292,8 +292,12 @@ off leaves existing imports readable without their indexes.
 - Direct MKV or MP4 with safe names, recognizable EBML or MP4 headers
   and contiguous numbered parts. Direct manifests keep their IDs.
 - One video split across 2–128 stored RAR4 or RAR5 volumes.
-  Use one contiguous `.part01.rar` family or `.rar`, `.r00` through
-  `.r99`. Volume names must be flat. A single video member may use a safe
+  Use one contiguous `.part01.rar` family or `.rar` followed by `.r00`
+  through `.r99`. A clear family without a password tag can continue
+  after `.r99` with `.s00` through `.s26`. This longer sequence requires
+  a byte-identical stem on every volume, no ambiguous embedded suffixes
+  and no extra files except flat PAR2, SFV or NFO sidecars.
+  Volume names must be flat. A single video member may use a safe
   relative path with no sample components. Its complete path must match byte
   for byte across volumes.
   Flodni exposes only the basename and never creates archive directories.
@@ -328,12 +332,15 @@ off leaves existing imports readable without their indexes.
 - For a tagged video, Matroska needs its initial video track metadata before
   the first Cluster, without content encodings. MP4 needs conventional
   metadata, a recognized clear video sample entry and nonempty video tables.
-  For direct posts, Flodni starts with the verified endpoint articles. If
-  the parser runs out of metadata and the decoded article stride is at most
-  1 MiB, it can use one more verified article. For Matroska this extends the
-  prefix by one article. For MP4 the article must cover the offset where the
-  parser reached a gap. Protected, invalid or still-incomplete metadata
-  fails admission. For archives, only the first article of the first volume
+  For direct posts requiring this check, Flodni starts with the verified
+  endpoints. Only a gap in the metadata read can trigger a further fetch.
+  It may fetch up to two interior articles totaling at most 1 MiB of
+  decoded video. With a stride above 512 KiB only one fits. Above 1 MiB
+  it uses the original endpoint checks alone. Matroska extends the
+  contiguous prefix and reuses the verified tail if reached. For MP4
+  each article must cover the offset where the parser reached a gap.
+  Protected, invalid or still-incomplete metadata fails admission.
+  For archives, only the first article of the first volume
   and the last article of the final volume are used, clipped to the member.
   For encrypted members, those endpoints must also cover the ciphertext
   needed to decrypt the metadata.
@@ -685,11 +692,12 @@ The first input line must contain compact JSON with `address`,
 `username` and `password` only. The standalone probe uses the default
 connection limit and a temporary catalog. Keep the input private, outside
 the build context. The rest is raw NZB.
-The probe spends provider bandwidth on endpoint probes and checks all
-selected IDs with STAT. It samples up to 4 KiB at the beginning, middle
-and end of the largest file. It generates an ephemeral archive key for its
-temporary catalog, so it needs no recovery key file or extra input. It
-cleans up the catalog before returning and uses no mount.
+The probe spends provider bandwidth on endpoint probes, any direct
+metadata continuations and STAT checks for all selected IDs. It samples
+up to 4 KiB at the beginning, middle and end of the largest file. It
+generates an ephemeral archive key for its temporary catalog, so it needs
+no recovery key file or extra input. It cleans up the catalog before
+returning and uses no mount.
 
 An `OK` line and exit zero indicate success. Exit 2 means invalid input,
 3 means an unsupported layout or missing article and 4 means an I/O,
