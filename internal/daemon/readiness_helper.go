@@ -23,6 +23,7 @@ const (
 	readinessLimit       = 2
 	readinessUnavailable = 1  // helper exit codes, never media bytes
 	readinessMismatch    = 42 // distinguish from a Go runtime failure (2)
+	readinessSetupFailed = 43
 )
 
 type readinessSlots struct {
@@ -137,7 +138,7 @@ type mountedReadRequest struct {
 func (s *readinessSupervisor) sample(ctx context.Context, target readinessTarget, lease *os.File) string {
 	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
-		return "unavailable"
+		return "helper_failure"
 	}
 	parent := os.NewFile(uintptr(pair[0]), "readiness-parent")
 	child := os.NewFile(uintptr(pair[1]), "readiness-child")
@@ -149,7 +150,7 @@ func (s *readinessSupervisor) sample(ctx context.Context, target readinessTarget
 	_ = child.Close()
 	if err != nil {
 		_ = parent.Close()
-		return "unavailable"
+		return "helper_failure"
 	}
 
 	// No mount path goes to the helper until we know its locked thread.
@@ -164,13 +165,27 @@ func (s *readinessSupervisor) sample(ctx context.Context, target readinessTarget
 	_ = parent.Close()
 	waitErr := cmd.Wait()
 	if attempt == nil {
-		return "unavailable"
+		return "helper_failure"
 	}
-	confirmed := attempt.finish()
-	if err != nil || waitErr != nil || !confirmed {
-		if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == readinessMismatch {
-			return "mismatch"
+	result := attempt.finish()
+	// The helper reports a failed filesystem read with exit 1. Only the
+	// registered callback knows whether a guard or missing header caused it.
+	if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == readinessMismatch {
+		return "mismatch"
+	}
+	if err != nil || cmd.ProcessState == nil {
+		return "helper_failure"
+	}
+	if waitErr != nil {
+		if cmd.ProcessState.ExitCode() != readinessUnavailable {
+			return "helper_failure"
 		}
+		if result == "sampled" {
+			return "unavailable"
+		}
+		return result
+	}
+	if result != "sampled" {
 		return "unavailable"
 	}
 	if !target.current() {
@@ -185,24 +200,24 @@ func readinessHelperMain() int {
 	runtime.LockOSThread()
 	conn := os.NewFile(3, "readiness-child")
 	if conn == nil {
-		return readinessUnavailable
+		return readinessSetupFailed
 	}
 	defer func() { _ = conn.Close() }()
 	peer, err := unix.GetsockoptUcred(3, unix.SOL_SOCKET, unix.SO_PEERCRED)
 	if err != nil || int(peer.Pid) != os.Getppid() {
-		return readinessUnavailable
+		return readinessSetupFailed
 	}
 	parent, err := os.Stat("/proc/" + strconv.Itoa(int(peer.Pid)) + "/exe")
 	self, selfErr := os.Stat("/proc/self/exe")
 	if err != nil || selfErr != nil || !os.SameFile(parent, self) {
-		return readinessUnavailable
+		return readinessSetupFailed
 	}
 	if err := binary.Write(conn, binary.LittleEndian, uint32(unix.Gettid())); err != nil {
-		return readinessUnavailable
+		return readinessSetupFailed
 	}
 	var req mountedReadRequest
 	if json.NewDecoder(io.LimitReader(conn, 32<<10)).Decode(&req) != nil {
-		return readinessUnavailable
+		return readinessSetupFailed
 	}
 	return readMountedHeader(req.Mount, req.Path, req.Size)
 }
@@ -215,12 +230,12 @@ func readMountedHeader(mount, path string, size int64) int {
 		Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS,
 	})
 	if err != nil {
-		return readinessUnavailable
+		return readinessSetupFailed
 	}
 	defer func() { _ = unix.Close(root) }()
 	var stat unix.Statfs_t
 	if unix.Fstatfs(root, &stat) != nil || stat.Type != unix.FUSE_SUPER_MAGIC {
-		return readinessUnavailable
+		return readinessSetupFailed
 	}
 	fd, err := unix.Openat2(root, path, &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_CLOEXEC,

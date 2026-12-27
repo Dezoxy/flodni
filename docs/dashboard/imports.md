@@ -69,6 +69,14 @@ checks in each pass. A pack contributes at most one result per pass.
 and capacity** for passes started, results and pressure on the eight
 observation slots. At most four can wait for a follow-up.
 
+When Bridge supplies [details](../bridge/dashboard.md#mounted-activity),
+**Unavailable by reason** splits each pass's unavailable checks into
+playback guards, missing verified headers, helper failures and the
+unclassified remainder. An older Core can leave all reasons unclassified.
+**Discarded** counts scheduled passes dropped when a job was removed
+or replaced, even before a first read. These do not count as completed
+checks. Older Bridge snapshots can omit the breakdown and discard counts.
+
 In mounted observation mode only, a busy, timed out or unavailable check
 can get one follow-up at least 60 seconds later. Removed or replaced jobs
 can leave a pass without a result. The follow-up group covers a subset

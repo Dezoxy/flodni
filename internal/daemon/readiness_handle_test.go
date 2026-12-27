@@ -166,7 +166,7 @@ func TestReadinessHandleOnlyOneLocalHeaderWithoutPlayback(t *testing.T) {
 	if out, err := h.Read(ctx, buf, 0); err != 0 || out.Size() != len(buf) || buf[0] != 42 {
 		t.Fatalf("sample: %v", err)
 	}
-	if !a.finish() {
+	if a.finish() != "sampled" {
 		t.Fatal("header sample unconfirmed")
 	}
 	if _, err := h.Read(ctx, buf, 0); err == 0 || calls != 1 {
@@ -245,15 +245,19 @@ func TestReadinessRegisteredOpenFailsClosed(t *testing.T) {
 			if h, _, err := node.Open(ctx, flags); h != nil || err == 0 {
 				t.Fatalf("ordinary fallback: %T %v", h, err)
 			}
-			if a.finish() {
-				t.Error("successful sample without read")
+			want := "unavailable"
+			if name == "playing" {
+				want = "playback_guard"
+			}
+			if got := a.finish(); got != want {
+				t.Errorf("failed open = %q, want %q", got, want)
 			}
 		})
 	}
 }
 
 func TestReadinessRejectsAmbiguousReads(t *testing.T) {
-	for _, name := range []string{"wrong caller", "wrong offset", "short", "oversize", "missing", "stale", "playing", "cancelled"} {
+	for _, name := range []string{"wrong caller", "wrong offset", "short", "oversize", "missing", "stale", "playing", "late playback", "cancelled"} {
 		t.Run(name, func(t *testing.T) {
 			target, node, ctx := readinessFixture(t)
 			ctx, cancel := context.WithCancel(ctx)
@@ -280,6 +284,9 @@ func TestReadinessRejectsAmbiguousReads(t *testing.T) {
 				switch name {
 				case "missing":
 					return false
+				case "late playback":
+					app.activePumps.Store("other", new(NativePumpState))
+					t.Cleanup(func() { app.activePumps.Delete("other") })
 				case "stale":
 					writeStub(t, node.vMeta.Path, target.Hash, target.Size+1)
 				default:
@@ -287,8 +294,18 @@ func TestReadinessRejectsAmbiguousReads(t *testing.T) {
 				}
 				return true
 			}
-			if out, err := h.Read(ctx, make([]byte, n), off); out != nil || err == 0 || a.finish() {
+			if out, err := h.Read(ctx, make([]byte, n), off); out != nil || err == 0 {
 				t.Error("invalid read succeeded")
+			}
+			want := "unavailable"
+			switch name {
+			case "playing", "late playback":
+				want = "playback_guard"
+			case "missing":
+				want = "missing_header"
+			}
+			if got := a.finish(); got != want {
+				t.Errorf("failed read = %q, want %q", got, want)
 			}
 		})
 	}
@@ -307,7 +324,7 @@ func TestReadinessFinishDrainsReaderWithoutBlockingOtherRegistrations(t *testing
 		close(release)
 		t.Fatal("resident read not reached")
 	}
-	done := make(chan bool, 1)
+	done := make(chan string, 1)
 	go func() { done <- a.finish() }()
 	deadline := time.Now().Add(2 * time.Second)
 	for readinessFor(ctx) != nil && time.Now().Before(deadline) {
@@ -319,7 +336,7 @@ func TestReadinessFinishDrainsReaderWithoutBlockingOtherRegistrations(t *testing
 		t.Fatal("registration held across I/O")
 	}
 	defer other.finish()
-	if <-done {
+	if got := <-done; got != "unavailable" {
 		t.Error("late read counted")
 	}
 	if readinessFor(ctx) != other {
@@ -360,7 +377,7 @@ func TestReadinessLocalSubtitleView(t *testing.T) {
 			buf := make([]byte, 4096)
 			out, err := h.Read(ctx, buf, 0)
 			if name == "invalid metadata" || name == "missing metadata" {
-				if err == 0 || out != nil || a.finish() {
+				if err == 0 || out != nil || a.finish() != "unavailable" {
 					t.Fatal("exposed unverified subtitle view")
 				}
 				return
@@ -369,7 +386,7 @@ func TestReadinessLocalSubtitleView(t *testing.T) {
 			if name == "projection" {
 				want = expected[:len(buf)]
 			}
-			if err != 0 || out == nil || !a.finish() || !bytes.Equal(buf, want) {
+			if err != 0 || out == nil || a.finish() != "sampled" || !bytes.Equal(buf, want) {
 				t.Fatalf("incorrect subtitle view: %v", err)
 			}
 		})

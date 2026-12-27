@@ -49,6 +49,33 @@ class MountedRequestChecks(LocalBridgeTest):
             self.assertEqual(self.open.call_args.kwargs, {"timeout": 7})
             self.assertTrue(self.open.return_value.closed)
 
+    def test_only_one_known_reason_on_valid_unavailable_response(self):
+        for outcome, values, expected in (
+            ("unavailable", ["playback_guard"], "playback_guard"),
+            ("unavailable", ["missing_header"], "missing_header"),
+            ("unavailable", ["helper_failure"], "helper_failure"),
+            ("unavailable", ["helper_failure", "helper_failure"], "unavailable"),
+            ("unavailable", ["missing_header, helper_failure"], "unavailable"),
+            ("unavailable", ["private"], "unavailable"),
+            ("unavailable", ["PLAYBACK_GUARD"], "unavailable"),
+            ("missing_header", ["helper_failure"], "unavailable"),
+            ("timeout", ["missing_header"], "timeout"),
+            ("mismatch", ["helper_failure"], "mismatch"),
+            ("sampled", ["playback_guard"], "sampled"),
+            ("busy", ["missing_header"], "busy"),
+        ):
+            with self.subTest(outcome=outcome, values=values):
+                response = Response(json.dumps({"outcome": outcome}).encode())
+                for value in values:
+                    response.headers["X-Flodni-Readiness-Reason"] = value
+                self.open.return_value = response
+                self.assertEqual(self.bridge.mounted_header(self.target), expected)
+        bad = Response(b'{"outcome":"sampled","outcome":"unavailable"}')
+        bad.headers["X-Flodni-Readiness-Reason"] = "missing_header"
+        self.open.return_value = bad
+        self.assertEqual(self.bridge.mounted_header(self.target), "unavailable")
+        self.bridge.log.assert_not_called()
+
     def test_reject_ambiguous_malformed_or_partial_responses(self):
         ok = b'{"outcome":"sampled"}'
         for response in (
@@ -251,6 +278,8 @@ class MountedObserverChecks(LocalBridgeTest):
         self.checks.queue.join()
         self.read.assert_called_once()
         self.bridge.log.assert_called_once_with("Torrent filed (3 files)")
+        self.assertEqual(self.details()["first_discarded"], 1)
+        self.assertEqual(self.activity()["first_sampled"], 0)
         self.assertEqual(self.store.get(HASH)["state"], "metaDL")
 
     def test_replaced_completed_row_with_identical_fields_discards_final_result(self):
@@ -264,6 +293,7 @@ class MountedObserverChecks(LocalBridgeTest):
         self.checks.queue.join()
         self.read.assert_called_once()
         self.bridge.log.assert_called_once_with("Torrent filed (1 files)")
+        self.assertEqual(self.details()["first_discarded"], 1)
 
     def test_other_job_can_finish_while_pack_waits(self):
         started, release, other = (
@@ -344,9 +374,52 @@ class MountedObserverChecks(LocalBridgeTest):
             2,
         )
 
+        self.assertEqual(self.details()["first_discarded"], 1)
+        self.assertEqual(self.activity()["first_attempts"], 7)
+
     def activity(self):
         with self.store.lock:
             return self.checks.snapshot_locked()
+
+    def details(self):
+        with self.store.lock:
+            return self.checks.details.copy()
+
+    def test_unavailable_details_stay_per_pass_and_out_of_journal_and_logs(self):
+        self.read.side_effect = [
+            "sampled",
+            "missing_header",
+            "playback_guard",
+            "helper_failure",
+            "unavailable",
+        ]
+        self.file(count=2)
+        self.checks.queue.join()
+        saved = self.journal.read_bytes()
+        self.advance(60)
+        self.assertEqual(saved, self.journal.read_bytes())
+        self.file("b" * 40)
+        self.checks.queue.join()
+        self.advance(60)
+        self.assertEqual(self.activity()["first_unavailable"], 2)
+        self.assertEqual(self.activity()["followup_unavailable"], 2)
+        self.assertEqual(
+            self.details(),
+            {
+                "first_playback_guard": 0,
+                "followup_playback_guard": 1,
+                "first_missing_header": 1,
+                "followup_missing_header": 0,
+                "first_helper_failure": 1,
+                "followup_helper_failure": 0,
+                "first_discarded": 0,
+                "followup_discarded": 0,
+            },
+        )
+        self.assertNotIn(HASH, str(self.bridge.log.call_args_list))
+        for value in ("missing_header", "playback_guard", "helper_failure"):
+            self.assertNotIn(value, str(self.bridge.log.call_args_list))
+            self.assertNotIn(value, self.journal.read_text())
 
     def advance(self, seconds):
         self.now += seconds
@@ -445,7 +518,9 @@ class MountedObserverChecks(LocalBridgeTest):
         ):
             self.store.remove(HASH)
         self.assertEqual(self.activity()["delayed"], 1)
+        self.assertEqual(self.details()["followup_discarded"], 0)
         self.store.remove(HASH)
+        self.assertEqual(self.details()["followup_discarded"], 1)
         self.assertEqual(self.activity()["pending"], 0)
         self.advance(60)
         self.read.assert_called_once()
@@ -530,13 +605,16 @@ class MountedObserverChecks(LocalBridgeTest):
         def regrab(_target):
             self.store.remove(HASH)
             self.pending_job(self.store, HASH, "Private", "sonarr-cloud")
-            return "sampled"
+            return "missing_header"
 
         self.read.side_effect = regrab
         self.advance(60)
         got = self.activity()
         self.assertEqual(got["followup_attempts"], 1)
         self.assertEqual(got["followup_sampled"], 0)
+        self.assertEqual(got["followup_unavailable"], 0)
+        self.assertEqual(self.details()["followup_discarded"], 2)
+        self.assertEqual(self.details()["followup_missing_header"], 0)
         self.assertEqual(got["pending"], 0)
         self.assertEqual(self.read.call_count, 3)
         self.assertNotIn("follow-up", str(self.bridge.log.call_args_list))

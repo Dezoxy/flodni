@@ -286,9 +286,11 @@ function journalSnapshot() {
       staging_failure: 1, bridge_storage: 1, journal_failure: 0, worker_failure: 0, transport_failure: 0 },
     removals: { torrent_before_staging: 3, usenet_before_staging: 0 },
     mounted_activity: { pending: 2, delayed: 1, limit: 8, delay_seconds: 60, refused: 0, followup_skipped: 0,
-      first_attempts: 5, first_sampled: 2, first_busy: 1, first_timeout: 1, first_unavailable: 0, first_mismatch: 0,
+      first_attempts: 5, first_sampled: 2, first_busy: 1, first_timeout: 0, first_unavailable: 1, first_mismatch: 0,
       followup_attempts: 1, followup_sampled: 0, followup_busy: 0, followup_timeout: 0,
       followup_unavailable: 0, followup_mismatch: 0 },
+    mounted_details: { first_playback_guard: 0, first_missing_header: 1, first_helper_failure: 0, first_discarded: 0,
+      followup_playback_guard: 0, followup_missing_header: 0, followup_helper_failure: 0, followup_discarded: 1 },
     status: { sampled_at: 1798859045, usenet: 'enabled', history_checks: true, groups, private: marker } };
 }
 

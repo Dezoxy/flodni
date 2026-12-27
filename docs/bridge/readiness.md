@@ -80,6 +80,13 @@ inconclusive file stops the pass with `inconclusive_busy`,
 `inconclusive_unavailable`. A full Bridge queue also gives
 `inconclusive_busy`. These results cannot establish swarm failure.
 
+For `unavailable`, Bridge counts an optional
+[Core reason](../reference/file-lifecycle.md#mounted-torrent-header-check)
+when a single `X-Flodni-Readiness-Reason` header identifies a playback
+guard, missing verified header bytes or a helper failure. Missing,
+duplicate and unknown values leave the result unclassified. Reasons
+never change the log message, retry schedule, journal or enforcement.
+
 After a first `busy`, `timeout` or `unavailable` result from a mounted
 check, Bridge can make **one** follow-up pass. It waits at least 60
 seconds from that result to allow normal warming to progress. A worker

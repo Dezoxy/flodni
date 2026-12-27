@@ -512,6 +512,9 @@ async function journal(page, lab) {
   await metric(page, 'Follow-up', 'No results', activity);
   await disclose(page, '.import-passes');
   assert.match(await activity.innerText(), /Started\s+5\s+1/);
+  assert.match(await activity.innerText(), /Discarded\s+0\s+1/);
+  assert.match(await activity.innerText(), /Missing verified header\s+1\s+0/);
+  assert.match(await activity.innerText(), /Unclassified\s+0\s+0/);
   const totals = () => status.locator('.import-totals dd').allTextContents();
   assert.deepEqual(await totals(), ['231', '1', '196', '33', '1']);
   assert.equal(await status.locator('time').innerText(), '2027-01-02 03:04:05 UTC');

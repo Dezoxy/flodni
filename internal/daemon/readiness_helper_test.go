@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -173,8 +175,14 @@ func TestReadinessReexec(t *testing.T) {
 		called.Store(tid != 0)
 		return registerReadiness(ctx, tid, target)
 	}}
-	if got := s.check(t.Context(), target); got != "unavailable" || !called.Load() {
+	if got := s.check(t.Context(), target); got != "helper_failure" || !called.Load() {
 		t.Fatalf("re-exec against non-FUSE mount = %q, registered = %v", got, called.Load())
+	}
+	s.command = func(ctx context.Context) *exec.Cmd {
+		return exec.CommandContext(ctx, "/absent-test-helper")
+	}
+	if got := s.check(t.Context(), target); got != "helper_failure" {
+		t.Errorf("missing executable = %q", got)
 	}
 	if got := checkMountedHeader(t.Context(), readinessTarget{}); got != "mismatch" {
 		t.Errorf("invalid input = %q", got)
@@ -182,6 +190,47 @@ func TestReadinessReexec(t *testing.T) {
 	target.FileIndex++
 	if got := s.check(t.Context(), target); got != "mismatch" {
 		t.Errorf("stale input = %q", got)
+	}
+}
+
+// Exercise the real child handshake and failure propagation without a mount.
+// Only the failed read and its corresponding callback state are simulated.
+func TestReadinessFailedReadEvidence(t *testing.T) {
+	if os.Args[len(os.Args)-1] == readinessHelperArg {
+		conn := os.NewFile(3, "readiness-child")
+		if binary.Write(conn, binary.LittleEndian, uint32(unix.Gettid())) != nil ||
+			json.NewDecoder(conn).Decode(new(mountedReadRequest)) != nil {
+			os.Exit(readinessSetupFailed)
+		}
+		os.Exit(readinessUnavailable)
+	}
+	target := helperFixture(t)
+	for _, tc := range []struct {
+		step readinessStep
+		want string
+	}{
+		{readinessFailed, "unavailable"},
+		{readinessSampled, "unavailable"},
+		{readinessGuarded, "playback_guard"},
+		{readinessHeaderMissing, "missing_header"},
+	} {
+		s := readinessSupervisor{
+			command: func(ctx context.Context) *exec.Cmd {
+				return exec.CommandContext(ctx, "/proc/self/exe", "-test.run=^TestReadinessFailedReadEvidence$", "--", readinessHelperArg)
+			},
+			register: func(ctx context.Context, tid uint32, item readinessTarget) (*readinessAttempt, bool) {
+				a, ok := registerReadiness(ctx, tid, item)
+				if ok {
+					a.mu.Lock()
+					a.step = tc.step
+					a.mu.Unlock()
+				}
+				return a, ok
+			},
+		}
+		if got := s.check(t.Context(), target); got != tc.want {
+			t.Errorf("failed read with step %d = %q, want %q", tc.step, got, tc.want)
+		}
 	}
 }
 

@@ -147,7 +147,22 @@ class DashboardChecks(LocalBridgeTest):
                 status, _, text = self.request(headers=[])
                 self.assertEqual(status, 401)
                 self.assertNotIn("mounted_activity", text)
-                got = self.read()["mounted_activity"]
+                self.assertNotIn("mounted_details", text)
+                snapshot = self.read()
+                got = snapshot["mounted_activity"]
+                self.assertEqual(
+                    snapshot["mounted_details"],
+                    {
+                        f"{phase}_{key}": 0
+                        for phase in ("first", "followup")
+                        for key in (
+                            "playback_guard",
+                            "missing_header",
+                            "helper_failure",
+                            "discarded",
+                        )
+                    },
+                )
                 expected = {
                     "pending": 0,
                     "delayed": 0,

@@ -82,6 +82,25 @@ class ReadinessEnforcementChecks(LocalBridgeTest):
         self.assertFalse({"files", "content_path", "completion_on"} & row.keys())
         return row
 
+    def test_unavailable_reasons_do_not_change_enforcement_or_persist(self):
+        for result in (
+            "unavailable",
+            "playback_guard",
+            "missing_header",
+            "helper_failure",
+        ):
+            with self.subTest(result=result):
+                self.restart()
+                self.sample.return_value = result
+                self.file()
+                self.run_pass()
+                plan = self.hidden()["readiness"]
+                self.assertEqual((plan["attempt"], plan["due"]), (1, self.now + 15))
+                self.assertNotIn(result, self.journal.read_text())
+                self.assertNotIn(result, str(self.bridge.log.call_args_list))
+                self.assertIsNone(self.store.readiness)
+                self.store.remove(HASH)
+
     def test_bad_thirteenth_header_and_restart_resample_every_member(self):
         self.hidden_after_add = False
 
