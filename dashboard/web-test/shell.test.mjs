@@ -263,3 +263,43 @@ test('slow service checks neither block independent results nor update an abando
   await result;
   assert.equal(seen.length, 2);
 });
+
+test('only the version request asks for aggregate route history', async () => {
+  const calls = [];
+  const valid = { samples: 2, p95_ms: 0, last_success_unix: 1700000000, history: [{ samples: 2, timeout: 1 }] };
+  const routes = {
+    core: { ...valid, address: 'private' }, bridge: { ...valid, p95_ms: -1 },
+    private: valid, artwork: { samples: 0, p95_ms: null, last_success_unix: null, history: [] },
+  };
+  const [dashboard, core, bridge] = await checkServices(new AbortController().signal, () => {}, async (path, options) => {
+    calls.push([path, options.headers]);
+    return Response.json({ version: '2026.12.1', routes });
+  });
+  assert.deepEqual(calls, [['/api/version', { 'X-Flodni-Health': '1' }], ['/api/core', undefined], ['/api/bridge', undefined]]);
+  assert.deepEqual(dashboard.routes, { core: valid, artwork: routes.artwork });
+  assert.equal(core.routes, undefined);
+  assert.equal(bridge.routes, undefined);
+});
+
+test('missing or malformed server history cannot spoil a browser version check', async () => {
+  const version = '2026.12.1';
+  const base = { samples: 1, p95_ms: 6, last_success_unix: 1700000000, history: [{ samples: 1 }] };
+  const check = routes => checkVersion(new AbortController().signal, async () => Response.json({ version, routes }));
+  for (const routes of [undefined, null, [], 'private', { private: base }]) {
+    assert.deepEqual(await check(routes), { status: 'Online', version });
+  }
+  assert.deepEqual((await check({})).routes, {});
+  for (const patch of [
+    { samples: 65 }, { samples: true }, { p95_ms: -1 }, { p95_ms: null }, { p95_ms: 1.1 },
+    { last_success_unix: 1e15 }, { last_success_unix: null }, { history: [] },
+    { history: Array(9).fill({ samples: 1 }) }, { history: [{ samples: 2 }] },
+    { history: [{ samples: 1, timeout: 2 }] }, { history: [{ samples: 1, invalid: 'private' }] },
+    { history: [{ samples: 1, private: 1 }] }, { history: [{ samples: 1, busy: 1, timeout: 1 }] },
+  ]) {
+    const result = await check({ core: { ...base, ...patch }, tv: base });
+    assert.deepEqual(result, { status: 'Online', version, routes: { tv: base } });
+  }
+  assert.deepEqual(await checkVersion(new AbortController().signal, async () => {
+    throw new DOMException('private', 'TimeoutError');
+  }), { status: 'Timed out' });
+});

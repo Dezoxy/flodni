@@ -110,6 +110,48 @@ Dashboard rebuilds JSON from [allowed fields](projection.md) and uses
 `Cache-Control: no-store`. Raw responses, upstream errors, credentials,
 tracker URLs, file paths, hashes, job IDs and addresses stay private.
 
+## Service health
+
+The [Service health view](interface.md#using-the-page) sends exactly one
+`X-Flodni-Health: 1` header on its authenticated `GET /api/version`.
+Without that exact opt-in the response contains only `version`. Older
+servers and proxies that remove the header still support browser checks.
+
+With the header, `routes` contains one object per configured viewer route.
+Core enables `core`, `movies`, `tv` and `artwork`. Bridge enables `bridge`.
+An empty object means neither source is configured. Each route reports
+the following fields.
+
+- `samples` counts the latest 0 to 64 attempts across viewers.
+  `p95_ms` is the nearest-rank 95th percentile of their elapsed whole
+  milliseconds, or null before the first attempt. It includes failures
+  and immediate admission refusals. Zero can mean less than a millisecond.
+- `last_success_unix` gives the last successful validation time in Unix
+  seconds since the epoch. It can predate the window. Null means no
+  success since Dashboard started.
+- `history` groups those attempts oldest first into blocks of eight.
+  Only the newest block can be partial. Each block contains `samples`
+  and positive failure counts by class. Omitted classes have zero failures.
+  The difference between samples and failures counts successes.
+
+| Failure class | Evidence |
+| --- | --- |
+| `timeout` | A request or transport deadline expired. |
+| `busy` | All local slots for that operation were occupied. |
+| `invalid` | The content type, encoding, payload or projection was invalid. |
+| `too_large` | The response exceeded its byte limit, a library row exceeded 64 KiB or artwork exceeded its dimension limit. |
+| `upstream` | The source returned a status other than 200, including expired artwork. |
+| `transport` | Another network or response read error occurred. |
+| `canceled` | Dashboard observed request cancellation while loading a source. |
+
+Dashboard measures from admission through validation and projection,
+before writing the browser response. No extra source requests run.
+The snapshot can precede concurrent Core and Bridge checks. It excludes
+invalid artwork handles, rejected viewer requests, assets, administration,
+version checks and liveness probes. Windows live in memory and reset on
+Dashboard restart. The history contains no per-request timestamps, handles,
+client identifiers, paths, headers, titles or error messages.
+
 ## Core summary
 
 - `version` identifies the Core build. `uptime_seconds` counts whole seconds

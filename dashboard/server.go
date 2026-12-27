@@ -10,17 +10,42 @@ import (
 	"strings"
 )
 
-func routes() *http.ServeMux {
-	mux := http.NewServeMux()
-	registerAssets(mux)
+// The route registry is built once, before the server starts. Only viewer
+// source handlers register a window. None of the names comes from requests.
+type dashboardRoutes struct {
+	*http.ServeMux
+	health map[string]*routeHealth
+}
+
+func (mux *dashboardRoutes) monitor(name string) *routeHealth {
+	h := new(routeHealth)
+	mux.health[name] = h
+	return h
+}
+
+func routes() *dashboardRoutes {
+	mux := &dashboardRoutes{ServeMux: http.NewServeMux(), health: make(map[string]*routeHealth)}
+	registerAssets(mux.ServeMux)
 	mux.HandleFunc("GET /api/version", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{"version": strings.TrimSpace(buildVersion)})
+		data := output{"version": strings.TrimSpace(buildVersion)}
+		if values := r.Header.Values("X-Flodni-Health"); len(values) == 1 && values[0] == "1" {
+			rows := make(map[string]routeSummary, len(mux.health))
+			for name, h := range mux.health {
+				rows[name] = h.snapshot()
+			}
+			data["routes"] = rows
+		}
+		_ = json.NewEncoder(w).Encode(data)
 	})
 	return mux
 }
 
 func newServer(password string, app http.Handler) http.Handler {
+	// Keep the existing POST gate on the exact registered ServeMux handlers.
+	if routes, ok := app.(*dashboardRoutes); ok {
+		app = routes.ServeMux
+	}
 	wantUser := sha256.Sum256([]byte("viewer"))
 	wantPassword := sha256.Sum256([]byte(password))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

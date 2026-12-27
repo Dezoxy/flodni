@@ -770,6 +770,12 @@ async function recovery(page, lab) {
   const online = ['Online', 'Online', 'Online'];
   assert.deepEqual(await status.allTextContents(), online);
   assert.equal(await summary.getAttribute('data-state'), 'online');
+  const routesPanel = page.locator('.health-routes');
+  assert.equal(await routesPanel.locator('details').count(), 5);
+  const core = routesPanel.locator('details').filter({ hasText: 'Core summary' });
+  assert.match(await core.locator('summary').innerText(), /\d+ ms/);
+  assert.match(await routesPanel.innerText(), /Server timing/);
+  assert.match(await summary.innerText(), /Browser checks/i);
   await disclose(page, '.health-history');
   assert.equal(await page.locator('.checks tbody tr:visible').count(), 3);
   lab.failCore = true;
@@ -790,6 +796,22 @@ async function recovery(page, lab) {
   assert.deepEqual(await status.allTextContents(), online);
   assert.equal(await summary.getAttribute('data-state'), 'online');
   lab.expect(routes['service-health'].api);
+  // The next parallel snapshot includes the failure from the previous refresh.
+  await core.locator('summary').press('Enter');
+  assert.match(await core.innerText(), /Upstream response/);
+  await page.setViewportSize({ width: 320, height: 780 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= 320);
+  await core.locator('summary').press('Space');
+  assert.equal(await core.getAttribute('open'), null);
+  await page.setViewportSize({ width: 1440, height: 940 });
+  lab.legacyHealth = true;
+  await page.locator('#refresh').click();
+  await loaded(page, 'service-health');
+  assert.match(await routesPanel.innerText(), /Route history unavailable/);
+  assert.equal(await routesPanel.locator('details').count(), 0);
+  assert.deepEqual(await status.allTextContents(), online);
+  lab.expect(routes['service-health'].api);
+  lab.legacyHealth = false;
 }
 
 async function poll(page, lab) {

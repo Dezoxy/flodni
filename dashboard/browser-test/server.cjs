@@ -397,7 +397,7 @@ function source(name, token, lab) {
     if (name === 'core' && req.url === '/api/dashboard/artwork' && lab.artwork &&
         lab.artwork.keys.includes(req.headers['x-flodni-artwork'])) route = 'artwork';
     if (!route || req.method !== 'GET' || req.headers.authorization !== 'Bearer ' + token ||
-        ['cookie', 'origin', 'referer', 'x-forwarded-for', 'sec-fetch-site', 'cf-access-jwt-assertion'].some(h => h in req.headers)) {
+        ['cookie', 'origin', 'referer', 'x-forwarded-for', 'sec-fetch-site', 'cf-access-jwt-assertion', 'x-flodni-health'].some(h => h in req.headers)) {
       lab.errors.push('unexpected upstream request');
       res.writeHead(403).end();
       return;
@@ -444,6 +444,7 @@ function proxy(tls, port, lab) {
   return https.createServer(tls, (req, res) => {
     const headers = { ...req.headers };
     delete headers['cf-access-jwt-assertion'];
+    if (lab.legacyHealth && req.url === '/api/version') delete headers['x-flodni-health'];
     if (lab.admin?.identity) headers['cf-access-jwt-assertion'] = assertion(lab.admin.identity);
     const hop = http.request({ host, port, path: req.url, method: req.method, headers }, upstream => {
       const chunks = [];

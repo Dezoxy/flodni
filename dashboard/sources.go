@@ -102,7 +102,7 @@ func sourceHTTPClient(limit int) *http.Client {
 	}
 }
 
-func registerSources(mux *http.ServeMux, password string) error {
+func registerSources(mux *dashboardRoutes, password string) error {
 	secrets := []string{password, base64.StdEncoding.EncodeToString([]byte("viewer:" + password))}
 	var origins []string
 	var handlers []*source
@@ -123,6 +123,7 @@ func registerSources(mux *http.ServeMux, password string) error {
 			origin: origin, token: token, bridge: name == "BRIDGE",
 			slots:  make(chan struct{}, sourceConcurrency),
 			client: sourceHTTPClient(sourceConcurrency),
+			health: mux.monitor(strings.ToLower(name)),
 		}
 		handlers = append(handlers, s)
 		mux.Handle("GET /api/"+strings.ToLower(name), s)
@@ -136,7 +137,7 @@ func registerSources(mux *http.ServeMux, password string) error {
 			s.registerArtwork(mux)
 		}
 	}
-	return registerAdmin(mux, core)
+	return registerAdmin(mux.ServeMux, core)
 }
 
 type source struct {
@@ -146,50 +147,70 @@ type source struct {
 	client        *http.Client
 	slots         chan struct{}
 	secrets       []string
+	health        *routeHealth
 }
 
 func (s *source) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	select {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
-		if body, ok := s.load(r); ok {
+		body, result := s.load(r)
+		s.health.finish(start, result)
+		if result == routeOK {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(body)
 			return
 		}
 	default:
+		s.health.finish(start, routeBusy)
 	}
 	http.Error(w, "Source unavailable", http.StatusBadGateway)
 }
 
-func (s *source) load(r *http.Request) ([]byte, bool) {
+func (s *source) load(r *http.Request) ([]byte, routeResult) {
 	path, limit := "/api/dashboard/v1", maxSourceBody
 	if s.library != "" {
 		path, limit = "/api/library/list?type="+s.library, maxLibraryBody
 	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, s.origin+path, nil)
 	if err != nil {
-		return nil, false
+		return nil, requestFailure(err)
 	}
 	req.Header.Set("Authorization", "Bearer "+s.token)
 	res, err := s.client.Do(req)
 	if err != nil {
-		return nil, false
+		return nil, requestFailure(err)
 	}
 	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return nil, routeUpstream
+	}
+	if res.ContentLength > int64(limit) {
+		return nil, routeLarge
+	}
 	kind, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
-	if err != nil || kind != "application/json" || res.StatusCode != http.StatusOK ||
-		res.ContentLength > int64(limit) || res.Header.Get("Content-Encoding") != "" {
-		return nil, false
+	if err != nil || kind != "application/json" || res.Header.Get("Content-Encoding") != "" {
+		return nil, routeInvalid
 	}
 	body := &io.LimitedReader{R: res.Body, N: int64(limit) + 1}
 	if s.library != "" {
-		data, ok := projectLibrary(r.Context(), body, s.library, s.secrets)
-		return data, ok && body.N > 0
+		data, result := loadLibrary(r.Context(), body, s.library, s.secrets)
+		if body.N == 0 {
+			return nil, routeLarge
+		}
+		return data, result
 	}
 	data, err := io.ReadAll(body)
-	if err != nil || body.N == 0 {
-		return nil, false
+	if err != nil {
+		return nil, requestFailure(err)
 	}
-	return project(data, s.bridge, s.secrets)
+	if body.N == 0 {
+		return nil, routeLarge
+	}
+	projected, ok := project(data, s.bridge, s.secrets)
+	if !ok {
+		return nil, routeInvalid
+	}
+	return projected, routeOK
 }

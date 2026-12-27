@@ -44,10 +44,21 @@ in the browser.
   failures. Each service shows its status and version as soon as its
   request finishes. Online means the API returned a valid version.
   Provider availability and playback remain untested.
-- Read **Response time** as the elapsed time in this browser, including
+- Read **Browser time** as the elapsed time in this browser, including
   the proxy, network and response parsing. **Last checked** uses the
   browser's clock. Expand **Recent checks** for up to ten individual
   results in this tab, newest first. Reloading clears them.
+- **Server timing** shows the
+  [route history](contracts.md#service-health) shared by Dashboard
+  viewers. P95 measures the 95th percentile in milliseconds across the
+  latest 64 attempts per route, including failures. **Last success**
+  uses local time and can predate those samples. A route with no samples
+  has no measured latency. Restarting Dashboard clears the history.
+- Read each strip left to right. Empty blocks have no samples. A number
+  counts failures in up to eight attempts, with the newest block on the
+  right. Select a route or press Enter or Space on its heading for the
+  breakdown by cause. The snapshot can precede this browser check.
+  Missing diagnostics leave browser checks available.
 - Use the button beside the Flodni logo to collapse the desktop sidebar
   to icons. Select it again to restore the labels. At 760 pixels or less,
   the bottom bar links to Overview, Playback, Live network and Imports.
