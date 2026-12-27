@@ -68,6 +68,10 @@ leave the corresponding measurements unavailable. If your proxy lists
 individual assets, allow authenticated requests for `/reliability.css`
 and `/reliability.mjs` alongside the other [assets](contracts.md#http-contract).
 
+For [Service health history](contracts.md#service-health), preserve
+`X-Flodni-Health: 1` on `GET /api/version`. Older Dashboard versions or
+proxies that strip this header still support browser timing checks.
+
 Core restarts clear the in-memory traffic and engine charts. Allow two
 samples for rates to appear. A quiet interval can show zero. A compatible
 Core can retain up to 30 UTC days of confirmed torrent outcomes across

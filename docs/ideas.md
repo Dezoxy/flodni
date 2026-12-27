@@ -6,8 +6,8 @@ round (after v0.1.0)" section on 2026-11-14.
 
 ## Release qualification
 
-The full-day soak and mixed workload moved to the
-[playback diagnostics roadmap][diagnostics]. The experiments below are optional.
+The [mixed workload][diagnostics] has a 24-hour test profile.
+Full-day qualification is pending. The experiments below are optional.
 Use synthetic media and disposable state. No result or capacity guarantee
 is implied.
 
@@ -39,8 +39,8 @@ Use the [engine reliability and capacity tests][capacity] and the planned
 
 ### Capacity and fairness on one host
 
-The two-viewer scan comparison moved to the
-[playback diagnostics roadmap][diagnostics].
+The [two-viewer scan comparison][diagnostics] measures shared file
+performance. It leaves scheduling unchanged.
 
 - **Limit new viewers under memory pressure.** If deferring background
   work still leaves too little headroom, consider queuing or refusing new
@@ -120,8 +120,9 @@ route reports catalog usage, startup degradation and cache activity.
 The [roadmap](roadmap.md#embedded-usenet) calls for a trial before
 automation. [Playback, imports and Bridge](roadmap.md#playback-imports-and-bridge)
 lists implemented support for obfuscated file identification and additional
-stored RAR headers. The [playback diagnostics roadmap][diagnostics] covers
-new fixtures for observed rejections. The proposals below remain unplanned.
+stored RAR headers. The [compatibility tests][diagnostics] now cover
+longer RAR sets and direct video metadata spanning articles.
+The proposals below remain unplanned.
 
 #### Prove the whole path first
 
