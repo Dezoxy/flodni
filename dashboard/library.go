@@ -63,12 +63,15 @@ func libraryTitle(kind, file, hash string, secrets []string) string {
 }
 
 type libraryItem struct {
-	Title      string `json:"title"`
-	Size       int64  `json:"size_bytes"`
-	Season     int64  `json:"season"`
-	Episode    int64  `json:"episode"`
-	Linked     *bool  `json:"linked"`
-	WarmPolicy string `json:"warm_policy"`
+	Title       string `json:"title"`
+	Size        int64  `json:"size_bytes"`
+	Season      int64  `json:"season"`
+	Episode     int64  `json:"episode"`
+	Linked      *bool  `json:"linked"`
+	WarmPolicy  string `json:"warm_policy"`
+	Windows     string `json:"windows,omitempty"`
+	Readability string `json:"readability,omitempty"`
+	ReadAge     string `json:"read_age,omitempty"`
 }
 
 func libraryRow(in fields, kind string, secrets []string) (libraryItem, bool) {
@@ -106,6 +109,19 @@ func libraryRow(in fields, kind string, secrets []string) (libraryItem, bool) {
 		}
 	}
 	item.Title = libraryTitle(kind, file, hash, secrets)
+	// Optional evidence can be missing on older Core versions. Never forward a
+	// fallback identifier or associate a record with an implicit file selection.
+	if index, ok := read[int64](in["file_index"]); ok && index > 0 && index <= 1<<53-1 && item.Size > 0 && libraryHashPattern.MatchString(hash) {
+		if windows, _ := read[string](in["windows"]); oneOf(windows, "complete", "partial", "size_mismatch") {
+			item.Windows = windows
+		}
+		if result, _ := read[string](in["readability"]); item.Windows != "size_mismatch" && oneOf(result, "warmed", "present", "failed") {
+			item.Readability = result
+			if age, _ := read[string](in["read_age"]); result != "present" && oneOf(age, "under_day", "older") {
+				item.ReadAge = age
+			}
+		}
+	}
 	return item, true
 }
 

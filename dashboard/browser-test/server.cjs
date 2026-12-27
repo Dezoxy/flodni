@@ -316,16 +316,19 @@ function journalSnapshot() {
 }
 
 function stub(name, fields) {
-  return { path: '/' + marker + '/' + name, size: 2 * GiB, hash, linked: true, warm_policy: 'normal', ...fields };
+  return { path: '/' + marker + '/' + name, size: 2 * GiB, hash, file_index: 1, linked: true, warm_policy: 'normal', ...fields };
 }
 const movies = [
-  stub('Paper_Moons_2025_2160p_DV_5.1_REMUX_ef4321ba.mkv'),
+  stub('Paper_Moons_2025_2160p_DV_5.1_REMUX_ef4321ba.mkv',
+    { windows: 'complete', readability: 'warmed', read_age: 'older' }),
   ...Array.from({ length: 23 }, (_, i) => stub('Island_' + (i + 1) + '_1080p_ef4321ba.mkv')),
-  stub(marker + '.mkv'),
+  stub(marker + '.mkv', { windows: marker, readability: marker, read_age: marker }),
 ];
 const tv = [
-  stub('Winter_Atlas_S01E02_ab1234cd.mkv', { season: 1, episode: 2, warm_policy: 'cold' }),
-  stub('Winter_Atlas_S01E03_ab1234cd.mkv', { season: 1, episode: 3, linked: false }),
+  stub('Winter_Atlas_S01E02_ab1234cd.mkv', { season: 1, episode: 2, warm_policy: 'cold',
+    file_index: 2, windows: 'partial', readability: 'failed', read_age: 'under_day' }),
+  stub('Winter_Atlas_S01E03_ab1234cd.mkv', { season: 1, episode: 3, linked: false,
+    file_index: 3, windows: 'size_mismatch', readability: 'warmed' }),
 ];
 
 async function listen(server) {

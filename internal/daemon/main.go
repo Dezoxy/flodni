@@ -782,6 +782,7 @@ func Run() {
 			StoredRecords:  storedRecordList,
 			Linked:         func() map[string]struct{} { return app.linked.current() },
 			FileState:      libraryFileFacts,
+			ListEvidence:   libraryListEvidence,
 			Probe:          newSwarmProbe(nativeClient, probeStore, false),
 			Confirm:        confirmPlayByHand,
 			TokenSet:       apiTokenSet,

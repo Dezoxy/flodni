@@ -109,9 +109,11 @@ the same after the refreshed content appears.
   observations show a dash.
 - `#movies-tv` switches between List and Grid while paging through 25
   movies. It searches by title, switches to TV, filters episodes by warm
-  policy and switches back. Each switch between movies and TV loads
-  only the selected Core list. Private paths and hash fragments stay out
-  of viewer responses.
+  policy and switches back. The suite also filters file evidence, checks
+  keyboard focus after closing Details and exercises missing, old, failed
+  and size-mismatched records down to 320 pixels. Each switch between
+  movies and TV loads only the selected Core list. Details makes no request.
+  Private paths and hash fragments stay out of viewer responses.
 - `#imports` orders Bridge jobs by priority and hides an unsafe title.
   The suite combines quick filters with local search and resets both.
   It checks complete journal totals alongside a capped title list and

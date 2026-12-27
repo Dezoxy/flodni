@@ -437,3 +437,46 @@ func confirmedSessionOn(k warmup.FileKey) bool {
 	})
 	return found
 }
+
+// libraryListEvidence is the cheap list path. The two memory indexes are
+// independent observations, never a playback decision or a session lookup.
+func libraryListEvidence(hash string, fileIdx int, size int64) library.ListEvidence {
+	key := warmup.FileKey{Hash: hash, FileIdx: fileIdx}
+	indexedSize, anyBytes, complete := warmup.DiskWarmup.IndexedWindows(key)
+	return fileStates.listEvidence(key, size, indexedSize, anyBytes, complete)
+}
+
+func (x *fileStateIndex) listEvidence(key warmup.FileKey, size, indexedSize int64, anyBytes, complete bool) library.ListEvidence {
+	var e library.ListEvidence
+	if indexedSize > 0 {
+		if indexedSize != size {
+			return library.ListEvidence{Windows: "size_mismatch"}
+		}
+		if complete {
+			e.Windows = "complete"
+		} else if anyBytes {
+			e.Windows = "partial"
+		}
+	}
+	// The warm record follows the immutable torrent file, not the current
+	// cache contents. A later "present" can retain an earlier attempt time.
+	w, _ := x.CatchupFact(key)
+	var at int64
+	switch w.readability {
+	case readWarmed:
+		at = w.lastDeliveryAt
+	case readFailed:
+		at = w.lastAttemptAt
+	case readPresent:
+	default:
+		return e
+	}
+	e.Readability = w.readability
+	if now := x.now().Unix(); at > 0 && at <= now {
+		e.ReadAge = "under_day"
+		if now-at >= 24*60*60 {
+			e.ReadAge = "older"
+		}
+	}
+	return e
+}

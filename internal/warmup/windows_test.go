@@ -320,3 +320,33 @@ func TestShortTailCoverDroppedWhenTheWindowShrinksBelowIt(t *testing.T) {
 		t.Fatalf("short cover kept for a smaller window (dropped=%d)", dropped)
 	}
 }
+
+func TestIndexedWindows(t *testing.T) {
+	key := FileKey{"abc", 1}
+	const size = 8 << 20
+	var d *DiskWarmupCache
+	check := func(wantSize int64, anyBytes, full bool) {
+		t.Helper()
+		if n, any, complete := d.IndexedWindows(key); n != wantSize || any != anyBytes || complete != full {
+			t.Fatalf("indexed windows = %d %v %v, want %d %v %v", n, any, complete, wantSize, anyBytes, full)
+		}
+	}
+	check(0, false, false)
+	d = indexCache(t, t.TempDir())
+	d.sizeCache.Store(d.filePath("abc", 1), sizeEntry{size: FileSize})
+	check(0, false, false) // head alone has no media size
+	tr := d.tailRangeFor(d.tailPath("abc", 2))
+	tr.setWindow(size-TailWarmupSize, TailWarmupSize, size)
+	tr.add(0, TailWarmupSize)
+	check(0, false, false) // same torrent, different episode
+	tr = d.tailRangeFor(d.tailPath("abc", 1))
+	tr.setWindow(size-TailWarmupSize, TailWarmupSize, size)
+	tr.add(1, TailWarmupSize)
+	check(size, true, false)
+	tr.add(0, 1)
+	check(size, true, true)
+	d.sizeCache.Delete(d.filePath("abc", 1))
+	check(size, true, false)
+	d.tailCoverage.Delete(d.tailPath("abc", 1))
+	check(0, false, false)
+}
