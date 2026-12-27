@@ -285,6 +285,7 @@ function journalSnapshot() {
     outcome: 'unknown', readiness_hold: true };
   const current = jobs.with(2, { ...jobs[2], app: 'sonarr', outcome: 'partial', age_seconds: 0,
     import_evidence: { targets: 3, imported: 1, failed: 0, ignored: 2 } });
+  current[3] = { ...current[3], age_seconds: 70 };
   current.push({ ...current[2], title: 'Winter Atlas S02', outcome: 'mixed', age_seconds: 90000,
     import_evidence: { targets: 4, imported: 2, failed: 1, ignored: 1 } });
   const groups = current.map(({ app, protocol, stage, reason, outcome }) => ({

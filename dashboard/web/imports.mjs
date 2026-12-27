@@ -91,7 +91,7 @@ function validJob(job) {
 
 function importJob({ title, app, protocol, stage, outcome, reason, detail, age_seconds, import_evidence }) {
   const job = { title, app, protocol, stage, outcome, reason, detail };
-  if (protocol === 'torrent' && Number.isSafeInteger(age_seconds) && age_seconds >= 0 && age_seconds < 253402300800) {
+  if (Number.isSafeInteger(age_seconds) && age_seconds >= 0 && age_seconds < 253402300800) {
     job.age_seconds = age_seconds;
   }
   const counts = processCounts(import_evidence, ['targets', 'imported', 'failed', 'ignored']);

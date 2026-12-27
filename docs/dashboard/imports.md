@@ -23,8 +23,12 @@ See [Import trends](trends.md) for historical outcomes.
 
 **Age** runs from Bridge admission to snapshot time, rounded down to
 seconds, minutes, hours or days. Refresh to update it. **Age 0s** means
-the job arrived during the snapshot second. **Age unknown** covers
-Usenet jobs, missing or invalid admission times and older snapshots.
+the job arrived during the snapshot second. A new Usenet retry starts
+its own clock. A duplicate submission keeps the existing age. Bridge
+keeps Usenet admission times only in memory, so restored Usenet jobs
+show **Age unknown** after restart. Missing, invalid or future times
+and older snapshots can also leave age unknown.
+
 Age does not measure time since staging. **Oldest first** sorts by
 admission age, with unknown ages last. Ties keep their Bridge order.
 The button appears when at least one loaded job has a known age.

@@ -3881,8 +3881,9 @@ class Usenet:
         self.path = STATE_DIR / "usenet.json"
         self.jobs = self.load_jobs()
         self.outcomes = JournalOutcomes()
-        # Detailed rejection messages live only as long as this bridge process.
+        # Both maps belong to live jobs and never enter the SAB journal.
         self.rejection_messages = {}
+        self.admitted_at = {}
 
         # Validate the whole journal before writing it or touching staging links.
         interrupted = Counter()
@@ -4031,6 +4032,9 @@ class Usenet:
                 raise
             self.outcomes.unstaged[uid] = self.jobs[uid]
             committed = True
+            # Optional age evidence cannot turn a committed add into a refusal.
+            with contextlib.suppress(OSError, OverflowError, ValueError):
+                self.admitted_at[uid] = int(time.time())
             self.activity.record(retries=int(retry), new_jobs=int(not retry))
             delta.update(jobs=1, retries=int(retry))
             return uid
@@ -4196,6 +4200,7 @@ class Usenet:
             if observer:
                 removed.callback(observer.removed, job, observed_at=cutoff)
             self.rejection_messages.pop(uid, None)
+            self.admitted_at.pop(uid, None)
             if clean_links:
                 # After the durable removal, a cleanup error can leave staging
                 # behind but cannot resurrect a Completed job with no file.
@@ -4707,7 +4712,16 @@ def dashboard_group(job, torrent, cached):
     return app, "torrent" if torrent else "usenet", stage, reason, outcome
 
 
-def dashboard_job(job, group, rejection, credentials, *, sampled_at=None, cached=None):
+def dashboard_job(
+    job,
+    group,
+    rejection,
+    credentials,
+    *,
+    sampled_at=None,
+    admitted_at=None,
+    cached=None,
+):
     app, protocol, stage, reason, outcome = group
     if app == "unknown":
         raise ValueError("invalid dashboard job category")
@@ -4730,13 +4744,8 @@ def dashboard_job(job, group, rejection, credentials, *, sampled_at=None, cached
         "reason": reason,
         "detail": detail,
     }
-    added = job.get("added_on")
-    if (
-        protocol == "torrent"
-        and sampled_at is not None
-        and type(added) is int
-        and 0 < added <= sampled_at
-    ):
+    added = job.get("added_on") if protocol == "torrent" else admitted_at
+    if sampled_at is not None and type(added) is int and 0 < added <= sampled_at:
         row["age_seconds"] = sampled_at - added
     evidence = cached.get("import_evidence") if cached else None
     if (
@@ -4842,9 +4851,11 @@ def dashboard_snapshot(server, history):
                 group = dashboard_group(job, torrent, cached)
                 groups[group] += 1
                 if len(rows) < DASHBOARD_LIMIT:
-                    rejection = (
-                        "" if torrent else source.rejection_messages.get(uid, "")
-                    )
+                    rejection = ""
+                    admitted_at = None
+                    if not torrent:
+                        rejection = source.rejection_messages.get(uid, "")
+                        admitted_at = source.admitted_at.get(uid)
                     rows.append(
                         dashboard_job(
                             job,
@@ -4852,6 +4863,7 @@ def dashboard_snapshot(server, history):
                             rejection,
                             server.credentials,
                             sampled_at=sampled_at,
+                            admitted_at=admitted_at,
                             cached=cached,
                         )
                     )

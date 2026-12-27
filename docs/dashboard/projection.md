@@ -110,9 +110,11 @@ data. A missing block cannot establish that a component is disabled.
 ## Bridge
 
 Dashboard accepts an optional nonnegative whole-second `age_seconds`
-on torrent jobs. For staged jobs the optional `import_evidence` counts
-must fit a single 250-row page and agree with the job outcome. Radarr
-can have only one target. Ignored events cannot satisfy a target.
+on both torrent and Usenet jobs. Restored Usenet jobs lack this field.
+An absent or invalid age stays unknown. For staged jobs the optional
+`import_evidence` counts must fit a single 250-row page and agree with
+the job outcome. Radarr can have only one target. Ignored events cannot
+satisfy a target.
 Invalid optional counts leave the existing job and age available.
 See the [Bridge job fields](../bridge/dashboard.md).
 

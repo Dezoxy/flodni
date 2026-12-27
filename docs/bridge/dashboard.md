@@ -54,10 +54,14 @@ journal order within each protocol. Each row has these string fields.
 Two optional fields add context to individual jobs. Older Bridge
 versions can omit either field. An absent value means unknown.
 
-- `age_seconds` is the elapsed whole seconds between torrent admission
-  and `status.sampled_at`. Zero means admission in the snapshot second.
-  Bridge omits future, missing or invalid admission times. Usenet jobs
-  have no recorded admission timestamp.
+- `age_seconds` measures whole seconds from admission to
+  `status.sampled_at`. Zero means admission in the snapshot second.
+  Torrents use their journaled admission time. For Usenet, Bridge keeps
+  the time in memory after a successful journal save. A newly admitted
+  retry gets its own age. A duplicate keeps the original job’s age.
+  Removal clears the time once saved. Restarted Bridge instances have
+  no age for restored Usenet jobs. Missing, invalid and future admission
+  times leave the field absent.
 - `import_evidence` contains four nonnegative counts from a fresh,
   unambiguous [history check](history.md#client-history-checks) on a
   staged job. `targets` counts grabbed movies or episodes. `imported`
