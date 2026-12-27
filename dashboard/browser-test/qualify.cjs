@@ -1515,7 +1515,7 @@ async function settings(page, lab) {
   admin.refuseConfig = false;
   await field('disk_warmup_quota_gb').fill('37');
   await config.click();
-  await page.locator('#flodni-status', { hasText: 'Config saved. Restart Core to apply.' }).waitFor();
+  await page.locator('#flodni-status', { hasText: 'Config saved. Restart Core for startup settings.' }).waitFor();
   assert.equal(admin.config.disk_warmup_quota_gb, 37);
   assert.equal(admin.config.plex.token, '');
   assert.equal(admin.config.dynamic_cache_quota, true);

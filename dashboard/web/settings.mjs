@@ -749,7 +749,7 @@ async function render(container, { signal, denySettings }) {
       if (signal.aborted) return;
       if (result === null) report(panel.message, 'Apply cancelled.');
       else if (result === 200) {
-        await load(panel, panel === config ? 'Config saved. Restart Core to apply.' : engineSaveMessage(panel.data, data));
+        await load(panel, panel === config ? 'Config saved. Restart Core for startup settings.' : engineSaveMessage(panel.data, data));
       } else report(panel.message, result === 409 && panel === config
         ? 'Config conflict. Check the file and re-enter the Plex token if the server changed.'
         : 'Save refused (HTTP ' + result + '). Check your settings.', true);
