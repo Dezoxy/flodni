@@ -6,11 +6,11 @@
 from Core's open torrent sessions and Usenet file handles.
 No media reads, device lookups or provider requests are needed.
 
-![Expanded confirmed torrent showing the last read, pump position and piece frontier](../screenshots/dashboard-playback.png)
+![Expanded torrent session with a first byte, two stalls, file positions and estimated coverage](../screenshots/dashboard-playback.png)
 
-*Synthetic data in Dashboard source `2026.12.5`. The pump is at 4 GiB,
-while consecutive verified pieces end at 3 GiB. Published version
-`2026.12.4` has no pump marker.*
+*In this synthetic session, the first byte arrived in 84 ms. One of the
+two stalls followed a seek. Core reports 440 MiB available ahead, enough
+for about 2 minutes 52 seconds at the recent average delivery rate.*
 
 ## Reading the sample
 

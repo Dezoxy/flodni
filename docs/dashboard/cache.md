@@ -35,11 +35,11 @@ do not establish current pressure.
 Expand **Cache diagnostics** for available delivery measurements, disk
 activity and volume guard details. The section stays open across polls.
 
-![Expanded Cache diagnostics showing torrent delivery, warmup, evictions and the volume guard](../screenshots/dashboard-cache.png)
+![Cache allocation, paused warmup, piece checks and an hour of read-ahead and pump gaps](../screenshots/dashboard-cache.png)
 
-*Synthetic data in the previous layout. Core serves 24 Mbps from RAM
-and warm disk together while the engine fetch rate is zero. The disk
-cache tracks 172 GiB on a filesystem with 120 GiB available.*
+*In this synthetic example, the cache tracks 184 GiB against a 256 GiB
+quota. The filesystem has 195 GiB available. The two piece failures
+include one repeat. The latest sample shows no reader with a gap.*
 
 ## Integrity and warmup
 
