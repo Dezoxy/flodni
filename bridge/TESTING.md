@@ -139,6 +139,15 @@ Core can already have changed a TV stub during filing. Seeing an
 unchanged application link during a hold does not prove that the old
 stub still serves its original content.
 
+### Mixed playback and imports
+
+The manual
+[mixed-day qualification](../tests/e2e/capacity.md#mixed-24-hour-qualification)
+reuses the mounted-read images and simulated services. It keeps Core and
+Bridge running across repeated torrent and Usenet reads, concurrent
+imports, a scan, pressure and idle checks. Start with the two-cycle smoke
+profile. Only a separate, complete 24-hour run qualifies a full day.
+
 ### Image rollback
 
 The default mounted run recreates Bridge with the same build. Pass
