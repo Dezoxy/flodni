@@ -4,10 +4,85 @@ What is being worked on, in order. A step may span independently tested pull
 requests. Each merges only after review and all required checks pass.
 [ideas.md](ideas.md) holds what is not planned yet.
 
+## Playback diagnostics, import reliability and Dashboard design
+
+The order sets implementation priority across Core, Bridge and Dashboard.
+Independent tests may run in parallel. The local Plex sampler lives in a
+separate monitoring repository. Deployment is a separate decision.
+
+1. **Match buffering to reader evidence.** [DESIGNED] Extend the opt-in
+   [reader sample](operations/logging.md#live-reader-quality) with the age
+   of pending reads. Run a shadow comparison locally against aligned Plex
+   samples. Require one-to-one matches. Separate startup, seeks, stalls,
+   failed and pending reads. Test gaps and ambiguous matches, export only
+   aggregates and leave the playback guard unchanged.
+2. **Follow a session from Overview to Playback.** [DESIGNED] Give the
+   [Dashboard](dashboard/interface.md) a cinematic layout with featured
+   sessions, service status and a traffic chart. Open the selected session's
+   timeline in Playback to inspect startup, seeks, slow reads, failures
+   and read-ahead coverage when measured. Check every view in light and
+   dark themes, on phones and desktops and with keyboard navigation.
+   Preserve existing actions and distinguish stale or missing samples
+   from zero.
+3. **Explain mounted readiness.** [DESIGNED] Distinguish playback guards,
+   missing verified header bytes and helper failures in
+   [mounted checks](bridge/readiness.md#mounted-torrent-observations).
+   Count first and follow-up outcomes separately, including discarded
+   results. Test job replacement and removal. Keep enforcement off by
+   default.
+4. **Measure Usenet admission bursts.** [DESIGNED] Persist Bridge counts
+   by cause, including saturation. Bound the history used to report p95
+   and p99 wait and probe times. Test restarts and replay a controlled
+   burst before changing queue limits or concurrency. Distinguish retries
+   from new jobs and verify the queue drains. Trial a bounded queue only
+   if the burst measurements justify it.
+5. **Account for staging and import evidence.** [DESIGNED] Extend the
+   [report-only audit](bridge/staging.md) by age, category, journal match
+   and known library references. Mark unverifiable references unknown.
+   Check that repeated scans change nothing. Show job age and ignored
+   events in Imports. Test mixed packs where only some targets have
+   import evidence. An ignored event alone cannot establish failure.
+6. **Measure two viewers on one file.** [DESIGNED] Extend the
+   [reader tests](#a-second-reader-on-a-playing-file-after-v2026113).
+   Replay viewers seeking apart with and without a subtitle scan. Verify
+   bytes and progress for both viewers. Compare each viewer's longest wait,
+   throughput, stalls per observed playback hour, slow reads and read-ahead
+   gaps before tuning.
+7. **Complete the other nine Dashboard views.** [DESIGNED] Focus Live
+   network on one reader and highlight bottlenecks. Show allocation,
+   warmup and integrity in Cache. Pair the Reliability heatmap with
+   incident severity, explicit gaps and release comparisons. Show provider
+   health and admission causes in Usenet and readiness in Imports.
+   Compare staging with confirmed imports by period in Import trends.
+   Make Movies and TV searchable with file details, warmup status and
+   readiness evidence. Let administrators preview effective changes and
+   restart requirements in Settings. In Service health, show aggregate
+   per-route timing, last success and a history of bounded failure classes
+   without identifiers. Test timeouts and access controls.
+8. **Trace integrity and warmup outcomes.** [DESIGNED] Distinguish
+   [repeat piece failures](operations/metrics.md#piece-failures) from
+   affected file spans. Test a boundary failure followed by a verified
+   recovery. Show observed reader impact, warmup failures and retries.
+   A passing piece check alone cannot prove what a reader received.
+9. **Expand Usenet compatibility safely.** [DESIGNED] Reproduce observed
+   [rejection classes](deploy/usenet.md#rejection-reason-header) with
+   synthetic NZB and RAR fixtures. Require unambiguous selection and
+   byte-exact seeks across boundaries for each new layout. Keep malformed,
+   unsafe and incomplete releases out of the library.
+10. **Qualify a full day of mixed traffic.** [DESIGNED] Extend the
+    [six-hour soak](../tests/e2e/capacity.md#six-hour-soak) with a smoke
+    run and a separate 24-hour test on disposable state. Mix torrent and
+    Usenet playback, imports, scans, pressure and idle periods. Verify
+    bytes and import outcomes. Measure admission waits and refusals, failed
+    starts, stalls per confirmed hour and per-viewer latency. Check idle
+    memory growth, leaked readers and open files. Report each run separately.
+
+[diagnostics]: #playback-diagnostics-import-reliability-and-dashboard-design
+
 ## Playback reliability and import accuracy
 
 These numbers preserve the work order across Core, Bridge and Dashboard.
-The [longer qualification runs](ideas.md#release-qualification) remain
+The [remaining qualification ideas](ideas.md#release-qualification) are
 optional.
 
 ### Must fix
@@ -249,7 +324,7 @@ are in engineering days. See the
    Core's dashboard and Prometheus endpoints. It requires verified reads
    between two request pairs and compares each viewer's steady p95.
 
-   The [24-hour extension](ideas.md#release-qualification) remains an idea.
+   The [mixed workload plan][diagnostics] extends the soak to 24 hours.
 
    Aim for first-byte p95 below 250 ms warm and 3 s cold, and steady read
    p99 below 500 ms. During an unrelated outage, aim for less than a 20%

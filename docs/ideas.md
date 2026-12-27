@@ -6,18 +6,11 @@ round (after v0.1.0)" section on 2026-11-14.
 
 ## Release qualification
 
-These are optional experiments beyond the
-[playback reliability roadmap](roadmap.md#playback-reliability-and-import-accuracy).
+The full-day soak and mixed workload moved to the
+[playback diagnostics roadmap][diagnostics]. The experiments below are optional.
 Use synthetic media and disposable state. No result or capacity guarantee
 is implied.
 
-- **Run for a full day.** [DESIGNED] Extend the
-  [six-hour soak](../tests/e2e/capacity.md#six-hour-soak) to 24 hours of
-  playback, imports and idle periods. Track retained memory, leaked readers,
-  open files, failed starts and stalls per confirmed playback hour.
-- **Mix sources and background work.** [DESIGNED] Run torrent and Usenet
-  playback together during metadata scans and import bursts. Measure each
-  viewer's progress, admission refusals and time spent waiting for slots.
 - **Interrupt state writes and fill a test disk.** [DESIGNED] Cap a scratch
   volume, stop a write mid-flight and restart. Check the original journal,
   cached bytes and retry behavior before considering automatic recovery.
@@ -46,16 +39,14 @@ Use the [engine reliability and capacity tests][capacity] and the planned
 
 ### Capacity and fairness on one host
 
+The two-viewer scan comparison moved to the
+[playback diagnostics roadmap][diagnostics].
+
 - **Limit new viewers under memory pressure.** If deferring background
   work still leaves too little headroom, consider queuing or refusing new
   viewers. Agree on a maximum wait and a visible failure first. Check that
   existing streams keep making progress and queued work resumes when
   pressure falls.
-- **Protect two viewers of the same file.** Revisit the
-  [second reader measurements][second] if secondary readers exceed 10% of
-  play stalls. Replay a subtitle scan and two genuine players seeking apart.
-  Compare each reader's longest wait and throughput. A blanket delay can
-  starve the second player and tie up FUSE workers.
 - **Pause speculative reads.** [Fill pacing](playback/read-ahead.md#fill-pacing)
   already meters bulk pump traffic. If stalls coincide with background
   fills, trial [upstream's pause][pause] on other torrents when contiguous
@@ -108,7 +99,7 @@ and update [NOTICE](../NOTICE) for any code under another licence.
 
 [playback]: roadmap.md#playback-startup-recovery-and-cache-integrity
 [capacity]: roadmap.md#engine-reliability-and-capacity-qualification
-[second]: roadmap.md#a-second-reader-on-a-playing-file-after-v2026113
+[diagnostics]: roadmap.md#playback-diagnostics-import-reliability-and-dashboard-design
 [peers]: roadmap.md#stall-peer-evidence-after-v2026118
 [pause]: https://github.com/MrRobotoGit/tiramisu/commit/bf3d688f7
 [release]: https://github.com/MrRobotoGit/tiramisu/releases/tag/v1.14.9
@@ -128,8 +119,9 @@ verified media ranges and can warm on new imports. The scoped status
 route reports catalog usage, startup degradation and cache activity.
 The [roadmap](roadmap.md#embedded-usenet) calls for a trial before
 automation. [Playback, imports and Bridge](roadmap.md#playback-imports-and-bridge)
-lists the planned compatibility work, including obfuscated file identification
-and additional stored RAR headers. The proposals below remain unplanned.
+lists implemented support for obfuscated file identification and additional
+stored RAR headers. The [playback diagnostics roadmap][diagnostics] covers
+new fixtures for observed rejections. The proposals below remain unplanned.
 
 #### Prove the whole path first
 
