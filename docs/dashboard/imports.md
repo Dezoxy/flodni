@@ -15,9 +15,36 @@ Search, quick filter counts and filters cover only the 200 loaded jobs.
 When Bridge supplies [journal status](../bridge/dashboard.md#current-journal-status),
 the aggregate counts include **all** current jobs. Check the UTC time,
 Bridge Usenet availability and client history setting alongside the
-groups. Filtering titles leaves these totals unchanged. Without this
-extension, Dashboard cannot infer full counts from a truncated list.
+stage counts. Expand **Job breakdown** for each combination of app,
+protocol, stage, hold reason and import outcome. Filtering titles leaves
+these totals unchanged. Without this extension, Dashboard cannot infer
+full counts from a truncated list.
 See [Import trends](trends.md) for historical outcomes.
+
+**Age** runs from Bridge admission to snapshot time, rounded down to
+seconds, minutes, hours or days. Refresh to update it. **Age 0s** means
+the job arrived during the snapshot second. **Age unknown** covers
+Usenet jobs, missing or invalid admission times and older snapshots.
+Age does not measure time since staging. **Oldest first** sorts by
+admission age, with unknown ages last. Ties keep their Bridge order.
+The button appears when at least one loaded job has a known age.
+
+When client history identifies the grabbed targets, each staged row
+shows how many movies or episodes were imported, failed or remain
+unconfirmed. For example, one matched import and one explicit failure
+across three grabbed episodes gives **Mixed** with one unconfirmed.
+One import and no failures gives **Partial**. Ignored events count
+separately. Several can refer to the same episode, even one that was
+later imported. Ignored events alone leave the job **Unconfirmed**.
+A pack’s bar shows the share imported, failed and still unconfirmed.
+Ignored events never add a segment. If history is missing, ambiguous
+or stale, the row omits these counts.
+
+Choose **With ignored events** to see jobs with at least one attributed
+event. Its count covers loaded jobs with that evidence. If no loaded job
+reports target counts, the button is absent. Combine it with **Unresolved**
+to review unconfirmed imports or **Imported** to see jobs that succeeded
+despite ignored events.
 
 **All** lists jobs in the following order. Within each group, jobs keep
 their Bridge order. Choose a quick filter to isolate one group.
@@ -33,7 +60,8 @@ their Bridge order. Choose a quick filter to isolate one group.
 Combine any quick filter with a literal title search, application,
 protocol, Bridge stage and client outcome. Quick filter counts stay
 fixed as you narrow the list. **Reset** or **Refresh view** clears all
-filters. Filtering sends no requests.
+filters and restores the default order. Filtering and sorting send no
+requests.
 
 - **In progress** means Bridge is preparing the release. Import is pending.
 - **Staged** means Bridge prepared links. **Imported** requires matching
@@ -65,9 +93,11 @@ This counter cannot tell you who requested removal or why.
 
 **Mounted checks sampled** compares successful checks with completed
 checks in each pass. A pack contributes at most one result per pass.
-**No results** means there is no denominator. Expand **Mounted checks
-and capacity** for passes started, results and pressure on the eight
-observation slots. At most four can wait for a follow-up.
+**No results** means there is no denominator. The slot meter shows how
+many of eight observation slots are occupied at snapshot time, including
+up to four waiting for a follow-up. Expand **Mounted checks and capacity**
+for passes started, results, refusals and skipped follow-ups. These
+aggregate counters cannot explain an individual job’s readiness.
 
 When Bridge supplies [details](../bridge/dashboard.md#mounted-activity),
 **Unavailable by reason** splits each pass's unavailable checks into

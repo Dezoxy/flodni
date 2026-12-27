@@ -89,6 +89,22 @@ function validJob(job) {
   return job.reason === (['in_progress', 'staged'].includes(job.stage) ? 'none' : 'unknown');
 }
 
+function importJob({ title, app, protocol, stage, outcome, reason, detail, age_seconds, import_evidence }) {
+  const job = { title, app, protocol, stage, outcome, reason, detail };
+  if (protocol === 'torrent' && Number.isSafeInteger(age_seconds) && age_seconds >= 0 && age_seconds < 253402300800) {
+    job.age_seconds = age_seconds;
+  }
+  const counts = processCounts(import_evidence, ['targets', 'imported', 'failed', 'ignored']);
+  if (stage !== 'staged' || !counts) return job;
+  const { targets, imported, failed, ignored } = counts;
+  if (!targets || imported + failed > targets || targets + imported + failed + ignored > 250 ||
+      (app === 'radarr' && targets !== 1)) return job;
+  const expected = imported === targets ? 'imported' : failed === targets ? 'failed' :
+    imported && failed ? 'mixed' : imported || failed ? 'partial' : 'unknown';
+  if (expected === outcome) job.import_evidence = counts;
+  return job;
+}
+
 // Keep optional journal totals independent of the capped list of titles.
 // The fixed combinations in projection_status.go allow at most 56 groups.
 function journalStatus(status, remaining) {
@@ -184,8 +200,7 @@ export async function loadImports(signal, request = fetch) {
     if (signal.aborted) return;
     if (!validSnapshot(data)) return { error: 'Invalid Bridge response' };
     const { version, total_jobs, truncated } = data;
-    const jobs = data.jobs.map(({ title, app, protocol, stage, outcome, reason, detail }) =>
-      ({ title, app, protocol, stage, outcome, reason, detail }));
+    const jobs = data.jobs.map(importJob);
     const result = { version, total_jobs, truncated, jobs };
     const status = journalStatus(data.status, total_jobs);
     if (status) result.status = status;
@@ -222,11 +237,30 @@ const historyNotes = {
   unknown: 'Links ready. No confirmed import yet.',
 };
 
+function jobAge(seconds) {
+  if (seconds === undefined) return 'Age unknown';
+  for (const [unit, scale] of [['d', 86400], ['h', 3600], ['m', 60], ['s', 1]]) {
+    if (seconds >= scale || scale === 1) return 'Age ' + Math.floor(seconds / scale).toLocaleString() + unit;
+  }
+}
+
+function importNote(job) {
+  if (!job.import_evidence) return historyNotes[job.outcome];
+  const { targets, imported, failed, ignored } = job.import_evidence;
+  const unit = job.app === 'radarr' ? 'movie' : targets === 1 ? 'episode' : 'episodes';
+  const parts = [imported + ' of ' + targets + ' ' + unit + ' imported'];
+  if (failed) parts.push(failed + ' failed');
+  const unresolved = targets - imported - failed;
+  if (unresolved) parts.push(unresolved + ' unconfirmed');
+  parts.push(ignored + (ignored === 1 ? ' ignored event' : ' ignored events'));
+  return parts.join(' · ');
+}
+
 export function jobStatus(job) {
   const outcome = labels[outcomeKey(job)];
   let note = 'No further information.';
   if (job.stage === 'in_progress') note = 'Bridge is preparing the release.';
-  if (job.stage === 'staged') note = historyNotes[job.outcome];
+  if (job.stage === 'staged') note = importNote(job);
   if (job.stage === 'failed') {
     note = job.reason !== 'rejected' ? 'Check the job in the download client.'
       : Object.hasOwn(rejections, job.detail) ? rejections[job.detail] : 'NZB rejected. No detail available.';
@@ -237,7 +271,7 @@ export function jobStatus(job) {
     else if (job.reason === 'interrupted') note = 'Interrupted by a restart. Review the held job.';
     else note = 'Hold reason unavailable. Check the client queue.';
   }
-  return { outcome, note };
+  return { outcome, note, age: jobAge(job.age_seconds) };
 }
 
 function jobGroup(job) {
@@ -251,8 +285,10 @@ export function filterJobs(jobs, selected) {
   const term = (selected.query ?? '').trim().toLowerCase();
   const group = selected.group || 'all';
   const matches = jobs.filter(job => (group === 'all' || group === jobGroup(job)) &&
+    (!selected.ignored || job.import_evidence?.ignored > 0) &&
     job.title.toLowerCase().includes(term) && filters.every(([key]) =>
       !selected[key] || selected[key] === (key === 'outcome' ? outcomeKey(job) : job[key])));
+  if (selected.oldest) return matches.sort((a, b) => (b.age_seconds ?? -1) - (a.age_seconds ?? -1));
   return matches.sort((a, b) => priority.indexOf(jobGroup(a)) - priority.indexOf(jobGroup(b)));
 }
 
@@ -268,6 +304,25 @@ function element(tag, className = '', text = '') {
   node.className = className;
   node.textContent = text;
   return node;
+}
+
+// The adjacent text carries every value, including any unconfirmed remainder.
+function track(total, parts) {
+  const bar = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  bar.setAttribute('class', 'import-track');
+  bar.setAttribute('aria-hidden', 'true');
+  let start = 0;
+  for (const [key, count] of Object.entries(parts)) {
+    if (!count) continue;
+    const rect = document.createElementNS(bar.namespaceURI, 'rect');
+    rect.dataset.part = key;
+    rect.setAttribute('x', 100 * start / total + '%');
+    rect.setAttribute('width', 100 * count / total + '%');
+    rect.setAttribute('height', '100%');
+    bar.append(rect);
+    start += count;
+  }
+  return bar;
 }
 
 function evidenceGroup(label, pairs) {
@@ -315,8 +370,7 @@ function passDetails(c, counts) {
     addRow('Unclassified', phase => c[phase + '_unavailable'] - explained(counts, phase));
   }
   details.append(element('summary', '', 'Mounted checks and capacity'), table,
-    element('p', 'muted', c.pending + ' of ' + c.limit + ' slots occupied, including ' + c.delayed +
-      ' waiting. Bridge refused ' + c.refused.toLocaleString() +
+    element('p', 'muted', 'Bridge refused ' + c.refused.toLocaleString() +
       ' initial checks and skipped ' + c.followup_skipped.toLocaleString() + ' follow-ups.'),
     element('p', 'muted', 'Only busy, timed out or unavailable checks qualify for one follow-up after at least ' +
       c.delay_seconds + ' seconds. Sampling cannot confirm an import.'));
@@ -347,7 +401,15 @@ function evidencePanel({ removals, mounted_activity: c, mounted_details }) {
       [['First pass', sampled('first')], ['Follow-up', sampled('followup')]]));
   }
   panel.append(head, groups);
-  if (c) panel.append(passDetails(c, mounted_details));
+  if (c) {
+    const slots = element('div', 'import-slots');
+    const meter = element('span', 'import-meter');
+    meter.setAttribute('aria-hidden', 'true');
+    for (let i = 0; i < c.limit; i++) meter.append(element('span', i < c.pending ? 'occupied' : ''));
+    slots.append(meter, element('span', '', c.pending + ' of ' + c.limit + ' slots occupied, including ' +
+      c.delayed + ' waiting'));
+    panel.append(slots, passDetails(c, mounted_details));
+  }
   return panel;
 }
 
@@ -395,10 +457,14 @@ function journalPanel({ status, total_jobs }) {
   trends.href = '#trends';
   flags.append(element('span', '', 'Usenet ' + status.usenet),
     element('span', '', 'History checks ' + (status.history_checks ? 'on' : 'off')), trends);
-  panel.append(head, totals, flags);
+  panel.append(head, totals);
+  if (total_jobs) {
+    const { in_progress, staged, on_hold, failed, unknown } = counts;
+    panel.append(track(total_jobs, { in_progress, staged, on_hold, failed, unknown }));
+  }
+  panel.append(flags);
   if (status.groups.length) {
-    const details = element('details');
-    details.open = true;
+    const details = element('details', 'import-journal-details');
     const evidence = status.history_checks ? 'Library import reflects recent client history.' :
       'Library import stays unknown while history checks are off.';
     details.append(element('summary', '', 'Job breakdown'),
@@ -423,11 +489,11 @@ function jobRow(job) {
     : 'M3 3h18v18H3zM7 3v18M17 3v18M3 9h4M3 15h4M17 9h4M17 15h4M7 12h10');
   icon.append(path);
   const title = element('div', '', job.title);
-  title.append(element('span', 'muted', apps[job.app] + ' · ' + protocols[job.protocol]));
+  const { outcome, note, age } = jobStatus(job);
+  title.append(element('span', 'muted', apps[job.app] + ' · ' + protocols[job.protocol] + ' · ' + age));
   name.append(icon, title);
   release.append(name);
   row.append(release);
-  const { outcome, note } = jobStatus(job);
   const stage = element('span', 'state', stages[job.stage]);
   stage.dataset.stage = job.stage;
   const result = element('span', '', outcome);
@@ -437,11 +503,16 @@ function jobRow(job) {
     caption.setAttribute('aria-hidden', 'true');
     row.insertCell().append(caption, value);
   }
-  row.insertCell().append(element('span', 'muted', note));
+  const detail = row.insertCell();
+  detail.append(element('span', 'muted', note));
+  if (job.import_evidence?.targets > 1) {
+    const { targets, imported, failed } = job.import_evidence;
+    detail.append(track(targets, { imported, failed, unconfirmed: targets - imported - failed }));
+  }
   return row;
 }
 
-function showJobs(panel, snapshot, count) {
+function showJobs(panel, snapshot, top, count) {
   let group = 'all';
   const quick = element('div', 'import-quick');
   quick.setAttribute('role', 'group');
@@ -458,6 +529,28 @@ function showJobs(panel, snapshot, count) {
     };
     quick.append(button);
   }
+  const focus = element('div', 'import-focus');
+  const toggles = {};
+  function toggle(key, label) {
+    const button = element('button', '', label);
+    button.type = 'button';
+    button.setAttribute('aria-pressed', 'false');
+    button.onclick = () => {
+      button.setAttribute('aria-pressed', button.getAttribute('aria-pressed') !== 'true');
+      update();
+    };
+    toggles[key] = button;
+    focus.append(button);
+    return button;
+  }
+  if (snapshot.jobs.some(job => job.import_evidence)) {
+    const ignored = toggle('ignored', 'With ignored events');
+    const matches = snapshot.jobs.filter(job => job.import_evidence?.ignored > 0).length;
+    ignored.append(element('span', '', String(matches)));
+    ignored.disabled = !matches;
+  }
+  if (snapshot.jobs.some(job => job.age_seconds !== undefined)) toggle('oldest', 'Oldest first');
+  if (focus.childElementCount) top.append(focus);
   const toolbar = element('div', 'import-filters');
   const search = element('input');
   search.type = 'search';
@@ -488,6 +581,7 @@ function showJobs(panel, snapshot, count) {
   const empty = element('p', 'import-message muted', 'No matching jobs. Reset the filters to see all loaded jobs.');
   function update() {
     const values = Object.fromEntries(Object.entries(controls).map(([key, control]) => [key, control.value]));
+    for (const [key, button] of Object.entries(toggles)) values[key] = button.getAttribute('aria-pressed') === 'true';
     const jobs = filterJobs(snapshot.jobs, { ...values, group });
     for (const button of quick.children) button.setAttribute('aria-pressed', button.value === group);
     clear.disabled = group === 'all' && !Object.values(values).some(Boolean);
@@ -500,6 +594,7 @@ function showJobs(panel, snapshot, count) {
   clear.onclick = () => {
     group = 'all';
     for (const control of Object.values(controls)) control.value = '';
+    for (const button of Object.values(toggles)) button.setAttribute('aria-pressed', 'false');
     update();
     search.focus();
   };
@@ -525,7 +620,7 @@ async function render(container, { signal }) {
     panel.append(element('p', 'import-message', message));
   } else {
     if (snapshot.truncated) panel.append(element('p', 'import-limit muted', 'Search and filters cover only the 200 loaded jobs.'));
-    if (snapshot.jobs.length) showJobs(panel, snapshot, count);
+    if (snapshot.jobs.length) showJobs(panel, snapshot, top, count);
     else panel.append(element('p', 'import-message muted', 'Bridge has no current jobs.'));
     const info = element('div', 'import-foot muted');
     info.append(element('span', '', 'Bridge ' + snapshot.version));
@@ -535,6 +630,10 @@ async function render(container, { signal }) {
   const panels = [];
   if (snapshot.status) panels.push(journalPanel(snapshot));
   if (snapshot.removals || snapshot.mounted_activity) panels.push(evidencePanel(snapshot));
-  container.replaceChildren(...panels, panel);
+  if (panels.length === 2) {
+    const summary = element('div', 'import-summary');
+    summary.append(...panels);
+    container.replaceChildren(summary, panel);
+  } else container.replaceChildren(...panels, panel);
   return message;
 }

@@ -259,11 +259,72 @@ class DashboardChecks(LocalBridgeTest):
         self.assertEqual(output.getvalue(), "")
         self.bridge.log.assert_not_called()
 
+    def test_job_age_uses_only_valid_admission_times_and_preserves_zero(self):
+        job = self.store.new_job("f" * 40, "Fixture", "sonarr-cloud")
+        self.store.torrents[job["hash"]] = job
+        self.news.jobs["u"] = {
+            "name": "Fixture",
+            "status": "Completed",
+            "category": "sonarr-usenet",
+            "added_on": 99,
+        }
+        with (
+            self.listener(),
+            patch.object(self.bridge.time, "time", return_value=100.25),
+        ):
+            for stamp, age in (
+                (99, 1),
+                (100, 0),
+                (101, None),
+                (0, None),
+                (-1, None),
+                (True, None),
+                (1.5, None),
+                (None, None),
+            ):
+                with self.subTest(stamp=stamp):
+                    job["added_on"] = stamp
+                    torrent, news = self.read()["jobs"]
+                    self.assertEqual(torrent.get("age_seconds"), age)
+                    self.assertNotIn("age_seconds", news)
+
+    def test_snapshot_uses_only_fresh_matching_aggregate_evidence(self):
+        b = self.bridge
+        job = self.store.new_job("f" * 40, "Fixture", "sonarr-cloud")
+        job["state"] = "stoppedUP"
+        self.store.torrents[job["hash"]] = job
+        history = b.ClientHistoryObserver(lambda *_: [job], None)
+        b.Bridge.history = history
+        evidence = {"targets": 3, "imported": 1, "failed": 0, "ignored": 1}
+        result = {**b._history_result("partial", 3, 1), "import_evidence": evidence}
+        with (
+            self.listener(),
+            patch.object(b, "client_history", return_value=result) as lookup,
+        ):
+            history._batch()
+            history._poll()
+            current = self.read()
+            self.assertEqual(current["jobs"][0]["import_evidence"], evidence)
+            self.assertEqual(current["jobs"][0]["outcome"], "partial")
+            self.assertEqual(current["status"]["groups"][0]["outcome"], "partial")
+            self.assertNotIn(job["hash"], json.dumps(current))
+            self.store.torrents[job["hash"]] = dict(job)
+            self.assertNotIn("import_evidence", self.read()["jobs"][0])
+            self.store.torrents[job["hash"]] = job
+            with patch.object(b.time, "monotonic", return_value=time.monotonic() + 301):
+                self.assertNotIn("import_evidence", self.read()["jobs"][0])
+            lookup.assert_called_once()
+
     def test_fixed_schema_uses_only_cached_evidence(self):
         b = self.bridge
         version = (BRIDGE_DIR / "VERSION").read_text().strip()
         job = self.store.new_job("f" * 40, "Épisode.S01E02", "sonarr-cloud")
-        job.update(state="stoppedUP", message="raw-error", content_path="/private/dir")
+        job.update(
+            state="stoppedUP",
+            message="raw-error",
+            content_path="/private/dir",
+            added_on=1799999900,
+        )
         self.store.torrents[job["hash"]] = job
         self.news.jobs["u"] = {
             "name": "Film (2025)",
@@ -274,7 +335,7 @@ class DashboardChecks(LocalBridgeTest):
             "nzo_id": "private-id",
         }
         history = b.ClientHistoryObserver(None, None)
-        history._cache[id(job)] = (job, time.monotonic(), "imported")
+        history._cache[id(job)] = (job, time.monotonic(), {"outcome": "imported"})
         b.Bridge.history = history
         with (
             self.listener(),
@@ -286,7 +347,9 @@ class DashboardChecks(LocalBridgeTest):
         ):
             with (
                 patch.object(b.time, "time", return_value=1800000000.75),
-                patch.object(history, "outcome", wraps=history.outcome) as lookup,
+                patch.object(
+                    history, "observation", wraps=history.observation
+                ) as lookup,
             ):
                 snapshot = self.read()
                 lookup.assert_called_once_with(job, evict=False)
@@ -357,6 +420,7 @@ class DashboardChecks(LocalBridgeTest):
                             "app": "sonarr",
                             "protocol": "torrent",
                             "title": "Épisode S01E02",
+                            "age_seconds": 100,
                             "stage": "staged",
                             "outcome": "imported",
                             "reason": "none",
@@ -374,13 +438,23 @@ class DashboardChecks(LocalBridgeTest):
                     ],
                 },
             )
-            history._cache[id(job)] = (job, time.monotonic() - 301, "imported")
+            history._cache[id(job)] = (
+                job,
+                time.monotonic() - 301,
+                {"outcome": "imported"},
+            )
             expired = self.read()
             self.assertEqual(expired["jobs"][0]["outcome"], "unknown")
             self.assertEqual(expired["status"]["groups"][1]["outcome"], "unknown")
             self.assertIn(id(job), history._cache)
-            history._cache[id(job)] = (job, time.monotonic(), "raw-error")
-            self.assertEqual(self.read()["jobs"][0]["outcome"], "unknown")
+            history._cache[id(job)] = (
+                job,
+                time.monotonic(),
+                {"outcome": "raw-error", "import_evidence": {"private": job["hash"]}},
+            )
+            unknown = self.read()["jobs"][0]
+            self.assertEqual(unknown["outcome"], "unknown")
+            self.assertNotIn("import_evidence", unknown)
             for mock in (upstream, client, count, save):
                 mock.assert_not_called()
 

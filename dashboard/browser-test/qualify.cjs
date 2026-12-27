@@ -518,6 +518,10 @@ async function reliability(page, lab) {
 async function usenet(page, lab) {
   assert.equal(await page.locator('.un-admission').count(), 0, 'older Bridge omits probe activity');
   assert.equal(await page.locator('.un-measures [value=rejected] strong').innerText(), '5');
+  const ignored = page.getByRole('button', { name: /With ignored events/ });
+  const oldest = page.getByRole('button', { name: 'Oldest first' });
+  assert.equal(await ignored.count(), 0, 'older Bridge lacks ignored event evidence');
+  assert.equal(await oldest.count(), 0, 'older Bridge lacks job ages');
   lab.journal = true;
   lab.emptyProbes = true;
   await page.locator('#refresh').click();
@@ -642,6 +646,10 @@ async function journal(page, lab) {
   assert.equal(await status.count(), 0, 'older Bridge has no full journal snapshot');
   const activity = page.locator('.import-evidence');
   assert.equal(await activity.count(), 0, 'older Bridge has no mounted or removal counters');
+  const ignored = page.getByRole('button', { name: /With ignored events/ });
+  const oldest = page.getByRole('button', { name: 'Oldest first' });
+  assert.equal(await ignored.count(), 0, 'older Bridge lacks ignored event evidence');
+  assert.equal(await oldest.count(), 0, 'older Bridge lacks job ages');
   lab.journal = true;
   await page.locator('#refresh').click();
   await status.waitFor();
@@ -650,6 +658,7 @@ async function journal(page, lab) {
   await metric(page, 'Usenet', '0', activity);
   await metric(page, 'First pass', '2 of 4', activity);
   await metric(page, 'Follow-up', 'No results', activity);
+  assert.match(await activity.innerText(), /2 of 8 slots occupied.*1 waiting/);
   await disclose(page, '.import-passes');
   assert.match(await activity.innerText(), /Started\s+5\s+1/);
   assert.match(await activity.innerText(), /Discarded\s+0\s+1/);
@@ -662,10 +671,36 @@ async function journal(page, lab) {
   assert.match(await status.innerText(), /History checks on/);
   assert.equal(await status.locator('a').getAttribute('href'), '#trends');
   const groups = status.locator('tbody tr');
-  assert.equal(await groups.count(), 6);
+  await disclose(page, '.import-journal-details');
+  assert.equal(await groups.count(), 7);
   const held = groups.filter({ hasText: 'Readiness unconfirmed' });
   assert.equal(await held.locator('td:last-child').textContent(), '32');
   assert.equal(await page.locator('.import-count').innerText(), '200 of 231 jobs loaded');
+  const pack = page.locator('.import-list tbody tr').filter({ hasText: 'Northern Lights' });
+  assert.match(await pack.innerText(), /Age 0s/);
+  assert.match(await pack.innerText(), /1 of 3 episodes imported · 2 unconfirmed · 2 ignored events/);
+  const mixed = page.locator('.import-list tbody tr').filter({ hasText: 'Winter Atlas S02' });
+  assert.match(await mixed.innerText(), /2 of 4 episodes imported · 1 failed · 1 unconfirmed · 1 ignored event/);
+  assert.deepEqual(await mixed.locator('.import-track rect').evaluateAll(rects =>
+    rects.map(rect => rect.getAttribute('width'))), ['50%', '25%', '25%']);
+  assert.equal(await ignored.locator('span').textContent(), '2');
+  await ignored.press('Enter');
+  assert.equal(await ignored.getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('.import-list tbody tr').count(), 2);
+  await page.locator('.import-quick button[value=unresolved]').press('Space');
+  assert.equal(await page.locator('.import-list tbody tr').count(), 1);
+  assert.ok(await pack.isVisible());
+  await page.getByRole('button', { name: 'Reset', exact: true }).press('Enter');
+  assert.equal(await ignored.getAttribute('aria-pressed'), 'false');
+  assert.ok(await page.getByRole('searchbox', { name: 'Search titles' }).evaluate(node => node === document.activeElement));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await oldest.tap();
+  assert.equal(await oldest.getAttribute('aria-pressed'), 'true');
+  assert.match(await page.locator('.import-list tbody tr').first().innerText(), /Age 1d/);
+  assert.match(await page.locator('.import-list tbody tr').nth(1).innerText(), /Age 0s/);
+  assert.match(await page.locator('.import-list tbody tr').nth(2).innerText(), /Age unknown/);
+  await page.getByRole('button', { name: 'Reset', exact: true }).tap();
+  assert.equal(await oldest.getAttribute('aria-pressed'), 'false');
   await page.locator('.import-quick button[value=held]').click();
   assert.equal(await page.locator('.import-list tbody tr').count(), 2);
   assert.match(await page.locator('.import-list tbody').innerText(), /readiness unconfirmed/i);
@@ -698,6 +733,7 @@ async function journal(page, lab) {
 async function navigation(page, lab) {
   const search = page.getByRole('searchbox', { name: 'Search titles' });
   assert.ok((await page.locator('main').textContent()).includes('Hidden title'));
+  assert.match(await page.locator('.import-list tbody').innerText(), /Age unknown/);
   const groups = () => page.locator('.import-list tbody tr').evaluateAll(rows => rows.map(row => row.dataset.group));
   const priority = ['failed', 'held', 'active', 'unresolved', 'imported'];
   assert.deepEqual(await groups(), priority);

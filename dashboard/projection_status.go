@@ -63,3 +63,28 @@ func statusReason(protocol, stage, reason string) bool {
 	}
 	return oneOf(reason, "temporary", "interrupted", "unknown")
 }
+
+// Each matched target needs one grab. Ignored rows can repeat for the same
+// target and do not resolve it. All counts come from a single bounded page.
+func importEvidence(in fields, app, outcome string) processCounts {
+	c := activityCounts(in, "targets imported failed ignored")
+	if c == nil || c["targets"] < 1 || c.sum("targets imported failed ignored") > 250 ||
+		app == "radarr" && c["targets"] != 1 || c.sum("imported failed") > c["targets"] {
+		return nil
+	}
+	expected := "unknown"
+	switch {
+	case c["imported"] == c["targets"]:
+		expected = "imported"
+	case c["failed"] == c["targets"]:
+		expected = "failed"
+	case c["imported"] > 0 && c["failed"] > 0:
+		expected = "mixed"
+	case c["imported"] > 0 || c["failed"] > 0:
+		expected = "partial"
+	}
+	if expected != outcome {
+		return nil
+	}
+	return c
+}

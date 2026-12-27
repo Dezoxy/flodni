@@ -51,6 +51,20 @@ journal order within each protocol. Each row has these string fields.
 | `reason` | `none`, `temporary`, `interrupted`, `rejected`, `unknown` |
 | `detail` | For rejected NZBs, a fixed reason code such as `article_missing` or a matched pair such as `archive_header.checksum`. Empty otherwise, including after restart. |
 
+Two optional fields add context to individual jobs. Older Bridge
+versions can omit either field. An absent value means unknown.
+
+- `age_seconds` is the elapsed whole seconds between torrent admission
+  and `status.sampled_at`. Zero means admission in the snapshot second.
+  Bridge omits future, missing or invalid admission times. Usenet jobs
+  have no recorded admission timestamp.
+- `import_evidence` contains four nonnegative counts from a fresh,
+  unambiguous [history check](history.md#client-history-checks) on a
+  staged job. `targets` counts grabbed movies or episodes. `imported`
+  and `failed` count targets with matching terminal results. `ignored`
+  counts matching events, which may repeat for a target. The snapshot
+  includes no client history IDs, event text or timestamps for the rows.
+
 Enabling the snapshot leaves
 [client history checks](history.md#client-history-checks)
 off by default. Set `BRIDGE_CLIENT_HISTORY=1` separately to collect import

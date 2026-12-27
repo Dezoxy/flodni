@@ -170,6 +170,27 @@ test('search is literal and combines with all four independent filters', () => {
   }), [imported]);
 });
 
+test('ignored events narrow any group without changing the client outcome', () => {
+  const unknown = { ...show, import_evidence: { targets: 3, imported: 0, failed: 0, ignored: 2 } };
+  const clean = { ...show, import_evidence: { ...unknown.import_evidence, ignored: 0 } };
+  const success = { ...show, outcome: 'imported', import_evidence: { ...unknown.import_evidence, imported: 3 } };
+  const jobs = [show, clean, success, unknown, film];
+  assert.deepEqual(filterJobs(jobs, { ignored: true }), [unknown, success]);
+  assert.deepEqual(filterJobs(jobs, { ignored: true, group: 'unresolved' }), [unknown]);
+  assert.deepEqual(filterJobs(jobs, { ignored: true, outcome: 'imported' }), [success]);
+  assert.deepEqual(filterJobs(jobs, { ignored: true, protocol: 'usenet' }), []);
+});
+
+test('oldest first keeps zero ahead of unknown ages and preserves ties in Bridge order', () => {
+  const newest = { ...show, age_seconds: 0 };
+  const old = { ...show, age_seconds: 90000, outcome: 'imported' };
+  const tied = { ...show, age_seconds: 90000 };
+  const jobs = [film, newest, show, old, tied];
+  assert.deepEqual(filterJobs(jobs, { oldest: true }), [old, tied, newest, film, show]);
+  assert.deepEqual(filterJobs(jobs, { oldest: true, group: 'unresolved' }), [tied, newest, show]);
+  assert.deepEqual(jobs, [film, newest, show, old, tied]);
+});
+
 test('quick filters use both Bridge and client outcomes without reordering the snapshot', () => {
   const active = { ...show, stage: 'in_progress' };
   const held = { ...film, stage: 'on_hold', reason: 'temporary', detail: '' };
@@ -191,6 +212,41 @@ test('quick filters use both Bridge and client outcomes without reordering the s
   assert.deepEqual(filterJobs(jobs, { group: 'failed', stage: 'staged' }), [mixed, failed]);
   assert.deepEqual(filterJobs(jobs, { group: 'held', outcome: 'unstaged' }), [held]);
   assert.deepEqual(filterJobs(jobs, { group: 'unresolved', query: 'film' }), []);
+});
+
+test('job age distinguishes missing, invalid and fresh observations', async () => {
+  for (const [seconds, age] of [[undefined, 'Age unknown'], [0, 'Age 0s'], [70, 'Age 1m'], [90000, 'Age 1d']]) {
+    const job = seconds === undefined ? show : { ...show, age_seconds: seconds };
+    const body = { ...snapshot, jobs: [job, film] };
+    const result = await load(body);
+    assert.deepEqual(result, body);
+    assert.equal(jobStatus(result.jobs[0]).age, age);
+  }
+  for (const age_seconds of [-1, null, false, 1.1, 'private', 253402300800]) {
+    assert.deepEqual(await load({ ...snapshot, jobs: [{ ...show, age_seconds }, film] }), snapshot);
+  }
+  assert.deepEqual(await load({ ...snapshot, jobs: [show, { ...film, age_seconds: 10 }] }), snapshot);
+});
+
+test('target imports, explicit failures and ignored events stay distinct in each job', async () => {
+  for (const [outcome, imported, failed] of [['unknown', 0, 0], ['imported', 3, 0], ['failed', 0, 3],
+    ['partial', 1, 0], ['partial', 0, 1], ['mixed', 1, 1]]) {
+    const job = { ...show, outcome, import_evidence: { targets: 3, imported, failed, ignored: 2 } };
+    const body = { ...snapshot, jobs: [job, film] };
+    assert.deepEqual(await load(body), body);
+    const status = jobStatus(job);
+    assert.ok(status.note.includes(imported + ' of 3 episodes imported'));
+    assert.match(status.note, /2 ignored events/);
+    if (failed) assert.ok(status.note.includes(failed + ' failed'));
+    if (outcome === 'unknown') assert.equal(status.outcome, 'Unconfirmed');
+  }
+  const row = { ...show, outcome: 'partial' };
+  const expected = { ...snapshot, jobs: [row, film] };
+  for (const bad of [{ targets: 1 }, { ignored: -1 }, { ignored: 249 }, { ignored: true }, { ignored: 'private' },
+    { failed: 1 }, { imported: -1 }, { imported: 0 }, { imported: 0.5 }, { private: 'private' }]) {
+    const import_evidence = { targets: 3, imported: 1, failed: 0, ignored: 0, ...bad };
+    assert.deepEqual(await load({ ...snapshot, jobs: [{ ...row, import_evidence }, film] }), expected);
+  }
 });
 
 test('staging cannot confirm import and a hold cannot identify a missing article', () => {

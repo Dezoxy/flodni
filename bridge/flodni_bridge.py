@@ -702,7 +702,7 @@ def _history_app(category, download_id, added_on, observed_at):
     return None
 
 
-def _history_outcome(app, events):
+def _history_match(app, events):
     grabs, imports, failures = events["grabbed"], events["imported"], events["failed"]
     targets = {target for _, _, target in grabs}
     results = imports + failures
@@ -711,20 +711,35 @@ def _history_outcome(app, events):
     # establish which attempt completed. Page order alone proves nothing.
     if (
         not grabs
-        or not results
         or len(grabs) != len(targets)
         or (app == "radarr" and len(targets) != 1)
         or len(results) != len(completed)
         or not completed <= targets
-        or max(stamp for stamp, _, _ in grabs) > min(stamp for stamp, _, _ in results)
-        or max(uid for _, uid, _ in grabs) >= min(uid for _, uid, _ in results)
     ):
-        return "unknown"
-    if imports and failures:
-        return "mixed"
-    if completed != targets:
-        return "partial"
-    return "imported" if imports else "failed"
+        return "unknown", None
+    last_stamp = max(stamp for stamp, _, _ in grabs)
+    last_id = max(uid for _, uid, _ in grabs)
+    if any(stamp < last_stamp or uid <= last_id for stamp, uid, _ in results):
+        return "unknown", None
+    if not results:
+        outcome = "unknown"
+    elif imports and failures:
+        outcome = "mixed"
+    elif completed != targets:
+        outcome = "partial"
+    else:
+        outcome = "imported" if imports else "failed"
+    # Ignored events are annotations, never terminal results. Multiple rows
+    # for the same grabbed episode can contribute more than one event.
+    return outcome, {
+        "targets": len(targets),
+        "imported": len(imports),
+        "failed": len(failures),
+        "ignored": sum(
+            target in targets and stamp >= last_stamp and uid > last_id
+            for stamp, uid, target in events["ignored"]
+        ),
+    }
 
 
 def _history_records(page):
@@ -794,6 +809,7 @@ def classify_client_history(
         return _history_result("unavailable")
     target_key = "episodeId" if app == "sonarr" else "movieId"
     events = {name: [] for name in HISTORY_EVENTS.values()}
+    events["ignored"] = []
     start = added_on * HISTORY_TICKS_PER_SECOND if category in CATEGORIES else None
     numerator, denominator = observed_at.as_integer_ratio()
     cutoff = numerator * HISTORY_TICKS_PER_SECOND // denominator
@@ -814,18 +830,30 @@ def classify_client_history(
             or not event_type
         ):
             return _history_result("unavailable")
-        if (
-            identifier.lower() != download_id.lower()
-            or event_type not in HISTORY_EVENTS
+        ignored = event_type == "downloadIgnored"
+        if identifier.lower() != download_id.lower() or (
+            not ignored and event_type not in HISTORY_EVENTS
         ):
             continue
         target = row.get(target_key)
         if type(target) is not int or target < 1:
+            if ignored:
+                continue
             return _history_result("unavailable")
         try:
             stamp, precision = _history_time(row.get("date"))
         except ValueError:
+            if ignored:
+                continue
             return _history_result("unavailable")
+        if ignored:
+            # An optional annotation cannot override a terminal result or
+            # use the extra second reserved for final removal checks.
+            if stamp + precision <= cutoff and (
+                start is None or stamp >= start + HISTORY_TICKS_PER_SECOND
+            ):
+                events["ignored"].append((stamp, row["id"], target))
+            continue
         if start is not None and stamp < start:
             if event_type == "grabbed":
                 previous_grab = True
@@ -869,7 +897,7 @@ def classify_client_history(
         if (
             not uncertain
             and not previous_grab
-            and _history_outcome(app, candidate) == "imported"
+            and _history_match(app, candidate)[0] == "imported"
             and all(
                 stamp // HISTORY_TICKS_PER_SECOND > completion_on
                 for stamp, _, _ in events["imported"]
@@ -879,13 +907,16 @@ def classify_client_history(
         else:
             events["imported"] = []
             uncertain = True
-    outcome = "unknown" if uncertain else _history_outcome(app, events)
+    outcome, evidence = ("unknown", None) if uncertain else _history_match(app, events)
     if outcome == "unknown" and provisional:
         for name, rows in events.items():
             events[name] = [event for event in rows if event[1] not in provisional]
-    return _history_result(
-        outcome, **{name: len(rows) for name, rows in events.items()}
+    result = _history_result(
+        outcome, **{name: len(events[name]) for name in HISTORY_EVENTS.values()}
     )
+    if staged and not final and evidence is not None:
+        result["import_evidence"] = evidence
+    return result
 
 
 def _history_object(pairs):
@@ -1076,6 +1107,9 @@ class ClientHistoryObserver:
         return not self._worker.is_alive()
 
     def outcome(self, job, *, evict=True):
+        return self.observation(job, evict=evict)["outcome"]
+
+    def observation(self, job, *, evict=True):
         """Only the exact current row can use a fresh observation."""
         with self._condition:
             cached = self._cache.get(id(job))
@@ -1084,7 +1118,7 @@ class ClientHistoryObserver:
                     return cached[2]
                 if evict:
                     del self._cache[id(job)]
-            return "unknown"
+            return {"outcome": "unknown"}
 
     def _retire(self, job):
         # Keep the original row briefly for duplicate notifications. A bare
@@ -1189,7 +1223,7 @@ class ClientHistoryObserver:
             # Retain the original object so a recycled Python id or same-second
             # re-grab of the same hash can never inherit this evidence.
             self._cache.pop(id(job), None)
-            self._cache[id(job)] = (job, started, result["outcome"])
+            self._cache[id(job)] = (job, started, result)
             if len(self._cache) > self._capacity:
                 del self._cache[next(iter(self._cache))]
 
@@ -4630,7 +4664,7 @@ def dashboard_title(job, credentials):
     return title
 
 
-def dashboard_group(job, torrent, history):
+def dashboard_group(job, torrent, cached):
     """Fixed labels for a whole journal. Read each cached outcome only once."""
     category = job.get("category")
     if torrent:
@@ -4653,10 +4687,13 @@ def dashboard_group(job, torrent, history):
             "Failed": "failed",
         }.get(job.get("status"), "unknown")
     outcome = "unknown"
-    if stage == "staged" and history is not None and app != "unknown":
-        cached = history.outcome(job, evict=False)
-        if cached in CLIENT_OUTCOMES:
-            outcome = cached
+    if (
+        stage == "staged"
+        and cached
+        and app != "unknown"
+        and cached["outcome"] in CLIENT_OUTCOMES
+    ):
+        outcome = cached["outcome"]
     reason = "none"
     if stage == "on_hold":
         reason = (
@@ -4670,7 +4707,7 @@ def dashboard_group(job, torrent, history):
     return app, "torrent" if torrent else "usenet", stage, reason, outcome
 
 
-def dashboard_job(job, group, rejection, credentials):
+def dashboard_job(job, group, rejection, credentials, *, sampled_at=None, cached=None):
     app, protocol, stage, reason, outcome = group
     if app == "unknown":
         raise ValueError("invalid dashboard job category")
@@ -4693,6 +4730,24 @@ def dashboard_job(job, group, rejection, credentials):
         "reason": reason,
         "detail": detail,
     }
+    added = job.get("added_on")
+    if (
+        protocol == "torrent"
+        and sampled_at is not None
+        and type(added) is int
+        and 0 < added <= sampled_at
+    ):
+        row["age_seconds"] = sampled_at - added
+    evidence = cached.get("import_evidence") if cached else None
+    if (
+        stage == "staged"
+        and isinstance(evidence, dict)
+        and cached["outcome"] == outcome
+        and evidence.keys() == {"targets", "imported", "failed", "ignored"}
+        and all(type(n) is int and n >= 0 for n in evidence.values())
+        and sum(evidence.values()) <= HISTORY_PAGE_SIZE
+    ):
+        row["import_evidence"] = evidence.copy()
     # Earlier Dashboard versions reject the entire snapshot if a torrent
     # row uses the Usenet-only on_hold stage.
     if reason == "readiness":
@@ -4760,6 +4815,7 @@ def dashboard_snapshot(server, history):
     """Count all jobs but only screen titles for the bounded detail lists."""
     removals = {}
     groups = Counter()
+    sampled_at = int(time.time())
     optional = {}
     torrents, news = [], []
     for source, rows in ((server.store, torrents), (server.usenet, news)):
@@ -4780,14 +4836,24 @@ def dashboard_snapshot(server, history):
             key = "torrent_before_staging" if torrent else "usenet_before_staging"
             removals[key] = source.outcomes.removed_before_staging
             for uid, job in reversed(jobs.items()):
-                group = dashboard_group(job, torrent, history)
+                cached = None
+                if history is not None and _history_eligible(job):
+                    cached = history.observation(job, evict=False)
+                group = dashboard_group(job, torrent, cached)
                 groups[group] += 1
                 if len(rows) < DASHBOARD_LIMIT:
                     rejection = (
                         "" if torrent else source.rejection_messages.get(uid, "")
                     )
                     rows.append(
-                        dashboard_job(job, group, rejection, server.credentials)
+                        dashboard_job(
+                            job,
+                            group,
+                            rejection,
+                            server.credentials,
+                            sampled_at=sampled_at,
+                            cached=cached,
+                        )
                     )
         finally:
             source.lock.release()
@@ -4806,7 +4872,7 @@ def dashboard_snapshot(server, history):
         "truncated": total > DASHBOARD_LIMIT,
         **optional,
         "status": {
-            "sampled_at": int(time.time()),
+            "sampled_at": sampled_at,
             "usenet": usenet,
             "history_checks": history is not None,
             "groups": [

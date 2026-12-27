@@ -122,6 +122,27 @@ Removal never waits for the client. A restart can lose pending final
 checks and counts between the journal and statistics writes. Bridge
 does not reconstruct removed jobs or retry a failed statistics write.
 
+For a current staged job, the same lookup can supply
+[Imports](../dashboard/imports.md#reading-the-snapshot) with the number
+of grabbed targets, matched imports, explicit failures and ignored events.
+One target is a movie or episode in client history. A file can cover
+several episodes. The counts cannot establish how many episodes a season
+should contain. Duplicate copies of a history row count once. Competing
+grabs, conflicting results or ambiguous timing leave the breakdown
+unknown, even when some rows look like imports.
+
+A `downloadIgnored` row counts only for a matching download and grabbed
+target, no earlier than the last grab and with a later history row ID.
+Its timestamp must fit before the lookup cutoff. Bridge skips ignored
+events with missing targets, invalid timestamps or no verified grab.
+For a reusable torrent hash it also skips ignored events through the
+admission second. Several events can match one episode. Ignoring a
+download never establishes a failure or cancels an observed import.
+With no imports or failures, the outcome stays unknown.
+
+These extra counts expire with the current observation. They add no
+requests or journal fields and never enter the daily statistics.
+
 Each final observation adds one job outcome to the configured category
 on the UTC day the worker records it. Use `--stats` to inspect the totals.
 
@@ -149,7 +170,7 @@ cutoff. History row IDs must place the grabs before the results.
 
 The next whole second is excluded, even if the worker runs late.
 Fractional timestamps still have to fall fully before the original
-removal instant. Later matching events or competing grabs make the
+removal instant. Later imports, failures or competing grabs make the
 outcome unknown. An unknown outcome excludes rows admitted only by
 the removal-second rule from all three row counters.
 

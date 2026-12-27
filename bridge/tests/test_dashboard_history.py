@@ -4,6 +4,7 @@ import contextlib
 import http.client
 import json
 import os
+import time
 from datetime import date, timedelta
 from unittest.mock import patch
 
@@ -168,6 +169,8 @@ class DashboardHistoryChecks(LocalBridgeTest):
     def test_full_snapshot_fits_dashboard_body_limit_and_includes_all_categories(self):
         b = self.bridge
         largest = (1 << 53) - 1
+        self.store.outcomes.removed_before_staging = largest
+        self.news.outcomes.removed_before_staging = largest
         self.news.activity.record(
             **dict.fromkeys(b.ADMISSION_EVENTS, largest),
             wait_ms=largest,
@@ -213,6 +216,52 @@ class DashboardHistoryChecks(LocalBridgeTest):
         snapshot["status"]["groups"] = [largest_group] * 66
         self.assertLessEqual(
             len(json.dumps(snapshot, ensure_ascii=False).encode()), 256 << 10
+        )
+        # Exercise the actual listener and cache projection with every optional
+        # section enabled and a full page of history evidence per loaded job.
+        self.news.jobs.clear()
+        self.store.readiness = mounted = b.MountedObserver(self.store)
+        mounted.pending = b.MOUNTED_CAPACITY
+        # Keep follow-ups within eligible results and reasons within unavailable.
+        unit = largest // 100
+        for phase, n in (("first", unit * 15), ("followup", unit * 6)):
+            for outcome in b.MOUNTED_OUTCOMES:
+                mounted.counts[phase + "_" + outcome] = n
+            mounted.counts[phase + "_attempts"] = n * 5 + unit
+        mounted.counts.update(refused=largest, followup_skipped=unit)
+        mounted.details.update(dict.fromkeys(mounted.details, unit))
+        b.Bridge.history = observer = b.ClientHistoryObserver(None, None)
+        self.addCleanup(observer.close)
+        evidence = {"targets": 125, "imported": 100, "failed": 0, "ignored": 25}
+        for i in range(200):
+            job = {
+                "category": "sonarr-cloud",
+                "state": "stoppedUP",
+                "hash": f"{i:040x}",
+                "name": "é" * 80,
+                "added_on": 1,
+            }
+            self.store.torrents[job["hash"]] = job
+            observer._cache[id(job)] = (
+                job,
+                time.monotonic(),
+                {"outcome": "partial", "import_evidence": evidence},
+            )
+        packs = self.read()
+        self.assertEqual(len(packs["jobs"]), 200)
+        for row in packs["jobs"]:
+            self.assertEqual(row["title"], "é" * 80)
+            self.assertEqual(row["age_seconds"], packs["status"]["sampled_at"] - 1)
+            self.assertEqual(row["import_evidence"], evidence)
+        self.assertEqual(packs["history"], snapshot["history"])
+        self.assertEqual(packs["usenet_admission"], admission)
+        self.assertIn("usenet_activity", packs)
+        self.assertEqual(packs["mounted_activity"], mounted.snapshot_locked())
+        self.assertEqual(packs["mounted_details"], mounted.details)
+        # Pad the real groups to the conservative upper bound above.
+        packs["status"]["groups"] = [largest_group] * 66
+        self.assertLessEqual(
+            len(json.dumps(packs, ensure_ascii=False).encode()), 256 << 10
         )
         self.assertEqual(len(snapshot["jobs"]), 200)
         self.assertEqual(
@@ -286,10 +335,12 @@ class DashboardHistoryChecks(LocalBridgeTest):
             patch.object(bridge.Bridge, "history") as history,
         ):
             for value in (*bridge.CLIENT_OUTCOMES, "<private>"):
-                history.outcome.return_value = value
+                history.observation.return_value = {"outcome": value}
                 snapshot = self.read()
-                history.outcome.assert_called_once_with(self.news.jobs[0], evict=False)
-                history.outcome.reset_mock()
+                history.observation.assert_called_once_with(
+                    self.news.jobs[0], evict=False
+                )
+                history.observation.reset_mock()
                 expected = value if value in bridge.CLIENT_OUTCOMES else "unknown"
                 for group in snapshot["status"]["groups"]:
                     self.assertEqual(

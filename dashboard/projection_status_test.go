@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -124,4 +126,50 @@ func TestBridgeReadinessHold(t *testing.T) {
 			t.Error("unexpected projected readiness hold")
 		}
 	}
+}
+
+func TestImportEvidenceProjection(t *testing.T) {
+	const job = `{"app":"sonarr","protocol":"torrent","title":"Example","stage":"staged","outcome":"partial","reason":"none","detail":""}`
+	const counts = `"import_evidence":{"targets":3,"imported":1,"failed":0,"ignored":1}`
+	decodeJob := func(raw []byte) output {
+		t.Helper()
+		var value output
+		if err := json.Unmarshal(raw, &value); err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	check := func(row, extra, want string) {
+		t.Helper()
+		fixture := strings.Replace(bridgeJSON, jobJSON, withFields(row, extra), 1)
+		got, ok := project([]byte(fixture), true, nil)
+		rows, valid := read[[]json.RawMessage](object(got)["jobs"])
+		if !ok || !valid || len(rows) != 1 || !reflect.DeepEqual(decodeJob(rows[0]), decodeJob([]byte(withFields(row, want)))) {
+			t.Errorf("wrong projection for %s", extra)
+		}
+	}
+	check(job, "", "")
+	check(job, `"age_seconds":0`, `"age_seconds":0`)
+	for _, bad := range []string{"-1", "null", "true", "1.5", "253402300800", `"private"`} {
+		check(job, `"age_seconds":`+bad, "")
+	}
+	check(jobJSON, `"age_seconds":0,`+counts, "")
+	check(job, counts, counts)
+	for _, bad := range []string{
+		strings.Replace(counts, "{", `{"private":1,`, 1),
+		strings.Replace(counts, "{", `{"ignored":2,`, 1),
+		strings.Replace(counts, ":3,", ":1,", 1),
+		strings.Replace(counts, ":3,", ":249,", 1),
+		strings.Replace(counts, ":3,", ":-1,", 1),
+		strings.Replace(counts, ":1,", ":true,", 1),
+		strings.Replace(counts, ":0,", ":1,", 1),
+		strings.Replace(counts, ":0,", ":0.5,", 1),
+		strings.Replace(counts, ":1}", ":-1}", 1),
+	} {
+		check(job, `"age_seconds":1,`+bad, `"age_seconds":1`)
+	}
+	for _, outcome := range []string{"unknown", "unavailable", "imported", "failed", "mixed"} {
+		check(strings.Replace(job, "partial", outcome, 1), counts, "")
+	}
+	check(strings.Replace(job, "sonarr", "radarr", 1), counts, "")
 }
