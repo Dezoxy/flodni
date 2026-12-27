@@ -62,12 +62,13 @@
   border-radius: inherit;
 }
 .ov-feature-info {
+  border-radius: inherit;
   padding: clamp(18px, 1.65vw, 30px);
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   min-height: clamp(224px, 17.5vw, 300px);
-  text-shadow: 0 1px 5px #000b;
+  text-shadow: 0 0 2px #000c, 0 1px 5px #000b;
 }
 .ov-inspect {
   position: absolute;
@@ -81,7 +82,7 @@
   border-radius: inherit;
 }
 .ov-inspect svg {
-  background: #0b0e1666;
+  background: #0b0e1680;
   width: 36px;
   height: 36px;
   padding: 8px;
@@ -90,7 +91,11 @@
 }
 .ov-inspect:hover { background: transparent; color: white; }
 .ov-inspect:hover svg { background: #101216cc; }
-.ov-inspect:focus-visible { outline: 3px solid #ffbf73; outline-offset: -4px; }
+.ov-inspect:focus-visible {
+  outline: 3px solid #ffbf73;
+  outline-offset: -4px;
+  box-shadow: inset 0 0 0 6px #090c12d9;
+}
 .ov-feature-top, .ov-feature-state, .ov-feature-meta, .ov-feature-time {
   display: flex;
   align-items: center;
@@ -104,7 +109,12 @@
   padding-right: 46px;
   margin-bottom: auto;
 }
-.ov-feature-state { gap: 7px; }
+.ov-feature-state {
+  gap: 7px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: #0b0e16a8;
+}
 .ov-feature-state svg { fill: #ffbf73; stroke: none; width: 16px; height: 16px; }
 .ov-slow, .ov-failure { padding: 3px 7px; border-radius: 5px; background: #0b0e16ce; color: #ffcf90; }
 .ov-failure { color: #ffa399; }

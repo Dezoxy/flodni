@@ -209,6 +209,9 @@ async function artwork(page, lab) {
     const canvas = document.createElement('canvas');
     canvas.width = 16;
     canvas.height = 9;
+    const context = canvas.getContext('2d');
+    context.fillStyle = 'white';
+    context.fillRect(0, 0, canvas.width, canvas.height);
     return canvas.toDataURL('image/jpeg').split(',')[1];
   }), 'base64');
   lab.artwork = { keys: [key, key], jpeg };
@@ -228,6 +231,32 @@ async function artwork(page, lab) {
   assert.ok(await first.evaluate(image => image.isConnected));
   for (const width of [1440, 320]) {
     await page.setViewportSize({ width, height: 844 });
+    // Measure the local backing alone over white. A gradient at one point
+    // in the artwork cannot guarantee contrast after a resize or line wrap.
+    const ratios = await page.locator('.ov-feature-state, .ov-inspect svg').evaluateAll(nodes => {
+      const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+      function light(color) {
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, 1, 1);
+        const [r, g, b] = Array.from(ctx.getImageData(0, 0, 1, 1).data, byte => {
+          const v = byte / 255;
+          return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4;
+        });
+        return .2126 * r + .7152 * g + .0722 * b + .05;
+      }
+      return nodes.map(node => {
+        const style = getComputedStyle(node);
+        light('white');
+        const background = light(style.backgroundColor);
+        const arrow = node.matches('svg');
+        const ink = light(arrow ? style.stroke : style.color);
+        return { ratio: Math.max(ink / background, background / ink), minimum: arrow ? 3 : 4.5 };
+      });
+    });
+    assert.equal(ratios.length, 4);
+    for (const { ratio, minimum } of ratios) {
+      assert.ok(ratio >= minimum, 'artwork contrast ' + ratio + ' at ' + width);
+    }
     const picture = await images.first().boundingBox();
     const title = await page.locator('.ov-feature h3').first().boundingBox();
     const card = await page.locator('.ov-feature').first().boundingBox();
