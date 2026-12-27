@@ -63,11 +63,16 @@ Estimated coverage describes local data available at the latest sample.
 
 For a featured file, Dashboard compares the screened title, source,
 player label and file size in two complete samples. It also checks
-confirmation, the optional viewer label and session age. The comparison
-stays in memory. The address remains `/#playback`. Hidden titles,
-ambiguous matches, a gap over six seconds or missing evidence stop
-automatic selection. These checks reduce ambiguity but cannot identify
-a session uniquely across restarts. Choose a row manually if needed.
+confirmation and the optional viewer label. Session age and Core uptime
+must advance together within one second of rounding. Only the gap
+between the previous response and the next request counts toward the
+minimum advance. A slow response can contain an earlier observation.
+
+The comparison stays in memory. The address remains `/#playback`.
+Hidden titles, ambiguous matches, a gap over six seconds or missing
+evidence stop automatic selection. A quick restart with identical labels
+and indistinguishable clock readings can still look like the same file.
+Choose a row manually if needed.
 
 ## Reading each file
 

@@ -123,14 +123,19 @@ export function fileKey(row) {
   return JSON.stringify([row.title, row.source, player, row.size_bytes]);
 }
 
-// The file age and Core uptime are whole seconds. A younger file or Core
-// breaks continuity, even if the labels and a rounded file age coincide.
+// A snapshot can occur anywhere between request start and response.
+// Only the gap outside both requests is guaranteed. Allow a second for
+// whole-second counters, but never let both clocks stand still across a gap.
 export function continuesSession(target, next) {
   if (!target || !next || target.key !== next.key || target.viewer !== next.viewer) return false;
   const elapsed = Date.now() - target.sampledAt;
-  return elapsed >= 0 && elapsed <= 6000 && count(next.uptime) !== null && next.uptime >= target.uptime &&
-    count(next.age) !== null && next.age >= target.age && next.age <= target.age + Math.ceil(elapsed / 1000) + 1 &&
-    Math.abs((next.age - target.age) - (next.uptime - target.uptime)) <= 1;
+  if (elapsed < 0 || elapsed > 6000 || count(next.age) === null || count(next.uptime) === null) return false;
+  const minimum = Math.max(0, Math.ceil((next.sampledAt - target.receivedAt) / 1000) - 1);
+  const maximum = Math.ceil((next.receivedAt - target.sampledAt) / 1000) + 1;
+  const age = next.age - target.age;
+  const uptime = next.uptime - target.uptime;
+  return age >= minimum && age <= maximum && uptime >= minimum && uptime <= maximum &&
+    Math.abs(age - uptime) <= 1;
 }
 
 export function sessionActivity({ activity, source, ahead_bytes }, elapsedMs) {

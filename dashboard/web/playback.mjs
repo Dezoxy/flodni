@@ -50,8 +50,7 @@ function attention(rows) {
   };
 }
 
-export function playback(core, elapsedMs = 0) {
-  const now = Date.now();
+export function playback(core, elapsedMs = 0, now = Date.now()) {
   const total = count(core?.open_sessions);
   if (total === null) return message('invalid');
   const { sessions, sessions_visible: visible } = core;
@@ -89,7 +88,8 @@ export function playback(core, elapsedMs = 0) {
   }
   const confirmed = rows.filter(row => row.confirmed).length;
   return {
-    state: total ? 'ready' : 'empty', rows, total, sampledAt: now - elapsedMs, confirmed, unconfirmed: rows.length - confirmed,
+    state: total ? 'ready' : 'empty', rows, total, confirmed, unconfirmed: rows.length - confirmed,
+    sampledAt: now - elapsedMs, receivedAt: now,
     playing: rows.filter(row => row.plex?.state === 'playing').length,
     paused: rows.filter(row => row.plex?.state === 'paused').length,
     ...attention(rows),
@@ -116,7 +116,7 @@ export function matchSession(target, data) {
   const [row] = matches;
   if (matches.length !== 1 || !row.confirmed) return null;
   return continuesSession(target, { key: displayKey(row), viewer: row.plex?.viewer_label,
-    age: row.session_age_seconds, uptime: data.uptime }) ? row : null;
+    age: row.session_age_seconds, uptime: data.uptime, sampledAt: data.sampledAt, receivedAt: data.receivedAt }) ? row : null;
 }
 
 // Keep only the current sample. Indistinguishable rows share one disclosure
@@ -169,7 +169,8 @@ async function readPlayback(signal, request) {
     if (response.status === 401) return message('login');
     if (!response.ok) return message('unavailable');
     const core = await response.json();
-    return playback(core, Math.max(0, Date.now() - started));
+    const receivedAt = Date.now();
+    return playback(core, Math.max(0, receivedAt - started), receivedAt);
   } catch (error) {
     return message(error.name === 'SyntaxError' ? 'invalid' : 'unavailable');
   }
@@ -647,7 +648,8 @@ function render(container, { signal, target, rememberSession }) {
     if (data.state !== 'loading' && (opening || target)) {
       const match = matchSession(target, data);
       if (match) {
-        target = { ...target, age: match.session_age_seconds, uptime: data.uptime, sampledAt: data.sampledAt };
+        target = { ...target, age: match.session_age_seconds, uptime: data.uptime,
+          sampledAt: data.sampledAt, receivedAt: data.receivedAt };
         rememberSession?.(target);
         if (opening) selected = match;
       } else {

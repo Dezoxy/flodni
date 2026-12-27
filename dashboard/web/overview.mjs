@@ -54,7 +54,7 @@ function feature(row, source, elapsedMs, target) {
   };
 }
 
-export function summary(core, elapsed = 0) {
+export function summary(core, elapsed = 0, receivedAt = Date.now()) {
   if (typeof core?.version !== 'string' || !/^(dev|v?\d{4}\.(?:[1-9]|1[0-2])\.\d{1,10})$/.test(core.version) ||
       !count(core.open_sessions) || !count(core.uptime_seconds) || !core.memory) return null;
   const { used_bytes: used, active_bytes: active, budget_bytes: budget, entries } = core.memory;
@@ -82,7 +82,7 @@ export function summary(core, elapsed = 0) {
         const unique = rows.length === core.open_sessions && keys.indexOf(key) === keys.lastIndexOf(key);
         const target = unique && row.title !== 'Hidden title' && count(original.session_age_seconds) && elapsedMs <= 6000
           ? { key, age: original.session_age_seconds, uptime: core.uptime_seconds, viewer: plexDetails(original)?.viewer_label,
-            sampledAt: Date.now() - elapsedMs } : null;
+            sampledAt: receivedAt - elapsedMs, receivedAt } : null;
         features.push(feature(row, original, elapsedMs, target));
         if (features.length === 2) break;
       }
@@ -168,7 +168,8 @@ async function read(signal, request) {
     if (response.status === 403) return [null, 'Access denied. Check the proxy settings.'];
     if (response.ok) {
       const core = await response.json();
-      const data = summary(core, Math.max(0, Date.now() - started) / 1000);
+      const receivedAt = Date.now();
+      const data = summary(core, Math.max(0, receivedAt - started) / 1000, receivedAt);
       if (data) return [data];
       return [null, 'Invalid Core response. Check the Dashboard version.'];
     }

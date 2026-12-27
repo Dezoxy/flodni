@@ -156,6 +156,7 @@ async function inspection(page, lab) {
   await page.locator('main a[href="#playback"]:focus').waitFor();
   const inspect = page.locator('.ov-feature .ov-inspect').first();
   await inspect.focus();
+  lab.viewers.advance = 2;
   await poll(page, lab);
   await page.locator('.ov-inspect:focus').waitFor();
   lab.viewers.reverse = true;
@@ -171,10 +172,12 @@ async function inspection(page, lab) {
   assert.match(await timeline.innerText(), /seek/);
   assert.ok(await timeline.evaluate(el => el.getBoundingClientRect().top < innerHeight));
   lab.viewers.reverse = false;
+  lab.viewers.advance = 4;
   await poll(page, lab);
   await page.locator('.pb-session:first-of-type .pb-toggle:focus').waitFor();
   assert.match(await selected.innerText(), /Winter Atlas Episode 1/);
   lab.viewers.duplicate = true;
+  lab.viewers.advance = 6;
   await poll(page, lab);
   await page.locator('.pb-match-note:not([hidden])').waitFor();
   assert.equal(await selected.count(), 0);
@@ -190,6 +193,7 @@ async function inspection(page, lab) {
   lab.expect(['core']);
   await page.locator('#refresh').focus();
   lab.viewers.duplicate = true;
+  lab.viewers.advance = 8;
   await poll(page, lab);
   await page.locator('.pb-match-note:not([hidden])').waitFor();
   assert.ok(await page.locator('#refresh:focus').isVisible());

@@ -242,13 +242,48 @@ test('a same-file open at age zero cannot survive a Core restart or missing upti
 test('file age must advance with Core uptime within one second of rounding', async t => {
   const { continuesSession } = await import('../web/app.mjs');
   t.mock.timers.enable({ apis: ['Date'], now: 10000 });
-  const start = { key: 'sample', age: 0, uptime: 100, sampledAt: Date.now() };
+  const start = { key: 'sample', age: 0, uptime: 100, sampledAt: Date.now(), receivedAt: Date.now() };
   t.mock.timers.tick(4000);
-  const follows = (age, uptime) => continuesSession(start, { ...start, age, uptime });
+  const follows = (age, uptime) => continuesSession(start, { ...start, age, uptime, sampledAt: Date.now(), receivedAt: Date.now() });
   assert.equal(follows(0, 104), false);
   assert.equal(follows(2, 104), false);
   assert.equal(follows(3, 104), true);
   assert.equal(follows(4, 104), true);
   assert.equal(follows(5, 104), true);
   assert.equal(follows(5, 103), false);
+});
+
+test('two quick snapshots cannot retain a newly reopened file when both clocks repeat', async t => {
+  const { summary, featureFocus } = await import('../web/overview.mjs');
+  const { matchSession } = await import('../web/playback.mjs');
+  t.mock.timers.enable({ apis: ['Date'], now: 10000 });
+  const session = { title: 'Winter Atlas', confirmed: true, source: 'torrent', first_byte_ms: 0,
+    player_offset: null, ahead_bytes: 0, size_bytes: 5000, session_age_seconds: 0, plex };
+  const core = { version: 'dev', uptime_seconds: 1, open_sessions: 1, sessions_visible: true,
+    sessions: [session], memory: { used_bytes: 12, active_bytes: 4, budget_bytes: 50, entries: 2 }, swarm: null };
+  const [before] = summary(core, .02).features;
+  t.mock.timers.tick(4000);
+  assert.equal(matchSession(before.target, playback(core, 20)), null);
+  assert.equal(featureFocus(before, 0, summary(core, .02).features), -1);
+  // A slow second request may have sampled immediately after the first.
+  assert.ok(matchSession(before.target, playback(core, 3900)));
+  const progressed = { ...core, uptime_seconds: 5, sessions: [{ ...session, session_age_seconds: 4 }] };
+  assert.ok(matchSession(before.target, playback(progressed, 20)));
+  assert.equal(featureFocus(before, 0, summary(progressed, .02).features), 0);
+});
+
+test('only the gap outside the two requests imposes a minimum clock advance', async t => {
+  const { continuesSession } = await import('../web/app.mjs');
+  t.mock.timers.enable({ apis: ['Date'], now: 10000 });
+  const previous = { key: 'sample', age: 0, uptime: 1, sampledAt: 5000, receivedAt: 8500 };
+  const follows = (sampledAt, age, uptime) => continuesSession(previous,
+    { key: 'sample', age, uptime, sampledAt, receivedAt: Date.now() });
+  assert.equal(follows(8500, 0, 1), true);
+  assert.equal(follows(9500, 0, 1), true);
+  assert.equal(follows(9501, 0, 1), false);
+  assert.equal(follows(9501, 1, 1), false);
+  assert.equal(follows(9501, 0, 2), false);
+  assert.equal(follows(9501, 1, 2), true);
+  assert.equal(follows(9501, 5, 6), true);
+  assert.equal(follows(9501, 7, 8), false);
 });
