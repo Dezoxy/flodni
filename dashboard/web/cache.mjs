@@ -7,6 +7,12 @@ const flag = b => typeof b === 'boolean';
 const memoryFields = ['used_bytes', 'active_bytes', 'budget_bytes', 'entries'];
 const diskFields = ['limit_bytes', 'heads', 'tails', 'evicted_heads', 'evicted_tails',
   'unverified_drops', 'write_queue_drops', 'queued', 'warmed', 'failed', 'no_room'];
+const evidenceFields = {
+  integrity: ['failures', 'repeats', 'failures_after_completion', 'completions_after_failure', 'file_spans',
+    'unmapped', 'fuse_read_overlaps', 'incomplete_scans', 'pump_invalidations', 'ram_chunks_dropped'],
+  warmup_outcomes: ['timeouts', 'wake_errors', 'lost', 'write_failed', 'index_mismatch', 'no_room',
+    'dropped_queue_full', 'retries_scheduled', 'retries_started', 'retries_exhausted'],
+};
 const volumeFields = ['limit_bytes', 'reserved_bytes', 'refusals'];
 const pick = (obj, keys) => Object.fromEntries(keys.map(key => [key, obj[key]]));
 
@@ -80,6 +86,11 @@ export function cacheSnapshot(core, elapsedMs = 0) {
   const result = { memory: pick(memory, memoryFields) };
   readDelivery(result, core, elapsedMs);
   readEngine(result, core, elapsedMs);
+  if (core.sessions_visible === true) {
+    for (const [group, keys] of Object.entries(evidenceFields)) {
+      if (keys.every(key => count(core[group]?.[key]))) result[group] = pick(core[group], keys);
+    }
+  }
   const disk = core.cache;
   if (disk === undefined) return result;
   const volume = disk?.volume;
@@ -197,6 +208,21 @@ function gauge(label, used, limit, unit, cls = 'ca-used') {
   return body;
 }
 
+// Process totals describe past events. Raise current conditions only from
+// directly observed gauges or flags, without arbitrary warning thresholds.
+export function allocationSignals({ memory, cache, engine_health }) {
+  const conditions = [];
+  if (memory.budget_bytes && memory.used_bytes >= memory.budget_bytes) conditions.push('RAM at budget');
+  if (cache?.enabled && !cache.ready) conditions.push('Disk cache unavailable');
+  if (cache?.ready && cache.limit_bytes && cache.tracked_bytes >= cache.limit_bytes) conditions.push('Disk at quota');
+  if (cache?.volume.enabled && !cache.volume.startup_verified) conditions.push('Volume guard unverified');
+  if (cache?.filesystem?.available_bytes === 0) conditions.push('No filesystem space available');
+  if (cache?.ready && cache.paused) conditions.push('Warmup paused');
+  const pieces = engine_health?.memory;
+  if (pieces?.piece_budget_bytes && pieces.piece_pressure) conditions.push('Piece pressure after trim');
+  return conditions;
+}
+
 function ramPanel(m) {
   const ram = panel('Read-ahead RAM', 'Entries · ' + m.entries.toLocaleString());
   ram.append(gauge('In use', m.used_bytes, m.budget_bytes, 'budget'),
@@ -210,8 +236,8 @@ function diskPanel(c) {
   const disk = panel('Disk cache', label, !c.enabled ? 'off' : label === 'Ready' ? 'online' : 'error');
   if (c.ready) {
     disk.append(gauge('Tracked', c.tracked_bytes, c.limit_bytes, 'quota'),
-      el('p', 'ca-note', 'Tracked space is estimated. Warmup ' + (c.paused ? 'paused' : 'not paused') +
-        ' · ' + c.queued.toLocaleString() + ' queued'));
+      highlights([['Heads ready', c.heads], ['Full tails', c.tails], ['Queued', c.queued]]),
+      el('p', 'ca-note', 'Tracked space is estimated. Warmup ' + (c.paused ? 'paused.' : 'not paused.')));
   } else {
     disk.append(el('p', 'ca-empty', c.enabled ?
       'Disk cache unavailable. Check Core storage settings.' : 'Disk caching is disabled in Core.'));
@@ -226,8 +252,89 @@ function filesystemPanel(fs) {
   const panelFS = panel('Filesystem', 'Age at refresh · ' + fs.age_seconds + ' s');
   panelFS.classList.add('ca-filesystem');
   panelFS.append(gauge('Available', fs.available_bytes, fs.capacity_bytes, 'capacity'),
+    highlights([['Free incl. reserved', bytes(fs.free_bytes)], ['In use', bytes(fs.capacity_bytes - fs.free_bytes)]]),
     el('p', 'ca-note', 'Space available to an unprivileged user on the entire filesystem.'));
   return panelFS;
+}
+
+function highlights(rows) {
+  const block = stats(rows);
+  block.className = 'ca-highlights';
+  return block;
+}
+
+const inspections = [
+  ['checks', 'Piece checks', 'M12 2l8 3v6c0 5-4 9-8 11-4-2-8-6-8-11V5zM8 12l3 3 5-6'],
+  ['overlap', 'Read overlap', 'M2 12h5l3-9 4 18 3-9h5'],
+  ['warmup', 'Warmup', 'M13 2L4 14h7l-1 8 10-13h-8z'],
+];
+
+// View preferences only. No sample values survive a refresh.
+let inspection, showBytes = false;
+
+function inspector({ integrity: pieces, warmup_outcomes: warm }) {
+  if (!pieces && !warm) {
+    return el('p', 'panel ca-empty ca-evidence-missing',
+      'Piece checks, read overlap and warmup outcomes unavailable. Check Core support and read access.');
+  }
+  const section = panel('Integrity & warmup', 'Since Core started');
+  section.classList.add('ca-investigate');
+  const body = el('div', 'ca-comparison');
+  const controls = el('div', 'ca-controls');
+  controls.setAttribute('role', 'group');
+  controls.setAttribute('aria-label', 'Inspect process counters');
+  const detail = el('div', 'ca-detail');
+  detail.id = 'ca-detail';
+  const hints = {
+    checks: pieces && 'Failures · ' + pieces.failures.toLocaleString() + ' / Repeats · ' + pieces.repeats.toLocaleString(),
+    overlap: pieces && 'FUSE overlaps · ' + pieces.fuse_read_overlaps.toLocaleString(),
+    warmup: warm && 'Retries started · ' + warm.retries_started.toLocaleString(),
+  };
+  function choose(key) {
+    inspection = key;
+    for (const button of controls.children) button.setAttribute('aria-pressed', button.value === key);
+    detail.replaceChildren();
+    if (key === 'warmup' && warm) {
+      detail.append(highlights([['Retries scheduled', warm.retries_scheduled], ['Retries started', warm.retries_started],
+        ['Retries exhausted', warm.retries_exhausted]]),
+      stats([['Timeouts', warm.timeouts], ['Wake errors', warm.wake_errors], ['Lost windows', warm.lost],
+        ['Write failures', warm.write_failed], ['Index mismatches', warm.index_mismatch],
+        ['No room', warm.no_room], ['Full queue drops', warm.dropped_queue_full]]),
+      el('p', 'ca-note', 'Automatic retries wait 10 min, 1 h, then 6 h. Timers can merge or be cancelled. ' +
+        'Only worker starts count. Failures include retry attempts and do not measure the queue.'));
+    } else if (key === 'checks' && pieces) {
+      detail.append(highlights([['Failure events', pieces.failures], ['Repeat failures', pieces.repeats],
+        ['Passed after failure', pieces.completions_after_failure]]),
+      stats([['Failed after passing', pieces.failures_after_completion], ['File spans', pieces.file_spans],
+        ['Unmapped', pieces.unmapped]]),
+      el('p', 'ca-note', 'Failures include repeats on the same piece. A repeated failure can follow a passing check. ' +
+        'One piece can cross several files. A pass verifies the piece in RAM only.'));
+    } else if (key === 'overlap' && pieces) {
+      detail.append(highlights([['FUSE overlaps', pieces.fuse_read_overlaps], ['Incomplete scans', pieces.incomplete_scans],
+        ['Pump signals', pieces.pump_invalidations]]),
+      stats([['RAM chunks dropped', pieces.ram_chunks_dropped]]),
+      el('p', 'ca-note', 'The first cleanup pass checks in-flight FUSE requests and discards incomplete scans. ' +
+        'One pump read can receive several signals. Drops cover both passes. These counts cannot establish player impact.'));
+    } else {
+      detail.append(el('p', 'ca-empty', key === 'warmup' ? 'Warmup outcomes unavailable. Check Core support and the disk warmer.' :
+        'Piece observations unavailable. Check Core support and read access.'));
+    }
+  }
+  for (const [key, title, path] of inspections) {
+    const button = el('button', 'ca-choice');
+    button.type = 'button';
+    button.value = key;
+    button.setAttribute('aria-controls', detail.id);
+    const icon = svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
+    icon.append(svg('path', { d: path }));
+    button.append(icon, el('strong', '', title), el('span', '', hints[key] ?? 'Unavailable'));
+    button.onclick = () => choose(key);
+    controls.append(button);
+  }
+  choose(inspection ?? (pieces ? 'checks' : 'warmup'));
+  body.append(controls, detail);
+  section.append(body);
+  return section;
 }
 
 function rate(value) {
@@ -424,7 +531,7 @@ export function watchCache(signal, receive, visibility = document, request = fet
 }
 
 // The shell replaces the entire container on manual refresh. Keep only the
-// three disclosure flags while this tab remains on Cache.
+// disclosure and inspector choices while this tab remains on Cache.
 const expanded = new Map();
 
 function render(container, { signal }) {
@@ -436,16 +543,24 @@ function render(container, { signal }) {
   }
   signal.addEventListener('abort', () => {
     if (location.hash === '#cache') remember();
-    else expanded.clear();
+    else {
+      expanded.clear();
+      inspection = undefined;
+      showBytes = false;
+    }
   }, { once: true });
   return watchCache(signal, data => {
     remember();
     const focused = container.querySelector('details:focus-within')?.className;
+    const chosen = container.querySelector('button:focus')?.value;
     const message = display(container, data);
+    let target;
     for (const details of container.querySelectorAll('details')) {
       details.open = expanded.get(details.className) ?? false;
-      if (focused === details.className) details.querySelector('summary').focus({ preventScroll: true });
+      if (focused === details.className) target = details.querySelector('summary');
     }
+    if (chosen) target = Array.from(container.querySelectorAll('button')).find(b => b.value === chosen);
+    if (focused || chosen) (target ?? document.getElementById('refresh'))?.focus({ preventScroll: true });
     return message;
   });
 }
@@ -462,7 +577,27 @@ function display(container, data) {
   const { memory, cache } = data;
   const top = el('div', 'ca-main');
   top.append(ramPanel(memory));
-  container.replaceChildren(top);
+  const context = el('div', 'ca-context');
+  const toggle = el('button', 'ca-bytes', 'Exact bytes');
+  toggle.type = 'button';
+  toggle.value = 'bytes';
+  function exact(on) {
+    showBytes = on;
+    toggle.setAttribute('aria-pressed', on);
+    top.classList.toggle('ca-show-bytes', on);
+  }
+  exact(showBytes);
+  toggle.onclick = () => exact(!showBytes);
+  container.replaceChildren(context, top);
+  const conditions = allocationSignals(data);
+  if (conditions.length) {
+    const list = el('ul', 'ca-conditions');
+    list.setAttribute('aria-label', 'At refresh');
+    for (const condition of conditions) list.append(el('li', '', condition));
+    context.append(list);
+  }
+  context.append(toggle);
+  container.append(inspector(data));
   if (data.engine_health) {
     const { history } = data.engine_health;
     container.append(historyPanel(history));

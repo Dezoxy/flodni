@@ -131,3 +131,49 @@ test('Cache defers hidden entry, skips busy ticks and drops cancelled replies', 
   t.mock.timers.tick(10000);
   assert.equal(calls.length, 3);
 });
+
+const integrity = { failures: 3, repeats: 2, failures_after_completion: 1, completions_after_failure: 1,
+  file_spans: 6, unmapped: 0, fuse_read_overlaps: 1, incomplete_scans: 2, pump_invalidations: 4, ram_chunks_dropped: 11 };
+const warmup_outcomes = { timeouts: 1, wake_errors: 2, lost: 3, write_failed: 4, index_mismatch: 5, no_room: 6,
+  dropped_queue_full: 7, retries_scheduled: 4, retries_started: 3, retries_exhausted: 2 };
+const evidence = { memory, sessions_visible: true, integrity, warmup_outcomes };
+
+test('only visible, screened integrity and warmup evidence reaches Cache independently', () => {
+  const snapshot = cacheSnapshot({ ...evidence, integrity: { ...integrity, hash: 'private' },
+    warmup_outcomes: { ...warmup_outcomes, path: 'private' } });
+  assert.deepEqual(snapshot, { memory, integrity, warmup_outcomes });
+  assert.deepEqual(cacheSnapshot({ ...evidence, sessions_visible: false }), { memory });
+  assert.deepEqual(cacheSnapshot({ ...evidence, sessions_visible: undefined }), { memory });
+  assert.deepEqual(cacheSnapshot({ ...evidence, integrity: undefined }), { memory, warmup_outcomes });
+  assert.deepEqual(cacheSnapshot({ ...evidence, warmup_outcomes: undefined }), { memory, integrity });
+  for (const bad of [null, undefined, 'private', true, -1, 0.1, 2 ** 53]) {
+    assert.deepEqual(cacheSnapshot({ ...evidence, integrity: { ...integrity, incomplete_scans: bad } }),
+      { memory, warmup_outcomes });
+    assert.deepEqual(cacheSnapshot({ ...evidence, warmup_outcomes: { ...warmup_outcomes, retries_started: bad } }),
+      { memory, integrity });
+  }
+});
+
+test('one piece can cross several file spans and repeated signals need no new reader', () => {
+  const zero = obj => Object.fromEntries(Object.keys(obj).map(key => [key, 0]));
+  const crossed = { ...zero(integrity), failures: 1, file_spans: 2, pump_invalidations: 4,
+    incomplete_scans: 1, completions_after_failure: 1, ram_chunks_dropped: Number.MAX_SAFE_INTEGER };
+  const quiet = zero(warmup_outcomes);
+  assert.deepEqual(cacheSnapshot({ ...evidence, integrity: crossed, warmup_outcomes: quiet }),
+    { memory, integrity: crossed, warmup_outcomes: quiet });
+  assert.deepEqual(cacheSnapshot({ ...evidence, integrity: zero(integrity) }).integrity, zero(integrity));
+});
+
+test('allocation pressure separates capacity, guard readiness and sampled piece pressure', async () => {
+  const { allocationSignals } = await import('../web/cache.mjs');
+  const current = { ...cache, paused: false, tracked_bytes: cache.limit_bytes - 1 };
+  assert.deepEqual(allocationSignals({ memory, cache: current }), []);
+  assert.deepEqual(allocationSignals({ memory: { ...memory, budget_bytes: 0 }, cache: { ...current, tracked_bytes: null } }), []);
+  const pressured = { ...current, paused: true, tracked_bytes: cache.limit_bytes, volume: { ...volume, startup_verified: false } };
+  const result = allocationSignals({ memory: { ...memory, used_bytes: memory.budget_bytes }, cache: pressured,
+    engine_health: { memory: { piece_budget_bytes: 1024, piece_pressure: 1 } } });
+  assert.deepEqual(result, ['RAM at budget', 'Disk at quota', 'Volume guard unverified', 'Warmup paused', 'Piece pressure after trim']);
+  assert.deepEqual(allocationSignals({ memory, cache: { ...current, filesystem: { available_bytes: 0 } } }),
+    ['No filesystem space available']);
+  assert.deepEqual(allocationSignals({ memory, cache: { ...current, ready: false, paused: true } }), ['Disk cache unavailable']);
+});

@@ -435,6 +435,8 @@ async function concurrentPlayback(page, lab) {
 
 async function cache(page) {
   assert.ok(await page.locator('.ca-engine-missing').isVisible());
+  assert.match(await page.locator('.ca-evidence-missing').innerText(), /unavailable/);
+  assert.equal(await page.locator('.ca-investigate').count(), 0);
   const used = page.locator('.ca-gauge progress.ca-used');
   assert.deepEqual(await used.evaluateAll(bars => bars.map(bar => bar.position)), [1812 / 4096, 172 / 256]);
   assert.equal(await page.locator('.ca-gauge progress.ca-active').evaluate(bar => bar.position), 920 / 4096);
@@ -923,6 +925,31 @@ async function networkRoutes(page, lab) {
 
 async function engineHealth(page, lab) {
   const chart = page.locator('.ca-history');
+  const investigation = page.locator('.ca-investigate');
+  const conditions = page.locator('.ca-conditions');
+  assert.match(await conditions.innerText(), /Piece pressure after trim/);
+  assert.match(await conditions.innerText(), /Warmup paused/);
+  await metric(page, 'Failure events', '3', investigation);
+  await metric(page, 'Repeat failures', '2', investigation);
+  await metric(page, 'Passed after failure', '1', investigation);
+  await metric(page, 'Failed after passing', '1', investigation);
+  await metric(page, 'File spans', '6', investigation);
+  await metric(page, 'Unmapped', '0', investigation);
+  const overlap = investigation.getByRole('button', { name: /Read overlap/ });
+  await overlap.press('Enter');
+  await metric(page, 'FUSE overlaps', '1', investigation);
+  await metric(page, 'Incomplete scans', '2', investigation);
+  await metric(page, 'Pump signals', '4', investigation);
+  await metric(page, 'RAM chunks dropped', '11', investigation);
+  assert.match(await investigation.innerText(), /first cleanup pass/);
+  const warmup = investigation.getByRole('button', { name: /Warmup/ });
+  await warmup.press('Space');
+  await metric(page, 'Retries scheduled', '4', investigation);
+  await metric(page, 'Retries started', '3', investigation);
+  await metric(page, 'Retries exhausted', '0', investigation);
+  await metric(page, 'Write failures', '4', investigation);
+  await metric(page, 'Lost windows', '3', investigation);
+  assert.ok(lab.safe(await page.content()));
   assert.deepEqual(await chart.locator('.ca-latest').allTextContents(), ['32.0 MiB', '1', '3', '2']);
   assert.match(await chart.innerText(), /3 active readers/);
   assert.equal(await chart.locator('svg').count(), 4);
@@ -937,11 +964,17 @@ async function engineHealth(page, lab) {
   await metric(page, 'Mean wait', '50 ms', page.locator('.ca-slot'));
   for (const width of [1440, 320]) {
     await page.setViewportSize({ width, height: 844 });
-    await verticalOrder(page, ['.ca-main', '.ca-history', '.ca-samples', '.ca-engine', '.ca-extra']);
+    await verticalOrder(page, ['.ca-main', '.ca-investigate', '.ca-history', '.ca-samples', '.ca-engine', '.ca-extra']);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
       'engine details overflow at ' + width);
     assert.ok(await chart.locator('svg').evaluateAll(nodes => nodes.every(node =>
       node.clientWidth > 150 && node.clientWidth === nodes[0].clientWidth)));
+    const exact = page.locator('.ca-exact').first();
+    if (width === 320) {
+      assert.ok(await exact.isHidden());
+      await page.getByRole('button', { name: 'Exact bytes' }).press('Enter');
+      assert.ok(await exact.isVisible());
+    } else assert.ok(await exact.isVisible());
   }
   await page.setViewportSize({ width: 1440, height: 940 });
   await page.locator('#refresh').click();
@@ -950,6 +983,7 @@ async function engineHealth(page, lab) {
   assert.ok(await page.locator('.ca-engine[open]').isVisible());
   assert.ok(await page.locator('.ca-extra[open]').isVisible());
   await page.locator('.ca-samples li').last().waitFor();
+  assert.equal(await warmup.getAttribute('aria-pressed'), 'true');
   await page.locator('.ca-engine summary').focus();
   const previous = await chart.elementHandle();
   await poll(page, lab);
@@ -957,11 +991,20 @@ async function engineHealth(page, lab) {
   await page.waitForSelector('.ca-engine[open] > summary:focus');
   assert.ok(await page.locator('.ca-samples[open]').isVisible());
   assert.ok(await page.locator('.ca-extra[open]').isVisible());
+  await overlap.press('Enter');
   for (const mode of ['single', 'empty', 'stale', 'invalid']) {
     lab.telemetry.engineHealth = mode;
     const old = await page.locator('.ca-main').elementHandle();
     await poll(page, lab);
     await old.waitForElementState('hidden');
+    if (mode === 'invalid') {
+      assert.ok(await page.locator('.ca-evidence-missing').isVisible());
+      assert.ok(await page.locator('#refresh:focus').isVisible());
+    } else {
+      assert.equal(await overlap.getAttribute('aria-pressed'), 'true');
+      assert.ok(await overlap.evaluate(el => el === document.activeElement));
+      await metric(page, 'FUSE overlaps', '1', investigation);
+    }
     if (mode === 'single') {
       assert.match(await chart.innerText(), /One sample/);
       assert.deepEqual(await chart.locator('.ca-latest').allTextContents(), ['0 B', '1', '—', '—']);
@@ -971,6 +1014,7 @@ async function engineHealth(page, lab) {
     } else {
       assert.ok(await page.locator('.ca-engine-missing').isVisible());
       assert.equal(await chart.count(), 0);
+      assert.doesNotMatch(await conditions.innerText(), /Piece pressure/);
     }
     assert.ok(await page.locator('.ca-filesystem').isVisible());
     assert.ok(lab.safe(await page.content()));
