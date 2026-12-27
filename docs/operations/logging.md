@@ -122,6 +122,14 @@ playback decisions, admission or concurrency limits.
 | `readers[].stalls` | number | Reads taking over one second since open. Torrents count inner reads, so one FUSE request can add several stalls and can still fail. Usenet counts successful demand reads only. |
 | `readers[].stalls_after_seek` | number | Subset of stalls attributed to a seek. |
 | `readers[].failed_reads` | number | Torrent session failure observations can include both an exhausted refill and its parent. Usenet counts handle reads returning EIO or ETIMEDOUT. |
+| `readers[].pending_ms` | integer | Only with `?pending=1`. Age in whole milliseconds of the oldest in-flight FUSE read on this handle. Zero if none or under one millisecond. |
+
+Use `GET /api/sessions/quality?pending=1` to sample a wait before the first
+byte or between replies. Only reads on the current open count. Kernel
+read-ahead can issue these reads. Flodni's own prefetch is excluded.
+A torrent still needs a matching live session. When one read
+finishes, the next sample measures the oldest remaining read. A pending
+read alone cannot establish that the player is buffering.
 
 Decode `key` to bytes before computing each HMAC locally. Use the exact
 UTF-8 path relative to the virtual mount, with slash separators and no
@@ -141,7 +149,9 @@ identity or open-time change, missing evidence or a counter decrease.
 Core returns an incomplete sample above 64 live handles across both
 sources, including duplicates, or if it encounters an unsafe path, visits
 over 128 torrent registry entries including releases, or detects Usenet
-handle churn while copying counters. A snapshot can race an open or close.
+handle churn while copying counters. With `?pending=1`, visiting over 128
+in-flight FUSE requests also makes the sample incomplete. A snapshot can
+race an open, close or read completion.
 The endpoint supplies no player details, filenames, hashes of torrents,
 provider errors or upstream identifiers.
 

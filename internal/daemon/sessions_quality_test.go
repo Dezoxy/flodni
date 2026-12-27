@@ -1,30 +1,41 @@
 package daemon
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"flodni/internal/apiauth"
 	"flodni/internal/apiauth/authtest"
+
+	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
 func qualityRequest(t *testing.T, method, scope string) *httptest.ResponseRecorder {
+	t.Helper()
+	return qualityRequestQuery(t, method, scope, "")
+}
+
+func qualityRequestQuery(t *testing.T, method, scope, query string) *httptest.ResponseRecorder {
 	t.Helper()
 	routes := apiauth.NewRegistrar()
 	h := fillStubs(controlHandlers{}, http.NotFound)
 	h.SessionQuality = sessionQualityHandler("/private")
 	registerControlRoutes(routes, h)
-	req := httptest.NewRequest(method, "/api/sessions/quality", nil)
+	req := httptest.NewRequest(method, "/api/sessions/quality"+query, nil)
 	opts := []apiauth.Option{apiauth.WithPattern(routes.Pattern)}
 	if scope == "open" {
 		req.Header.Set("Authorization", "Bearer ignored")
@@ -88,7 +99,12 @@ func TestSessionQualityAuth(t *testing.T) {
 
 func qualitySample(t *testing.T, complete bool, count int) (string, []map[string]any) {
 	t.Helper()
-	rec := qualityRequest(t, "GET", "read")
+	return qualitySampleQuery(t, "", complete, count)
+}
+
+func qualitySampleQuery(t *testing.T, query string, complete bool, count int) (string, []map[string]any) {
+	t.Helper()
+	rec := qualityRequestQuery(t, "GET", "read", query)
 	var got map[string]any
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil || len(got) != 3 || got["complete"] != complete {
 		t.Fatalf("unexpected sample: %d %v", rec.Code, got)
@@ -257,7 +273,7 @@ func TestSessionQualityConcurrentRelease(t *testing.T) {
 		}
 	}()
 	for range 200 {
-		rows, complete := qualityReaders("/private", make([]byte, 32))
+		rows, complete := qualityReaders("/private", make([]byte, 32), true)
 		if !complete && len(rows) > 0 {
 			t.Error("exposed partial sample")
 		}
@@ -267,4 +283,135 @@ func TestSessionQualityConcurrentRelease(t *testing.T) {
 	}
 	<-done
 	qualitySample(t, true, 1)
+}
+
+func checkQualityPending(t *testing.T, want ...int64) {
+	t.Helper()
+	_, rows := qualitySampleQuery(t, "?pending=1", true, len(want))
+	for i, ms := range want {
+		if len(rows[i]) != 9 || rows[i]["pending_ms"] != float64(ms) {
+			t.Fatalf("reader %d: got %d fields and pending_ms=%v, want 9 and %d", i, len(rows[i]), rows[i]["pending_ms"], ms)
+		}
+	}
+}
+
+func TestSessionQualityPendingOptIn(t *testing.T) {
+	setupDashboardPlayback(t)
+	_, h := qualityTorrent("/private/fixture.mkv")
+	t.Setenv("FLODNI_SESSION_QUALITY", "")
+	if rec := qualityRequestQuery(t, "GET", "read", "?pending=1"); rec.Code != 404 {
+		t.Fatal("query enabled a disabled endpoint")
+	}
+	t.Setenv("FLODNI_SESSION_QUALITY", "1")
+	if rec := qualityRequestQuery(t, "GET", "metrics", "?pending=1"); rec.Code != 403 {
+		t.Fatal("query bypassed read scope")
+	}
+	for _, query := range []string{"", "?pending=0", "?pending=true"} {
+		_, rows := qualitySampleQuery(t, query, true, 1)
+		if _, ok := rows[0]["pending_ms"]; ok || len(rows[0]) != 8 {
+			t.Fatalf("query %q changed the default response", query)
+		}
+	}
+	future := time.Now().Add(time.Hour)
+	fuseReadsInFlight.Store(&future, h)
+	defer fuseReadsInFlight.Delete(&future)
+	checkQualityPending(t, 0)
+	for range 127 {
+		started := time.Now()
+		fuseReadsInFlight.Store(&started, struct{}{})
+		defer fuseReadsInFlight.Delete(&started)
+	}
+	checkQualityPending(t, 0)
+	extra := time.Now()
+	fuseReadsInFlight.Store(&extra, h)
+	defer fuseReadsInFlight.Delete(&extra)
+	qualitySampleQuery(t, "?pending=1", false, 0)
+	qualitySample(t, true, 1)
+}
+
+func TestSessionQualityPendingTorrent(t *testing.T) {
+	setupDashboardPlayback(t)
+	t.Setenv("FLODNI_SESSION_QUALITY", "1")
+	s, h := qualityTorrent("/private/fixture.mkv")
+	h.size = s.size
+	synctest.Test(t, func(t *testing.T) {
+		old := readInnerCall
+		defer func() { readInnerCall = old }()
+		readInnerCall = func(_ *MkvHandle, ctx context.Context, _ []byte, _ int64) (fuse.ReadResult, syscall.Errno) {
+			<-ctx.Done()
+			return nil, syscall.EINTR
+		}
+		start := func(off int64) func() {
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+			done := make(chan syscall.Errno, 1)
+			go func() {
+				_, errno := h.Read(ctx, make([]byte, 1), off)
+				done <- errno
+			}()
+			synctest.Wait()
+			return func() {
+				cancel()
+				if errno := <-done; errno != syscall.EINTR {
+					t.Fatalf("read returned %v", errno)
+				}
+			}
+		}
+		first := start(0)
+		time.Sleep(15 * time.Millisecond)
+		second := start(50)
+		time.Sleep(2500 * time.Microsecond)
+		checkQualityPending(t, 17)
+		first()
+		checkQualityPending(t, 2)
+		second()
+		checkQualityPending(t, 0)
+		last := start(20)
+		time.Sleep(time.Millisecond)
+		sessions.Delete(h.path)
+		checkQualityPending(t)
+		sessions.Store(h.path, s)
+		checkQualityPending(t, 1)
+		reopened := &MkvHandle{path: h.path, openHash: h.openHash}
+		app.activeHandles.Store(reopened, true)
+		checkQualityPending(t)
+		h.released.Store(true)
+		checkQualityPending(t, 0)
+		last()
+	})
+}
+
+func TestSessionQualityPendingUsenet(t *testing.T) {
+	setupDashboardPlayback(t)
+	t.Setenv("FLODNI_SESSION_QUALITY", "1")
+	video, source := newSequentialUsenetVideo(t)
+	video.path = "usenet/release/fixture.mkv"
+	synctest.Test(t, func(t *testing.T) {
+		h := openSequentialUsenet(t, video)
+		other := openSequentialUsenet(t, video)
+		finish, _, done := blockSequentialUsenetRead(t, video, h, 0, errors.New("private failure"), "a@example.invalid")
+		time.Sleep(10 * time.Millisecond)
+		_, cancel, interrupted := blockSequentialUsenetRead(t, video, other, 4, nil, "b@example.invalid")
+		time.Sleep(3 * time.Millisecond)
+		checkQualityPending(t, 13, 3)
+		finish()
+		checkSequentialUsenetResult(t, done, syscall.EIO)
+		checkQualityPending(t, 0, 3)
+		cancel()
+		checkSequentialUsenetResult(t, interrupted, syscall.EINTR)
+		checkQualityPending(t, 0, 0)
+		readSequentialUsenet(t, video, h, 0, 1, 1)
+		readSequentialUsenet(t, video, h, 1, 1, 1)
+		source.latestHint(t, 1, "b@example.invalid")
+		time.Sleep(time.Millisecond)
+		checkQualityPending(t, 0, 0)
+		_, cancel, interrupted = blockSequentialUsenetRead(t, video, other, 8, nil, "c@example.invalid")
+		time.Sleep(time.Millisecond)
+		checkQualityPending(t, 0, 1)
+		_ = other.Release(t.Context())
+		openSequentialUsenet(t, video)
+		checkQualityPending(t, 0, 0)
+		cancel()
+		checkSequentialUsenetResult(t, interrupted, syscall.EINTR)
+	})
 }
