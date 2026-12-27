@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -243,16 +244,85 @@ func (lab *qualificationLab) fetch(ctx context.Context, path string) qualificati
 		private: res.Header.Get("Cache-Control") == "no-store" && res.Header.Get("Set-Cookie") == ""}
 }
 
+// Build the expected viewer rows first, then encode torrent holds as the
+// legacy stage and separate marker used by Bridge on the wire.
+func qualificationBridgeJobs(b *testing.B, evidence bool) (input, want []byte) {
+	b.Helper()
+	var jobs []map[string]any
+	for _, protocol := range []string{"torrent", "usenet"} {
+		for i := range 100 {
+			job := map[string]any{"app": "sonarr", "protocol": protocol, "title": fmt.Sprintf("Example S%02dE01E02E03", i+1),
+				"stage": "staged", "outcome": "unknown", "reason": "none", "detail": ""}
+			var counts map[string]int
+			switch i % 5 {
+			case 0:
+				job["outcome"] = "partial"
+				counts = map[string]int{"targets": 3, "imported": 1, "failed": 0, "ignored": 1}
+			case 1:
+				job["outcome"] = "mixed"
+				counts = map[string]int{"targets": 3, "imported": 2, "failed": 1, "ignored": 0}
+			case 2:
+				job["app"], job["title"], job["outcome"] = "radarr", fmt.Sprintf("Example Film (%d)", 1920+i), "imported"
+				counts = map[string]int{"targets": 1, "imported": 1, "failed": 0, "ignored": 0}
+			case 3:
+				job["stage"], job["reason"] = "on_hold", "temporary"
+				if protocol == "torrent" {
+					job["reason"] = "readiness"
+				}
+			case 4:
+				job["stage"] = "in_progress"
+				if protocol == "usenet" {
+					job["stage"], job["reason"], job["detail"] = "failed", "rejected", "archive_header.checksum"
+				}
+			}
+			if evidence {
+				job["age_seconds"] = i * 60
+				if counts != nil {
+					job["import_evidence"] = counts
+				}
+			}
+			jobs = append(jobs, job)
+		}
+	}
+	encode := func() []byte {
+		body, err := json.Marshal(map[string]any{"version": "2026.12.1", "total_jobs": 200, "truncated": false, "jobs": jobs})
+		if err != nil {
+			b.Fatal(err)
+		}
+		return body
+	}
+	want = encode()
+	for _, job := range jobs {
+		if job["reason"] == "readiness" {
+			job["stage"], job["reason"], job["readiness_hold"] = "unknown", "unknown", true
+		}
+	}
+	return encode(), want
+}
+
 func BenchmarkDashboardProjection(b *testing.B) {
 	core, bridge := qualificationBodies()
+	mixed, wantMixed := qualificationBridgeJobs(b, false)
+	evidence, wantEvidence := qualificationBridgeJobs(b, true)
 	secrets := []string{sample, base64.StdEncoding.EncodeToString([]byte("viewer:" + sample)),
 		"fl_" + strings.Repeat("a", 43), strings.Repeat("b", 32)}
 	for _, input := range []struct {
 		name   string
 		body   []byte
 		bridge bool
-	}{{"Core64", core, false}, {"Bridge200", bridge, true}} {
+		want   []byte
+	}{
+		{"Core64", core, false, nil},
+		{"Bridge200", bridge, true, nil},
+		{"BridgeMixed200", mixed, true, wantMixed},
+		{"BridgeEvidence200", evidence, true, wantEvidence},
+	} {
 		b.Run(input.name, func(b *testing.B) {
+			if input.want != nil {
+				if got, ok := project(input.body, input.bridge, secrets); !ok || !bytes.Equal(got, input.want) {
+					b.Fatal("unexpected projected jobs")
+				}
+			}
 			b.ReportAllocs()
 			b.SetBytes(int64(len(input.body)))
 			var size int

@@ -202,6 +202,19 @@ func coreFields(in fields, out output, secrets []string) bool {
 
 func oneOf(value string, choices ...string) bool { return slices.Contains(choices, value) }
 
+// Output only. Keep the exact-key and duplicate checks in object on input.
+type bridgeJob struct {
+	AgeSeconds     *int64        `json:"age_seconds,omitempty"`
+	App            string        `json:"app"`
+	Detail         string        `json:"detail"`
+	ImportEvidence processCounts `json:"import_evidence,omitempty"`
+	Outcome        string        `json:"outcome"`
+	Protocol       string        `json:"protocol"`
+	Reason         string        `json:"reason"`
+	Stage          string        `json:"stage"`
+	Title          string        `json:"title"`
+}
+
 func bridgeFields(in fields, out output, secrets []string) bool {
 	truncated, ok := read[bool](in["truncated"])
 	rows, valid := read[[]json.RawMessage](in["jobs"])
@@ -212,7 +225,7 @@ func bridgeFields(in fields, out output, secrets []string) bool {
 	if truncated != (total > 200) || int64(len(rows)) != min(total, 200) {
 		return false
 	}
-	jobs := make([]output, len(rows))
+	jobs := make([]bridgeJob, len(rows))
 	for i, raw := range rows {
 		row := object(raw)
 		job := map[string]string{}
@@ -230,18 +243,15 @@ func bridgeFields(in fields, out output, secrets []string) bool {
 		if held, _ := read[bool](row["readiness_hold"]); held && job["protocol"] == "torrent" && job["stage"] == "unknown" {
 			job["stage"], job["reason"] = "on_hold", "readiness"
 		}
-		job["title"] = safeTitle(job["title"], secrets)
-		projected := output{}
-		for key, value := range job {
-			projected[key] = value
+		projected := bridgeJob{
+			App: job["app"], Protocol: job["protocol"], Title: safeTitle(job["title"], secrets),
+			Stage: job["stage"], Outcome: job["outcome"], Reason: job["reason"], Detail: job["detail"],
 		}
 		if age, valid := read[int64](row["age_seconds"]); valid && age >= 0 && age < 253402300800 {
-			projected["age_seconds"] = age
+			projected.AgeSeconds = new(age)
 		}
-		if job["stage"] == "staged" {
-			if counts := importEvidence(object(row["import_evidence"]), job["app"], job["outcome"]); counts != nil {
-				projected["import_evidence"] = counts
-			}
+		if evidence := row["import_evidence"]; projected.Stage == "staged" && evidence != nil {
+			projected.ImportEvidence = importEvidence(object(evidence), projected.App, projected.Outcome)
 		}
 		jobs[i] = projected
 	}
