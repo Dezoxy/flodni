@@ -69,10 +69,13 @@ remain pending.
    shows aggregate timing, last success and a bounded history of failure
    classes per route without identifiers.
 
-   [DESIGNED] Reduce allocations when projecting 200 Bridge jobs for
-   Imports. [Benchmark](dashboard/performance.md) the same jobs with and
-   without optional fields. Preserve strict validation, data screening,
-   response shape and the distinction between omitted values and zero.
+   [IMPLEMENTED] Dashboard strictly validates Bridge jobs and screens
+   titles before encoding typed results for Imports. The JSON keeps
+   missing values distinct from zero. [SIMULATED] Three 200-job
+   [benchmarks](dashboard/performance.md#compare-bridge-job-projections)
+   include the same jobs with and without optional fields. Median
+   allocations fell by 27–36% with unchanged JSON across three runs
+   of 1,000 iterations per build on Linux arm64 with Go 1.27.5.
 8. **Trace integrity and warmup outcomes.** [IMPLEMENTED]
    [Cache](dashboard/cache.md#integrity-and-warmup) separates repeat piece
    failures, affected file spans, later passes in RAM and overlapping
