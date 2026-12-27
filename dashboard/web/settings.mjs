@@ -170,6 +170,7 @@ const privateRule = 'Private torrents still exclude DHT, PEX and public tracker 
 // what a successful save can affect, not an observation of the running service.
 function impact({ form, key }) {
   if (form === 'config') {
+    if (key === 'plex.url' || key === 'plex.token') return 'Next active poll';
     return ['read_ahead_budget_mb', 'streaming_threshold_kb', 'log_level', 'warm_catchup_evict_never_played'].includes(key)
       ? 'On reload' : 'Restart Core';
   }
@@ -197,6 +198,18 @@ function previewValue({ key, type, choices, unlimited }, value, next) {
   return String(value);
 }
 
+function plexWarning(original, url, token) {
+  const changed = url && url !== original.plex.url;
+  if (!changed && !token) return '';
+  const destination = changed ? 'a changed destination' : 'the configured server';
+  const override = original.plex_token_source === 'env'
+    ? 'The environment token takes precedence. The environment can also override the address.'
+    : 'Environment settings can override the address and token.';
+  return 'After saving, Core can send the effective token to ' + destination +
+    ' on the next active poll, before any restart. ' + override +
+    ' The library client keeps its startup settings until Core restarts.';
+}
+
 export function previewChanges(kind, original, submitted, core) {
   const rows = [];
   const notes = [];
@@ -218,14 +231,13 @@ export function previewChanges(kind, original, submitted, core) {
     disruptive ||= !unchanged && clientKeys.includes(key);
     warmup ||= key === 'UseDisk' || key === 'TorrentsSavePath';
     if (key === 'log_level' && after === 'ERROR') notes.push('Core treats ERROR as INFO.');
-    if (key === 'plex.token' && original.plex_token_source === 'env') {
-      notes.push('The environment token still takes precedence over the new file value.');
-    }
     if (key === 'metrics_port') notes.push('Update DASHBOARD_CORE_URL and restart Dashboard after Core.');
     if (['DisableDHT', 'DisablePEX', 'RetrackersMode'].includes(key)) {
       if (!notes.includes(privateRule)) notes.push(privateRule);
     }
   }
+  const pollWarning = kind === 'config' && plexWarning(original, submitted.plex.url, submitted.plex.token);
+  if (pollWarning) notes.unshift(pollWarning);
   if (disruptive) notes.unshift('An engine restart drops active torrents and interrupts playback. Confirmation required.');
   if (warmup) {
     notes.push(typeof core?.warmup_dir !== 'string'
@@ -234,7 +246,7 @@ export function previewChanges(kind, original, submitted, core) {
       : 'Restart Core to read these warmup settings. The running Core cache stays unchanged.');
     notes.push('GoStorm can delete files in the engine warmup directory. Use a dedicated cache directory.');
   }
-  return { rows, notes, disruptive };
+  return { rows, notes, disruptive, warnFirst: !!pollWarning || disruptive };
 }
 
 export function rangeBounds(value, min, max, step) {
@@ -523,7 +535,7 @@ function changePreview(id, config, controls, showMode) {
     details.replaceChildren();
     if (!size) return;
     for (const [index, note] of draft.notes.entries()) {
-      details.append(element('p', draft.disruptive && !index ? 'settings-warning' : '', note));
+      details.append(element('p', draft.warnFirst && !index ? 'settings-warning' : '', note));
     }
     details.append(element('p', 'muted', config
       ? 'Save writes the file and reloads Core configuration. Startup settings wait for a separate restart. Environment overrides still apply.'
@@ -540,7 +552,7 @@ function makeForm(kind, showMode) {
   const heading = element('header', 'panel-head');
   const title = element('h2', '', config ? 'Core · Flodni FUSE' : 'GoStorm Engine', id + '-title');
   form.setAttribute('aria-labelledby', title.id);
-  heading.append(title, element('p', 'muted', config ? 'Restart Core after saving to apply all changes.'
+  heading.append(title, element('p', 'muted', config ? 'Some changes take effect on save. Restart Core separately for startup settings.'
     : 'Some changes restart the engine. Core reads warmup settings at startup.'));
   form.append(heading);
   const controls = {};
@@ -558,6 +570,11 @@ function makeForm(kind, showMode) {
     if (name === 'Cache & Data') group.append(element('p', 'muted', '', 'readahead-metric'));
     form.append(group);
   }
+  if (config) {
+    const { plex_url: url, plex_token: token } = controls;
+    url.warning.setAttribute('role', 'status');
+    token.input.setAttribute('aria-describedby', token.input.getAttribute('aria-describedby') + ' ' + url.warning.id);
+  }
   const preview = changePreview(id, config, controls, showMode);
   heading.append(preview.review);
   form.append(preview.section);
@@ -574,6 +591,8 @@ function makeForm(kind, showMode) {
 
 function syncToken(panel) {
   const { plex_url: url, plex_token: token } = panel.controls;
+  const warning = plexWarning(panel.data, url.input.value, token.input.value);
+  if (url.warning.textContent !== warning) url.warning.textContent = warning;
   const changed = originChanged(url.input.value, panel.data.plex.url);
   token.input.required = changed;
   token.input.setCustomValidity(changed && token.input.value && !token.input.value.trim()

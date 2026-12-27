@@ -280,3 +280,25 @@ test('engine default matching the loaded client still prompts without predicting
   assert.match(result.notes.join(' '), /confirmation/i);
   assert.doesNotMatch(result.notes.join(' '), /drops active torrents/);
 });
+
+test('Plex address and credential changes can reach an active poll before a library restart', () => {
+  const marker = 'fixture-marker';
+  const original = { ...config, plex_token_source: 'env' };
+  const draft = preview('config', original, { plex_url: 'https://example.org', plex_token: marker,
+    plex_library_id: '3', plex_tv_library_id: '4', log_level: 'DEBUG' });
+  assert.deepEqual(draft.rows.map(row => row.impact), [
+    'On reload', 'Next active poll', 'Next active poll', 'Restart Core', 'Restart Core',
+  ]);
+  assert.match(draft.notes[0], /effective token.*changed destination.*next active poll.*before.*restart/i);
+  assert.match(draft.notes[0], /environment token/);
+  assert.match(draft.notes[0], /address.*environment|environment.*address/i);
+  assert.match(draft.notes[0], /library.*restart/i);
+  assert.ok(!/fixture-marker|example\./.test(JSON.stringify(draft)));
+  for (const edit of [{ plex_url: config.plex.url + '/alternate' }, { plex_token: marker }]) {
+    const single = preview('config', original, edit);
+    assert.match(single.notes[0], /next active poll/);
+    assert.ok(!/alternate|fixture-marker|example\./.test(JSON.stringify(single)));
+  }
+  assert.deepEqual(preview('config', config, { plex_library_id: '2' }).notes, []);
+  assert.deepEqual(preview('config', config, { plex_url: '', plex_token: '' }).notes, []);
+});

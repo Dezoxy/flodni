@@ -94,6 +94,13 @@ file changes. A successful save confirms storage. Check activation separately.
   require confirmation and can interrupt playback. Private torrents
   still exclude DHT, PEX and public tracker fallback.
 
+**Verify the Plex destination before saving.** With Dashboard Plex polling
+enabled and readers open, Core can send the effective token to a changed
+destination on the next active poll, before any restart. Environment
+settings can override the saved URL or token. Re-entering a token does
+not replace an environment token. The library client keeps the address,
+token and section IDs from startup until Core restarts.
+
 ### Warmup and restart impact
 
 The engine preview uses Core's reported `warmup_dir` to explain precedence.

@@ -1438,6 +1438,7 @@ async function settings(page, lab) {
     lab.traffic.length = lab.sources.length = admin.calls.length = 0;
   }
   admin.identity = 'approved';
+  admin.config = { ...admin.config, plex_token_source: 'env' };
   await page.reload();
   await page.waitForSelector('#gostorm-form button[type=submit]:enabled');
   await page.waitForSelector('#flodni-form button[type=submit]:enabled');
@@ -1456,10 +1457,15 @@ async function settings(page, lab) {
   await field('disk_warmup_quota_gb').fill('26');
   await field('disableDHT').check();
   await field('plex_url').fill('https://example.org');
+  const plexWarning = page.locator('#setting-plex_url-warning');
+  assert.match(await plexWarning.innerText(), /environment token/);
   assert.match(await coreDraft.innerText(), /Check the form/);
   assert.equal(await coreDraft.locator('li').count(), 0);
   await field('plex_token').fill('fixture-marker');
   assert.equal(await coreDraft.locator('li').count(), 3);
+  assert.match(await coreDraft.locator('.settings-notes .settings-warning').innerText(),
+    /changed destination.*next active poll.*before.*restart/);
+  assert.ok(!/fixture-marker|example\./.test(await plexWarning.innerHTML()));
   assert.ok(!/fixture-marker|example\./.test(await coreDraft.innerHTML()));
   assert.match(await engineDraft.innerText(), /drops active torrents/);
   await page.locator('#gostorm-review').press('Enter');
@@ -1486,6 +1492,7 @@ async function settings(page, lab) {
   assert.ok(await coreDraft.evaluate(node => node === document.activeElement));
   await field('plex_url').fill(admin.config.plex.url);
   await field('plex_token').fill('');
+  assert.equal(await plexWarning.textContent(), '');
   await field('disk_warmup_quota_gb').fill('15');
   await field('disableDHT').uncheck();
   assert.match(await coreDraft.innerText(), /No changes/);
