@@ -46,6 +46,23 @@ docker run --rm --network=none --cpus=4 --memory=2g -e GOMAXPROCS=4 "$image" sh 
 '
 ```
 
+## Compare Bridge job projections
+
+From `dashboard/`, run the serial benchmarks on the same host and Go
+version before and after a change. Compare median time, bytes allocated
+and allocations per snapshot across the three runs.
+
+```sh
+GOMAXPROCS=4 go test -run '^$' -bench '^BenchmarkDashboardProjection$/^Bridge' \
+  -benchmem -benchtime=1000x -count=3 .
+```
+
+`Bridge200` retains the historical rejected-job input. `BridgeMixed200`
+uses 100 torrent jobs followed by 100 Usenet jobs, including partial and
+mixed packs, confirmed movies, holds and rejections. `BridgeEvidence200`
+adds ages to those same jobs and target counts to the 120 staged rows.
+Both mixed fixtures check the full projected JSON before timing begins.
+
 ## Measured Linux run
 
 Dashboard source version 2026.12.0, Go 1.27.5, Linux arm64 in a local

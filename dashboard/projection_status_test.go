@@ -105,6 +105,32 @@ func TestBridgeStatusGroupLimit(t *testing.T) {
 	}
 }
 
+func TestBridgeJobFields(t *testing.T) {
+	const job = `{"app":"sonarr","protocol":"torrent","title":"Example","stage":"staged","outcome":"unknown","reason":"none","detail":""}`
+	projectJob := func(row string) ([]byte, bool) {
+		return project([]byte(strings.Replace(bridgeJSON, jobJSON, row, 1)), true, []string{"Canary"})
+	}
+	for _, row := range []string{
+		strings.Replace(job, `,"detail":""`, "", 1),
+		strings.Replace(job, `"detail":""`, `"detail":null`, 1),
+		strings.Replace(job, `"detail":""`, `"detail":false`, 1),
+		strings.Replace(job, `"title"`, `"Title"`, 1),
+		withFields(job, `"\u0074itle":"Example"`),
+		withFields(job, `"age_seconds":1,"age_seconds":0`),
+		withFields(job, `"extra":null,"extra":null`),
+	} {
+		if _, ok := projectJob(row); ok {
+			t.Error("accepted missing, invalid or duplicate job field")
+		}
+	}
+	row := strings.Replace(job, "Example", "Example Canary", 1)
+	got, ok := projectJob(withFields(row, `"Title":"Canary","extra":{"path":"/canary"},"AGE_SECONDS":0`))
+	const want = `[{"app":"sonarr","detail":"","outcome":"unknown","protocol":"torrent","reason":"none","stage":"staged","title":"Hidden title"}]`
+	if !ok || string(object(got)["jobs"]) != want {
+		t.Error("unexpected job fields or title screening")
+	}
+}
+
 func TestBridgeReadinessHold(t *testing.T) {
 	const job = `{"app":"radarr","protocol":"torrent","title":"Example","stage":"unknown","outcome":"unknown","reason":"unknown","detail":""}`
 	for _, tc := range []struct{ row, marker, stage, reason string }{
