@@ -9,6 +9,13 @@ older Core can still supply RAM statistics without the disk section.
 
 ## Reading the bars
 
+Current conditions appear above the bars. These include reaching the RAM
+budget or estimated disk quota, no available filesystem space, paused
+warmup and an unverified volume guard. **Piece pressure after trim** uses
+the recent engine sample. It refers to retained piece buffer capacity,
+independent of read-ahead RAM. Historical drops and failed checks alone
+do not establish current pressure.
+
 - The first RAM bar shows read-ahead memory in use against its budget.
   The second uses the same budget for buffers accessed in the last
   two minutes. These figures can change during sampling. The entry
@@ -20,9 +27,10 @@ older Core can still supply RAM statistics without the disk section.
   as a share of the entire filesystem capacity. **Free** includes reserved
   blocks. **Volume use** is capacity minus free space, including other
   files on the same filesystem.
-- Each bar shows the reported byte counts alongside rounded units. A dash
-  means no ratio is available and the bar is omitted. The bars stop at
-  100%. The percentage and byte totals can still show overages.
+- Each bar shows rounded units and the percentage of its own limit.
+  Choose **Exact bytes** on narrow screens to reveal the raw counts.
+  A dash means no ratio is available and the bar is omitted. The bars
+  stop at 100%. The percentage and byte totals can still show overages.
 
 Expand **Cache diagnostics** for available delivery measurements, disk
 activity and volume guard details. The section stays open across polls.
@@ -32,6 +40,42 @@ activity and volume guard details. The section stays open across polls.
 *Synthetic data in the previous layout. Core serves 24 Mbps from RAM
 and warm disk together while the engine fetch rate is zero. The disk
 cache tracks 172 GiB on a filesystem with 120 GiB available.*
+
+## Integrity and warmup
+
+The [optional Core counters](core.md#integrity-and-torrent-warmup)
+cover the current Core process. Select a group with a tap, click, or
+Tab followed by Enter or Space. Automatic checks preserve the selection
+and keyboard focus. A disappearing focused control returns focus to
+**Refresh view**. An unavailable group supplies no counts. A zero is
+a measured counter value.
+
+- **Piece checks** shows failure events, including repeats on a piece
+  in the same open torrent cache. **Failed after passing** counts the
+  repeats that followed a passing check. **Passed after failure** counts
+  the first subsequent successful verification in RAM. One piece can
+  cross several file spans. Mapping can lag and some failures have no
+  mapping. A pass cannot verify a whole file, a disk copy or bytes a
+  reader already received.
+- **Read overlap** reports in-flight FUSE requests overlapping a failed
+  span on the first asynchronous cleanup pass. Kernel read-ahead and
+  probes can contribute. An incomplete scan discards its overlap sample.
+  A request can end before the scan or overlap several failed pieces.
+  **Pump signals** counts invalidations of active pump reads, including
+  1 MiB of stream read-ahead. Several signals can reach one read.
+  RAM chunks dropped cover both cleanup passes. These observations
+  cannot establish active viewer counts or playback damage.
+- **Warmup** lists worker outcomes, including lost windows without a
+  recorded quota eviction. Automatic retries for warm on add and
+  catch-up can wait 10 minutes, one hour and six hours. A timer may be
+  cancelled, refused or merged. A start counts once at the worker.
+  A further eligible failure after the last delay counts as exhausted.
+  A retry can itself produce a failure. The counters cannot establish
+  queue depth or current readiness.
+
+See [piece failures](../operations/metrics.md#piece-failures) and
+[automatic warmup retries](../operations/metrics.md#automatic-warmup-retries)
+for the measurement boundaries.
 
 ## Read-ahead and pump gaps
 

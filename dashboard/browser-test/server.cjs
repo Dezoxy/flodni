@@ -143,6 +143,11 @@ function telemetryCore({ active, age, delivering = true, routes = false, engineH
       usenet_disk_hits: 90, usenet_disk_misses: 10, usenet_ram_hits: 75, usenet_ram_misses: 25,
       usenet_served_bytes: GiB, usenet_disk_bytes: 512 * MiB, usenet_ram_bytes: 256 * MiB,
       usenet_network_bytes: 128 * MiB, private: marker },
+    integrity: engineHealth === 'invalid' ? undefined : { failures: 3, repeats: 2, failures_after_completion: 1, completions_after_failure: 1,
+      file_spans: 6, unmapped: 0, fuse_read_overlaps: 1, incomplete_scans: 2, pump_invalidations: 4,
+      ram_chunks_dropped: 11, private: marker },
+    warmup_outcomes: engineHealth === 'invalid' ? undefined : { timeouts: 1, wake_errors: 2, lost: 3, write_failed: 4, index_mismatch: 5, no_room: 2,
+      dropped_queue_full: 7, retries_scheduled: 4, retries_started: 3, retries_exhausted: 0, private: marker },
     cache: { ...core.cache, filesystem: { capacity_bytes: 512 * GiB, available_bytes: 120 * GiB,
       free_bytes: 128 * GiB, age_seconds: 8, private: marker } },
     sessions: [
