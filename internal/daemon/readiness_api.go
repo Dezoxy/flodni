@@ -35,6 +35,9 @@ func readinessHandler(enabled bool, tokens *apiauth.Tokens, check func(context.C
 		outcome := check(r.Context(), target)
 		switch outcome {
 		case "sampled", "busy", "timeout", "mismatch", "unavailable":
+		case "playback_guard", "missing_header", "helper_failure":
+			w.Header().Set("X-Flodni-Readiness-Reason", outcome)
+			outcome = "unavailable"
 		default:
 			outcome = "unavailable"
 		}

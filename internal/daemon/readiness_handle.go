@@ -139,6 +139,8 @@ const (
 	readinessArmed
 	readinessOpened
 	readinessFailed
+	readinessGuarded
+	readinessHeaderMissing
 	readinessSampled
 )
 
@@ -171,13 +173,33 @@ func readinessFor(ctx context.Context) *readinessAttempt {
 	return nil
 }
 
-func (a *readinessAttempt) finish() bool {
+func (a *readinessAttempt) finish() string {
 	if !readinessCallers.CompareAndDelete(a.tid, a) {
-		return false
+		return "unavailable"
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.step == readinessSampled && a.ctx.Err() == nil
+	if a.ctx.Err() == nil {
+		switch a.step {
+		case readinessSampled:
+			return "sampled"
+		case readinessGuarded:
+			return "playback_guard"
+		case readinessHeaderMissing:
+			return "missing_header"
+		}
+	}
+	return "unavailable"
+}
+
+// Called under the attempt lock at each playback guard, including the
+// last one after local I/O. Never infer the cause from a later snapshot.
+func (a *readinessAttempt) guarded() bool {
+	if !computePlaybackOpen() {
+		return false
+	}
+	a.step = readinessGuarded
+	return true
 }
 
 func (a *readinessAttempt) live(ctx context.Context) bool {
@@ -221,7 +243,7 @@ func (a *readinessAttempt) open(ctx context.Context, n *VirtualMkvNode, flags ui
 	armed := a.step == readinessArmed
 	a.step = readinessFailed
 	if !armed || flags&(unix.O_ACCMODE|unix.O_TRUNC) != unix.O_RDONLY || !a.live(ctx) || !a.matchesNode(n) ||
-		computePlaybackOpen() || !a.target.current() || !a.live(ctx) {
+		a.guarded() || !a.target.current() || !a.live(ctx) {
 		return nil, 0, syscall.EIO
 	}
 	t := a.target
@@ -243,7 +265,7 @@ func (h *readinessHandle) Read(ctx context.Context, dest []byte, off int64) (fus
 		return nil, syscall.EIO
 	}
 	a.step = readinessFailed
-	if off != 0 || int64(len(dest)) != min(a.target.Size, 4096) || computePlaybackOpen() {
+	if off != 0 || int64(len(dest)) != min(a.target.Size, 4096) || a.guarded() {
 		return nil, syscall.EIO
 	}
 	localCtx, cancel := context.WithTimeout(a.ctx, subtitleLocalTimeLimit)
@@ -252,6 +274,9 @@ func (h *readinessHandle) Read(ctx context.Context, dest []byte, off int64) (fus
 	defer stop()
 	h.local.ctx = localCtx
 	if n, err := h.local.ReadAt(dest, 0); err != nil || n != len(dest) {
+		if errors.Is(err, torr.ErrStoredPieceUnavailable) && localCtx.Err() == nil && a.live(ctx) {
+			a.step = readinessHeaderMissing
+		}
 		return nil, syscall.EIO
 	}
 	if h.mount != nil {
@@ -265,7 +290,7 @@ func (h *readinessHandle) Read(ctx context.Context, dest []byte, off int64) (fus
 			projection.Apply(dest, 0)
 		}
 	}
-	if !a.target.current() || localCtx.Err() != nil || !a.live(ctx) || computePlaybackOpen() {
+	if !a.target.current() || localCtx.Err() != nil || !a.live(ctx) || a.guarded() {
 		return nil, syscall.EIO
 	}
 	a.step = readinessSampled

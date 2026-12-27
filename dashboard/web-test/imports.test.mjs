@@ -237,3 +237,20 @@ test('process observations and removals are optional, independent and bounded', 
   }
   assert.deepEqual(await load({ ...body, version: 'unsupported' }), { error: 'Invalid Bridge response' });
 });
+
+test('mounted details require valid totals and cannot inflate unavailable or completed checks', async () => {
+  const mounted_activity = { pending: 0, delayed: 0, limit: 8, delay_seconds: 60, refused: 0, followup_skipped: 0,
+    first_attempts: 2, first_sampled: 0, first_busy: 0, first_timeout: 0, first_unavailable: 2, first_mismatch: 0,
+    followup_attempts: 1, followup_sampled: 0, followup_busy: 0, followup_timeout: 0,
+    followup_unavailable: 1, followup_mismatch: 0 };
+  const mounted_details = { first_playback_guard: 1, first_missing_header: 1, first_helper_failure: 0, first_discarded: 4,
+    followup_playback_guard: 0, followup_missing_header: 0, followup_helper_failure: 1, followup_discarded: 1 };
+  const base = { ...snapshot, mounted_activity };
+  assert.deepEqual(await load({ ...base, mounted_details }), { ...base, mounted_details });
+  assert.deepEqual(await load({ ...snapshot, mounted_details }), snapshot);
+  for (const bad of [{ private: 'private' }, { first_helper_failure: 1 }, { followup_missing_header: 1 },
+    { followup_discarded: 2 }, { first_discarded: -1 }, { first_missing_header: 'private' },
+    { first_discarded: 2 ** 53 }, { followup_discarded: 0.5 }, { first_playback_guard: null }]) {
+    assert.deepEqual(await load({ ...base, mounted_details: { ...mounted_details, ...bad } }), base);
+  }
+});

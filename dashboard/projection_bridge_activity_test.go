@@ -50,3 +50,24 @@ func TestBridgeActivityProjection(t *testing.T) {
 		t.Error("optional groups bypassed version check")
 	}
 }
+
+func TestMountedDetailsRequireValidPassesAndPreserveOlderSnapshots(t *testing.T) {
+	const details = `"mounted_details":{"first_playback_guard":1,"first_missing_header":1,"first_helper_failure":0,"first_discarded":12,
+        "followup_playback_guard":0,"followup_missing_header":0,"followup_helper_failure":0,"followup_discarded":1}`
+	checkProjection(t, bridgeJSON, mountedActivity, mountedActivity)
+	checkProjection(t, bridgeJSON, details, "")
+	checkProjection(t, bridgeJSON, mountedActivity+","+details, mountedActivity+","+details)
+	for _, bad := range []string{
+		strings.Replace(details, "first_playback_guard", "private", 1),
+		strings.Replace(details, "{", `{"first_discarded":1,`, 1),
+		strings.Replace(details, ":12,", ":9007199254740992,", 1),
+		strings.Replace(details, ":12,", ":-1,", 1),
+		strings.Replace(details, ":12,", ":1.5,", 1),
+		strings.Replace(details, ":12,", `:"private",`, 1),
+		strings.Replace(details, `"first_missing_header":1`, `"first_missing_header":2`, 1),
+		strings.Replace(details, `"followup_helper_failure":0`, `"followup_helper_failure":1`, 1),
+		strings.Replace(details, `"followup_discarded":1`, `"followup_discarded":2`, 1),
+	} {
+		checkProjection(t, bridgeJSON, mountedActivity+","+bad, mountedActivity)
+	}
+}

@@ -121,11 +121,19 @@ func TestReadinessStrictRequestAndFixedResponse(t *testing.T) {
 			result = "unavailable"
 		}
 		rec := request("POST", full)
-		if rec.Code != 200 || rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("Content-Type") != "application/json" || rec.Body.String() != fmt.Sprintf("{\"outcome\":%q}\n", result) {
+		if rec.Code != 200 || rec.Header().Values("X-Flodni-Readiness-Reason") != nil || rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("Content-Type") != "application/json" || rec.Body.String() != fmt.Sprintf("{\"outcome\":%q}\n", result) {
 			t.Errorf("unexpected response %d %q", rec.Code, rec.Body.String())
 		}
 	}
-	if calls != 6 {
+	for _, reason := range []string{"playback_guard", "missing_header", "helper_failure"} {
+		outcome = reason
+		rec := request("POST", full)
+		values := rec.Header().Values("X-Flodni-Readiness-Reason")
+		if rec.Code != 200 || len(values) != 1 || values[0] != reason || rec.Body.String() != "{\"outcome\":\"unavailable\"}\n" {
+			t.Errorf("reason %s returned %d %v %q", reason, rec.Code, values, rec.Body.String())
+		}
+	}
+	if calls != 9 {
 		t.Fatalf("got %d calls to helper", calls)
 	}
 }

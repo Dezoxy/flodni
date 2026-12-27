@@ -143,6 +143,24 @@ function mountedActivity(value) {
   return c;
 }
 
+const unavailableReasons = {
+  playback_guard: 'Playback guard', missing_header: 'Missing verified header', helper_failure: 'Helper failure',
+};
+
+function explained(c, phase) {
+  return Object.keys(unavailableReasons).reduce((n, key) => n + c[phase + '_' + key], 0);
+}
+
+function mountedDetails(value, passes) {
+  const keys = ['first', 'followup'].flatMap(phase =>
+    [...Object.keys(unavailableReasons), 'discarded'].map(key => phase + '_' + key));
+  const c = processCounts(value, keys);
+  if (!c || explained(c, 'first') > passes.first_unavailable || explained(c, 'followup') > passes.followup_unavailable ||
+      c.followup_discarded + completed(passes, 'followup') + passes.delayed + passes.followup_skipped >
+        passes.first_busy + passes.first_timeout + passes.first_unavailable) return;
+  return c;
+}
+
 function validSnapshot(data) {
   return typeof data?.version === 'string' && /^\d{4}\.([1-9]|1[0-2])\.\d{1,10}$/.test(data.version) &&
     Number.isSafeInteger(data.total_jobs) && Array.isArray(data.jobs) &&
@@ -175,7 +193,11 @@ export async function loadImports(signal, request = fetch) {
       .filter(key => Object.hasOwn(data.removals ?? {}, key)));
     if (removals) result.removals = removals;
     const mounted = mountedActivity(data.mounted_activity);
-    if (mounted) result.mounted_activity = mounted;
+    if (mounted) {
+      result.mounted_activity = mounted;
+      const details = mountedDetails(data.mounted_details, mounted);
+      if (details) result.mounted_details = details;
+    }
     return result;
   } catch (error) {
     if (signal.aborted) return;
@@ -260,7 +282,7 @@ function evidenceGroup(label, pairs) {
   return group;
 }
 
-function passDetails(c) {
+function passDetails(c, counts) {
   const details = element('details', 'import-passes');
   const table = element('table');
   const header = table.createTHead().insertRow();
@@ -269,25 +291,41 @@ function passDetails(c) {
     th.scope = 'col';
     header.append(th);
   }
-  const body = table.createTBody();
-  for (const [key, label] of Object.entries({ attempts: 'Started', ...passResults })) {
+  let body = table.createTBody();
+  function addRow(label, read) {
     const row = body.insertRow();
     const th = element('th', '', label);
     th.scope = 'row';
     row.append(th);
-    for (const phase of ['first', 'followup']) row.insertCell().textContent = c[phase + '_' + key].toLocaleString();
+    for (const phase of ['first', 'followup']) row.insertCell().textContent = read(phase).toLocaleString();
+  }
+  for (const [key, label] of Object.entries({ attempts: 'Started', ...passResults })) {
+    addRow(label, phase => c[phase + '_' + key]);
+  }
+  if (counts) {
+    addRow('Discarded', phase => counts[phase + '_discarded']);
+    body = table.createTBody();
+    const heading = element('th', '', 'Unavailable by reason');
+    heading.colSpan = 3;
+    heading.scope = 'rowgroup';
+    body.insertRow().append(heading);
+    for (const [key, label] of Object.entries(unavailableReasons)) {
+      addRow(label, phase => counts[phase + '_' + key]);
+    }
+    addRow('Unclassified', phase => c[phase + '_unavailable'] - explained(counts, phase));
   }
   details.append(element('summary', '', 'Mounted checks and capacity'), table,
     element('p', 'muted', c.pending + ' of ' + c.limit + ' slots occupied, including ' + c.delayed +
       ' waiting. Bridge refused ' + c.refused.toLocaleString() +
       ' initial checks and skipped ' + c.followup_skipped.toLocaleString() + ' follow-ups.'),
     element('p', 'muted', 'Only busy, timed out or unavailable checks qualify for one follow-up after at least ' +
-      c.delay_seconds + ' seconds. Totals above cover completed checks. Running or cancelled checks may lack a result. ' +
-      'Sampling cannot confirm an import.'));
+      c.delay_seconds + ' seconds. Sampling cannot confirm an import.'));
+  if (counts) details.append(element('p', 'muted',
+    'Bridge discards waiting, queued or running checks when jobs are removed or replaced. These checks have no result.'));
   return details;
 }
 
-function evidencePanel({ removals, mounted_activity: c }) {
+function evidencePanel({ removals, mounted_activity: c, mounted_details }) {
   const panel = element('section', 'panel import-evidence');
   const head = element('header', 'panel-head');
   head.append(element('h2', '', 'Since Bridge started'));
@@ -309,7 +347,7 @@ function evidencePanel({ removals, mounted_activity: c }) {
       [['First pass', sampled('first')], ['Follow-up', sampled('followup')]]));
   }
   panel.append(head, groups);
-  if (c) panel.append(passDetails(c));
+  if (c) panel.append(passDetails(c, mounted_details));
   return panel;
 }
 

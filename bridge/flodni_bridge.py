@@ -1990,10 +1990,11 @@ MOUNTED_TIMEOUT = 7
 MOUNTED_BODY_LIMIT = 1024
 MOUNTED_CAPACITY = 8
 MOUNTED_OUTCOMES = ("sampled", "busy", "unavailable", "timeout", "mismatch")
+MOUNTED_REASONS = ("playback_guard", "missing_header", "helper_failure")
 
 
 def mounted_header(target):
-    """Ask Core for one mounted sample. Only a fixed outcome may leave here."""
+    """Ask Core for one mounted sample. Only a fixed outcome or reason may leave here."""
     try:
         headers = flodni_auth()
         base = urllib.parse.urlsplit(FLODNI_URL)
@@ -2026,12 +2027,19 @@ def mounted_header(target):
             raw = _bounded_body(response, deadline, MOUNTED_BODY_LIMIT)
             if lengths and len(raw) != int(lengths[0]):
                 return "unavailable"
+            reasons = response.headers.get_all("X-Flodni-Readiness-Reason", [])
         result = json.loads(raw.decode(), object_pairs_hook=unique_fields)
         if (
             isinstance(result, dict)
             and len(result) == 1
             and result.get("outcome") in MOUNTED_OUTCOMES
         ):
+            if (
+                result["outcome"] == "unavailable"
+                and len(reasons) == 1
+                and reasons[0] in MOUNTED_REASONS
+            ):
+                return reasons[0]
             return result["outcome"]
     except urllib.error.HTTPError as error:
         error.close()
@@ -2068,9 +2076,11 @@ def mounted_targets(job, files):
 def mounted_sample(target):
     try:
         outcome = mounted_header(target)
-        return outcome if outcome in MOUNTED_OUTCOMES else "unavailable"
+        if outcome in MOUNTED_REASONS:
+            return "unavailable", outcome
+        return (outcome if outcome in MOUNTED_OUTCOMES else "unavailable"), None
     except Exception:  # noqa: BLE001 - never expose input or lose a worker
-        return "unavailable"
+        return "unavailable", None
 
 
 class MountedWorkers:
@@ -2125,7 +2135,7 @@ class MountedChecks(MountedWorkers):
             requeued = False
             try:
                 self.require_current(job)
-                outcome = mounted_sample(targets.popleft())
+                outcome, _ = mounted_sample(targets.popleft())
                 self.require_current(job)
                 if outcome == "sampled" and targets:
                     self.queue.put_nowait((job, targets))
@@ -2162,6 +2172,12 @@ class MountedObserver(MountedWorkers):
             for result in ("attempts", *MOUNTED_OUTCOMES)
         }
         self.counts.update(refused=0, followup_skipped=0)
+        # Keep mounted_activity unchanged for older, strict Dashboard readers.
+        self.details = {
+            f"{phase}_{key}": 0
+            for phase in ("first", "followup")
+            for key in (*MOUNTED_REASONS, "discarded")
+        }
 
     def __exit__(self, *_):
         with self.store.lock:
@@ -2174,7 +2190,8 @@ class MountedObserver(MountedWorkers):
         return self.store.torrents.get(job["hash"]) is job
 
     def increment(self, key):
-        self.counts[key] = min((1 << 53) - 1, self.counts[key] + 1)
+        counters = self.details if key in self.details else self.counts
+        counters[key] = min((1 << 53) - 1, counters[key] + 1)
 
     def snapshot_locked(self):
         if self.closed:
@@ -2188,7 +2205,10 @@ class MountedObserver(MountedWorkers):
         }
 
     def cancel_locked(self, key):
+        # A waiting pass has no worker. Queued and in-flight passes are
+        # discarded by their own turn, even on a re-grab of the same hash.
         if self.delayed.pop(key, None) is not None:
+            self.increment("followup_discarded")
             self.pending -= 1
 
     def submit(self, job, files):
@@ -2236,21 +2256,25 @@ class MountedObserver(MountedWorkers):
             if self.closed:
                 return
             if not self.current(job):
+                self.increment(phase + "_discarded")
                 self.pending -= 1
                 return
             if index == 0:
                 self.increment(phase + "_attempts")
-        outcome = mounted_sample(targets[index])
+        outcome, reason = mounted_sample(targets[index])
         with self.store.lock:
             if self.closed:
                 return
             if not self.current(job):
+                self.increment(phase + "_discarded")
                 self.pending -= 1
                 return
             if outcome == "sampled" and index + 1 < len(targets):
                 self.queue.put_nowait((job, targets, index + 1, phase))
                 return
             self.increment(phase + "_" + outcome)
+            if reason:
+                self.increment(phase + "_" + reason)
             self.pending -= 1
             if phase == "first" and outcome in ("busy", "unavailable", "timeout"):
                 if len(self.delayed) < MOUNTED_DELAYED_LIMIT:
@@ -4751,6 +4775,7 @@ def dashboard_snapshot(server, history):
                 and (activity := source.readiness.snapshot_locked())
             ):
                 optional["mounted_activity"] = activity
+                optional["mounted_details"] = source.readiness.details.copy()
             jobs = source.torrents if torrent else source.jobs
             key = "torrent_before_staging" if torrent else "usenet_before_staging"
             removals[key] = source.outcomes.removed_before_staging

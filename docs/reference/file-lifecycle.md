@@ -163,6 +163,19 @@ leave Core. Subtitle filtering can require additional local metadata.
 | `mismatch` | Core could not confirm the requested file identity or length. |
 | `unavailable` | Core could not sample the header, for example during playback or when verified data was absent. |
 
+Only `unavailable` can include the optional `X-Flodni-Readiness-Reason`
+response header. The JSON body still has just the outcome.
+
+- `playback_guard` means the playback check stopped the open or read.
+- `missing_header` means Core could not supply verified local header
+  bytes. Data may be absent or fail local verification.
+- `helper_failure` means Core could not set up or run the helper, for
+  example when its mount root was unavailable or was not a FUSE mount.
+
+Older versions and failures without a known cause omit the header.
+Missing metadata for a subtitle overlay alone does not establish a
+missing header. No reason contains a file identifier or error text.
+
 An inconclusive result cannot establish swarm failure. A successful
 sample cannot confirm a later import, complete playback or the path
 mapping inside a separate client container. Cold files can remain

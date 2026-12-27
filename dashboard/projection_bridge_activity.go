@@ -19,6 +19,9 @@ func projectBridgeActivity(in fields, out output) {
 	}
 	if counts := mountedPasses(object(in["mounted_activity"])); counts != nil {
 		out["mounted_activity"] = counts
+		if details := mountedDetails(object(in["mounted_details"]), counts); details != nil {
+			out["mounted_details"] = details
+		}
 	}
 	if counts := admissionActivity(object(in["usenet_activity"])); counts != nil {
 		out["usenet_activity"] = counts
@@ -58,6 +61,20 @@ func mountedPasses(in fields) processCounts {
 	if c == nil || c["limit"] != 8 || c["delay_seconds"] != 60 || c["pending"] > c["limit"] ||
 		c["delayed"] > min(c["pending"], 4) || c.sum(first) > c["first_attempts"] ||
 		c.sum(later) > c["followup_attempts"] || c.sum("followup_attempts delayed followup_skipped") > c.sum(transient) {
+		return nil
+	}
+	return c
+}
+
+func mountedDetails(in fields, passes processCounts) processCounts {
+	const first = "first_playback_guard first_missing_header first_helper_failure"
+	const later = "followup_playback_guard followup_missing_header followup_helper_failure"
+	c := activityCounts(in, first+" first_discarded "+later+" followup_discarded")
+	// A scheduled pass can be discarded before it starts. Only follow-ups
+	// have a known upper bound, given by eligible first results.
+	const used = "followup_sampled followup_busy followup_timeout followup_unavailable followup_mismatch delayed followup_skipped"
+	if c == nil || c.sum(first) > passes["first_unavailable"] || c.sum(later) > passes["followup_unavailable"] ||
+		c["followup_discarded"]+passes.sum(used) > passes.sum("first_busy first_timeout first_unavailable") {
 		return nil
 	}
 	return c

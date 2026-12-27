@@ -113,6 +113,20 @@ on restart, saturate at 2^53 − 1 and never enter the daily history.
 | `first_sampled`, `first_busy`, `first_timeout`, `first_unavailable`, `first_mismatch` | Initial results for jobs still current at the end of the pass. A full pass must succeed for `sampled`. |
 | `followup_sampled`, `followup_busy`, `followup_timeout`, `followup_unavailable`, `followup_mismatch` | Results of the single delayed pass, using the same definitions. |
 
+An optional sibling `mounted_details` uses each of the following suffixes
+with both `first_` and `followup_`. It has the same lifetime and bounds.
+Older Dashboard versions can keep reading `mounted_activity` alone.
+
+- `playback_guard`, `missing_header` and `helper_failure` count subsets
+  of that pass's `unavailable` results with a known
+  [reason](readiness.md#mounted-torrent-observations). Any remainder
+  has no known reason.
+- `discarded` counts a scheduled pass once if Bridge removes or replaces
+  the job while the pass is waiting, queued or in flight. A discarded
+  pass can precede its first read, so discards can exceed starts. Late
+  results contribute neither an outcome nor a reason. A skipped or
+  refused pass was never scheduled and cannot count as discarded.
+
 A mapping that fails validation never starts a pass. In-flight and
 cancelled passes can leave more attempts than results. Compare delayed
 successes with completed follow-ups. This subset excludes removed jobs
