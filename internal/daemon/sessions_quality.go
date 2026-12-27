@@ -27,6 +27,7 @@ type qualityReader struct {
 	Stalls          int64     `json:"stalls"`
 	StallsAfterSeek int64     `json:"stalls_after_seek"`
 	FailedReads     int64     `json:"failed_reads"`
+	PendingMS       *int64    `json:"pending_ms,omitempty"`
 }
 
 type qualityResponse struct {
@@ -57,7 +58,7 @@ func sessionQualityHandler(source string) http.HandlerFunc {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		readers, complete := qualityReaders(source, key[:])
+		readers, complete := qualityReaders(source, key[:], r.URL.Query().Get("pending") == "1")
 		if !complete {
 			readers = []qualityReader{}
 		}
@@ -79,10 +80,36 @@ func qualityFileKey(key []byte, path string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+// Match the exact FUSE open, even when a torrent session survives a
+// reopen or two Usenet handles share a path. A nil map omits the field.
+type qualityPending map[any]int64
+
+func pendingReadAges(now time.Time) (qualityPending, bool) {
+	ages := make(qualityPending)
+	visited := 0
+	fuseReadsInFlight.Range(func(key, owner any) bool {
+		visited++
+		if visited > 2*dashboardSessionLimit {
+			return false
+		}
+		ages[owner] = max(ages[owner], now.Sub(*key.(*time.Time)).Milliseconds())
+		return true
+	})
+	return ages, visited <= 2*dashboardSessionLimit
+}
+
+func (ages qualityPending) milliseconds(owner any) *int64 {
+	if ages == nil {
+		return nil
+	}
+	ms := ages[owner]
+	return &ms
+}
+
 // Walk handles, not the TTFF registry. A session can survive its last close.
 // Bound even released entries awaiting deletion and count duplicate handles
 // against the limit before deciding which rows have unique identities.
-func qualityReaders(source string, key []byte) ([]qualityReader, bool) {
+func qualityReaders(source string, key []byte, includePending bool) ([]qualityReader, bool) {
 	if source == "" || len(source) > qualityPathLimit || app == nil {
 		return nil, false
 	}
@@ -123,6 +150,13 @@ func qualityReaders(source string, key []byte) ([]qualityReader, bool) {
 	if total > len(handles) {
 		return nil, false
 	}
+	var ages qualityPending
+	if includePending {
+		ages, complete = pendingReadAges(time.Now())
+		if !complete {
+			return nil, false
+		}
+	}
 	rows := make([]qualityReader, 0, len(torrents)+total)
 	for path, h := range torrents {
 		if h == nil || h.released.Load() {
@@ -141,6 +175,7 @@ func qualityReaders(source string, key []byte) ([]qualityReader, bool) {
 			Source: "torrent", FileKey: qualityFileKey(key, path), ID: s.id,
 			OpenedAt: time.Unix(0, s.openedAt.Load()).UTC(), Confirmed: s.confirmed.Load(),
 			Stalls: s.stallCount.Load(), StallsAfterSeek: seek, FailedReads: s.failedReads.Load(),
+			PendingMS: ages.milliseconds(h),
 		})
 	}
 	for _, s := range handles {
@@ -154,6 +189,7 @@ func qualityReaders(source string, key []byte) ([]qualityReader, bool) {
 			Source: "usenet", FileKey: qualityFileKey(key, v.Path), ID: v.ID,
 			OpenedAt: time.Unix(0, v.OpenedAt).UTC(), Stalls: v.Stalls,
 			StallsAfterSeek: v.StallsAfterSeek, FailedReads: v.FailedReads,
+			PendingMS: ages.milliseconds(s),
 		})
 	}
 	// A handle may close while we wait for its counters. Never return such

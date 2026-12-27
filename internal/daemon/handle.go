@@ -141,7 +141,7 @@ var (
 
 // Each request holds its own start time so completing one of several reads
 // of the same handle advances the oldest-read gauge correctly.
-var fuseReadsInFlight sync.Map // *time.Time -> *MkvHandle for torrent demand, struct{} for other reads
+var fuseReadsInFlight sync.Map // *time.Time -> *MkvHandle or *usenetSession for demand, struct{} otherwise
 
 func oldestFuseRead(now time.Time) time.Duration {
 	var oldest time.Duration

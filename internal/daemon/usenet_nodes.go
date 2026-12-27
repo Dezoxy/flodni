@@ -260,7 +260,11 @@ func (v *usenetVideo) Read(ctx context.Context, handle fs.FileHandle, dest []byt
 	}
 	dest = dest[:min(int64(len(dest)), v.file.Size-off)]
 	started := time.Now()
-	fuseReadsInFlight.Store(&started, struct{}{})
+	var session *usenetSession
+	if h != nil {
+		session = h.session
+	}
+	fuseReadsInFlight.Store(&started, session)
 	defer fuseReadsInFlight.Delete(&started)
 	ctx, cancel := context.WithTimeout(ctx, fusePlaybackReadBudget)
 	defer cancel()
