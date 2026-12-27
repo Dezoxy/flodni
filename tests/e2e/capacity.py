@@ -82,7 +82,8 @@ def docker(stage, *args, timeout=20):
         shared = matrix and any("CAPACITY_SHARED_SEEK=" + phase in args for phase in ("baseline", "scan"))
         if stage == "read" and shared and re.fullmatch(
             r"shared session unavailable|invalid shared coverage|shared coverage unavailable|"
-            r"insufficient shared progress|shared (?:scan|polls) outside viewer window|viewer [AB]: close failed|"
+            r"no complete poll during shared scan|insufficient shared progress|"
+            r"shared (?:scan|polls) outside viewer window|viewer [AB]: close failed|"
             r"shared scan: (?:open failed|close failed|fixture changed at open|"
             r"read (?:[1-9]|[12][0-9]|3[0-2]): (?:read error|short read|wrong bytes|unexpected read status))", reason,
         ):
@@ -243,13 +244,21 @@ def poll_evidence(proof):
 
 
 def shared_summary(summary, phase):
-    require(isinstance(summary, dict) and summary.keys() == {"phase", "opens", "known", "empty"},
+    require(isinstance(summary, dict) and summary.keys() == {"phase", "opens", "known", "empty", "regions"},
             "shared session fields")
     require(summary["phase"] == phase and phase in ("baseline", "scan"), "shared phase")
     require(all(type(summary[k]) is int for k in ("opens", "known", "empty"))
-            and summary["opens"] == (4 if phase == "scan" else 0)
-            and 0 <= summary["empty"] <= summary["known"] <= 4 and summary["known"] > 0,
-            "shared session evidence")
+            and summary["opens"] == (4 if phase == "scan" else 0), "shared session evidence")
+    regions = summary["regions"]
+    require(isinstance(regions, dict) and regions.keys() == {"A", "B", "scanner", "other"}, "shared regions")
+    for counts in regions.values():
+        require(isinstance(counts, dict) and counts.keys() == {"samples", "known", "empty"}
+                and all(type(n) is int for n in counts.values())
+                and 0 <= counts["empty"] <= counts["known"] <= counts["samples"] <= 48, "shared region counts")
+    for key, total in (("samples", 48), ("known", summary["known"]), ("empty", summary["empty"])):
+        require(sum(r[key] for r in regions.values()) == total, "shared region totals")
+    require(phase == "scan" or regions["scanner"]["samples"] == 0, "unexpected scanner samples")
+    require(regions["A"]["known"] > 0 and regions["B"]["known"] > 0, "shared coverage unavailable")
     return summary
 
 
@@ -342,6 +351,8 @@ def validate(data, case, matrix=None, *, poll=False, shared=None):
                 "reader statistics")
         if shared:
             clean["shared"] = shared_viewer(row.get("shared"), clean, shared)
+            region = result["shared"]["regions"][key]
+            clean["shared"]["seek_empty_fraction"] = region["empty"] / region["known"]
         if matrix or mixed:
             require(row.keys() == clean.keys() and clean["stalls"] <= reads, "viewer fields")
         if mixed and key != "D":
@@ -737,7 +748,8 @@ def run_shared_seek(core, source, repeats):
         rows = []
         for baseline, scan in zip(outcomes["baseline"], outcomes["scan"]):
             row = {"id": baseline["id"], "mbps_delta": scan["mbps"] - baseline["mbps"]}
-            for key in ("longest_ms", "slow_reads", "deadline_misses", "stalls_per_observed_hour"):
+            for key in ("longest_ms", "slow_reads", "deadline_misses", "stalls_per_observed_hour",
+                        "seek_empty_fraction"):
                 row[key + "_delta"] = scan["shared"][key] - baseline["shared"][key]
             rows.append(row)
         emit("comparison", profile=profile, repeat=repeat, viewers=rows)
