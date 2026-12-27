@@ -104,3 +104,22 @@ test('same-origin request honors cancellation and keeps errors private', async (
   const cancelled = await readHistory(controller.signal, () => assert.fail('Cancelled view requested data'));
   assert.equal(cancelled, null);
 });
+
+test('the UTC comparison pairs independent observations without inventing matching cohorts', async () => {
+  const { comparison } = await import('../web/trends.mjs');
+  const source = historyData({ history: { ...history, rows: [
+    row, { ...row, day: '2028-02-29', counts: { client_imported_jobs: 10, client_imported_rows: 13 } },
+    { ...row, app: 'radarr', day: '2028-02-27', counts: { staged: Number.MAX_SAFE_INTEGER } },
+  ] } });
+  const result = comparison(source, 7, 'all');
+  assert.deepEqual(result.days.slice(-3), [
+    { day: '2028-02-28', staged: null, confirmed: null },
+    { day: '2028-02-29', staged: null, confirmed: 10n },
+    { day: today, staged: 4n, confirmed: 1n },
+  ]);
+  assert.equal(result.staged, BigInt(Number.MAX_SAFE_INTEGER) + 4n);
+  assert.equal(result.confirmed, 11n);
+  assert.equal(comparison(source, 1, 'radarr-usenet').staged, null);
+  assert.equal(comparison(source, 30, 'sonarr-usenet').staged, 4n);
+  assert.equal(comparison(source, 30, 'radarr-usenet').confirmed, null);
+});

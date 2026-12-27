@@ -1,8 +1,11 @@
 package main
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
 
-// Process counters have independent lifetimes and availability. Keep them out
+// Activity groups have different lifetimes and availability. Keep them out
 // of the daily history and retain the base snapshot if one group is invalid.
 func projectBridgeActivity(in fields, out output) {
 	removed := object(in["removals"])
@@ -22,6 +25,9 @@ func projectBridgeActivity(in fields, out output) {
 		if details := mountedDetails(object(in["mounted_details"]), counts); details != nil {
 			out["mounted_details"] = details
 		}
+	}
+	if window := admissionWindow(object(in["usenet_admission"])); window != nil {
+		out["usenet_admission"] = window
 	}
 	if counts := admissionActivity(object(in["usenet_activity"])); counts != nil {
 		out["usenet_activity"] = counts
@@ -80,19 +86,70 @@ func mountedDetails(in fields, passes processCounts) processCounts {
 	return c
 }
 
+const (
+	admissionRefusals   = "admission_unavailable invalid_upload upload_busy slots_busy"
+	admissionReplies    = "admission_rejected article_missing core_busy core_timeout core_failure core_malformed core_storage provider_timeout provider_other"
+	admissionOperations = "staging_failure bridge_storage journal_failure worker_failure transport_failure"
+	admissionEvents     = "retries refusals " + admissionRefusals + " " + admissionReplies + " " + admissionOperations
+)
+
 func admissionActivity(in fields) processCounts {
-	const refused = "admission_unavailable invalid_upload upload_busy slots_busy"
-	const responses = "admission_rejected article_missing core_busy core_timeout core_failure core_malformed core_storage provider_timeout provider_other"
-	const other = "staging_failure bridge_storage journal_failure worker_failure transport_failure"
-	c := activityCounts(in, "slots_active slots_peak slots_limit wait_ms wait_count probe_ms probe_count retries refusals "+refused+" "+responses+" "+other)
+	c := activityCounts(in, "slots_active slots_peak slots_limit wait_ms wait_count probe_ms probe_count "+admissionEvents)
 	// Bridge commits the wait and probe timing together. Storage failures
 	// overlap staging and journal failures, never add them as another cause.
 	if c == nil || c["slots_limit"] != 2 || c["slots_peak"] > c["slots_limit"] ||
 		c["slots_active"] > c["slots_peak"] || c["wait_count"] != c["probe_count"] ||
 		c["probe_count"] == 0 && c.sum("wait_ms probe_ms") != 0 ||
-		c.sum(refused) > c["refusals"] || c.sum(responses) > c["probe_count"] ||
+		c.sum(admissionRefusals) > c["refusals"] || c.sum(admissionReplies) > c["probe_count"] ||
 		c["bridge_storage"] > c.sum("journal_failure staging_failure") {
 		return nil
 	}
 	return c
+}
+
+// Retained counters and recent timings can survive different failures.
+// Neither window can be reconciled with counters read under a separate lock.
+func admissionWindow(in fields) output {
+	today, _ := read[string](in["today"])
+	anchor, err := time.Parse(time.DateOnly, today)
+	status, _ := read[string](in["status"])
+	out := output{"today": today, "status": status}
+	if err != nil || anchor.Year() < 1 || len(in) != 10 || !in.counts(out, "days window samples", false) ||
+		out["days"] != int64(30) || out["window"] != int64(256) {
+		return nil
+	}
+	samples := out["samples"].(int64)
+	if samples > 256 {
+		return nil
+	}
+	for _, name := range []string{"wait", "probe"} {
+		p95, p99 := name+"_p95_ms", name+"_p99_ms"
+		if !in.counts(out, p95+" "+p99, samples == 0) {
+			return nil
+		}
+		if samples == 0 {
+			if out[p95] != nil || out[p99] != nil {
+				return nil
+			}
+			continue
+		}
+		// Nearest rank can select the same sample for both percentiles.
+		if out[p95].(int64) > out[p99].(int64) ||
+			(95*samples+99)/100 == (99*samples+99)/100 && out[p95] != out[p99] {
+			return nil
+		}
+	}
+	counts := object(in["counts"])
+	if status == "degraded" && counts != nil && len(counts) == 0 {
+		out["counts"] = processCounts{}
+		return out
+	}
+	c := activityCounts(counts, "new_jobs deduplicated_posts refused_retries "+admissionEvents)
+	if status != "ok" || c == nil || c["refused_retries"] > c["slots_busy"] ||
+		min(int64(1<<53-1), c.sum(admissionRefusals)) > c["refusals"] ||
+		c["bridge_storage"] > c.sum("journal_failure staging_failure") {
+		return nil
+	}
+	out["counts"] = c
+	return out
 }

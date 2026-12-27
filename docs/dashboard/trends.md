@@ -10,11 +10,20 @@ refresh. Changing selections uses the same snapshot.
 - Choose **Today**, **7 days** or **30 days**. Each window ends with the
   partial UTC date reported by Bridge. Today begins at midnight UTC.
   Daily counters cannot give a rolling 24-hour total.
+- **Staging and confirmed imports** pairs staging events with final
+  confirmed job outcomes for each UTC date on a common scale. Select
+  a day or use the left and right arrow keys to inspect both numbers.
+  Home and End select the first and last dates. On small screens the
+  30-day chart scrolls horizontally. A dash means no recorded event.
+- The source selector above the comparison and the **By source** buttons
+  filter both charts. The period applies to both charts and the table.
+  A selected day only changes the comparison readout.
 - Choose **Jobs**, **Stages** or **Rows** and select an event above the
   chart. Select a Sonarr or Radarr source to isolate its torrent or Usenet
   activity. **All sources** restores the combined chart. **By source**
   keeps the totals for all four sources visible for comparison.
-- Each bar represents one UTC day. The lighter final bar marks today.
+- Each **Daily trend** bar represents one UTC day. The lighter final bar
+  marks today.
   Expand **Daily values** for exact dates and counts. A dash means no
   observations recorded. Restarts and disabled checks can leave gaps.
 - Expand **Breakdown** below the chart and source totals to compare every
@@ -34,6 +43,10 @@ checks include dropped checks from a full queue.
 The separate [removal counts](imports.md#since-bridge-started) reset on
 restart. Neither elapsed time nor the difference between staged and
 confirmed jobs tells you how many jobs were removed before staging.
+
+The two bars for one date can describe different jobs. A client check
+on a later date can confirm work staged before the selected period.
+These totals cannot give an import percentage or a backlog.
 
 **Stages** covers submissions, deduplication, admission and saved job
 transitions. One job can contribute to several counters. A staging event

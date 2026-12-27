@@ -115,11 +115,11 @@ counts against the total before displaying the groups. Invalid status
 leaves individual jobs available. A torrent readiness hold becomes
 `on_hold` with reason `readiness` in the projected list.
 
-The [process projection](../../dashboard/projection_bridge_activity.go)
-accepts optional groups of process counts. Each contains only known,
-nonnegative integer counters up to 2^53 − 1. Unexpected fields, duplicate
-keys or inconsistent counts omit the affected object. Older Bridge
-versions can omit all groups. No additional request fills a gap.
+The [activity projection](../../dashboard/projection_bridge_activity.go)
+accepts five optional groups. Counters are nonnegative integers up to
+2^53 − 1. Unexpected fields, duplicate keys or inconsistent counts omit
+the affected group. Only `mounted_details` depends on another group.
+Older Bridge versions can omit all five. No additional request fills a gap.
 
 - [Imports](imports.md#since-bridge-started) accepts `removals` with
   `torrent_before_staging`, `usenet_before_staging` or both. Its
@@ -134,6 +134,12 @@ versions can omit all groups. No additional request fills a gap.
   two job slots, a peak no lower than active use and paired wait and
   probe counts. Core responses cannot exceed completed probes. Bridge
   storage errors must fit within staging and journal failures.
+- The [admission window](../bridge/dashboard.md#usenet-admission-window)
+  in `usenet_admission` requires a valid UTC date, 30 days and a 256-probe
+  window. Only `ok` accepts fixed event totals. A degraded store requires
+  empty counts. Refused retries cannot exceed job slot refusals.
+  Wait and probe percentiles are null only for zero samples. Each p95
+  must be at most its p99, with equality at identical nearest ranks.
 
 The [history projection](../../dashboard/projection_history.go) adds
 optional [Bridge history](../bridge/dashboard.md#dashboard-history) to

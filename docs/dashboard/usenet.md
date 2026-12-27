@@ -12,8 +12,10 @@ Core updates preserve the selected chart and expanded sections.
 
 ## Reading Core
 
-The first panel shows local readiness, available rates and current
-conditions. It flags invalid, locked or unloaded catalog entries,
+**Provider activity** separates verified payload from outstanding
+requests, intervals without payload and missing rates. The library
+status describes local readiness. The panel flags invalid, locked
+or unloaded catalog entries,
 remnants, reached quotas, unavailable enabled components and paused
 warmup. A pause can be intentional. Earlier failures and drops stay
 in the counters because they cannot establish a current problem.
@@ -34,9 +36,10 @@ queue. Expand **Library reads** when Core reports read measurements.
   both pools. **Active transfers** counts outstanding article requests,
   including connection setup. Either value can change independently.
   Core may report these gauges before the first rate sample.
-- At refresh, rates older than six seconds are unavailable. A dash means
-  missing data. A measured idle rate shows zero. Older Core versions can
-  omit these measurements.
+- Rates and socket gauges expire after six seconds including request
+  time, even while the next response is pending. A dash means missing
+  data. A measured idle rate shows zero. Older Core versions can omit
+  these measurements.
 - **Usenet library reads** includes partial reads that FUSE may discard.
   Bars show the share of bytes from disk, RAM, network and unattributed
   reads. Shared transfers and encrypted reads can lack a single source.
@@ -57,10 +60,13 @@ queue. Expand **Library reads** when Core reports read measurements.
 
 ### Bridge admission
 
-The optional **Bridge admission** panel resets on Bridge restart. It
-refreshes with Bridge history but stays available if history is missing.
-Its counts cover operations and attempts. Separate events can overlap
-on one job. Do not sum causes to derive a failed job count.
+**Bridge admission** shows process counters since Bridge started.
+**Admission events** and **Recent probes** show an independent
+[admission window](../bridge/dashboard.md#usenet-admission-window).
+All three refresh manually with Bridge history. A missing group does
+not erase other groups. A busy lock or older Bridge can leave gaps.
+Counts cover operations and attempts. Separate events can overlap on one
+job. Do not sum causes to derive a failed job count.
 
 - **Job slots** includes workers waiting for the single probe, staging
   or saving. **Peak slots** shows the highest simultaneous use of the
@@ -81,6 +87,30 @@ on one job. Do not sum causes to derive a failed job count.
   failures. A conflict alone cannot prove a full disk. Bridge space and
   quota errors are a subset of staging, cleanup and journal failures.
   Transport errors include local timeouts.
+
+### Admission events and recent probes
+
+**Admission events** covers the 30 UTC dates ending on Bridge's partial
+current day, across both applications. Retained counters can have gaps.
+A degraded store supplies no totals. A zero is a recorded counter value.
+
+- **New jobs** excludes retries in this panel. Together they describe
+  committed claims. **Duplicate posts** returned an existing live job.
+- **Refused retries** counts job slot refusals with evidence of a saved
+  failure. An upload refused before reading its body cannot be classified
+  this way. A refusal precedes acceptance.
+- The summary surfaces upload and job slot refusals and explicit provider
+  errors. Expand the causes for every category, including Core replies
+  and Bridge operations. Historical errors cannot establish current
+  provider availability.
+
+**Recent probes** uses the latest 256 completed probes at most, including
+errors, from this Bridge process. The displayed count is the sample size.
+For each duration, p95 and p99 use the nearest rank rounded up. Small
+samples can put both percentiles on one observation. Bars use the largest
+p99 as a shared scale. Zero milliseconds is measured. With no probes,
+timings are unavailable. Timing survives degraded retained counts and
+resets on Bridge restart.
 
 ### Daily Bridge history
 

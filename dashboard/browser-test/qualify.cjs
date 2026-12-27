@@ -521,6 +521,8 @@ async function usenet(page, lab) {
   await page.locator('#refresh').click();
   await page.waitForSelector('main[aria-busy=false] .un-admission');
   await metric(page, 'Completed probes', '0');
+  assert.match(await page.locator('.un-retained').innerText(), /degraded/);
+  assert.match(await page.locator('.un-times').innerText(), /No completed probes/);
   assert.doesNotMatch(await page.locator('.un-admission').innerText(), /Mean wait|Mean probe/);
   assert.match(await page.locator('main').innerText(), /omitted daily history/);
   await page.setViewportSize({ width: 320, height: 844 });
@@ -540,7 +542,16 @@ async function usenet(page, lab) {
   assert.match(await activity.innerText(), /same completed probes/);
   await metric(page, 'Mean wait', '25 ms', activity);
   await metric(page, 'Mean probe', '375 ms', activity);
-  await disclose(page, '.un-causes');
+  const retained = page.locator('.un-retained');
+  await metric(page, 'New jobs', '45', retained);
+  await metric(page, 'Refused retries', '3', retained);
+  await disclose(page, '.un-retained-causes');
+  await metric(page, 'Provider timeout', '4', retained);
+  await metric(page, 'Job slots full', '6', retained);
+  assert.match(await page.locator('.un-times').innerText(), /2 of 256/);
+  await metric(page, 'Wait p95', '50 ms');
+  await metric(page, 'Probe p99', '550 ms');
+  await disclose(page, '.un-process-causes');
   await metric(page, 'Provider timeout', '1', activity);
   await metric(page, 'Space or quota errors', '1', activity);
   await page.setViewportSize({ width: 320, height: 844 });
@@ -556,6 +567,16 @@ async function usenet(page, lab) {
 }
 
 async function trends(page) {
+  const days = page.locator('.tr-pair');
+  const inspect = page.locator('.tr-inspect');
+  assert.equal(await days.count(), 7);
+  assert.match(await inspect.innerText(), /2027-01-02/);
+  await days.last().press('ArrowLeft');
+  assert.match(await inspect.innerText(), /2027-01-01/);
+  assert.match(await inspect.innerText(), /Staged · —/);
+  assert.match(await inspect.innerText(), /Confirmed · 6/);
+  await days.nth(5).press('Home');
+  assert.match(await inspect.innerText(), /2026-12-27/);
   const total = page.locator('.tr-total strong');
   const note = page.locator('.tr-main .tr-note');
   assert.match(await note.innerText(), /every target/);
@@ -564,10 +585,21 @@ async function trends(page) {
   assert.equal(await total.innerText(), '17');
   await click(page, '30 days');
   assert.equal(await total.innerText(), '28');
+  assert.equal(await days.count(), 30);
+  await page.setViewportSize({ width: 320, height: 844 });
+  const totals = page.locator('.tr-pair-totals dd');
+  assert.equal((await totals.first().boundingBox()).y, (await totals.last().boundingBox()).y);
+  await days.last().press('Home');
+  assert.equal(await days.first().evaluate(el => el === document.activeElement), true);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.setViewportSize({ width: 1440, height: 940 });
   await click(page, 'Today');
   assert.equal(await total.innerText(), '12');
   await page.getByRole('button', { name: /Sonarr · Usenet/ }).click();
   assert.equal(await total.innerText(), '5');
+  assert.equal(await days.count(), 1);
+  assert.match(await inspect.innerText(), /Staged · 4/);
+  assert.match(await inspect.innerText(), /Confirmed · 1/);
   await click(page, 'Stages');
   assert.match(await note.innerText(), /Staging prepares links/);
   await click(page, 'Rows');
@@ -1077,9 +1109,19 @@ async function telemetry(page, lab) {
   assert.deepEqual(await values('.un-lookup .un-caption strong'), ['90.0% hits', '75.0% hits']);
   await metric(page, 'Unattributed', '128.0 MiB');
   const library = await page.locator('.un-library').elementHandle();
+  const providerSample = lab.telemetry;
+  lab.telemetry = { ...providerSample, age: 5000 };
   await poll(page, lab);
   await library.waitForElementState('hidden');
   await page.waitForSelector('.un-library[open] > summary:focus');
+  await page.clock.runFor(1000);
+  assert.match(await page.locator('.un-signal').innerText(), /Receiving payload/);
+  await page.clock.runFor(1);
+  assert.deepEqual(await values('.un-provider dd:not(.muted)'), ['—', '—', '—', '—', '980']);
+  assert.match(await page.locator('.un-signal').innerText(), /Rates unavailable/);
+  assert.ok(await page.locator('.un-library[open] > summary:focus').isVisible());
+  lab.expect([]);
+  lab.telemetry = providerSample;
 
   await navigate('live-network');
   assert.deepEqual(await values('.net-rates dt'), ['File delivery', 'Torrent download', 'Usenet download']);
