@@ -41,11 +41,12 @@ the same after the refreshed content appears.
   A swarm-only sample shows one torrent measurement and two unavailable
   readings. Optional artwork replaces the built-in illustration.
   Inspecting an older chart interval leaves the current rates unchanged.
-- A separate Overview sample uses a synthetic JPEG. The suite checks
-  that two rows sharing a handle reuse one request and one object URL.
-  It checks image placement at 1440 and 320 pixels, replacement when
-  the handle changes, and hiding and restoring artwork. Handles stay
-  out of the page markup and browser storage.
+- A separate Overview sample uses a white JPEG. At 1440 and 320 pixels
+  the suite checks image placement and measures the state label and
+  arrow against their own backgrounds over white. Two rows sharing a
+  handle reuse one request and one object URL. The suite also checks
+  replacement when the handle changes and hiding and restoring artwork.
+  Handles stay out of the page markup and browser storage.
 - `#live-network` shows Core peer counts and rates above the diagram.
   Selecting the Readers total opens details that stay open after refresh.
   Selecting a reader by keyboard focuses the details heading. The suite
