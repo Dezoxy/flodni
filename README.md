@@ -13,7 +13,7 @@ watching without waiting for a full download.
 [Troubleshooting](docs/operations/troubleshooting.md) ·
 [Releases](https://github.com/Dezoxy/flodni/releases)
 
-![Flodni Dashboard showing open sessions and transfer rates with sample data](docs/screenshots/dashboard-overview.png)
+![Flodni Screening Room with two sample sessions, traffic and service health](docs/screenshots/dashboard-overview.png)
 
 ## How it works
 

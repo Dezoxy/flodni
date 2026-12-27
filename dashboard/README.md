@@ -15,9 +15,11 @@ identity in addition to the viewer login. Core persists the changes.
 [Troubleshooting](../docs/dashboard/troubleshooting.md) ·
 [All documentation](../docs/README.md)
 
-![Dashboard Overview showing open sessions and transfer rates with sample data](../docs/screenshots/dashboard-overview.png)
+![Screening Room showing torrent and Usenet playback, five minutes of traffic and service health](../docs/screenshots/dashboard-overview.png)
 
-*Sample data in the earlier Overview layout, before Screening Room.*
+*Synthetic sessions with fictional artwork. The two files deliver
+50.5 Mbps together. The chart tracks torrent and Usenet downloads
+separately.*
 
 ## Views
 
