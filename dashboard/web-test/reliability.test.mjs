@@ -104,3 +104,42 @@ test('missing incidents must leave a possible daily remainder even when clipped'
   assert.equal(parse({ daily: [starts], incidents: [once], truncated: true }).incidents.length, 1);
   assert.equal(parse({ daily: [starts], incidents: [once, once] }).incidents.length, 2);
 });
+
+test('the 30-day map combines daily release rows without consuming counts during incident validation', () => {
+  const other = [day[0], 'v2028.2.1', 2, 0, 0, 2, 0, 0, 2, 0, 0, 0, 0];
+  const data = parse({ daily: [day, other] });
+  assert.equal(data.calendar.length, 30);
+  assert.deepEqual(data.calendar[0], { day: '2028-02-01', level: 'gap' });
+  assert.deepEqual(data.calendar[29], { day: '2028-03-01', level: 'gap' });
+  const leap = data.calendar[28];
+  assert.equal(leap.day, day[0]);
+  assert.equal(leap.level, 'failure');
+  assert.deepEqual(leap.releases, [version, 'v2028.2.1']);
+  assert.deepEqual([leap.attempts, leap.served, leap.recovered, leap.stalled, leap.eligible, leap.stallMs],
+    [8, 4, 1, 3, 6, 810n]);
+  assert.equal(data.totals.failedReads, 4);
+  assert.equal(data.totals.interrupted, 1);
+  assert.equal(data.totals.failedStart, 1);
+  assert.equal(data.days, 1);
+});
+
+test('outcome levels come from daily evidence even when retained incidents are missing', () => {
+  const row = (...values) => [day[0], version, ...values];
+  for (const [level, daily] of [
+    ['failure', row(1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0)],
+    ['warning', row(1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0)],
+    ['warning', row(1, 0, 0, 0, 1, 0, 1, 1, 0, 1, 1500)],
+    ['short', row(1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0)],
+    ['served', row(1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0)],
+  ]) {
+    const data = parse({ daily: [daily], incidents: [], truncated: true });
+    assert.equal(data.calendar[28].level, level);
+    assert.equal(data.calendar[28].eligible, daily[8]);
+    assert.equal(data.totals.attempts, 1);
+    assert.equal(data.incidents.length, 0);
+  }
+  const empty = parse({ daily: [], incidents: [] });
+  assert.equal(empty.calendar.filter(entry => entry.level === 'gap').length, 30);
+  assert.equal(empty.totals, null);
+  assert.equal(parse({ schema: 2 }).calendar, undefined);
+});

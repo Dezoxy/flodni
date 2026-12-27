@@ -447,8 +447,26 @@ async function cache(page) {
 async function reliability(page, lab) {
   const panel = page.locator('.rel-summary');
   assert.match(await panel.innerText(), /4 of 30 days observed/);
-  const coverage = panel.getByRole('img', { name: /Observed UTC dates/ });
+  const coverage = panel.getByRole('group', { name: /Observed UTC dates/ });
   assert.match(await coverage.getAttribute('aria-label'), /2026-12-04, 2026-12-20, 2026-12-31, 2027-01-02/);
+  const days = coverage.getByRole('button');
+  assert.equal(await days.count(), 30);
+  assert.equal(await coverage.locator('[data-level=gap]').count(), 26);
+  assert.equal(await coverage.locator('[data-level=failure]').count(), 2);
+  assert.match(await panel.locator('.rel-totals').innerText(), /3 of 18/);
+  const detail = panel.locator('.rel-day-detail');
+  await days.last().press('Home');
+  assert.match(await detail.innerText(), /2026-12-04/);
+  assert.match(await detail.innerText(), /Short only/);
+  await days.first().press('ArrowRight');
+  assert.match(await detail.innerText(), /No observations/);
+  assert.doesNotMatch(await detail.innerText(), /0 attempts/);
+  await days.nth(1).press('End');
+  assert.match(await detail.innerText(), /2 of 7/);
+  assert.equal(await coverage.locator('button[aria-pressed=true]:focus').count(), 1);
+  await days.nth(16).click();
+  assert.match(await detail.innerText(), /1 interrupted/);
+  assert.match(await detail.innerText(), /v2026.12.29/);
   assert.doesNotMatch(await page.locator('main').innerText(), /Winter Atlas/);
   const releases = page.locator('.rel-releases tbody tr');
   assert.equal(await releases.count(), 3);
@@ -458,6 +476,8 @@ async function reliability(page, lab) {
   await disclose(page, '.rel-counts');
   const incidents = page.locator('.rel-incidents tbody tr');
   assert.equal(await incidents.count(), 5);
+  assert.match(await incidents.first().innerText(), /Recovered/);
+  assert.match(await incidents.nth(1).innerText(), /Failed start/);
   assert.match(await incidents.first().innerText(), /04:14/);
   assert.match(await incidents.first().innerText(), /0 ms/);
   assert.match(await incidents.nth(1).innerText(), /Ineligible/);

@@ -9,6 +9,20 @@
 `GET /api/core` request is the same one used by [Playback](playback.md).
 Changing the release filter sends no requests.
 
+## Read the daily heatmap
+
+The summary and heatmap use daily counts across releases. Each cell shows
+the highest observed level for its UTC date. A failed start or interrupted
+play takes priority over stalls and recoveries. A day without either
+warning shows served plays or short attempts only. A striped gap has
+no observations. It has no success rate or failure count.
+
+Choose a date to inspect attempts, outcomes, recoveries and the number
+of stalled plays among eligible plays. The selected date starts at the
+latest observation. Use the arrow keys to move one day at a time or
+Home and End for the first and last dates. The release comparison and
+incident list keep their own scope. These controls use the loaded data.
+
 ## Compare Core releases
 
 The window covers Core's current UTC date and the previous 29 dates.
@@ -42,7 +56,9 @@ what the player displayed. It excludes Usenet and unconfirmed scans.
 Each retained incident records a failed read or a stall. Up to 32 appear,
 newest first. Choose a release to filter this list. Two anonymous plays
 can have identical values in the same UTC minute. Both remain visible.
-An ineligible play has no stall count or duration. An eligible play with
+Failed starts and interruptions are highlighted separately from stalls
+and recoveries. A recovered play is served. An ineligible play has no
+stall count or duration. An eligible play with
 failed reads can show zero stalls.
 
 A release can have daily totals without any retained incidents. The list
