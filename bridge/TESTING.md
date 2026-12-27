@@ -51,6 +51,46 @@ python3 bridge/coverage_gate.py "$work/coverage.json"
 "$work/env/bin/coverage" html -d "$work/html"
 ```
 
+### Usenet admission burst
+
+Run the [local replay](tests/test_usenet_admission.py) from the root.
+
+```sh
+python3 -B bridge/tests/test_usenet_admission.py -k controlled_burst
+```
+
+**Simulated workload.** The same 27 attempts exercise real workers,
+journal saves and slot checks against synthetic probes on a virtual clock.
+First a probe fails in 7 ms. Then one probe holds the gate for 40 ms
+while the other requests arrive. Later probes take 13 ms each. Both
+cases use one serial probe, drain the burst, admit a retry and drain
+again. Only the test raises the total job limit from two to four.
+
+| Result | Two slots | Four slots |
+|---|---:|---:|
+| New jobs / accepted retries / duplicates | 3 / 1 / 1 | 5 / 1 / 1 |
+| Job slot refusals, including one refused retry | 21 | 19 |
+| Upload refusals | 1 | 1 |
+| Completed / rejected / still queued | 3 / 1 / 0 | 5 / 1 / 0 |
+| Timing samples | 4 | 6 |
+| Wait p95 / p99 | 40 / 40 ms | 66 / 66 ms |
+| Probe p95 / p99 | 40 / 40 ms | 40 / 40 ms |
+| Burst drain before final retry | 53 ms | 79 ms |
+| Admitted NZB payload ceiling | 32 MiB | 64 MiB |
+
+Two extra waiters save two refusals and add 26 ms to the simulated
+drain. The ceiling assumes 16 MiB per admitted job. It excludes uploads,
+copies and other overhead. The test measures neither resident memory nor
+provider capacity. With so few samples both reported percentiles select
+the maximum. Keep the two-slot limit until representative measurements
+justify a change.
+
+The [admission tests](tests/test_usenet_admission.py) also exercise a
+periodic flush, a normal server-loop return and a blocked final write.
+A routine container stop can deliver `SIGTERM` without unwinding the loop
+and lose the [pending counts](../docs/bridge/history.md#usenet-admission-counts).
+The normal-return test does not cover that signal path.
+
 ### Torrent readiness
 
 See [readiness modes](../docs/bridge/readiness.md) for what each check

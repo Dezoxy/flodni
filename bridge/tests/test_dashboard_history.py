@@ -21,7 +21,7 @@ class DashboardHistoryChecks(LocalBridgeTest):
         self.addCleanup(os.close, directory)
         b.Bridge.counts = self.counts = b.DailyCounts(directory)
         self.store = b.Store(self.root / "torrents.json")
-        self.news = b.Usenet("a" * 32)
+        self.news = b.Usenet("a" * 32, directory)
         self.port = free_port()
         os.environ.update(BRIDGE_UI_PORT=str(self.port), BRIDGE_DASHBOARD_API="1")
         self.token = "T" * 32
@@ -168,6 +168,13 @@ class DashboardHistoryChecks(LocalBridgeTest):
     def test_full_snapshot_fits_dashboard_body_limit_and_includes_all_categories(self):
         b = self.bridge
         largest = (1 << 53) - 1
+        self.news.activity.record(
+            **dict.fromkeys(b.ADMISSION_EVENTS, largest),
+            wait_ms=largest,
+            probe_ms=largest,
+            wait_count=largest,
+            probe_count=largest,
+        )
         self.counts.days = {
             (self.today - timedelta(days=i)).isoformat(): {
                 category: {event: largest for event in b.STATS_EVENTS[category]}
@@ -187,6 +194,11 @@ class DashboardHistoryChecks(LocalBridgeTest):
                 + " (Flodni HTTP 422, nzb_no_supported_video, opaque_or_ambiguous)"
             )
         snapshot = self.read()
+        admission = snapshot["usenet_admission"]
+        self.assertEqual(
+            admission["counts"], dict.fromkeys(b.ADMISSION_EVENTS, largest)
+        )
+        self.assertEqual(admission["probe_p99_ms"], largest)
         # Even 66 groups (three applications including unknown, ten
         # torrent and twelve Usenet combinations) at maximum field
         # widths fit alongside 200 titles and all 120 daily records.

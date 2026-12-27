@@ -155,8 +155,9 @@ boundary, counter failures and the combined response limit with synthetic data.
 The optional top-level `usenet_activity` object shows activity since Bridge
 started. Older versions, a missing Usenet backend or a busy activity lock
 can leave it out. Treat absence as unknown. Each value is a nonnegative
-integer capped at 2^53 − 1. Counters reset on restart and do not enter
-either journal or the daily history. Sample them separately from job state.
+integer capped at 2^53 − 1. Counters reset on restart. The separate
+[admission window](#usenet-admission-window) retains selected events.
+Sample both independently of job state.
 
 | Field | What Bridge measures |
 |---|---|
@@ -186,3 +187,34 @@ These are attempts and operations. One job can have a probe error and a
 failed journal write. A refusal before acceptance does not create a failed
 job. Use the journals and daily counts for saved transitions. Temporary
 errors still hold the job and Bridge does not replay NZBs automatically.
+
+## Usenet admission window
+
+The optional top-level `usenet_admission` object combines two windows.
+Older versions, a missing backend or a busy activity lock can omit it.
+An absent object supplies no evidence.
+
+- `today` gives the UTC date in `YYYY-MM-DD` form. `days` is 30, including
+  today. With `status: ok`, `counts` gives
+  [retained event totals](history.md#usenet-admission-counts) including
+  zeros, capped at 2^53 − 1. With `status: degraded`, `counts`
+  is empty and the totals are unknown. Neither state guarantees complete
+  observation of every day.
+- `counts` includes the same retries, refusals and individual causes as
+  [Usenet activity](#usenet-activity), excluding slots in use, peak, limit
+  and all timing fields. `new_jobs` counts committed jobs without a known
+  prior failure. Add `retries` for all committed claims. A matching live
+  job returned without a new claim increments `deduplicated_posts`.
+  `refused_retries` is the part of `slots_busy` with evidence of a prior
+  saved failure. An upload refused before reading its body cannot be
+  classified that way. These counts cannot establish distinct titles.
+- `window` is 256. `samples` counts the most recent completed probes kept
+  in this process, up to that limit. `wait_p95_ms`, `wait_p99_ms`,
+  `probe_p95_ms` and `probe_p99_ms` use the timing definitions above.
+  Each percentile takes the nearest rank, rounding its one-based position
+  up. With no samples all four fields are `null`. Zero milliseconds is
+  a measurement. These fields remain available when counts degrade.
+
+The [controlled replay](../../bridge/TESTING.md#usenet-admission-burst)
+uses synthetic probes to compare backlog limits without changing live
+admission policy.
