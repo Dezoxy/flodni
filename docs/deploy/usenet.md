@@ -227,6 +227,76 @@ the manifest or replacing a file. Only one recheck runs at a time.
 | 400, 401, 403, 404 | Check request, authorization, feature flag and saved ID. |
 | 429, 502, 503, 504 | Inconclusive. Check Usenet status and retry later. An outage gives no evidence that an article is missing. |
 
+### Scheduled rechecks for linked releases
+
+**Implemented, off by default.** Set `FLODNI_USENET_SCHEDULED_RECHECKS=1`
+and restart Core with the provider and scoped control tokens configured.
+The legacy bearer token cannot enable scheduling. Core starts with no
+scheduled work, including after every restart. Only enable this if an
+existing library caller can verify its current links and refresh the list.
+Core neither discovers links nor requests replacements.
+
+Send a complete snapshot to `POST /api/library/nzb/check/schedule` with
+the `library` scope. The JSON object has exactly two fields.
+
+- `observed_at` is the UTC time the caller verified the links, in RFC 3339
+  format with a trailing `Z` and optional fractional seconds up to nine
+  digits. It must follow scheduler startup and the last accepted snapshot,
+  including an empty one. Core rejects future times and evidence older
+  than five minutes. Keep both clocks synchronized.
+- `ids` is an array of up to 256 distinct local release IDs in the same
+  format as the manual check. Include only releases the caller verified
+  are linked. The request limit is 20 KiB. Send `[]` to stop scheduling
+  and interrupt the current scheduled check.
+
+For example, after a successful link scan, let `LINKED_IDS` point to its
+JSON array of release IDs and set `OBSERVED_AT` to the scan timestamp.
+Use a private curl header file containing the library authorization header.
+Run the following after each new scan. Do not refresh the timestamp on
+an old scan.
+
+```sh
+jq -ec --arg observed_at "$OBSERVED_AT" \
+  '{observed_at: $observed_at, ids: .}' "$LINKED_IDS" |
+  curl --fail --silent --show-error --header "@$LIBRARY_HEADERS" \
+    --header 'Content-Type: application/json' --data-binary @- \
+    "$CORE_URL/api/library/nzb/check/schedule"
+```
+
+A 204 accepts the whole snapshot. Each snapshot replaces the previous
+list and expires 24 hours after observation. Renew before expiry, for
+example every 12 hours. Pages do not accumulate. A malformed or oversized
+request (400), unknown ID or disabled route (404), or stale or out-of-order
+snapshot (409) cannot partially replace the list. A 503 indicates the
+scheduler cannot trust its clock or cooldown state.
+
+Core checks once a minute for eligible work. It chooses never-checked
+releases first, then the oldest scheduled attempt, breaking ties by ID.
+It reserves at most one attempt per hour overall and one per release
+every six hours. A continuously renewed 256-ID list needs at least about
+11 days for a full sweep. A manual recheck shares the single check slot
+and can return 429 while busy. It does not change scheduled cooldowns.
+
+Scheduled checks defer to playback, open Usenet handles, active FUSE
+reads and piece-cache pressure. Core checks again every second during a
+sweep. It cancels on shutdown, removal from the caller list or expiry.
+The deadline is at most 120 seconds. Core verifies the selected manifest
+before and after the article check. Confirmed absence is distinct from
+an inconclusive check. Consecutive failures increase the global delay
+to two, four and then six hours until a definite result or restart.
+
+Core reserves each attempt before contacting the provider. Even an
+interrupted reservation consumes its cooldown. Keep the private
+`usenet/.scheduled-checks` directory in daemon state with the catalog.
+Its mode-0600 `attempts` file holds only the latest scheduled attempt
+times and IDs for up to 512 releases. Older Core versions ignore this
+directory. One process must own it. A missing file in an existing
+directory, an unfinished write, unsafe permissions or clock rollback can
+disable scheduling. Inspect the clock and restore trusted state before
+restarting. Do not delete the directory to reset cooldowns. Manual checks
+remain independent of this file. See [metrics](../operations/metrics.md)
+for scheduler readiness and aggregate outcomes.
+
 ## Usenet status
 
 Send `GET /api/library/nzb/status` with the `library` scope. It returns
