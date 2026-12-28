@@ -1535,8 +1535,14 @@ async function readerGroups(page, lab) {
     assert.equal(await page.locator('.net-other').count(), 0);
     for (const width of [1440, 320]) {
       await page.setViewportSize({ width, height: 844 });
+      // Polls preserve scroll. After resizing, measure from the top once
+      // the sidebar has switched to the requested layout.
+      await page.waitForFunction(width => innerWidth === width &&
+        document.getElementById('sidebar').hidden === (width === 320), width, { polling: 20 });
+      await page.evaluate(() => window.scrollTo(0, 0));
       const layout = await buttons.evaluateAll(nodes => {
-        let bottom = 0;
+        if (scrollY !== 0) return false;
+        let bottom = Math.max(0, document.querySelector('.net-reader-list').getBoundingClientRect().top);
         const circles = nodes.every(node => {
           const icon = node.querySelector('.net-reader-icon').getBoundingClientRect();
           const caption = node.querySelector('.net-reader-caption').getBoundingClientRect();
