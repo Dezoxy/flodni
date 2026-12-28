@@ -217,13 +217,19 @@ retries no queue requests and uses a two-second socket timeout and
 body deadline. A header or read already in progress can run longer.
 Extra requests can delay later checks on the same worker.
 
+Pending releases still count toward page limits and duplicate row ID
+checks. Bridge skips a `delay`, `downloadClientUnavailable` or `fallback`
+row only when its download ID, tracked state and tracked status are
+all absent or null. A contradictory row leaves the reason unknown.
+
 Bridge matches the download ID and exactly one row per grabbed movie
 or episode. Every matching row must report `status=completed`, agree
 on `trackedDownloadState` and share an `added` timestamp matching a
 current grab at the same precision. Sonarr can repeat one grab time
 across a whole pack. Torrent checks require a known staging time and
-exclude earlier or competing grabs. Usenet requires a live admission
-time, which is lost on restart.
+exclude earlier or competing grabs. A torrent grab in the admission
+second is also ambiguous for queue reasons. Usenet requires a live
+admission time, which is lost on restart.
 
 Only `importBlocked` and `importPending` supply a
 [queue reason](dashboard.md). A timeout, missing target, truncated page

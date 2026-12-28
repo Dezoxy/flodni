@@ -1038,14 +1038,26 @@ def _queue_reason(app, key, download_id, history, targets, admission):
     for row in records:
         if (
             not isinstance(row, dict)
-            or not isinstance(row.get("downloadId"), str)
             or type(row.get("id")) is not int
             or row["id"] < 1
             or row["id"] in seen
         ):
             return None
         seen.add(row["id"])
-        if row["downloadId"].lower() != download_id.lower():
+        identifier = row.get("downloadId")
+        # A pending release has a queue row before any download is tracked.
+        # It still participates in the page and duplicate ID checks.
+        if row.get("status") in ("delay", "downloadClientUnavailable", "fallback"):
+            if (
+                identifier is None
+                and row.get("trackedDownloadState") is None
+                and row.get("trackedDownloadStatus") is None
+            ):
+                continue
+            return None
+        if not isinstance(identifier, str) or not identifier.strip():
+            return None
+        if identifier.lower() != download_id.lower():
             continue
         uid = row.get(target)
         state = row.get("trackedDownloadState")
