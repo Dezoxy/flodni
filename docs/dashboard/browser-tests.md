@@ -161,7 +161,10 @@ focus, unchanged browser storage and clearing on a view change.
 
 The Settings scenario uses a simulated proxy and Core. It exercises
 administrator navigation, search, separate saves, the SSD quota, a
-restart conflict, recovery and loss of permission. Core verifies signed
+restart conflict, recovery and loss of permission. It checks inline
+environment overrides and full-form save warnings, then saves a new SSD
+quota and verifies that the startup value changes only after a simulated
+restart. The comparison stays out of saves. Core verifies signed
 assertions separately in its Go tests.
 
 Another synthetic Core fixture exercises the optional measurements.

@@ -19,17 +19,32 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
 		w.Header().Set("Content-Type", "application/json")
 		// Both routes report the Plex token source without returning either token.
-		cfg := gc().Redacted()
+		current := gc()
+		cfg := current.Redacted()
+		var comparison *config.SettingsComparison
 		if r.Pattern == dashboardAdminConfig {
 			// The Dashboard never edits the proxy policy or token store.
 			// Scoped saves preserve both settings from disk.
 			cfg.AuthJWT = nil
 			cfg.AuthTokensFile = ""
+			if mode := r.Header.Values("X-Flodni-Settings"); len(mode) == 1 && mode[0] == "compare" {
+				comparison = current.EffectiveSettings()
+			}
 		}
-		_ = json.NewEncoder(w).Encode(struct {
+		reply := struct {
 			config.Config
-			PlexTokenSource string `json:"plex_token_source"`
-		}{cfg, gc().PlexTokenSource()})
+			PlexTokenSource string                     `json:"plex_token_source"`
+			Comparison      *config.SettingsComparison `json:"effective_settings,omitempty"`
+		}{cfg, current.PlexTokenSource(), comparison}
+		if comparison != nil {
+			// Leave the original form available near Dashboard's 1 MiB limit.
+			if data, err := json.Marshal(reply); err == nil && len(data) < 1<<20 {
+				_, _ = w.Write(append(data, '\n'))
+				return
+			}
+			reply.Comparison = nil
+		}
+		_ = json.NewEncoder(w).Encode(reply)
 		return
 	}
 	if r.Method == "POST" {
@@ -257,6 +272,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		cfg.DynamicCacheQuota = gc().DynamicCacheQuota
 		cfg.UsenetWarmOnAdd = gc().UsenetWarmOnAdd
 		cfg.TorrentImportReadiness = gc().TorrentImportReadiness
+		cfg.KeepStartupSettings(running)
 		globalConfig.Store(&cfg)
 		applyLogConfig()
 		logger.Info("[Config] Updated via Dashboard API")

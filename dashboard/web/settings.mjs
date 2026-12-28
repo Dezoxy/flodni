@@ -27,8 +27,8 @@ section('config', 'Core & Streaming', [
   ['streaming_threshold_kb', 'Streaming Threshold (KB)', 'number', 'Minimum request size to activate stream mode.'],
 ]);
 section('config', 'Paths', [
-  ['physical_source_path', 'Physical Source Path', 'text', 'Folder containing the media files. Overrides the command line after restart.'],
-  ['fuse_mount_path', 'FUSE Mount Path', 'text', 'Virtual mount for Plex or Samba. Overrides the command line after restart.'],
+  ['physical_source_path', 'Physical Source Path', 'text', 'Folder containing the media files. Command-line paths take precedence.'],
+  ['fuse_mount_path', 'FUSE Mount Path', 'text', 'Virtual mount for Plex or Samba. Command-line paths take precedence.'],
   ['hide_embedded_subtitles', 'Hide embedded subtitles', 'checkbox', 'Hide Matroska subtitles and supported MP4 MOV_TEXT tracks in the mount.'],
   ['persist_subtitle_plans', 'Keep subtitle plans across restarts', 'checkbox', 'Requires subtitle hiding and a writable warmup_dir.'],
   ['prepare_subtitle_plans_on_add', 'Prepare subtitle plans during warm on add', 'checkbox', 'Use verified local data. Requires warm on add and persistent subtitle plans.'],
@@ -156,6 +156,7 @@ export function submission(form, data, values) {
     const error = engineAddressError(values.gostorm_url, data.gostorm_url);
     if (error) throw Error(error);
     delete updated.plex_token_source;
+    delete updated.effective_settings;
     updated.plex = { ...data.plex };
     if (originChanged(values.plex_url, data.plex.url) && !values.plex_token.trim()) {
       throw Error('Re-enter the Plex token');
@@ -188,8 +189,13 @@ const privateRule = 'Private torrents still exclude DHT, PEX and public tracker 
 
 // Mirror Core's reload boundary and GoStorm's field classes. These describe
 // what a successful save can affect, not an observation of the running service.
-function impact({ form, key }) {
+function impact({ form, key }, original, after) {
   if (form === 'config') {
+    if (key === 'prepare_subtitle_plans_on_add' && original) {
+      const startup = original.effective_settings?.fields?.[key]?.running;
+      if (!after || startup === true) return 'On reload';
+      return startup === false ? 'Restart Core' : 'May need restart';
+    }
     if (key === 'gostorm_url') return 'Next health check';
     if (key === 'master_concurrency_limit') return 'Cache priority and restart';
     if (key === 'plex.url' || key === 'plex.token') return 'Next active poll';
@@ -202,6 +208,61 @@ function impact({ form, key }) {
     AdaptiveShield: 'Next piece', RetrackersMode: 'New torrents', TorrentDisconnectTimeout: 'Next idle timer',
     UseDisk: 'Engine cleanup', TorrentsSavePath: 'Engine cleanup',
   })[key] || 'Unknown';
+}
+
+const overrideWarning = 'Saving the full form can copy environment overrides into the file, even for unchanged fields. Blank token fields preserve stored credentials.';
+
+// Compare the last successful load, never the draft. Only Core reports
+// startup values. Engine snapshots describe the stored settings alone.
+export function effectiveSettings(data) {
+  const compared = data?.effective_settings;
+  if (!compared?.fields || typeof compared.gostorm_url_env !== 'boolean' ||
+      typeof compared.plex_url_env !== 'boolean') return null;
+  const summary = { fields: {}, pending: 0, overrides: 0 };
+  for (const field of fields) {
+    const { form, name, key, type } = field;
+    if (form !== 'config' || type === 'password') continue;
+    if (type === 'text') {
+      if ((key === 'gostorm_url' && compared.gostorm_url_env) || (key === 'plex.url' && compared.plex_url_env)) {
+        summary.fields[name] = { note: 'Environment override' };
+        summary.overrides++;
+      }
+      continue;
+    }
+    const row = compared.fields[key];
+    if (!row) continue;
+    const { saved, saved_source, running, source } = row;
+    const valid = value => type === 'checkbox' ? typeof value === 'boolean'
+      : key === 'log_level' ? ['INFO', 'DEBUG', 'WARN', 'ERROR', 'Other'].includes(value) : Number.isSafeInteger(value);
+    if (!valid(saved) || !valid(running) || !['file', 'default'].includes(saved_source) ||
+        !['file', 'default', 'env'].includes(source)) return null;
+    const slots = key === 'master_concurrency_limit';
+    const startup = impact(field) === 'Restart Core';
+    const override = source === 'env';
+    if (override && !slots && key !== 'log_level' && key !== 'read_ahead_budget_mb') return null;
+    if (key === 'log_level' && !['INFO', 'DEBUG'].includes(running)) return null;
+    if (slots && !Number.isSafeInteger(data[key])) return null;
+    // The mount keeps its startup switch, but every preparation attempt
+    // also checks the latest loaded value. Other prerequisites still apply.
+    const preparation = key === 'prepare_subtitle_plans_on_add';
+    if (preparation && typeof data[key] !== 'boolean') return null;
+    const pending = slots ? running !== data[key] : preparation ? data[key] && !running : startup && saved !== running;
+    if (override) summary.overrides++;
+    if (pending) summary.pending++;
+    const unit = key.endsWith('_mb') ? ' MB' : key.endsWith('_kb') ? ' KB' : key.endsWith('_gb') ? ' GB' : '';
+    const display = value => type === 'checkbox' ? (value ? 'On' : 'Off') : value + unit;
+    const left = saved_source === 'file' ? 'Saved ' : 'Default ';
+    const right = slots ? 'Slots ' : startup ? 'Startup ' : 'Running ';
+    const extra = slots ? ' · Priority ' + data[key] : preparation ? ' · Switch ' + display(running && data[key]) : '';
+    const text = left + display(saved) + ' · ' + right + display(running) + extra;
+    const notes = [];
+    if (pending) notes.push('Pending restart');
+    if (override) notes.push('Environment override');
+    else if (source !== saved_source) notes.push('Startup from ' + source);
+    else if (!pending && !preparation && saved !== running) notes.push('Adjusted by Core');
+    summary.fields[name] = { text, note: notes.join(' · ') };
+  }
+  return Object.keys(summary.fields).length ? summary : null;
 }
 
 // Only numbers, switches and known choices may be echoed. Even a path can
@@ -247,7 +308,10 @@ export function previewChanges(kind, original, submitted, core) {
     if (before === after) continue;
     const unchanged = typeof after === 'number' && after <= 0 && engineDefaults[key] === before;
     rows.push({ name, label, from: previewValue(field, before, false),
-      to: previewValue(field, after, true), impact: unchanged ? 'Same limit' : impact(field) });
+      to: previewValue(field, after, true), impact: unchanged ? 'Same limit' : impact(field, original, after) });
+    if (key === 'prepare_subtitle_plans_on_add' && after) {
+      notes.push('Preparation still requires warm on add and a working persistent subtitle cache on this mount.');
+    }
     if (unchanged && key === 'ConnectionsLimit') {
       notes.push('The default matches the loaded limit. Changing the submitted value still requires confirmation.');
     }
@@ -265,6 +329,7 @@ export function previewChanges(kind, original, submitted, core) {
       if (!notes.includes(privateRule)) notes.push(privateRule);
     }
   }
+  if (kind === 'config' && effectiveSettings(original)?.overrides) warnings.push(overrideWarning);
   const pollWarning = kind === 'config' && plexWarning(original, submitted.plex.url, submitted.plex.token);
   if (pollWarning) warnings.push(pollWarning);
   if (disruptive) warnings.push('An engine restart drops active torrents and interrupts playback. Confirmation required.');
@@ -499,7 +564,13 @@ function makeField(field, showMode) {
     }
     input.oninput();
   }
-  return { group, input, populate, warning, clearError };
+  let comparison;
+  if (field.form === 'config' && type !== 'password') {
+    comparison = element('p', 'settings-effective', '', input.id + '-effective');
+    input.setAttribute('aria-describedby', input.getAttribute('aria-describedby') + ' ' + comparison.id);
+    group.append(comparison);
+  }
+  return { group, input, populate, warning, clearError, comparison };
 }
 
 function formSubmission(panel) {
@@ -554,6 +625,7 @@ function changePreview(id, config, controls, showMode) {
       }
     }
     const size = draft?.rows.length;
+    if (config) panel.caution.hidden = !!size;
     const invalid = !panel.save.disabled && !draft;
     const summary = panel.save.disabled ? 'Preview unavailable' : invalid ? 'Check the form to preview changes.'
       : size ? size + (size === 1 ? ' change' : ' changes') : 'No changes';
@@ -574,6 +646,29 @@ function changePreview(id, config, controls, showMode) {
   return { section, review, update };
 }
 
+function showEffective(panel) {
+  const summary = effectiveSettings(panel.data);
+  const { effective, caution } = panel;
+  effective.replaceChildren();
+  caution.textContent = summary?.overrides ? overrideWarning : '';
+  for (const [name, { comparison }] of Object.entries(panel.controls)) {
+    if (!comparison) continue;
+    const detail = summary?.fields[name];
+    comparison.textContent = detail?.text ?? '';
+    if (detail?.note) comparison.append(element('strong', '', detail.note));
+  }
+  if (!panel.data) return;
+  if (!summary) {
+    effective.textContent = 'Running values unavailable. Check Core before saving or restarting.';
+    return;
+  }
+  const { pending, overrides } = summary;
+  effective.append(element('strong', '', 'Last loaded by Core'));
+  if (pending) effective.append(element('span', '', pending + ' pending restart'));
+  if (overrides) effective.append(element('span', '', overrides + ' environment override' + (overrides === 1 ? '' : 's')));
+  effective.append(element('p', 'muted', 'Startup values stay fixed until Core restarts. Running values follow reloads. Edits outside Core appear after it loads the file.'));
+}
+
 function makeForm(kind, showMode) {
   const config = kind === 'config';
   const id = config ? 'flodni' : 'gostorm';
@@ -585,6 +680,12 @@ function makeForm(kind, showMode) {
   heading.append(title, element('p', 'muted', config ? 'Some changes take effect on save. Restart Core separately for startup settings.'
     : 'Some changes restart the engine. Core reads warmup settings at startup.'));
   form.append(heading);
+  const effective = config && element('div', 'settings-comparison', '', 'flodni-effective');
+  const caution = config && element('p', 'settings-caution', '', 'flodni-caution');
+  if (config) {
+    effective.setAttribute('role', 'status');
+    form.append(effective);
+  }
   const controls = {};
   const items = fields.filter(field => field.form === kind);
   for (const name of new Set(items.map(item => item.section))) {
@@ -610,13 +711,14 @@ function makeForm(kind, showMode) {
   form.append(preview.section);
   const save = button(config ? 'Save Config' : 'Apply Settings');
   save.type = 'submit';
-  save.setAttribute('aria-describedby', id + '-summary');
+  save.setAttribute('aria-describedby', id + '-summary' + (config ? ' ' + caution.id : ''));
   save.disabled = true;
   const message = status(id + '-status');
   const actions = element('div', 'settings-actions');
+  if (config) actions.append(caution);
   actions.append(save, message);
   form.append(actions);
-  return { kind, form, controls, message, save, preview, busy: false, data: null };
+  return { kind, form, controls, message, save, preview, effective, caution, busy: false, data: null };
 }
 
 function syncConfig(panel) {
@@ -699,6 +801,7 @@ async function render(container, { signal, denySettings }) {
       mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     };
+    if (name === 'config' && !body) options.headers = { 'X-Flodni-Settings': 'compare' };
     if (body) Object.assign(options, {
       method: 'POST', referrerPolicy: 'same-origin',
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -722,6 +825,7 @@ async function render(container, { signal, denySettings }) {
     }
     syncEngine(engine);
     if (config.data) syncConfig(config);
+    else showEffective(config);
     updateMetric(container, config, engine);
     for (const panel of panels) panel.preview.update(panel, config.data);
   }
@@ -745,7 +849,10 @@ async function render(container, { signal, denySettings }) {
         control.populate(values[name], data.plex_token_source);
       }
       panel.data = data;
-      if (panel === config) syncConfig(config);
+      if (panel === config) {
+        syncConfig(config);
+        showEffective(config);
+      }
       report(panel.message, success);
     } catch {
       if (!signal.aborted) {
@@ -800,6 +907,7 @@ async function render(container, { signal, denySettings }) {
   signal.addEventListener('abort', () => {
     config.controls.plex_token.input.value = '';
     for (const panel of panels) panel.data = null;
+    showEffective(config);
   }, { once: true });
   for (const panel of panels) {
     panel.form.oninput = () => {

@@ -287,3 +287,51 @@ func TestAdminLimitBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminEffectiveSettings(t *testing.T) {
+	const base = `{"api_token":"","plex":{"token":""},"auth_tokens_file":""}`
+	const row = `{"saved":128,"running":256,"saved_source":"file","source":"env"}`
+	const valid = `{"fields":{"read_ahead_budget_mb":` + row + `},"gostorm_url_env":true,"plex_url_env":false}`
+	const header = "X-Flodni-Settings"
+	for _, tc := range []struct {
+		name, comparison string
+		optIn, pass      bool
+	}{
+		{"valid", valid, true, true}, {"legacy Core", "", true, false}, {"legacy Dashboard", "", false, false},
+		{"unknown field", strings.Replace(valid, "read_ahead_budget_mb", "api_token", 1), true, false},
+		{"private value", strings.Replace(valid, "128", `"private"`, 1), true, false},
+		{"bad source", strings.Replace(valid, "env", "private", 1), true, false},
+		{"wrong type", strings.Replace(valid, "128", "false", 1), true, false},
+		{"unexpected member", strings.Replace(valid, "128", `128,"url":"private"`, 1), true, false},
+		{"duplicate", strings.Replace(valid, "128", `128,"saved":20`, 1), true, false},
+		{"invalid bool", strings.Replace(valid, "true", `"private"`, 1), true, false},
+		{"huge", strings.Replace(valid, "128", "9007199254740992", 1), true, false},
+		{"empty", "null", true, false},
+		{"oversized", strings.Replace(valid, "128", strings.Repeat(" ", 8<<10)+"128", 1), true, false},
+		{"invalid override", strings.Replace(valid, "read_ahead_budget_mb", "metrics_port", 1), true, false},
+		{"invalid log", strings.Replace(valid, "read_ahead_budget_mb", "log_level", 1), true, false},
+		{"invalid toggle", strings.Replace(valid, "read_ahead_budget_mb", "hide_embedded_subtitles", 1), true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := base
+			if tc.comparison != "" {
+				body = base[:len(base)-1] + `,"effective_settings":` + tc.comparison + `}`
+			}
+			handler := adminFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if (r.Header.Get(header) == "compare") != tc.optIn {
+					t.Error("wrong comparison request")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, body)
+			})
+			r := adminRequest("GET", "/api/admin/config", "")
+			if tc.optIn {
+				r.Header.Set(header, "compare")
+			}
+			got := checkAdmin(t, handler, r, 200)
+			if strings.Contains(got, "effective_settings") != tc.pass || tc.pass && got != body {
+				t.Error("wrong comparison projection")
+			}
+		})
+	}
+}

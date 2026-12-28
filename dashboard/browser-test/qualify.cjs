@@ -2062,9 +2062,26 @@ async function settings(page, lab) {
   assert.equal(await field('disableDHT').isChecked(), false);
   assert.match(await page.locator('#readahead-metric').innerText(), /96 MB .*256 MB/);
 
+  const effective = page.locator('#flodni-effective');
+  const budget = page.locator('#setting-read_ahead_budget_mb-effective');
+  const quota = page.locator('#setting-disk_warmup_quota_gb-effective');
+  assert.equal(await budget.count(), 1);
+  assert.match(await effective.innerText(), /2 environment overrides/);
+  assert.match(await page.locator('#flodni-caution').innerText(), /environment.*file/);
+  assert.match(await budget.innerText(), /Saved 128 MB .*Running 256 MB/);
+  assert.match(await budget.innerText(), /Environment override/);
+  assert.match(await field('read_ahead_budget_mb').getAttribute('aria-describedby'), /-effective/);
+  assert.ok(!/fixture-marker|example\./.test(await effective.innerHTML()));
   const coreDraft = page.locator('#flodni-preview');
   const engineDraft = page.locator('#gostorm-preview');
   const beforeEdits = admin.calls.length;
+  const prepare = field('prepare_subtitle_plans_on_add');
+  const preparation = page.locator('#setting-prepare_subtitle_plans_on_add-effective');
+  assert.match(await preparation.innerText(), /Saved Off .*Startup On .*Switch Off/);
+  assert.doesNotMatch(await effective.innerText(), /pending restart/);
+  await prepare.check();
+  assert.match(await coreDraft.locator('li').innerText(), /On reload/);
+  await prepare.uncheck();
   assert.match(await coreDraft.innerText(), /No changes/);
   assert.match(await engineDraft.innerText(), /No changes/);
   await field('disk_warmup_quota_gb').fill('26');
@@ -2076,7 +2093,9 @@ async function settings(page, lab) {
   assert.equal(await coreDraft.locator('li').count(), 0);
   await field('plex_token').fill('fixture-marker');
   assert.equal(await coreDraft.locator('li').count(), 3);
-  assert.match(await coreDraft.locator('.settings-notes .settings-warning').innerText(),
+  assert.match(await coreDraft.innerText(), /environment.*file/);
+  assert.match(await quota.innerText(), /Saved 15 GB .*Startup 15 GB/);
+  assert.match(await coreDraft.locator('.settings-notes .settings-warning').filter({ hasText: 'changed destination' }).innerText(),
     /changed destination.*next active poll.*before.*restart/);
   assert.ok(!/fixture-marker|example\./.test(await plexWarning.innerHTML()));
   assert.ok(!/fixture-marker|example\./.test(await coreDraft.innerHTML()));
@@ -2099,7 +2118,7 @@ async function settings(page, lab) {
   await field('master_concurrency_limit').fill('31');
   assert.match(await coreDraft.innerText(), /health check.*fail.*before.*restart/i);
   assert.match(await coreDraft.innerText(), /aggressive cache.*priority/i);
-  assert.equal(await coreDraft.locator('.settings-notes .settings-warning').count(), 2);
+  assert.equal(await coreDraft.locator('.settings-notes .settings-warning').count(), 3);
   assert.ok(!/fixture-marker|example\.|127\./.test(await coreDraft.innerHTML()));
   for (const theme of ['Light', 'Dark']) {
     await page.setViewportSize({ width: 1440, height: 844 });
@@ -2108,7 +2127,7 @@ async function settings(page, lab) {
       await page.setViewportSize({ width, height: 844 });
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= width,
         'settings overflow at ' + width);
-      for (const draft of [coreDraft, engineDraft]) {
+      for (const draft of [coreDraft, engineDraft, effective, budget, quota]) {
         assert.ok(await draft.evaluate(node => node.scrollWidth <= node.clientWidth));
       }
     }
@@ -2156,6 +2175,8 @@ async function settings(page, lab) {
   });
   await page.waitForSelector('#flodni-form button[type=submit]:enabled');
   assert.match(await coreDraft.innerText(), /No changes/);
+  assert.match(await quota.innerText(), /Saved 37 GB .*Startup 15 GB/);
+  assert.match(await effective.innerText(), /1 pending restart/);
   await field('enableIPv6').check();
   await engine.click();
   await page.locator('#gostorm-status', { hasText: 'Apply cancelled.' }).waitFor();
@@ -2228,6 +2249,18 @@ async function settings(page, lab) {
   assert.equal(admin.calls.filter(call => call === 'restart').length, 1);
   assert.ok(lab.safe(await page.content()), 'private DOM marker');
   await page.waitForSelector('#btn-restart:enabled');
+  assert.match(await quota.innerText(), /Saved 37 GB .*Startup 37 GB/);
+  assert.doesNotMatch(await effective.innerText(), /pending restart/);
+  assert.match(await preparation.innerText(), /Startup Off .*Switch Off/);
+  await prepare.check();
+  assert.match(await coreDraft.locator('li').innerText(), /Restart Core/);
+  await prepare.uncheck();
+  admin.legacy = true;
+  await page.reload();
+  await page.waitForSelector('#flodni-form button[type=submit]:enabled');
+  assert.match(await effective.innerText(), /Running values unavailable/);
+  assert.equal(await budget.textContent(), '');
+  assert.equal(await quota.textContent(), '');
   admin.identity = 'denied';
   await field('disk_warmup_quota_gb').fill('50');
   await config.click();
@@ -2235,6 +2268,7 @@ async function settings(page, lab) {
   assert.equal(admin.config.disk_warmup_quota_gb, 37);
   assert.equal(await link.count(), 0);
   assert.equal(await page.locator('main form').count(), 0);
+  assert.equal(await effective.count(), 0);
   assert.ok(lab.safe(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))));
   assert.deepEqual(lab.traffic.filter(r => r.status >= 400).map(r => r.status), [400, 409, 409, 502, 403]);
   assert.deepEqual(lab.sources, []);
