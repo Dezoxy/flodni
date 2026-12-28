@@ -436,6 +436,22 @@ function source(name, token, lab) {
     const failed = name === 'core' && lab.failCore;
     res.writeHead(failed ? 503 : 200, { 'Content-Type': 'application/json', 'Set-Cookie': marker });
     let data = responses[route];
+    if (lab.libraryChanges === 'changed' && route === 'movies') {
+      data = movies.map(record => ({ ...record }));
+      data[0].linked = data[4].linked = false;
+      data[0].windows = 'partial';
+      data.push({ ...movies[1], linked: false });
+      data[2].linked = false;
+      data[2].size++;
+      data[3].linked = null;
+    }
+    if (lab.libraryChanges === 'changed' && route === 'tv') {
+      data = [{ ...tv[0], linked: false, windows: 'complete' }, { ...tv[1], linked: null, windows: 'complete' }];
+    }
+    if (lab.libraryChanges === 'partial' && route === 'movies') {
+      const hidden = { path: '', hash: '', size: 1, linked: null };
+      data = movies.concat(Array(50001 - movies.length).fill(hidden));
+    }
     if (route === 'bridge' && lab.journal) data = journalSnapshot();
     if (route === 'bridge' && lab.invalidBridgeVersion) data = { ...journalSnapshot(), version: 'unsupported' };
     if (route === 'bridge' && lab.emptyProbes) {

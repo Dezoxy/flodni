@@ -23,6 +23,35 @@ use the loaded snapshot. **Partial list** means the server omitted entries,
 so a missing match may still exist in Core. The view accepts up to 50,000
 entries.
 
+## Comparing scans
+
+Choose **Refresh view** or switch back to a section to compare it with
+its last successful scan. Movies and TV keep separate records in this
+tab's memory. Leaving Movies and TV or reloading the page clears both.
+A failed or cancelled request leaves the previous scan in place.
+
+**Changes only** shows entries where the recorded link state changed
+or the indexed warm windows went from complete to partial or back.
+Arrows run from the earlier value to the current one. The labels also
+appear in Grid, Seasons and Details. Combine this filter with search
+or other filters. **Reset** clears all filters without another request.
+
+The summary counts each changed entry once, even when both fields
+changed. It shows how many current entries had comparable links and
+how many had comparable cache records, before filtering or paging.
+Unknown values and window size conflicts do not count as transitions.
+A known link can still be compared without usable cache evidence.
+
+A match needs a unique, exact display label in both lists and the same
+positive file size in bytes. TV also needs matching season and episode
+numbers and the corresponding episode code. Hidden, ambiguous and
+fallback labels are skipped. These checks cannot prove file identity.
+Two releases can have the same screened label and size.
+
+A **Partial list** can omit a duplicate. If either scan was partial,
+comparison waits for two consecutive complete lists. An unmatched entry
+does not establish an addition or removal.
+
 ## Browsing by season
 
 Select **TV** and then **Seasons**. The layout groups exact display labels,

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { view, readLibrary, project, filterItems, pageOf, episodeTag, libraryLayout, seasonRows } from '../web/movies-tv.mjs';
+import { view, readLibrary, project, filterItems, pageOf, episodeTag, libraryLayout, seasonRows, libraryScans } from '../web/movies-tv.mjs';
 
 const movie = { title: 'River’s Edge (2024)', size_bytes: 9876543210, season: 0, episode: 0,
   linked: true, warm_policy: 'normal' };
@@ -217,4 +217,99 @@ test('file evidence stays allowlisted, age-qualified and independent of link and
   assert.deepEqual(filterItems(items, '', '', '', 'size_mismatch'), [items[2]]);
   assert.deepEqual(filterItems(items, '', '', '', 'unknown'), items.slice(4));
   assert.deepEqual(filterItems(items, '', '', '', 'complete'), [items[0]]);
+});
+
+const scan = (rows, truncated = false) => project({ items: rows, truncated });
+const warm = { ...movie, windows: 'complete' };
+const cool = { ...warm, windows: 'partial', linked: false };
+const series = { ...warm, title: 'Winter Atlas S03E05', season: 3, episode: 5 };
+
+test('only consecutive successful observations of the selected type contribute changes', () => {
+  const scans = libraryScans();
+  const first = scan([warm]);
+  assert.equal(scans.record('movies', first).comparison.state, 'first');
+  assert.equal(scans.record('tv', scan([series])).comparison.state, 'first');
+  assert.deepEqual(scans.record('movies', { error: 'unavailable' }), { error: 'unavailable' });
+  const result = scans.record('movies', scan([cool]));
+  assert.deepEqual(result.comparison, { state: 'compared', links: 1, coverage: 1, changed: 1 });
+  assert.deepEqual(result.items[0].changes, ['Linked → Unlinked', 'Windows complete → partial']);
+  const reversed = scans.record('movies', first);
+  assert.deepEqual(reversed.items[0].changes, ['Unlinked → Linked', 'Windows partial → complete']);
+  assert.equal(first.items[0].changes, undefined);
+  const same = scans.record('movies', scan([{ ...warm, warm_policy: 'cold', readability: 'failed' }]));
+  assert.equal(same.comparison.changed, 0);
+  assert.equal(same.items[0].changes, undefined);
+  const tv = scans.record('tv', scan([{ ...series, linked: false }]));
+  assert.deepEqual(seasonRows(tv.items)[0].changes, ['Linked → Unlinked']);
+  scans.clear();
+  assert.equal(scans.record('tv', scan([series])).comparison.state, 'first');
+  assert.equal(scans.record('movies', first).comparison.state, 'first');
+});
+
+test('both scans must have a unique screened title and matching positive size and episode evidence', () => {
+  for (const [type, row] of [
+    ['movies', { ...warm, title: 'untitled 2024' }], ['movies', { ...warm, title: 'Hidden title' }],
+    ['movies', { ...warm, title: 'private/path' }], ['movies', { ...warm, season: 2 }],
+    ['movies', { ...warm, size_bytes: 0 }], ['tv', { ...series, title: 'Untitled (2024) S03E05' }],
+    ['tv', { ...series, episode: 0 }], ['tv', { ...series, season: 2 }], ['tv', episode],
+    ['tv', { ...series, title: 'Winter S02E03 Atlas S03E05' }],
+  ]) {
+    const scans = libraryScans();
+    scans.record(type, scan([row]));
+    const next = scans.record(type, scan([{ ...row, linked: false, windows: 'partial' }]));
+    assert.deepEqual(next.comparison, { state: 'compared', links: 0, coverage: 0, changed: 0 });
+  }
+  for (const [before, after] of [
+    [[warm], [{ ...cool, size_bytes: warm.size_bytes + 1 }]],
+    [[warm], [{ ...cool, title: cool.title.toLowerCase() }]],
+    [[warm, warm], [cool]], [[warm], [cool, { ...warm, size_bytes: 1 }]],
+    [[warm, { ...warm, size_bytes: 0 }], [cool]],
+  ]) {
+    const scans = libraryScans();
+    scans.record('movies', scan(before));
+    assert.equal(scans.record('movies', scan(after)).comparison.links, 0);
+  }
+  const scans = libraryScans();
+  scans.record('tv', scan([series, { ...series, title: 'Winter Atlas S003E005' }]));
+  assert.equal(scans.record('tv', scan([{ ...series, linked: false }])).comparison.links, 0);
+});
+
+test('unknown link or cache evidence is never a transition and does not suppress the other field', () => {
+  for (const window of [undefined, 'unknown', 'size_mismatch']) {
+    const scans = libraryScans();
+    scans.record('movies', scan([{ ...warm, windows: window }]));
+    const a = scans.record('movies', scan([cool]));
+    assert.deepEqual(a.comparison, { state: 'compared', links: 1, coverage: 0, changed: 1 });
+    assert.deepEqual(a.items[0].changes, ['Linked → Unlinked']);
+    const b = scans.record('movies', scan([{ ...warm, linked: null }]));
+    assert.deepEqual(b.comparison, { state: 'compared', links: 0, coverage: 1, changed: 1 });
+    assert.deepEqual(b.items[0].changes, ['Windows partial → complete']);
+    const c = scans.record('movies', scan([{ ...cool, windows: window }]));
+    assert.deepEqual(c.comparison, { state: 'compared', links: 0, coverage: 0, changed: 0 });
+  }
+});
+
+test('truncated or empty scans never imply a removal or allow comparison across a gap', () => {
+  const scans = libraryScans();
+  scans.record('movies', scan([warm]));
+  const partial = scans.record('movies', scan([cool], true));
+  assert.equal(partial.comparison.state, 'partial');
+  assert.equal(partial.items[0].changes, undefined);
+  const prior = scans.record('movies', scan([warm]));
+  assert.equal(prior.comparison.state, 'previous-partial');
+  assert.equal(prior.items[0].changes, undefined);
+  assert.equal(scans.record('movies', scan([cool])).comparison.changed, 1);
+  assert.equal(scans.record('movies', scan([])).comparison.changed, 0);
+  assert.equal(scans.record('movies', scan([warm])).comparison.links, 0);
+});
+
+test('comparisons cover the full loaded list before paging, filtering or ordering', () => {
+  const scans = libraryScans();
+  const other = { ...warm, title: 'One More' };
+  const rows = [warm, ...Array(49997).fill({ ...warm, title: 'Duplicate' }), other, { ...warm, linked: null }];
+  scans.record('movies', scan(rows));
+  const result = scans.record('movies', scan([{ ...other, linked: false }, cool]));
+  assert.deepEqual(result.comparison, { state: 'compared', links: 1, coverage: 1, changed: 1 });
+  assert.deepEqual(filterItems(result.items, '', '', '', '', true), [result.items[0]]);
+  assert.deepEqual(filterItems(result.items, 'river', '', '', '', true), []);
 });

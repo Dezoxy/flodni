@@ -837,6 +837,85 @@ async function library(page, lab) {
   await loaded(page, 'movies-tv');
   assert.equal(await titles.count(), 24);
   lab.expect(['movies']);
+  await libraryChanges(page, lab);
+}
+
+async function libraryChanges(page, lab) {
+  const summary = page.locator('.mv-scan');
+  const changed = page.getByRole('button', { name: 'Changes only', exact: true });
+  const titles = page.locator('.mv-card h3');
+  const storage = () => page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
+  const before = await storage();
+  assert.equal(await summary.count(), 1);
+  assert.match(await summary.innerText(), /No changes detected/);
+  lab.libraryChanges = 'changed';
+  await click(page, 'Refresh view');
+  await loaded(page, 'movies-tv');
+  lab.expect(['movies']);
+  assert.match(await summary.innerText(), /2 entries changed/);
+  assert.match(await summary.innerText(), /21 of 26 links/);
+  assert.match(await summary.innerText(), /1 of 26 cache/);
+  assert.ok(lab.safe(await page.content()));
+  await changed.press('Space');
+  assert.equal(await changed.getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(await titles.allTextContents(), ['Paper Moons 2025', 'Island 4']);
+  await click(page, 'Grid');
+  assert.equal(await page.locator('.mv-grid .mv-changes').count(), 2);
+  assert.match(await page.locator('.mv-changes').first().innerText(), /Linked → Unlinked/);
+  await page.getByLabel('File evidence', { exact: true }).selectOption('partial');
+  assert.deepEqual(await titles.allTextContents(), ['Paper Moons 2025']);
+  await click(page, 'File details for Paper Moons 2025');
+  assert.match(await page.getByRole('dialog').innerText(), /Windows complete → partial/);
+  await page.keyboard.press('Escape');
+  await click(page, 'Reset');
+  assert.equal(await changed.getAttribute('aria-pressed'), 'false');
+  assert.equal(await titles.count(), 24);
+  lab.expect([]);
+  await click(page, 'TV');
+  await page.locator('.mv-tag').first().waitFor();
+  lab.expect(['tv']);
+  assert.match(await summary.innerText(), /1 entry changed/);
+  await click(page, 'Seasons');
+  const buttons = page.locator('.mv-episode');
+  assert.match(await buttons.first().getAttribute('aria-label'), /Windows partial → complete/);
+  assert.equal(await buttons.last().locator('.mv-changes').count(), 0);
+  await page.getByText('Dark', { exact: true }).click();
+  await page.setViewportSize({ width: 320, height: 680 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert.ok(await buttons.evaluateAll(nodes => nodes.every(node =>
+    node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight)));
+  await changed.press('Enter');
+  assert.equal(await buttons.count(), 1);
+  await buttons.first().press('Enter');
+  assert.match(await page.getByRole('dialog').innerText(), /Linked → Unlinked/);
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1440, height: 940 });
+  await page.getByText('Light', { exact: true }).click();
+  assert.equal(await storage(), before);
+  lab.expect([]);
+  lab.libraryChanges = 'partial';
+  await click(page, 'Movies');
+  await loaded(page, 'movies-tv');
+  lab.expect(['movies']);
+  assert.match(await summary.innerText(), /Partial list/);
+  assert.equal(await changed.count(), 0);
+  lab.libraryChanges = null;
+  await click(page, 'Refresh view');
+  await loaded(page, 'movies-tv');
+  lab.expect(['movies']);
+  assert.match(await summary.innerText(), /Previous list was partial/);
+  assert.equal(await page.locator('.mv-changes').count(), 0);
+  await page.locator('#views a[href="#service-health"]').click();
+  await loaded(page, 'service-health');
+  lab.expect(routes['service-health'].api);
+  await page.locator('#views a[href="#movies-tv"]').click();
+  await loaded(page, 'movies-tv');
+  lab.expect(['movies']);
+  assert.match(await summary.innerText(), /Refresh to compare/);
+  await click(page, 'TV');
+  await page.locator('.mv-tag').first().waitFor();
+  lab.expect(['tv']);
+  assert.match(await summary.innerText(), /Refresh to compare/);
 }
 
 async function journal(page, lab) {
