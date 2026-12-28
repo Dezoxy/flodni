@@ -3,7 +3,7 @@
 import json
 import time
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 from urllib.request import Request
 
@@ -33,7 +33,7 @@ class TorrentCategoryChecks(LocalBridgeTest):
             self.assertEqual(response.status, 200)
             return response.read()
 
-    def add(self, category, *torrents):
+    def add(self, category, *torrents, expected=b"Ok."):
         body = (
             b'--fixture\r\nContent-Disposition: form-data; name="category"\r\n\r\n'
             + category.encode()
@@ -48,7 +48,7 @@ class TorrentCategoryChecks(LocalBridgeTest):
             )
         body += b"--fixture--\r\n"
         content_type = "multipart/form-data; boundary=fixture"
-        self.assertEqual(self.call("add", body, content_type), b"Ok.")
+        self.assertEqual(self.call("add", body, content_type), expected)
 
     def wait_for_filing(self):
         store = self.bridge.Bridge.store
@@ -89,13 +89,33 @@ class TorrentCategoryChecks(LocalBridgeTest):
                 self.assertTrue((folder / "input.mkv").is_symlink())
         return saved
 
+    def check_warnings(self, *pairs):
+        messages = [
+            call.args[0]
+            for call in self.bridge.log.call_args_list
+            if call.args[0].startswith("Torrent category warning")
+        ]
+        self.assertEqual(
+            messages,
+            [
+                f"Torrent category warning. {source} requested a torrent owned by {owner}. "
+                "No new job was queued for this duplicate. "
+                "Check the unfiltered torrent list and client categories."
+                for source, owner in pairs
+            ],
+        )
+        self.bridge.log.reset_mock()
+
     def check_order(self, first, second):
         torrent, key = synthetic_torrent(b"7:privatei1e")
         self.add(first, torrent)
         original = self.assert_routing({key: first})
-        for category in (first, second):
-            self.add(category, torrent)
-            self.assertEqual(self.assert_routing({key: first}), original)
+        self.add(first, torrent)
+        self.assertEqual(self.assert_routing({key: first}), original)
+        self.check_warnings()
+        self.add(second, torrent)
+        self.assertEqual(self.assert_routing({key: first}), original)
+        self.check_warnings((second, first))
         move = urlencode({"hashes": key, "category": second}).encode()
         self.assertEqual(self.call("setCategory", move), b"")
         self.assertEqual(self.assert_routing({key: first}), original)
@@ -104,12 +124,17 @@ class TorrentCategoryChecks(LocalBridgeTest):
         distinct = torrent.replace(bytes(20), b"x" * 20)
         other = self.bridge.torrent_identity(distinct)[0]
         self.assertNotEqual(other, key)
-        self.add(second, torrent, distinct)
+        self.add(second, torrent, distinct, torrent)
         expected = {key: first, other: second}
         both = self.assert_routing(expected)
         self.assertEqual(both[key], original[key])
+        self.check_warnings((second, first))
         self.bridge.Bridge.store = self.bridge.Store(self.journal)
         self.assertEqual(self.assert_routing(expected), both)
+        self.check_warnings()
+        self.add(first, distinct)
+        self.assertEqual(self.assert_routing(expected), both)
+        self.check_warnings((first, second))
 
     def test_sonarr_first(self):
         self.check_order("sonarr-cloud", "radarr-cloud")
@@ -130,3 +155,19 @@ class TorrentCategoryChecks(LocalBridgeTest):
         core.reset_mock()
         self.add("sonarr-cloud", torrent)
         self.assert_routing({key: "sonarr-cloud"})
+        self.check_warnings()
+
+    def test_only_accepted_adds_warn_for_a_queued_hash(self):
+        torrent, key = synthetic_torrent(b"7:privatei1e")
+        self.pending_job(self.bridge.Bridge.store, key, "Synthetic", "sonarr-cloud")
+        original = self.journal.read_bytes()
+        self.add("unlisted", torrent, expected=b"Fails.")
+        self.add("radarr-cloud", torrent, b"invalid", expected=b"Fails.")
+        distinct = torrent.replace(bytes(20), b"x" * 20)
+        with patch.object(self.bridge, "FILING_CAPACITY", 0):
+            self.add("radarr-cloud", torrent, distinct, expected=b"Fails.")
+        self.check_warnings()
+        self.add("radarr-cloud", torrent, torrent)
+        self.check_warnings(("radarr-cloud", "sonarr-cloud"))
+        self.assertEqual(self.journal.read_bytes(), original)
+        self.bridge.request.assert_not_called()
