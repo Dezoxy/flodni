@@ -34,6 +34,9 @@ type InspectResponse struct {
 // Inspect reports a torrent's files. Metadata that never arrives is an error, not
 // an empty list: "not ready" and "no files" are different answers.
 func (m *Manager) Inspect(ctx context.Context, req InspectRequest) (*InspectResponse, error) {
+	if m.cfg.Replacements.Paused() {
+		return nil, replacementPaused()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, errf(http.StatusRequestTimeout, "request cancelled: %v", err)
 	}

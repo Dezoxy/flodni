@@ -33,7 +33,7 @@ func TestMigration17PersistsOnlyCanonicalColdOverrides(t *testing.T) {
 		}
 	})
 	var version int
-	if err := db.SQL().QueryRow("SELECT MAX(version) FROM schema_version").Scan(&version); err != nil || version != 17 {
+	if err := db.SQL().QueryRow("SELECT version FROM schema_version WHERE version = 17").Scan(&version); err != nil || version != 17 {
 		t.Fatalf("schema migration = %d, want 17, err = %v", version, err)
 	}
 	valid := "0123456789abcdef0123456789abcdef01234567"

@@ -38,6 +38,9 @@ const maxTorrentUploadBody = 32 << 20
 //	@Header			200	{string}	X-Flodni-Save	"committed only for a successful wait_for_save=true"
 //	@Router			/torrent/upload [post]
 func torrentUpload(c *gin.Context) {
+	if refuseLibraryChange(c) {
+		return
+	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxTorrentUploadBody)
 	form, err := c.MultipartForm()
 	if err != nil {

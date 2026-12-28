@@ -47,8 +47,8 @@ func GetRegistryPath() string {
 }
 
 // StartRegistryWatchdog runs the self-healing check at startup and then every 24 hours.
-func StartRegistryWatchdog(stopChan chan struct{}) {
-	SyncRegistryWithDisk()
+func StartRegistryWatchdog(stopChan chan struct{}, withMaintenance func(func())) {
+	withMaintenance(SyncRegistryWithDisk)
 
 	ticker := time.NewTicker(24 * time.Hour)
 	defer ticker.Stop()
@@ -58,7 +58,7 @@ func StartRegistryWatchdog(stopChan chan struct{}) {
 	for {
 		select {
 		case <-ticker.C:
-			SyncRegistryWithDisk()
+			withMaintenance(SyncRegistryWithDisk)
 		case <-stopChan:
 			logger.Info("[Registry] Watchdog stopping")
 			return

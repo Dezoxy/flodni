@@ -254,6 +254,10 @@ func newNZBHandler(runtime *usenetRuntime) http.HandlerFunc {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if replacementRecovery.Paused() {
+			http.Error(w, "TV replacement needs review. Library changes paused until restart.", http.StatusServiceUnavailable)
+			return
+		}
 		if runtime == nil || runtime.library == nil {
 			runtime.writeUnavailable(w)
 			return
