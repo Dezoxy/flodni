@@ -31,6 +31,8 @@ const parseFailedFmt = "[Config] WARNING: Failed to parse %s: %v"
 
 // Config holds all configurable parameters for the FUSE proxy
 type Config struct {
+	comparison *SettingsComparison
+
 	// --- Internal / Derived Fields ---
 	ConfigPath string `json:"-"`
 	RootPath   string `json:"-"` // V138: Root path for state/config (default: /home/pi)
@@ -531,6 +533,7 @@ func LoadConfig() (Config, error) {
 
 	// 3. Try to load JSON
 	var loadErr error
+	provided := make(map[string]bool)
 	data, readErr := os.ReadFile(cfg.ConfigPath)
 	missing := errors.Is(readErr, fs.ErrNotExist)
 	if missing {
@@ -557,7 +560,7 @@ func LoadConfig() (Config, error) {
 			ParseFailed.Store(true)
 			flog.Printf(flog.Std, parseFailedFmt, cfg.ConfigPath, err)
 			loadErr = fmt.Errorf("config file %s does not parse: %w", cfg.ConfigPath, err)
-		} else if unknown, err := checkTopLevelKeys(cleanData); err != nil {
+		} else if unknown, err := checkTopLevelKeys(cleanData, provided); err != nil {
 			// An auth key that is mistyped, repeated or null would leave auth off or
 			// pointed at the wrong place without a word: the start is refused.
 			loadErr = fmt.Errorf("config file %s: %w", cfg.ConfigPath, err)
@@ -590,7 +593,8 @@ func LoadConfig() (Config, error) {
 	}
 
 	// 4. Override from environment (Highest Priority)
-	cfg.applyEnvOverrides()
+	file := cfg
+	overrides := cfg.applyEnvOverrides()
 
 	// 5. Finalize and map derived fields
 	cfg.finalize()
@@ -603,6 +607,9 @@ func LoadConfig() (Config, error) {
 	}
 	if loadErr == nil {
 		loadErr = cfg.validateCacheVerification()
+	}
+	if loadErr == nil {
+		cfg.compareSettings(&file, provided, overrides)
 	}
 	return cfg, loadErr
 }
@@ -747,7 +754,7 @@ func checkExactKeys(raw json.RawMessage, allowed map[string]bool) error {
 // block with a repeated or re-cased key. Any other key no setting names is returned
 // for one warning. The data has already decoded, so the syntax is valid; it is read
 // without regard to case or folding, which is the point.
-func checkTopLevelKeys(data []byte) ([]string, error) {
+func checkTopLevelKeys(data []byte, provided map[string]bool) ([]string, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return nil, nil
@@ -765,6 +772,9 @@ func checkTopLevelKeys(data []byte) ([]string, error) {
 			return nil, nil
 		}
 		isNull := string(bytes.TrimSpace(raw)) == "null"
+		if !isNull {
+			noteSetting(provided, key, raw)
+		}
 		switch {
 		case authKeys[key] || key == "api_token":
 			if seen[key] {
@@ -846,22 +856,27 @@ func CheckLoadable(data []byte) error {
 	return c.validateCacheVerification()
 }
 
-func (c *Config) applyEnvOverrides() {
+func (c *Config) applyEnvOverrides() map[string]bool {
+	overrides := make(map[string]bool)
 	if v := os.Getenv("MKV_PROXY_CONCURRENCY"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			c.MasterConcurrencyLimit = n
+			overrides["master_concurrency_limit"] = true
 		}
 	}
 	if v := os.Getenv("MKV_PROXY_READ_AHEAD_BUDGET"); v != "" {
 		if size, err := parseBytes(v); err == nil {
 			c.ReadAheadBudgetMB = size / (1024 * 1024)
+			overrides["read_ahead_budget_mb"] = true
 		}
 	}
 	if v := os.Getenv("MKV_PROXY_GOSTORM_URL"); v != "" {
 		c.GoStormBaseURL = v
+		overrides["gostorm_url"] = true
 	}
 	if v := firstEnv("FLODNI_PLEX_URL", "TIRAMISU_PLEX_URL", "GOSTREAM_PLEX_URL", "PLEX_URL"); v != "" {
 		c.Plex.URL = v
+		overrides["plex.url"] = true
 	}
 	if v := firstEnv("FLODNI_PLEX_TOKEN", "TIRAMISU_PLEX_TOKEN", "GOSTREAM_PLEX_TOKEN", "PLEX_TOKEN"); v != "" {
 		c.Plex.Token = v
@@ -879,6 +894,7 @@ func (c *Config) applyEnvOverrides() {
 	}
 	if v := os.Getenv("MKV_PROXY_LOG_LEVEL"); v != "" {
 		c.LogLevel = v
+		overrides["log_level"] = true
 	}
 	if v := os.Getenv("MKV_PROXY_LOG_FORMAT"); v != "" {
 		c.LogFormat = v
@@ -893,6 +909,7 @@ func (c *Config) applyEnvOverrides() {
 			c.GID = uint32(n)
 		}
 	}
+	return overrides
 }
 
 // EffectiveAllowedHosts is the list the control server enforces: AllowedHosts, or

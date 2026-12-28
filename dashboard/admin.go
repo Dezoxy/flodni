@@ -104,6 +104,9 @@ func (a *adminGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, a.target, body)
 	if err == nil {
 		req.Header.Set(a.header, assertions[0])
+		if compareSettings(r) {
+			req.Header.Set("X-Flodni-Settings", "compare")
+		}
 		if r.Method == http.MethodPost {
 			// Core independently enforces ambient-credential checks against
 			// its own authority after Dashboard checked the public origin.
@@ -190,6 +193,59 @@ func validAdminSettings(path string, result fields, engineGet bool) bool {
 	return true
 }
 
+func compareSettings(r *http.Request) bool {
+	mode := r.Header.Values("X-Flodni-Settings")
+	return r.Method == "GET" && r.URL.Path == "/api/admin/config" && len(mode) == 1 && mode[0] == "compare"
+}
+
+// The comparison can never carry a URL, a credential or arbitrary text,
+// even from a newer Core. Validate exact keys and scalar types throughout.
+func validComparison(raw json.RawMessage) bool {
+	if len(raw) > 8<<10 {
+		return false
+	}
+	value := object(raw)
+	_, goStorm := read[bool](value["gostorm_url_env"])
+	_, plex := read[bool](value["plex_url_env"])
+	rows := object(value["fields"])
+	if len(value) != 3 || !goStorm || !plex || len(rows) == 0 {
+		return false
+	}
+	for key, raw := range rows {
+		row := object(raw)
+		saved, _ := read[string](row["saved_source"])
+		source, _ := read[string](row["source"])
+		if len(row) != 4 || (saved != "file" && saved != "default") ||
+			(source != "file" && source != "default" && source != "env") {
+			return false
+		}
+		if source == "env" && key != "master_concurrency_limit" && key != "read_ahead_budget_mb" && key != "log_level" {
+			return false
+		}
+		for _, field := range []string{"saved", "running"} {
+			switch key {
+			case "master_concurrency_limit", "read_ahead_budget_mb", "streaming_threshold_kb", "metrics_port",
+				"disk_warmup_quota_gb", "plex.library_id", "plex.tv_library_id":
+				if n, ok := read[int64](row[field]); !ok || n < -(1<<53-1) || n > 1<<53-1 {
+					return false
+				}
+			case "hide_embedded_subtitles", "persist_subtitle_plans", "prepare_subtitle_plans_on_add", "warm_catchup_evict_never_played":
+				if _, ok := read[bool](row[field]); !ok {
+					return false
+				}
+			case "log_level":
+				level, _ := read[string](row[field])
+				if level != "INFO" && level != "DEBUG" && (field == "running" || level != "WARN" && level != "ERROR" && level != "Other") {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Never relay a challenge, redirect, diagnostic or response header from Core.
 func adminReply(w http.ResponseWriter, r *http.Request, res *http.Response, assertion string, engineGet bool) bool {
 	switch res.StatusCode {
@@ -224,6 +280,23 @@ func adminReply(w http.ResponseWriter, r *http.Request, res *http.Response, asse
 	result := adminJSON(data)
 	if result == nil || !validAdminSettings(r.URL.Path, result, engineGet) {
 		return false
+	}
+	if r.URL.Path == "/api/admin/config" {
+		// A malformed optional extension must not disable the original form.
+		strip := false
+		for key := range result {
+			if strings.EqualFold(key, "effective_settings") && (key != "effective_settings" || !compareSettings(r) || !validComparison(result[key])) {
+				delete(result, key)
+				strip = true
+			}
+		}
+		if strip {
+			delete(result, "effective_settings")
+			data, err = json.Marshal(result)
+			if err != nil || len(data) > maxAdminBody || bytes.Contains(data, []byte(assertion)) {
+				return false
+			}
+		}
 	}
 	if r.URL.Path == "/api/admin/restart" {
 		if ok, _ := read[bool](result["ok"]); !ok {

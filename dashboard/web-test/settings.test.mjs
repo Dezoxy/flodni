@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { adminAccess, findViews, resolveView } from '../web/app.mjs';
 import {
   matches, baseline, submission, originChanged, rangeBounds, readahead, applyEngine, engineSaveMessage,
-  restartCore, saveStatus, previewChanges,
+  restartCore, saveStatus, previewChanges, effectiveSettings,
 } from '../web/settings.mjs';
 
 const config = {
@@ -342,4 +342,78 @@ test('GoStorm path escapes require two hexadecimal digits and preserve encoded b
     const address = 'http://localhost' + path;
     assert.equal(submission('config', config, { ...baseline('config', config), gostorm_url: address }).gostorm_url, address);
   }
+});
+
+test('effective settings compare the last load, separate startup from reload and never echo metadata', () => {
+  const data = { ...config, effective_settings: {
+    fields: {
+      read_ahead_budget_mb: { saved: 128, saved_source: 'file', running: 256, source: 'env' },
+      master_concurrency_limit: { saved: 20, saved_source: 'file', running: 25, source: 'default' },
+      disk_warmup_quota_gb: { saved: 15, saved_source: 'file', running: 10, source: 'file' },
+      hide_embedded_subtitles: { saved: true, saved_source: 'file', running: false, source: 'default' },
+      warm_catchup_evict_never_played: { saved: true, saved_source: 'file', running: true, source: 'file' },
+      'plex.library_id': { saved: 0, saved_source: 'default', running: 0, source: 'default' },
+      log_level: { saved: 'ERROR', saved_source: 'file', running: 'INFO', source: 'file' },
+    }, gostorm_url_env: true, plex_url_env: false,
+  } };
+  const summary = effectiveSettings(data);
+  assert.equal(summary.pending, 3);
+  assert.equal(summary.overrides, 2);
+  assert.match(summary.fields.read_ahead_budget_mb.text, /Saved 128 MB .*Running 256 MB/);
+  assert.match(summary.fields.master_concurrency_limit.text, /Slots 25 .*Priority 20/);
+  assert.match(summary.fields.disk_warmup_quota_gb.text, /Saved 15 GB .*Startup 10 GB/);
+  assert.match(summary.fields.hide_embedded_subtitles.text, /Saved On .*Startup Off/);
+  assert.match(summary.fields.hide_embedded_subtitles.note, /Pending restart .*Startup from default/);
+  assert.match(summary.fields.plex_library_id.text, /Default 0 .*Startup 0/);
+  assert.match(summary.fields.log_level.text, /Saved ERROR .*Running INFO/);
+  assert.match(summary.fields.gostorm_url.note, /Environment/);
+  assert.doesNotMatch(JSON.stringify(summary), /example|private|token/);
+  const values = baseline('config', data);
+  values.disk_warmup_quota_gb = '25';
+  const submitted = submission('config', data, values);
+  assert.ok(!('effective_settings' in submitted));
+  const preview = previewChanges('config', data, submitted);
+  assert.match(preview.notes[0], /environment.*file/);
+  assert.ok(preview.warningCount > 0);
+});
+
+test('older servers and malformed comparison metadata do not invent running settings', () => {
+  assert.equal(effectiveSettings(config), null);
+  const invalid = {
+    fields: { metrics_port: { saved: 9080, saved_source: 'file', running: 9081, source: 'env' } },
+    gostorm_url_env: false, plex_url_env: false,
+  };
+  assert.equal(effectiveSettings({ ...config, effective_settings: invalid }), null);
+  const row = { saved: 128, saved_source: 'file', running: 256, source: 'env' };
+  for (const change of [{ source: 'private' }, { running: 'private' }, { saved: false }, { running: 2 ** 54 },
+    { saved_source: 'env' }, { source: null }]) {
+    const data = { ...config, effective_settings: {
+      fields: { read_ahead_budget_mb: { ...row, ...change } }, gostorm_url_env: false, plex_url_env: false,
+    } };
+    assert.equal(effectiveSettings(data), null);
+    assert.ok(!('effective_settings' in submission('config', data, baseline('config', data))));
+  }
+});
+
+test('subtitle preparation can be disabled and restored on reload only with startup support', () => {
+  const key = 'prepare_subtitle_plans_on_add';
+  const loaded = (startup, current) => ({ ...config, [key]: current, effective_settings: {
+    fields: { [key]: { saved: current, saved_source: 'file', running: startup, source: 'file' } },
+    gostorm_url_env: false, plex_url_env: false,
+  } });
+  const toggle = data => preview('config', data, { [key]: !data[key] });
+  const disabled = effectiveSettings(loaded(true, false));
+  assert.equal(disabled.pending, 0);
+  assert.match(disabled.fields[key].text, /Saved Off .*Startup On .*Switch Off/);
+  assert.doesNotMatch(disabled.fields[key].note, /Pending restart|Adjusted/);
+  assert.equal(toggle(loaded(true, true)).rows[0].impact, 'On reload');
+  const restore = toggle(loaded(true, false));
+  assert.equal(restore.rows[0].impact, 'On reload');
+  assert.match(restore.notes.join(' '), /warm on add.*persistent subtitle/i);
+  assert.match(effectiveSettings(loaded(true, true)).fields[key].text, /Startup On .*Switch On/);
+  assert.equal(toggle(loaded(false, false)).rows[0].impact, 'Restart Core');
+  const enabled = effectiveSettings(loaded(false, true));
+  assert.equal(enabled.pending, 1);
+  assert.match(enabled.fields[key].text, /Saved On .*Startup Off .*Switch Off/);
+  assert.equal(toggle(config).rows[0].impact, 'May need restart');
 });

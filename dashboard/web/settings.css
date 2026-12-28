@@ -171,3 +171,32 @@
 .settings-delta { font: .85rem/1.5 var(--mono); }
 .settings-delta strong { color: var(--ink); }
 .settings-notes { display: grid; gap: 8px; font-size: .9rem; }
+.settings-comparison:not(:empty) {
+  border-bottom: 1px solid var(--line);
+  padding: 12px var(--gutter);
+  display: flex;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  background: linear-gradient(110deg, var(--tint), var(--surface));
+  font-size: .88rem;
+}
+.settings-comparison span, .settings-effective strong {
+  color: var(--accent);
+  font-weight: 600;
+}
+.settings-comparison p, .settings-caution { flex-basis: 100%; }
+.settings-effective {
+  font: .8rem/1.5 var(--mono);
+  color: var(--muted);
+}
+.settings-effective strong {
+  display: block;
+  font: 600 .84rem/1.5 var(--display);
+}
+.settings-caution {
+  font-size: .88rem;
+  color: var(--accent);
+  border-left: 2px solid currentColor;
+  padding-left: 10px;
+}

@@ -173,6 +173,29 @@ func TestDashboardAdmin(t *testing.T) {
 	if !json.Valid([]byte(settings)) || strings.Contains(settings, "auth_jwt") {
 		t.Fatal("invalid or unredacted Dashboard configuration")
 	}
+	const header = "X-Flodni-Settings"
+	if strings.Contains(settings, "effective_settings") {
+		t.Fatal("legacy comparison")
+	}
+	do(gate, "GET", "config", "", other, 401, header, "compare")
+	do(noList, "GET", "config", "", valid, 403, header, "compare")
+	checkPort := func(saved int) {
+		t.Helper()
+		body := do(gate, "GET", "config", "", valid, 200, header, "compare")
+		var raw struct {
+			Comparison struct {
+				Fields map[string]json.RawMessage `json:"fields"`
+			} `json:"effective_settings"`
+		}
+		if json.Unmarshal([]byte(body), &raw) != nil {
+			t.Fatal("bad comparison")
+		}
+		var port struct{ Saved, Running int }
+		if json.Unmarshal(raw.Comparison.Fields["metrics_port"], &port) != nil || port.Saved != saved || port.Running != 9080 {
+			t.Errorf("port %+v", port)
+		}
+	}
+	checkPort(9080)
 	before, running := readCfgFile(t, s.cfgPath), gc()
 	for _, body := range []string{
 		`{"metrics_port":9080,"gostorm_url":"http://engine.example:8090"}`,
@@ -188,6 +211,7 @@ func TestDashboardAdmin(t *testing.T) {
 	for _, port := range []int{1, 65535} {
 		body := strings.Replace(settings, `"metrics_port":9080`, fmt.Sprintf(`"metrics_port":%d`, port), 1)
 		do(gate, "POST", "config", body, valid, 200)
+		checkPort(port)
 		if gc().MetricsPort != port {
 			t.Errorf("valid Dashboard metrics port %d not applied", port)
 		}
@@ -282,5 +306,31 @@ func TestDashboardAdminEngineClientKeys(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("Dashboard clientKeys = %v, want %v", got, want)
+	}
+}
+
+func TestComparisonDoesNotDisplaceConfig(t *testing.T) {
+	newScopedFixture(t, "")
+	get := func(pattern string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, pattern, nil)
+		req.Pattern = pattern
+		req.Header.Set("X-Flodni-Settings", "compare")
+		rec := httptest.NewRecorder()
+		handleConfig(rec, req)
+		if rec.Code != 200 {
+			t.Fatal(rec.Code)
+		}
+		return rec.Body.String()
+	}
+	if strings.Contains(get("/api/config"), "effective_settings") {
+		t.Fatal("comparison on the service API")
+	}
+	cfg := *gc()
+	cfg.PhysicalSourcePath = strings.Repeat("x", (1<<20)-len(get(dashboardAdminConfig))+10)
+	globalConfig.Store(&cfg)
+	body := get(dashboardAdminConfig)
+	if len(body) > 1<<20 || !json.Valid([]byte(body)) || strings.Contains(body, "effective_settings") {
+		t.Fatal("comparison displaced a loadable config")
 	}
 }

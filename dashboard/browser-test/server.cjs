@@ -385,6 +385,8 @@ async function administration(req, res, lab) {
   if (route === 'access') return res.writeHead(204).end();
   if (route === 'restart') {
     admin.restarting = true;
+    admin.startQuota = admin.config.disk_warmup_quota_gb;
+    admin.startPreparation = admin.config.prepare_subtitle_plans_on_add;
     return res.end('{"ok":true}');
   }
   if (route === 'config') {
@@ -393,7 +395,21 @@ async function administration(req, res, lab) {
       admin.restarting = false;
       return res.writeHead(503).end(marker);
     }
-    if (!post) return res.end(JSON.stringify(admin.config));
+    if (!post) {
+      if (admin.legacy || req.headers['x-flodni-settings'] !== 'compare') return res.end(JSON.stringify(admin.config));
+      const comparison = {
+        fields: {
+          read_ahead_budget_mb: { saved: 128, saved_source: 'file', running: 256, source: 'env' },
+          master_concurrency_limit: { saved: 20, saved_source: 'file', running: 20, source: 'file' },
+          prepare_subtitle_plans_on_add: { saved: admin.config.prepare_subtitle_plans_on_add, saved_source: 'file',
+            running: admin.startPreparation ?? true, source: 'file' },
+          disk_warmup_quota_gb: { saved: admin.config.disk_warmup_quota_gb, saved_source: 'file',
+            running: admin.startQuota ?? 15, source: 'file' },
+        }, gostorm_url_env: false, plex_url_env: true,
+      };
+      return res.end(JSON.stringify({ ...admin.config, effective_settings: comparison }));
+    }
+    assert.ok(!('effective_settings' in data));
     if (admin.refuseConfig) return res.writeHead(400).end(marker);
     assert.ok(!('plex_token_source' in data));
     admin.config = { ...data, plex_token_source: 'file' };
