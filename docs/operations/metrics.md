@@ -128,6 +128,9 @@ scraper on the same host or Docker network.
 | `flodni_warmup_cold_reopen_total` | counter | `previously_played` | Confirmed plays that opened cold on a file quota eviction had removed, `true` or `false` by whether it had been played before. |
 | `flodni_warmup_unverified_drops_total` | counter | none | Warmup blocks, head or tail, never written because their pieces did not verify in time. |
 | `flodni_warmup_write_queue_drops_total` | counter | none | Head chunks dropped because the warmup write queue was full. |
+| `flodni_warmup_repair_unpersisted_total` | counter | `reason` | Occupied blocks left unsaved after verified recovery, once per block by final [reason](#checked-cache-repairs). |
+| `flodni_warmup_repair_retry_attempts_total` | counter | none | Second media writes started after a transient zero-byte failure. |
+| `flodni_warmup_repair_retries_total` | counter | `outcome` | Checked repair retries saved with proof (`saved`), attempted but still unsaved (`failed`) or declined before the second write (`skipped`). |
 | `flodni_readability_torrents` | gauge | `state` | Library torrents by readability: `failed` has a failure streak, `ok` has none and a read served by the swarm, `never_read` is the rest (no record, or a streak reset by a metainfo without a read). Not exported when the state database is off. |
 | `flodni_library_torrents_unstored` | gauge | none | Library torrents with no stored engine record, counted once at startup after the library walk. Omitted if the count is inconclusive. See ["A stub the engine does not store"](../library/stubs.md#a-stub-the-engine-does-not-store). |
 | `flodni_library_unlinked_stubs` | gauge | none | Stubs no library symlink points at (`linked` is `false` in `GET /api/library/list`), as of the last list of movies and of tv (a client list, the audit and a catch-up pass refresh it). Not exported, rather than 0, while there is no linked set or a kind has not been listed yet. See ["Listing stubs"](../library/stubs.md#listing-stubs). |
@@ -490,6 +493,30 @@ intersect the failed span. The pump range includes 1 MiB beyond the
 requested bytes to cover stream read-ahead. Several failures can signal
 one read before it returns. Marking an idle stream stale adds no signal.
 The RAM chunk counter includes drops on both cleanup passes.
+
+## Checked cache repairs
+
+[IMPLEMENTED] These counters track [verified torrent block
+repairs](../playback/warmup.md#index-cache-block-checks) during reads.
+They start at zero and reset on restart. A verified block can reach the
+reader without reaching disk. Conversely, a later cancellation or a
+different block can still cause the full read to fail.
+
+Each unsuccessful persistence operation on an occupied block contributes
+one final reason, even if it made two writes.
+
+- `write` covers short or failed media writes.
+- `proof` covers changed proof files and sealing failures, including sync.
+- `identity` covers stale files, changed coverage or a removal generation.
+- `capacity` covers quota, allocation guard refusal and out-of-space errors.
+- `unavailable` covers inaccessible or read-only media and unproven extents.
+- `cancelled` covers cancellation observed during a write attempt.
+
+A saved retry contributes no unsaved block. A retry skipped for pressure
+or a near deadline keeps the initial write failure reason. A failed
+safety recheck supplies its own reason. Only `saved` and `failed` count
+toward attempts once in-flight retries have finished. Uncovered gaps,
+failed source requests and cancellations before persistence are excluded.
 
 ## Automatic warmup retries
 

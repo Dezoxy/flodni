@@ -292,9 +292,12 @@ func (r *checkedRequest) next(at int64) checkedPart {
 // Never memoize validation alone. A hit returns the same immutable bytes
 // that passed SHA-256, with a freshly loaded, bound proof for this block.
 type checkedMemo struct {
-	entries     [16]atomic.Pointer[checkedPayload]
-	next        atomic.Uint64
-	unpersisted atomic.Uint64 // occupied blocks served from the source without durable repair
+	entries                          [16]atomic.Pointer[checkedPayload]
+	next                             atomic.Uint64
+	unpersisted                      atomic.Uint64 // occupied blocks served from the source without durable repair
+	failures                         [repairReasonCount]atomic.Uint64
+	attempts, saved, failed, skipped atomic.Uint64
+	writeAt                          func(*os.File, []byte, int64) (int, error) // per-cache fault injection
 }
 
 type checkedPayload struct {

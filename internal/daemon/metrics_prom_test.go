@@ -499,3 +499,33 @@ func TestReaderBudgetSeriesValues(t *testing.T) {
 		}
 	}
 }
+
+func TestWarmupRepairMetrics(t *testing.T) {
+	var w promtext.Writer
+	collectRepairProm(&w, warmup.RepairStats{
+		Write: 1, Proof: 2, Identity: 3, Capacity: 4, Unavailable: 5, Cancelled: 6,
+		Attempts: 7, Saved: 8, Failed: 9, Skipped: 10,
+	})
+	if err := promtext.Lint(w.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	const base = "flodni_warmup_repair_"
+	names := []string{
+		`unpersisted_total{reason="write"}`, `unpersisted_total{reason="proof"}`, `unpersisted_total{reason="identity"}`,
+		`unpersisted_total{reason="capacity"}`, `unpersisted_total{reason="unavailable"}`, `unpersisted_total{reason="cancelled"}`,
+		"retry_attempts_total", `retries_total{outcome="saved"}`, `retries_total{outcome="failed"}`, `retries_total{outcome="skipped"}`,
+	}
+	body := string(w.Bytes())
+	if strings.Count(body, "\n"+base) != len(names) {
+		t.Fatalf("unexpected series: %s", body)
+	}
+	prev := warmup.DiskWarmup
+	t.Cleanup(func() { warmup.DiskWarmup = prev })
+	warmup.DiskWarmup = nil
+	empty := scrape(t).Body.String()
+	for i, name := range names {
+		if !strings.Contains(body, "\n"+base+name+" "+strconv.Itoa(i+1)+"\n") || !strings.Contains(empty, "\n"+base+name+" 0\n") {
+			t.Errorf("missing or mislabelled %s", name)
+		}
+	}
+}

@@ -278,6 +278,25 @@ func collectFuseReadAheadProm(w *promtext.Writer) {
 		promSample(kb*1024))
 }
 
+func collectRepairProm(w *promtext.Writer, st warmup.RepairStats) {
+	reason := func(name string, n uint64) promtext.Sample {
+		return promtext.Sample{Value: float64(n), Labels: []promtext.Label{lbl("reason", name)}}
+	}
+	outcome := func(name string, n uint64) promtext.Sample {
+		return promtext.Sample{Value: float64(n), Labels: []promtext.Label{lbl("outcome", name)}}
+	}
+	w.Counter("flodni_warmup_repair_unpersisted_total",
+		"Occupied blocks with verified bytes left unsaved after checked repair, by final reason.",
+		reason("write", st.Write), reason("proof", st.Proof), reason("identity", st.Identity),
+		reason("capacity", st.Capacity), reason("unavailable", st.Unavailable), reason("cancelled", st.Cancelled))
+	w.Counter("flodni_warmup_repair_retry_attempts_total",
+		"Second media writes started after a transient zero-byte checked repair failure.",
+		promtext.Sample{Value: float64(st.Attempts)})
+	w.Counter("flodni_warmup_repair_retries_total",
+		"Checked repair retries saved with proof, failed after another write attempt, or skipped before retry.",
+		outcome("saved", st.Saved), outcome("failed", st.Failed), outcome("skipped", st.Skipped))
+}
+
 func collectWarmupProm(w *promtext.Writer) {
 	var volume warmup.AllocationSnapshot
 	if app != nil {
@@ -290,6 +309,7 @@ func collectWarmupProm(w *promtext.Writer) {
 	w.Gauge("flodni_cache_volume_reserved_bytes", "Additional bytes held back for safety and work in progress.", promSample(volume.ReservedBytes))
 	w.Counter("flodni_cache_volume_refusals_total", "Cache growth requests declined by volume admission.", promtext.Sample{Value: float64(volume.Refusals)})
 	st := warmup.CounterStats()
+	collectRepairProm(w, warmup.DiskWarmup.RepairStats())
 	if d := warmup.DiskWarmup; d != nil {
 		w.Gauge("flodni_warmup_cache_bytes",
 			"Approximate size of the warmup cache on disk: a running total, resynced from the disk on each eviction walk, that can drift.",
