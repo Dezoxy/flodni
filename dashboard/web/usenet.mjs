@@ -204,7 +204,7 @@ export function trend(snapshot, length) {
   return { days, totals };
 }
 
-export async function watchUsenet(signal, receiveCore, receiveBridge, visibility = document, request = fetch) {
+export async function watchUsenet(signal, receiveCore, receiveBridge, visibility = document, request = fetch, updates) {
   async function read(child, path, name, parse) {
     const unavailable = { error: name + ' unavailable. Check the connection and refresh.' };
     try {
@@ -231,11 +231,13 @@ export async function watchUsenet(signal, receiveCore, receiveBridge, visibility
   }
   const [, bridge] = await Promise.all([
     watchVisible(signal, visibility, {
+      updates,
       read: child => read(child, '/api/core', 'Core', usenetSnapshot),
       pause: () => updateCore(null),
       receive: updateCore,
     }),
     watchVisible(signal, visibility, {
+      updates,
       read: child => read(child, '/api/bridge', 'Bridge', bridgeSnapshot),
       receive: receiveBridge,
       once: true,
@@ -636,13 +638,12 @@ function timingPanel(data) {
   return section;
 }
 
-function historyPanel(snapshot) {
+function historyPanel(snapshot, selection) {
   const section = panel('Import failures & holds');
   if (snapshot.error) {
     section.append(el('p', 'un-note', snapshot.error));
     return section;
   }
-  let length = 7, event = 'rejected';
   const periods = el('div', 'un-periods');
   const measures = el('div', 'un-measures');
   const output = el('div', '');
@@ -655,17 +656,18 @@ function historyPanel(snapshot) {
   for (const days of [1, 7, 30]) {
     const button = el('button', '', days === 1 ? 'Today' : days + ' days');
     button.value = days;
-    button.onclick = () => { length = days; update(); };
+    button.onclick = () => { selection.length = days; update(); };
     periods.append(button);
   }
   for (const [key, label] of Object.entries(events)) {
     const button = el('button', '');
     button.value = key;
     button.append(el('span', '', label), el('strong', ''));
-    button.onclick = () => { event = key; update(); };
+    button.onclick = () => { selection.event = key; update(); };
     measures.append(button);
   }
   function update() {
+    const { length, event } = selection;
     const { days, totals } = trend(snapshot, length);
     for (const b of periods.children) b.setAttribute('aria-pressed', Number(b.value) === length);
     for (const b of measures.children) {
@@ -685,17 +687,20 @@ function historyPanel(snapshot) {
   return section;
 }
 
-async function render(container, { signal }) {
+async function render(container, { signal, updates }) {
   const local = el('div', 'view un-core');
-  const history = el('p', 'muted', 'Checking Bridge…');
+  const history = el('div', 'view un-bridge');
+  const selection = { length: 7, event: 'rejected' };
+  const checking = el('p', 'muted', 'Checking Bridge…');
+  history.append(checking);
+  updates.onPause(() => { checking.textContent = 'No Bridge sample.'; });
   local.append(el('p', 'muted', 'Checking Core…'));
   container.replaceChildren(local, history);
 
   const expanded = new Map();
   let expiry;
-  signal.addEventListener('abort', () => clearTimeout(expiry), { once: true });
   function showCore(core) {
-    clearTimeout(expiry);
+    updates.clear(expiry);
     let focused;
     for (const selector of ['.un-storage', '.un-extra', '.un-library', '.un-body-help']) {
       const details = local.querySelector(selector);
@@ -704,7 +709,7 @@ async function render(container, { signal }) {
       if (details.querySelector(':scope > summary') === document.activeElement) focused = selector;
     }
     if (!core) {
-      local.replaceChildren(el('p', 'muted', 'Checking Core…'));
+      local.replaceChildren(el('p', 'muted', updates.paused ? 'No Core sample.' : 'Checking Core…'));
       return 'Usenet paused while hidden.';
     }
     if (core.error) {
@@ -713,7 +718,7 @@ async function render(container, { signal }) {
     }
     local.replaceChildren(localPanel(core));
     if (core.sampleUntil) {
-      expiry = setTimeout(() => local.firstChild.replaceWith(localPanel(core)), Math.max(0, core.sampleUntil - Date.now()));
+      expiry = updates.after(() => local.firstChild.replaceWith(localPanel(core)), Math.max(0, core.sampleUntil - Date.now()));
     }
     if (core.enabled && core.ready) local.append(bodyPanel(core.body));
     if (core.enabled) local.append(storage(core));
@@ -728,20 +733,35 @@ async function render(container, { signal }) {
   }
   function showBridge(bridge) {
     const daily = bridge.history ?? bridge;
-    if (bridge.activity) history.before(admissionPanel(bridge.activity));
+    const focused = history.querySelector('button:focus')?.value;
+    let focusedDetails;
+    for (const details of history.querySelectorAll('details')) {
+      expanded.set(details.className, details.open);
+      if (details.querySelector('summary') === document.activeElement) focusedDetails = details.className;
+    }
+    const panels = [];
+    if (!daily.error || bridge.activity || bridge.admission) {
+      panels.push(el('p', 'muted un-receipt', 'Bridge received ' + new Date().toLocaleTimeString([], { hourCycle: 'h23' })));
+    }
+    if (bridge.activity) panels.push(admissionPanel(bridge.activity));
     if (bridge.admission) {
       const row = el('div', 'un-window');
       row.append(retainedPanel(bridge.admission), timingPanel(bridge.admission));
-      history.before(row);
+      panels.push(row);
     }
     if (!bridge.activity || !bridge.admission) {
       const missing = [!bridge.activity && 'Process counters', !bridge.admission && 'Retained counts and recent timings']
         .filter(Boolean).join(' · ');
-      history.before(el('p', 'un-missing muted', 'Bridge admission unavailable · ' + missing));
+      panels.push(el('p', 'un-missing muted', 'Bridge admission unavailable · ' + missing));
     }
-    history.replaceWith(historyPanel(daily));
+    history.replaceChildren(...panels, historyPanel(daily, selection));
+    for (const details of history.querySelectorAll('details')) {
+      details.open = expanded.get(details.className) ?? false;
+      if (focusedDetails === details.className) details.querySelector('summary').focus({ preventScroll: true });
+    }
+    if (focused) Array.from(history.querySelectorAll('button')).find(b => b.value === focused)?.focus({ preventScroll: true });
     return daily.error || 'Bridge history refreshed.';
   }
-  const result = await watchUsenet(signal, showCore, showBridge);
+  const result = await watchUsenet(signal, showCore, showBridge, document, fetch, updates);
   if (result) return [result.core, result.bridge].filter(Boolean).join(' ');
 }

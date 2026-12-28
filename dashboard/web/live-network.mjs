@@ -255,12 +255,13 @@ async function readCore(signal, request) {
 }
 
 // The shell awaits only the first visible check. Later polls update in place.
-export function watchNetwork(signal, receive, visibility = document, request = fetch) {
+export function watchNetwork(signal, receive, visibility = document, request = fetch, updates) {
   let hasResult = false;
   return watchVisible(signal, visibility, {
+    updates,
     read: child => readCore(child, request),
     pause() {
-      if (hasResult) receive({ ...snapshot(), checking: true });
+      if (hasResult || updates?.paused) receive({ ...snapshot(), checking: true });
       hasResult = false;
       return 'Live network paused while hidden.';
     },
@@ -443,7 +444,7 @@ function readerBranches(graph, map, heading, total, activate) {
     class: 'net-branches', viewBox: '0 0 1000 1000', preserveAspectRatio: 'none', 'aria-hidden': 'true',
   });
   const list = el('ul', 'net-reader-list');
-  list.setAttribute('aria-label', 'Readers and live FUSE delivery');
+  list.setAttribute('aria-label', 'Readers and FUSE delivery');
   const elbow = svg('svg', {
     class: 'net-elbow', viewBox: '0 0 100 40', preserveAspectRatio: 'none', 'aria-hidden': 'true',
   });
@@ -758,17 +759,16 @@ function viewerRate(kind, label, rate, age) {
   return field;
 }
 
-function viewerList(signal) {
+function viewerList(updates) {
   const section = el('section', 'net-viewers');
   const list = el('ul');
   section.append(el('h3', '', 'Plex viewers'), el('p', 'muted',
     'Each row is a matched file session. Whole-torrent downloads can repeat across sessions. FUSE delivery measures file reads. Neither rate measures the viewer’s connection. Ages are at refresh.'), list);
   const timers = [];
   function clearTimers() {
-    timers.forEach(clearTimeout);
+    timers.forEach(updates.clear);
     timers.length = 0;
   }
-  signal.addEventListener('abort', clearTimers, { once: true });
   return { section, update(data) {
     clearTimers();
     section.hidden = !data.viewers.length;
@@ -781,10 +781,10 @@ function viewerList(signal) {
       const rates = el('dl');
       const torrent = viewerRate('torrent', 'Torrent download', viewer.torrent, data.age + ' s');
       if (viewer.shared) torrent.append(el('dd', 'net-viewer-shared', 'Shared torrent'));
-      const remaining = viewer.deliveryUntil - Date.now();
+      const remaining = viewer.deliveryUntil - updates.now();
       const delivery = viewerRate('delivery', 'FUSE delivery', remaining > 0 ? viewer.delivery : null,
         viewer.deliveryAge + ' ms');
-      if (remaining > 0) timers.push(setTimeout(() => {
+      if (remaining > 0) timers.push(updates.after(() => {
         delivery.replaceWith(viewerRate('delivery', 'FUSE delivery', null));
       }, remaining));
       rates.append(torrent, delivery);
@@ -794,8 +794,8 @@ function viewerList(signal) {
   } };
 }
 
-function readerDetails(reader, name, explanation, focus, facts) {
-  const { activity, delivery, coverageText, state, evidence } = readerReading(reader);
+function readerDetails(reader, name, explanation, focus, facts, now) {
+  const { activity, delivery, coverageText, state, evidence } = readerReading(reader, now);
   name.textContent = [reader.name ?? 'Reader', reader.device ?? 'Unknown device'].join(' · ');
   explanation.textContent = reader.title + ' · Plex ' + state.toLowerCase();
   const path = el('ol', 'net-path');
@@ -823,7 +823,7 @@ function readerDetails(reader, name, explanation, focus, facts) {
   }
 }
 
-function render(container, { signal }) {
+function render(container, { signal, updates }) {
   const panel = el('section', 'panel net-panel');
   const heading = el('header', 'panel-head');
   const summary = el('span', 'net-summary', 'Checking Core…');
@@ -840,7 +840,7 @@ function render(container, { signal }) {
   const readers = readerBranches(graph, map, heading, nodes.find(n => n.key === 'readers').button, activate);
   const breakdown = contributions(map);
   const routesPanel = routeDetails(map);
-  const viewers = viewerList(signal);
+  const viewers = viewerList(updates);
   const metrics = flowMetrics();
   const freshness = el('span', 'net-freshness');
   const legend = el('div', 'net-legend');
@@ -877,7 +877,7 @@ function render(container, { signal }) {
     focus.replaceChildren();
     focus.hidden = facts.hidden = typeof key === 'string';
     coverageNote.hidden = key?.source !== 'torrent';
-    if (!facts.hidden) return readerDetails(key, name, explanation, focus, facts);
+    if (!facts.hidden) return readerDetails(key, name, explanation, focus, facts, updates.now());
     name.textContent = nodes.find(node => node.key === key).name + ' details';
     explanation.textContent = values[key][1];
     if (key === 'readers' && players.length) {
@@ -893,24 +893,20 @@ function render(container, { signal }) {
   for (const node of nodes) node.button.onclick = event => activate(node.key, event);
 
   let expiry, readerExpiry, seenTraffic = false;
-  signal.addEventListener('abort', () => {
-    clearTimeout(expiry);
-    clearTimeout(readerExpiry);
-  }, { once: true });
   function displayReaders(data, flow) {
-    clearTimeout(readerExpiry);
-    const now = Date.now();
+    updates.clear(readerExpiry);
+    const now = updates.now();
     const deadlines = data.readers.flatMap(r => [r.deliveryUntil, r.slowUntil]).filter(until => until > now);
-    if (deadlines.length) readerExpiry = setTimeout(() => displayReaders(data, flow), Math.min(...deadlines) - now);
+    if (deadlines.length) readerExpiry = updates.after(() => displayReaders(data, flow), Math.min(...deadlines) - now);
     motion.hidden = !wires.some(([key]) => (flow.news || !key.startsWith('usenet')) && flow.rates[key] > 0) &&
       !data.readers.some(r => r.delivery > 0 && r.deliveryUntil > now && r.state !== 'paused');
     select(readers.update(data, flow, selected, now));
   }
   function display(data) {
-    clearTimeout(expiry);
+    updates.clear(expiry);
     if (!data.sample.legacy) seenTraffic = true;
     const flow = liveFlow(data, undefined, seenTraffic);
-    if (flow.expires !== null) expiry = setTimeout(() => display(data), flow.expires);
+    if (flow.expires !== null) expiry = updates.after(() => display(data), flow.expires);
     freshness.textContent = flow.state === 'fresh' ? 'Traffic · ' + data.sample.interval + ' ms sample' :
       flow.state === 'stale' ? 'Traffic stale' : flow.state === 'legacy' && data.rate !== null ?
         'Swarm rate only' : 'Traffic unavailable';
@@ -926,7 +922,8 @@ function render(container, { signal }) {
     metrics.update(flow, data);
     routesPanel.update(flow, data.requestedAt);
     viewers.update(data);
-    const status = data.checking ? 'Checking Core…' : data.error || (data.stale ? 'Swarm stale' :
+    const checking = updates.paused ? 'No Core sample.' : 'Checking Core…';
+    const status = data.checking ? checking : data.error || (data.stale ? 'Swarm stale' :
       data.rate === null ? 'Swarm unavailable' : flow.state === 'legacy' ? 'Swarm ↓ ' + formatRate(data.rate) : 'Swarm');
     summary.textContent = data.rate === null ? status : [
       status, 'Torrents ' + number(data.active), 'Peers ' + number(data.peers),
@@ -946,5 +943,5 @@ function render(container, { signal }) {
     return 'Live network. ' + status;
   }
   display({ ...snapshot(), checking: true });
-  return watchNetwork(signal, display);
+  return watchNetwork(signal, display, document, fetch, updates);
 }

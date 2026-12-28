@@ -179,10 +179,11 @@ async function read(signal, request) {
   return [null, 'Core unavailable. Check the connection.'];
 }
 
-export function watch(signal, receive, visibility = document, request = fetch) {
+export function watch(signal, receive, visibility = document, request = fetch, updates) {
   return watchVisible(signal, visibility, {
+    updates, valid: ([data]) => !!data,
     read: child => read(child, request),
-    pause: () => receive(null, 'Overview paused while hidden.'),
+    pause: () => receive(null, updates?.paused ? 'No Core sample.' : 'Overview paused while hidden.'),
     receive([data, error], expire) {
       if (data?.swarm) {
         expire(() => receive({ ...data, stale: true, swarm: null }), data.swarm.expiresInMs);
@@ -247,7 +248,7 @@ function chart(runs, time) {
     plot.append(svg('path', { class: 'ov-point', d: 'M' + x + ' ' + y + 'h.01' }));
   }
   const ticks = el('div', 'ov-ticks');
-  for (const label of ['−5m', '−4m', '−3m', '−2m', '−1m', 'Now']) ticks.append(el('span', '', label));
+  for (const label of ['−5m', '−4m', '−3m', '−2m', '−1m', 'Latest']) ticks.append(el('span', '', label));
   box.append(plot, axis, ticks);
   return box;
 }
@@ -378,13 +379,21 @@ export function artworkStore(changed, request = fetch) {
   }
   return {
     url: key => live.get(key)?.url,
-    update(keys) {
+    pause() {
+      for (const [key, entry] of live) {
+        if (!entry.pending) continue;
+        entry.controller.abort();
+        live.delete(key);
+      }
+    },
+    update(keys, frozen = false) {
       for (const [key, entry] of live) {
         if (keys.includes(key)) continue;
         entry.controller.abort();
         if (entry.url) URL.revokeObjectURL(entry.url);
         live.delete(key);
       }
+      if (frozen) return;
       for (const key of keys) {
         if (!key) continue;
         const entry = live.get(key) ?? { controller: new AbortController(), attempts: 0, retryAt: 0 };
@@ -427,7 +436,7 @@ export function featureFocus(previous, index, rows) {
     ? index : -1;
 }
 
-function featuredSessions(signal, playback, inspectSession) {
+function featuredSessions(signal, updates, playback, inspectSession) {
   const node = el('section', 'ov-features');
   node.hidden = true;
   const title = el('h2', 'visually-hidden', 'Featured sessions');
@@ -440,13 +449,19 @@ function featuredSessions(signal, playback, inspectSession) {
 
   const timers = [];
   function stop() {
-    timers.forEach(clearTimeout);
+    timers.forEach(updates.clear);
     timers.length = 0;
   }
-  signal.addEventListener('abort', stop, { once: true });
 
   let rows = [], keys = [], expiry;
   const artwork = artworkStore(paint);
+  updates.onPause(() => {
+    artwork.pause();
+    sync();
+    for (const badge of cards.querySelectorAll('.ov-feature-state')) {
+      if (badge.lastChild.textContent === 'Now playing') badge.lastChild.textContent = 'Playing';
+    }
+  });
   function paint() {
     for (const [i, item] of Array.from(cards.children).entries()) {
       const url = artwork.url(keys[i]);
@@ -463,30 +478,32 @@ function featuredSessions(signal, playback, inspectSession) {
     }
   }
   function sync() {
-    clearTimeout(expiry);
-    const now = Date.now();
-    const current = rows.filter(row => row.artwork && row.artworkUntil > now);
+    updates.clear(expiry);
+    const now = updates.now();
+    const current = rows.filter(row => row.artwork && row.artworkUntil > now &&
+      (!updates.frozen || artwork.url(row.artwork)));
     if (!current.length && toggle === document.activeElement) playback.focus({ preventScroll: true });
     toggle.hidden = !current.length;
     toggle.textContent = showArtwork ? 'Hide artwork' : 'Show artwork';
     keys = rows.map(row => showArtwork && current.includes(row) ? row.artwork : null);
-    artwork.update(keys);
+    // A local hide/show may reuse a frozen picture, never fetch a new one.
+    artwork.update(updates.frozen ? current.map(row => row.artwork) : keys, updates.frozen);
     paint();
-    if (current.length) expiry = setTimeout(sync, Math.min(...current.map(row => row.artworkUntil)) - now);
+    if (current.length) expiry = updates.after(sync, Math.min(...current.map(row => row.artworkUntil)) - now);
   }
   toggle.onclick = () => {
     showArtwork = !showArtwork;
     sync();
   };
   signal.addEventListener('abort', () => {
-    clearTimeout(expiry);
+    updates.clear(expiry);
     artwork.update([]);
   }, { once: true });
 
   function card(row) {
     const item = el('div', 'ov-feature-info');
     const top = el('div', 'ov-feature-top');
-    const state = { playing: 'Now playing', paused: 'Paused' }[row.state] ?? 'Confirmed';
+    const state = { playing: updates.frozen ? 'Playing' : 'Now playing', paused: 'Paused' }[row.state] ?? 'Confirmed';
     const decision = { directplay: 'Direct Play', copy: 'Stream copy', transcode: 'Transcode' }[row.decision];
     const spec = [row.source === 'torrent' ? 'Torrent' : 'Usenet', decision,
       row.codec?.toUpperCase(), row.resolution?.toUpperCase()].filter(Boolean).join(' · ');
@@ -499,21 +516,21 @@ function featuredSessions(signal, playback, inspectSession) {
     top.append(status);
     if (row.failed) top.append(el('span', 'ov-failure', number(row.failed) +
       (row.failed === 1 ? ' failed read' : ' failed reads')));
-    const until = row.slowUntil - Date.now();
+    const until = row.slowUntil - updates.now();
     if (until > 0) {
       const slow = el('span', 'ov-slow', 'Recent slow read');
       top.append(slow);
-      timers.push(setTimeout(() => slow.remove(), until));
+      timers.push(updates.after(() => slow.remove(), until));
     }
     item.append(top, el('h3', '', row.title), el('span', 'ov-feature-spec', spec));
     const meta = el('div', 'ov-feature-meta');
     if (row.viewer) meta.append(el('span', '', row.viewer));
     if (row.device) meta.append(el('span', '', row.device));
     const rate = el('strong', 'ov-feature-rate', 'FUSE —');
-    const remaining = row.deliveryUntil - Date.now();
+    const remaining = row.deliveryUntil - updates.now();
     if (remaining > 0) {
       rate.textContent = 'FUSE ' + flowRate(row.delivery);
-      timers.push(setTimeout(() => { rate.textContent = 'FUSE —'; }, remaining));
+      timers.push(updates.after(() => { rate.textContent = 'FUSE —'; }, remaining));
     }
     if (meta.childElementCount) item.append(meta);
     const time = el('div', 'ov-feature-time');
@@ -604,14 +621,14 @@ function serviceStatus() {
   } };
 }
 
-function render(container, { signal, inspectSession }) {
+function render(container, { signal, updates, inspectSession }) {
   const warning = el('p', 'panel issue');
   warning.hidden = true;
   warning.setAttribute('role', 'status');
   const grid = el('div', 'ov-grid-panels');
   const speed = panel('Traffic', el('span', 'ov-range muted', 'Swarm only · 5 min'));
   speed.node.classList.add('ov-fallback');
-  const traffic = trafficPanel(signal);
+  const traffic = trafficPanel(updates);
   const overview = el('dl', 'ov-summary ov-legend');
   const health = serviceStatus();
   const open = el('div', 'ov-open');
@@ -623,7 +640,7 @@ function render(container, { signal, inspectSession }) {
   const activity = panel('Torrents', link('live-network', 'Live network'));
   const playback = link('playback', 'Playback');
   activity.node.classList.add('ov-resources');
-  const featured = featuredSessions(signal, playback, inspectSession);
+  const featured = featuredSessions(signal, updates, playback, inspectSession);
   const files = panel('File sessions', playback);
   files.node.querySelector('header').insertBefore(overview, playback);
   const footer = el('div', 'ov-between ov-footer muted');
@@ -650,7 +667,7 @@ function render(container, { signal, inspectSession }) {
     return error || 'Overview refreshed. ' + number(data.total) + ' open file sessions.' +
       (data.stale ? ' Swarm sample stale.' : '');
   }
-  return watch(signal, display);
+  return watch(signal, display, document, fetch, updates);
 }
 
 const series = ['File delivery', 'Torrent', 'Usenet'];
@@ -731,8 +748,8 @@ function flowRate(bytes) {
   return rateLabel(bytes);
 }
 
-export function currentRates(snapshot) {
-  const latest = snapshot?.expiresAt > Date.now() ? snapshot.rows.at(-1) : null;
+export function currentRates(snapshot, now = Date.now()) {
+  const latest = snapshot?.expiresAt > now ? snapshot.rows.at(-1) : null;
   return series.map((_, i) => latest ? flowRate(latest.rates[i]) : '—');
 }
 
@@ -751,14 +768,14 @@ function drawTraffic(plot, axis, ticks, window) {
     axis.append(el('span', '', flowRate(ceiling * (4 - i) / 4)));
   }
   const labels = span === fiveMinutes ? [5, 4, 3, 2, 1, 0] : [60, 45, 30, 15, 0];
-  ticks.replaceChildren(...labels.map(m => el('span', '', m ? '−' + m + 'm' : 'Now')));
+  ticks.replaceChildren(...labels.map(m => el('span', '', m ? '−' + m + 'm' : 'Latest')));
   plot.append(svg('path', { class: 'ov-fill', d: trafficPath(window, 0, true) }));
   for (const i of series.keys()) {
     plot.append(svg('path', { class: 'ov-trace ov-series-' + i, d: trafficPath(window, i) }));
   }
 }
 
-function trafficPanel(signal) {
+function trafficPanel(updates) {
   const controls = el('div', 'ov-periods');
   controls.setAttribute('role', 'group');
   controls.setAttribute('aria-label', 'Traffic history range');
@@ -826,7 +843,7 @@ function trafficPanel(signal) {
       detail.textContent = rates;
     } else {
       cursor.remove();
-      const status = sample.state === 'live' ? 'Live' : 'Idle';
+      const status = sample.state === 'live' ? 'Active' : 'Idle';
       state.textContent = status + ' · ' + intervalLabel(row.end) + ' old at refresh';
       detail.textContent = intervalLabel(view.measured) + ' observed · Tap or use arrows';
     }
@@ -860,11 +877,11 @@ function trafficPanel(signal) {
   };
 
   function update(next) {
-    clearTimeout(expiry);
+    updates.clear(expiry);
     sample = next;
-    const remaining = next?.expiresAt - Date.now();
+    const remaining = next?.expiresAt - updates.now();
     const fresh = remaining > 0;
-    for (const [i, rate] of currentRates(next).entries()) {
+    for (const [i, rate] of currentRates(next, updates.now()).entries()) {
       const [amount, unit = ''] = rate.split(' ');
       metrics[i].amount.textContent = amount;
       metrics[i].unit.textContent = unit;
@@ -888,8 +905,7 @@ function trafficPanel(signal) {
     area.setAttribute('aria-valuemax', span);
     drawTraffic(plot, axis, ticks, view);
     inspect(selection);
-    expiry = setTimeout(() => update({ state: 'stale' }), remaining);
+    expiry = updates.after(() => update({ state: 'stale' }), remaining);
   }
-  signal.addEventListener('abort', () => clearTimeout(expiry), { once: true });
   return { node, update };
 }

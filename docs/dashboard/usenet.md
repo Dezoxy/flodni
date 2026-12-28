@@ -4,11 +4,14 @@
 [Dashboard](interface.md). The
 [Usenet module](../../dashboard/web/usenet.mjs) requests `GET /api/core`
 and `GET /api/bridge` on entry and manual refresh. Core alone repeats
-every two seconds while visible. The requests run independently and
-time out after eight seconds. Hiding the tab cancels pending requests.
-Returning checks Core and retries an interrupted Bridge request. A
-completed Bridge response stays until manual refresh or leaving the view.
-Core updates preserve the selected chart and expanded sections.
+every two seconds while visible unless
+[updates are paused](interface.md#pause-updates). The requests run
+independently and time out after eight seconds. Hiding the tab cancels
+pending requests. While updating, returning checks Core and retries
+an interrupted initial Bridge request. A completed Bridge response stays
+until manual refresh or leaving the view. While paused, **Update once**
+checks both sources and preserves the chart selection and open sections.
+The toolbar time applies to Core. Bridge has its own receipt time.
 
 ## Reading Core
 

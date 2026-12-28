@@ -266,6 +266,17 @@ async function artwork(page, lab) {
     assert.ok(width === 1440 ? second.x > picture.x + picture.width : second.y > picture.y + picture.height);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   }
+  await click(page, 'Pause updates');
+  await page.clock.runFor(60000);
+  assert.equal(await images.last().getAttribute('src'), url);
+  await click(page, 'Hide artwork');
+  assert.equal(await images.count(), 0);
+  await click(page, 'Show artwork');
+  assert.equal(await images.first().getAttribute('src'), url);
+  lab.expect([]);
+  await click(page, 'Resume');
+  await page.locator('#workspace:not([data-frozen])').waitFor();
+  lab.expect(['core']);
   await click(page, 'Hide artwork');
   assert.equal(await images.count(), 0);
   assert.equal(await page.locator('.ov-feature').count(), 2);
@@ -1079,6 +1090,99 @@ async function poll(page, lab) {
   lab.expect(['core']);
 }
 
+async function pauseBeforeSample(page, lab, id, source = 'core') {
+  // Hold just this source before it reaches the proxy. The other Usenet
+  // source must remain usable while the first check is interrupted.
+  const path = lab.origin + '/api/' + source;
+  let hold;
+  const intercepted = new Promise(resolve => { hold = resolve; });
+  await page.route(path, route => hold(route), { times: 1 });
+  await click(page, 'Refresh view');
+  const pending = await intercepted;
+  const other = source === 'core' ? '.un-measures' : '.un-local';
+  if (id === 'usenet') await page.locator(other).waitFor();
+  await click(page, 'Pause updates');
+  await pending.abort();
+  const body = await page.locator('main').innerText();
+  assert.doesNotMatch(body, /Checking|paused while hidden/);
+  assert.match(body, source === 'core' ? /No Core sample/ : /No Bridge sample/);
+  if (id === 'usenet') assert.ok(await page.locator(other).isVisible());
+  if (source === 'core') assert.equal(await page.locator('#update span').innerText(), 'No Core sample');
+  await page.clock.runFor(60000);
+  assert.equal(await page.locator('main').innerText(), body);
+  lab.expect(routes[id].api.filter(name => name !== source));
+  await click(page, 'Resume');
+  await page.locator('#workspace:not([data-frozen])').waitFor();
+  await loaded(page, id);
+  if (source === 'bridge') await page.locator('.un-measures').waitFor();
+  lab.expect(source === 'bridge' ? ['core', 'bridge'] : ['core']);
+}
+
+async function pauseUpdates(page, lab, id) {
+  const button = name => page.getByRole('button', { name, exact: true });
+  const update = page.locator('#update');
+  const coreTime = page.locator('#update span');
+  await page.setViewportSize({ width: 320, height: 680 });
+  await button('Pause updates').press('Enter');
+  assert.ok(await button('Resume').evaluate(node => node === document.activeElement));
+  assert.match(await update.innerText(), /Paused/);
+  const time = await coreTime.innerText();
+  assert.match(time, /^Core .+:.+:.+/);
+  const snapshot = await page.locator('main').innerText();
+  await page.clock.runFor(60000);
+  assert.equal(await page.locator('main').innerText(), snapshot, 'paused ' + id);
+  assert.equal(await coreTime.innerText(), time);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  lab.expect([]);
+
+  await button('Update once').press('Space');
+  await page.locator('#workspace[data-paused] main[aria-busy=false]').waitFor();
+  assert.ok(await button('Update once').evaluate(node => node === document.activeElement));
+  assert.notEqual(await coreTime.innerText(), time);
+  lab.expect(routes[id].api);
+  const next = await page.locator('main').innerText();
+  await page.clock.runFor(60000);
+  assert.equal(await page.locator('main').innerText(), next);
+  if (id === 'usenet') {
+    assert.match(await page.locator('.un-receipt').innerText(), /^Bridge received .+:.+:.+/);
+    assert.ok(await page.locator('.un-periods [value="1"][aria-pressed=true]').isVisible());
+    assert.ok(await page.locator('.un-storage[open] .un-extra[open]').isVisible());
+  }
+  if (id === 'cache') {
+    const summary = page.locator('.ca-extra[open] > summary');
+    await summary.focus();
+    const top = await page.evaluate(() => {
+      window.scrollTo(0, 300);
+      document.getElementById('refresh').click();
+      return window.scrollY;
+    });
+    await page.locator('main[aria-busy=false]').waitFor();
+    assert.ok(top > 0);
+    assert.equal(await page.evaluate(() => window.scrollY), top);
+    assert.ok(await summary.evaluate(node => node === document.activeElement));
+    lab.expect(['core']);
+  }
+  if (id === 'overview') {
+    lab.failCore = true;
+    await button('Update once').press('Enter');
+    await page.locator('main[aria-busy=false] .issue').waitFor();
+    assert.equal(await coreTime.innerText(), 'No Core sample');
+    lab.expect(['core']);
+    lab.failCore = false;
+  }
+  if (id === 'playback') {
+    assert.ok(await page.locator('.pb-key[open]').isVisible());
+    assert.ok(await page.locator('.pb-unconfirmed .pb-toggle[aria-expanded=true]').isVisible());
+  }
+  lab.expect([]);
+  await button('Resume').press('Enter');
+  await page.locator('#workspace:not([data-frozen]) #pause:focus').waitFor();
+  assert.equal(await update.innerText(), 'Core every 2 s');
+  assert.ok(await button('Refresh view').isVisible());
+  lab.expect(['core']);
+  await poll(page, lab);
+}
+
 function networkWidths(page) {
   return page.locator('[data-route]').evaluateAll(routes => Object.fromEntries(routes.map(route => {
     const track = route.querySelector('.net-track');
@@ -1308,6 +1412,16 @@ async function telemetry(page, lab) {
   assert.match(await plot.getAttribute('aria-valuetext'), /File delivery 16\.0 Mbps/);
   assert.deepEqual(await values(rates), ['32.0', '0', '0']);
   await plot.press('Escape');
+  await click(page, 'Pause updates');
+  await page.clock.runFor(60000);
+  await click(page, '5 min');
+  assert.deepEqual(await values(rates), ['32.0', '0', '0']);
+  await click(page, '1 h');
+  lab.expect([]);
+  await click(page, 'Resume');
+  await page.locator('#workspace:not([data-frozen])').waitFor();
+  await plot.focus();
+  lab.expect(['core']);
   lab.telemetry = { active: true, age: 5000 };
   await poll(page, lab);
   await page.locator('.ov-series-1 .ov-flow-rate strong').filter({ hasText: '12.0' }).waitFor();
@@ -1358,12 +1472,16 @@ async function telemetry(page, lab) {
   assert.equal(await page.locator('.pb-legend .pb-read').innerText(), 'Last read 1.0 MiB');
   assert.equal(await page.locator('.pb-scale .pb-verified').getAttribute('width'), '12.5%');
   assert.match(await page.locator('.pb-events .pb-seek').innerText(), /seek/);
+  await click(page, 'Pause updates');
+  await page.clock.runFor(60000);
   await click(page, 'Unconfirmed');
   await page.locator('.pb-toggle').click();
   await metric(page, 'Delivery', '8.0 Mbps');
   assert.equal(await page.locator('.pb-client, .pb-stream, .pb-time, .pb-timeline, .pb-codecs, .pb-sources').count(), 0);
 
+  lab.expect([]);
   await navigate('cache');
+  assert.equal(await page.locator('#pause').innerText(), 'Pause updates');
   assert.equal(await page.locator('.ca-filesystem .ca-legend strong').innerText(), '120.0 GiB');
   await disclose(page, '.ca-extra');
   await metric(page, 'Volume use', '384.0 GiB');
@@ -1376,6 +1494,14 @@ async function telemetry(page, lab) {
   await disclose(page, '.un-library');
   assert.deepEqual(await values('.un-lookup .un-caption strong'), ['90.0% hits', '75.0% hits']);
   await metric(page, 'Unattributed', '128.0 MiB');
+  await click(page, 'Pause updates');
+  await page.clock.runFor(60000);
+  assert.deepEqual(await values('.un-provider dd:not(.muted)'), ['6.0 Mbps', '8.0 Mbps', '5', '2', '980']);
+  lab.expect([]);
+  await click(page, 'Resume');
+  await page.locator('#workspace:not([data-frozen])').waitFor();
+  lab.expect(['core']);
+  await page.locator('.un-library summary').focus();
   const library = await page.locator('.un-library').elementHandle();
   const providerSample = lab.telemetry;
   lab.telemetry = { ...providerSample, age: 5000 };
@@ -1501,8 +1627,14 @@ async function readerGroups(page, lab) {
     assert.equal(await page.locator('.net-other').count(), 0);
     for (const width of [1440, 320]) {
       await page.setViewportSize({ width, height: 844 });
+      // Polls preserve scroll. After resizing, measure from the top once
+      // the sidebar has switched to the requested layout.
+      await page.waitForFunction(width => innerWidth === width &&
+        document.getElementById('sidebar').hidden === (width === 320), width, { polling: 20 });
+      await page.evaluate(() => window.scrollTo(0, 0));
       const layout = await buttons.evaluateAll(nodes => {
-        let bottom = 0;
+        if (scrollY !== 0) return false;
+        let bottom = Math.max(0, document.querySelector('.net-reader-list').getBoundingClientRect().top);
         const circles = nodes.every(node => {
           const icon = node.querySelector('.net-reader-icon').getBoundingClientRect();
           const caption = node.querySelector('.net-reader-caption').getBoundingClientRect();
@@ -1612,6 +1744,15 @@ async function viewerRates(page, lab, id) {
     assert.equal(await pulse.evaluate(el => getComputedStyle(el).animationPlayState), 'paused');
     await page.locator('.net-motion').click();
     assert.equal(await pulse.evaluate(el => getComputedStyle(el).animationPlayState), 'running');
+    await click(page, 'Pause updates');
+    assert.equal(await pulse.evaluate(el => getComputedStyle(el).animationPlayState), 'paused');
+    await page.clock.runFor(60000);
+    await page.locator('.net-reader button').filter({ hasText: 'Éva_2' }).press('Enter');
+    assert.match(await page.locator('#net-details').innerText(), /16.0 Mbps/);
+    lab.expect([]);
+    await click(page, 'Resume');
+    await page.locator('#workspace:not([data-frozen])').waitFor();
+    lab.expect(['core']);
     await page.emulateMedia({ reducedMotion: 'reduce' });
     const reader = page.locator('.net-reader button').filter({ hasText: 'Éva_2' });
     await reader.press('Enter');
@@ -1963,6 +2104,7 @@ async function visit(browser, lab, id) {
     await loaded(page, id);
     assert.equal(await page.locator('a[href="#settings"]').count(), 0);
     lab.expect(routes[id].api, [...shell, ...assets(id)]);
+    assert.equal(await page.locator('#pause').isVisible(), polling);
     assert.ok(lab.safe(await page.content()), 'private DOM marker');
     assert.equal(await page.locator('html').getAttribute('data-theme'), savedTheme ?? 'dark');
     assert.equal(await page.locator('input[name=theme]:checked').inputValue(), savedTheme ?? 'dark');
@@ -2016,6 +2158,9 @@ async function visit(browser, lab, id) {
         assert.equal(await page.locator('.un-measures [value=rejected] strong').innerText(), '2');
       }
       if (id === 'cache') await page.waitForSelector('.ca-extra[open] > summary:focus');
+      await pauseUpdates(page, lab, id);
+      await pauseBeforeSample(page, lab, id);
+      if (id === 'usenet') await pauseBeforeSample(page, lab, id, 'bridge');
     }
     assert.ok(lab.safe(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))));
   } finally {
