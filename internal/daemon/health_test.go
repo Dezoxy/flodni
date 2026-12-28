@@ -5,14 +5,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func okCheck() checkResult   { return checkResult{OK: true, Reason: "ok"} }
 func downCheck() checkResult { return checkResult{Reason: "unreachable"} }
 
-func serveHealth(t *testing.T, h healthChecks, method string) (*httptest.ResponseRecorder, healthReport) {
+func serveHealth(t *testing.T, h *healthChecks, method string) (*httptest.ResponseRecorder, healthReport) {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	h.handler(rec, httptest.NewRequest(method, "/api/health", nil))
@@ -43,7 +45,7 @@ func TestHealthHandler(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := healthChecks{mount: tt.mount, engine: tt.eng, stateDB: tt.db, timeout: time.Second}
-			rec, rep := serveHealth(t, h, http.MethodGet)
+			rec, rep := serveHealth(t, &h, http.MethodGet)
 			if rec.Code != tt.wantCode || rep.Status != tt.wantStatus {
 				t.Fatalf("got %d %q, want %d %q", rec.Code, rep.Status, tt.wantCode, tt.wantStatus)
 			}
@@ -58,23 +60,123 @@ func TestHealthHandler(t *testing.T) {
 }
 
 func TestHealthMountHangs(t *testing.T) {
-	release := make(chan struct{})
-	defer close(release)
-	h := healthChecks{
-		mount:   func() checkResult { <-release; return okCheck() },
-		engine:  okCheck,
-		stateDB: okCheck,
-		timeout: healthCheckTimeout,
-	}
-	start := time.Now()
-	rec, rep := serveHealth(t, h, http.MethodGet)
-	if d := time.Since(start); d > 3*time.Second {
-		t.Fatalf("handler took %v", d)
-	}
-	m := rep.Checks["mount"]
-	if rec.Code != 503 || rep.Status != "down" || m.OK || m.Reason != "timeout" {
-		t.Fatalf("got %d %q %+v", rec.Code, rep.Status, m)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var starts, engines atomic.Int32
+		h := healthChecks{
+			mount: func() checkResult {
+				if starts.Add(1) == 1 {
+					<-release
+					return downCheck()
+				}
+				return okCheck()
+			},
+			engine: func() checkResult {
+				engines.Add(1)
+				return okCheck()
+			},
+			stateDB:  okCheck,
+			timeout:  healthCheckTimeout,
+			warnings: func() []string { return []string{"no_play_webhook"} },
+		}
+		const requests = 100
+		for i := range requests {
+			start := time.Now()
+			rec, rep := serveHealth(t, &h, http.MethodGet)
+			if d := time.Since(start); d != healthCheckTimeout {
+				t.Errorf("request %d took %v, want %v", i, d, healthCheckTimeout)
+				break
+			}
+			if rec.Code != http.StatusServiceUnavailable || rep.Status != "down" ||
+				rep.Checks["mount"] != (checkResult{Reason: "timeout"}) ||
+				rep.Checks["engine"] != okCheck() || rep.Checks["state_db"] != okCheck() ||
+				len(rep.Warnings) != 1 || rep.Warnings[0] != "no_play_webhook" ||
+				rec.Header().Get("Content-Type") != "application/json" || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Errorf("request %d got %d %v %+v", i, rec.Code, rec.Header(), rep)
+				break
+			}
+		}
+		close(release)
+		synctest.Wait()
+		if starts.Load() != 1 || engines.Load() != requests {
+			t.Fatalf("got %d mount and %d engine checks, want 1 and %d", starts.Load(), engines.Load(), requests)
+		}
+		rec, rep := serveHealth(t, &h, http.MethodGet)
+		if rec.Code != http.StatusOK || rep.Status != "ok" || rep.Checks["mount"] != okCheck() || starts.Load() != 2 {
+			t.Fatalf("fresh check after release got %d %+v, starts %d", rec.Code, rep, starts.Load())
+		}
+	})
+}
+
+func TestHealthConcurrentReportsShareOnlyTheirComponent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var mount, engine, db atomic.Int32
+		block := func(starts *atomic.Int32, result checkResult) func() checkResult {
+			return func() checkResult {
+				starts.Add(1)
+				<-release
+				return result
+			}
+		}
+		disabled := checkResult{OK: true, Reason: "disabled"}
+		h := healthChecks{
+			mount: block(&mount, okCheck()), engine: block(&engine, downCheck()),
+			stateDB: block(&db, disabled), timeout: healthCheckTimeout,
+		}
+		const requests = 100
+		reports := make(chan healthReport, requests)
+		for range requests {
+			go func() { reports <- h.report() }()
+		}
+		synctest.Wait()
+		// All three callbacks must have started without serializing on I/O.
+		if mount.Load() != 1 || engine.Load() != 1 || db.Load() != 1 || len(reports) != 0 {
+			t.Errorf("starts %d/%d/%d, early reports %d", mount.Load(), engine.Load(), db.Load(), len(reports))
+		}
+		other := healthChecks{mount: okCheck, engine: okCheck, stateDB: okCheck, timeout: healthCheckTimeout}
+		if rep := other.report(); rep.Status != "ok" {
+			t.Errorf("independent checker got %+v", rep)
+		}
+		close(release)
+		for range requests {
+			rep := <-reports
+			if rep.Status != "degraded" || rep.Checks["mount"] != okCheck() ||
+				rep.Checks["engine"] != downCheck() || rep.Checks["state_db"] != disabled {
+				t.Fatalf("shared result got %+v", rep)
+			}
+		}
+	})
+}
+
+func TestHealthWaitersHaveIndependentDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var starts atomic.Int32
+		h := healthChecks{
+			mount: okCheck, stateDB: okCheck, timeout: healthCheckTimeout,
+			engine: func() checkResult {
+				starts.Add(1)
+				<-release
+				return okCheck()
+			},
+		}
+		first, second := make(chan healthReport, 1), make(chan healthReport, 1)
+		start := time.Now()
+		go func() { first <- h.report() }()
+		time.Sleep(h.timeout / 2)
+		go func() { second <- h.report() }()
+		rep := <-first
+		if time.Since(start) != h.timeout || rep.Status != "degraded" ||
+			rep.Checks["engine"] != (checkResult{Reason: "timeout"}) {
+			t.Errorf("first waiter after %v got %+v", time.Since(start), rep)
+		}
+		time.Sleep(h.timeout / 4)
+		close(release)
+		if rep := <-second; rep.Status != "ok" || starts.Load() != 1 {
+			t.Fatalf("second waiter got %+v, starts %d", rep, starts.Load())
+		}
+	})
 }
 
 func TestHealthReasonsCarryNoPaths(t *testing.T) {
@@ -84,7 +186,7 @@ func TestHealthReasonsCarryNoPaths(t *testing.T) {
 			t.Fatalf("%s: %+v", name, res)
 		}
 	}
-	_, rep := serveHealth(t, healthChecks{mount: checkMount, engine: downCheck, stateDB: okCheck, timeout: time.Second}, http.MethodGet)
+	_, rep := serveHealth(t, &healthChecks{mount: checkMount, engine: downCheck, stateDB: okCheck, timeout: time.Second}, http.MethodGet)
 	for name, c := range rep.Checks {
 		if strings.Contains(c.Reason, "/") {
 			t.Fatalf("%s reason has a path: %q", name, c.Reason)
@@ -94,9 +196,9 @@ func TestHealthReasonsCarryNoPaths(t *testing.T) {
 
 func TestHealthMethodNotAllowed(t *testing.T) {
 	h := healthChecks{mount: okCheck, engine: okCheck, stateDB: okCheck, timeout: time.Second}
-	rec, _ := serveHealth(t, h, http.MethodPost)
-	if rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("got %d", rec.Code)
+	rec, _ := serveHealth(t, &h, http.MethodPost)
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodGet {
+		t.Fatalf("got %d %v", rec.Code, rec.Header())
 	}
 }
 

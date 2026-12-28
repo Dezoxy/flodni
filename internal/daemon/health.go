@@ -11,13 +11,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"flodni/internal/config"
 )
 
-// healthCheckTimeout bounds each check. A hung FUSE mount blocks stat and
+// healthCheckTimeout bounds each caller's wait. A hung FUSE mount blocks stat and
 // readdir in the kernel, so a check that cannot answer in time reports
 // "timeout" instead of holding the handler (and the container health check).
 const healthCheckTimeout = 2 * time.Second
@@ -36,6 +37,14 @@ type healthChecks struct {
 	// warnings lists the advisory warnings (nil = none). It must read memory only: it
 	// is not a check, and it never changes the status or the HTTP code.
 	warnings func() []string
+
+	mu      sync.Mutex
+	running map[string]*pendingCheck
+}
+
+type pendingCheck struct {
+	done   chan struct{}
+	result checkResult
 }
 
 type healthReport struct {
@@ -45,16 +54,33 @@ type healthReport struct {
 	Warnings []string `json:"warnings"`
 }
 
-// runCheck runs fn in its own goroutine and gives up after d. A check stuck in
-// the kernel keeps its goroutine, which is the price of not hanging the caller.
-func runCheck(d time.Duration, fn func() checkResult) checkResult {
-	done := make(chan checkResult, 1)
-	go func() { done <- fn() }()
-	t := time.NewTimer(d)
+// A timeout ends only this caller's wait. A blocked kernel call keeps its
+// slot until it returns, so repeated requests cannot start more copies.
+func (h *healthChecks) runCheck(name string, fn func() checkResult) checkResult {
+	t := time.NewTimer(h.timeout)
 	defer t.Stop()
+
+	h.mu.Lock()
+	check := h.running[name]
+	if check == nil {
+		if h.running == nil {
+			h.running = make(map[string]*pendingCheck)
+		}
+		check = &pendingCheck{done: make(chan struct{})}
+		h.running[name] = check
+		go func() {
+			check.result = fn()
+			h.mu.Lock()
+			delete(h.running, name)
+			close(check.done) // Publishes the result to all current waiters.
+			h.mu.Unlock()
+		}()
+	}
+	h.mu.Unlock()
+
 	select {
-	case r := <-done:
-		return r
+	case <-check.done:
+		return check.result
 	case <-t.C:
 		return checkResult{Reason: "timeout"}
 	}
@@ -72,7 +98,7 @@ func healthStatus(mount, engine, db checkResult) string {
 	return "ok"
 }
 
-func (h healthChecks) report() healthReport {
+func (h *healthChecks) report() healthReport {
 	fns := map[string]func() checkResult{"mount": h.mount, "engine": h.engine, "state_db": h.stateDB}
 	type named struct {
 		name string
@@ -80,7 +106,7 @@ func (h healthChecks) report() healthReport {
 	}
 	out := make(chan named, len(fns))
 	for name, fn := range fns {
-		go func() { out <- named{name, runCheck(h.timeout, fn)} }()
+		go func() { out <- named{name, h.runCheck(name, fn)} }()
 	}
 	checks := make(map[string]checkResult, len(fns))
 	for range fns {
@@ -99,7 +125,7 @@ func (h healthChecks) report() healthReport {
 }
 
 // handler serves GET /api/health: 200 when ok, 503 otherwise.
-func (h healthChecks) handler(w http.ResponseWriter, r *http.Request) {
+func (h *healthChecks) handler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -119,8 +145,8 @@ func (h healthChecks) handler(w http.ResponseWriter, r *http.Request) {
 // newHealthChecks wires the real checks. The engine check is HTTP, not
 // in-process: GoStorm keeps its torrent session private, and GET /echo also
 // proves the port the library and the bridge's callers use is answering.
-func newHealthChecks() healthChecks {
-	return healthChecks{
+func newHealthChecks() *healthChecks {
+	return &healthChecks{
 		mount:    checkMount,
 		engine:   checkEngine,
 		stateDB:  checkStateDB,
