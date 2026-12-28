@@ -1347,7 +1347,7 @@ class ClientHistoryObserver:
             or any(old is job for _, old in self._retired)
         )
 
-    def removed(self, job, *, observed_at=None):
+    def removed(self, job, *, observed_at=None, credit=None):
         """Queue a final check without waiting for a client or the counts writer."""
         if observed_at is None:
             observed_at = time.time()
@@ -1362,7 +1362,7 @@ class ClientHistoryObserver:
             if self._polling is job:
                 self._polling = None
             if len(self._finals) < self._capacity:
-                self._finals[id(job)] = (job, observed_at)
+                self._finals[id(job)] = (job, observed_at, credit)
             else:
                 self._overflow[job["category"]] += 1
                 self._retire(job)
@@ -1480,12 +1480,15 @@ class ClientHistoryObserver:
         except Exception:  # noqa: BLE001 - a retry could double count an already committed write
             log("Client history counts unavailable")
 
-    def _finish(self, job, cutoff):
+    def _finish(self, job, cutoff, credit=None):
         # The worker holds no locks here. Queue delays never move the cutoff.
         remaining = int(cutoff) + 1 - time.time()
         if remaining > 0:
             time.sleep(min(remaining, 1))
-        self._report(job["category"], self._read(job, cutoff, final=True))
+        result = self._read(job, cutoff, final=True)
+        if credit is not None:
+            credit(result["outcome"])
+        self._report(job["category"], result)
         with self._condition:
             self._retire(job)
             self._finishing = None
@@ -2167,6 +2170,373 @@ def count_client_history(category, result, *, jobs, overflow):
     count(category, **changes)
 
 
+class StatsWriter:
+    @contextlib.contextmanager
+    def writer(self):
+        stop = threading.Event()
+
+        def run():
+            try:
+                while not stop.wait(ADMISSION_FLUSH):
+                    self.flush(directory)
+                    if self.degraded:
+                        return
+                self.flush(directory)
+            finally:
+                os.close(directory)
+
+        directory = None
+        try:
+            # A slow final flush must retain the writer lock and its own fd.
+            directory = os.dup(self.directory)
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+        except (OSError, RuntimeError):
+            if directory is not None:
+                os.close(directory)
+            self.degrade()
+            yield
+            return
+        try:
+            yield
+        finally:
+            stop.set()
+            worker.join(1)
+            if worker.is_alive():
+                with contextlib.suppress(OSError, ValueError):
+                    log("Bridge statistics still draining at shutdown")
+
+
+SUBMISSION_FILE = "submissions.json"
+SUBMISSION_LIMIT = 512 << 10
+SUBMISSION_MAX = 2048
+SUBMISSION_FIELDS = (
+    "accepted",
+    "pending",
+    "imported",
+    "failed",
+    "mixed",
+    "partial",
+    "unknown",
+)
+SUBMISSION_SOURCES = {"Torrent": "torrents.json", "Usenet": "usenet.json"}
+
+
+def submission_tag(stamp, key=""):
+    # The generation changes on every journal publication, even for
+    # byte-identical same-second re-grabs. Never persist the underlying key.
+    return hashlib.sha256(f"{stamp}/{key}".encode()).hexdigest()
+
+
+def submission_stamp(directory, name):
+    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    if stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.geteuid():
+        raise ValueError
+    return stats_stamp(info)
+
+
+def validate_submissions(data, today):
+    if (
+        not isinstance(data, dict)
+        or set(data) != {"version", "days", "active"}
+        or type(data["version"]) is not int
+        or data["version"] != 1
+        or not isinstance(data["days"], dict)
+        or len(data["days"]) > 30
+        or not isinstance(data["active"], dict)
+        or data["active"].keys() - SUBMISSION_SOURCES.keys()
+    ):
+        raise ValueError
+    days = data["days"]
+    retained_days(days, today)
+    pending = Counter()
+    for day, groups in days.items():
+        if not isinstance(groups, dict) or not groups:
+            raise ValueError
+        for category, row in groups.items():
+            if (
+                category not in DASHBOARD_SOURCES
+                or not isinstance(row, dict)
+                or set(row) != set(SUBMISSION_FIELDS)
+                or any(type(n) is not int or not 0 <= n < 1 << 53 for n in row.values())
+                or not row["accepted"]
+                or sum(row.values()) != 2 * row["accepted"]
+            ):
+                raise ValueError
+            pending[day, category] = row["pending"]
+    for kind, group in data["active"].items():
+        if not isinstance(group, list) or len(group) != 2:
+            raise ValueError
+        generation, bindings = group
+        if (
+            not re.fullmatch("[0-9a-f]{64}", generation)
+            or not isinstance(bindings, dict)
+            or not 0 < len(bindings) <= SUBMISSION_MAX
+        ):
+            raise ValueError
+        for token, binding in bindings.items():
+            if (
+                not re.fullmatch("[0-9a-f]{64}", token)
+                or not isinstance(binding, list)
+                or len(binding) != 2
+            ):
+                raise ValueError
+            day, category = binding
+            if (day, category) not in pending or (category in CATEGORIES) != (
+                kind == "Torrent"
+            ):
+                raise ValueError
+            pending[day, category] -= 1
+    if any(pending.values()):
+        raise ValueError
+
+
+class SubmissionDays(StatsWriter):
+    """One bounded ledger. Job locks precede this lock, never the reverse.
+    Only the writer touches the optional file after startup.
+    """
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.lock = threading.Lock()
+        self.days = {}
+        self.live = {kind: {} for kind in SUBMISSION_SOURCES}
+        self.generations = {}
+        self.previous = {}
+        self.stamp = None
+        self.dirty = self.degraded = False
+        try:
+            self.load()
+        except STATS_ERRORS:
+            self.degrade()
+
+    def degrade(self):
+        with self.lock:
+            self._degrade_locked()
+
+    def _degrade_locked(self):
+        # No future pruning or attribution is possible until restart.
+        self.degraded = True
+        self.live.clear()
+        self.previous.clear()
+        self.generations.clear()
+        self.days.clear()
+
+    def load(self):
+        try:
+            self.stamp = submission_stamp(self.directory, SUBMISSION_FILE)
+        except FileNotFoundError:
+            return
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        with os.fdopen(
+            os.open(SUBMISSION_FILE, flags, dir_fd=self.directory), "rb"
+        ) as stream:
+            raw = stream.read(SUBMISSION_LIMIT + 1)
+            if (
+                len(raw) > SUBMISSION_LIMIT
+                or stats_stamp(os.fstat(stream.fileno())) != self.stamp
+            ):
+                raise ValueError
+        data = json.loads(raw, object_pairs_hook=stats_fields)
+        today = stats_day()
+        validate_submissions(data, today)
+        self.days = retained_days(data["days"], today)
+        self.dirty = len(data["days"]) != len(self.days)
+        for kind, (generation, bindings) in data["active"].items():
+            # Check before startup recovery replaces either journal.
+            try:
+                current = submission_stamp(self.directory, SUBMISSION_SOURCES[kind])
+            except (OSError, ValueError):
+                current = None
+            if current and generation == submission_tag(current):
+                self.previous[kind] = generation, bindings
+            else:
+                self.abandon(bindings)
+
+    def abandon(self, bindings):
+        for day, category in bindings.values():
+            if day in self.days:
+                row = self.days[day][category]
+                row["pending"] -= 1
+                row["unknown"] += 1
+        self.dirty = True
+
+    def restored(self):
+        # A disabled or unreadable journal has no current identity to follow.
+        for _, bindings in self.previous.values():
+            self.abandon(bindings)
+        self.previous.clear()
+
+    def prune(self, today):
+        days = retained_days(self.days, today)
+        if len(days) != len(self.days):
+            self.days = days
+            for kind, entries in self.live.items():
+                self.live[kind] = {k: v for k, v in entries.items() if v[0] in days}
+            self.dirty = True
+
+    def committed(self, kind, rows, stamp, claims, claimed):
+        # Called after a successful journal sync under its owning lock.
+        with self.lock:
+            if self.degraded:
+                return
+            try:
+                if not stamp:
+                    raise ValueError
+                today = stats_day()
+                self.prune(today)
+                live = self.live[kind]
+                if previous := self.previous.pop(kind, None):
+                    generation, bindings = previous
+                    for key, job in rows.items():
+                        token = submission_tag(generation, key)
+                        binding = bindings.get(token)
+                        if binding and binding[1] == job["category"]:
+                            if binding[0] in self.days:
+                                live[key] = tuple(binding)
+                            del bindings[token]
+                    if bindings:  # Impossible in the same journal generation.
+                        raise ValueError
+                for key, (day, category) in list(live.items()):
+                    job = rows.get(key)
+                    if key in claims or not job or job["category"] != category:
+                        result = "unknown"
+                    elif job.get("state") == "error" or job.get("status") == "Failed":
+                        result = "failed"
+                    else:
+                        continue
+                    counts = self.days[day][category]
+                    counts["pending"] -= 1
+                    counts[result] += 1
+                    del live[key]
+                for key in claims:
+                    category = rows[key]["category"]
+                    if claimed > today or (today - claimed).days >= 30:
+                        raise ValueError
+                    day = claimed.isoformat()
+                    counts = self.days.setdefault(day, {}).setdefault(
+                        category, dict.fromkeys(SUBMISSION_FIELDS, 0)
+                    )
+                    if counts["accepted"] >= (1 << 53) - 1:
+                        raise ValueError
+                    counts["accepted"] += 1
+                    if len(live) < SUBMISSION_MAX:
+                        live[key] = day, category
+                        counts["pending"] += 1
+                    else:
+                        counts["unknown"] += 1
+                self.generations[kind] = submission_tag(stamp)
+                self.dirty = True
+            except (KeyError, *STATS_ERRORS):
+                self._degrade_locked()
+
+    def receipt(self, kind, key):
+        # Capture before deleting an eligible row. Only a durable removal can
+        # enqueue this one-shot receipt with that exact final observation.
+        with self.lock:
+            if self.degraded:
+                return {}
+            binding = self.live[kind].get(key)
+        if not binding:
+            return {}
+        day, category = binding
+
+        def credit(result):
+            nonlocal binding
+            with self.lock:
+                if not binding or self.degraded or day not in self.days:
+                    return
+                binding = None
+                if result in ("imported", "failed", "mixed", "partial"):
+                    counts = self.days[day][category]
+                    counts["unknown"] -= 1
+                    counts[result] += 1
+                    self.dirty = True
+
+        return {"credit": credit}
+
+    def flush(self, directory=None):
+        directory = self.directory if directory is None else directory
+        try:
+            with self.lock:
+                if self.degraded:
+                    return
+                today = stats_day()
+                self.prune(today)
+                if not self.dirty:
+                    return
+                days = {
+                    day: {c: r.copy() for c, r in groups.items()}
+                    for day, groups in self.days.items()
+                }
+                live = [
+                    (kind, self.generations[kind], entries.copy())
+                    for kind, entries in self.live.items()
+                    if entries
+                ]
+                self.dirty = False
+            active = {
+                kind: [
+                    generation,
+                    {
+                        submission_tag(generation, key): list(v)
+                        for key, v in entries.items()
+                    },
+                ]
+                for kind, generation, entries in live
+            }
+            del live
+            data = {"version": 1, "days": days, "active": active}
+            validate_submissions(data, today)
+
+            def unchanged():
+                if not os.path.samestat(
+                    os.fstat(directory), os.stat(STATE_DIR, follow_symlinks=False)
+                ):
+                    return False
+                try:
+                    return submission_stamp(directory, SUBMISSION_FILE) == self.stamp
+                except FileNotFoundError:
+                    return self.stamp is None
+
+            self.stamp = save_journal(
+                STATE_DIR / SUBMISSION_FILE,
+                data,
+                guard=unchanged,
+                limit=SUBMISSION_LIMIT,
+            )
+            if not self.stamp:
+                raise ValueError
+        except (FilingCancelled, KeyError, *STATS_ERRORS):
+            self.degrade()
+
+    def snapshot(self):
+        if not self.lock.acquire(blocking=False):
+            return None
+        try:
+            if self.degraded:
+                return None
+            today = stats_day()
+            days = retained_days(self.days, today)
+            rows = []
+            for day in sorted(days, reverse=True):
+                for category, counts in days[day].items():
+                    app, protocol = DASHBOARD_SOURCES[category]
+                    rows.append(
+                        {
+                            "day": day,
+                            "app": app,
+                            "protocol": protocol,
+                            "counts": counts.copy(),
+                        }
+                    )
+            return {"today": today.isoformat(), "rows": rows}
+        except STATS_ERRORS:
+            return None
+        finally:
+            self.lock.release()
+
+
 class JournalOutcomes:
     """Per-journal evidence protected by the owning store lock."""
 
@@ -2292,6 +2662,9 @@ def save_journal(path, rows, *, indent=None, guard=None, limit=None):
                 )
                 published = True
                 os.fsync(directory)
+                # Optional evidence must never turn a committed job into an error.
+                with contextlib.suppress(OSError, ValueError):
+                    return stats_stamp(os.fstat(stream.fileno()))
             finally:
                 if not published:
                     with contextlib.suppress(FileNotFoundError):
@@ -2309,6 +2682,29 @@ class JobJournal:
     """The owning lock serializes publication, the pause and all later writers."""
 
     paused = False
+    claims = ()
+    claimed = None
+
+    @contextlib.contextmanager
+    def admitting(self, keys):
+        # A journal sync can cross midnight. One batch has one claim day,
+        # and only publish() can credit it after the directory sync.
+        if Bridge.submissions is not None:
+            try:
+                self.claimed = stats_day()
+                self.claims = keys
+            except STATS_ERRORS:
+                Bridge.submissions.degrade()
+        try:
+            yield
+        finally:
+            self.claims = ()
+            self.claimed = None
+
+    def receipt(self, kind, key, job):
+        if Bridge.submissions is not None and _history_eligible(job, final=True):
+            return Bridge.submissions.receipt(kind, key)
+        return {}
 
     def require_writable(self):
         if self.paused:
@@ -2317,7 +2713,7 @@ class JobJournal:
     def publish(self, kind, rows, **options):
         self.require_writable()
         try:
-            save_journal(self.path, rows, **options)
+            stamp = save_journal(self.path, rows, **options)
         except JournalPublished:
             self.paused = True
             log(
@@ -2325,6 +2721,8 @@ class JobJournal:
             )
             raise
         self.outcomes.committed(rows)
+        if Bridge.submissions is not None:
+            Bridge.submissions.committed(kind, rows, stamp, self.claims, self.claimed)
 
 
 class FilingCancelled(Exception):
@@ -3135,8 +3533,9 @@ class Store(JobJournal):
                     log("Torrent filing worker unavailable")
                     return False, None
                 self.workers += 1
-            self.commit(self.torrents | {h: item[0] for h, item in batch.items()})
-            admission = received, import_clock()
+            with self.admitting(batch.keys()):
+                self.commit(self.torrents | {h: item[0] for h, item in batch.items()})
+                admission = received, import_clock()
             self.pending.update(batch)
             for key, (job, _, _) in batch.items():
                 job.admission = admission
@@ -3342,12 +3741,13 @@ class Store(JobJournal):
             job = self.torrents.get(info_hash)
             if job is None:
                 return
+            receipt = self.receipt("Torrent", info_hash, job)
             self.persist(info_hash, None)
             self.outcomes.removed(info_hash, job)
             # Notify only after the lock is released, including early exits
             # from staging cleanup. A failed journal write never registers.
             if observer:
-                removed.callback(observer.removed, job, observed_at=cutoff)
+                removed.callback(observer.removed, job, observed_at=cutoff, **receipt)
             self.pending.pop(info_hash, None)
             if not delete_files or not job.get("content_path"):
                 return
@@ -3787,7 +4187,7 @@ def admission_totals(days):
     return totals
 
 
-class UsenetActivity:
+class UsenetActivity(StatsWriter):
     """Process counters and bounded observations, independent of job recovery."""
 
     def __init__(self, directory=None):
@@ -3875,41 +4275,6 @@ class UsenetActivity:
             )
         except STATS_ERRORS:
             self.degrade()
-
-    @contextlib.contextmanager
-    def writer(self):
-        stop = threading.Event()
-
-        def run():
-            try:
-                while not stop.wait(ADMISSION_FLUSH):
-                    self.flush(directory)
-                    if self.degraded:
-                        return
-                self.flush(directory)
-            finally:
-                os.close(directory)
-
-        directory = None
-        try:
-            # A slow final flush must retain the writer lock and its own fd.
-            directory = os.dup(self.directory)
-            worker = threading.Thread(target=run, daemon=True)
-            worker.start()
-        except (OSError, RuntimeError):
-            if directory is not None:
-                os.close(directory)
-            self.degrade()
-            yield
-            return
-        try:
-            yield
-        finally:
-            stop.set()
-            worker.join(1)
-            if worker.is_alive():
-                with contextlib.suppress(OSError, ValueError):
-                    log("Bridge admission statistics still draining at shutdown")
 
     def admission_snapshot(self):
         if self.directory is None or not self.lock.acquire(blocking=False):
@@ -4677,7 +5042,8 @@ class Usenet(JobJournal):
                     target=file_if_committed, args=(uid, data), daemon=True
                 ).start()
                 started = True
-                self.save()
+                with self.admitting((uid,)):
+                    self.save()
             except Exception:
                 if uid is not None and not self.paused:
                     self.jobs.pop(uid, None)
@@ -4878,6 +5244,7 @@ class Usenet(JobJournal):
             clean_links = job["status"] == "Paused" or (
                 fields.get("del_files") == "1" and job["status"] == "Completed"
             )
+            receipt = self.receipt("Usenet", uid, job)
             del self.jobs[uid]
             try:
                 # A failed journal write must leave the completed job readable.
@@ -4889,7 +5256,7 @@ class Usenet(JobJournal):
                 raise
             self.outcomes.removed(uid, job)
             if observer:
-                removed.callback(observer.removed, job, observed_at=cutoff)
+                removed.callback(observer.removed, job, observed_at=cutoff, **receipt)
             self.rejection_messages.pop(uid, None)
             self.admitted_at.pop(uid, None)
             record = self.record_manifest(job)
@@ -4989,6 +5356,7 @@ class Bridge(BaseHTTPRequestHandler):
     server_version = "flodni-bridge"
     store = None
     counts = None
+    submissions = None
     history = None
     password = None
     sessions: ClassVar[set[str]] = set()
@@ -5781,6 +6149,10 @@ class StatusHandler(BaseHTTPRequestHandler):
             counts = Bridge.counts
             if counts is not None:
                 snapshot["history"] = dashboard_history(counts)
+            if Bridge.submissions is not None and (
+                submissions := Bridge.submissions.snapshot()
+            ):
+                snapshot["submissions"] = submissions
             text = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False)
         except (KeyError, TypeError, ValueError):
             return self.reply(503, "Status unavailable")
@@ -7129,6 +7501,8 @@ def main(args):
         # Daemon writers can outlive serve_forever() during exception
         # handling. Only the OS may close this descriptor after startup.
         startup.pop_all()
+        if not Bridge.submissions.degraded:
+            lifetime.enter_context(Bridge.submissions.writer())
         if Bridge.usenet is not None and not Bridge.usenet.activity.degraded:
             lifetime.enter_context(Bridge.usenet.activity.writer())
         try:
@@ -7151,6 +7525,7 @@ def start_server(port, directory):
     except (OSError, ValueError, RecursionError):
         sys.exit("Bridge torrent state unavailable")
     Bridge.counts = DailyCounts(directory)
+    Bridge.submissions = SubmissionDays(directory)
     try:
         LINK_ROOT.mkdir(parents=True, exist_ok=True)
         # Arr health checks expect category folders before the first grab.
@@ -7165,6 +7540,7 @@ def start_server(port, directory):
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         sys.exit("Bridge torrent state unavailable")
     Bridge.usenet = Usenet.from_env(directory)
+    Bridge.submissions.restored()
     try:
         Bridge.password = (KEY_DIR / "cloud-bridge-password").read_text().strip()
     except (OSError, ValueError):

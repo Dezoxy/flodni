@@ -260,6 +260,19 @@ only on current jobs while retained in memory.
 [History tests](../../bridge/tests/test_dashboard_history.py) exercise the UTC
 boundary, counter failures and the combined response limit with synthetic data.
 
+## Jobs by submission date
+
+The optional top-level `submissions` object is independent of `history`.
+It has `today` and up to 120 `rows` over the same 30 UTC dates. Each row
+uses `day`, `app`, `protocol` and `counts`. Rows run newest first. The
+positive `accepted` count equals the sum of `pending`, `imported`, `failed`,
+`mixed`, `partial` and `unknown`. Every field is present, including real
+zeros. An absent row means no recorded claims for that source and date.
+An older Bridge, busy lock or unusable store can omit the whole object.
+
+Only aggregate counts leave Bridge. See
+[submission outcomes and retention](history.md#jobs-by-submission-date).
+
 ## Usenet activity
 
 The optional top-level `usenet_activity` object shows activity since Bridge

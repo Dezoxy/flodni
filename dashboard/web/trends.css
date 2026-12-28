@@ -226,3 +226,11 @@
   .tr-pair-totals dt { font-size: .82rem; }
   .tr-pairs:has(:nth-child(30)) .tr-pair { flex-basis: calc(100% / 6); min-width: 24px; }
 }
+
+.tr-submissions .tr-body { display: grid; gap: 14px; padding: 16px var(--gutter); }
+.tr-period { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.tr-outcomes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 100px), 1fr)); gap: 12px; }
+.tr-outcomes dt { color: var(--muted); font-size: .9rem; }
+.tr-outcomes dd { font: 600 1.3rem var(--mono); margin-top: 5px; }
+.tr-result { font-weight: 600; }
+.tr-submissions .muted { font-size: .92rem; line-height: 1.5; }

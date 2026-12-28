@@ -270,6 +270,14 @@ const jobs = [
 ];
 const today = '2027-01-02';
 const bridge = { version: '2026.12.1', total_jobs: jobs.length, truncated: false, jobs,
+  submissions: { today, rows: [
+    { day: today, app: 'sonarr', protocol: 'usenet', counts: {
+      accepted: 5, pending: 0, imported: 3, failed: 2, mixed: 0, partial: 0, unknown: 0 } },
+    { day: today, app: 'radarr', protocol: 'torrent', counts: {
+      accepted: 7, pending: 1, imported: 3, failed: 2, mixed: 0, partial: 0, unknown: 1 } },
+    { day: '2026-12-27', app: 'sonarr', protocol: 'usenet', counts: {
+      accepted: 5, pending: 0, imported: 1, failed: 2, mixed: 1, partial: 1, unknown: 0 } },
+  ] },
   history: { status: 'ok', today, rows: [
     { day: today, app: 'sonarr', protocol: 'usenet', counts: { jobs: 5, rejected: 2, client_failed_rows: 6, staged: 4, client_imported_jobs: 1 } },
     { day: today, app: 'radarr', protocol: 'torrent', counts: { jobs: 7, staged: 5, client_imported_jobs: 3 } },

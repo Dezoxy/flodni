@@ -219,18 +219,22 @@ class FilingFairness(LocalBridgeTest):
             b = self.load_bridge()
             (self.root / "cloud-bridge-password").write_text("synthetic")
 
-            def stop():
+            # Block only the filing workers. The submission writer must
+            # start before serve_forever and flush its own descriptor on exit.
+            @patch.object(b.threading.Thread, "start")
+            def stop(launch):
                 for n, category in enumerate((TV, MOVIE), 1):
                     self.assertTrue(
                         b.Bridge.store.claim(
                             [(key(n), "Synthetic", None, None)], category
                         )
                     )
+                self.assertEqual(launch.call_count, 2)
+                self.assertEqual(set(b.Bridge.store.pending), {key(1), key(2)})
                 raise b._StopServing
 
             with (
                 patch.object(b, "BridgeServer") as server,
-                patch.object(b.threading.Thread, "start"),
                 patch.object(b.time, "sleep"),
             ):
                 server.return_value.serve_forever.side_effect = stop
@@ -239,6 +243,7 @@ class FilingFairness(LocalBridgeTest):
                 finally:
                     os.close(b.Bridge.counts.directory)
                 server.return_value.server_close.assert_called_once()
+            self.assertTrue((self.root / b.SUBMISSION_FILE).is_file())
             rows = json.loads((self.root / "torrents.json").read_bytes())
             self.assertEqual(len(rows), 2)
             for job in rows.values():
@@ -246,7 +251,7 @@ class FilingFairness(LocalBridgeTest):
                     job.keys(), b.Store.new_job(key(1), "Synthetic", TV).keys()
                 )
                 self.assertEqual(job["state"], "metaDL")
-            b.Bridge.counts = None
+            b.Bridge.counts = b.Bridge.submissions = None
             with patch.object(b.threading.Thread, "start") as launch:
                 store = b.Store(self.root / "torrents.json")
                 launch.assert_not_called()

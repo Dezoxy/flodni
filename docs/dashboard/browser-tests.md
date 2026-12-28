@@ -140,7 +140,9 @@ focus, unchanged browser storage and clearing on a view change.
   transfer windows. Keyboard focus stays on the expanded explanation.
 - `#trends` opens the breakdown and compares one, seven and thirty UTC days.
   It selects a source and a row counter and checks that missing
-  observations show a dash.
+  observations show a dash. It also checks submission days on mobile,
+  keyboard focus, a resolved import percentage and withheld percentages
+  for incomplete or inconsistent evidence.
 - `#movies-tv` switches between List and Grid while paging through 25
   movies. It searches by title, switches to TV, filters episodes by warm
   policy and switches back. The suite also filters file evidence, checks

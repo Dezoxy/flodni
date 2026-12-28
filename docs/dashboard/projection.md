@@ -212,5 +212,11 @@ a valid date produces `degraded` with no rows. Without a valid date the
 object is omitted. Either way, current jobs remain available. An empty
 `busy` or `degraded` result cannot establish that no events occurred.
 
+The same date, ordering and uniqueness limits apply independently to
+[submission counts](../bridge/dashboard.md#jobs-by-submission-date).
+Every `submissions` row requires the seven exact nonnegative safe integer
+counts. The six outcomes must sum to a positive accepted count. Malformed
+rows omit the entire section while preserving event history and jobs.
+
 The [tests](../../dashboard/projection_test.go) use synthetic responses
 for both sources. Run `go test -race ./...` from `dashboard/`.

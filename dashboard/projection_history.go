@@ -19,7 +19,7 @@ func historyProjection(in fields) output {
 	if !oneOf(status, "ok", "busy", "degraded") {
 		return out
 	}
-	rows := historyRows(in["rows"], anchor)
+	rows := historyRows(in["rows"], anchor, false)
 	if rows == nil || status != "ok" && len(rows) != 0 {
 		return out
 	}
@@ -27,7 +27,34 @@ func historyProjection(in fields) output {
 	return out
 }
 
-func historyRows(raw json.RawMessage, today time.Time) []output {
+// This optional sibling counts jobs by acceptance day, independent of events.
+func submissionsProjection(in fields) output {
+	today, ok := read[string](in["today"])
+	anchor, err := time.Parse(time.DateOnly, today)
+	if len(in) != 2 || !ok || err != nil || anchor.Year() < 1 {
+		return nil
+	}
+	rows := historyRows(in["rows"], anchor, true)
+	if rows == nil {
+		return nil
+	}
+	return output{"today": today, "rows": rows}
+}
+
+func submissionCounts(in fields, out output) bool {
+	if len(in) != 7 || !in.counts(out, "accepted pending imported failed mixed partial unknown", false) {
+		return false
+	}
+	var total int64
+	for name, n := range out {
+		if name != "accepted" {
+			total += n.(int64)
+		}
+	}
+	return total > 0 && total == out["accepted"]
+}
+
+func historyRows(raw json.RawMessage, today time.Time, submissions bool) []output {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if start, err := dec.Token(); err != nil || start != json.Delim('[') {
 		return nil
@@ -56,9 +83,15 @@ func historyRows(raw json.RawMessage, today time.Time) []output {
 			return nil
 		}
 		values := output{}
-		for event := range counts {
-			if !historyEvent(protocol, event) || !counts.counts(values, event, false) || values[event] == int64(0) {
+		if submissions {
+			if len(row) != 4 || !submissionCounts(counts, values) {
 				return nil
+			}
+		} else {
+			for event := range counts {
+				if !historyEvent(protocol, event) || !counts.counts(values, event, false) || values[event] == int64(0) {
+					return nil
+				}
 			}
 		}
 		rows = append(rows, output{"day": day, "app": app, "protocol": protocol, "counts": values})
