@@ -4,6 +4,17 @@ What is being worked on, in order. A step may span independently tested pull
 requests. Each merges only after review and all required checks pass.
 [ideas.md](ideas.md) holds what is not planned yet.
 
+## Plex details for a file opened more than once
+
+**[PLANNED]** Keep the viewer, device, state and progress visible when
+one fresh Plex session matches a torrent file opened through several
+handles. Require the exact same file and stable opens. Show that reads
+are combined across opens in Overview, Live network and Playback.
+Keep individual reader timing and rates separate from the viewer.
+Withhold names when more than one Plex session matches the file.
+Keep existing privacy settings, screen sharing and playback controls.
+Test paused playback, duplicate viewers, stale samples and reopens.
+
 ## Core, Dashboard and Bridge reliability plan
 
 All 30 items below are implemented in source. The numbers follow the
