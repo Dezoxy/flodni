@@ -288,10 +288,14 @@ function journalSnapshot() {
     outcome: 'unknown', readiness_hold: true };
   const current = jobs.with(2, { ...jobs[2], app: 'sonarr', outcome: 'partial', age_seconds: 0,
     import_evidence: { targets: 3, imported: 1, failed: 0, ignored: 2 } });
-  current[3] = { ...current[3], age_seconds: 70 };
+  current[1] = { ...current[1], timing_ms: { admission: 34, staging: 1234, confirmation: 37000 },
+    import_evidence: { targets: 1, imported: 1, failed: 0, ignored: 0 } };
+  current[2].timing_ms = { admission: 0, staging: 57 };
+  current[3] = { ...current[3], age_seconds: 70, timing_ms: { admission: 120, staging: 70000 } };
   current.push({ ...current[2], title: 'Winter Atlas S02', outcome: 'mixed', age_seconds: 90000,
     import_evidence: { targets: 4, imported: 2, failed: 1, ignored: 1 } });
   current.push({ ...jobs[2], title: 'Paper Lanterns', queue_reason: 'import_blocked',
+    timing_ms: { admission: 4, staging: 2000, waiting: 62000 },
     import_evidence: { targets: 1, imported: 0, failed: 0, ignored: 0 }, statusMessages: [marker] },
   { ...jobs[3], title: 'Winter Atlas S03', stage: 'staged', queue_reason: 'import_pending',
     import_evidence: { targets: 4, imported: 0, failed: 0, ignored: 0 } });
@@ -486,7 +490,7 @@ function source(name, token, lab) {
       const snapshot = journalSnapshot();
       const hold = snapshot.jobs.find(row => row.readiness_hold);
       data = { ...snapshot, page: Number(page), schema: 1, batch };
-      if (page === '1') data.jobs = [...Array(30).fill(hold), { ...hold, title: 'Little Lighthouse', age_seconds: 190000 }];
+      if (page === '1') data.jobs = [...Array(30).fill(hold), { ...hold, title: 'Little Lighthouse', age_seconds: 190000, timing_ms: { admission: 6 } }];
     }
     if (route === 'bridge' && lab.invalidBridgeVersion) data = { ...journalSnapshot(), version: 'unsupported' };
     if (route === 'bridge' && lab.emptyProbes) {

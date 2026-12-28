@@ -1192,6 +1192,69 @@ def _history_eligible(job, *, final=False):
     return False
 
 
+def import_clock():
+    # Optional monotonic measurements must never affect journal publication.
+    try:
+        return time.perf_counter_ns()
+    except (OSError, OverflowError):
+        return None
+
+
+class LiveJob(dict):
+    """Clock readings travel with the exact attempt, never its serialized keys."""
+
+    __slots__ = ("admission", "confirmation", "staged")
+
+    def __init__(self, row, previous=None):
+        super().__init__(row)
+        # Readiness can replace the pending row several times before staging.
+        self.admission = getattr(previous, "admission", None)
+        self.staged = self.confirmation = None
+
+    def observe(self, result):
+        # Called under the observer lock, after checking cancellation. A later
+        # poll cannot restart this clock, even after eviction from the cache.
+        evidence = result.get("import_evidence")
+        outcome = result["outcome"]
+        if (
+            self.staged is not None
+            and self.confirmation is None
+            and outcome in ("imported", "failed")
+            and evidence
+            and evidence[outcome] == evidence["targets"] > 0
+        ):
+            self.confirmation = outcome, evidence["targets"], import_clock()
+
+    def timing_ms(self, stage, cached):
+        if self.admission is None:
+            return None
+        _, admitted = self.admission
+        intervals = {"admission": self.admission}
+        if stage == "in_progress":
+            intervals["staging"] = admitted, import_clock()
+        elif stage == "staged":
+            if self.staged is None:
+                return None  # The staged row became visible but its sync failed.
+            intervals["staging"] = admitted, self.staged
+            evidence = cached.get("import_evidence") if cached else None
+            if evidence and self.confirmation is not None:
+                outcome, targets, observed = self.confirmation
+                if cached["outcome"] == outcome and evidence["targets"] == targets:
+                    intervals["confirmation"] = self.staged, observed
+            elif evidence and cached["outcome"] == "unknown":
+                intervals["waiting"] = self.staged, import_clock()
+        elapsed = {}
+        for key, (start, end) in intervals.items():
+            if (
+                start is None
+                or end is None
+                or not 0 <= (end - start) // 1_000_000 < 1 << 53
+            ):
+                return None
+            elapsed[key] = (end - start) // 1_000_000
+        return elapsed
+
+
 class ClientHistoryObserver:
     """One optional worker. Polls update cached outcomes, only removals add counts.
 
@@ -1405,6 +1468,8 @@ class ClientHistoryObserver:
             # Retain the original object so a recycled Python id or same-second
             # re-grab of the same hash can never inherit this evidence.
             self._cache.pop(id(job), None)
+            if isinstance(job, LiveJob):
+                job.observe(result)
             self._cache[id(job)] = (job, started, result)
             if len(self._cache) > self._capacity:
                 del self._cache[next(iter(self._cache))]
@@ -2717,7 +2782,7 @@ class ReadinessGate:
                     "attempt": plan["attempt"] + 1,
                     "due": min(now + delay, plan["expires"]),
                 }
-                row = {**job, "readiness": plan}
+                row = LiveJob({**job, "readiness": plan}, job)
                 try:
                     self.store.persist(key, row)
                 except OSError:
@@ -2996,8 +3061,10 @@ class Store(JobJournal):
             "message": "",
         }
 
-    def claim(self, grabs, category):
-        admitted, owner = self._claim(grabs, category)
+    def claim(self, grabs, category, received=...):
+        if received is ...:
+            received = import_clock()
+        admitted, owner = self._claim(grabs, category, received)
         # One warning per accepted add, outside the journal lock. Only two
         # categories are supported, so all cross-category duplicates share an owner.
         if admitted and category in CATEGORIES and owner in CATEGORIES:
@@ -3008,7 +3075,7 @@ class Store(JobJournal):
             )
         return admitted
 
-    def _claim(self, grabs, category):
+    def _claim(self, grabs, category, received):
         """Reserve the whole request and report any duplicate's other category."""
         owner = None
         with (
@@ -3036,7 +3103,7 @@ class Store(JobJournal):
                 ):
                     retries += 1
                 batch[info_hash] = (
-                    self.new_job(info_hash, name, category),
+                    LiveJob(self.new_job(info_hash, name, category)),
                     data,
                     magnet,
                 )
@@ -3069,8 +3136,10 @@ class Store(JobJournal):
                     return False, None
                 self.workers += 1
             self.commit(self.torrents | {h: item[0] for h, item in batch.items()})
+            admission = received, import_clock()
             self.pending.update(batch)
             for key, (job, _, _) in batch.items():
+                job.admission = admission
                 self.outcomes.unstaged[key] = job
             delta.update(
                 jobs=len(batch),
@@ -3137,7 +3206,7 @@ class Store(JobJournal):
         if self.paused or self.torrents.get(key) is not job:
             return
         self.outcomes.unstaged.pop(key, None)
-        held = self.held(job)
+        held = LiveJob(self.held(job), job)
         try:
             self.persist(key, held)
         except JournalPublished:
@@ -3170,7 +3239,10 @@ class Store(JobJournal):
             "due": now,
             "expires": now + READINESS_WINDOW,
         }
-        row = {**job, "readiness": plan, "size": sum(f["size"] for f in plan["files"])}
+        row = LiveJob(
+            {**job, "readiness": plan, "size": sum(f["size"] for f in plan["files"])},
+            job,
+        )
         if not valid_readiness(row, now):
             raise ValueError("invalid torrent readiness")
         with self.outcomes.updating(self.lock):
@@ -3199,16 +3271,19 @@ class Store(JobJournal):
                 return False
             self.outcomes.unstaged.pop(info_hash, None)
             with stage_torrent(job, paths, aliases=aliases) as folder:
-                completed = {
-                    **job,
-                    "state": "stoppedUP",
-                    "progress": 1,
-                    "size": size,
-                    "content_path": str(folder),
-                    "completion_on": int(time.time()),
-                    "files": entries,
-                    "message": "",
-                }
+                completed = LiveJob(
+                    {
+                        **job,
+                        "state": "stoppedUP",
+                        "progress": 1,
+                        "size": size,
+                        "content_path": str(folder),
+                        "completion_on": int(time.time()),
+                        "files": entries,
+                        "message": "",
+                    },
+                    job,
+                )
                 if verified:
                     completed.pop("readiness")
                     # Keep the original row current through serialization so
@@ -3218,6 +3293,7 @@ class Store(JobJournal):
                     self.torrents = rows
                 else:
                     self.persist(info_hash, completed)
+                completed.staged = import_clock()
         if verified:
             log("Torrent readiness verified")
         count(job["category"], staged=1)
@@ -3229,7 +3305,7 @@ class Store(JobJournal):
             if self.paused or self.torrents.get(info_hash) is not job:
                 return False
             self.outcomes.unstaged.pop(info_hash, None)
-            failed = {**job, "state": "error", "message": reason}
+            failed = LiveJob({**job, "state": "error", "message": reason}, job)
             try:
                 self.persist(info_hash, failed)
             except JournalPublished:
@@ -4545,7 +4621,9 @@ class Usenet(JobJournal):
                 return uid
         raise OSError("no unique Usenet staging folder")
 
-    def add(self, category, filename, data):
+    def add(self, category, filename, data, received=...):
+        if received is ...:
+            received = import_clock()
         digest = hashlib.sha256(data).hexdigest()
         with submission(category, 1) as delta, self.outcomes.updating(self.lock):
             self.require_writable()
@@ -4581,15 +4659,17 @@ class Usenet(JobJournal):
             try:
                 name = release_title(filename)
                 uid = self.fresh_id(category, name)
-                self.jobs[uid] = {
-                    "nzo_id": uid,
-                    "category": category,
-                    "digest": digest,
-                    "name": name,
-                    "status": "Queued",
-                    "bytes": 0,
-                    "fail_message": "",
-                }
+                self.jobs[uid] = LiveJob(
+                    {
+                        "nzo_id": uid,
+                        "category": category,
+                        "digest": digest,
+                        "name": name,
+                        "status": "Queued",
+                        "bytes": 0,
+                        "fail_message": "",
+                    }
+                )
                 threading.Thread(
                     target=file_if_committed, args=(uid, data), daemon=True
                 ).start()
@@ -4603,6 +4683,7 @@ class Usenet(JobJournal):
                 )
                 self.release_slot()
                 raise
+            self.jobs[uid].admission = received, import_clock()
             self.outcomes.unstaged[uid] = self.jobs[uid]
             self.worker_ids.add(uid)
             committed = True
@@ -4696,6 +4777,8 @@ class Usenet(JobJournal):
                         # state could not be saved.
                         job.update(status="Queued", bytes=0)
                         raise
+                    if isinstance(job, LiveJob):
+                        job.staged = import_clock()
                 count(job["category"], staged=1)
                 return
             except UnsupportedNZB as err:
@@ -4968,6 +5051,8 @@ class Bridge(BaseHTTPRequestHandler):
         self.route("GET")
 
     def do_POST(self):
+        # Headers have arrived. Include body transfer, validation and admission.
+        self.received = import_clock()
         self.route("POST")
 
     def route(self, method):
@@ -5103,7 +5188,9 @@ class Bridge(BaseHTTPRequestHandler):
                     backend.activity.record(refusals=1, transport_failure=1)
                     raise
                 else:
-                    uid = backend.add(category, filename, data)
+                    uid = backend.add(
+                        category, filename, data, getattr(self, "received", None)
+                    )
                 finally:
                     backend.uploads.release()
                 if not uid:
@@ -5224,7 +5311,9 @@ class Bridge(BaseHTTPRequestHandler):
         if not grabs:
             return self.reply("Fails.")
         try:
-            admitted = self.store.claim(grabs, category)
+            admitted = self.store.claim(
+                grabs, category, getattr(self, "received", None)
+            )
         except TorrentBatchTooLarge:
             hint = f"Split into batches of at most {FILING_CAPACITY} new torrents"
             log(f"Torrent batch refused: {hint}")
@@ -5487,10 +5576,17 @@ def dashboard_snapshot(server, history, *, batch=None):
                         admitted_at = source.admitted_at.get(uid)
                     if batch is not None and time.monotonic() >= deadline:
                         return None
-                    captured.append((job.copy(), group, rejection, admitted_at, cached))
+                    timing = (
+                        job.timing_ms(group[2], cached)
+                        if isinstance(job, LiveJob)
+                        else None
+                    )
+                    captured.append(
+                        (job.copy(), group, rejection, admitted_at, cached, timing)
+                    )
         finally:
             source.lock.release()
-        for job, group, rejection, admitted_at, cached in captured:
+        for job, group, rejection, admitted_at, cached, timing in captured:
             row = dashboard_job(
                 job,
                 group,
@@ -5500,6 +5596,8 @@ def dashboard_snapshot(server, history, *, batch=None):
                 admitted_at=admitted_at,
                 cached=cached,
             )
+            if timing:
+                row["timing_ms"] = timing
             if batch is None:
                 rows.append(row)
             else:
@@ -5680,7 +5778,7 @@ class StatusHandler(BaseHTTPRequestHandler):
             counts = Bridge.counts
             if counts is not None:
                 snapshot["history"] = dashboard_history(counts)
-            text = json.dumps(snapshot, ensure_ascii=False)
+            text = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False)
         except (KeyError, TypeError, ValueError):
             return self.reply(503, "Status unavailable")
         return self.reply(200, text)

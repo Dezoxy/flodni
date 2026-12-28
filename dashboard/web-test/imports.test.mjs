@@ -330,12 +330,36 @@ test('mounted details require valid totals and cannot inflate unavailable or com
   }
 });
 
+test('stage timing separates waits and observed results, including a measured zero', async () => {
+  const { stageTimes } = await import('../web/imports.mjs');
+  const base = { admission: 0, staging: 1234 };
+  const counts = { targets: 2, imported: 0, failed: 0, ignored: 0 };
+  const waiting = { ...show, import_evidence: counts, timing_ms: { ...base, waiting: 62000 } };
+  const read = async job => (await load({ ...snapshot, jobs: [job, film] })).jobs[0];
+  assert.deepEqual(await read(waiting), waiting);
+  assert.deepEqual(stageTimes(waiting), ['0 ms', '1.2 s', 'Waiting 1m 2s']);
+  assert.deepEqual(stageTimes(show), ['Unknown', 'Unknown', 'Unknown']);
+  assert.deepEqual(stageTimes(film), ['Unknown', 'Failed', 'Not staged']);
+  assert.deepEqual(stageTimes({ ...show, stage: 'on_hold' }), ['Unknown', 'Held', 'Not staged']);
+  assert.deepEqual(stageTimes({ ...show, stage: 'in_progress', timing_ms: base }), ['0 ms', '1.2 s so far', 'Not staged']);
+  for (const outcome of ['imported', 'failed']) {
+    const job = { ...show, outcome, import_evidence: { ...counts, [outcome]: 2 }, timing_ms: { ...base, confirmation: 0 } };
+    assert.deepEqual(await read(job), job);
+    assert.deepEqual(stageTimes(job), ['0 ms', '1.2 s', '0 ms']);
+    assert.equal((await read({ ...job, timing_ms: waiting.timing_ms })).timing_ms, undefined);
+  }
+  for (const timing_ms of [null, [], { ...base, path: 0 }, { ...base, confirmation: 1 }, { ...base, waiting: 10 },
+    { admission: 0 }, ...[1.2, false, -1, 'private', 2 ** 53, null].map(staging => ({ ...base, staging }))]) {
+    assert.deepEqual(await read({ ...show, timing_ms }), show);
+  }
+});
+
 test('all pages form one screened backlog, including equal titles and a last-page-only match', async () => {
   const { loadBacklog } = await import('../web/imports.mjs');
   const batch = 'ab'.repeat(16);
   const pages = Array.from({ length: 3 }, (_, page) => ({
     schema: 1, total_jobs: 401, version: snapshot.version, page, batch,
-    jobs: page < 2 ? Array(200).fill({ ...show, private: 'discard' }) : [{ ...film, age_seconds: 90000 }],
+    jobs: page < 2 ? Array(200).fill({ ...show, private: 'discard' }) : [{ ...film, age_seconds: 90000, timing_ms: { admission: 0 } }],
     ...(page ? {} : { status: { ...status, groups: [{ ...group, count: 400 }, status.groups[1]] } }),
   }));
   const signal = new AbortController().signal;
@@ -352,6 +376,7 @@ test('all pages form one screened backlog, including equal titles and a last-pag
   });
   assert.equal(next, 3);
   assert.equal(all.jobs.length, 401);
+  assert.deepEqual(all.jobs.at(-1).timing_ms, { admission: 0 });
   assert.equal(all.truncated, false);
   assert.equal(all.status.groups[0].count, 400);
   assert.equal(filterJobs(all.jobs, { query: 'series', app: 'sonarr' }).length, 400);

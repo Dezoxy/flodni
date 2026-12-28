@@ -158,6 +158,9 @@ focus, unchanged browser storage and clearing on a view change.
   Private paths and hash fragments stay out of viewer responses.
 - `#imports` orders Bridge jobs by priority and hides an unsafe title.
   The suite combines quick filters with local search and resets both.
+  It checks a measured zero, ongoing staging, a wait for client history,
+  the first observed result and a held job on a later page. Missing times
+  stay unknown on older sources.
   It checks complete journal totals alongside a capped title list and
   identifies a torrent waiting for readiness confirmation. It filters
   blocked and pending queue observations by keyboard, verifies that both

@@ -90,7 +90,21 @@ function validJob(job) {
   return job.reason === (['in_progress', 'staged'].includes(job.stage) ? 'none' : 'unknown');
 }
 
-function importJob({ title, app, protocol, stage, outcome, reason, detail, age_seconds, import_evidence, queue_reason }) {
+function importJob(row) {
+  const job = screenedJob(row);
+  if (!row.timing_ms || job.stage === 'unknown') return job;
+  const keys = ['admission'];
+  if (['staged', 'in_progress'].includes(job.stage)) keys.push('staging');
+  if (job.import_evidence) {
+    if (job.outcome === 'unknown' && Object.hasOwn(row.timing_ms, 'waiting')) keys.push('waiting');
+    if (['imported', 'failed'].includes(job.outcome) && Object.hasOwn(row.timing_ms, 'confirmation')) keys.push('confirmation');
+  }
+  const timing = processCounts(row.timing_ms, keys);
+  if (timing) job.timing_ms = timing;
+  return job;
+}
+
+function screenedJob({ title, app, protocol, stage, outcome, reason, detail, age_seconds, import_evidence, queue_reason }) {
   const job = { title, app, protocol, stage, outcome, reason, detail };
   if (Number.isSafeInteger(age_seconds) && age_seconds >= 0 && age_seconds < 253402300800) {
     job.age_seconds = age_seconds;
@@ -538,6 +552,28 @@ function journalPanel({ status, total_jobs }) {
   return panel;
 }
 
+function elapsed(ms) {
+  if (ms === undefined) return 'Unknown';
+  if (ms < 1000) return ms + ' ms';
+  const seconds = Math.floor(ms / 1000);
+  if (seconds < 60) return Math.floor(ms / 100) / 10 + ' s';
+  if (seconds < 3600) return Math.floor(seconds / 60) + 'm ' + seconds % 60 + 's';
+  if (seconds < 86400) return Math.floor(seconds / 3600) + 'h ' + Math.floor(seconds / 60) % 60 + 'm';
+  return Math.floor(seconds / 86400).toLocaleString() + 'd ' + Math.floor(seconds / 3600) % 24 + 'h';
+}
+
+export function stageTimes(job) {
+  const { admission, staging, confirmation, waiting } = job.timing_ms || {};
+  let work = elapsed(staging);
+  if (job.stage === 'on_hold') work = 'Held';
+  if (job.stage === 'failed') work = 'Failed';
+  if (job.stage === 'in_progress' && staging !== undefined) work += ' so far';
+  let client = elapsed(confirmation);
+  if (waiting !== undefined) client = 'Waiting ' + elapsed(waiting);
+  if (['in_progress', 'on_hold', 'failed'].includes(job.stage)) client = 'Not staged';
+  return [elapsed(admission), work, client];
+}
+
 function jobRow(job) {
   const row = element('tr');
   row.dataset.group = jobGroup(job);
@@ -574,6 +610,14 @@ function jobRow(job) {
     const { targets, imported, failed } = job.import_evidence;
     detail.append(track(targets, { imported, failed, unconfirmed: targets - imported - failed }));
   }
+  const times = element('dl', 'import-times');
+  const labels = ['Admission', 'Staging', 'Confirmation'];
+  for (const [i, value] of stageTimes(job).entries()) {
+    const pair = element('div');
+    pair.append(element('dt', 'muted', labels[i]), element('dd', '', value));
+    times.append(pair);
+  }
+  detail.append(times);
   return row;
 }
 
@@ -728,7 +772,10 @@ function showJobs(panel, snapshot, top, count, signal, selected, replace) {
     update();
     search.focus();
   };
-  panel.append(quick, toolbar, pages, table, empty);
+  const timing = element('p', 'import-clock muted',
+    'Times cover submission to acceptance, then staging, then the first result Bridge saw in client history. ' +
+    'Confirmation includes polling delay. Refresh to update waits.');
+  panel.append(quick, toolbar, timing, pages, table, empty);
   update();
 }
 

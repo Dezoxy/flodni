@@ -62,6 +62,8 @@ can omit any of them. An absent value means unknown.
   Removal clears the time once saved. Restarted Bridge instances have
   no age for restored Usenet jobs. Missing, invalid and future admission
   times leave the field absent.
+- [`timing_ms`](#import-stage-times) separates admission, staging and
+  client confirmation for the current attempt.
 - `import_evidence` contains four nonnegative counts from a fresh,
   unambiguous [history check](history.md#client-history-checks) on a
   staged job. `targets` counts grabbed movies or episodes. `imported`
@@ -84,6 +86,35 @@ use `Cache-Control: no-store`. A busy journal returns HTTP 503. Unknown
 targets, including `GET /`, return 404. Missing or invalid credentials
 return 401, browser headers return 403 and unsupported methods return 405.
 [Loopback tests](../../bridge/tests/test_dashboard_api.py) use synthetic jobs.
+
+## Import stage times
+
+Both job lists can include `timing_ms`. Durations use a monotonic clock,
+rounded down to whole milliseconds. Zero is a measurement. Missing
+intervals are unknown.
+
+- `admission` starts when Bridge handles the POST after reading its
+  headers. It includes receiving the body and validating the request.
+  It stops when the journal has saved the new claim durably, before any
+  delay in replying. All new jobs in one torrent batch share this time.
+- `staging` starts at that commit. It includes queueing, filing and any
+  readiness checks. For `in_progress` jobs it runs to the snapshot. For
+  `staged` jobs it ends at the durable save of the staged links' record.
+  A held or failed job has no successful staging interval.
+- `waiting` runs from staging to the snapshot when fresh client history
+  matches the targets but has no terminal result yet. A queue label alone
+  cannot establish a wait.
+- `confirmation` stops at the first whole-job import or failure observed
+  by Bridge after staging. It includes polling delay. Bridge shows that
+  fixed interval only while fresh evidence agrees with the result and
+  target count. Partial, mixed, ambiguous, stale or disabled checks leave
+  both client intervals absent.
+
+These measurements belong to a live job only. Duplicates keep the same
+clock and newly accepted retries start over. Removal and restart discard
+the measurements. No timing fields enter either journal and no extra
+client lookup runs. The [Imports view](../dashboard/imports.md) shows a
+snapshot, including for a paged read.
 
 ## Removal counters
 

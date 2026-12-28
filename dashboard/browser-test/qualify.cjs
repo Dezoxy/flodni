@@ -984,6 +984,9 @@ async function libraryChanges(page, lab) {
 async function journal(page, lab) {
   const status = page.locator('.import-status');
   assert.equal(await status.count(), 0, 'older Bridge has no full journal snapshot');
+  const times = row => row.locator('.import-times dd').allTextContents();
+  const rows = page.locator('.import-list tbody tr');
+  assert.deepEqual(await times(rows.filter({ hasText: 'Northern Lights' })), ['Unknown', 'Unknown', 'Unknown']);
   const activity = page.locator('.import-evidence');
   assert.equal(await activity.count(), 0, 'older Bridge has no mounted or removal counters');
   const queue = page.getByRole('button', { name: /With queue reasons/ });
@@ -1020,6 +1023,10 @@ async function journal(page, lab) {
   assert.equal(await page.locator('.import-count').innerText(), '200 of 231 jobs loaded');
   const pack = page.locator('.import-list tbody tr').filter({ hasText: 'Northern Lights' });
   assert.match(await pack.innerText(), /Age 0s/);
+  assert.match(await page.locator('.import-clock').innerText(), /polling delay/);
+  assert.deepEqual(await times(pack), ['0 ms', '57 ms', 'Unknown']);
+  assert.deepEqual(await times(rows.filter({ hasText: 'Summer Harbour' })), ['120 ms', '1m 10s so far', 'Not staged']);
+  assert.deepEqual(await times(rows.filter({ hasText: 'Paper Moons' }).first()), ['34 ms', '1.2 s', '37 s']);
   assert.match(await pack.innerText(), /1 of 3 episodes imported · 2 unconfirmed · 2 ignored events/);
   const mixed = page.locator('.import-list tbody tr').filter({ hasText: 'Winter Atlas S02' });
   assert.match(await mixed.innerText(), /2 of 4 episodes imported · 1 failed · 1 unconfirmed · 1 ignored event/);
@@ -1030,6 +1037,7 @@ async function journal(page, lab) {
   const waiting = page.locator('.import-list tbody tr');
   assert.equal(await waiting.count(), 2);
   assert.match(await waiting.first().innerText(), /Radarr queue · Import blocked/);
+  assert.deepEqual(await times(waiting.first()), ['4 ms', '2 s', 'Waiting 1m 2s']);
   assert.match(await waiting.last().innerText(), /Sonarr queue · Import pending/);
   for (const row of await waiting.all()) assert.match(await row.innerText(), /Unconfirmed/);
   await page.setViewportSize({ width: 320, height: 844 });
@@ -1093,6 +1101,7 @@ async function journal(page, lab) {
   await search.fill('lighthouse');
   assert.equal(await waiting.count(), 1);
   assert.match(await waiting.first().innerText(), /Little Lighthouse/);
+  assert.deepEqual(await times(waiting.first()), ['6 ms', 'Held', 'Not staged']);
   assert.ok(!page.url().includes('lighthouse'));
   assert.ok(!await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes('lighthouse')));
   await page.getByRole('button', { name: 'Reset', exact: true }).press('Enter');

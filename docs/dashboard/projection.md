@@ -159,6 +159,15 @@ unknown outcome can carry `queue_reason`. Dashboard accepts only
 the existing job and age available.
 See the [Bridge job fields](../bridge/dashboard.md).
 
+Both job lists accept optional
+[stage times](../bridge/dashboard.md#import-stage-times). Each `timing_ms`
+value must be a nonnegative integer up to 2^53 − 1. Admission is required
+and staging is required only for active and staged jobs. Only a staged
+job with valid target counts can carry one client interval. An unknown
+outcome allows `waiting`. Imported and failed outcomes allow
+`confirmation`. Contradictory, invalid or extra fields discard the
+timing object alone.
+
 The optional [journal status](../bridge/dashboard.md#current-journal-status)
 covers both complete journals. Dashboard validates fixed labels and
 counts against the total before displaying the groups. Invalid status
