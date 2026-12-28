@@ -437,6 +437,7 @@ function source(name, token, lab) {
       return;
     }
     let route = req.url === '/api/dashboard/v1' ? name : null;
+    if (name === 'bridge' && lab.journal && req.url === '/api/dashboard/v1/imports') route = 'bridge/imports';
     if (name === 'core' && req.url === '/api/library/list?type=movies') route = 'movies';
     if (name === 'core' && req.url === '/api/library/list?type=tv') route = 'tv';
     if (name === 'core' && req.url === '/api/dashboard/artwork' && lab.artwork &&
@@ -473,6 +474,17 @@ function source(name, token, lab) {
       data = movies.concat(Array(50001 - movies.length).fill(hidden));
     }
     if (route === 'bridge' && lab.journal) data = journalSnapshot();
+    if (route === 'bridge/imports') {
+      const batch = 'ab'.repeat(16);
+      const page = req.headers['x-flodni-page'];
+      if (!['0', '1'].includes(page) || req.headers['x-flodni-batch'] !== (page === '1' ? batch : undefined)) {
+        lab.errors.push('unexpected backlog request');
+      }
+      const snapshot = journalSnapshot();
+      const hold = snapshot.jobs.find(row => row.readiness_hold);
+      data = { ...snapshot, page: Number(page), schema: 1, batch };
+      if (page === '1') data.jobs = [...Array(30).fill(hold), { ...hold, title: 'Little Lighthouse', age_seconds: 190000 }];
+    }
     if (route === 'bridge' && lab.invalidBridgeVersion) data = { ...journalSnapshot(), version: 'unsupported' };
     if (route === 'bridge' && lab.emptyProbes) {
       data = { ...data, history: undefined,

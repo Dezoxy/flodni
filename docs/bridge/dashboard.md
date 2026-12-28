@@ -98,6 +98,42 @@ Only an explicit removal saved for an eligible live claim counts. These
 totals reset on restart and do not depend on daily counters or client
 history checks. They cannot confirm import, failure or intent.
 
+## Full import pages
+
+**Implemented in source.** [Imports](../dashboard/imports.md) can request
+`GET /api/dashboard/v1/imports` explicitly. The listener, bearer check,
+origin restrictions and `no-store` policy are the same as for the summary.
+Use no query. Search text stays in the browser.
+
+Send exactly one `X-Flodni-Page` header, starting at `0` with no batch
+header. Continue in order using decimal page numbers through `999` without
+leading zeros. After page zero, send exactly one `X-Flodni-Batch` header
+with the returned `batch` value. These random 32 lowercase hexadecimal
+characters link pages of one snapshot. They grant no access by themselves.
+
+Each page includes `schema` equal to `1`, `batch`, `page`, `version`,
+`total_jobs` and `jobs`. Page zero also includes full journal `status` and
+the usual process observations when present. Rows use the same fields and
+title screening as the summary. Torrents come first, then Usenet, each in
+reverse journal order. Pages hold 200 rows except for the final remainder.
+An empty snapshot has one empty page. Stop after receiving `total_jobs`
+rows. Jobs can share titles and each still counts separately.
+
+Bridge captures each journal once under its own lock, then screens titles
+outside that lock. Later journal changes do not move rows between pages.
+The two captures can observe different instants. A new page zero replaces
+the one in-memory batch for this listener. Bridge releases sent pages and
+clears any remainder after 60 seconds idle or when credentials change.
+Ordinary summary requests leave this batch alone.
+
+Bridge allows up to 200,000 jobs, 64 MiB of encoded job arrays and 256 KiB
+per response. The full read has four seconds to build the snapshot, with a
+250 ms wait and a 250 ms capture budget per journal. Temporary row copies
+also use memory during capture. Malformed page headers return HTTP 400.
+An expired, replaced or out-of-order continuation returns HTTP 409. A busy
+journal, invalid job or exhausted budget returns HTTP 503. Discard partial
+reads and start at page zero to try again.
+
 ## Current journal status
 
 When [journal writes are paused](operations.md#job-journal-durability),

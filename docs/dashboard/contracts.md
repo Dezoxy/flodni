@@ -46,6 +46,7 @@ verified by Core and included in its nonempty email allowlist.
 | `GET /api/core` | Viewer | Core version, uptime, session count, swarm, memory and optional traffic, playback, cache, engine health and Usenet details |
 | `GET /api/artwork` | Viewer | Optional JPEG for a current `plex.artwork_key` supplied in the `X-Flodni-Artwork` header |
 | `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs, optional grouped totals, process counters and daily history |
+| `GET /api/bridge/imports` | Viewer | One screened page of up to 200 jobs from an explicit full import snapshot |
 | `GET /api/movies` | Viewer | Movie stubs from Core `GET /api/library/list?type=movies` |
 | `GET /api/tv` | Viewer | Episode stubs from Core `GET /api/library/list?type=tv` |
 
@@ -88,6 +89,15 @@ request at a time. The [library API](library-api.md) limits the list
 body to 32 MiB and each stub to 64 KiB. It validates the full list and
 returns at most 50,000 entries with a truncation flag.
 
+With Bridge configured, `GET /api/bridge/imports` uses the same slots,
+body limit, credentials and health window as the Bridge summary.
+Dashboard forwards only validated page and batch headers alongside its
+own bearer token to [Bridge](../bridge/dashboard.md#full-import-pages).
+The viewer route follows that paging contract and returns screened job
+fields. A malformed page request returns `400`. A stale continuation
+returns `409`. Older Bridge builds return no pages and Dashboard reports
+`502`. The usual `GET /api/bridge` remains independent.
+
 With Core configured, `GET /api/artwork` accepts exactly one
 `X-Flodni-Artwork` header with 32 lowercase hexadecimal characters.
 Dashboard sends the validated handle to Core's fixed
@@ -117,10 +127,12 @@ The [Service health view](interface.md#using-the-page) sends exactly one
 Without that exact opt-in the response contains only `version`. Older
 servers and proxies that remove the header still support browser checks.
 
-With the header, `routes` contains one object per configured viewer route.
-Core enables `core`, `movies`, `tv` and `artwork`. Bridge enables `bridge`.
-An empty object means neither source is configured. Each route reports
-the following fields.
+With the header, `routes` contains one object per configured timing window.
+Core enables `core`, `movies`, `tv` and `artwork`. Bridge enables `bridge`,
+which combines summary requests and individual import page requests.
+Each page contributes its own latency and result. A full load can fill
+the entire window. An empty object means neither source is configured.
+Each window reports the following fields.
 
 - `samples` counts the latest 0 to 64 attempts across viewers.
   `p95_ms` is the nearest-rank 95th percentile of their elapsed whole
@@ -140,7 +152,7 @@ the following fields.
 | `busy` | All local slots for that operation were occupied. |
 | `invalid` | The content type, encoding, payload or projection was invalid. |
 | `too_large` | The response exceeded its byte limit, a library row exceeded 64 KiB or artwork exceeded its dimension limit. |
-| `upstream` | The source returned a status other than 200, including expired artwork. |
+| `upstream` | The source returned a status other than 200, including expired artwork and HTTP 409 for a stale import snapshot. |
 | `transport` | Another network or response read error occurred. |
 | `canceled` | Dashboard observed request cancellation while loading a source. |
 

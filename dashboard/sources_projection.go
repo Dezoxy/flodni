@@ -226,6 +226,22 @@ func bridgeFields(in fields, out output, secrets []string) bool {
 	if truncated != (total > 200) || int64(len(rows)) != min(total, 200) {
 		return false
 	}
+	jobs, valid := projectJobs(rows, secrets)
+	if !valid {
+		return false
+	}
+	out["jobs"], out["truncated"] = jobs, truncated
+	if status := statusProjection(object(in["status"]), total); status != nil {
+		out["status"] = status
+	}
+	if history := historyProjection(object(in["history"])); history != nil {
+		out["history"] = history
+	}
+	projectBridgeActivity(in, out)
+	return true
+}
+
+func projectJobs(rows []json.RawMessage, secrets []string) ([]bridgeJob, bool) {
 	jobs := make([]bridgeJob, len(rows))
 	for i, raw := range rows {
 		row := object(raw)
@@ -233,12 +249,12 @@ func bridgeFields(in fields, out output, secrets []string) bool {
 		for _, key := range []string{"app", "protocol", "title", "stage", "outcome", "reason", "detail"} {
 			value, ok := read[string](row[key])
 			if !ok {
-				return false
+				return nil, false
 			}
 			job[key] = value
 		}
 		if !validJob(job) {
-			return false
+			return nil, false
 		}
 		// Bridge keeps the legacy unknown stage for older Dashboard readers.
 		if held, _ := read[bool](row["readiness_hold"]); held && job["protocol"] == "torrent" && job["stage"] == "unknown" {
@@ -261,15 +277,7 @@ func bridgeFields(in fields, out output, secrets []string) bool {
 		}
 		jobs[i] = projected
 	}
-	out["jobs"], out["truncated"] = jobs, truncated
-	if status := statusProjection(object(in["status"]), total); status != nil {
-		out["status"] = status
-	}
-	if history := historyProjection(object(in["history"])); history != nil {
-		out["history"] = history
-	}
-	projectBridgeActivity(in, out)
-	return true
+	return jobs, true
 }
 
 func stagedOutcome(outcome string) bool {

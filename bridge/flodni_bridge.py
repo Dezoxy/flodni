@@ -5431,8 +5431,8 @@ def dashboard_history(counts):
         counts.lock.release()
 
 
-def dashboard_snapshot(server, history):
-    """Count all jobs but only screen titles for the bounded detail lists."""
+def dashboard_snapshot(server, history, *, batch=None):
+    """Count each journal once. Full screening runs outside the job locks."""
     removals = {}
     groups = Counter()
     sampled_at = int(time.time())
@@ -5441,6 +5441,7 @@ def dashboard_snapshot(server, history):
     for source, rows in ((server.store, torrents), (server.usenet, news)):
         if source is None:
             continue
+        captured = []
         if not source.lock.acquire(timeout=0.25):
             return None
         try:
@@ -5453,6 +5454,10 @@ def dashboard_snapshot(server, history):
                 optional["mounted_activity"] = activity
                 optional["mounted_details"] = source.readiness.details.copy()
             jobs = source.torrents if torrent else source.jobs
+            if batch is not None:
+                if batch.total + len(jobs) > IMPORT_BATCH_JOBS:
+                    return None
+                deadline = time.monotonic() + 0.25
             key = "torrent_before_staging" if torrent else "usenet_before_staging"
             removals[key] = source.outcomes.removed_before_staging
             for uid, job in reversed(jobs.items()):
@@ -5461,25 +5466,32 @@ def dashboard_snapshot(server, history):
                     cached = history.observation(job, evict=False)
                 group = dashboard_group(job, torrent, cached)
                 groups[group] += 1
-                if len(rows) < DASHBOARD_LIMIT:
+                if batch is not None or len(captured) < DASHBOARD_LIMIT:
                     rejection = ""
                     admitted_at = None
                     if not torrent:
                         rejection = source.rejection_messages.get(uid, "")
                         admitted_at = source.admitted_at.get(uid)
-                    rows.append(
-                        dashboard_job(
-                            job,
-                            group,
-                            rejection,
-                            server.credentials,
-                            sampled_at=sampled_at,
-                            admitted_at=admitted_at,
-                            cached=cached,
-                        )
-                    )
+                    if batch is not None and time.monotonic() >= deadline:
+                        return None
+                    captured.append((job.copy(), group, rejection, admitted_at, cached))
         finally:
             source.lock.release()
+        for job, group, rejection, admitted_at, cached in captured:
+            row = dashboard_job(
+                job,
+                group,
+                rejection,
+                server.credentials,
+                sampled_at=sampled_at,
+                admitted_at=admitted_at,
+                cached=cached,
+            )
+            if batch is None:
+                rows.append(row)
+            else:
+                batch.append(row)
+        captured.clear()
     total = groups.total()
     usenet = (
         "enabled"
@@ -5519,6 +5531,71 @@ def dashboard_snapshot(server, history):
         if admission is not None:
             snapshot["usenet_admission"] = admission
     return snapshot
+
+
+IMPORT_BATCH_JOBS = 200_000
+IMPORT_BATCH_BYTES = 64 << 20
+IMPORT_BATCH_IDLE = 60
+
+
+class ImportBatch:
+    """One explicit, frozen read. Retain only unsent, screened page bytes."""
+
+    def __init__(self, server):
+        self.key = secrets.token_hex(16)
+        self.token = server.dashboard_token
+        self.credentials = frozenset(server.credentials)
+        self.deadline = time.monotonic() + 4
+        self.total = self.size = self.page = 0
+        self.pages = deque()
+        self.pending = []
+
+    def append(self, row):
+        self.pending.append(row)
+        self.total += 1
+        if len(self.pending) == DASHBOARD_LIMIT:
+            self.flush()
+
+    def flush(self):
+        if time.monotonic() >= self.deadline:
+            raise ValueError("import snapshot unavailable")
+        raw = json.dumps(
+            self.pending, separators=(",", ":"), ensure_ascii=False
+        ).encode()
+        self.size += len(raw)
+        if self.size > IMPORT_BATCH_BYTES or len(raw) > 256 << 10:
+            raise ValueError("import snapshot too large")
+        self.pages.append(raw)
+        self.pending.clear()
+
+    def current(self, server):
+        return (
+            time.monotonic() < self.deadline
+            and self.token == server.dashboard_token
+            and self.credentials == server.credentials
+        )
+
+    def read(self, server, snapshot):
+        if not self.current(server):
+            raise ValueError("import snapshot unavailable")
+        if self.pending or not self.pages:
+            self.flush()
+        result = {
+            **snapshot,
+            "schema": 1,
+            "batch": self.key,
+            "page": self.page,
+            "version": server.bridge_version,
+            "total_jobs": self.total,
+            "jobs": json.loads(self.pages.popleft()),
+        }
+        text = json.dumps(result, separators=(",", ":"), ensure_ascii=False)
+        if len(text.encode()) > 256 << 10:
+            raise ValueError("import page too large")
+        self.page += 1
+        self.deadline = time.monotonic() + IMPORT_BATCH_IDLE
+        server.import_batch = self if self.pages else None
+        return text
 
 
 class StatusHandler(BaseHTTPRequestHandler):
@@ -5569,7 +5646,7 @@ class StatusHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         # The base handler normalizes leading double slashes in self.path.
         target = self.requestline.split()[1]
-        if target != "/api/dashboard/v1":
+        if target not in ("/api/dashboard/v1", "/api/dashboard/v1/imports"):
             return self.reply(404, "Not found")
         headers = self.headers.get_all("Authorization", [])
         scheme, _, token = (
@@ -5582,6 +5659,8 @@ class StatusHandler(BaseHTTPRequestHandler):
         if "Origin" in self.headers or "Sec-Fetch-Site" in self.headers:
             return self.reply(403, "Forbidden")
         try:
+            if target == "/api/dashboard/v1/imports":
+                return self.import_page()
             snapshot = dashboard_snapshot(self.server, Bridge.history)
             if snapshot is None:
                 return self.reply(503, "Status unavailable")
@@ -5593,10 +5672,45 @@ class StatusHandler(BaseHTTPRequestHandler):
             return self.reply(503, "Status unavailable")
         return self.reply(200, text)
 
+    def import_page(self):
+        pages = self.headers.get_all("X-Flodni-Page", [])
+        keys = self.headers.get_all("X-Flodni-Batch", [])
+        if len(pages) != 1 or not re.fullmatch(r"0|[1-9][0-9]{0,2}", pages[0]):
+            return self.reply(400, "Invalid page")
+        page = int(pages[0])
+        server = self.server
+        if page == 0:
+            if keys:
+                return self.reply(400, "Invalid page")
+            server.import_batch = None
+            batch = ImportBatch(server)
+            snapshot = dashboard_snapshot(server, Bridge.history, batch=batch)
+            if snapshot is None:
+                return self.reply(503, "Status unavailable")
+            del snapshot["truncated"]
+        else:
+            if len(keys) != 1 or not re.fullmatch("[0-9a-f]{32}", keys[0]):
+                return self.reply(400, "Invalid page")
+            server.service_actions()
+            batch = server.import_batch
+            if batch is None or batch.page != page or keys[0] != batch.key:
+                return self.reply(409, "Snapshot expired")
+            server.import_batch = None
+            snapshot = {}
+        return self.reply(200, batch.read(server, snapshot))
+
 
 class StatusServer(socketserver.TCPServer):
     # One independent reader with a socket timeout. No per-request threads.
     allow_reuse_address = True
+    import_batch = None
+
+    def service_actions(self):
+        # serve_forever also calls this while idle. The same thread owns
+        # requests and housekeeping, with no background worker or timer.
+        batch = self.import_batch
+        if batch and not batch.current(self):
+            self.import_batch = None
 
     def handle_error(self, request, client_address):
         log("Bridge status connection failed")

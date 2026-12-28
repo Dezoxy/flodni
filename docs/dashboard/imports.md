@@ -10,7 +10,25 @@ snapshot under **Library**.
 
 Opening Imports or using **Refresh view** requests `GET /api/bridge` once.
 If Bridge returns 200 of 231 jobs, the heading reports exactly that.
-Search, quick filter counts and filters cover only the 200 loaded jobs.
+Search, quick filter counts and filters initially cover those 200 jobs.
+
+Choose **Load all jobs** to take a fresh snapshot of both journals. Watch
+the progress or choose **Cancel** to keep the original list. When every
+page checks out, search, filters and sorting apply to the entire snapshot.
+Your current choices still apply. The title field searches only displayed
+text, including the literal label **Hidden title**. Equal titles remain
+separate jobs. Larger results show up to 50 jobs at a time. **Previous**
+and **Next** move through matches without more requests. The range shows
+how many matches remain after this page.
+
+The query stays in page memory. Leaving Imports cancels an active load.
+**Refresh view** goes back to the initial sample. If a load fails, the
+previous sample stays visible and partial results are discarded. Another
+load can replace the snapshot, even from a different browser. Choose
+**Load all jobs** again to retry. Check the
+[proxy path](install.md#private-listener-and-login) and
+[Bridge page support and limits](../bridge/dashboard.md#full-import-pages)
+if failures persist. Older Bridge versions still provide the initial list.
 
 When Bridge supplies [journal status](../bridge/dashboard.md#current-journal-status),
 the aggregate counts include **all** current jobs. Check the UTC time,

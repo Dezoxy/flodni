@@ -175,6 +175,10 @@ logs and the repository.
   [library](library-api.md). Keep both source listeners and
   `/api/dashboard/v1` outside the viewer proxy. Point health checks at
   the correct service. Core uses `/api/live`, Dashboard uses `/healthz`.
+- With Bridge configured, allow `GET /api/bridge/imports` for
+  [full backlog searches](imports.md). Preserve `X-Flodni-Page` and
+  `X-Flodni-Batch`. Keep Bridge's `/api/dashboard/v1/imports` private.
+  Every viewer can load all screened titles.
 - For optional [Plex artwork](playback-api.md#optional-plex-artwork),
   allow the exact viewer path `GET /api/artwork` without a query.
   Preserve `X-Flodni-Artwork` unchanged and Dashboard's `img-src blob:`

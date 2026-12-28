@@ -155,10 +155,14 @@ focus, unchanged browser storage and clearing on a view change.
   blocked and pending queue observations by keyboard, verifies that both
   imports stay unconfirmed and resets the filter by touch. It checks
   pre-staging removals and initial and delayed observations down to
-  320 pixels. An unsupported Bridge version returns HTTP 502 without
-  retaining previous figures.
+  320 pixels. It cancels a held load, retries by keyboard and checks a
+  last-page-only match, repeated titles and complete counts. Paging and
+  sorting stay local in the narrow dark view. An unsupported Bridge
+  version returns HTTP 502 without retaining previous figures.
 - `#service-health` checks all three versions and opens the recent checks.
-  A pending check becomes a Core failure while Bridge stays online.
+  The shared Bridge timing row explains page latency and HTTP 409 at
+  320 pixels. A pending check becomes a Core failure while Bridge stays
+  online.
   A manual refresh recovers after the fault clears.
 
 The Settings scenario uses a simulated proxy and Core. It exercises
