@@ -295,6 +295,30 @@ service APIs if proxy login is unavailable.
   `Content-Disposition: attachment`, and every streamed response carries
   `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`.
 
+### Confirming an upload
+
+`POST /torrent/upload` still uses the `upload` scope. The 32 MiB body cap
+includes multipart framing. A larger body returns 413 and adds nothing.
+No usable `.torrent` returns 400 and an engine refusal returns 500.
+The presence of a multipart text field named `save` requests a save even
+if empty or set to `false`. By default this runs in the background.
+
+**Implemented in source.** Send `save=true` and `wait_for_save=true` alongside
+the file to get HTTP 200 with the usual torrent status only after the
+record is saved. The metadata wait is capped at 300 seconds. A timeout
+returns 504 and a failed save returns 500, each with a fixed JSON `error`.
+The torrent may already be in the engine after a failure.
+
+Check for both HTTP 200 and the response header `X-Flodni-Save: committed`.
+Only a successful wait sets this header. Older engines can ignore the new
+field and return 200 before the save. If the header is absent, treat
+persistence as unconfirmed.
+
+A single multipart text field `wait_for_save=false` keeps the default
+behavior. Any other value, repeated field, file part or query parameter
+named `wait_for_save`, or `true` without `save`, returns 400 before the
+engine add.
+
 ### Upgrading from v0.2.x to v0.3.0
 
 With no token configured nothing about the open port changes, except the items
@@ -325,13 +349,11 @@ marked "every mode". Read these before the first start of v0.3.0:
   saved: 200 when it is, 504 when no metadata arrived before the timeout (the
   optional `metadata_wait`, in seconds, bounds it), 500 when the save failed (a
   JSON `error` says which). Without `save_to_db` it answers at once, as before.
-  `POST /torrent/upload` with `save` still saves in the background, and its
-  body is capped at 32 MiB: a larger one answers 413 and adds nothing. An
-  upload with no usable `.torrent` answers 400, and an engine refusal 500. The
-  library add sends its `metadata_wait` on, so a dead swarm answers 504 "no
-  metadata" within about that wait plus 5 s, as before, not 502; the add call is
-  capped at 2 minutes (it was 30 s per call before the engine waited for the
-  record).
+  The library add sends its `metadata_wait` on, so a dead swarm answers 504
+  "no metadata" within about that wait plus 5 s. The add call is capped at
+  2 minutes (it was 30 s per call before the engine waited for the record).
+- See [Confirming an upload](#confirming-an-upload) for the upload body
+  limit and optional wait for a database save.
 - The engine answers 404, not a 307 redirect, to `POST /torrents/` with a
   trailing slash, in every mode.
 - Scoped mode, once chosen: both ports deny by default, a wrong bearer is

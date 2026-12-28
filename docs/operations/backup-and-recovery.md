@@ -23,8 +23,13 @@ from 0). Alert on any increase. Unsaved changes can be lost at restart.
 `POST /torrents` with `action=add` and `save_to_db=true` waits for the
 record to commit. A metadata timeout returns 504 and a failed save returns
 500. Without that flag, success gives no persistence guarantee.
-`POST /torrent/upload` with `save` saves in the background, so check the
-counter for commit failures after an upload.
+For `POST /torrent/upload`, send both multipart fields `save=true` and
+`wait_for_save=true` to wait for the same confirmation. A failure does
+not guarantee removal from the engine. With `save` alone the save runs
+in the background, so check the counter for commit failures. Older
+versions ignore the new field. For
+[upload confirmation](../deploy/authentication.md#confirming-an-upload),
+require both HTTP 200 and `X-Flodni-Save: committed` in the response.
 
 To back it up, stop flodni and copy `config.db`: a cold copy is the safe one.
 To restore, stop flodni, copy `config.db` back and start it.

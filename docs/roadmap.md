@@ -1678,9 +1678,9 @@ designed, not built.
     10 s deadline for its HEAD and GET. Built (#235).
 19. **Answer an add once its record exists.** [FINISHED] With `save_to_db`,
     `POST /torrents` answers only after the record is committed: 504 when no
-    metadata arrived, 500 when the save failed. This covers `POST /torrents`
-    only: `POST /torrent/upload` with `save` still saves in the background and
-    answers 200 first. The library add maps the engine's 504 to its own 504 and
+    metadata arrived, 500 when the save failed. The default for
+    `POST /torrent/upload` with `save` alone remains a background save.
+    The library add maps the engine's 504 to its own 504 and
     its `metadata_wait` bounds the engine add. Built (#235).
 20. **A string-aware comment stripper for `config.json`.** [FINISHED] The `//`
     stripper was line-based, so a hand-edited line holding two URLs was cut at
