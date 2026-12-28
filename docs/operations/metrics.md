@@ -413,6 +413,16 @@ its fill offset is at or below the read offset. `no_pump`: the session has no
 pump. `swarm`: everything else. Summed over `origin`, a pair is what it was
 before the label. Accounting only.
 
+**Simulated in tests.** The
+[demand read replay](../../internal/daemon/stall_demand_replay_test.go)
+compares the registered pump and cursor before and after a two-second
+wait. For this label, Core checks the cursor while accounting for the
+completed inner read, before the final FUSE reply. A stationary pump
+and one that advanced but stayed behind can both yield
+`pump_behind`. Moving one byte past the read offset can yield `swarm`, as
+can replacing the pump with one already ahead. A refetch still takes
+priority. The label alone cannot establish what caused the wait.
+
 **Breaking:** the series gained a label, so each old series became two. A
 query, recording rule or alert that selects `{confirmed="true"}` now also sums
 both causes (so a seek-heavy viewer still trips it), and one that matches on
