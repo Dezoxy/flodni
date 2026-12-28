@@ -101,7 +101,10 @@ Usenet selection. The private file uses mode `0600` and holds at most
 8,192 records or 16 MiB. It binds the job ID and attempt fingerprint to
 the Core release ID and selected basenames and sizes. It contains no NZB
 body or provider reply. Include it in private backups. A missing file
-cannot supply evidence for earlier attempts.
+cannot supply evidence for earlier attempts. Use the offline
+[Usenet link preview](staging.md#usenet-link-preview) to check completed
+jobs for missing links. Start with counts only and keep any single-job
+output private.
 
 Evidence failures leave ordinary admission and job journals working.
 Check `journal_failure` and the manifest warning in the log. After a
