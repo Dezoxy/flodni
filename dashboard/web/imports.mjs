@@ -182,9 +182,12 @@ function mountedDetails(value, passes) {
   return c;
 }
 
+function validVersion(version) {
+  return typeof version === 'string' && /^\d{4}\.([1-9]|1[0-2])\.\d{1,10}$/.test(version);
+}
+
 function validSnapshot(data) {
-  return typeof data?.version === 'string' && /^\d{4}\.([1-9]|1[0-2])\.\d{1,10}$/.test(data.version) &&
-    Number.isSafeInteger(data.total_jobs) && Array.isArray(data.jobs) &&
+  return validVersion(data?.version) && Number.isSafeInteger(data.total_jobs) && Array.isArray(data.jobs) &&
     data.jobs.length === Math.min(data.total_jobs, 200) && data.truncated === (data.total_jobs > 200) &&
     data.jobs.every(validJob);
 }
@@ -204,26 +207,79 @@ export async function loadImports(signal, request = fetch) {
     const data = await response.json();
     if (signal.aborted) return;
     if (!validSnapshot(data)) return { error: 'Invalid Bridge response' };
-    const { version, total_jobs, truncated } = data;
-    const jobs = data.jobs.map(importJob);
-    const result = { version, total_jobs, truncated, jobs };
-    const status = journalStatus(data.status, total_jobs);
-    if (status) result.status = status;
-    const removals = processCounts(data.removals, ['torrent_before_staging', 'usenet_before_staging']
-      .filter(key => Object.hasOwn(data.removals ?? {}, key)));
-    if (removals) result.removals = removals;
-    const mounted = mountedActivity(data.mounted_activity);
-    if (mounted) {
-      result.mounted_activity = mounted;
-      const details = mountedDetails(data.mounted_details, mounted);
-      if (details) result.mounted_details = details;
-    }
-    return result;
+    return snapshotDetails(data, data.jobs.map(importJob), data.truncated);
   } catch (error) {
     if (signal.aborted) return;
     if (error.name === 'TimeoutError') return { error: 'Bridge timed out' };
     if (error.name === 'SyntaxError') return { error: 'Invalid Bridge response' };
     return { error: 'Bridge unavailable' };
+  }
+}
+
+function snapshotDetails(data, jobs, truncated) {
+  const { version, total_jobs } = data;
+  const result = { version, total_jobs, truncated, jobs };
+  const status = journalStatus(data.status, total_jobs);
+  if (status) result.status = status;
+  const removals = processCounts(data.removals, ['torrent_before_staging', 'usenet_before_staging']
+    .filter(key => Object.hasOwn(data.removals ?? {}, key)));
+  if (removals) result.removals = removals;
+  const mounted = mountedActivity(data.mounted_activity);
+  if (mounted) {
+    result.mounted_activity = mounted;
+    const details = mountedDetails(data.mounted_details, mounted);
+    if (details) result.mounted_details = details;
+  }
+  return result;
+}
+
+function groupKey({ app, protocol, stage, reason, outcome }) {
+  return [app, protocol, stage, stage === 'on_hold' ? reason : 'none', outcome].join('/');
+}
+
+// Only publish a complete snapshot. Count each row, even when titles match.
+export async function loadBacklog(signal, progress = () => {}, request = fetch) {
+  const failed = { error: 'Could not load all jobs. Check Bridge compatibility or try again.' };
+  const jobs = [];
+  let batch, snapshot, remaining;
+  try {
+    for (let page = 0; !signal.aborted; page++) {
+      const headers = { 'X-Flodni-Page': String(page) };
+      if (page) headers['X-Flodni-Batch'] = batch;
+      const response = await request('/api/bridge/imports', {
+        headers, mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+      });
+      if (signal.aborted) return;
+      if (response.status === 409) return { error: 'This snapshot expired or another load replaced it. Try again.' };
+      if (!response.ok) return failed;
+      const data = await response.json();
+      if (signal.aborted) return;
+      if (data?.schema !== 1 || data.page !== page || typeof data.batch !== 'string' ||
+          !/^[0-9a-f]{32}$/.test(data.batch) || !Array.isArray(data.jobs)) return failed;
+      if (!page) {
+        if (!Number.isSafeInteger(data.total_jobs) || data.total_jobs < 0 || data.total_jobs > 200000 ||
+            !validVersion(data.version)) return failed;
+        batch = data.batch;
+        snapshot = snapshotDetails(data, jobs, false);
+        if (!snapshot.status) return failed;
+        remaining = new Map(snapshot.status.groups.map(row => [groupKey(row), row.count]));
+      }
+      if (data.batch !== batch || data.total_jobs !== snapshot.total_jobs || data.version !== snapshot.version ||
+          data.jobs.length !== Math.min(200, snapshot.total_jobs - jobs.length)) return failed;
+      for (const row of data.jobs) {
+        if (!validJob(row)) return failed;
+        const key = groupKey(row);
+        const count = remaining.get(key);
+        if (!count) return failed;
+        remaining.set(key, count - 1);
+        jobs.push(importJob(row));
+      }
+      if (jobs.length === snapshot.total_jobs) return snapshot;
+      progress(jobs.length, snapshot.total_jobs);
+    }
+  } catch {
+    if (!signal.aborted) return failed;
   }
 }
 
@@ -521,8 +577,43 @@ function jobRow(job) {
   return row;
 }
 
-function showJobs(panel, snapshot, top, count) {
-  let group = 'all';
+function backlogControls(signal, complete) {
+  const panel = element('div', 'import-limit');
+  const message = 'Search and filters cover only the 200 loaded jobs.';
+  const note = element('span', 'muted', message);
+  note.setAttribute('role', 'status');
+  const load = element('button', '', 'Load all jobs');
+  load.type = 'button';
+  let active;
+  load.onclick = async () => {
+    if (active) {
+      active.abort();
+      return;
+    }
+    active = new AbortController();
+    load.textContent = 'Cancel';
+    note.textContent = 'Reading a fresh snapshot…';
+    const result = await loadBacklog(AbortSignal.any([signal, active.signal]), (loaded, total) => {
+      note.textContent = 'Loading ' + loaded.toLocaleString() + ' of ' + total.toLocaleString() + ' jobs…';
+    });
+    if (signal.aborted) return;
+    active = undefined;
+    if (result && !result.error) {
+      complete(result);
+      return;
+    }
+    note.textContent = (result?.error || 'Load cancelled.') + ' ' + message;
+    load.textContent = 'Load all jobs';
+  };
+  panel.append(note, load);
+  return panel;
+}
+
+function showJobs(panel, snapshot, top, count, signal, selected, replace) {
+  let group = selected.group || 'all';
+  if (snapshot.truncated) {
+    panel.append(backlogControls(signal, result => replace(result, selection())));
+  }
   const quick = element('div', 'import-quick');
   quick.setAttribute('role', 'group');
   quick.setAttribute('aria-label', 'Quick filters for loaded jobs');
@@ -543,7 +634,7 @@ function showJobs(panel, snapshot, top, count) {
   function toggle(key, label) {
     const button = element('button', '', label);
     button.type = 'button';
-    button.setAttribute('aria-pressed', 'false');
+    button.setAttribute('aria-pressed', Boolean(selected[key]));
     button.onclick = () => {
       button.setAttribute('aria-pressed', button.getAttribute('aria-pressed') !== 'true');
       update();
@@ -553,14 +644,14 @@ function showJobs(panel, snapshot, top, count) {
     return button;
   }
   const waiting = snapshot.jobs.filter(job => job.queue_reason).length;
-  if (waiting) toggle('queue', 'With queue reasons').append(element('span', '', String(waiting)));
-  if (snapshot.jobs.some(job => job.import_evidence)) {
+  if (waiting || selected.queue) toggle('queue', 'With queue reasons').append(element('span', '', String(waiting)));
+  if (selected.ignored || snapshot.jobs.some(job => job.import_evidence)) {
     const ignored = toggle('ignored', 'With ignored events');
     const matches = snapshot.jobs.filter(job => job.import_evidence?.ignored > 0).length;
     ignored.append(element('span', '', String(matches)));
-    ignored.disabled = !matches;
+    ignored.disabled = !matches && !selected.ignored;
   }
-  if (snapshot.jobs.some(job => job.age_seconds !== undefined)) toggle('oldest', 'Oldest first');
+  if (selected.oldest || snapshot.jobs.some(job => job.age_seconds !== undefined)) toggle('oldest', 'Oldest first');
   if (focus.childElementCount) top.append(focus);
   const toolbar = element('div', 'import-filters');
   const search = element('input');
@@ -579,6 +670,7 @@ function showJobs(panel, snapshot, top, count) {
     toolbar.append(menu);
     controls[key] = menu;
   }
+  for (const [key, control] of Object.entries(controls)) control.value = selected[key] || '';
   const clear = element('button', 'import-clear', 'Reset');
   clear.type = 'button';
   toolbar.append(clear);
@@ -590,16 +682,43 @@ function showJobs(panel, snapshot, top, count) {
   }
   const body = table.createTBody();
   const empty = element('p', 'import-message muted', 'No matching jobs. Reset the filters to see all loaded jobs.');
-  function update() {
+  const pages = element('nav', 'import-pages');
+  pages.setAttribute('aria-label', 'Matching jobs');
+  const range = element('span', 'muted');
+  range.setAttribute('role', 'status');
+  const previous = element('button', '', 'Previous');
+  const next = element('button', '', 'Next');
+  previous.type = next.type = 'button';
+  pages.append(range, previous, next);
+  // Keep the original table for the initial sample. Bound larger results.
+  const size = snapshot.jobs.length > 200 ? 50 : 200;
+  let jobs, offset;
+  function showPage(start) {
+    offset = start;
+    const end = Math.min(start + size, jobs.length);
+    pages.hidden = jobs.length <= size;
+    range.textContent = pages.hidden ? '' :
+      (start + 1) + '–' + end + ' of ' + jobs.length + ' · ' + (jobs.length - end) + ' remaining';
+    previous.setAttribute('aria-disabled', start === 0);
+    next.setAttribute('aria-disabled', end === jobs.length);
+    body.replaceChildren(...jobs.slice(start, end).map(jobRow));
+  }
+  previous.onclick = () => { if (offset >= size) showPage(offset - size); };
+  next.onclick = () => { if (offset + size < jobs.length) showPage(offset + size); };
+  function selection() {
     const values = Object.fromEntries(Object.entries(controls).map(([key, control]) => [key, control.value]));
     for (const [key, button] of Object.entries(toggles)) values[key] = button.getAttribute('aria-pressed') === 'true';
-    const jobs = filterJobs(snapshot.jobs, { ...values, group });
+    return { ...values, group };
+  }
+  function update() {
+    const values = selection();
+    jobs = filterJobs(snapshot.jobs, values);
     for (const button of quick.children) button.setAttribute('aria-pressed', button.value === group);
-    clear.disabled = group === 'all' && !Object.values(values).some(Boolean);
+    clear.disabled = group === 'all' && !Object.keys(values).some(key => key !== 'group' && values[key]);
     count.textContent = jobCount(snapshot, jobs.length);
     table.hidden = jobs.length === 0;
     empty.hidden = !table.hidden;
-    body.replaceChildren(...jobs.map(jobRow));
+    showPage(0);
   }
   toolbar.oninput = update;
   clear.onclick = () => {
@@ -609,7 +728,7 @@ function showJobs(panel, snapshot, top, count) {
     update();
     search.focus();
   };
-  panel.append(quick, toolbar, table, empty);
+  panel.append(quick, toolbar, pages, table, empty);
   update();
 }
 
@@ -618,6 +737,10 @@ async function render(container, { signal }) {
   container.append(element('p', 'panel panel-head muted', 'Reading Bridge jobs…'));
   const snapshot = await loadImports(signal);
   if (!snapshot || signal.aborted) return;
+  return drawImports(container, signal, snapshot);
+}
+
+function drawImports(container, signal, snapshot, selected = {}) {
   const panel = element('section', 'panel imports');
   const top = element('header', 'panel-head');
   const count = element('span', 'import-count muted');
@@ -630,8 +753,12 @@ async function render(container, { signal }) {
     message = snapshot.error + '. ' + guidance;
     panel.append(element('p', 'import-message', message));
   } else {
-    if (snapshot.truncated) panel.append(element('p', 'import-limit muted', 'Search and filters cover only the 200 loaded jobs.'));
-    if (snapshot.jobs.length) showJobs(panel, snapshot, top, count);
+    if (snapshot.jobs.length) showJobs(panel, snapshot, top, count, signal, selected, (result, values) => {
+      drawImports(container, signal, result, values);
+      const target = container.querySelector('.import-filters input') || container.querySelector('.import-message');
+      if (!result.jobs.length) target.tabIndex = -1;
+      target.focus();
+    });
     else panel.append(element('p', 'import-message muted', 'Bridge has no current jobs.'));
     const info = element('div', 'import-foot muted');
     info.append(element('span', '', 'Bridge ' + snapshot.version));

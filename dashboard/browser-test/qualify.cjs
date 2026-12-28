@@ -17,7 +17,7 @@ const routes = {
 const shell = ['/', '/app.mjs', '/style.css'];
 const assets = id => id === 'service-health' ? [] : ['/' + id + '.css', '/' + id + '.mjs'];
 const paths = [...shell, ...Object.keys(routes).flatMap(assets),
-  '/api/version', '/api/core', '/api/bridge', '/api/movies', '/api/tv', '/api/artwork'];
+  '/api/version', '/api/core', '/api/bridge', '/api/bridge/imports', '/api/movies', '/api/tv', '/api/artwork'];
 
 async function loaded(page, id) {
   const { selector, evidence } = routes[id];
@@ -1021,6 +1021,49 @@ async function journal(page, lab) {
   }
   await page.setViewportSize({ width: 1440, height: 940 });
   lab.expect([]);
+  const all = page.getByRole('button', { name: 'Load all jobs' });
+  assert.equal(await all.count(), 1);
+  let hold;
+  const pending = new Promise(resolve => { hold = resolve; });
+  await page.route(lab.origin + '/api/bridge/imports', route => hold(route), { times: 1 });
+  await all.press('Enter');
+  const interrupted = await pending;
+  await click(page, 'Cancel');
+  await page.locator('.import-limit').filter({ hasText: 'Load cancelled' }).waitFor();
+  await interrupted.fulfill({ json: {} });
+  assert.equal(await waiting.count(), 2);
+  lab.expect([]);
+  await all.press('Enter');
+  await page.locator('.import-count').filter({ hasText: '33 matches · 231 jobs' }).waitFor();
+  lab.expect(['bridge/imports', 'bridge/imports']);
+  assert.deepEqual(await totals(), ['231', '1', '196', '33', '1']);
+  assert.equal(await waiting.count(), 33);
+  const search = page.getByRole('searchbox', { name: 'Search titles' });
+  assert.ok(await search.evaluate(node => node === document.activeElement));
+  await search.fill('lighthouse');
+  assert.equal(await waiting.count(), 1);
+  assert.match(await waiting.first().innerText(), /Little Lighthouse/);
+  assert.ok(!page.url().includes('lighthouse'));
+  assert.ok(!await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes('lighthouse')));
+  await page.getByRole('button', { name: 'Reset', exact: true }).press('Enter');
+  assert.equal(await waiting.count(), 50);
+  await page.getByText('Dark', { exact: true }).click();
+  await page.setViewportSize({ width: 320, height: 844 });
+  const pager = page.locator('.import-pages');
+  assert.match(await pager.innerText(), /1–50 of 231 · 181 remaining/);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  const next = pager.getByRole('button', { name: 'Next' });
+  for (let i = 0; i < 4; i++) await next.press('Enter');
+  assert.equal(await waiting.count(), 31);
+  assert.equal(await next.getAttribute('aria-disabled'), 'true');
+  await pager.getByRole('button', { name: 'Previous' }).tap();
+  assert.match(await pager.innerText(), /151–200 of 231 · 31 remaining/);
+  await oldest.tap();
+  assert.match(await waiting.first().innerText(), /Little Lighthouse/);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  lab.expect([]);
+  await page.setViewportSize({ width: 1440, height: 940 });
+  await page.getByText('Light', { exact: true }).click();
   lab.journal = false;
   lab.invalidBridgeVersion = true;
   await page.locator('#refresh').click();
@@ -1151,6 +1194,9 @@ async function recovery(page, lab) {
   const core = routesPanel.locator('details').filter({ hasText: 'Core summary' });
   assert.match(await core.locator('summary').innerText(), /\d+ ms/);
   assert.match(await routesPanel.innerText(), /Server timing/);
+  assert.match(await routesPanel.innerText(), /Latest 64 attempts per row/);
+  const bridge = routesPanel.locator('details').filter({ hasText: 'Bridge summary and import pages' });
+  assert.equal(await bridge.count(), 1);
   assert.match(await summary.innerText(), /Browser checks/i);
   await disclose(page, '.health-history');
   assert.equal(await page.locator('.checks tbody tr:visible').count(), 3);
@@ -1179,6 +1225,10 @@ async function recovery(page, lab) {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= 320);
   await core.locator('summary').press('Space');
   assert.equal(await core.getAttribute('open'), null);
+  await bridge.locator('summary').press('Enter');
+  assert.match(await bridge.innerText(), /Each page counts separately/);
+  assert.match(await bridge.innerText(), /409.*Upstream response/);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= 320);
   await page.setViewportSize({ width: 1440, height: 940 });
   lab.legacyHealth = true;
   await page.locator('#refresh').click();

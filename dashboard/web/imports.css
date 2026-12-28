@@ -51,7 +51,27 @@
 }
 :is(.import-status, .import-evidence) summary:hover { background: var(--input); }
 .import-status p { padding: 0 var(--gutter) 12px; }
-.import-limit { padding: 10px var(--gutter) 0; }
+.import-limit, .import-pages:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px var(--gutter);
+  background: var(--tint);
+}
+:is(.import-limit, .import-pages) span { flex: 1 1 220px; }
+.import-pages span { font-size: .9rem; font-variant-numeric: tabular-nums; }
+:is(.import-limit, .import-pages) button {
+  width: auto;
+  min-height: 44px;
+  padding: 6px 12px;
+  border: 1px solid var(--edge);
+  background: var(--surface);
+  color: var(--focus);
+  font-weight: 600;
+}
+:is(.import-limit, .import-pages) button:hover { background: var(--input); }
+.import-pages button[aria-disabled=true] { color: var(--muted); cursor: default; }
 .import-breakdown { width: 100%; border-collapse: collapse; text-align: left; font-size: .93rem; }
 .import-breakdown :is(th, td) { padding: 9px 10px; border-top: 1px solid var(--line); }
 .import-breakdown th:first-child { padding-left: var(--gutter); }

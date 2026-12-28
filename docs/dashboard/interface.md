@@ -52,12 +52,16 @@ in the browser.
 - **Server timing** shows the
   [route history](contracts.md#service-health) shared by Dashboard
   viewers. P95 measures the 95th percentile in milliseconds across the
-  latest 64 attempts per route, including failures. **Last success**
-  uses local time and can predate those samples. A route with no samples
-  has no measured latency. Restarting Dashboard clears the history.
+  latest 64 attempts per row, including failures. **Last success** uses
+  local time and can predate those samples. A row with no samples has no
+  measured latency. Restarting Dashboard clears the history.
+- **Bridge summary and import pages** shares one history. Each page of
+  [Load all jobs](imports.md) contributes a separate timing. An expired
+  or replaced snapshot returns HTTP 409 and counts as an **Upstream
+  response** even when Bridge is online.
 - Read each strip left to right. Empty blocks have no samples. A number
   counts failures in up to eight attempts, with the newest block on the
-  right. Select a route or press Enter or Space on its heading for the
+  right. Select a row or press Enter or Space on its heading for the
   breakdown by cause. The snapshot can precede this browser check.
   Missing diagnostics leave browser checks available.
 - Use the button beside the Flodni logo to collapse the desktop sidebar

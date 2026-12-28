@@ -23,7 +23,7 @@ def free_port():
         return sock.getsockname()[1]
 
 
-class DashboardChecks(LocalBridgeTest):
+class DashboardFixture(LocalBridgeTest):
     def setUp(self):
         super().setUp()
         self.store = self.bridge.Store(self.root / "torrents.json")
@@ -76,6 +76,8 @@ class DashboardChecks(LocalBridgeTest):
         self.assertEqual(headers.get_content_type(), "application/json")
         return json.loads(body)
 
+
+class DashboardChecks(DashboardFixture):
     def test_only_authenticated_status_reports_paused_journals(self):
         header = "X-Flodni-Paused-Journals"
         with self.listener():

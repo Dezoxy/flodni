@@ -329,3 +329,75 @@ test('mounted details require valid totals and cannot inflate unavailable or com
     assert.deepEqual(await load({ ...base, mounted_details: { ...mounted_details, ...bad } }), base);
   }
 });
+
+test('all pages form one screened backlog, including equal titles and a last-page-only match', async () => {
+  const { loadBacklog } = await import('../web/imports.mjs');
+  const batch = 'ab'.repeat(16);
+  const pages = Array.from({ length: 3 }, (_, page) => ({
+    schema: 1, total_jobs: 401, version: snapshot.version, page, batch,
+    jobs: page < 2 ? Array(200).fill({ ...show, private: 'discard' }) : [{ ...film, age_seconds: 90000 }],
+    ...(page ? {} : { status: { ...status, groups: [{ ...group, count: 400 }, status.groups[1]] } }),
+  }));
+  const signal = new AbortController().signal;
+  const progress = [];
+  let next = 0;
+  const all = await loadBacklog(signal, (...counts) => progress.push(counts), async (path, options) => {
+    assert.equal(path, '/api/bridge/imports');
+    assert.equal(options.cache, 'no-store');
+    assert.equal(options.credentials, 'same-origin');
+    assert.equal(options.mode, 'same-origin');
+    assert.equal(options.redirect, 'error');
+    assert.deepEqual(options.headers, { 'X-Flodni-Page': String(next), ...(next ? { 'X-Flodni-Batch': batch } : {}) });
+    return Response.json(pages[next++]);
+  });
+  assert.equal(next, 3);
+  assert.equal(all.jobs.length, 401);
+  assert.equal(all.truncated, false);
+  assert.equal(all.status.groups[0].count, 400);
+  assert.equal(filterJobs(all.jobs, { query: 'series', app: 'sonarr' }).length, 400);
+  assert.deepEqual(filterJobs(all.jobs, { query: 'film', protocol: 'usenet', group: 'failed' }), [all.jobs.at(-1)]);
+  assert.equal(filterJobs(all.jobs, { oldest: true })[0].title, film.title);
+  assert.doesNotMatch(JSON.stringify(all), /discard|abababab/);
+  assert.deepEqual(progress.slice(0, 2), [[200, 401], [400, 401]]);
+  for (const patch of [{ page: 0 }, { batch: 'cd'.repeat(16) }, { total_jobs: 402 }, { schema: 2 },
+    { version: '2027.1.1' }, { jobs: [show] }, { jobs: Array(200).fill(film) }, { jobs: Array(200).fill({ ...show, title: '/private' }) }]) {
+    let calls = 0;
+    const rejected = await loadBacklog(signal, () => {}, async () => Response.json(calls++ ? { ...pages[1], ...patch } : pages[0]));
+    assert.equal(calls, 2);
+    assert.ok(rejected.error);
+    assert.equal(rejected.jobs, undefined);
+  }
+  for (const code of [404, 409, 502]) {
+    let calls = 0;
+    const rejected = await loadBacklog(signal, () => {}, async () =>
+      calls++ ? new Response('private', { status: code }) : Response.json(pages[0]));
+    assert.equal(calls, 2);
+    assert.equal(rejected.jobs, undefined);
+    if (code === 409) assert.match(rejected.error, /expired/);
+    assert.ok(rejected.error);
+    assert.doesNotMatch(rejected.error, /private/);
+  }
+  const controller = new AbortController();
+  const stopped = await loadBacklog(controller.signal, () => controller.abort(), async () => Response.json(pages[0]));
+  assert.equal(stopped, undefined);
+});
+
+test('a late import page cannot publish after navigation or when the new snapshot is inconsistent', async () => {
+  const { loadBacklog } = await import('../web/imports.mjs');
+  const first = { schema: 1, total_jobs: 2, version: snapshot.version, page: 0, batch: 'ab'.repeat(16),
+    jobs: [show, film], status };
+  const nav = new AbortController();
+  const stopped = await loadBacklog(nav.signal, () => {}, async (_, { signal }) => {
+    nav.abort();
+    assert.ok(signal.aborted);
+    return Response.json(first);
+  });
+  assert.equal(stopped, undefined);
+  const load = data => loadBacklog(new AbortController().signal, () => {}, async () => Response.json(data));
+  assert.deepEqual(await load(first), { ...snapshot, status });
+  for (const patch of [{ status: null }, { page: 1 }, { jobs: [film, film] }, { batch: 'unknown' },
+    { total_jobs: 200001 }, { version: null }, { schema: '1' }]) {
+    assert.ok((await load({ ...first, ...patch })).error);
+  }
+  assert.deepEqual((await load({ ...first, jobs: [], total_jobs: 0, status: { ...status, groups: [] } })).jobs, []);
+});

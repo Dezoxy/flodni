@@ -131,7 +131,9 @@ func registerSources(mux *dashboardRoutes, password string) error {
 	var core *source
 	for _, s := range handlers {
 		s.secrets = secrets
-		if !s.bridge {
+		if s.bridge {
+			mux.Handle("GET "+importPath, s)
+		} else {
 			core = s
 			s.registerLibrary(mux)
 			s.registerArtwork(mux)
@@ -151,11 +153,20 @@ type source struct {
 }
 
 func (s *source) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.bridge && r.URL.Path == importPath && !validImportRequest(r.Header) {
+		http.Error(w, "Invalid page", http.StatusBadRequest)
+		return
+	}
 	start := time.Now()
 	select {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
 		body, result := s.load(r)
+		if result == routeImportExpired {
+			s.health.finish(start, routeUpstream)
+			http.Error(w, "Snapshot expired", http.StatusConflict)
+			return
+		}
 		s.health.finish(start, result)
 		if result == routeOK {
 			w.Header().Set("Content-Type", "application/json")
@@ -170,7 +181,10 @@ func (s *source) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *source) load(r *http.Request) ([]byte, routeResult) {
 	path, limit := "/api/dashboard/v1", maxSourceBody
-	if s.library != "" {
+	paged := s.bridge && r.URL.Path == importPath
+	if paged {
+		path += "/imports"
+	} else if s.library != "" {
 		path, limit = "/api/library/list?type="+s.library, maxLibraryBody
 	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, s.origin+path, nil)
@@ -178,11 +192,20 @@ func (s *source) load(r *http.Request) ([]byte, routeResult) {
 		return nil, requestFailure(err)
 	}
 	req.Header.Set("Authorization", "Bearer "+s.token)
+	if paged {
+		req.Header.Set("X-Flodni-Page", r.Header.Get("X-Flodni-Page"))
+		if key := r.Header.Get("X-Flodni-Batch"); key != "" {
+			req.Header.Set("X-Flodni-Batch", key)
+		}
+	}
 	res, err := s.client.Do(req)
 	if err != nil {
 		return nil, requestFailure(err)
 	}
 	defer func() { _ = res.Body.Close() }()
+	if paged && res.StatusCode == http.StatusConflict {
+		return nil, routeImportExpired
+	}
 	if res.StatusCode != http.StatusOK {
 		return nil, routeUpstream
 	}
@@ -208,7 +231,13 @@ func (s *source) load(r *http.Request) ([]byte, routeResult) {
 	if body.N == 0 {
 		return nil, routeLarge
 	}
-	projected, ok := project(data, s.bridge, s.secrets)
+	var projected []byte
+	var ok bool
+	if paged {
+		projected, ok = projectImportPage(data, r.Header, s.secrets)
+	} else {
+		projected, ok = project(data, s.bridge, s.secrets)
+	}
 	if !ok {
 		return nil, routeInvalid
 	}

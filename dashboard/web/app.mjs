@@ -436,7 +436,8 @@ export function trafficComparison(changed = () => {}) {
 }
 
 const routeLabels = {
-  core: 'Core summary', bridge: 'Bridge summary', movies: 'Movies', tv: 'TV', artwork: 'Artwork',
+  core: 'Core summary', bridge: 'Bridge summary and import pages',
+  movies: 'Movies', tv: 'TV', artwork: 'Artwork',
 };
 const failureLabels = {
   timeout: 'Timed out', busy: 'Busy', invalid: 'Invalid payload', too_large: 'Too large',
@@ -679,13 +680,18 @@ function routeHistory(name, row) {
   }
   strip.setAttribute('title', 'Failures per group, oldest to newest');
   summary.append(strip);
-  details.append(summary, row.samples ? list : element('p', 'health-note muted', 'No requests since Dashboard started.'));
+  details.append(summary);
+  if (name === 'bridge') {
+    details.append(element('p', 'health-note muted',
+      'Each page counts separately alongside summary requests. An expired or replaced snapshot (HTTP 409) counts as an Upstream response.'));
+  }
+  details.append(row.samples ? list : element('p', 'health-note muted', 'No requests since Dashboard started.'));
   return details;
 }
 
 function routePanel(panel, routes) {
   const head = element('header', 'panel-head');
-  head.append(element('h2', '', 'Server timing'), element('span', 'muted', 'Latest 64 attempts per route'));
+  head.append(element('h2', '', 'Server timing'), element('span', 'muted', 'Latest 64 attempts per row'));
   panel.replaceChildren(head);
   if (!routes || !Object.keys(routes).length) {
     panel.append(element('p', 'health-note muted', routes ? 'No viewer sources configured.' :
@@ -694,10 +700,10 @@ function routePanel(panel, routes) {
   }
   const labels = element('div', 'health-labels muted');
   labels.setAttribute('aria-hidden', 'true');
-  for (const text of ['Route', 'Samples', 'P95', 'Last success', 'Failures', 'Older → Newer']) labels.append(element('span', '', text));
+  for (const text of ['Requests', 'Samples', 'P95', 'Last success', 'Failures', 'Older → Newer']) labels.append(element('span', '', text));
   panel.append(labels);
   for (const [name, row] of Object.entries(routes)) panel.append(routeHistory(name, row));
-  panel.append(element('p', 'health-note muted', 'Dashboard measures all attempts through validation. Each block counts failures in up to eight attempts. Expand a route for causes. The snapshot can precede this browser check.'));
+  panel.append(element('p', 'health-note muted', 'Dashboard measures all attempts through validation. Each block counts failures in up to eight attempts. Expand a row for causes. The snapshot can precede this browser check.'));
 }
 
 async function renderHealth(container, { signal }) {
