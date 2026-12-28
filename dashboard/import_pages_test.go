@@ -69,6 +69,17 @@ func TestImportPages(t *testing.T) {
 		strings.Contains(got.Body.String(), token) || got.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("missing or unsafe import projection")
 	}
+	for _, tc := range []struct{ extra, want string }{
+		{`"timing_ms":{"admission":0}`, `"timing_ms":{"admission":0}`},
+		{`"timing_ms":{"admission":0,"path":"private"}`, ""},
+	} {
+		response.Store(strings.Replace(last, jobJSON, withFields(jobJSON, tc.extra), 1))
+		got := get()
+		if got.Code != 200 || strings.Contains(got.Body.String(), "private") ||
+			strings.Contains(got.Body.String(), "timing_ms") != (tc.want != "") || !strings.Contains(got.Body.String(), tc.want) {
+			t.Error("unsafe or missing import page timing")
+		}
+	}
 	for _, bad := range []string{
 		bridgeJSON,
 		strings.Replace(last, key, strings.Repeat("d", 32), 1),

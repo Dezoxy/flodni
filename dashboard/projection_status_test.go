@@ -186,6 +186,27 @@ func TestImportEvidenceProjection(t *testing.T) {
 	check(job, counts, counts)
 	unresolved := strings.Replace(job, "partial", "unknown", 1)
 	waiting := strings.Replace(counts, `"imported":1`, `"imported":0`, 1)
+	const admitted = `"timing_ms":{"admission":0}`
+	const staged = `"timing_ms":{"admission":12,"staging":0}`
+	const live = `"timing_ms":{"admission":12,"staging":0,"waiting":34}`
+	const confirmed = `"timing_ms":{"admission":12,"staging":0,"confirmation":0}`
+	check(jobJSON, admitted, admitted)
+	check(jobJSON, staged, "")
+	check(job, staged, staged)
+	check(job, confirmed, "")
+	check(unresolved, waiting+","+live, waiting+","+live)
+	check(unresolved, live, "")
+	check(unresolved, waiting+","+confirmed, waiting)
+	for _, outcome := range []string{"imported", "failed"} {
+		row := strings.Replace(job, "partial", outcome, 1)
+		evidence := strings.Replace(waiting, `"`+outcome+`":0`, `"`+outcome+`":3`, 1)
+		check(row, evidence+","+confirmed, evidence+","+confirmed)
+		check(row, evidence+","+live, evidence)
+		check(row, confirmed, "")
+	}
+	for _, bad := range []string{`null`, `false`, `1.5`, `-1`, `9007199254740992`, `"private"`, `{} `, `0,"private":0`, `0,"admission":0`} {
+		check(job, strings.Replace(staged, ":12", ":"+bad, 1), "")
+	}
 	for _, reason := range []string{"import_blocked", "import_pending"} {
 		field := `"queue_reason":"` + reason + `"`
 		check(unresolved, waiting+","+field, waiting+","+field)

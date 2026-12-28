@@ -217,6 +217,7 @@ type bridgeJob struct {
 	QueueReason    string        `json:"queue_reason,omitempty"`
 	Reason         string        `json:"reason"`
 	Stage          string        `json:"stage"`
+	TimingMS       processCounts `json:"timing_ms,omitempty"`
 	Title          string        `json:"title"`
 }
 
@@ -278,6 +279,9 @@ func projectJobs(rows []json.RawMessage, secrets []string) ([]bridgeJob, bool) {
 					projected.QueueReason = reason
 				}
 			}
+		}
+		if timing := row["timing_ms"]; timing != nil {
+			projected.TimingMS = importTiming(object(timing), projected)
 		}
 		jobs[i] = projected
 	}

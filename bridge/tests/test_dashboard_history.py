@@ -267,6 +267,15 @@ class DashboardHistoryChecks(LocalBridgeTest):
         self.assertLessEqual(
             len(json.dumps(packs, ensure_ascii=False).encode()), 256 << 10
         )
+        # Pad even combinations that cannot occur together. Allow another
+        # 47 bytes per row for an optional attempt marker.
+        for row in packs["jobs"]:
+            row["timing_ms"] = dict.fromkeys(
+                ("admission", "staging", "confirmation"), largest
+            )
+            row["queue_reason"] = "import_pending"
+        encoded = json.dumps(packs, ensure_ascii=False, separators=(",", ":")).encode()
+        self.assertLessEqual(len(encoded) + 47 * 200, 256 << 10)
         self.assertEqual(len(snapshot["jobs"]), 200)
         self.assertEqual(
             snapshot["jobs"][0]["detail"], "nzb_no_supported_video.opaque_or_ambiguous"

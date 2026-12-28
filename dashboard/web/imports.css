@@ -146,6 +146,21 @@
 .import-list [data-stage=failed], .import-list [data-outcome=mixed] { color: var(--bad); font-weight: 600; }
 .import-list tbody td:last-child { font-size: .94rem; text-wrap: pretty; }
 .import-queue { display: block; font-weight: 600; margin-bottom: 4px; }
+.import-clock { font-size: .88rem; padding: 10px var(--gutter); }
+.import-times {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px 10px;
+  margin-top: 9px;
+  font-size: .84rem;
+  font-variant-numeric: tabular-nums;
+}
+.import-times dd { margin-top: 3px; font-weight: 600; }
+@container (790px < width <= 1050px) or (max-width: 380px) {
+  .import-times { grid-template-columns: 1fr; }
+  .import-times div { display: flex; justify-content: space-between; gap: 8px; }
+  .import-times dd { margin: 0; text-align: right; }
+}
 .import-name { display: flex; align-items: center; gap: 16px; }
 .import-name svg {
   background: var(--input);

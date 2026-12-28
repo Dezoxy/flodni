@@ -134,7 +134,7 @@ class TorrentJobChecks(LocalBridgeTest):
                 )
                 expected = f"magnet:?xt=urn:btih:{self.first}{extra}"
                 claim.assert_called_once_with(
-                    [(self.first, self.first, None, expected)], self.category
+                    [(self.first, self.first, None, expected)], self.category, None
                 )
 
     def test_base32_magnet_files_once_and_keeps_tracker_bytes(self):

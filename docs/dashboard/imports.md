@@ -51,6 +51,24 @@ Age does not measure time since staging. **Oldest first** sorts by
 admission age, with unknown ages last. Ties keep their Bridge order.
 The button appears when at least one loaded job has a known age.
 
+Read the three [stage times](../bridge/dashboard.md#import-stage-times)
+in **Details** to see where a job spent time.
+
+- **Admission** includes receiving the upload and saving the new claim.
+- **Staging** includes time in the worker queue and readiness checks.
+  **So far** means preparation was still underway at refresh. A hold or
+  failure has no completed staging time.
+- **Confirmation** begins when Bridge saves the staged release. **Waiting**
+  means a recent client history check matched the targets without a
+  result. A measured duration ends when Bridge first saw every target
+  imported or every target failed. Polling delay is included. The actual
+  import could have happened earlier.
+
+**0 ms** means less than one millisecond. **Unknown** can mean an older
+Bridge, a restored job or insufficient evidence. Disabled, stale,
+partial or mixed history leaves confirmation time unknown. Refresh to
+update waits. An accepted retry starts new measurements.
+
 When client history identifies the grabbed targets, each staged row
 shows how many movies or episodes were imported, failed or remain
 unconfirmed. For example, one matched import and one explicit failure

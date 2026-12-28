@@ -88,3 +88,24 @@ func importEvidence(in fields, app, outcome string) processCounts {
 	}
 	return c
 }
+
+// A client interval requires a fresh whole-job match. Keep the rest of the
+// job if an older source omits the clock or any field contradicts its stage.
+func importTiming(in fields, job bridgeJob) processCounts {
+	keys := "admission"
+	switch job.Stage {
+	case "in_progress", "staged":
+		keys += " staging"
+	case "failed", "on_hold":
+	default:
+		return nil
+	}
+	if job.ImportEvidence != nil {
+		if job.Outcome == "unknown" && in["waiting"] != nil {
+			keys += " waiting"
+		} else if oneOf(job.Outcome, "imported", "failed") && in["confirmation"] != nil {
+			keys += " confirmation"
+		}
+	}
+	return activityCounts(in, keys)
+}
