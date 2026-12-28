@@ -158,7 +158,9 @@ func TestReadInnerGivesUpWithEINTRWhenTheContextEndsWhileWaitingForASlot(t *test
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
+	before := fuseTimeoutSnapshot(t)
 	res, errno := h.Read(ctx, make([]byte, 256*1024), 500*mb)
+	before.check(t, fuseTimeoutCounts{})
 	if errno != syscall.EINTR || res != nil {
 		t.Errorf("got (%v, %v), want (nil, EINTR)", res, errno)
 	}
@@ -273,10 +275,12 @@ func TestReadPassesTheInnerErrnoThrough(t *testing.T) {
 	}
 	t.Cleanup(func() { readInnerCall = prev })
 	h := readHandle("/test/errno.mkv", 1000)
+	before := fuseTimeoutSnapshot(t)
 
 	if res, errno := h.Read(context.Background(), make([]byte, 100), 0); errno != syscall.ETIMEDOUT || res != nil {
 		t.Errorf("got (%v, %v), want (nil, ETIMEDOUT)", res, errno)
 	}
+	before.check(t, fuseTimeoutCounts{}) // no whole-request deadline expired
 }
 
 func TestReadStopsRefillingWhenTheContextIsCancelled(t *testing.T) {
@@ -291,6 +295,7 @@ func TestReadStopsRefillingWhenTheContextIsCancelled(t *testing.T) {
 	}
 	t.Cleanup(func() { readInnerCall = prev })
 	h := readHandle("/test/cancel.mkv", 1000)
+	before := fuseTimeoutSnapshot(t)
 
 	if res, errno := h.Read(ctx, make([]byte, 100), 0); errno != syscall.EINTR || res != nil {
 		t.Errorf("got (%v, %v), want (nil, EINTR)", res, errno)
@@ -298,6 +303,7 @@ func TestReadStopsRefillingWhenTheContextIsCancelled(t *testing.T) {
 	if calls != 1 {
 		t.Errorf("readInner calls = %d, want 1: no refill after cancellation", calls)
 	}
+	before.check(t, fuseTimeoutCounts{})
 }
 
 func TestReleaseRemovesTheHandleAndSurvivesNoPump(t *testing.T) {
@@ -419,35 +425,41 @@ func TestFuseReadDeadlineAndGauge(t *testing.T) {
 	newTestApp(t)
 	useTestGlobals(t)
 	for _, test := range []struct {
-		name     string
-		playback *PlaybackState
-		budget   time.Duration
+		name           string
+		playback       *PlaybackState
+		budget         time.Duration
+		changePlayback bool
 	}{
 		{name: "scan", budget: fuseScanReadBudget},
+		{name: "confirmed mid-read", budget: fuseScanReadBudget, changePlayback: true},
+		{name: "stopped mid-read", playback: &PlaybackState{IsHealthy: true}, budget: fusePlaybackReadBudget, changePlayback: true},
 		{name: "confirmed playback", playback: &PlaybackState{IsHealthy: true}, budget: fusePlaybackReadBudget},
 		{name: "inferred playback", playback: &PlaybackState{ReadCount: 3, LastSeekOff: 3 * mb}, budget: fusePlaybackReadBudget},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			before := fuseTimeoutSnapshot(t)
 			synctest.Test(t, func(t *testing.T) {
 				h := readHandle("/test/stalled.mkv", 1000)
 				if test.playback != nil {
 					test.playback.LastReadAt = time.Now()
 					app.playbackRegistry.Store(h.path, test.playback)
-					defer app.playbackRegistry.Delete(h.path)
 				}
+				defer app.playbackRegistry.Delete(h.path)
 				previous := readInnerCall
 				defer func() { readInnerCall = previous }()
 				readInnerCall = func(_ *MkvHandle, ctx context.Context, _ []byte, _ int64) (fuse.ReadResult, syscall.Errno) {
 					<-ctx.Done()
 					return nil, syscall.EINTR
 				}
-				before := fuseReadTimeouts.Load()
 				done := make(chan syscall.Errno, 1)
 				go func() {
 					_, errno := h.Read(context.Background(), make([]byte, 100), 0)
 					done <- errno
 				}()
 				synctest.Wait()
+				if test.changePlayback {
+					app.playbackRegistry.Store(h.path, &PlaybackState{IsHealthy: test.playback == nil})
+				}
 				time.Sleep(test.budget - time.Second)
 				if age := oldestFuseRead(time.Now()); age != test.budget-time.Second {
 					t.Fatalf("oldest read age = %v, want %v", age, test.budget-time.Second)
@@ -456,19 +468,22 @@ func TestFuseReadDeadlineAndGauge(t *testing.T) {
 				if got := <-done; got != syscall.ETIMEDOUT {
 					t.Fatalf("errno = %v, want ETIMEDOUT", got)
 				}
-				if got := fuseReadTimeouts.Load() - before; got != 1 {
-					t.Fatalf("timeout counter increment = %d, want 1", got)
-				}
 				if got := oldestFuseRead(time.Now()); got != 0 {
 					t.Fatalf("oldest read age after return = %v, want 0", got)
 				}
 			})
+			if test.budget == fuseScanReadBudget {
+				before.check(t, fuseTimeoutCounts{total: 1, short: 1})
+			} else {
+				before.check(t, fuseTimeoutCounts{total: 1, long: 1})
+			}
 		})
 	}
 }
 
 func TestFuseReadRefillStopsAtItsOwnDeadline(t *testing.T) {
 	useTestGlobals(t)
+	before := fuseTimeoutSnapshot(t)
 	synctest.Test(t, func(t *testing.T) {
 		h := readHandle("/test/stalled-refill.mkv", 1000)
 		previous := readInnerCall
@@ -480,7 +495,6 @@ func TestFuseReadRefillStopsAtItsOwnDeadline(t *testing.T) {
 			<-ctx.Done()
 			return nil, syscall.EINTR
 		}
-		before := fuseReadTimeouts.Load()
 		start := time.Now()
 		if result, errno := h.Read(context.Background(), make([]byte, 100), 0); result != nil || errno != syscall.EIO {
 			t.Fatalf("got (%v, %v), want (nil, EIO)", result, errno)
@@ -488,15 +502,34 @@ func TestFuseReadRefillStopsAtItsOwnDeadline(t *testing.T) {
 		if elapsed := time.Since(start); elapsed != shortReadRefillBudget {
 			t.Fatalf("refill elapsed = %v, want %v", elapsed, shortReadRefillBudget)
 		}
-		if fuseReadTimeouts.Load() != before {
-			t.Error("refill deadline must not increment the whole-request timeout counter")
-		}
 	})
+	before.check(t, fuseTimeoutCounts{})
+}
+
+func TestFuseCancelledGuardedRetriesDoNotCount(t *testing.T) {
+	newTestApp(t)
+	useTestGlobals(t)
+	before := fuseTimeoutSnapshot(t)
+	h := readHandle("/test/cancelled-retry.mkv", 1000)
+	until := time.Now().Add(fuseScanRetryGuard)
+	h.scanRetryUntil.Store(&until)
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, errno := h.Read(cancelled, make([]byte, 100), 0); errno != syscall.EINTR {
+		t.Fatalf("cancelled retry returned %v, want EINTR", errno)
+	}
+	h.cold = newColdScan(&coldStub{path: h.path})
+	h.cold.cancel()
+	if _, errno := h.Read(t.Context(), make([]byte, 100), 0); errno != syscall.EINTR {
+		t.Fatalf("released cold retry returned %v, want EINTR", errno)
+	}
+	before.check(t, fuseTimeoutCounts{})
 }
 
 func TestFuseScanRetryGuardIsPerOpenAndCannotBeLiftedByReadAttempts(t *testing.T) {
 	newTestApp(t)
 	useTestGlobals(t)
+	before := fuseTimeoutSnapshot(t)
 	synctest.Test(t, func(t *testing.T) {
 		const path = "/test/scan-retry.mkv"
 		h := readHandle(path, 1000)
@@ -516,7 +549,6 @@ func TestFuseScanRetryGuardIsPerOpenAndCannotBeLiftedByReadAttempts(t *testing.T
 			_, errno := handle.Read(context.Background(), make([]byte, 100), 0)
 			return errno
 		}
-		originalTimeouts := fuseReadTimeouts.Load()
 		start := time.Now()
 		if errno := read(h); errno != syscall.ETIMEDOUT || time.Since(start) != fuseScanReadBudget {
 			t.Fatalf("first scan returned %v after %v, want ETIMEDOUT after %v", errno, time.Since(start), fuseScanReadBudget)
@@ -547,8 +579,6 @@ func TestFuseScanRetryGuardIsPerOpenAndCannotBeLiftedByReadAttempts(t *testing.T
 		if errno := read(h); errno != 0 || calls != 4 {
 			t.Fatalf("read at guard expiry returned %v with %d calls, want success with four total calls", errno, calls)
 		}
-		if got := fuseReadTimeouts.Load() - originalTimeouts; got != 1 {
-			t.Fatalf("timeout counter increment = %d, want only the original timeout", got)
-		}
 	})
+	before.check(t, fuseTimeoutCounts{total: 1, short: 1, guard: 2})
 }

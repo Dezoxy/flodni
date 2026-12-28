@@ -108,6 +108,46 @@ func scrape(t *testing.T) *httptest.ResponseRecorder {
 	return rec
 }
 
+// Read the exported counters so the deadline tests also exercise their
+// label mapping. Compare deltas because the counters live across tests.
+type fuseTimeoutCounts struct {
+	total, short, long, guard int64
+}
+
+func fuseTimeoutSnapshot(t *testing.T) fuseTimeoutCounts {
+	t.Helper()
+	body := scrape(t).Body.String()
+	const name = "flodni_torrent_fuse_read_timeouts_total"
+	if !strings.Contains(body, "# TYPE "+name+" counter\n") || strings.Count(body, "\n"+name) != 3 {
+		t.Fatal("expected exactly three torrent timeout counter series")
+	}
+	value := func(series string) int64 {
+		t.Helper()
+		_, tail, ok := strings.Cut(body, "\n"+series+" ")
+		raw, _, _ := strings.Cut(tail, "\n")
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if !ok || err != nil {
+			t.Fatalf("missing or invalid counter %s", series)
+		}
+		return n
+	}
+	return fuseTimeoutCounts{
+		total: value("flodni_fuse_read_timeouts_total"),
+		short: value(name + `{outcome="short_expired"}`),
+		long:  value(name + `{outcome="long_expired"}`),
+		guard: value(name + `{outcome="retry_guard"}`),
+	}
+}
+
+func (before fuseTimeoutCounts) check(t *testing.T, want fuseTimeoutCounts) {
+	t.Helper()
+	a := fuseTimeoutSnapshot(t)
+	got := fuseTimeoutCounts{a.total - before.total, a.short - before.short, a.long - before.long, a.guard - before.guard}
+	if got != want {
+		t.Errorf("FUSE timeout changes = %+v, want %+v", got, want)
+	}
+}
+
 func TestHandlePrometheus(t *testing.T) {
 	rec := scrape(t)
 	if rec.Code != http.StatusOK {
@@ -132,6 +172,7 @@ func TestHandlePrometheus(t *testing.T) {
 		"flodni_playback_starts_total", "flodni_played_marks_total", "flodni_warmup_cold_reopen_total",
 		"flodni_warmup_unverified_drops_total", "flodni_warmup_write_queue_drops_total",
 		"flodni_readahead_cache_bytes", "flodni_readahead_cache_active_bytes", "flodni_readahead_cache_entries",
+		"flodni_fuse_read_timeouts_total", "flodni_torrent_fuse_read_timeouts_total",
 		"flodni_fuse_short_reads_total", "flodni_fuse_short_read_results_total", "flodni_fetch_dedup_total",
 		"flodni_virtual_mkv_first_read_seconds", "flodni_subtitle_prepare_seconds", "flodni_subtitle_prepare_retries_total",
 		"flodni_subtitle_plan_cache_lookups_total", "flodni_subtitle_plan_cache_write_failures_total", "flodni_subtitle_verified_fetch_bytes_total",
