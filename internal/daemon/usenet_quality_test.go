@@ -40,6 +40,7 @@ func TestUsenetQualityCounters(t *testing.T) {
 		return out
 	}
 	before := snapshot()
+	timeouts := fuseTimeoutSnapshot(t)
 	finish, _, done := blockSequentialUsenetRead(t, video, h, 0, errors.New("private failure"), "a@example.invalid")
 	finish()
 	checkSequentialUsenetResult(t, done, syscall.EIO)
@@ -58,6 +59,7 @@ func TestUsenetQualityCounters(t *testing.T) {
 	h.session.record(start, 1, 2, false, 0)
 	h.session.record(start, 2, 2, false, syscall.EIO)
 	after := snapshot()
+	timeouts.check(t, fuseTimeoutCounts{total: 1})
 	for name, want := range map[string]int64{
 		`flodni_usenet_fuse_read_failures_total{reason="eio"}`:             1,
 		`flodni_usenet_fuse_read_failures_total{reason="timeout"}`:         1,

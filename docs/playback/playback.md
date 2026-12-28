@@ -5,7 +5,7 @@
 ## Foreground read deadlines
 
 A media server may hold its library database lock while reading one file.
-Flodni gives each FUSE read 8 seconds for a likely scan or 20 seconds for
+Each torrent FUSE read gets 8 seconds for a likely scan or 20 seconds for
 confirmed or inferred playback. A cold handle needs proof before inference
 counts. The classification is fixed at the start of the request, so a slow
 first read can time out before a play webhook arrives.
@@ -29,7 +29,15 @@ slot, a policy hold and a caller cancellation provide no such evidence.
 These limits cover waits that observe cancellation. They cannot interrupt
 a kernel disk operation or a Go mutex wait, bound a separate open, or stop
 a client from retrying. Watch `flodni_fuse_oldest_in_flight_read_seconds`
-for outstanding requests and `flodni_fuse_read_timeouts_total` for expiries.
+for outstanding requests and `flodni_fuse_read_timeouts_total` for torrent
+and Usenet expiries.
+
+For torrents, `flodni_torrent_fuse_read_timeouts_total` separates
+`short_expired` and `long_expired` by the original deadline, even when
+playback changes mid-read. The `retry_guard` outcome counts immediate
+rejections separately. Only the two expiry outcomes contribute to the
+shared total. A canceled read returning `EINTR` contributes to neither
+counter.
 
 ## Page cache on a second open
 

@@ -139,6 +139,12 @@ var (
 	errFuseRefillTimeout = errors.New("FUSE refill deadline exceeded")
 )
 
+// Expiries use the budget chosen at read start. A guarded retry returns
+// ETIMEDOUT immediately and never increments the shared expiry counter.
+var torrentFuseTimeouts struct {
+	shortExpired, longExpired, retryGuard atomic.Int64
+}
+
 // Torrent reads publish their immutable requested range along with the
 // existing start time. The owner resolves separately, sometimes mid-read.
 type torrentRead struct {
@@ -235,6 +241,7 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 		if fuseCtx.Err() != nil || h.cold != nil && h.cold.ctx.Err() != nil {
 			return nil, syscall.EINTR
 		}
+		torrentFuseTimeouts.retryGuard.Add(1)
 		return nil, syscall.ETIMEDOUT
 	}
 	delivery := deliveryRequest{off: off, startedAt: started.UnixNano()}
@@ -249,6 +256,9 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 			if budget == fuseScanReadBudget {
 				until := time.Now().Add(fuseScanRetryGuard)
 				h.scanRetryUntil.Store(&until)
+				torrentFuseTimeouts.shortExpired.Add(1)
+			} else {
+				torrentFuseTimeouts.longExpired.Add(1)
 			}
 			result, errno = nil, syscall.ETIMEDOUT
 		} else if readCtx.Err() != nil {

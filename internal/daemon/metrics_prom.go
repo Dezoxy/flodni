@@ -242,6 +242,11 @@ func collectProm(w *promtext.Writer) {
 	w.Counter("flodni_fuse_read_timeouts_total",
 		"FUSE requests that hit the read deadline and returned ETIMEDOUT.",
 		promSample(fuseReadTimeouts.Load()))
+	w.Counter("flodni_torrent_fuse_read_timeouts_total",
+		"Torrent FUSE read deadline expiries by initial budget (short 8 s, long 20 s) and immediate retry rejections.",
+		promSample(torrentFuseTimeouts.shortExpired.Load(), lbl("outcome", "short_expired")),
+		promSample(torrentFuseTimeouts.longExpired.Load(), lbl("outcome", "long_expired")),
+		promSample(torrentFuseTimeouts.retryGuard.Load(), lbl("outcome", "retry_guard")))
 	w.Counter("flodni_fuse_short_reads_total",
 		"Reads served with fewer bytes than requested away from EOF.",
 		promSample(fuseShortReadCount.Load()))
