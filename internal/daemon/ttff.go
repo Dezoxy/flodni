@@ -235,6 +235,7 @@ type TTFFSession struct {
 	refusedReads          atomic.Int64
 	confirmedAfterRefusal atomic.Bool
 
+	originOpenID uint64       // immutable FUSE generation for Dashboard attribution
 	sharedOpens  atomic.Bool  // separate FUSE opens contributed to this Dashboard history
 	opening      atomic.Int32 // registered Opens not yet visible in activeHandles
 	closeOnce    sync.Once
@@ -275,11 +276,20 @@ func (s *TTFFSession) stuckFor(now time.Time) time.Duration {
 	return max(now.Sub(time.Unix(0, since)), 0)
 }
 
+// An idle close can leave a handle live while a new Open takes the path.
+// Check both assignment and completion. A read may span that transition.
+func (s *TTFFSession) noteReader(d *deliveryRequest) {
+	if d != nil && s.originOpenID != d.openID {
+		s.sharedOpens.Store(true)
+	}
+}
+
 // noteReadInFlight marks a read of path as running and returns the call that ends it.
 func noteReadInFlight(path string, d *deliveryRequest) func() {
 	if val, ok := sessions.Load(path); ok {
 		s := val.(*TTFFSession)
 		d.owner = s
+		s.noteReader(d)
 		s.readBegin()
 		return s.readEnd
 	}
@@ -598,11 +608,11 @@ func countSessionClosed(outcome string) {
 // header=-75ms: a second Open mid-session refreshed openedAt past firstDataAt).
 // Non-torrent files (hash=="") are skipped.
 // A regular Open must keep the session alive until storeOpenHandle.
-func ttffRegisterOpening(path string, size int64, hash string, fileIndex int, headReady, tailReady bool, source *readahead.Source) *TTFFSession {
+func ttffRegisterOpening(path string, size int64, hash string, fileIndex int, headReady, tailReady bool, source *readahead.Source, openID uint64) *TTFFSession {
 	if hash == "" {
 		return nil
 	}
-	ns := &TTFFSession{path: path, size: size, hash: hash, fileIndex: fileIndex, id: sessionSeq.Add(1)}
+	ns := &TTFFSession{path: path, size: size, hash: hash, fileIndex: fileIndex, id: sessionSeq.Add(1), originOpenID: openID}
 	ns.opening.Store(1)
 	ns.warmupHeadReady.Store(headReady)
 	ns.warmupTailReady.Store(tailReady)
@@ -753,8 +763,9 @@ func ttffReadParts(ctx context.Context, path string, src ttffSource, d time.Dura
 	s := sessionForRead(path)
 	var replay *playReplay
 	if s != nil {
+		req, _ := ctx.Value(deliveryKey{}).(*deliveryRequest)
+		s.noteReader(req)
 		if replay = s.replay.Load(); replay != nil {
-			req, _ := ctx.Value(deliveryKey{}).(*deliveryRequest)
 			if !replay.includes(req) {
 				replay = nil
 			}
@@ -821,6 +832,9 @@ func sessionForRequest(ctx context.Context, path string) *TTFFSession {
 	// even an absent owner across repairs and the terminal timeout.
 	if d.owner == nil && !d.ownerResolved {
 		d.owner = sessionForRead(path)
+		if d.owner != nil {
+			d.owner.noteReader(d)
+		}
 		d.ownerResolved = true
 	}
 	if d.owner == nil || d.owner.closed.Load() {

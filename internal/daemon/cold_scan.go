@@ -173,7 +173,7 @@ func (h *MkvHandle) prepareColdRead(ctx context.Context, off int64, size int) sy
 		headReady = warmup.DiskWarmup.HeadReady(target.Hash, target.FileIndex)
 		tailReady = warmup.DiskWarmup.TailReady(target.Hash, target.FileIndex)
 	}
-	session := ttffRegisterOpening(h.path, h.size, target.Hash, target.FileIndex, headReady, tailReady, h.ram)
+	session := ttffRegisterOpening(h.path, h.size, target.Hash, target.FileIndex, headReady, tailReady, h.ram, h.openID)
 	if session == nil {
 		h.dropFile()
 		return syscall.EIO

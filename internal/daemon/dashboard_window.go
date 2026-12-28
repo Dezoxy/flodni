@@ -51,7 +51,7 @@ func windowReaders(visible bool) readerWindow {
 		if s == nil || s.closed.Load() || s.playStopped.Load() || s.opening.Load() != 0 {
 			return true
 		}
-		r := windowReader{owner: h, session: s, replay: s.replay.Load(), shared: s.sharedOpens.Load()}
+		r := windowReader{owner: h, session: s, replay: s.replay.Load(), shared: s.sharedOpens.Load() || s.originOpenID != h.openID}
 		if _, ok := readers[s.id]; ok {
 			r.owner, r.duplicate = nil, true
 		}

@@ -82,6 +82,7 @@ func (s *TTFFSession) playInterval(d *deliveryRequest) *playCounters {
 // The worker of a timed-out checked read can report its evidence asynchronously.
 func (s *TTFFSession) notePlayFailure(ctx context.Context) {
 	d, _ := ctx.Value(deliveryKey{}).(*deliveryRequest)
+	s.noteReader(d)
 	c := s.playInterval(d)
 	if c == nil {
 		return

@@ -68,6 +68,7 @@ type deliveryKey struct{}
 // The original read and its bounded refills run serially in one request.
 // Concurrent reads of the same handle each have their own request.
 type deliveryRequest struct {
+	openID          uint64       // immutable originating handle, even across a session change
 	off, startedAt  int64        // original FUSE request, including all its refills
 	owner           *TTFFSession // captured before dispatch, including delayed checked work
 	ownerResolved   bool         // if true, nil is final too

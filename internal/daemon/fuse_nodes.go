@@ -823,7 +823,8 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 
 	// Register only after activation and source validation. A failed Open
 	// has no Release, and this path may now belong to another session.
-	session := ttffRegisterOpening(n.vMeta.Path, n.vMeta.Size, hashStr, urlFileIdx, headReady, tailReady, source)
+	openID := plexHandleSeq.Add(1)
+	session := ttffRegisterOpening(n.vMeta.Path, n.vMeta.Size, hashStr, urlFileIdx, headReady, tailReady, source, openID)
 	if hashStr != "" && session == nil {
 		return nil, 0, syscall.EIO
 	}
@@ -841,7 +842,7 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (handle fs.File
 		wake:             wake,
 		size:             n.vMeta.Size,
 		path:             n.vMeta.Path,
-		openID:           plexHandleSeq.Add(1),
+		openID:           openID,
 		openHash:         hashStr,
 		openedAt:         now,
 		lastTime:         now,

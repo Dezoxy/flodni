@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"syscall"
@@ -13,6 +14,7 @@ func TestDashboardWindow(t *testing.T) {
 	now := time.Now()
 	s, h := qualityTorrent("/private/fixture.mkv")
 	h.openedAt, h.openID = now.Add(-2*time.Minute), 1
+	s.originOpenID = h.openID
 	s.play.timingOrigin = playTimingAt(h.openedAt)
 	s.play.timeline.delivery(1, playTimingAt(now.Add(-3*time.Second)), 1, false, true)
 	s.play.timeline.failure(2, playTimingAt(now))
@@ -112,6 +114,7 @@ func TestDashboardWindowReplay(t *testing.T) {
 	setupDashboardPlayback(t)
 	s, h := qualityTorrent("/private/replay.mkv")
 	h.openedAt, h.openID = time.Now().Add(-time.Minute), 2
+	s.originOpenID = h.openID
 	s.play.timingOrigin = playTimingAt(h.openedAt)
 	s.play.timeline.failure(1, playTimingAt(time.Now()))
 	s.play.matched.Store(1)
@@ -179,5 +182,72 @@ func TestDashboardWindowUsenetCompletionOrder(t *testing.T) {
 	u.record(time.Now(), 6, 6, false, syscall.ETIMEDOUT)
 	if u.lastFailure != later || u.lastSeek != later {
 		t.Fatal("late callback rewound the latest observed event")
+	}
+}
+
+func TestDashboardWindowExpiredSibling(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		olderReads, olderCloses, resume bool
+	}{
+		{name: "origin closed"},
+		{name: "older reader closed", olderReads: true, olderCloses: true},
+		{name: "origin alone", olderCloses: true},
+		{name: "idle resume", olderCloses: true, resume: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupDashboardPlayback(t)
+			const path = "/private/idle.mkv"
+			// A survived its session's idle close. B opens the same file.
+			a := &MkvHandle{path: path, openHash: dashboardTestHash, openID: 1, openedAt: time.Now().Add(-time.Minute)}
+			app.activeHandles.Store(a, true)
+			b := &MkvHandle{path: path, openHash: dashboardTestHash, openID: 2, openedAt: time.Now()}
+			s := ttffRegisterOpening(path, 100, dashboardTestHash, 1, false, false, nil, 2)
+			app.activeHandles.Store(b, true)
+			s.handlePublished()
+			if tc.resume {
+				s.resumedFrom = 10
+			}
+			now := time.Now()
+			s.bytesRead.Store(1)
+			s.play.timeline.delivery(1, playTimingAt(now), 1, false, true)
+			s.play.timeline.failure(2, playTimingAt(now))
+			s.play.matched.Store(1)
+			s.play.failures.Store(1)
+			noteReadInFlight(path, &deliveryRequest{openID: b.openID})()
+			if tc.olderReads {
+				d := deliveryRequest{openID: a.openID}
+				noteReadInFlight(path, &d)()
+			}
+			closed := b
+			if tc.olderCloses {
+				closed = a
+			}
+			app.activeHandles.Delete(closed)
+			ttffReleaseClose(path)
+			rows := []dashboardSession{{Source: "torrent", sessionID: s.id}}
+			got := windowReaders(true).snapshot(1, rows, now)
+			want := &[4]any{nil, nil, nil, 4}
+			if tc.olderCloses && !tc.olderReads && !tc.resume {
+				want = &[4]any{nil, int64(0), int64(0), 0}
+			}
+			if got == nil || !reflect.DeepEqual(got.Sessions[0], want) {
+				t.Fatal("history attributed to the wrong generation")
+			}
+		})
+	}
+}
+
+func TestDashboardWindowLateRead(t *testing.T) {
+	setupDashboardPlayback(t)
+	const path = "/private/late.mkv"
+	d := &deliveryRequest{openID: 1}
+	ctx := context.WithValue(context.Background(), deliveryKey{}, d)
+	s := ttffRegisterOpening(path, 100, dashboardTestHash, 1, false, false, nil, 2)
+	s.handlePublished()
+	// An old in-flight read can finish after a new session takes the path.
+	ttffReadParts(ctx, path, srcFetchBlock, time.Millisecond, 1, 1, stallRolePrimary, nil)
+	if !s.sharedOpens.Load() {
+		t.Fatal("late old read credited to the new open")
 	}
 }
