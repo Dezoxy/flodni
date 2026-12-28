@@ -4,6 +4,118 @@ What is being worked on, in order. A step may span independently tested pull
 requests. Each merges only after review and all required checks pass.
 [ideas.md](ideas.md) holds what is not planned yet.
 
+## Core, Dashboard and Bridge reliability plan
+
+These 30 items are planned. The numbers identify the work across components.
+Start with strict journal validation, read deadlines and the data needed
+to investigate buffering. Independent changes can proceed in parallel.
+Use synthetic media and disposable state to test failure and recovery.
+An implementation or simulation here does not imply a deployment.
+
+### Core recovery and playback
+
+1. **Recover interrupted TV replacements.** [DESIGNED] Record both
+   release identities and the intended change before writing. Reconcile
+   stubs and database rows after interruption. Preserve both releases
+   when ownership is unclear. Test crashes at each publication step.
+2. **Explain read timeouts.** [DESIGNED] Count short and long torrent
+   read expiries separately from immediate retry rejections. Preserve
+   the existing total and verify accounting for cancellations and Usenet.
+3. **Record where playback failed.** [DESIGNED] Extend play outcomes with
+   first and last failure times, estimated phase and time to recovery.
+   Distinguish an early failure from one following a known seek.
+4. **Verify the file on immediate reopen.** [DESIGNED] Check identity,
+   size and bytes on a fresh open after replacement. If the mount retains
+   stale entries, refresh affected entries only. Test cached lookups,
+   existing readers and expiry without changing global timeouts.
+5. **Audit the SSD cache offline.** [DESIGNED] Check blocks at low
+   priority against existing integrity records. Distinguish damaged
+   data from missing proof. Keep the audit read-only.
+6. **Track failed cache repairs.** [DESIGNED] Expose cases where peer
+   delivery recovered but the disk write failed. Limit retries to
+   verified data and bound the work under continued storage failure.
+7. **Cancel obsolete episode warming.** [DESIGNED] Drop queued work after
+   a skip or stop when no other viewer needs it. Protect shared work and
+   unrelated warm requests.
+8. **Confirm a torrent upload is saved.** [DESIGNED] Let automation wait
+   for a database commit before treating an upload as saved. Check
+   failure, restart and existing callers that do not request this wait.
+9. **Schedule rechecks for linked Usenet releases.** [DESIGNED] Run the
+   [article check](deploy/usenet.md#availability-before-and-after-import)
+   on caller-confirmed links, least recently checked first. Give
+   playback priority and back off during outages. Never regrab.
+10. **Accept valid Usenet edge cases.** [DESIGNED] Test zero checksums
+    and one-byte final yEnc parts. Accept valid data while rejecting
+    corrupt payloads, invalid lengths and missing required checksums.
+
+### Dashboard investigations and daily use
+
+11. **Investigate a buffering event in one view.** [DESIGNED] Extend the
+    session timeline with player buffering, pending reads and failure
+    times beside known seeks and available data. Mark gaps and ambiguous
+    matches. Preserve the difference between buffering and slow reads.
+12. **Show what Plex is converting.** [DESIGNED] Separate video, audio
+    and subtitle decisions. Show reported speed and throttling. Cover
+    copied video with converted audio, missing data and subtitle burn-in.
+13. **Compare two snapshots.** [DESIGNED] Pin a baseline and compare it
+    with a later sample. Flag restarts and counter resets so unrelated
+    samples cannot produce misleading differences.
+14. **Search the entire import backlog.** [DESIGNED] Search and page
+    through matching jobs beyond the initial 200-row sample. Show how
+    many remain and keep responses bounded and screened.
+15. **Keep your place on refresh.** [DESIGNED] Retain import filters,
+    sorting and scroll position. Preserve selected jobs only on a unique
+    match and highlight changes to outcomes.
+16. **Show time in each import stage.** [DESIGNED] Separate admission,
+    staging and client confirmation time. Keep unknown periods visible.
+17. **Measure imports by submission date.** [DESIGNED] Group submissions
+    by date and follow that same group through pending, successful and
+    failed outcomes, even when completion crosses a day boundary.
+18. **Show effective settings.** [DESIGNED] Compare saved and running
+    values. Identify environment overrides and changes waiting for a
+    restart without disclosing secrets.
+19. **Highlight library changes.** [DESIGNED] Compare recorded link
+    status and indexed cache coverage across scans. Flag incomplete
+    results so omissions cannot look like removals.
+20. **Add a screen-sharing mode.** [DESIGNED] Hide titles, people,
+    devices, artwork and settings before rendering. Provide a redacted
+    diagnostic summary to copy. Check accessible names and navigation.
+
+### Bridge durability and import evidence
+
+21. **Validate the Usenet journal strictly.** [DESIGNED] Reject duplicate
+    IDs, repeated fields and oversized journals before recovery. Preserve
+    the original on failure and ensure new writes remain readable.
+22. **Protect accepted job records against power loss.** [DESIGNED]
+    Sync the journal and parent directory before confirming a durable
+    save. Preserve interrupted submission holds. Test disk exhaustion,
+    sync failures and abrupt shutdowns.
+23. **Reconcile interrupted submissions.** [DESIGNED] On restart,
+    compare pending jobs with Core and staging before recommending a
+    retry. Flag uncertain matches for review.
+24. **Explain invisible duplicate grabs.** [DESIGNED] Warn when an active
+    torrent belongs to the other category. Preserve client responses,
+    ownership and routing in both submission orders.
+25. **Show why Sonarr or Radarr is waiting.** [DESIGNED] Match live
+    queue evidence to the exact attempt and target. Show known import
+    blocks or pending scans. Leave absent or ambiguous jobs unresolved.
+26. **Find individual missing Usenet links.** [DESIGNED] Record expected
+    files for new jobs. Preview which links need restaging. Keep older
+    jobs with insufficient evidence unknown.
+27. **Detect repeated NZB work.** [DESIGNED] Count distinct uploads that
+    resolve to the same manifest in one category. Do not combine jobs
+    or change admission decisions.
+28. **Retry inconclusive history checks.** [DESIGNED] Bound retries of
+    timed-out final lookups. Preserve the original cutoff so later
+    grabs cannot receive credit.
+29. **Keep movie and TV imports moving.** [DESIGNED] Test fair scheduling
+    under bursts. Limit starvation in either direction and use idle
+    capacity when only one category has work.
+30. **Test the whole import chain before upgrades.** [DESIGNED] Run
+    real Sonarr and Radarr against Bridge and a real Core FUSE mount
+    with synthetic files. Verify imported bytes after a restart. Keep
+    accounts, external providers and production state out of the test.
+
 ## Live investigations, TV seasons and client retry tests
 
 Each step is a separate change. Use synthetic inputs for tests and keep
