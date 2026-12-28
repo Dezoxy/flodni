@@ -145,11 +145,11 @@ Usenet jobs keep their previous behavior.
 
 Bridge checks the job identity and deadlines again immediately before
 replacing the journal, then logs `Torrent readiness verified` only after
-commit. Normal restarts recover the saved state. Atomic file replacement
-alone cannot guarantee recovery after sudden power loss. Killing Bridge
-between link creation and commit can leave unreferenced staging links
-without reporting completion. Use [`--check-staging`](staging.md) to detect
-them.
+the [journal and directory syncs](operations.md#job-journal-durability)
+succeed. A directory sync failure pauses further checks and preserves
+the staging links referenced by the visible row. Killing Bridge between
+link creation and commit can leave unreferenced staging links without
+reporting completion. Use [`--check-staging`](staging.md) to detect them.
 
 Inspect Core, the virtual mount and the library before retrying. Core can
 already have replaced a TV stub during filing. A sampled header cannot

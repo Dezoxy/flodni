@@ -11,7 +11,6 @@ import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import unittest
 import urllib.error
@@ -652,7 +651,7 @@ class RecoveryBoundaries(LocalBridgeTest):
             raise PermissionError(errno.EACCES, "fixture")
 
         with (
-            patch.object(bridge.tempfile, "NamedTemporaryFile", side_effect=fail_open),
+            patch.object(bridge, "_journal_stream", side_effect=fail_open),
             self.assertRaises(PermissionError),
         ):
             backend.add("sonarr-usenet", "Synthetic.nzb", b"<nzb/>")
@@ -722,24 +721,21 @@ class RecoveryBoundaries(LocalBridgeTest):
         bridge = self.bridge
         backend = bridge.Usenet(self.key)
         journal = self.root / "usenet.json"
-        with (
-            tempfile.NamedTemporaryFile(
-                mode="w", dir=self.root, delete=False
-            ) as staged,
-            open("/dev/full", "wb", buffering=0) as disk,
-        ):
+        create = bridge._journal_stream
+
+        def full(directory, name):
+            staged = create(directory, name)
             staged.write = lambda value: disk.write(value.encode())
-            with (
-                patch.object(
-                    bridge.tempfile,
-                    "NamedTemporaryFile",
-                    return_value=contextlib.nullcontext(staged),
-                ),
-                self.assertRaises(OSError) as caught,
-            ):
-                backend.add("sonarr-usenet", "Synthetic.nzb", b"<nzb/>")
+            return staged
+
+        with (
+            open("/dev/full", "wb", buffering=0) as disk,
+            patch.object(bridge, "_journal_stream", side_effect=full),
+            self.assertRaises(OSError) as caught,
+        ):
+            backend.add("sonarr-usenet", "Synthetic.nzb", b"<nzb/>")
         self.assertEqual(caught.exception.errno, errno.ENOSPC)
-        self.assertFalse(Path(staged.name).exists())
+        self.assertFalse(list(self.root.glob(".usenet-journal-*")))
         self.assertEqual(backend.jobs, {})
         self.assertEqual(journal.read_bytes(), b"{}")
         self.assertTrue(backend.slots.acquire(blocking=False))

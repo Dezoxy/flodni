@@ -35,7 +35,6 @@ import socketserver
 import stat
 import struct
 import sys
-import tempfile
 import threading
 import time
 import unicodedata
@@ -2017,31 +2016,99 @@ def submission(category, items):
 # --- torrent state --------------------------------------------------------------------
 
 
+class JournalPaused(OSError):
+    """The visible generation may not survive power loss. Stop until restart."""
+
+
+class JournalPublished(JournalPaused):
+    """The replace succeeded. Do not roll back its rows or staging links."""
+
+
+def _write_journal(stream, rows, indent, limit):
+    json.dump(rows, stream, indent=indent)
+    if limit is not None and stream.tell() > limit:
+        # Older journals can fit on disk but grow during recovery.
+        stream.seek(0)
+        stream.truncate()
+        json.dump(rows, stream, separators=(",", ":"), ensure_ascii=False)
+        if stream.tell() > limit:
+            raise OSError("journal size limit")
+    stream.flush()
+    os.fsync(stream.fileno())
+
+
+def _journal_stream(directory, name):
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+    fd = os.open(name, flags, 0o600, dir_fd=directory)
+    return os.fdopen(fd, "w", encoding="utf-8")
+
+
 def save_journal(path, rows, *, indent=None, guard=None, limit=None):
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=path.parent,
-        prefix=f".{path.stem}-journal-",
-        delete=False,
-    ) as stream:
-        temporary = Path(stream.name)
+    temporary = f".{path.stem}-journal-{secrets.token_hex(16)}"
+    published = False
+    try:
+        with (
+            open_directory(path.parent) as directory,
+            _journal_stream(directory, temporary) as stream,
+        ):
+            # Pin both inodes through publication. A readiness guard may run
+            # arbitrary checks between the file sync and the rename.
+            identity = os.fstat(stream.fileno())
+
+            def same_file():
+                current = os.stat(temporary, dir_fd=directory, follow_symlinks=False)
+                return os.path.samestat(identity, current)
+
+            def verify():
+                parent = os.stat(path.parent, follow_symlinks=False)
+                if not os.path.samestat(parent, os.fstat(directory)) or not same_file():
+                    raise OSError("journal location changed")
+
+            try:
+                _write_journal(stream, rows, indent, limit)
+                if guard is not None:
+                    verify()
+                    if not guard():
+                        raise FilingCancelled
+                verify()
+                os.replace(
+                    temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory
+                )
+                published = True
+                os.fsync(directory)
+            finally:
+                if not published:
+                    with contextlib.suppress(FileNotFoundError):
+                        if same_file():
+                            os.unlink(temporary, dir_fd=directory)
+    except OSError as error:
+        if published:
+            raise JournalPublished(
+                error.errno, "journal durability uncertain"
+            ) from None
+        raise
+
+
+class JobJournal:
+    """The owning lock serializes publication, the pause and all later writers."""
+
+    paused = False
+
+    def require_writable(self):
+        if self.paused:
+            raise JournalPaused
+
+    def publish(self, kind, rows, **options):
+        self.require_writable()
         try:
-            json.dump(rows, stream, indent=indent)
-            if limit is not None and stream.tell() > limit:
-                # Older journals can fit on disk but grow during recovery.
-                # Retry without whitespace or ASCII escaping in the same temp file.
-                stream.seek(0)
-                stream.truncate()
-                json.dump(rows, stream, separators=(",", ":"), ensure_ascii=False)
-                if stream.tell() > limit:
-                    raise OSError("journal size limit")
-            stream.close()
-            if guard is not None and not guard():
-                raise FilingCancelled
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+            save_journal(self.path, rows, **options)
+        except JournalPublished:
+            self.paused = True
+            log(
+                f"{kind} journal sync failed after replacement. Writes paused until restart."
+            )
+            raise
+        self.outcomes.committed(rows)
 
 
 class FilingCancelled(Exception):
@@ -2477,6 +2544,8 @@ class ReadinessGate:
         with self.store.outcomes.updating(self.store.lock):
             now = int(time.time())
             for key, job in self.store.torrents.items():
+                if self.store.paused:
+                    return
                 plan = job.get("readiness")
                 if job["state"] != "checkingDL" or not plan:
                     continue
@@ -2516,6 +2585,7 @@ class ReadinessGate:
         plan = job["readiness"]
         return (
             not self.stopping.is_set()
+            and not self.store.paused
             and self.store.torrents.get(key) is row is job
             and time.monotonic() < deadline
             and plan["started"]
@@ -2682,7 +2752,7 @@ def recovery_reserve(rows):
     return reserve
 
 
-class Store:
+class Store(JobJournal):
     """The bridge's torrents, persisted as JSON; every access holds the lock."""
 
     def __init__(self, path, *, recover=True):
@@ -2699,6 +2769,7 @@ class Store:
             self.recover()
 
     def recover(self):
+        self.require_writable()
         interrupted = Counter()
         pending = 0
         for key, t in self.torrents.items():
@@ -2722,15 +2793,23 @@ class Store:
         if rows is None:
             rows = self.torrents
         limit = AUDIT_MAX_BYTES - recovery_reserve(rows)
-        save_journal(self.path, rows, indent=1, guard=guard, limit=limit)
-        self.outcomes.committed(rows)
+        try:
+            self.publish("Torrent", rows, indent=1, guard=guard, limit=limit)
+        except JournalPublished:
+            # Guarded readiness writes keep the old row until the rename.
+            self.torrents = rows
+            self.pending.clear()
+            raise
 
     def commit(self, rows):
-        """Replace the journal under the lock, restoring the old rows on failure."""
+        """Restore the old rows only if the replacement never became visible."""
+        self.require_writable()
         previous = self.torrents
         self.torrents = rows
         try:
             self.save()
+        except JournalPublished:
+            raise
         except Exception:
             self.torrents = previous
             raise
@@ -2777,6 +2856,7 @@ class Store:
             submission(category, len(grabs)) as delta,
             self.outcomes.updating(self.lock),
         ):
+            self.require_writable()
             batch = {}
             retries = 0
             outstanding = len(self.running) + len(self.pending)
@@ -2884,12 +2964,14 @@ class Store:
 
     def hold_locked(self, job):
         key = job["hash"]
-        if self.torrents.get(key) is not job:
+        if self.paused or self.torrents.get(key) is not job:
             return
         self.outcomes.unstaged.pop(key, None)
         held = self.held(job)
         try:
             self.persist(key, held)
+        except JournalPublished:
+            return
         except OSError:
             self.torrents[key] = held
             log("Torrent readiness hold could not be saved")
@@ -2922,7 +3004,7 @@ class Store:
         if not valid_readiness(row, now):
             raise ValueError("invalid torrent readiness")
         with self.outcomes.updating(self.lock):
-            if self.torrents.get(job["hash"]) is job:
+            if not self.paused and self.torrents.get(job["hash"]) is job:
                 self.persist(job["hash"], row)
                 self.outcomes.advance(job["hash"], job, row)
 
@@ -2939,7 +3021,7 @@ class Store:
         size = torrent_file_size(entries)
         with self.outcomes.updating(self.lock):
             # Row identity distinguishes a re-grab of the same hash.
-            if self.torrents.get(info_hash) is not job:
+            if self.paused or self.torrents.get(info_hash) is not job:
                 return False
             if job["state"] in ("checkingDL", "stoppedDL") and (
                 not verified or not self.gate or not self.gate.fresh(job)
@@ -2974,12 +3056,14 @@ class Store:
     def fail(self, job, reason):
         info_hash = job["hash"]
         with self.outcomes.updating(self.lock):
-            if self.torrents.get(info_hash) is not job:
+            if self.paused or self.torrents.get(info_hash) is not job:
                 return False
             self.outcomes.unstaged.pop(info_hash, None)
             failed = {**job, "state": "error", "message": reason}
             try:
                 self.persist(info_hash, failed)
+            except JournalPublished:
+                raise
             except OSError:
                 # The worker is finished. Allow a new claim even if the journal
                 # still has to recover this interrupted grab on restart.
@@ -2992,7 +3076,7 @@ class Store:
     def require_current(self, job):
         # A re-grab can match every field of a removed row, including its hash.
         with self.lock:
-            if self.torrents.get(job["hash"]) is not job:
+            if self.paused or self.torrents.get(job["hash"]) is not job:
                 raise FilingCancelled
 
     def get(self, info_hash):
@@ -3008,6 +3092,7 @@ class Store:
         observer = Bridge.history
         cutoff = time.time() if observer else None
         with contextlib.ExitStack() as removed, self.outcomes.updating(self.lock):
+            self.require_writable()
             job = self.torrents.get(info_hash)
             if job is None:
                 return
@@ -3099,12 +3184,17 @@ def stage_torrent(job, paths, *, aliases=None):
                         os.symlink(target, link, dir_fd=fd)
                         created[link] = target
                     yield LINK_ROOT / category / name
+                except JournalPublished:
+                    # The visible completed row already owns these links.
+                    raise
                 except Exception:
                     for link, target in created.items():
                         with contextlib.suppress(OSError):
                             if os.readlink(link, dir_fd=fd) == target:
                                 os.unlink(link, dir_fd=fd)
                     raise
+        except JournalPublished:
+            raise
         except Exception:
             remove_empty_directory(name, parent)
             raise
@@ -3910,7 +4000,7 @@ class UsenetStagingError(Exception):
     """The optional SAB categories cannot be prepared for recovery."""
 
 
-class Usenet:
+class Usenet(JobJournal):
     """Only job metadata survives restart. Neither NZBs nor provider responses do."""
 
     @classmethod
@@ -4057,11 +4147,10 @@ class Usenet:
         queued = sum(job["status"] == "Queued" for job in self.jobs.values())
         limit = AUDIT_MAX_BYTES - queued * USENET_QUEUE_RESERVE
         try:
-            save_journal(self.path, self.jobs, guard=guard, limit=limit)
+            self.publish("Usenet", self.jobs, guard=guard, limit=limit)
         except Exception as error:
             self.activity.local_failure("journal_failure", error)
             raise
-        self.outcomes.committed(self.jobs)
 
     def release_slot(self):
         # Decrement first so a newly admitted worker cannot inflate the peak.
@@ -4097,6 +4186,7 @@ class Usenet:
     def add(self, category, filename, data):
         digest = hashlib.sha256(data).hexdigest()
         with submission(category, 1) as delta, self.outcomes.updating(self.lock):
+            self.require_writable()
             retry = False
             for job in self.jobs.values():
                 if job["category"] != category or job["digest"] != digest:
@@ -4144,7 +4234,7 @@ class Usenet:
                 started = True
                 self.save()
             except Exception:
-                if uid is not None:
+                if uid is not None and not self.paused:
                     self.jobs.pop(uid, None)
                 self.activity.record(
                     refusals=1, worker_failure=int(uid is not None and not started)
@@ -4200,12 +4290,12 @@ class Usenet:
             try:
                 with self.probe:
                     with self.lock:
-                        if uid not in self.jobs:
+                        if self.paused or uid not in self.jobs:
                             return
                     paths, size = self.timed_probe(data, queued_at)
                 with self.outcomes.updating(self.lock):
                     job = self.jobs.get(uid)
-                    if job is None:  # removed while the request was in flight
+                    if self.paused or job is None:  # changed during the probe
                         return
                     # A failed save can temporarily restore Queued after links exist.
                     self.outcomes.unstaged.pop(uid, None)
@@ -4217,6 +4307,8 @@ class Usenet:
                     job.update(status="Completed", bytes=size)
                     try:
                         self.save()
+                    except JournalPublished:
+                        return
                     except OSError:
                         # Keep a staged job out of completed history if its
                         # state could not be saved.
@@ -4231,6 +4323,8 @@ class Usenet:
                 status, reason = "Paused", USENET_TEMPORARY
             stage = "held" if status == "Paused" else "rejected"
             with self.outcomes.updating(self.lock):
+                if self.paused:
+                    return
                 if job := self.jobs.get(uid):
                     self.outcomes.unstaged.pop(uid, None)
                     job.update(status=status, bytes=0, fail_message=reason)
@@ -4239,6 +4333,8 @@ class Usenet:
                         log("Usenet job held: temporary Flodni or staging failure")
                     try:
                         self.save()
+                    except JournalPublished:
+                        return
                     except OSError:
                         self.outcomes.pending[uid] = job, stage
                         raise
@@ -4307,6 +4403,7 @@ class Usenet:
         cutoff = time.time() if observer else None
         uid = fields.get("value")
         with contextlib.ExitStack() as removed, self.outcomes.updating(self.lock):
+            self.require_writable()
             job = self.jobs.get(uid)
             if not job or fields.get("category", job["category"]) != job["category"]:
                 return
@@ -4317,6 +4414,8 @@ class Usenet:
             try:
                 # A failed journal write must leave the completed job readable.
                 self.save()
+            except JournalPublished:
+                raise
             except OSError:
                 self.jobs[uid] = job
                 raise
@@ -4521,6 +4620,11 @@ class Bridge(BaseHTTPRequestHandler):
             if not self.authorized():
                 return self.reply("Forbidden", 403)
             return self.api(path[len("/api/v2/") :], {**query, **fields}, files)
+        except JournalPaused:
+            message = "journal writes paused until restart"
+            if path == "/api":
+                return self.reply({"status": False, "error": message}, 500)
+            return self.reply(message, 500)
         except Exception:  # noqa: BLE001 - request failures can contain private text
             log("Bridge request failed")
             if path == "/api":
@@ -4684,11 +4788,9 @@ class Bridge(BaseHTTPRequestHandler):
             return self.add(fields, files)
         if name == "torrents/delete":
             hashes = fields.get("hashes", "").lower()
-            targets = (
-                [t["hash"] for t in store.all()]
-                if hashes == "all"
-                else hashes.split("|")
-            )
+            with store.lock:
+                store.require_writable()
+                targets = list(store.torrents) if hashes == "all" else hashes.split("|")
             for h in filter(None, targets):
                 store.remove(h, delete_files=fields.get("deleteFiles") == "true")
             return self.reply("")
@@ -5047,6 +5149,17 @@ class StatusHandler(BaseHTTPRequestHandler):
             self.send_header("WWW-Authenticate", "Bearer")
         if status == 405:
             self.send_header("Allow", "GET")
+        if status == 200:
+            paused = [
+                kind
+                for kind, source in (
+                    ("torrent", self.server.store),
+                    ("usenet", self.server.usenet),
+                )
+                if source is not None and source.paused
+            ]
+            if paused:
+                self.send_header("X-Flodni-Paused-Journals", ", ".join(paused))
         kind = "application/json" if status == 200 else "text/plain"
         self.send_header("Content-Type", kind + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))

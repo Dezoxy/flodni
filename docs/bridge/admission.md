@@ -28,6 +28,17 @@ grab if the highest reported seeder count is below five. No response
 leaves the count unknown and permits admission. Flodni's own peer
 discovery policy remains separate.
 
+## Job writes
+
+Both client APIs confirm new jobs and removals only after a
+[successful journal save](operations.md#job-journal-durability).
+HTTP 500 with `journal writes paused until restart` means a change may
+already be visible. SAB returns the message in its JSON `error` field
+with `status` false. Check storage and reconcile the affected jobs
+before resubmitting. A multi-job delete can stop after earlier removals.
+
+## Torrent uploads
+
 Bridge runs up to four torrent filings at once and holds at most eight
 running and queued jobs combined across both categories. A duplicate
 hash already queued, running or filed needs no new slot. A failed job can
