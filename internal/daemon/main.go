@@ -787,6 +787,8 @@ func Run() {
 			Confirm:        confirmPlayByHand,
 			TokenSet:       apiTokenSet,
 			InvalidatePath: invalidateSyncRemovedPath,
+			// Replacement keeps the current registry row at the same path.
+			InvalidateReplacedPath: invalidateSyncReplacedPath,
 			// Read-only view of the holes the reaper left, for a client that can decide
 			// what to do about them.
 			Gaps: func() ([]library.Gap, error) {

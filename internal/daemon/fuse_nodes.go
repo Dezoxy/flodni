@@ -538,23 +538,38 @@ func forceCloseVirtualFile(fullPath string) *PlaybackState {
 	return removed
 }
 
-// invalidateSyncRemovedPath drops FUSE-layer state for a stub removed out-of-band by the
-// library API: its os.Remove on the physical path bypasses the Unlink handler, so
-// without this the virtual file keeps being listed and served for hours (dircache), and
-// a Plex scan in that window registers the replaced file as a ghost duplicate version
-// that later fails to play once the cache finally expires.
+// A removal unregisters the stub. An in-place replacement or rollback
+// leaves the current episode registered at the same path.
 func invalidateSyncRemovedPath(path string) {
+	invalidateSyncPath(path, false)
+}
+
+func invalidateSyncReplacedPath(path string) {
+	invalidateSyncPath(path, true)
+}
+
+// Library writes bypass FUSE Unlink. Retire the old playback and evict
+// both exact lookups and listings so scans cannot rediscover stale files.
+func invalidateSyncPath(path string, replaced bool) {
 	if strings.HasSuffix(path, ".mkv") {
 		removed := forceCloseVirtualFile(path)
 		// Record the normal verdict before the library clears readability.
 		// A force-close alone (e.g. a refused unlink) is not a removal.
 		finishRemovedPlay(path, removed)
-		registry.RemoveFromRegistry(path)
+		if !replaced {
+			registry.RemoveFromRegistry(path)
+		}
 	}
-	// The directory listing is not the only way back to a removed stub: a lookup by
-	// exact path is served from the metadata cache, which holds entries for 24h.
 	if metaCache != nil {
-		metaCache.Delete(path)
+		// A miss in getOrReadMeta may still be reading the old stub. Wait
+		// for its cache put before evicting, outside the playback locks.
+		if replaced && globalLockManager != nil {
+			unlock := globalLockManager.Lock(path)
+			metaCache.Delete(path)
+			unlock()
+		} else {
+			metaCache.Delete(path)
+		}
 	}
 	// The file's own directory and every ancestor up to the source root: adding the
 	// first track of an album changes the listing of each directory on the way up, and

@@ -15,6 +15,12 @@ does not parse) is not "no hash": it may be a sibling episode of a season pack,
 so the torrent is kept and one line names the first such path. A stub that reads
 fine and links to no hash is still skipped, as before.
 
+Before dropping an unused torrent, Core checks for remaining stubs even
+when the configured media directory is a symlink. It skips nested
+directory links. A broken root link, a change of root during the scan
+or a scan error keeps the torrent and its warm policy. This reference
+check does not expand which files a removal by hash can delete.
+
 A `path` is absolute, relative to a media directory, or the `fuse_path` an add
 returned. Its parent folder, with symlinks resolved, must lie in a configured
 media directory. A link to an outside or missing parent gives 400. A missing
@@ -42,6 +48,16 @@ the old stubs and registry rows stay, the new torrent is dropped, and the log
 names the release. A release with one file is checked on that file; an add that
 replaces nothing is not checked. A private torrent is read through its own
 peer sources only.
+
+Episode filenames use the first eight characters of a torrent hash.
+If two releases have the same episode path, Flodni compares their full
+hashes before applying the
+[replace policy](../reference/file-lifecycle.md#replace-policy).
+A successful replacement can reuse the path. An existing link to
+that mount path can serve the new release after a fresh lookup.
+The kernel can retain the old entry until the configured
+[FUSE timeout](../reference/fuse.md) expires. The default is one
+second. No file rename or library migration is needed.
 
 Keep regular files in the physical stub directory. With `replace: "never"`,
 a registered entry still occupies its path even if it is a dangling symlink.
