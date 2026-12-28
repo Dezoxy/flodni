@@ -107,7 +107,7 @@ function engineSample(mode) {
   };
 }
 
-function telemetryCore({ active, age, delivering = true, routes = false, engineHealth }) {
+function telemetryCore({ active, age, delivering = true, routes = false, engineHealth, advance = 0, downloaded = 0 }) {
   const torrent = active ? 1500000 : 0, usenet = active ? 750000 : 0;
   const ram = delivering ? 2000000 : 0, disk = delivering ? 1000000 : 0;
   const fetch = routes && delivering ? 500000 : 0, unknown = routes && delivering && active ? 250000 : 0;
@@ -131,13 +131,13 @@ function telemetryCore({ active, age, delivering = true, routes = false, engineH
     player_label: 'Living room TV', client: 'Plex for Android (TV)', video_codec: 'hevc',
     audio_codec: 'eac3', resolution: '4k', private: marker };
   return {
-    ...core,
+    ...core, uptime_seconds: core.uptime_seconds + advance,
     engine_health: engineSample(engineHealth),
     traffic: { age_ms: age, interval_ms: 2000, torrent_bps: torrent, usenet_bps: usenet,
       delivery_bps: delivery, torrent_delivery_bps: torrentDelivery, usenet_delivery_bps: usenetDelivery,
       ram_bps: ram, disk_bps: disk, fetch_bps: fetch, history, private: marker,
       route_history: routes ? routeHistory(history, fetch, unknown) : undefined },
-    io: { torrent_bytes: 8 * GiB, usenet_bytes: GiB, torrent_delivery_bytes: 6 * GiB,
+    io: { torrent_bytes: 8 * GiB + downloaded * MiB, usenet_bytes: GiB, torrent_delivery_bytes: 6 * GiB,
       usenet_delivery_bytes: GiB, ram_bytes: 3 * GiB, disk_bytes: 2 * GiB, fetch_bytes: GiB,
       unknown_bytes: 0, downloaded_articles: 980, connected_sockets: 5, active_transfers: active ? 2 : 0,
       usenet_disk_hits: 90, usenet_disk_misses: 10, usenet_ram_hits: 75, usenet_ram_misses: 25,

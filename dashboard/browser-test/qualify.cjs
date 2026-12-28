@@ -1090,7 +1090,7 @@ async function poll(page, lab) {
   lab.expect(['core']);
 }
 
-async function pauseBeforeSample(page, lab, id, source = 'core') {
+async function holdRefresh(page, lab, source) {
   // Hold just this source before it reaches the proxy. The other Usenet
   // source must remain usable while the first check is interrupted.
   const path = lab.origin + '/api/' + source;
@@ -1098,7 +1098,11 @@ async function pauseBeforeSample(page, lab, id, source = 'core') {
   const intercepted = new Promise(resolve => { hold = resolve; });
   await page.route(path, route => hold(route), { times: 1 });
   await click(page, 'Refresh view');
-  const pending = await intercepted;
+  return intercepted;
+}
+
+async function pauseBeforeSample(page, lab, id, source = 'core') {
+  const pending = await holdRefresh(page, lab, source);
   const other = source === 'core' ? '.un-measures' : '.un-local';
   if (id === 'usenet') await page.locator(other).waitFor();
   await click(page, 'Pause updates');
@@ -1107,7 +1111,10 @@ async function pauseBeforeSample(page, lab, id, source = 'core') {
   assert.doesNotMatch(body, /Checking|paused while hidden/);
   assert.match(body, source === 'core' ? /No Core sample/ : /No Bridge sample/);
   if (id === 'usenet') assert.ok(await page.locator(other).isVisible());
-  if (source === 'core') assert.equal(await page.locator('#update span').innerText(), 'No Core sample');
+  if (source === 'core') {
+    assert.equal(await page.locator('#update span').innerText(), 'No Core sample');
+    assert.equal(await page.locator('#pin').getAttribute('aria-disabled'), 'true');
+  }
   await page.clock.runFor(60000);
   assert.equal(await page.locator('main').innerText(), body);
   lab.expect(routes[id].api.filter(name => name !== source));
@@ -1382,6 +1389,105 @@ async function engineHealth(page, lab) {
   delete lab.telemetry.engineHealth;
 }
 
+async function snapshotChecks(page, lab) {
+  const panel = page.getByRole('region', { name: 'Core traffic comparison' });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const values = () => panel.locator('dd strong').allTextContents();
+  const storage = () => page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
+  const before = await storage();
+  const original = lab.telemetry;
+  await button('Pin baseline').press('Enter');
+  assert.match(await panel.innerText(), /Waiting for a later sample/);
+  const first = await panel.locator('time').first().getAttribute('datetime');
+  lab.expect([]);
+  lab.telemetry = { ...original, advance: 2, downloaded: 8 };
+  await poll(page, lab);
+  await panel.getByText('+8.0 MiB', { exact: true }).waitFor();
+  assert.ok(await button('Replace baseline').evaluate(node => node === document.activeElement));
+  assert.deepEqual(await values(), ['+8.0 MiB', '0 B', '0 B', '0 B']);
+  await page.getByText('Dark', { exact: true }).click();
+  await page.setViewportSize({ width: 320, height: 680 });
+  await button('Pause updates').press('Space');
+  async function once(seconds, advance, downloaded) {
+    await page.clock.runFor(seconds * 1000);
+    lab.expect([]);
+    lab.telemetry = { ...original, advance, downloaded };
+    await button('Update once').press('Enter');
+    await page.locator('#workspace[data-paused] main[aria-busy=false]').waitFor();
+    lab.expect(['core']);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+  await once(60, 62, 16);
+  assert.deepEqual(await values(), ['+16.0 MiB', '0 B', '0 B', '0 B']);
+  assert.match(await panel.locator('dd').first().innerText(), /8 → 8.016 GiB/);
+  assert.equal(await panel.locator('time').first().getAttribute('datetime'), first);
+  assert.notEqual(await panel.locator('time').last().getAttribute('datetime'), first);
+  await once(2, 64, 10);
+  assert.match(await panel.innerText(), /Counter reset/);
+  assert.deepEqual(await values(), []);
+  await button('Replace baseline').press('Enter');
+  assert.match(await panel.innerText(), /Waiting for a later sample/);
+  await once(2, -8408, 24);
+  assert.match(await panel.innerText(), /Core restart/);
+  assert.deepEqual(await values(), []);
+  await button('Replace baseline').press('Space');
+  lab.failCore = true;
+  await button('Update once').press('Enter');
+  await page.locator('main[aria-busy=false] .issue').waitFor();
+  lab.expect(['core']);
+  lab.failCore = false;
+  assert.match(await panel.innerText(), /Current unavailable/);
+  assert.match(await panel.innerText(), /Gap in Core samples/);
+  assert.equal(await button('Replace baseline').getAttribute('aria-disabled'), 'true');
+  await once(2, 68, 32);
+  assert.match(await panel.innerText(), /Gap in Core samples/);
+  assert.deepEqual(await values(), []);
+  await button('Clear baseline').press('Enter');
+  assert.ok(await panel.isHidden());
+  assert.ok(await button('Pin baseline').evaluate(node => node === document.activeElement));
+  await page.setViewportSize({ width: 1440, height: 940 });
+  await page.getByText('Light', { exact: true }).click();
+  assert.equal(await storage(), before);
+  lab.expect([]);
+  lab.telemetry = original;
+  await click(page, 'Resume');
+  await page.locator('#workspace:not([data-frozen])').waitFor();
+  lab.expect(['core']);
+
+  // A refresh replaces the displayed view before the new Core check finishes.
+  await button('Pin baseline').press('Enter');
+  lab.telemetry = { ...original, advance: 2, downloaded: 8 };
+  await poll(page, lab);
+  await panel.getByText('+8.0 MiB', { exact: true }).waitFor();
+  const pending = await holdRefresh(page, lab, 'core');
+  assert.match(await panel.innerText(), /Current unavailable/);
+  assert.deepEqual(await values(), []);
+  await click(page, 'Pause updates');
+  await pending.abort();
+  assert.equal(await page.locator('#update span').innerText(), 'No Core sample');
+  assert.match(await panel.innerText(), /Current unavailable/);
+  assert.deepEqual(await values(), []);
+  await button('Clear baseline').press('Enter');
+  assert.equal(await button('Pin baseline').getAttribute('aria-disabled'), 'true');
+  await button('Pin baseline').press('Space');
+  assert.ok(await panel.isHidden());
+  lab.expect([]);
+  lab.telemetry = original;
+  await click(page, 'Resume');
+  await loaded(page, 'overview');
+  lab.expect(['core']);
+
+  // Clearing during a pending refresh must not re-enable the old sample.
+  await button('Pin baseline').press('Enter');
+  const held = await holdRefresh(page, lab, 'core');
+  await button('Clear baseline').press('Enter');
+  assert.equal(await button('Pin baseline').getAttribute('aria-disabled'), 'true');
+  await held.continue();
+  await loaded(page, 'overview');
+  assert.equal(await button('Pin baseline').getAttribute('aria-disabled'), 'false');
+  lab.expect(['core']);
+}
+
 async function telemetry(page, lab) {
   const values = selector => page.locator(selector).allTextContents();
   async function navigate(id) {
@@ -1389,6 +1495,8 @@ async function telemetry(page, lab) {
     await loaded(page, id);
     assert.equal(await page.locator('a[href="#settings"]').count(), 0);
     lab.expect(routes[id].api, assets(id));
+    assert.equal(await page.locator('#pin').getAttribute('aria-disabled'), 'false');
+    assert.ok(await page.locator('#comparison').isHidden());
     assert.ok(lab.safe(await page.content()), 'private DOM marker');
     await page.setViewportSize({ width: 320, height: 844 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
@@ -1396,6 +1504,7 @@ async function telemetry(page, lab) {
     await page.setViewportSize({ width: 1440, height: 940 });
   }
 
+  await snapshotChecks(page, lab);
   const plot = page.locator('.ov-history');
   const rates = '.ov-summary .ov-flow-rate strong';
   assert.ok(await plot.isVisible());
@@ -1480,7 +1589,10 @@ async function telemetry(page, lab) {
   assert.equal(await page.locator('.pb-client, .pb-stream, .pb-time, .pb-timeline, .pb-codecs, .pb-sources').count(), 0);
 
   lab.expect([]);
+  await click(page, 'Pin baseline');
+  assert.ok(await page.locator('#comparison').isVisible());
   await navigate('cache');
+  assert.ok(await page.locator('#comparison').isHidden());
   assert.equal(await page.locator('#pause').innerText(), 'Pause updates');
   assert.equal(await page.locator('.ca-filesystem .ca-legend strong').innerText(), '120.0 GiB');
   await disclose(page, '.ca-extra');
@@ -2105,6 +2217,7 @@ async function visit(browser, lab, id) {
     assert.equal(await page.locator('a[href="#settings"]').count(), 0);
     lab.expect(routes[id].api, [...shell, ...assets(id)]);
     assert.equal(await page.locator('#pause').isVisible(), polling);
+    assert.equal(await page.locator('#pin').isVisible(), polling);
     assert.ok(lab.safe(await page.content()), 'private DOM marker');
     assert.equal(await page.locator('html').getAttribute('data-theme'), savedTheme ?? 'dark');
     assert.equal(await page.locator('input[name=theme]:checked').inputValue(), savedTheme ?? 'dark');

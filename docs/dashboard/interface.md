@@ -109,6 +109,31 @@ Use Tab to reach the buttons and Enter or Space to activate them.
 Switching views or reloading clears the pause. The browser saves no
 snapshot or pause preference.
 
+## Compare two samples
+
+Choose **Pin baseline** on Overview, Playback, Live network, Cache or
+Usenet. On narrow screens look for the pin next to search. The panel
+compares [Core traffic totals](traffic.md#totals-and-gauges) for torrent
+and Usenet downloads and for delivery through FUSE. These totals cover
+the entire Core process, including scans and rereads. Selecting a file
+or changing a chart range leaves them unchanged.
+
+The panel estimates each sample's local time by subtracting its reported
+age from the time the browser received it. A later sample shows how many
+bytes each counter gained. A measured **0 B** means the total stayed the
+same. While paused, use **Update once** to compare without resuming polls.
+
+Pinning needs all four counters, Core version and uptime, and a timed
+traffic sample. The reported age plus the request time must be at most
+six seconds. A failed or missing sample, a counter reset, a version
+change or timing that cannot rule out a restart stops the comparison.
+Hiding the tab while polling also interrupts it. Choose **Replace
+baseline** on a valid sample to start again.
+
+**Clear** dismisses the comparison. Switching views or reloading also
+clears it. The browser keeps the baseline in memory for this view only.
+Pinning, replacing and clearing it send no requests.
+
 ## Reading a failed check
 
 | Result | Meaning |

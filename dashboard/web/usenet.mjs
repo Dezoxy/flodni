@@ -205,7 +205,7 @@ export function trend(snapshot, length) {
 }
 
 export async function watchUsenet(signal, receiveCore, receiveBridge, visibility = document, request = fetch, updates) {
-  async function read(child, path, name, parse) {
+  async function read(child, path, name, parse, capture) {
     const unavailable = { error: name + ' unavailable. Check the connection and refresh.' };
     try {
       const started = Date.now();
@@ -218,6 +218,7 @@ export async function watchUsenet(signal, receiveCore, receiveBridge, visibility
       if (response.status === 404) return { error: 'Configure the optional ' + name + ' connection.' };
       if (!response.ok) return unavailable;
       const body = await response.json();
+      capture?.(body);
       return parse(body, Math.max(0, Date.now() - started));
     } catch (error) {
       if (error.name === 'TimeoutError') return { error: name + ' timed out. Refresh to try again.' };
@@ -232,7 +233,7 @@ export async function watchUsenet(signal, receiveCore, receiveBridge, visibility
   const [, bridge] = await Promise.all([
     watchVisible(signal, visibility, {
       updates,
-      read: child => read(child, '/api/core', 'Core', usenetSnapshot),
+      read: (child, capture) => read(child, '/api/core', 'Core', usenetSnapshot, capture),
       pause: () => updateCore(null),
       receive: updateCore,
     }),

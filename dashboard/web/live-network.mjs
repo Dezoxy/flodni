@@ -233,7 +233,7 @@ export function peerPaths(peers) {
   });
 }
 
-async function readCore(signal, request) {
+async function readCore(signal, request, capture) {
   const started = Date.now();
   try {
     const requestedAt = Date.now();
@@ -244,6 +244,7 @@ async function readCore(signal, request) {
     if (response.status === 401) return { ...snapshot(), error: 'Sign in again to check Core.' };
     if (!response.ok) return { ...snapshot(), error: 'Core unavailable. Check the connection.' };
     const core = await response.json();
+    capture?.(core);
     const data = snapshot(core, Math.max(0, Date.now() - started));
     if ([data.used, data.activeBytes, data.budget, data.entries, data.sessions].every(n => n !== null)) {
       return { ...data, requestedAt };
@@ -259,7 +260,7 @@ export function watchNetwork(signal, receive, visibility = document, request = f
   let hasResult = false;
   return watchVisible(signal, visibility, {
     updates,
-    read: child => readCore(child, request),
+    read: (child, capture) => readCore(child, request, capture),
     pause() {
       if (hasResult || updates?.paused) receive({ ...snapshot(), checking: true });
       hasResult = false;
