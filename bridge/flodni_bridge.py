@@ -4137,7 +4137,9 @@ def manifest_selection(answer):
 
 
 def folded_name(name):
-    return unicodedata.normalize("NFC", name.casefold())
+    # Order combining marks before folding can turn one into a base letter.
+    decomposed = unicodedata.normalize("NFD", name)
+    return unicodedata.normalize("NFC", decomposed.casefold())
 
 
 def check_unambiguous(names):
@@ -6407,6 +6409,180 @@ def check_staging(report=None):
     return int(any(counts[key] for key in discrepancies))
 
 
+# --- Offline preview of completed Usenet attempts. No live observations. -----------
+
+
+def preview_entries(fd, wanted, budget):
+    """Match exact directory spellings, including on case-insensitive volumes."""
+    keys = {folded_name(name): name for name in wanted}
+    present, aliases = set(), set()
+    extra = 0
+    for name in audit_entries(fd, budget):
+        expected = keys.get(folded_name(name))
+        if expected is None:
+            extra += 1
+        elif name != expected or name in present:
+            aliases.add(expected)
+        else:
+            present.add(name)
+    for name in keys.values():
+        if name in present or name in aliases:
+            continue
+        # The filesystem may equate other spellings beyond NFC and case.
+        with contextlib.suppress(FileNotFoundError):
+            os.stat(name, dir_fd=fd, follow_symlinks=False)
+            aliases.add(name)
+    return present, aliases, extra
+
+
+def preview_folder(fd, targets, budget, counts):
+    present, aliases, extra = preview_entries(fd, targets, budget)
+    if aliases or extra:
+        counts["aliases"] += len(aliases)
+        counts["unexpected"] += extra
+        return []
+    issues = Counter()
+    for name in present:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISLNK(info.st_mode) or info.st_nlink != 1:
+            issues["conflicts"] += 1
+            continue
+        target = audit_target(fd, name, info)
+        budget["bytes"] += len(os.fsencode(target))
+        if budget["bytes"] > AUDIT_MAX_TARGET_BYTES:
+            raise OverflowError
+        if not audit_virtual_target(target) or not target.startswith(
+            f"{CLOUD_ROOT}/usenet/"
+        ):
+            issues["unverified_targets"] += 1
+        elif target != targets[name]:
+            issues["wrong_targets"] += 1
+    if issues:
+        counts.update(issues)
+        return []
+    counts["matched_links"] += len(present)
+    return sorted(targets.keys() - present)
+
+
+def preview_category(parent, folders, budget, counts, selected):
+    present, aliases, _ = preview_entries(parent, folders, budget)
+    counts["aliases"] += len(aliases)
+    names = []
+    for folder, record in folders.items():
+        if folder in aliases:
+            continue
+        if folder not in present:
+            counts["missing_folders"] += 1
+            missing = sorted(record["files"])
+        else:
+            info = os.stat(folder, dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode) or info.st_dev != os.fstat(parent).st_dev:
+                counts["conflicts"] += 1
+                continue
+            with audit_directory(folder, parent=parent, verify=True) as fd:
+                missing = preview_folder(
+                    fd, link_targets(manifest_paths(record)), budget, counts
+                )
+        counts["missing_links"] += len(missing)
+        if selected:
+            names = missing
+    return names
+
+
+def preview_attempts(state, root, selected, counts):
+    jobs = Usenet.parse_jobs(
+        read_journal("usenet.json", directory=state, single_link=True)
+    )
+    try:
+        records, _ = read_manifests(state, jobs)
+    except MANIFEST_ERRORS:
+        records = {}
+    folders = {}
+    if selected and selected not in jobs:
+        counts["unknown_jobs"] += 1
+    for uid, job in jobs.items():
+        if selected and uid != selected:
+            continue
+        if job["status"] != "Completed":
+            if job["status"] == "Paused":
+                counts["held"] += 1
+            elif selected or job["status"] == "Queued":
+                counts["unknown_jobs"] += 1
+            continue
+        counts["completed"] += 1
+        record = records.get(uid)
+        if not record or job["fail_message"]:
+            counts["unknown_jobs"] += 1
+            continue
+        category = folders.setdefault(job["category"], {})
+        category[job_folder(job).name] = record
+
+    budget = Counter()
+    names = []
+    if folders:
+        present, aliases, _ = preview_entries(root, folders, budget)
+        for category, attempts in folders.items():
+            if category in aliases:
+                counts["aliases"] += len(attempts)
+                continue
+            if category not in present:
+                raise ValueError
+            with audit_directory(category, parent=root, verify=True) as parent:
+                names = preview_category(parent, attempts, budget, counts, selected)
+    return names
+
+
+def usenet_link_preview(single):
+    counts = Counter()
+    try:
+        selected = None
+        if single:
+            selected = sys.stdin.read(34).removesuffix("\n").lower()
+            if not re.fullmatch("[a-f0-9]{32}", selected):
+                raise ValueError
+        StagingReport(None).validate_roots()
+        if str(Path(CLOUD_ROOT)) != CLOUD_ROOT:
+            raise ValueError
+        with (
+            audit_root(STATE_DIR, verify=True) as state,
+            audit_journal_binding(state, "usenet.json"),
+            audit_journal_binding(state, MANIFEST_FILE),
+            audit_root(LINK_ROOT, excluded=(os.fstat(state),), verify=True) as root,
+        ):
+            names = preview_attempts(state, root, selected, counts)
+    except (*MANIFEST_ERRORS, OverflowError, AuditInputChanged):
+        counts = Counter(incomplete=1)
+
+    uncertain = (
+        "unknown_jobs",
+        "held",
+        "aliases",
+        "unexpected",
+        "conflicts",
+        "wrong_targets",
+        "unverified_targets",
+        "incomplete",
+    )
+    fields = (
+        "completed",
+        "matched_links",
+        "missing_folders",
+        "missing_links",
+        *uncertain,
+    )
+    report = {"version": 1, "counts": {key: counts[key] for key in fields}}
+    code = (
+        2 if any(counts[key] for key in uncertain) else int(counts["missing_links"] > 0)
+    )
+    if single and code != 2:
+        # A valid basename can contain a private job or release identifier.
+        visible = [name for name in names if not re.search("[a-fA-F0-9]{32}", name)]
+        report["missing_basenames"] = visible
+        report["withheld"] = len(names) - len(visible)
+    print(json.dumps(report, sort_keys=True))
+    return code
+
+
 # --- Read-only interruption evidence. No client calls or mount reads. -----------------
 
 OBSERVE_JOBS = 32
@@ -6753,7 +6929,8 @@ def main(args):
     usage = (
         "flodni-bridge --nzb-repeats\n"
         "flodni-bridge [--version | --stats | --interrupted-report [--job-stdin] | --check-staging | "
-        "--staging-report [--library-root PATH] | --check-usenet [--require-archive-key]]"
+        "--staging-report [--library-root PATH] | --usenet-link-preview [--job-stdin] | "
+        "--check-usenet [--require-archive-key]]"
     )
     if args in (["-h"], ["--help"]):
         print(usage)
@@ -6766,6 +6943,8 @@ def main(args):
                 sys.exit("Invalid job selection")
         print(json.dumps(interrupted_report(selected), sort_keys=True))
         return
+    if args in (["--usenet-link-preview"], ["--usenet-link-preview", "--job-stdin"]):
+        sys.exit(usenet_link_preview(len(args) == 2))
     if args == ["--check-staging"]:
         sys.exit(check_staging())
     if args == ["--staging-report"] or (

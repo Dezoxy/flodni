@@ -11,9 +11,10 @@ including shared legacy folders.
 A missing torrent folder also counts all its missing links. The Usenet
 journal lacks filenames, so the check counts observed links in completed
 folders and flags empty folders. It cannot detect individual missing Usenet
-links or tell whether media targets exist. Both offline commands ignore
-the separate manifest companion. An interrupted job can leave intentional
-links listed as unreferenced.
+links or tell whether media targets exist. This check and the staging
+report ignore the separate manifest companion. Use the
+[Usenet link preview](#usenet-link-preview) to check individual names.
+An interrupted job can leave intentional links listed as unreferenced.
 [Review the interruption](operations.md#interrupted-submissions) before
 changing those links.
 
@@ -114,3 +115,77 @@ detection. Use stable offline copies.
 [Synthetic checks](../../bridge/tests/test_staging_audit.py) repeat the
 scan, verify unchanged fixtures and exercise missing journals,
 replaced links, shared folders and incomplete scans.
+
+## Usenet link preview
+
+**Implemented in Bridge.** Compare completed Usenet jobs with the expected
+links saved for each attempt. Use stable offline copies of `STATE_DIR` and
+`LINK_ROOT` with the [staging report precautions](#staging-report).
+Keep the original `CLOUD_ROOT` prefix as text and leave it unmounted.
+Preserve link text and the owner and mode of the
+[private companion](operations.md#interrupted-submissions).
+Run as the Bridge user. The preview needs no torrent journal, credentials,
+client, Core connection or library. It never follows staging links,
+opens media, repairs files, changes job state or releases a hold.
+
+Start with aggregate counts. Only the second command can print filenames.
+
+```sh
+python3 -B /app/flodni_bridge.py --usenet-link-preview
+python3 -B /app/flodni_bridge.py --usenet-link-preview --job-stdin < private-job-id
+```
+
+For one job, redirect a private file as shown or use a private pipe.
+Supply exactly one 32-digit hexadecimal SAB job ID with an optional
+final newline. The command waits for end of input before accepting the
+ID. Extra input, including a blank line, returns exit `2` without names.
+Keep the ID out of arguments and shell history. **Protect stdout.**
+Even an escaped basename can disclose private media information. Avoid
+shared terminals, logs and tickets. Never execute filenames as commands.
+
+The version 1 JSON object always includes `counts`. Without a selection it
+covers both Usenet categories. With a selection only the requested job
+contributes to the counts. Bridge still validates the entire journal and
+companion and checks for conflicting folder ownership.
+
+- `completed` counts completed jobs. `held` counts paused jobs and skips
+  their folders. `unknown_jobs` includes queued jobs and completed jobs
+  without trustworthy evidence. Failed jobs are skipped in aggregate.
+  A selected failed or absent job is unknown.
+- The companion must be a private, single-link regular file owned by the
+  Bridge user with mode `0600`. A missing, malformed or mismatched snapshot
+  cannot establish any expected names. A legacy job without a bound
+  record remains unknown even if its folder looks complete.
+- `matched_links` counts exact basename and virtual target text matches.
+  `missing_links` counts absent expected names. A missing job folder
+  increments `missing_folders` and counts all its links as missing.
+  A missing required category makes the scan incomplete.
+- `wrong_targets` counts links to a different canonical Usenet target.
+  `unverified_targets` covers unsupported targets such as relative paths.
+  `unexpected` counts extra entries inside a job folder. `aliases`
+  flags alternate spellings including case or Unicode equivalents.
+  `conflicts` covers unsafe entries such as a file in place of a folder
+  or a hard-linked symlink. Affected jobs contribute no matched or
+  missing links. The preview ignores unrelated folders and never descends
+  into unexpected directories.
+- `incomplete` is 1 if selection, journal validation, directory checks or
+  scan limits fail. Detected changes to either input file or the scanned
+  directories and links invalidate the scan. These failures discard all
+  other counts. Each input file and the combined link text have separate
+  16 MiB limits. The preview scans at most 100,000 directory entries.
+
+Exit `0` means no discrepancy observed. Exit `1` means verified missing
+links. Exit `2` means uncertainty or a conflict, even if other jobs have
+verified counts. Only a single-job preview with exit `0` or `1` includes
+`missing_basenames` from the saved evidence. The `withheld` count reports
+how many missing names contain at least 32 consecutive hexadecimal digits
+and were hidden to avoid exposing identifiers. They still count as missing.
+
+Use this evidence to review potential restaging. A matching link can
+dangle. Neither a match nor an absence proves media availability or
+successful import. Check client history and
+[review interruptions](operations.md#interrupted-submissions) first.
+
+[Synthetic preview tests](../../bridge/tests/test_usenet_preview.py)
+check output privacy, evidence binding, read-only access and changes
+during the scan.
