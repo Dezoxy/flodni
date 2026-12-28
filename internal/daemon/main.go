@@ -869,6 +869,7 @@ func Run() {
 		ctl.LibraryAdd = libHandler.Add
 		ctl.LibraryNZB = newNZBHandler(usenetRuntime)
 		ctl.LibraryNZBCheck = newNZBCheckHandler(usenetRuntime)
+		ctl.LibraryNZBSchedule = usenetRuntime.schedule.handle
 		ctl.LibraryNZBLookup = newNZBLookupHandler(usenetRuntime)
 		ctl.LibraryNZBStatus = usenetRuntime.handleStatus
 		ctl.LibraryRemove = libHandler.Remove
@@ -945,6 +946,7 @@ func Run() {
 		sig := <-sigChan
 		logger.Info(fmt.Sprintf("Received signal %v, initiating graceful shutdown...", sig), "sig", sig)
 		shutdownStarted.Store(true)
+		usenetRuntime.schedule.shutdown()
 
 		code := shutdown(shutdownSteps{
 			closeSessions: closeAllSessions,

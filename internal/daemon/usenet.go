@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sync"
 	"syscall"
 	"time"
@@ -197,6 +196,7 @@ func startUsenet(path, source, state string, auth *apiauth.Tokens) (*usenetRunti
 		return result, noop, nil
 	}
 	stop := sync.OnceFunc(func() {
+		result.schedule.close()
 		if err := provider.Close(); err != nil {
 			logger.Warn("[Usenet] failed to close provider")
 		}
@@ -225,6 +225,7 @@ func startUsenet(path, source, state string, auth *apiauth.Tokens) (*usenetRunti
 		lib.EnableObfuscatedIdentification()
 	}
 	result.library = lib
+	result.startSchedule(dir, auth)
 	if keyErr != nil {
 		result.reason = "archive_key_unavailable"
 		result.detail = keyErr.Error() // The key loader returns only fixed diagnostics.
@@ -361,8 +362,6 @@ func newNZBLookupHandler(runtime *usenetRuntime) http.HandlerFunc {
 	}
 }
 
-var nzbReleaseID = regexp.MustCompile(`^[0-9a-f]{64}$`)
-
 // Decode exactly one id. Decoding to a struct would also accept duplicate
 // keys and case-insensitive matches, leaving the choice of release ambiguous.
 func nzbCheckID(body io.Reader) string {
@@ -389,7 +388,6 @@ func nzbCheckID(body io.Reader) string {
 // A recheck uses the stored selection and only reports availability. Its
 // concurrency limit is independent of uploads and ordinary playback.
 func newNZBCheckHandler(runtime *usenetRuntime) http.HandlerFunc {
-	var checking sync.Mutex
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
@@ -410,12 +408,12 @@ func newNZBCheckHandler(runtime *usenetRuntime) http.HandlerFunc {
 			http.Error(w, "unknown release", http.StatusNotFound)
 			return
 		}
-		if !checking.TryLock() {
+		if !runtime.checking.TryLock() {
 			w.Header().Set("Retry-After", "5")
 			http.Error(w, "NZB check busy", http.StatusTooManyRequests)
 			return
 		}
-		defer checking.Unlock()
+		defer runtime.checking.Unlock()
 		ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 		defer cancel()
 		err := runtime.library.Recheck(ctx, id)

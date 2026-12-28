@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"net/http"
+	"sync"
 	"sync/atomic"
 
 	"flodni/internal/promtext"
@@ -10,6 +11,8 @@ import (
 
 // usenetRuntime is written once before the control server and mount start.
 type usenetRuntime struct {
+	checking     sync.Mutex
+	schedule     *checkSchedule
 	enabled      bool
 	library      *usenet.Library
 	reason       string
@@ -171,4 +174,9 @@ func collectUsenetProm(w *promtext.Writer) {
 	w.Counter("flodni_usenet_window_cache_evictions_total", "Usenet window cache records evicted by the store.", promtext.Sample{Value: float64(cache.Evictions)})
 	w.Counter("flodni_usenet_window_cache_corrupt_total", "Usenet window cache records rejected as corrupt.", promtext.Sample{Value: float64(cache.Corrupt)})
 	collectUsenetWindowWarmupProm(w, s.WindowWarmup)
+	var schedule *checkSchedule
+	if u != nil {
+		schedule = u.schedule
+	}
+	collectScheduleProm(w, schedule)
 }
