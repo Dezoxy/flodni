@@ -1037,7 +1037,7 @@ function start() {
   const pause = byId('pause');
   const pin = byId('pin');
   const announcement = byId('announcement');
-  let active, currentView, selection, controls, comparison;
+  let active, currentView, selection, controls, comparison, captureRefresh;
   pin.onclick = () => {
     if (pin.getAttribute('aria-disabled') === 'true') return;
     comparison.pin();
@@ -1102,7 +1102,7 @@ function start() {
       link.href = (value ? '#share/' : '#') + link.hash.replace(/^#(share\/)?/, '');
     }
   }
-  async function render() {
+  async function render({ previous } = {}) {
     const hash = sharing ? location.hash.replace(/^#share\//i, '#') : location.hash;
     const view = resolveView(hash);
     const fragment = (sharing ? '#share/' : '#') + view.id;
@@ -1190,6 +1190,12 @@ function start() {
       const message = await (sharing ? shared : view).render(container, {
         sharedView: view.id, sharedLibrary, signal, updates: controls, denySettings, inspectSession, target,
         rememberSession(next) { if (!signal.aborted) selection = next; },
+        previous,
+        onRefresh(capture) {
+          if (signal.aborted) return;
+          captureRefresh = capture;
+          signal.addEventListener('abort', () => { captureRefresh = undefined; }, { once: true });
+        },
       });
       if (!signal.aborted && !controlled) announcement.textContent = message || view.title + ' refreshed.';
     } catch {
@@ -1216,7 +1222,7 @@ function start() {
   refresh.onclick = () => {
     if (refresh.hasAttribute('aria-disabled')) return;
     if (controls?.paused) controls.once();
-    else render();
+    else render({ previous: captureRefresh?.() });
   };
   document.querySelector('.skip').onclick = event => {
     event.preventDefault();

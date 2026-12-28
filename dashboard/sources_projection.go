@@ -210,6 +210,7 @@ func oneOf(value string, choices ...string) bool { return slices.Contains(choice
 type bridgeJob struct {
 	AgeSeconds     *int64        `json:"age_seconds,omitempty"`
 	App            string        `json:"app"`
+	Attempt        string        `json:"attempt,omitempty"`
 	Detail         string        `json:"detail"`
 	ImportEvidence processCounts `json:"import_evidence,omitempty"`
 	Outcome        string        `json:"outcome"`
@@ -249,6 +250,25 @@ func bridgeFields(in fields, out output, secrets []string) bool {
 	return true
 }
 
+// An attempt is a random equality marker, never a title or a journal ID.
+func importAttempt(row fields, secrets []string) string {
+	tag, ok := read[string](row["attempt"])
+	if !ok || !importBatch.MatchString(tag) {
+		return ""
+	}
+	for key := range row {
+		if key != "attempt" && strings.EqualFold(key, "attempt") {
+			return ""
+		}
+	}
+	for _, secret := range secrets {
+		if strings.Contains(tag, secret) {
+			return ""
+		}
+	}
+	return tag
+}
+
 func projectJobs(rows []json.RawMessage, secrets []string) ([]bridgeJob, bool) {
 	jobs := make([]bridgeJob, len(rows))
 	for i, raw := range rows {
@@ -271,6 +291,9 @@ func projectJobs(rows []json.RawMessage, secrets []string) ([]bridgeJob, bool) {
 		projected := bridgeJob{
 			App: job["app"], Protocol: job["protocol"], Title: safeTitle(job["title"], secrets),
 			Stage: job["stage"], Outcome: job["outcome"], Reason: job["reason"], Detail: job["detail"],
+		}
+		if projected.Title != "Hidden title" && projected.Stage != "unknown" {
+			projected.Attempt = importAttempt(row, secrets)
 		}
 		if age, valid := read[int64](row["age_seconds"]); valid && age >= 0 && age < 253402300800 {
 			projected.AgeSeconds = new(age)

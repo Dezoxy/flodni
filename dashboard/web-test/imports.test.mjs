@@ -426,3 +426,53 @@ test('a late import page cannot publish after navigation or when the new snapsho
   }
   assert.deepEqual((await load({ ...first, jobs: [], total_jobs: 0, status: { ...status, groups: [] } })).jobs, []);
 });
+
+test('both reads screen optional attempt tags independently of timing or unknown labels', async () => {
+  const { loadBacklog } = await import('../web/imports.mjs');
+  const attempt = 'ac'.repeat(16);
+  for (const [extra, expected] of [
+    [{ attempt }, attempt], [{ attempt, Attempt: attempt }, undefined],
+    [{ attempt, title: 'Hidden title' }, undefined],
+    [{ attempt: [attempt] }, undefined], [{ attempt: 9 }, undefined],
+    [{ attempt: 'a'.repeat(31) }, undefined], [{ attempt: attempt.toUpperCase() }, undefined],
+    [{ attempt: attempt + 'b' }, undefined],
+  ]) {
+    const data = { ...snapshot, jobs: [{ ...show, ...extra }, film] };
+    const sampled = await load(data);
+    assert.equal(sampled.jobs[0].attempt, expected);
+    const all = await loadBacklog(new AbortController().signal, () => {},
+      async () => Response.json({ ...data, status, schema: 1, page: 0, batch: 'fb'.repeat(16) }));
+    assert.equal(all.jobs[0].attempt, expected);
+  }
+  const unknown = { ...show, attempt, stage: 'unknown', reason: 'unknown' };
+  assert.equal((await load({ ...snapshot, jobs: [unknown, film] })).jobs[0].attempt, undefined);
+});
+
+test('selection and outcome changes require unique attempts on both sides before filtering', async () => {
+  const { reviewJobs } = await import('../web/imports.mjs');
+  const a = { ...show, attempt: 'ab'.repeat(16) };
+  const b = { ...show, attempt: 'cd'.repeat(16) };
+  const before = reviewJobs([a, b]);
+  const prior = { attempts: before.attempts, selected: a.attempt };
+  const newer = { ...a, outcome: 'imported' };
+  const result = reviewJobs([b, newer], prior);
+  assert.equal(result.selected, newer);
+  assert.equal(result.changed.get(newer), 'Unconfirmed');
+  assert.equal(result.changed.size, 1);
+  assert.equal(result.matched, 2);
+  assert.equal(reviewJobs([b, a], prior).changed.size, 0);
+  for (const current of [[], [b], [{ ...newer, attempt: undefined }], [newer, { ...a, title: 'Other' }],
+    [{ ...newer, app: 'radarr' }], [{ ...newer, protocol: 'usenet' }], [{ ...newer, title: 'Other' }]]) {
+    const review = reviewJobs(current, prior);
+    assert.equal(review.selected, undefined);
+    assert.equal(review.changed.size, 0);
+  }
+  const duplicate = reviewJobs([a, { ...a }]);
+  assert.ok(!duplicate.attempts.get(a.attempt));
+  const ambiguous = reviewJobs([newer], { attempts: duplicate.attempts, selected: a.attempt });
+  assert.equal(ambiguous.selected, undefined);
+  assert.equal(ambiguous.changed.size, 0);
+  const sameSecond = { ...a, age_seconds: 4 };
+  const replacement = { ...sameSecond, attempt: b.attempt, outcome: 'failed' };
+  assert.equal(reviewJobs([replacement], { attempts: reviewJobs([sameSecond]).attempts, selected: a.attempt }).selected, undefined);
+});

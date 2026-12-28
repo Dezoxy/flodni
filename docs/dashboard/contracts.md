@@ -230,6 +230,11 @@ Show when `truncated` is true. The `jobs` array holds at most 200 rows.
 | `reason` | `none`, `readiness`, `temporary`, `interrupted`, `rejected`, `unknown`. |
 | `detail` | A fixed NZB rejection code, optionally followed by a dot and a matching detail code. Empty when absent or inapplicable. |
 
+An optional `attempt` field carries a random 32-character lowercase
+hexadecimal marker for matching one live job on
+[refresh](imports.md#keep-your-place). It works across both job lists.
+It cannot be used to request a job or access another endpoint.
+
 Both the summary and full import pages can include
 [optional stage times](../bridge/dashboard.md#import-stage-times).
 The `timing_ms` object records elapsed milliseconds for the current attempt.

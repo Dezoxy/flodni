@@ -143,3 +143,38 @@ func TestImportPageTotalBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestImportAttempt(t *testing.T) {
+	tag := strings.Repeat("cd", 16)
+	key := strings.Repeat("ab", 16)
+	header := http.Header{"X-Flodni-Page": {"1"}, "X-Flodni-Batch": {key}}
+	for _, tc := range []struct {
+		field, title, secret string
+		want                 bool
+	}{
+		{`"attempt":"` + tag + `"`, "Fixture", "", true},
+		{`"attempt":"` + tag + `"`, "Hidden title", "", false},
+		{`"attempt":"` + tag + `"`, "/hidden", "", false},
+		{`"attempt":"` + tag + `"`, "Fixture", tag[1:12], false},
+		{`"attempt":42`, "Fixture", "", false},
+		{`"attempt":["` + tag + `"]`, "Fixture", "", false},
+		{`"attempt":"` + tag + `f"`, "Fixture", "", false},
+		{`"attempt":"` + strings.ToUpper(tag) + `"`, "Fixture", "", false},
+		{`"attempt":"` + tag + `","Attempt":"` + tag + `"`, "Fixture", "", false},
+	} {
+		row := strings.Replace(withFields(jobJSON, tc.field), "Épisode S01E02E03E04 1080p", tc.title, 1)
+		var secrets []string
+		if tc.secret != "" {
+			secrets = []string{tc.secret}
+		}
+		full := []byte(`{"schema":1,"version":"2026.12.1","batch":"` + key + `","total_jobs":201,"page":1,"jobs":[` + row + `]}`)
+		page, ok := projectImportPage(full, header, secrets)
+		summary, valid := project([]byte(strings.Replace(bridgeJSON, jobJSON, row, 1)), true, secrets)
+		for _, data := range [][]byte{page, summary} {
+			if !ok || !valid || strings.Contains(string(data), `"attempt":`) != tc.want ||
+				strings.Contains(string(data), tag) != tc.want {
+				t.Errorf("unexpected attempt projection for %q", tc.field)
+			}
+		}
+	}
+}

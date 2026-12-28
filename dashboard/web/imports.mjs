@@ -92,6 +92,11 @@ function validJob(job) {
 
 function importJob(row) {
   const job = screenedJob(row);
+  if (typeof row.attempt === 'string' && /^[a-f0-9]{32}$/.test(row.attempt) &&
+      job.stage !== 'unknown' && job.title !== 'Hidden title' &&
+      !Object.keys(row).some(key => key !== 'attempt' && key.toLowerCase() === 'attempt')) {
+    job.attempt = row.attempt;
+  }
   if (!row.timing_ms || job.stage === 'unknown') return job;
   const keys = ['admission'];
   if (['staged', 'in_progress'].includes(job.stage)) keys.push('staging');
@@ -265,6 +270,8 @@ export async function loadBacklog(signal, progress = () => {}, request = fetch) 
         signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
       });
       if (signal.aborted) return;
+      if (response.status === 401) return { error: 'Sign-in required' };
+      if (response.status === 403) return { error: 'Access denied' };
       if (response.status === 409) return { error: 'This snapshot expired or another load replaced it. Try again.' };
       if (!response.ok) return failed;
       const data = await response.json();
@@ -574,7 +581,26 @@ export function stageTimes(job) {
   return [elapsed(admission), work, client];
 }
 
-function jobRow(job) {
+// Build the index before filtering or paging. Never match an ambiguous tag,
+// even if only one of its rows satisfies the current filters.
+export function reviewJobs(jobs, previous) {
+  const attempts = new Map(), changed = new Map();
+  for (const job of jobs) {
+    if (job.attempt) attempts.set(job.attempt, attempts.has(job.attempt) ? null : job);
+  }
+  let matched = 0, selected, anchor;
+  for (const [tag, job] of attempts) {
+    const before = previous?.attempts?.get(tag);
+    if (!job || !before || before.title !== job.title || before.app !== job.app || before.protocol !== job.protocol) continue;
+    matched++;
+    if (previous.selected === tag) selected = job;
+    if (previous.anchor === tag) anchor = job;
+    if (outcomeKey(before) !== outcomeKey(job)) changed.set(job, labels[outcomeKey(before)]);
+  }
+  return { attempts, selected, matched, changed, anchor };
+}
+
+function jobRow(job, review, select) {
   const row = element('tr');
   row.dataset.group = jobGroup(job);
   const release = element('th');
@@ -588,7 +614,15 @@ function jobRow(job) {
     ? 'M3 4h18v13H3zM8 21h8m-4-4v4'
     : 'M3 3h18v18H3zM7 3v18M17 3v18M3 9h4M3 15h4M17 9h4M17 15h4M7 12h10');
   icon.append(path);
-  const title = element('div', '', job.title);
+  const title = element('div');
+  if (review.attempts.get(job.attempt) === job) {
+    const button = element('button', 'import-select', job.title);
+    button.type = 'button';
+    button.setAttribute('aria-label', 'Select ' + job.title);
+    button.setAttribute('aria-pressed', String(review.selected === job));
+    button.onclick = () => select(review.selected === job ? undefined : job);
+    title.append(button);
+  } else title.textContent = job.title;
   const { outcome, note, age, queue } = jobStatus(job);
   title.append(element('span', 'muted', apps[job.app] + ' · ' + protocols[job.protocol] + ' · ' + age));
   name.append(icon, title);
@@ -602,6 +636,9 @@ function jobRow(job) {
     const caption = element('span', 'import-label muted', label);
     caption.setAttribute('aria-hidden', 'true');
     row.insertCell().append(caption, value);
+  }
+  if (review.changed.has(job)) {
+    row.cells[2].append(element('strong', 'import-change', 'Was ' + review.changed.get(job)));
   }
   const detail = row.insertCell();
   if (queue) detail.append(element('strong', 'import-queue', queue));
@@ -621,7 +658,7 @@ function jobRow(job) {
   return row;
 }
 
-function backlogControls(signal, complete) {
+function backlogControls(signal, complete, failed) {
   const panel = element('div', 'import-limit');
   const message = 'Search and filters cover only the 200 loaded jobs.';
   const note = element('span', 'muted', message);
@@ -635,6 +672,7 @@ function backlogControls(signal, complete) {
       return;
     }
     active = new AbortController();
+    const focused = document.activeElement;
     load.textContent = 'Cancel';
     note.textContent = 'Reading a fresh snapshot…';
     const result = await loadBacklog(AbortSignal.any([signal, active.signal]), (loaded, total) => {
@@ -643,9 +681,10 @@ function backlogControls(signal, complete) {
     if (signal.aborted) return;
     active = undefined;
     if (result && !result.error) {
-      complete(result);
+      complete(result, focused === document.activeElement);
       return;
     }
+    failed(result);
     note.textContent = (result?.error || 'Load cancelled.') + ' ' + message;
     load.textContent = 'Load all jobs';
   };
@@ -653,10 +692,46 @@ function backlogControls(signal, complete) {
   return panel;
 }
 
-function showJobs(panel, snapshot, top, count, signal, selected, replace) {
+function showJobs(panel, snapshot, top, count, signal, place, replace) {
+  const selected = place?.filters || {};
+  const review = reviewJobs(snapshot.jobs, place);
+  // Keep the new index only. The previous map can contain the full backlog.
+  if (place) place.attempts = undefined;
+  let lostSelection = place?.selected && !review.selected;
   let group = selected.group || 'all';
+  let full = Boolean(place?.full);
+  const reviewBar = element('div', 'import-review');
+  const summary = element('span', 'muted');
+  summary.setAttribute('role', 'status');
+  const deselect = element('button', '', 'Clear selection');
+  deselect.type = 'button';
+  reviewBar.append(summary, deselect);
   if (snapshot.truncated) {
-    panel.append(backlogControls(signal, result => replace(result, selection())));
+    panel.append(backlogControls(signal, (result, focus) => replace(result, { ...capture(), full: true }, focus), result => {
+      if (['Sign-in required', 'Access denied'].includes(result?.error)) {
+        replace(result);
+        return;
+      }
+      // A failed expansion can leave the sample visible, never its comparison.
+      review.attempts.clear();
+      review.changed.clear();
+      review.matched = 0;
+      review.selected = undefined;
+      lostSelection = false;
+      toggles.changed?.remove();
+      delete toggles.changed;
+      update();
+    }));
+  } else if (full) {
+    const limit = element('div', 'import-limit');
+    const sample = element('button', '', 'Use sample');
+    sample.type = 'button';
+    sample.onclick = () => {
+      full = false;
+      document.getElementById('refresh').click();
+    };
+    limit.append(element('span', '', 'Refresh checks all jobs. Use the sample for a single request.'), sample);
+    panel.append(limit);
   }
   const quick = element('div', 'import-quick');
   quick.setAttribute('role', 'group');
@@ -696,6 +771,7 @@ function showJobs(panel, snapshot, top, count, signal, selected, replace) {
     ignored.disabled = !matches && !selected.ignored;
   }
   if (selected.oldest || snapshot.jobs.some(job => job.age_seconds !== undefined)) toggle('oldest', 'Oldest first');
+  if (review.changed.size || selected.changed) toggle('changed', 'Changes only').append(element('span', '', String(review.changed.size)));
   if (focus.childElementCount) top.append(focus);
   const toolbar = element('div', 'import-filters');
   const search = element('input');
@@ -718,6 +794,19 @@ function showJobs(panel, snapshot, top, count, signal, selected, replace) {
   const clear = element('button', 'import-clear', 'Reset');
   clear.type = 'button';
   toolbar.append(clear);
+  const bar = element('div', 'import-refresh');
+  const refresh = element('button', '', 'Refresh jobs');
+  refresh.type = 'button';
+  refresh.setAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter');
+  refresh.title = 'Refresh jobs (Ctrl or Cmd + Enter)';
+  refresh.onclick = () => document.getElementById('refresh').click();
+  panel.onkeydown = event => {
+    if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey) ||
+        event.altKey || event.shiftKey || event.isComposing || event.repeat) return;
+    event.preventDefault();
+    refresh.click();
+  };
+  bar.append(count, refresh);
   const table = element('table', 'import-list');
   table.setAttribute('aria-label', 'Current Bridge jobs');
   const header = table.createTHead().insertRow();
@@ -725,7 +814,9 @@ function showJobs(panel, snapshot, top, count, signal, selected, replace) {
     header.append(element('th', '', text));
   }
   const body = table.createTBody();
-  const empty = element('p', 'import-message muted', 'No matching jobs. Reset the filters to see all loaded jobs.');
+  const empty = element('p', 'import-message muted', snapshot.jobs.length
+    ? 'No matching jobs. Reset the filters to see all loaded jobs.'
+    : 'Bridge has no current jobs.');
   const pages = element('nav', 'import-pages');
   pages.setAttribute('aria-label', 'Matching jobs');
   const range = element('span', 'muted');
@@ -736,7 +827,66 @@ function showJobs(panel, snapshot, top, count, signal, selected, replace) {
   pages.append(range, previous, next);
   // Keep the original table for the initial sample. Bound larger results.
   const size = snapshot.jobs.length > 200 ? 50 : 200;
+  const focusTargets = { ...controls, ...toggles, previous, next, clear, deselect, refresh };
+  for (const button of quick.children) focusTargets['group-' + button.value] = button;
   let jobs, offset;
+  function capture() {
+    const active = document.activeElement;
+    const target = Object.keys(focusTargets).find(key => focusTargets[key] === active);
+    const edge = bar.getBoundingClientRect();
+    const inset = edge.top <= 0 ? Math.max(0, edge.bottom) : 0;
+    const focused = body.contains(active) && active.closest('tr');
+    const row = focused || Array.from(body.rows).find(item => {
+      const box = item.getBoundingClientRect();
+      // Narrow layouts leave a small gap between cards.
+      return box.top <= inset + 12 && box.bottom > inset;
+    });
+    const job = row && jobs[offset + row.sectionRowIndex];
+    const open = Array.from(panel.parentElement.querySelectorAll('details[open]'), item => item.className);
+    return { full, filters: selection(), open, offset, top: window.scrollY, target, rowFocus: !!focused,
+      caret: active === search ? [search.selectionStart, search.selectionEnd] : null,
+      anchor: job?.attempt, sticky: inset > 0, rowTop: row && row.getBoundingClientRect().top - inset,
+      attempts: review.attempts, selected: review.selected?.attempt };
+  }
+  function restore() {
+    if (!place || signal.aborted) return;
+    for (const item of panel.parentElement.querySelectorAll('details')) item.open = place.open.includes(item.className);
+    const position = review.anchor ? jobs.indexOf(review.anchor) : -1;
+    const row = position >= offset ? body.rows[position - offset] : null;
+    const target = place.rowFocus ? row?.querySelector('.import-select') : focusTargets[place.target];
+    target?.focus({ preventScroll: true });
+    if (place.caret) search.setSelectionRange(...place.caret);
+    const inset = place.sticky ? bar.getBoundingClientRect().height : 0;
+    if (row) window.scrollBy(0, row.getBoundingClientRect().top - inset - place.rowTop);
+    else window.scrollTo(0, place.top);
+  }
+  function describe() {
+    const info = [];
+    if (review.matched) {
+      const n = review.changed.size;
+      info.push(n + (n === 1 ? ' outcome changed' : ' outcomes changed') +
+        ' across ' + review.matched + (review.matched === 1 ? ' matched job' : ' matched jobs'));
+    }
+    if (review.selected) info.push('Selected ' + review.selected.title + ' · ' + labels[outcomeKey(review.selected)]);
+    else if (lostSelection) info.push('Selection cleared. No unique match.');
+    else if (!info.length && body.querySelector('.import-select')) info.push('Select a release to follow it on refresh.');
+    reviewBar.hidden = !info.length;
+    summary.textContent = info.join(' · ');
+    deselect.hidden = !review.selected;
+  }
+  function select(job) {
+    lostSelection = false;
+    review.selected = job;
+    for (const row of body.rows) {
+      row.querySelector('.import-select')?.setAttribute('aria-pressed', String(jobs[offset + row.sectionRowIndex] === job));
+    }
+    describe();
+  }
+  deselect.onclick = () => {
+    const current = body.querySelector('.import-select[aria-pressed=true]');
+    select();
+    (current || search).focus();
+  };
   function showPage(start) {
     offset = start;
     const end = Math.min(start + size, jobs.length);
@@ -745,7 +895,7 @@ function showJobs(panel, snapshot, top, count, signal, selected, replace) {
       (start + 1) + '–' + end + ' of ' + jobs.length + ' · ' + (jobs.length - end) + ' remaining';
     previous.setAttribute('aria-disabled', start === 0);
     next.setAttribute('aria-disabled', end === jobs.length);
-    body.replaceChildren(...jobs.slice(start, end).map(jobRow));
+    body.replaceChildren(...jobs.slice(start, end).map(job => jobRow(job, review, select)));
   }
   previous.onclick = () => { if (offset >= size) showPage(offset - size); };
   next.onclick = () => { if (offset + size < jobs.length) showPage(offset + size); };
@@ -754,17 +904,24 @@ function showJobs(panel, snapshot, top, count, signal, selected, replace) {
     for (const [key, button] of Object.entries(toggles)) values[key] = button.getAttribute('aria-pressed') === 'true';
     return { ...values, group };
   }
-  function update() {
+  function update(initial = false) {
     const values = selection();
     jobs = filterJobs(snapshot.jobs, values);
+    if (values.changed) jobs = jobs.filter(job => review.changed.has(job));
     for (const button of quick.children) button.setAttribute('aria-pressed', button.value === group);
     clear.disabled = group === 'all' && !Object.keys(values).some(key => key !== 'group' && values[key]);
     count.textContent = jobCount(snapshot, jobs.length);
     table.hidden = jobs.length === 0;
     empty.hidden = !table.hidden;
-    showPage(0);
+    let start = 0;
+    if (initial && place) {
+      const index = review.anchor ? jobs.indexOf(review.anchor) : -1;
+      start = index >= 0 ? index : Math.min(place.offset, Math.max(0, jobs.length - 1));
+    }
+    showPage(Math.floor(start / size) * size);
+    describe();
   }
-  toolbar.oninput = update;
+  toolbar.oninput = () => update();
   clear.onclick = () => {
     group = 'all';
     for (const control of Object.values(controls)) control.value = '';
@@ -775,37 +932,62 @@ function showJobs(panel, snapshot, top, count, signal, selected, replace) {
   const timing = element('p', 'import-clock muted',
     'Times cover submission to acceptance, then staging, then the first result Bridge saw in client history. ' +
     'Confirmation includes polling delay. Refresh to update waits.');
-  panel.append(quick, toolbar, timing, pages, table, empty);
-  update();
+  panel.append(quick, toolbar, reviewBar, timing, pages, bar, table, empty);
+  update(true);
+  return { capture, restore };
 }
 
-async function render(container, { signal }) {
+async function render(container, { signal, previous, onRefresh }) {
   if (signal.aborted) return;
-  container.append(element('p', 'panel panel-head muted', 'Reading Bridge jobs…'));
-  const snapshot = await loadImports(signal);
+  const notice = element('div', 'panel panel-head muted', 'Reading Bridge jobs…');
+  container.append(notice);
+  const focused = document.activeElement;
+  let snapshot;
+  if (previous?.full) {
+    const cancel = new AbortController();
+    const button = element('button', '', 'Cancel');
+    button.type = 'button';
+    button.onclick = () => cancel.abort();
+    const status = element('span', '', 'Refreshing all jobs…');
+    status.setAttribute('role', 'status');
+    notice.className = 'import-limit';
+    notice.replaceChildren(status, button);
+    snapshot = await loadBacklog(AbortSignal.any([signal, cancel.signal]), (loaded, total) => {
+      status.textContent = 'Loading ' + loaded.toLocaleString() + ' of ' + total.toLocaleString() + ' jobs…';
+    });
+    if (!snapshot) snapshot = { error: 'Load cancelled.' };
+  } else snapshot = await loadImports(signal);
   if (!snapshot || signal.aborted) return;
-  return drawImports(container, signal, snapshot);
+  const restore = focused === document.activeElement;
+  function draw(data, place, expanded) {
+    const result = drawImports(container, signal, data, place, draw);
+    onRefresh(result.capture);
+    if (expanded) {
+      const target = container.querySelector('.import-filters input') || container.querySelector('.import-message');
+      if (target) {
+        if (!data.jobs?.length) target.tabIndex = -1;
+        target.focus();
+      }
+    } else if (expanded === undefined && restore) result.restore?.();
+    return result.message;
+  }
+  return draw(snapshot, previous);
 }
 
-function drawImports(container, signal, snapshot, selected = {}) {
+function drawImports(container, signal, snapshot, place, replace) {
   const panel = element('section', 'panel imports');
   const top = element('header', 'panel-head');
   const count = element('span', 'import-count muted');
   count.setAttribute('role', 'status');
   top.append(element('h2', '', snapshot.status ? 'Loaded jobs' : 'Current jobs'), count);
   panel.append(top);
-  let message;
+  let message, jobs;
   if (snapshot.error) {
     const guidance = issues[snapshot.error];
-    message = snapshot.error + '. ' + guidance;
+    message = guidance ? snapshot.error + '. ' + guidance : snapshot.error + ' Refresh to read the sample.';
     panel.append(element('p', 'import-message', message));
   } else {
-    if (snapshot.jobs.length) showJobs(panel, snapshot, top, count, signal, selected, (result, values) => {
-      drawImports(container, signal, result, values);
-      const target = container.querySelector('.import-filters input') || container.querySelector('.import-message');
-      if (!result.jobs.length) target.tabIndex = -1;
-      target.focus();
-    });
+    if (snapshot.jobs.length || place) jobs = showJobs(panel, snapshot, top, count, signal, place, replace);
     else panel.append(element('p', 'import-message muted', 'Bridge has no current jobs.'));
     const info = element('div', 'import-foot muted');
     info.append(element('span', '', 'Bridge ' + snapshot.version));
@@ -820,5 +1002,5 @@ function drawImports(container, signal, snapshot, selected = {}) {
     summary.append(...panels);
     container.replaceChildren(summary, panel);
   } else container.replaceChildren(...panels, panel);
-  return message;
+  return { message, ...jobs };
 }

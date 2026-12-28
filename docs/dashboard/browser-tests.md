@@ -29,6 +29,9 @@ and clipboard denial, the 320-pixel layout, both themes, keyboard focus,
 storage denial, back, forward, reload and simulated page restoration.
 It also checks artwork release during pause, ambiguous readers, the full
 import backlog, unsaved Settings, delayed replies and failed requests.
+Entering sharing during a full Imports refresh discards a selection and
+search. The last page arrives late and leaving sharing starts fresh
+with the initial list.
 
 For views that poll Core, the browser clock pauses before navigation.
 After checking interactions, the suite advances the clock two seconds
@@ -179,7 +182,16 @@ focus, unchanged browser storage and clearing on a view change.
   pre-staging removals and initial and delayed observations down to
   320 pixels. It cancels a held load, retries by keyboard and checks a
   last-page-only match, repeated titles and complete counts. Paging and
-  sorting stay local in the narrow dark view. An unsupported Bridge
+  sorting stay local in the narrow dark view. A refresh checks the
+  chosen scope, page, filters, keyboard focus and scroll position.
+  At 320 and 1440 pixels the suite refreshes from the search field and
+  deep in the list with keyboard shortcuts and the local refresh button.
+  It checks focus clearance, a pressed **Changes only** filter with zero
+  changes and the message when the entire backlog becomes empty.
+  Duplicate titles, reordered jobs and a new attempt exercise selection
+  and change highlights. Canceled and expired refreshes drop the list.
+  Moving focus while a request is pending takes precedence over restoring
+  it. The expanded breakdown spans both columns. An unsupported Bridge
   version returns HTTP 502 without retaining previous figures.
 - `#service-health` checks all three versions and opens the recent checks.
   The shared Bridge timing row explains page latency and HTTP 409 at

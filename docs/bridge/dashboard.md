@@ -62,6 +62,12 @@ can omit any of them. An absent value means unknown.
   Removal clears the time once saved. Restarted Bridge instances have
   no age for restored Usenet jobs. Missing, invalid and future admission
   times leave the field absent.
+- `attempt` is a random 32-character lowercase hexadecimal marker for
+  comparing the same live job across snapshots. It contains no journal
+  or client ID. A duplicate keeps the same marker through readiness,
+  staging and client checks. An accepted retry gets a new marker.
+  Bridge keeps it in memory only. Restored jobs, hidden titles, unknown
+  stages and jobs without a reliable marker omit it.
 - [`timing_ms`](#import-stage-times) separates admission, staging and
   client confirmation for the current attempt.
 - `import_evidence` contains four nonnegative counts from a fresh,

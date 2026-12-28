@@ -28,6 +28,48 @@ class ImportTimingChecks(DashboardFixture):
         self.observer = b.ClientHistoryObserver(b.staged_jobs, None)
         self.addCleanup(self.observer.close)
 
+    def attempt(self):
+        rows = self.b.dashboard_snapshot(self.server, self.b.Bridge.history)["jobs"]
+        self.assertEqual(len(rows), 1)
+        return rows[0].get("attempt")
+
+    def test_exact_attempt_only_on_visible_live_rows(self):
+        b = self.b
+        with patch.object(b.time, "time", return_value=1700000000):
+            first = self.torrent()
+            tag = self.attempt()
+            self.assertRegex(tag, r"^[0-9a-f]{32}$")
+            self.assertNotIn(tag, HASH)
+            self.assertIs(self.torrent(), first)
+            self.assertEqual(self.attempt(), tag)
+            self.server.credentials = (tag,)
+            self.assertIsNone(self.attempt())
+            self.server.credentials = ()
+            self.store.fail(first, "failed")
+            self.assertEqual(self.attempt(), tag)
+            second = self.torrent()
+            self.assertEqual(second["added_on"], first["added_on"])
+            self.assertNotEqual(self.attempt(), tag)
+            retry = self.attempt()
+            self.store.complete(second, pack()["files"])
+            self.assertEqual(self.attempt(), retry)
+            self.assertNotIn(retry, self.store.path.read_text())
+            self.store.remove(HASH)
+            self.torrent()
+            self.assertNotIn(self.attempt(), (None, tag, retry))
+
+    def test_missing_randomness_and_unknown_or_hidden_jobs_have_no_attempt(self):
+        b = self.b
+        with patch.object(b.secrets, "token_hex", side_effect=OSError):
+            row = b.LiveJob({"state": "metaDL"})
+        self.assertIsNone(row.attempt)
+        original = self.torrent()
+        original["name"] = "Unsafe/path"
+        self.assertIsNone(self.attempt())
+        original.update(name="Fixture", state="other")
+        self.assertIsNone(self.attempt())
+        self.assertIsNone(b.LiveJob(original, dict(original)).attempt)
+
     def timing(self):
         jobs = self.b.dashboard_snapshot(self.server, self.b.Bridge.history)["jobs"]
         self.assertEqual(len(jobs), 1)
@@ -69,7 +111,7 @@ class ImportTimingChecks(DashboardFixture):
             self.now = 34
             return {
                 "category": "radarr-cloud",
-                "urls": "magnet:?xt=urn:btih:" + HASH,
+                "urls": "magnet:?xt=urn:btih:" + HASH + "&dn=Fixture",
             }, []
 
         handler.form = upload
@@ -94,19 +136,26 @@ class ImportTimingChecks(DashboardFixture):
         with patch.object(b.time, "time", return_value=1):
             self.assertEqual(self.timing(), expected)
         with self.listener():
-            self.assertEqual(self.read()["jobs"][0]["timing_ms"], expected)
+            summary = self.read()["jobs"][0]
+            self.assertEqual(summary["timing_ms"], expected)
+            self.assertEqual(summary["attempt"], self.attempt())
             status, _, text = self.request(
                 "/api/dashboard/v1/imports", headers=[self.auth, ("X-Flodni-Page", "0")]
             )
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(text)["jobs"][0]["timing_ms"], expected)
+            self.assertEqual(json.loads(text)["jobs"][0]["attempt"], summary["attempt"])
         self.assertNotIn("timing", self.store.path.read_text())
         self.server.store = b.Store(self.store.path)
+        self.assertIsNone(self.attempt())
         self.assertIsNone(self.timing())
 
     def test_staged_until_first_matching_observation_even_without_dashboard_reads(self):
         b = self.b
         uid = self.news_job()
+        tag = self.attempt()
+        self.assertRegex(tag, r"^[0-9a-f]{32}$")
+        self.assertNotIn(tag, uid)
         self.now = 1500
         self.assertEqual(self.news_job(), uid)
         self.assertEqual(self.timing(), {"admission": 0, "staging": 1500})
@@ -117,6 +166,7 @@ class ImportTimingChecks(DashboardFixture):
         with patch.object(b, "submit_nzb", return_value=answer):
             self.news.file(uid, b"sample")
         base = {"admission": 0, "staging": 1500}
+        self.assertEqual(self.attempt(), tag)
         self.now = 1600
         self.assertEqual(self.timing(), base)
         b.Bridge.history = self.observer
@@ -145,7 +195,9 @@ class ImportTimingChecks(DashboardFixture):
         self.assertEqual(self.timing(), base)
         self.poll("imported", 2, 0, 2)
         self.assertEqual(self.timing(), {**base, "confirmation": 300})
+        self.assertEqual(self.attempt(), tag)
         self.server.usenet = b.Usenet("synthetic")
+        self.assertIsNone(self.attempt())
         self.assertIsNone(self.timing())
 
     def test_failed_claim_retry_and_removal_during_observation(self):
@@ -214,6 +266,8 @@ class ImportTimingChecks(DashboardFixture):
         with patch.object(threading.Thread, "start"), patch.object(b.time, "sleep"):
             self.store.claim([(HASH, "Fixture", b"", None)], "sonarr-cloud")
         job = self.store.torrents[HASH]
+        tag = self.attempt()
+        self.assertRegex(tag, r"^[0-9a-f]{32}$")
         self.now = 12
         self.store.defer(job, pack(), {"season": 1}, None)
         gate = self.store.gate
@@ -223,6 +277,7 @@ class ImportTimingChecks(DashboardFixture):
         self.now = 30
         self.assertEqual(self.timing(), {"admission": 0, "staging": 30})
         self.assertTrue(self.store.complete(job, pack()["files"], verified=True))
+        self.assertEqual(self.attempt(), tag)
         self.now += 3
         self.assertEqual(self.timing(), {"admission": 0, "staging": 30})
 

@@ -213,6 +213,10 @@ screen reader status region. Include a reason and a next step for handled
 failures. An empty return announces a generic refresh. The shell reports
 unhandled failures and ignores results from cancelled renders.
 
+For manual refreshes, [Imports](imports.md#keep-your-place) registers a
+capture function with `onRefresh`. The next render receives its result as
+`previous`. Navigation discards the function without capturing the view.
+
 The shell gives each render a new container. A refresh or route change
 aborts the previous signal. Pass it to requests, clean up timers and check
 for cancellation before updating shared state. Use DOM text nodes for
