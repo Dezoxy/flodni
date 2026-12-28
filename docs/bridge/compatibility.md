@@ -84,6 +84,24 @@ The application tests use simulated Flodni responses and generated
 videos. The separate mounted-read suite uses simulated client requests
 and a real Flodni daemon. See the [test matrix](../../bridge/TESTING.md).
 
+## qBittorrent category limits
+
+[IMPLEMENTED] Bridge keeps one job per torrent hash. While the job is queued,
+running or filed, adding that hash again returns HTTP 200 `Ok.` in either
+configured category. Only the original category lists the job. A duplicate
+starts no new filing. If the job reaches `error`, a [new add](admission.md)
+can replace the failed job and file the same hash in the other category.
+
+Sonarr and Radarr poll `/api/v2/torrents/info` by category. If a grab appears
+to be missing, check the hash in the unfiltered list and verify the original
+category against the client's settings. Avoid relying on post-import category
+switching. Bridge returns HTTP 200 for `/api/v2/torrents/setCategory` and
+leaves the category and staging folder unchanged.
+
+[SIMULATED] The [loopback tests](../../bridge/tests/test_torrent_categories.py)
+cover both category orders, a batch with a duplicate and a new hash, a retry
+after failure and a journal reload.
+
 ## Releasing Bridge
 
 Bridge releases use `bridge-vYYYY.M.N` tags and the separate
