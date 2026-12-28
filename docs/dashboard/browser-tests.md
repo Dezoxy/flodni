@@ -115,7 +115,10 @@ the same after the refreshed content appears.
   policy and switches back. The suite also filters file evidence, checks
   keyboard focus after closing Details and exercises missing, old, failed
   and size-mismatched records down to 320 pixels. Each switch between
-  movies and TV loads only the selected Core list. Details makes no request.
+  movies and TV loads only the selected Core list. The TV-only Seasons
+  layout shows per-episode links and window evidence in both themes. The
+  suite checks keyboard navigation, focus return, local filtering and
+  widths down to 320 pixels. Details makes no request.
   Private paths and hash fragments stay out of viewer responses.
 - `#imports` orders Bridge jobs by priority and hides an unsafe title.
   The suite combines quick filters with local search and resets both.

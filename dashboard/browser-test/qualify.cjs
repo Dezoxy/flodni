@@ -672,6 +672,8 @@ async function trends(page) {
 
 async function library(page, lab) {
   const titles = page.locator('.mv-card h3');
+  const seasons = page.getByRole('button', { name: 'Seasons', exact: true });
+  assert.equal(await seasons.count(), 0);
   assert.equal(await page.locator('.mv-list .mv-card').count(), 24);
   const details = page.getByRole('button', { name: 'File details for Paper Moons 2025' });
   assert.equal(await details.count(), 1);
@@ -713,7 +715,46 @@ async function library(page, lab) {
   await page.locator('.mv-tag').first().waitFor();
   lab.expect(['tv']);
   assert.equal(await titles.count(), 2);
+  assert.equal(await seasons.count(), 1);
+  await seasons.press('Enter');
+  assert.equal(await seasons.getAttribute('aria-pressed'), 'true');
+  assert.ok(await page.getByRole('heading', { name: 'Winter Atlas' }).isVisible());
+  assert.ok(await page.getByText('Season 1', { exact: true }).isVisible());
+  const episodes = page.locator('.mv-seasons button');
+  assert.equal(await episodes.count(), 2);
+  assert.match(await episodes.first().innerText(), /E02[\s\S]*Linked[\s\S]*Partial coverage/);
+  assert.match(await episodes.last().innerText(), /E03[\s\S]*Unlinked[\s\S]*Size mismatch/);
+  // macOS WebKit includes buttons in sequential navigation with Option+Tab.
+  const macWebKit = process.platform === 'darwin' && page.context().browser().browserType().name() === 'webkit';
+  await page.keyboard.press(macWebKit ? 'Alt+Tab' : 'Tab');
+  assert.ok(await episodes.first().evaluate(node =>
+    node.matches(':focus-visible') && getComputedStyle(node).outlineStyle !== 'none'));
+  await page.keyboard.press('Enter');
+  const episode = page.getByRole('dialog', { name: 'Winter Atlas S01E02' });
+  await episode.waitFor();
+  assert.match(await episode.innerText(), /Failed attempt recorded/);
+  await page.keyboard.press('Escape');
+  await episode.waitFor({ state: 'hidden' });
+  assert.ok(await episodes.first().evaluate(node => node === document.activeElement));
+  for (const theme of ['Dark', 'Light']) {
+    await page.setViewportSize({ width: 1440, height: 940 });
+    await page.getByText(theme, { exact: true }).click();
+    for (const width of [1440, 768, 390, 320]) {
+      await page.setViewportSize({ width, height: 680 });
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= width);
+      assert.ok(await seasons.evaluate(node => node.scrollWidth <= node.clientWidth));
+      assert.ok(await episodes.evaluateAll(nodes => nodes.every(node =>
+        node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight)));
+    }
+  }
+  await episodes.last().click();
+  assert.match(await page.getByRole('dialog').innerText(), /Size mismatch/);
+  await click(page, 'Close');
+  await page.setViewportSize({ width: 1440, height: 940 });
   await evidence.selectOption('size_mismatch');
+  assert.equal(await episodes.count(), 1);
+  assert.match(await episodes.first().innerText(), /E03/);
+  await click(page, 'List');
   assert.deepEqual(await titles.allTextContents(), ['Winter Atlas S01E03']);
   await click(page, 'File details for Winter Atlas S01E03');
   const conflict = await page.getByRole('dialog').innerText();
