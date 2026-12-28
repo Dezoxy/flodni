@@ -6,185 +6,228 @@ requests. Each merges only after review and all required checks pass.
 
 ## Core, Dashboard and Bridge reliability plan
 
-These 30 items are planned. The numbers identify the work across components.
-Start with strict journal validation, read deadlines and the data needed
-to investigate buffering. Independent changes can proceed in parallel.
-Use synthetic media and disposable state to test failure and recovery.
-An implementation or simulation here does not imply a deployment.
+All 30 items below are implemented in source. The numbers follow the
+approved plan. [SIMULATED] describes tests with synthetic inputs and
+disposable state. Release and deployment are separate decisions.
 
 ### Core recovery and playback
 
-1. **Recover interrupted TV replacements.** [DESIGNED] Record both
-   release identities and the intended change before writing. Reconcile
-   stubs and database rows after interruption. Preserve both releases
-   when ownership is unclear. Test crashes at each publication step.
-2. **Explain read timeouts.** [DESIGNED] Count short and long torrent
-   read expiries separately from immediate retry rejections. Preserve
-   the existing total and verify accounting for cancellations and Usenet.
-3. **Record where playback failed.** [DESIGNED] Extend play outcomes with
-   first and last failure times, estimated phase and time to recovery.
-   Distinguish an early failure from one following a known seek.
-4. **Verify the file on immediate reopen.** [DESIGNED] Check identity,
-   size and bytes on a fresh open after replacement. If the mount retains
-   stale entries, refresh affected entries only. Test cached lookups,
-   existing readers and expiry without changing global timeouts.
-5. **Audit the SSD cache offline.** [DESIGNED] Check blocks at low
-   priority against existing integrity records. Distinguish damaged
-   data from missing proof. Keep the audit read-only.
-6. **Track failed cache repairs.** [DESIGNED] Expose cases where peer
-   delivery recovered but the disk write failed. Limit retries to
-   verified data and bound the work under continued storage failure.
-7. **Cancel obsolete episode warming.** [DESIGNED] Drop queued work after
-   a skip or stop when no other viewer needs it. Protect shared work and
-   unrelated warm requests.
-8. **Confirm a torrent upload is saved.** [DESIGNED] Let automation wait
-   for a database commit before treating an upload as saved. Check
-   failure, restart and existing callers that do not request this wait.
-9. **Schedule rechecks for linked Usenet releases.** [DESIGNED] Run the
-   [article check](deploy/usenet.md#availability-before-and-after-import)
-   on caller-confirmed links, least recently checked first. Give
-   playback priority and back off during outages. Never regrab.
-10. **Accept valid Usenet edge cases.** [DESIGNED] Test zero checksums
-    and one-byte final yEnc parts. Accept valid data while rejecting
-    corrupt payloads, invalid lengths and missing required checksums.
+1. **Recover interrupted TV replacements.** [IMPLEMENTED] A private
+   [journal](operations/backup-and-recovery.md#interrupted-tv-replacements)
+   and a SQLite marker identify a committed batch or prove which partial
+   writes to undo. Ambiguity preserves both releases and pauses library
+   changes and cleanup. Playback and browsing remain available.
+2. **Explain read timeouts.** [IMPLEMENTED] Separate counters distinguish
+   the two torrent
+   [read deadlines](playback/playback.md#foreground-read-deadlines)
+   from immediate retry refusals. The existing expiry total still covers
+   torrents and Usenet.
+3. **Record where playback failed.** [IMPLEMENTED] The
+   [incident history](dashboard/core.md#anonymous-playback-history)
+   can show relative first and last failure times, an estimated phase
+   and recovery. The private timing file must match the bounded history.
+4. **Verify the file on immediate reopen.** [IMPLEMENTED] TV adds request
+   [name invalidation](reference/fuse.md) after releasing library locks.
+   [SIMULATED] A Linux mount returned the old file on 12 of 12 immediate
+   reopens with a one-second entry timeout. After the change, all 12
+   returned the new inode, size and bytes. Global timeouts are unchanged.
+5. **Audit the SSD cache offline.** [IMPLEMENTED] The
+   [read-only audit](playback/warmup.md#offline-ssd-block-audit)
+   checks an offline snapshot against existing block records. It
+   separates mismatches, missing proof and incomplete scans.
+6. **Track failed cache repairs.** [IMPLEMENTED] Core
+   [counts failed writes](operations/metrics.md#checked-cache-repairs)
+   even when peer delivery succeeds. An eligible zero-byte failure can
+   get one bounded retry with the verified bytes.
+7. **Cancel obsolete episode warming.** [IMPLEMENTED] A skip or stop can
+   withdraw queued [next-episode work](playback/warmup.md) attributable
+   to one viewer. Shared, manual and already running work is protected.
+8. **Confirm a torrent upload is saved.** [IMPLEMENTED] The optional
+   [save confirmation](deploy/authentication.md#confirming-an-upload)
+   requires a successful response and a commit header. Other callers
+   retain the asynchronous default.
+9. **Schedule rechecks for linked Usenet releases.** [IMPLEMENTED] The
+   [opt-in scheduler](deploy/usenet.md#scheduled-rechecks-for-linked-releases)
+   needs a fresh caller list. It defers to playback and backs off during
+   outages. Limits of one per hour overall and one per six hours per
+   release survive restart. Core never regrabs.
+   [SIMULATED] A local server saw one scheduled check of five articles.
+   After restart, it saw no repeat in two 64-second intervals, first
+   without a caller list and then with a fresh one.
+10. **Accept valid Usenet edge cases.** [IMPLEMENTED] A
+    [pinned decoder patch](../internal/nntppool/reader.go)
+    distinguishes zero checksums and one-byte parts from missing data.
+    [SIMULATED] Local article fixtures cover corruption, invalid spans
+    and missing required checksums.
 
 ### Dashboard investigations and daily use
 
-11. **Investigate a buffering event in one view.** [DESIGNED] Extend the
-    session timeline with player buffering, pending reads and failure
-    times beside known seeks and available data. Mark gaps and ambiguous
-    matches. Preserve the difference between buffering and slow reads.
-12. **Show what Plex is converting.** [DESIGNED] Separate video, audio
-    and subtitle decisions. Show reported speed and throttling. Cover
-    copied video with converted audio, missing data and subtitle burn-in.
-13. **Compare two snapshots.** [DESIGNED] Pin a baseline and compare it
-    with a later sample. Flag restarts and counter resets so unrelated
-    samples cannot produce misleading differences.
-14. **Search the entire import backlog.** [DESIGNED] Search and page
-    through matching jobs beyond the initial 200-row sample. Show how
-    many remain and keep responses bounded and screened.
-15. **Keep your place on refresh.** [DESIGNED] Retain import filters,
-    sorting and scroll position. Preserve selected jobs only on a unique
-    match and highlight changes to outcomes.
-16. **Show time in each import stage.** [DESIGNED] Separate admission,
-    staging and client confirmation time. Keep unknown periods visible.
-17. **Measure imports by submission date.** [DESIGNED] Group submissions
-    by date and follow that same group through pending, successful and
-    failed outcomes, even when completion crosses a day boundary.
-18. **Show effective settings.** [DESIGNED] Compare saved and running
-    values. Identify environment overrides and changes waiting for a
-    restart without disclosing secrets.
-19. **Highlight library changes.** [DESIGNED] Compare recorded link
-    status and indexed cache coverage across scans. Flag incomplete
-    results so omissions cannot look like removals.
-20. **Add a screen-sharing mode.** [DESIGNED] Hide titles, people,
-    devices, artwork and settings before rendering. Provide a redacted
-    diagnostic summary to copy. Check accessible names and navigation.
+11. **Investigate a buffering event in one view.** [IMPLEMENTED] The
+    [session timeline](dashboard/playback.md#session-timeline) separates
+    player reports, slow and pending reads, seeks and failures. Missing
+    data and uncertain matches stay visible.
+12. **Show what Plex is converting.** [IMPLEMENTED] Playback separates
+    [stream decisions](dashboard/playback-api.md#plex-stream-decisions)
+    for video, audio and subtitles. It shows speed and throttling when
+    reported.
+13. **Compare two snapshots.** [IMPLEMENTED] Pin a
+    [baseline](dashboard/interface.md#compare-two-samples) in five
+    live views. Restarts, counter resets and stale samples can invalidate
+    a comparison. The baseline stays in memory.
+14. **Search the entire import backlog.** [IMPLEMENTED] An explicit
+    [full snapshot](dashboard/imports.md#reading-the-snapshot)
+    retrieves screened pages beyond the default 200 jobs. An expired
+    batch requires a new load.
+15. **Keep your place on refresh.** [IMPLEMENTED] In
+    [Imports](dashboard/imports.md#keep-your-place), a manual refresh
+    keeps the query, filters, order and position when possible. A unique
+    live match preserves selection. Changed outcomes show the previous
+    label. Sharing clears private details. [SIMULATED] A browser test
+    found one matching job on the last of 251 pages, followed the job
+    across two refreshes and kept the filter when no outcome changed.
+16. **Show time in each import stage.** [IMPLEMENTED] The
+    [stage intervals](bridge/dashboard.md#import-stage-times)
+    distinguish admission, preparation and observed client confirmation.
+    Confirmation includes polling delay. Restored jobs have no live clock.
+17. **Measure imports by submission date.** [IMPLEMENTED]
+    [Import trends](dashboard/trends.md) tracks each job on the UTC
+    day Bridge accepted it. The view spans 30 days. Duplicate replays
+    add no claim. Mixed, partial and unknown outcomes stay distinct.
+    The separate statistics writer can miss recent observations.
+18. **Show effective settings.** [IMPLEMENTED] Administrators can
+    [compare values](dashboard/administration.md)
+    in saved and running settings and identify environment overrides
+    and pending restarts. Secret values stay hidden.
+19. **Highlight library changes.** [IMPLEMENTED] The Movies and TV view
+    [compares complete scans](dashboard/movies-tv.md#comparing-scans)
+    for link and cache changes. An incomplete list cannot prove removal.
+20. **Add a screen-sharing mode.** [IMPLEMENTED]
+    [Shared views](dashboard/interface.md#screen-sharing) show aggregate
+    numbers and copy only screened summaries. The browser still receives
+    authenticated data. A confirmed exit restores private views.
 
 ### Bridge durability and import evidence
 
-21. **Validate the Usenet journal strictly.** [DESIGNED] Reject duplicate
-    IDs, repeated fields and oversized journals before recovery. Preserve
-    the original on failure and ensure new writes remain readable.
-22. **Protect accepted job records against power loss.** [DESIGNED]
-    Sync the journal and parent directory before confirming a durable
-    save. Preserve interrupted submission holds. Test disk exhaustion,
-    sync failures and abrupt shutdowns.
-23. **Reconcile interrupted submissions.** [DESIGNED] On restart,
-    compare pending jobs with Core and staging before recommending a
-    retry. Flag uncertain matches for review.
-24. **Explain invisible duplicate grabs.** [DESIGNED] Warn when an active
-    torrent belongs to the other category. Preserve client responses,
-    ownership and routing in both submission orders.
-25. **Show why Sonarr or Radarr is waiting.** [DESIGNED] Match live
-    queue evidence to the exact attempt and target. Show known import
-    blocks or pending scans. Leave absent or ambiguous jobs unresolved.
-26. **Find individual missing Usenet links.** [DESIGNED] Record expected
-    files for new jobs. Preview which links need restaging. Keep older
-    jobs with insufficient evidence unknown.
-27. **Detect repeated NZB work.** [DESIGNED] Count distinct uploads that
-    resolve to the same manifest in one category. Do not combine jobs
-    or change admission decisions.
-28. **Retry inconclusive history checks.** [DESIGNED] Bound retries of
-    timed-out final lookups. Preserve the original cutoff so later
-    grabs cannot receive credit.
-29. **Keep movie and TV imports moving.** [DESIGNED] Test fair scheduling
-    under bursts. Limit starvation in either direction and use idle
-    capacity when only one category has work.
-30. **Test the whole import chain before upgrades.** [DESIGNED] Run
-    real Sonarr and Radarr against Bridge and a real Core FUSE mount
-    with synthetic files. Verify imported bytes after a restart. Keep
-    accounts, external providers and production state out of the test.
+21. **Validate the Usenet journal strictly.** [IMPLEMENTED] Before
+    [recovery](bridge/operations.md#usenet-journal-recovery), Bridge
+    checks size, duplicate IDs and staging paths. New jobs avoid occupied
+    staging directories.
+22. **Protect accepted job records against power loss.** [IMPLEMENTED]
+    Bridge [syncs](bridge/operations.md#job-journal-durability) each
+    journal file and its containing directory. If a visible rename
+    cannot be confirmed durable, writes to that journal stop until
+    restart.
+23. **Reconcile interrupted submissions.** [IMPLEMENTED] The
+    [interruption report](bridge/operations.md#interrupted-submissions)
+    compares private manifest evidence, Core's local catalog and staging
+    links. Interrupted Usenet jobs stay on hold and retain existing
+    links regardless of the match. Bridge never resumes those imports
+    automatically. [SIMULATED] Across six abrupt exits, two restarts
+    per case preserved all existing links. Core replies were synthetic.
+    Process exits do not model a power cut.
+24. **Explain invisible duplicate grabs.** [IMPLEMENTED] Bridge warns
+    once per accepted request when a torrent belongs to the
+    [other category](bridge/compatibility.md#qbittorrent-category-limits).
+    Ownership, visibility and client responses stay unchanged.
+25. **Show why Sonarr or Radarr is waiting.** [IMPLEMENTED] Optional
+    [live queue checks](bridge/history.md#live-queue-reasons) require
+    client history. Only a recent match can supply a reason. Bridge
+    keeps raw queue replies out of storage.
+26. **Find individual missing Usenet links.** [IMPLEMENTED] The
+    [offline preview](bridge/staging.md#usenet-link-preview) reports
+    counts by default. Only a single selected job can reveal verified
+    missing filenames. It makes no changes.
+27. **Detect repeated NZB work.** [IMPLEMENTED] The offline
+    [repeat report](bridge/history.md#repeated-nzb-work) groups uploads
+    by matched manifest evidence. It leaves individual jobs separate.
+28. **Retry inconclusive history checks.** [IMPLEMENTED] A timed-out
+    final [client check](bridge/history.md#client-history-checks)
+    can retry once within the same budget using the original cutoff.
+    Later grabs cannot receive credit.
+29. **Keep movie and TV imports moving.** [IMPLEMENTED] Optional
+    [alternation](bridge/admission.md#torrent-filing-order) shares
+    eligible torrent dispatches under contention. The default order,
+    admission and worker limits are unchanged.
+30. **Test the whole import chain before upgrades.** [IMPLEMENTED] The
+    [opt-in check](../bridge/integration/README.md#full-import-chain)
+    runs the pinned clients with Bridge and a real Core FUSE mount.
+    [SIMULATED] Sonarr and Radarr each imported a generated video from
+    a private torrent and a local news fixture. All four cases verified
+    the complete file through its library link before and after a
+    same-build Core and Bridge restart.
 
 ## Live investigations, TV seasons and client retry tests
 
-Each step is a separate change. Use synthetic inputs for tests and keep
-deployment identifiers and measurements out of public reports.
+[IMPLEMENTED] describes source. [SIMULATED] covers isolated tests with
+synthetic inputs. Deployment and production measurements are separate.
 
-1. **Pause live Dashboard views.** [DESIGNED] Add **Pause updates**,
-   **Update once** and **Resume** to Overview, Live network, Playback,
-   Cache and Usenet. Freeze sampled values and motion while paused. Show
-   the sample time and paused state. A single update leaves the view
-   paused. Support mobile and keyboard use without extra polling or
-   background storage.
-2. **Inspect one day in Reliability.** [DESIGNED] Let readers optionally
-   narrow the incident list to the selected UTC date while keeping the
-   existing release filter. Show the 30-day context and complete daily
-   counts separately from the list of up to 32 retained examples.
-3. **Group TV episodes by season.** [DESIGNED] Use only loaded, screened
-   rows with unambiguous episode details. Show library links and warm
-   evidence. Flag duplicates, unknowns and partial lists. Make no extra
-   requests and infer neither missing episodes nor playback readiness.
-4. **Replay Core's starvation watchdog.** [DESIGNED] Vary the sampling
-   cadence and compare the current limit of 16 samples spanning at least
-   nine seconds with a bounded time-based observation window. Test seeks,
-   parked pumps, healthy playback, cooldown and blocked reads. Keep the
-   comparison in tests and leave runtime policy unchanged.
-5. **Compare pump positions during demand reads.** [DESIGNED] Replay
-   controlled waits in Core tests and compare the pump position at the
-   start and end of each wait. Distinguish movement from replacement or
-   disappearance. Leave the read fast path and runtime policy unchanged.
-6. **Measure client retries against Bridge.** [DESIGNED] Run real Sonarr
-   and Radarr in disposable stacks. Simulate busy HTTP 503 replies with
-   and without `Retry-After`. Separately drop the acknowledgement after
-   Bridge accepts a synthetic NZB. Count requests and accepted claims,
-   measure request spacing and record whether clients retry automatically.
-   Check deduplication with separate deliberate replays. Leave admission
-   limits unchanged.
+1. **Pause live Dashboard views.** [IMPLEMENTED] In Overview, Live
+   network, Playback, Cache and Usenet,
+   [Pause updates](dashboard/interface.md#pause-updates) cancels active
+   checks and freezes the current sample and motion. **Update once**
+   checks each source and stays paused. **Resume** restarts polling.
+   Switching views or reloading clears the pause.
+2. **Inspect one day in Reliability.** [IMPLEMENTED] On the
+   [heatmap](dashboard/reliability.md#read-the-daily-heatmap),
+   **Investigate this day** filters the incident list by UTC date while
+   keeping the release filter. The 30-day counts include all retained
+   releases. The list holds at most 32 examples before filtering.
+3. **Group TV episodes by season.** [IMPLEMENTED] The
+   [season view](dashboard/movies-tv.md#browsing-by-season) groups
+   screened entries from the loaded list, keeps links and warm evidence
+   visible and flags duplicates and incomplete results. A gap does not
+   prove that an episode is missing. The view makes no extra requests.
+4. **Replay Core's starvation watchdog.** [SIMULATED] In the
+   [timing replay](playback/read-ahead.md#starvation-watchdog-timing),
+   the latest 16 visits at 500 ms intervals span only 7.5 seconds.
+   Revival needs at least nine. A 15-second window kept enough samples
+   at the fast and sparse intervals tested. A blocked read still delays
+   evaluation. Runtime policy is unchanged.
+5. **Compare pump positions during demand reads.** [SIMULATED] The
+   [demand replay](operations/metrics.md#stall-origin) checks positions
+   across a two-second wait. A pump can advance and still finish behind
+   demand. A pump just past the read or a replacement already ahead
+   can give the same `swarm` label. The read path is unchanged.
+6. **Measure client retries against Bridge.** [IMPLEMENTED] The
+   [replay](../bridge/integration/README.md#optional-sab-retry-experiment)
+   counts requests from pinned Sonarr and Radarr, then checks deliberate
+   replays separately. Bridge admission limits and responses are unchanged.
+   [SIMULATED] Neither client retried a busy upload, a busy upload with
+   a retry hint or a lost acknowledgement during the measured interval.
+   The check included ten seconds after the initial call and tracked
+   uploads through client shutdown. After two explicit replays, each
+   case had one saved claim. Client history was sampled before shutdown.
 
 ## Bounded health checks and filing compatibility
 
-These are separate follow-ups to isolated failure reproductions.
-
-1. **Bound stuck Core health checks.** [DESIGNED] Share one in-flight
-   check per component. Give each caller its own deadline and preserve
-   the existing HTTP response. Keep the slot occupied until the check
-   returns. Test concurrent callers, repeated timeouts, independent
-   components and recovery after the blocked check completes.
-2. **Skip contradictory numeric episode guesses.** [DESIGNED] When a
-   numeric filename implies a different season from its season folder,
-   skip that guess, including for season zero. Keep explicit episode
-   labels and consistent guesses working. Never migrate old files.
-   When the same pack is submitted again, preserve an existing stub
-   and registry row that still identify the old conflicting choice.
-   Report it as already present if nothing else changed. Test mixed
-   packs, packs with only conflicting guesses and new files alongside
-   an old stub. A fresh pack cannot use this exception.
-3. **Record Bridge category compatibility.** [DESIGNED] Test the same
-   torrent submitted in two categories in either order. Check the
-   client-visible response, category filters and category-change
-   requests. Document the limitation. Keep ownership, routing and HTTP
-   responses unchanged.
-4. **Check the full release ID before replacing TV episodes.** [DESIGNED]
-   Different releases can produce the same episode filename. Compare
-   full torrent IDs and apply the existing
-   [replacement policy](reference/file-lifecycle.md#replace-policy) to
-   single episodes and packs, even when the path stays the same. Keep
-   dry runs consistent. Check readability before writing a permitted
-   replacement. Test refusals, failed reads, rollback and successful
-   replacements at the same path. Preserve same-release retries,
-   including verified older pack choices. Keep existing names and
-   require no migration.
+1. **Bound stuck Core health checks.** [IMPLEMENTED] Concurrent
+   [health requests](operations/health.md#health-and-liveness) share
+   one running check per component. Each caller has its own deadline.
+   A stuck check keeps its slot until it returns. [SIMULATED] Tests
+   cover concurrent reports, repeated timeouts, independent components
+   and recovery. The HTTP response format is unchanged.
+2. **Skip contradictory numeric episode guesses.** [IMPLEMENTED] Core
+   skips a [numeric guess](reference/file-lifecycle.md#replace-policy)
+   that conflicts with its season folder, including season zero.
+   Explicit episode labels still apply. Resubmitting the
+   same pack preserves the existing conflicting choice if the stub and
+   registry still identify it. An unchanged retry reports
+   `already_present`. Existing files require no migration.
+3. **Record Bridge category compatibility.** [SIMULATED] The
+   [category tests](bridge/compatibility.md#qbittorrent-category-limits)
+   cover both orders, mixed batches and journal reload. Submitting
+   one active torrent in two categories can return success twice while
+   only the first category lists the job. A category change can succeed
+   without moving it. Responses, routing and ownership are unchanged.
+4. **Check the full release ID before replacing TV episodes.**
+   [IMPLEMENTED] The
+   [replace policy](reference/file-lifecycle.md#replace-policy)
+   uses full torrent hashes for single episodes and packs, even when
+   the filename is identical. A permitted replacement must pass the
+   [readability check](library/replacement.md#replacing-a-release).
+   A preview reports policy only. [SIMULATED] Tests cover refusals,
+   unreadable releases, rollback, metadata refresh and siblings behind
+   a linked media directory. Existing filenames stay valid.
 
 ## Playback diagnostics, import reliability and Dashboard design
 
@@ -197,21 +240,22 @@ outside this plan. Release and deployment remain pending.
    [reader sample](operations/logging.md#live-reader-quality) can report the
    age of the oldest pending read. It defaults off. The playback guard
    is unchanged.
-   [SIMULATED] A separate comparison sampler outside Flodni remains
-   unmerged and disabled. It matches one player to one reader and exports
-   only aggregates. It uses player data and stalls after seeks to identify
-   seek intervals and excludes them from attribution. It compares Plex
-   buffering with stalls and with pending or failed reads during startup
-   and steady playback. Isolated checks with synthetic player states,
-   Core and FUSE covered startup, playback, seeks, ambiguity and gaps.
+   [SIMULATED] A separate comparison sampler outside Flodni matches
+   one player to one reader and exports only aggregates. It uses player
+   data and stalls after seeks to exclude seek intervals from attribution.
+   It compares Plex buffering with stalls and with pending or failed
+   reads during startup and steady playback. Isolated checks with
+   synthetic player states, Core and FUSE covered startup, playback,
+   seeks, ambiguity and gaps.
    Coincidence cannot establish cause.
 2. **Follow a session from Overview to Playback.** [IMPLEMENTED]
    [Overview](dashboard/overview.md) pairs featured sessions with service
    status and traffic. A unique match opens the
    [timeline](dashboard/playback.md#session-timeline) with first byte,
-   recent slow reads and estimated coverage when available. It marks
-   stalls after seeks and gives a failed read total. Individual failure
-   times and other seeks are unknown. [SIMULATED] The
+   recent slow reads and estimated coverage when available. A matched
+   timeline can also show a read offset jump, the latest failure and
+   the oldest pending request. A jump alone cannot establish that the
+   viewer sought. [SIMULATED] The
    [browser tests](dashboard/browser-tests.md) cover both themes, phones,
    desktops, keyboard use and missing samples.
 3. **Explain mounted readiness.** [IMPLEMENTED] Bridge separates first and
@@ -249,9 +293,9 @@ outside this plan. Release and deployment remain pending.
    staging and confirmed imports by period. Movies and TV offers title
    search, file details, warm policy and coverage evidence. Settings
    compares each normalized submission with loaded values and explains
-   restart impact. It cannot resolve runtime overrides. Service health
-   shows aggregate timing, last success and a bounded history of failure
-   classes per route without identifiers.
+   restart impact. Administrators can check environment overrides and
+   pending restarts. Service health shows aggregate timing, last success
+   and a bounded history of failure classes per route without identifiers.
 
    [IMPLEMENTED] Dashboard strictly validates Bridge jobs and screens
    titles before encoding typed results for Imports. The JSON keeps
@@ -530,6 +574,14 @@ are in engineering days. See the
    repeats four-viewer batches on one stack and measures idle growth after
    each batch. These are test harnesses. A smoke run cannot establish
    sustained capacity.
+
+   [SIMULATED] A separate six-hour run on an earlier build completed
+   160 cycles with four readers on separate files. The 640 bursts
+   verified 7.5 GiB. No measured wait crossed 500 ms. The longest was
+   359.93 ms. Core's median idle resident memory increased from 682.85
+   to 702.47 MiB between the first and last 40 cycles. Tracked buffers
+   grew from 112 to 128 MiB over the same windows. These measures can
+   overlap. This run cannot establish a leak or sustained capacity.
 
    [IMPLEMENTED] The
    [background polling check](../tests/e2e/capacity.md#background-polling)
