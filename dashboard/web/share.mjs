@@ -172,27 +172,25 @@ function display(panel, result, signal) {
     metrics, copy, status, fallback);
 }
 
-async function render(container, { signal, sharedView }) {
+async function render(container, { signal, sharedView, sharedLibrary }) {
   const panel = node('section');
   panel.className = 'share-summary';
   const note = node('p', 'Only totals are shown. Screen sharing mode does not broadcast your screen.');
   note.className = 'muted';
   container.append(panel, note);
-  const library = sharedView === 'movies-tv';
-  let type = sharedView;
-  const toggle = node('button', 'Show TV totals');
-  if (library) {
+  const toggle = node('button');
+  if (sharedLibrary) {
     container.prepend(toggle);
     toggle.onclick = () => {
-      type = type === 'tv' ? 'movies-tv' : 'tv';
-      toggle.textContent = type === 'tv' ? 'Show movie totals' : 'Show TV totals';
+      sharedLibrary.tv = !sharedLibrary.tv;
       load();
     };
   }
   async function load() {
+    toggle.textContent = sharedLibrary?.tv ? 'Show movie totals' : 'Show TV totals';
     toggle.disabled = true;
     panel.replaceChildren(node('p', 'Reading totals…'));
-    const result = await readShare(type, signal);
+    const result = await readShare(sharedLibrary?.tv ? 'tv' : sharedView, signal);
     if (signal.aborted) return;
     display(panel, result, signal);
     toggle.disabled = false;

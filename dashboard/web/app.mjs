@@ -1024,7 +1024,7 @@ function start() {
   const finder = document.querySelector('search');
   const enter = byId('share');
   const exit = byId('exit-share');
-  let sharing = false, discovery;
+  let sharing = false, discovery, sharedLibrary;
   const focusSearch = search(byId('find'), byId('results'), byId('search-toggle'));
   window.addEventListener('keydown', event => {
     if (sharing || !searchShortcut(event)) return;
@@ -1108,6 +1108,8 @@ function start() {
     const fragment = (sharing ? '#share/' : '#') + view.id;
     if (sharing && location.hash !== fragment) history.replaceState(null, '', fragment);
     if (view.id !== 'playback') selection = undefined;
+    if (!sharing || view.id !== 'movies-tv') sharedLibrary = undefined;
+    else sharedLibrary ??= { tv: false };
     active?.abort();
     // Cached views can replace a long page without ever shrinking the document.
     if (currentView && currentView !== view) window.scrollTo(0, 0);
@@ -1186,7 +1188,7 @@ function start() {
       const target = selection;
       selection = undefined;
       const message = await (sharing ? shared : view).render(container, {
-        sharedView: view.id, signal, updates: controls, denySettings, inspectSession, target,
+        sharedView: view.id, sharedLibrary, signal, updates: controls, denySettings, inspectSession, target,
         rememberSession(next) { if (!signal.aborted) selection = next; },
       });
       if (!signal.aborted && !controlled) announcement.textContent = message || view.title + ' refreshed.';

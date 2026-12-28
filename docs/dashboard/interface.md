@@ -113,7 +113,8 @@ Previously sent requests can still complete on the server.
   browser clock. Source measurements can be older. Usenet shows Core
   window cache counts. Imports uses the Bridge summary without fetching
   backlog pages. Movies and TV starts with movies. Choose **Show TV
-  totals** for a separate scan.
+  totals** for a separate scan. Refresh and retry keep the selected type
+  until you leave the view or exit screen sharing.
 - **Copy summary** writes just the fixed heading, metric labels and
   integer totals to the clipboard. If the browser denies access, select
   and copy the displayed text. Review the counts before sending them.

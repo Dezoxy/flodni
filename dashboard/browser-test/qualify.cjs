@@ -2579,6 +2579,24 @@ async function sharing(page, lab) {
       await page.locator('.share-summary h2').filter({ hasText: 'TV scan' }).waitFor();
       await safe(id);
       lab.expect(['tv']);
+      const refreshTV = async () => {
+        await page.locator('#refresh').click();
+        await safe(id);
+        lab.expect(['tv']);
+        assert.match(await page.locator('.share-summary h2').innerText(), /TV scan/);
+        assert.ok(await page.getByRole('button', { name: 'Show movie totals' }).isVisible());
+      };
+      await refreshTV();
+      await page.route(lab.origin + '/api/tv', route => route.fulfill({
+        json: { items: [{ title: 'Personal device' }], truncated: false },
+      }), { times: 1 });
+      await page.locator('#refresh').click();
+      await safe(id);
+      lab.expect([]);
+      assert.match(await page.locator('.share-summary').innerText(), /Totals unavailable/);
+      assert.equal(await copy.count(), 0);
+      assert.ok(await page.getByRole('button', { name: 'Show movie totals' }).isVisible());
+      await refreshTV();
     }
   }
   await page.evaluate(() => { window.allowExit = true; });
@@ -2651,6 +2669,11 @@ async function sharing(page, lab) {
   await page.locator('#views a[href="#share/movies-tv"]').click();
   await safe('movies-tv');
   lab.expect(['movies']);
+  assert.match(await page.locator('.share-summary h2').innerText(), /Movie scan/);
+  await page.getByRole('button', { name: 'Show TV totals' }).click();
+  await page.locator('.share-summary h2').filter({ hasText: 'TV scan' }).waitFor();
+  await safe('movies-tv');
+  lab.expect(['tv']);
   const leaveForLibrary = async () => {
     await page.evaluate(() => { window.allowExit = true; });
     page.once('dialog', dialog => dialog.accept());
