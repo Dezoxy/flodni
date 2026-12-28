@@ -632,6 +632,33 @@ func TestLegacyPackFallbackRejectsHashPrefixCollision(t *testing.T) {
 	}
 }
 
+func TestLegacyPackWarmRetryRepairsFallbackOnce(t *testing.T) {
+	old := FileStat{ID: 1, Path: "Season 0/101.mkv", Length: 100 << 20}
+	good := FileStat{ID: 2, Path: "Show.S01E01.mkv", Length: 20 << 20}
+	e := newCharEnv(t, old, good)
+	e.m.cfg.WarmPolicies = &WarmPolicies{cold: make(map[string]*coldRelease)}
+	f := legacyPackFile(t, e, 1, good, charPackHash)
+	valid := readFile(t, f.Path)
+	key := EpisodeKey("Show", 1, 1)
+	row := e.reg.rows[key]
+	broken := fmt.Sprintf("broken?link=%s&index=%d", charPackHash, good.ID)
+	if err := WriteStub(f.Path, broken, f.Size, charPackHash, ""); err != nil {
+		t.Fatal(err)
+	}
+	var announced []AddedFile
+	e.m.cfg.OnAdded = func(_ string, files []AddedFile) { announced = append(announced, files...) }
+	req := AddRequest{Type: "tv", Title: "Show", Season: 1, Hash: charPackHash, WarmPolicy: WarmNormal}
+	for _, alreadyPresent := range []bool{false, true} {
+		resp, err := e.add(req)
+		if err != nil || resp.AlreadyPresent != alreadyPresent || !reflect.DeepEqual(resp.Files, []AddedFile{f}) {
+			t.Fatalf("want already_present=%t, response = %+v, error = %v", alreadyPresent, resp, err)
+		}
+		if readFile(t, f.Path) != valid || e.reg.rows[key] != row || !reflect.DeepEqual(announced, []AddedFile{f}) {
+			t.Fatalf("expected one repair and an unchanged row, announcements = %+v", announced)
+		}
+	}
+}
+
 func TestLegacyPackFallbackOutputCleanup(t *testing.T) {
 	for _, mode := range []string{"normalized prior path", "stale sibling", "stale sibling on warm retry"} {
 		t.Run(mode, func(t *testing.T) {

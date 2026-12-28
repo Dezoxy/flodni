@@ -1254,7 +1254,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			matched = original.conflict && matchesLegacyEpisode(data, fi, prev, key, path, hash, original.file)
 			st, rerr := parseStub(p.stubBytes)
 			keepStub = retry && rerr == nil && st.Hash == hash && st.FileIndex == f.FileIndex && st.Size == f.Size && st.IMDB == ""
-			if keepStub && preserving {
+			if keepStub && (preserving || fallback) {
 				keepStub = matched || matchesEpisodeStream(data, fi, path, hash, w.file)
 			}
 			if keepStub && hasConflict {
