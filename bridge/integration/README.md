@@ -154,8 +154,19 @@ After the window, the helper makes two direct SAB uploads marked
 `explicit` over loopback. These reuse the original NZB bytes. If the busy
 response was never retried, the first replay creates the job. The second
 must always deduplicate. A lost reply can leave a committed job even when
-the application records no grab. The runner checks any grab against the
-target and job identity and requires a grab for a successful release call.
+the application records no grab.
+
+The runner queries up to 100 client history rows once, after both replays
+and before stopping the client. `client_grabs_at_query` counts grabs in
+that response. Every observed grab must match the release, target and job.
+Multiple grabs fail the test. A successful release API call requires one
+matching grab.
+
+`client_attempts` counts client dispatches through shutdown, excluding the
+two replays. A retry can succeed after the history query, so zero observed
+grabs cannot establish a final zero. Even a matching grab identifies only
+the shared job. The report sets `retry_grab_match` to `inconclusive` for
+any retry, including late attempts, or `no_retry` for a single dispatch.
 
 The report identifies the first accepted upload in `claim_origin`.
 `initial_client` covers the lost reply. After a refusal, `automatic_retry`

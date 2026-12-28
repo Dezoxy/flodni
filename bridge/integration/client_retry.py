@@ -110,6 +110,7 @@ def evidence(case, release, events, start, success, history, stats, jobs):
         "client identity",
     )
     check(not success or len(grabs) == 1, "missing client grab")
+    client_attempts = len(events) - len(manual)
     phases = Counter(row["kind"] for row in attempts)
     # Dispatch is serialized. Only the initial busy refusal skips admission.
     origin = {
@@ -123,12 +124,15 @@ def evidence(case, release, events, start, success, history, stats, jobs):
         "client": app,
         "fault": case,
         "window_seconds": retry_fixture.WINDOW,
-        "client_attempts": len(events) - len(manual),
+        "client_attempts": client_attempts,
         "automatic_retries": phases["before_window"] + phases["in_window"],
         "late_attempts": phases["late"],
         "explicit_replays": len(manual),
         "attempts": attempts,
-        "client_grabs": len(grabs),
+        # History precedes shutdown. A grab identifies the shared job but
+        # cannot establish which client attempt produced it.
+        "client_grabs_at_query": len(grabs),
+        "retry_grab_match": "inconclusive" if client_attempts > 1 else "no_retry",
         "claims": 1,
         "claim_origin": origin,
         "duplicates": posts - 1,

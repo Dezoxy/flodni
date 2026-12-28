@@ -202,6 +202,8 @@ class ClientRetryTest(LocalBridgeTest):
 
         result = check()
         self.assertEqual(result["claim_origin"], "initial_client")
+        self.assertEqual(result["client_grabs_at_query"], 1)
+        self.assertEqual(result["retry_grab_match"], "inconclusive")
         for sec, origin in (
             (2, "automatic_retry"),
             (3, "automatic_retry"),
@@ -217,6 +219,8 @@ class ClientRetryTest(LocalBridgeTest):
                 "busy", self.release, trace, 3 * 10**9, False, [], stats, jobs
             )
             self.assertEqual(summary["claim_origin"], origin)
+            self.assertEqual(summary["client_grabs_at_query"], 0)
+            self.assertEqual(summary["retry_grab_match"], "inconclusive")
 
         self.assertEqual(
             [e["kind"] for e in result["attempts"]],
@@ -245,6 +249,8 @@ class ClientRetryTest(LocalBridgeTest):
             {"history": [rows[0] | {"episodeId": 2}]},
             {"trace": [*events[:-1], events[-1] | {"digest": "b" * 64}]},
             {"history": [rows[0] | {"downloadId": "c" * 32}]},
+            {"success": False, "history": [rows[0] | {"downloadId": "c" * 32}]},
+            {"success": False, "history": rows * 2},
             {"stats": counts | {"jobs": 2}},
             {"stats": counts | {"deduplicated_posts": 4}},
             {"journal": {}},
@@ -252,7 +258,7 @@ class ClientRetryTest(LocalBridgeTest):
         ):
             with self.subTest(options=options), self.assertRaises(RuntimeError):
                 check(**options)
-        self.assertEqual(check(success=False, history=[])["client_grabs"], 0)
+        self.assertEqual(check(success=False, history=[])["client_grabs_at_query"], 0)
 
     def test_unrelated_grab_failure_does_not_count_as_response(self):
         with (
@@ -469,6 +475,20 @@ class ClientRetryTest(LocalBridgeTest):
             self.assertNotIn("private", str(output.call_args))
 
     def test_no_automatic_retry_keeps_busy_and_duplicate_counts_distinct(self):
+        report = self.hint_report(retry_on_stop=False)
+        self.assertEqual(report["client_attempts"], 1)
+        self.assertEqual(report["duplicates"], 1)
+        self.assertEqual(report["retry_grab_match"], "no_retry")
+
+    def test_accepted_retry_during_stop_cannot_prove_final_grab_count(self):
+        report = self.hint_report(retry_on_stop=True)
+        self.assertEqual(report["client_attempts"], 2)
+        self.assertEqual(report["late_attempts"], 1)
+        self.assertEqual(report["attempts"][-1]["kind"], "late")
+        self.assertEqual(report["duplicates"], 2)
+        self.assertEqual(report["retry_grab_match"], "inconclusive")
+
+    def hint_report(self, *, retry_on_stop):
         stack = replay.Retry(self.root, None, "hint")
         app = replay.run.Arr("test", "sonarr", self.root)
         digest = self.digest
@@ -496,13 +516,19 @@ class ClientRetryTest(LocalBridgeTest):
             "one": {self.category: {"busy_uploads": 1, "jobs": 1, "posts": 1}},
             "two": {self.category: {"posts": 1, "deduplicated_posts": 1, "staged": 1}},
         }
-        outputs = [
-            "2000000000",
-            "",
-            json.dumps({"status": "ok", "days": days}),
-            "\n".join(map(json.dumps, events)),
-            json.dumps(journal),
-        ]
+
+        def outputs():
+            yield Mock(stdout="2000000000")
+            history.assert_called_once_with("history?pageSize=100")
+            if retry_on_stop:
+                # The client retries the original NZB after the history query.
+                events.append(events[-1] | {"manual": 0, "ns": 15 * 10**9})
+                days["two"][self.category].update(posts=2, deduplicated_posts=2)
+            yield Mock(stdout="")
+            yield Mock(stdout=json.dumps({"status": "ok", "days": days}))
+            yield Mock(stdout="\n".join(map(json.dumps, events)))
+            yield Mock(stdout=json.dumps(journal))
+
         with (
             patch.object(stack, "setup", return_value={"sonarr": app}),
             patch.object(stack, "stage_release", return_value=self.release),
@@ -511,16 +537,16 @@ class ClientRetryTest(LocalBridgeTest):
                 "grab",
                 side_effect=RuntimeError("sonarr POST /api/v3/release: HTTP 500"),
             ),
-            patch.object(app, "api", return_value={"records": []}),
-            patch.object(
-                replay.run, "docker", side_effect=[Mock(stdout=s) for s in outputs]
-            ) as cmd,
+            patch.object(app, "api", return_value={"records": []}) as history,
+            patch.object(replay.run, "docker", side_effect=outputs()) as cmd,
         ):
             (report,) = stack.exercise()
         self.assertEqual(cmd.call_args_list[0].kwargs["body"].encode(), self.data)
         self.assertEqual(report["automatic_retries"], 0)
         self.assertEqual(report["claims"], 1)
         self.assertEqual(report["claim_origin"], "explicit_replay")
-        self.assertEqual(report["duplicates"], 1)
-        self.assertEqual(report["client_grabs"], 0)
+        self.assertEqual(cmd.call_args_list[1].args, ("stop", app.container))
+        self.assertEqual(report["client_grabs_at_query"], 0)
+        self.assertNotIn("client_grabs", report)
         self.assertEqual(report["explicit_replays"], 2)
+        return report
