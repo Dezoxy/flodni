@@ -18,6 +18,20 @@ renamed and its registry row is never re-keyed, and stubs are found by the
   `Season.00` (the folder Plex reads as Specials), never as the requested
   season's episode 1. A single-episode add does not take a special's file for
   the requested episode either.
+- **Season packs.** When a number like `101` or `show101` suggests season 1,
+  episode 1, a conflicting season folder such as `Season.00` or `Season 2`
+  rules out that guess, even with a disc folder in between. Explicit labels
+  such as `S00E01` and `1x01` still take precedence. A new pack with no
+  identifiable episode returns HTTP 422. Single episodes and absolute
+  numbering keep their own rules.
+- **Submitting an older pack again.** Flodni keeps a conflicting choice
+  only when the existing stub and registry entry still identify the file
+  that won under the old rule. The largest file for that episode won, with
+  the first file winning a tie. The episode may still point to the wrong
+  video until you explicitly repair it. If nothing else changes, the add
+  returns HTTP 200 with `already_present` set to `true`. If another episode
+  needs filing, the response includes both files and only the newly
+  written episode triggers the add hook.
 - **Samples.** A video file is skipped when "sample" is a word in its name or
   in the folder directly above it (not the release's root folder) and it is
   under 50 MiB, even when no larger file names the same episode. Each skip is
