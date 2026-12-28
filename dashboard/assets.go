@@ -15,6 +15,8 @@ var (
 	shellCSS []byte
 	//go:embed web/app.mjs
 	shellJS []byte
+	//go:embed web/share.mjs
+	shareJS []byte
 	//go:embed web/overview.css
 	overviewCSS []byte
 	//go:embed web/overview.mjs
@@ -74,6 +76,7 @@ func registerAssets(mux *http.ServeMux) {
 	asset("/style.css", "text/css", shellCSS)
 	asset("/app.mjs", "text/javascript", shellJS)
 	asset("/overview.css", "text/css", overviewCSS)
+	asset("/share.mjs", "text/javascript", shareJS)
 	asset("/overview.mjs", "text/javascript", overviewJS)
 	asset("/live-network.css", "text/css", networkCSS)
 	asset("/live-network.mjs", "text/javascript", networkJS)

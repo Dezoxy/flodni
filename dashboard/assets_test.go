@@ -15,6 +15,7 @@ func TestDashboardAssets(t *testing.T) {
 	for path, mime := range map[string]string{
 		"/":        "text/html",
 		"/app.mjs": "text/javascript", "/style.css": "text/css",
+		"/share.mjs":    "text/javascript",
 		"/overview.mjs": "text/javascript", "/overview.css": "text/css",
 		"/live-network.mjs": "text/javascript", "/live-network.css": "text/css",
 		"/playback.mjs": "text/javascript", "/playback.css": "text/css",

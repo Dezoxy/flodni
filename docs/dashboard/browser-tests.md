@@ -21,6 +21,15 @@ search from the drawer, types a query without refocusing the input and
 closes the results with Escape. Switching between Playback and Overview
 with the shortcuts returns to the top of each page.
 
+Screen sharing runs with viewer and administrator fixtures. The browser
+starts on a shared Settings link, checks that no administrator discovery
+runs, and checks the rendered text, attributes, form values, accessible
+names, URL and history state. It exercises every summary, explicit copy
+and clipboard denial, the 320-pixel layout, both themes, keyboard focus,
+storage denial, back, forward, reload and simulated page restoration.
+It also checks artwork release during pause, ambiguous readers, the full
+import backlog, unsaved Settings, delayed replies and failed requests.
+
 For views that poll Core, the browser clock pauses before navigation.
 After checking interactions, the suite advances the clock two seconds
 and expects one new Core request and no Bridge request. It also checks

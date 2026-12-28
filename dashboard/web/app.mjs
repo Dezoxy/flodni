@@ -17,7 +17,7 @@ function moduleView(id, title, group, refresh = 'Manual refresh') {
     });
   }
   async function render(container, context) {
-    stylesheet ??= loadStyles();
+    if (id !== 'share') stylesheet ??= loadStyles();
     const [{ view }] = await Promise.all([import('./' + id + '.mjs'), stylesheet]);
     if (!context.signal.aborted) return view.render(container, context);
   }
@@ -332,12 +332,12 @@ const icons = {
   settings: 'M3 6h4m4 0h10M3 18h10m4 0h4M7 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0M13 18a2 2 0 1 0 4 0 2 2 0 1 0-4 0',
 };
 
-export async function adminAccess(enabled, request = fetch) {
+export async function adminAccess(enabled, request = fetch, signal) {
   if (!enabled) return false;
   try {
     const response = await request('/api/admin/access', {
       mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
-      signal: AbortSignal.timeout(8000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000),
     });
     return response.status === 204;
   } catch {
@@ -358,7 +358,7 @@ export function themePreference(value) {
   return ['light', 'dark', 'auto'].includes(value) ? value : 'dark';
 }
 
-const coreVersion = /^(dev|v?\d{4}\.([1-9]|1[0-2])\.\d{1,10})$/;
+export const coreVersion = /^(dev|v?\d{4}\.([1-9]|1[0-2])\.\d{1,10})$/;
 const services = [
   { name: 'Dashboard', path: '/api/version', version: /^\d{4}\.([1-9]|1[0-2])\.\d{1,8}$/ },
   { name: 'Core', path: '/api/core', version: coreVersion },
@@ -992,12 +992,42 @@ function showComparison({ baseline, current, changes, reason }) {
   }));
 }
 
+const shareKey = 'flodni-dashboard-sharing';
+const shared = moduleView('share', 'Screen sharing', 'System');
+
+// The fragment survives reloads without storage. The tab flag covers older
+// history entries too. Err on the side of privacy during a blocked restore.
+function sharingRequested(restored) {
+  if (/^#share/i.test(location.hash)) return true;
+  const historyEntry = restored || performance.getEntriesByType('navigation')[0]?.type === 'back_forward';
+  try {
+    const flag = sessionStorage.getItem(shareKey);
+    return flag === '1' || (historyEntry && flag !== '0');
+  } catch {
+    return historyEntry;
+  }
+}
+
+function rememberSharing(value) {
+  try {
+    // Drop a previous private marker first. If quota prevents the write,
+    // a missing flag must still protect older documents on restoration.
+    if (value) sessionStorage.removeItem(shareKey);
+    sessionStorage.setItem(shareKey, value ? '1' : '0');
+  } catch { /* The fragment and in-memory flag still apply. */ }
+}
+
 function start() {
   appearance();
   const restore = navigation();
+  const enabled = document.documentElement.dataset.admin === 'enabled';
+  const finder = document.querySelector('search');
+  const enter = byId('share');
+  const exit = byId('exit-share');
+  let sharing = false, discovery;
   const focusSearch = search(byId('find'), byId('results'), byId('search-toggle'));
   window.addEventListener('keydown', event => {
-    if (!searchShortcut(event)) return;
+    if (sharing || !searchShortcut(event)) return;
     event.preventDefault();
     if (byId('drawer').open) restore();
     focusSearch();
@@ -1022,19 +1052,61 @@ function start() {
     selection = target;
     location.hash = 'playback';
   }
-  function denySettings() {
-    active.abort();
-    views.splice(views.findIndex(view => view.id === 'settings'), 1);
+  function forgetAdmin() {
+    discovery?.abort();
+    const index = views.findIndex(view => view.id === 'settings');
+    if (index >= 0) views.splice(index, 1);
     document.querySelectorAll('a[href="#settings"]').forEach(link => link.remove());
     document.querySelector('.viewer').lastChild.textContent = 'Read-only viewer';
+  }
+  function denySettings() {
+    active.abort();
+    forgetAdmin();
     const message = 'Settings access denied. Reload the page to check access again.';
     announcement.textContent = message;
     content.replaceChildren(element('p', 'issue', message));
     content.setAttribute('aria-busy', 'false');
     refresh.removeAttribute('aria-disabled');
   }
+  function setSharing(value) {
+    sharing = value;
+    rememberSharing(value);
+    enter.hidden = value;
+    byId('sharing').hidden = !value;
+    if (value) {
+      active?.abort('discard');
+      forgetAdmin();
+      delete document.documentElement.dataset.admin;
+      document.querySelectorAll('link[href="/settings.css"]').forEach(link => link.remove());
+      document.querySelector('.viewer').lastChild.textContent = 'Screen sharing on';
+      checks = [];
+      selection = undefined;
+      comparison = undefined;
+      currentView = undefined;
+      content.replaceChildren();
+      window.getSelection()?.removeAllRanges();
+      byId('find').value = '';
+      byId('results').replaceChildren();
+      byId('results').hidden = true;
+      byId('search-toggle').setAttribute('aria-expanded', 'false');
+      byId('search-toggle').setAttribute('aria-label', 'Find a view');
+      finder.remove();
+      restore();
+      window.scrollTo(0, 0);
+    } else {
+      document.querySelector('.viewer').lastChild.textContent = 'Read-only viewer';
+      if (enabled) document.documentElement.dataset.admin = 'enabled';
+      pin.before(finder);
+    }
+    for (const link of document.querySelectorAll('#views a, #shortcuts a')) {
+      link.href = (value ? '#share/' : '#') + link.hash.replace(/^#(share\/)?/, '');
+    }
+  }
   async function render() {
-    const view = resolveView(location.hash);
+    const hash = sharing ? location.hash.replace(/^#share\//i, '#') : location.hash;
+    const view = resolveView(hash);
+    const fragment = (sharing ? '#share/' : '#') + view.id;
+    if (sharing && location.hash !== fragment) history.replaceState(null, '', fragment);
     if (view.id !== 'playback') selection = undefined;
     active?.abort();
     // Cached views can replace a long page without ever shrinking the document.
@@ -1047,10 +1119,11 @@ function start() {
     active = new AbortController();
     const { signal } = active;
     document.title = view.title + ' · Flodni Dashboard';
+    if (sharing) document.title = 'Screen sharing · ' + document.title;
     byId('group').textContent = view.id === 'overview' ? 'Monitor · Overview' : view.group;
     byId('title').textContent = view.id === 'overview' ? 'Screening Room' : view.title;
     const update = byId('update');
-    update.textContent = view.refresh;
+    update.textContent = sharing ? 'Manual refresh' : view.refresh;
     pause.hidden = pin.hidden = true;
     pin.setAttribute('aria-disabled', 'true');
     const workspace = byId('workspace');
@@ -1091,13 +1164,13 @@ function start() {
         announcement.textContent = frozen ? 'Resuming updates…' : 'Automatic updates resumed.';
       }
     }
-    controls = view.refresh === coreRefresh ? liveUpdates(signal, updateControls, comparison) : null;
+    controls = !sharing && view.refresh === coreRefresh ? liveUpdates(signal, updateControls, comparison) : null;
     const connection = byId('connection');
     connection.hidden = true;
     connection.textContent = '';
     delete connection.dataset.state;
     for (const link of document.querySelectorAll('#views a, #shortcuts a')) {
-      if (link.hash === '#' + view.id) link.setAttribute('aria-current', 'page');
+      if (link.hash === fragment) link.setAttribute('aria-current', 'page');
       else link.removeAttribute('aria-current');
     }
     byId('open').toggleAttribute('data-current', !shortcuts.some(item => item.id === view.id));
@@ -1106,11 +1179,14 @@ function start() {
     announcement.textContent = 'Refreshing ' + view.title + '…';
     const container = element('div', 'view');
     content.replaceChildren(container);
+    if (view.id === 'settings') {
+      container.before(element('p', 'share-warning', 'Screen sharing discards unsaved edits. Requests already sent may still finish.'));
+    }
     try {
       const target = selection;
       selection = undefined;
-      const message = await view.render(container, {
-        signal, updates: controls, denySettings, inspectSession, target,
+      const message = await (sharing ? shared : view).render(container, {
+        sharedView: view.id, signal, updates: controls, denySettings, inspectSession, target,
         rememberSession(next) { if (!signal.aborted) selection = next; },
       });
       if (!signal.aborted && !controlled) announcement.textContent = message || view.title + ' refreshed.';
@@ -1144,21 +1220,59 @@ function start() {
     event.preventDefault();
     content.focus();
   };
-  window.addEventListener('hashchange', render);
-  const enabled = document.documentElement.dataset.admin === 'enabled';
-  // Resolve deep links after discovery. Other views load immediately.
-  if (!enabled || location.hash !== '#settings') render();
-  if (enabled) adminAccess(true).then(allowed => {
-    if (allowed) {
-      const settings = moduleView('settings', 'Settings', 'System');
-      views.push(settings);
-      const link = viewLink(settings);
-      link.title = settings.title;
-      byId('views').append(link);
-      document.querySelector('.viewer').lastChild.textContent = 'Admin access';
-    }
-    if (location.hash === '#settings') render();
+  function openView() {
+    // Resolve private deep links after discovery. A shared tab never probes
+    // admin access, including on an explicit Settings fragment.
+    if (sharing || !enabled || location.hash !== '#settings') render();
+    if (sharing || !enabled) return;
+    discovery = new AbortController();
+    const { signal } = discovery;
+    adminAccess(true, fetch, signal).then(allowed => {
+      if (signal.aborted) return;
+      if (allowed) {
+        const settings = moduleView('settings', 'Settings', 'System');
+        views.push(settings);
+        const link = viewLink(settings);
+        link.title = settings.title;
+        byId('views').append(link);
+        document.querySelector('.viewer').lastChild.textContent = 'Admin access';
+      }
+      if (location.hash === '#settings') render();
+    });
+  }
+  enter.onclick = () => {
+    if (currentView?.id === 'settings' &&
+        !window.confirm('Enter screen sharing mode? Unsaved edits will be lost. Sent requests may still finish.')) return;
+    setSharing(true);
+    render();
+    exit.focus();
+  };
+  exit.onclick = () => {
+    if (!window.confirm('Exit screen sharing mode and reveal private details?')) return;
+    history.replaceState(null, '', '#' + currentView.id);
+    setSharing(false);
+    openView();
+    content.focus();
+  };
+  window.addEventListener('hashchange', () => {
+    if (!sharing && /^#share/i.test(location.hash)) setSharing(true);
+    render();
   });
+  window.addEventListener('pagehide', event => {
+    if (!sharing) rememberSharing(false);
+    if (!event.persisted) return;
+    active?.abort('discard');
+    if (!sharing) forgetAdmin();
+    content.replaceChildren();
+  });
+  window.addEventListener('pageshow', event => {
+    if (!event.persisted) return;
+    if (sharing) rememberSharing(true);
+    else if (sharingRequested(true)) setSharing(true);
+    openView();
+  });
+  if (sharingRequested(false)) setSharing(true);
+  openView();
 }
 
 if (typeof document !== 'undefined') start();
