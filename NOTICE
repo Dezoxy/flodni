@@ -22,6 +22,14 @@ This project includes the third-party components listed below. Each one is licen
 - Copyright (c) 2019 Michiel De Backker
 - License text: `internal/anacrolix-torrent/webtorrent/LICENSE`
 
+## internal/nntppool
+
+- License: MIT
+- Copyright (c) 2025 javi11
+- License text: `internal/nntppool/LICENSE`
+- Selected sources from `github.com/javi11/nntppool/v5` v5.0.2 with a local
+  yEnc validation patch. See `internal/nntppool/README.md` for provenance.
+
 ## .codex/agents
 
 - License for ECC-derived prompts: MIT

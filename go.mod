@@ -7,6 +7,7 @@ require github.com/hanwen/go-fuse/v2 v2.12.1
 replace (
 	github.com/anacrolix/torrent => ./internal/anacrolix-torrent
 	github.com/anacrolix/upnp v0.1.4 => github.com/tsynik/upnp v0.1.5
+	github.com/javi11/nntppool/v5 v5.0.2 => ./internal/nntppool
 )
 
 require (

@@ -4,7 +4,12 @@
 !internal/anacrolix-torrent/go.mod
 !internal/anacrolix-torrent/go.sum
 !internal/atomicfile/*.go
+!internal/flog/*.go
 !internal/mkvfilter/*.go
+!internal/nntppool/LICENSE
+!internal/nntppool/go.mod
+!internal/nntppool/go.sum
+!internal/nntppool/*.go
 !internal/usenet/*.go
 !tests/usenetprobe/*.go
 **/*_test.go

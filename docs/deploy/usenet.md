@@ -354,7 +354,10 @@ off leaves existing imports readable without their indexes.
 - All decoded yEnc parts within each posted file must be uniform except
   the tail. Each read checks position, length, file size and yEnc CRC. A STAT
   reply cannot guarantee later availability or whole-file integrity.
-  The pinned decoder can reject valid zero CRCs and single-byte tails.
+  The [patched decoder](../../internal/nntppool/README.md) accepts an
+  explicit zero CRC and a one-byte tail. Each multipart article must
+  supply its own matching `pcrc32`. A whole-file `crc32` cannot replace
+  it. Missing, malformed or conflicting checksums fail verification.
 
 ### NZB subject names
 
