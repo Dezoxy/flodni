@@ -28,6 +28,15 @@ stub, whatever `replace` says. An unknown value is a 400.
 The readability gate is not a policy: a replacing release that delivers no
 data is a 422 under `always` and `if-better`, and the old files stay.
 
+Two TV releases can share a filename when their full torrent hashes
+start with the same eight characters. The same replacement rules and
+[readability check](../library/replacement.md#replacing-a-release)
+apply even when the path stays the same. A dry run reports the policy
+decision without reading the incoming release. If an occupied path
+belongs to a different release and its stub and registry entry do
+not agree, the call returns 409. A concurrent change to that entry
+or removal of the previous release can also cause a 409.
+
 A single episode is decided under its episode lock before the engine is
 contacted: a refused add makes no upload, no add, no metadata wait and no read,
 so it never announces a private torrent. A season pack is decided per episode
@@ -53,12 +62,15 @@ with `"files": []`, including a pack with every episode refused. Status is
 201 only when something was written. An unchanged retry, `kept` and a dry
 run are 200.
 
+After a replacement, `replaced[].path` can also occur in `files[].path`.
+Use the previous `hash` and `file_index` to identify the displaced file.
+Never delete a path just because it appears in `replaced`. It can already
+serve the new release.
+
 If a new pack has no identifiable episode after conflicting guesses are
-excluded, the add returns 422. When an eligible file takes the place of
-a rejected guess, an existing stub or registry entry at that path with a
-different full torrent hash causes a 409. An add also returns 409 if the
-verified legacy choice changes between planning and writing. Check the
-existing mapping before retrying.
+excluded, the add returns 422. An add returns 409 if the verified legacy
+choice changes between planning and writing. Check the existing mapping
+before retrying.
 
 ## Dry run
 

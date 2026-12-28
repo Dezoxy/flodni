@@ -43,6 +43,16 @@ names the release. A release with one file is checked on that file; an add that
 replaces nothing is not checked. A private torrent is read through its own
 peer sources only.
 
+Episode filenames use the first eight characters of a torrent hash.
+If two releases have the same episode path, Flodni compares their full
+hashes before applying the
+[replace policy](../reference/file-lifecycle.md#replace-policy).
+A successful replacement can reuse the path. An existing link to
+that mount path can serve the new release after a fresh lookup.
+The kernel can retain the old entry until the configured
+[FUSE timeout](../reference/fuse.md) expires. The default is one
+second. No file rename or library migration is needed.
+
 Keep regular files in the physical stub directory. With `replace: "never"`,
 a registered entry still occupies its path even if it is a dangling symlink.
 Check the entry before removing a broken link by path. If the TV root has

@@ -76,6 +76,9 @@ type Config struct {
 	WarmPolicies *WarmPolicies
 	// InvalidatePath, when set, drops the FUSE layer's cached state for a removed stub.
 	InvalidatePath func(string)
+	// InvalidateReplacedPath evicts cached state and sessions after an
+	// in-place change or rollback. The manager handles registry changes.
+	InvalidateReplacedPath func(string)
 	// Blacklist, when set, records a removed release the way the FUSE unlink handler
 	// does, so the title is not filed back by mistake. Called only when the caller asks.
 	Blacklist func(path, hash string) error
@@ -557,13 +560,13 @@ func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error)
 	// contacted: a refused add costs no metadata wait and touches no swarm (a private
 	// torrent is not announced). A pack's episodes are only known after metadata, so a
 	// pack fetches it once before its verdicts, even when every episode is then refused.
-	if kind == "tv" && req.Episode > 0 && req.Replace != ReplaceAlways {
+	if kind == "tv" && req.Episode > 0 {
 		key, err := m.episodeKey(req.Title, req.Season, req.Episode)
 		if err != nil {
 			return nil, errf(http.StatusServiceUnavailable, "cannot read the registry entry for %s: %v",
 				EpisodeKey(req.Title, req.Season, req.Episode), err)
 		}
-		v, err := m.replaceVerdict(req.Replace, key, m.singleEpisodePath(req, hash), req.QualityScore)
+		v, err := m.replaceVerdict(req.Replace, key, m.singleEpisodePath(req, hash), hash, req.QualityScore)
 		if err != nil {
 			return nil, err
 		}
@@ -962,6 +965,8 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		key      string
 		path     string
 		conflict bool
+		planned  *metadb.EpisodeEntry
+		inPlace  *stub
 	}
 	var wanted []episodeFile
 	var hasConflict bool
@@ -1047,6 +1052,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		verified os.FileInfo
 	}
 	outputs := map[string]packOutput{}
+	var sharedPath, preserving bool
 	replacing := -1
 	for _, w := range wanted {
 		key, err := m.episodeKey(req.Title, w.season, w.episode)
@@ -1071,6 +1077,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 				data, fi, err := vfs.ReadStubBytesAt(tvRoot, rel)
 				matched = err == nil && matchesLegacyEpisode(data, fi, prev, key, w.path, hash, w.file)
 				if matched {
+					preserving = true
 					outputs[strings.ToLower(filepath.Base(rel))] = packOutput{rel, fi}
 				}
 			}
@@ -1082,17 +1089,25 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 				w.file, w.conflict = file, false
 			}
 		}
-		if req.Replace != ReplaceAlways {
-			v, err := m.episodeReplacement(tvRoot, req.Replace, w.path, req.QualityScore, prev)
-			if err != nil {
-				return addResult{}, err
-			}
-			if v.refused {
-				skipped = append(skipped, SkippedFile{Season: w.season, Episode: w.episode, Reason: v.reason})
-				continue
-			}
+		v, err := m.planEpisodeReplacement(tvRoot, req.Replace, key, w.path, hash, req.QualityScore, prev)
+		if err != nil {
+			return addResult{}, err
 		}
-		if replacing < 0 && prev != nil && prev.FilePath != "" && prev.FilePath != w.path {
+		if v.refused {
+			// A stale sibling row can also point at the release we kept.
+			if v.kept != nil {
+				rel, err := localMediaPath(m.cfg.TVDir, w.path)
+				if err != nil {
+					return addResult{}, err
+				}
+				outputs[strings.ToLower(filepath.Base(rel))] = packOutput{rel, v.kept}
+			}
+			skipped = append(skipped, SkippedFile{Season: w.season, Episode: w.episode, Reason: v.reason})
+			continue
+		}
+		w.planned, w.inPlace = prev, v.inPlace
+		sharedPath = sharedPath || w.inPlace != nil
+		if replacing < 0 && prev != nil && prev.FilePath != "" && (filepath.Clean(prev.FilePath) != w.path || w.inPlace != nil) {
 			if _, err := localMediaPath(m.cfg.TVDir, prev.FilePath); err == nil {
 				replacing = len(allowed)
 			}
@@ -1134,6 +1149,57 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			return addResult{}, errf(http.StatusInternalServerError, "cannot open the TV library: %v", err)
 		}
 	}
+	// An in-place write temporarily hides the old release. Drain its probes
+	// before checking ownership again, then keep removals out until commit
+	// or rollback. Include other old paths in this pack so we never acquire
+	// a second removal lock out of order or take the same one twice.
+	if sharedPath {
+		var owners []string
+		for _, w := range wanted {
+			if w.inPlace != nil {
+				defer m.suspendProbes(w.path)()
+			}
+			if w.planned != nil && w.planned.FilePath != "" {
+				owners = append(owners, canonicalHashKey(w.planned.Hash))
+			}
+		}
+		slices.Sort(owners)
+		for _, owner := range slices.Compact(owners) {
+			unlock, ok := m.removalLocks.TryLock(owner)
+			if !ok {
+				return addResult{}, errf(http.StatusConflict, "an episode is being removed during the add")
+			}
+			defer unlock()
+		}
+	}
+	// A refused collision also needs cleanup protection, even though its
+	// owner does not participate in the write locks.
+	protectOutputs := hasConflict || sharedPath || len(outputs) != 0
+	// Keep one rooted handle per occupied season for backup, writing and
+	// rollback. A symlink can change during any sibling's registration.
+	pinned := make(map[string]*os.Root)
+	defer func() {
+		for _, parent := range pinned {
+			_ = parent.Close()
+		}
+	}()
+	pinSeason := func(dir string, create bool) (*os.Root, error) {
+		if parent := pinned[dir]; parent != nil {
+			return parent, nil
+		}
+		parent, err := tvRoot.OpenRoot(dir)
+		if create && errors.Is(err, fs.ErrNotExist) {
+			if err := tvRoot.MkdirAll(dir, 0755); err != nil {
+				return nil, errf(http.StatusInternalServerError, "cannot create the season directory: %v", err)
+			}
+			parent, err = tvRoot.OpenRoot(dir)
+		}
+		if err != nil {
+			return nil, errf(http.StatusConflict, "cannot open the season directory: %v", err)
+		}
+		pinned[dir] = parent
+		return parent, nil
+	}
 	// The original parent can move after verification. Prefer the open
 	// file identity, then check the current rooted paths for an alias.
 	aliasesOutput := func(root *os.Root, name, rel string, target packOutput) (bool, error) {
@@ -1147,6 +1213,12 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		if target.verified != nil && os.SameFile(other, target.verified) {
 			return true, nil
 		}
+		if parent := pinned[filepath.Dir(target.rel)]; parent != nil {
+			written, err := parent.Lstat(filepath.Base(target.rel))
+			if err != nil || os.SameFile(other, written) {
+				return err == nil, err
+			}
+		}
 		current, err := tvRoot.Lstat(target.rel)
 		return err == nil && os.SameFile(other, current), err
 	}
@@ -1159,24 +1231,57 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		hadOtherStub    bool
 		registryChanged bool
 		stubWritten     bool
+		published       []byte
 		stubBytes       []byte
 		stubMode        fs.FileMode
+		inPlace         *stub
+		root            *os.Root
 		path            string
 		rel             string
 		key             string
 	}
+	undoStub := func(p previous) error {
+		if !protectOutputs {
+			if p.stubBytes == nil {
+				return m.removeStub(p.path, func() error { return p.root.Remove(p.rel) })
+			}
+			return atomicfile.WriteFileAt(p.root, p.rel, p.stubBytes, p.stubMode)
+		}
+		// A probe can finish while unwinding the pack. Check our own
+		// publication after draining it, before touching the file or row.
+		defer m.suspendProbes(p.path)()
+		current, _, err := vfs.ReadStubBytesAt(p.root, p.rel)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(current, p.published) {
+			return errors.New("episode changed during rollback")
+		}
+		if p.stubBytes == nil {
+			err = p.root.Remove(p.rel)
+		} else {
+			err = atomicfile.WriteFileAt(p.root, p.rel, p.stubBytes, p.stubMode)
+		}
+		// The removal hook deletes every row naming this path, including
+		// rows just restored for another episode. Evict only cached state.
+		if m.cfg.InvalidateReplacedPath != nil {
+			m.cfg.InvalidateReplacedPath(p.path)
+		}
+		return err
+	}
 	var prior []previous
 	rollback := func() {
+		// Check a later row's alias to a new output before removing it.
+		if len(outputs) > 0 {
+			slices.Reverse(prior)
+		}
 		for _, p := range prior {
 			if p.stubWritten {
-				var err error
-				if p.stubBytes == nil {
-					err = m.removeStub(p.path, func() error { return tvRoot.Remove(p.rel) })
-				} else {
-					err = atomicfile.WriteFileAt(tvRoot, p.rel, p.stubBytes, p.stubMode)
-				}
-				if err != nil {
+				if err := undoStub(p); err != nil {
 					m.cfg.Logger.Warn("cannot undo the stub", "path", p.path, "err", err)
+					if protectOutputs {
+						continue
+					}
 				}
 			}
 			if !p.registryChanged {
@@ -1204,7 +1309,6 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 
 	// Only a verified old winner makes this an implicit retry. Cleanup
 	// protects every output of a conflicting pack, even on a fresh add.
-	preserving := len(outputs) > 0
 	retry = retry || preserving
 	readyDirs := make(map[string]bool)
 	for _, w := range wanted {
@@ -1214,8 +1318,19 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			rollback()
 			return addResult{}, err
 		}
-		p := previous{path: path, rel: rel, key: key}
-		prev, hadOtherStub, err := m.episodeBeforeWrite(tvRoot, key, path)
+		p := previous{path: path, root: tvRoot, rel: rel, key: key, inPlace: w.inPlace}
+		var prev *metadb.EpisodeEntry
+		var hadOtherStub bool
+		if sharedPath {
+			// All previous releases are locked, including during rollback.
+			prev, _, err = m.cfg.Registry.GetEpisode(key)
+			if err == nil && ((prev == nil) != (w.planned == nil) || prev != nil && *prev != *w.planned) {
+				rollback()
+				return addResult{}, errf(http.StatusConflict, "the registry entry for %s changed during the add", key)
+			}
+		} else {
+			prev, hadOtherStub, err = m.episodeBeforeWrite(tvRoot, key, path)
+		}
 		if err != nil {
 			rollback()
 			return addResult{}, errf(http.StatusServiceUnavailable, "cannot read the registry entry for %s: %v", key, err)
@@ -1225,12 +1340,12 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			p.hadOtherStub = hadOtherStub
 		}
 		// Recheck before writing. A changed row must never bypass the policy.
-		v, err := m.episodeReplacement(tvRoot, req.Replace, path, req.QualityScore, prev)
+		v, err := m.episodeReplacement(tvRoot, req.Replace, key, path, hash, req.QualityScore, prev)
 		if err != nil {
 			rollback()
 			return addResult{}, err
 		}
-		if v.refused || (v.replacing != nil && replacing < 0) {
+		if v.refused || (v.replacing != nil && replacing < 0) || (v.inPlace == nil) != (w.inPlace == nil) {
 			rollback()
 			return addResult{}, errf(http.StatusConflict, "the registry entry for %s changed during the add", key)
 		}
@@ -1243,13 +1358,21 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			original = best[[2]int{w.season, w.episode}]
 		}
 		fallback := original.conflict && !w.conflict
-		if fallback && prev != nil && filepath.Clean(prev.FilePath) == path && canonicalHashKey(prev.Hash) != hash {
+		if fallback && w.inPlace == nil && prev != nil && filepath.Clean(prev.FilePath) == path && canonicalHashKey(prev.Hash) != hash {
 			rollback()
 			return addResult{}, errf(http.StatusConflict, "the registry entry for %s belongs to another release", key)
 		}
 		keepRow := retry && p.hadEntry && canonicalHashKey(p.entry.Hash) == hash && p.entry.FilePath == path
+		if protectOutputs {
+			p.root, err = pinSeason(filepath.Dir(rel), w.inPlace == nil && !w.conflict)
+			if err != nil {
+				rollback()
+				return addResult{}, err
+			}
+			p.rel = filepath.Base(rel)
+		}
 		keepStub := false
-		if data, fi, err := vfs.ReadStubBytesAt(tvRoot, rel); err == nil {
+		if data, fi, err := vfs.ReadStubBytesAt(p.root, p.rel); err == nil {
 			p.stubBytes = data
 			matched = original.conflict && matchesLegacyEpisode(data, fi, prev, key, path, hash, original.file)
 			st, rerr := parseStub(p.stubBytes)
@@ -1257,10 +1380,15 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			if keepStub && (preserving || fallback) {
 				keepStub = matched || matchesEpisodeStream(data, fi, path, hash, w.file)
 			}
-			if keepStub && hasConflict {
+			if keepStub && protectOutputs {
 				outputs[strings.ToLower(filepath.Base(rel))] = packOutput{rel, fi}
 			}
-			if (retry || fallback) && st.Hash != "" && st.Hash != hash {
+			if w.inPlace != nil {
+				if rerr != nil || st != *w.inPlace || !matchesEpisodeStream(data, fi, path, st.Hash, FileStat{ID: st.FileIndex, Length: st.Size}) {
+					rollback()
+					return addResult{}, errf(http.StatusConflict, "the previous stub for %s changed during the add", key)
+				}
+			} else if st.Hash != "" && st.Hash != hash {
 				rollback()
 				return addResult{}, errf(http.StatusConflict, "the stub for S%02dE%02d belongs to another release", w.season, w.episode)
 			}
@@ -1271,6 +1399,10 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			rollback()
 			return addResult{}, errf(http.StatusInternalServerError, "cannot back up the stub for S%02dE%02d: %v", w.season, w.episode, err)
+		}
+		if w.inPlace != nil && p.stubBytes == nil {
+			rollback()
+			return addResult{}, errf(http.StatusConflict, "the previous stub for %s disappeared during the add", key)
 		}
 		// The old choice can disappear or reappear after planning. Decide
 		// from the same bytes backed up for this write in both directions.
@@ -1294,7 +1426,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			}
 			if !bytes.Equal(p.stubBytes, data) {
 				parent := filepath.Dir(rel)
-				if !readyDirs[parent] {
+				if !protectOutputs && !readyDirs[parent] {
 					if err := tvRoot.MkdirAll(parent, 0755); err != nil {
 						rollback()
 						return addResult{}, errf(http.StatusInternalServerError, "cannot create the season directory: %v", err)
@@ -1302,15 +1434,18 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 					readyDirs[parent] = true
 				}
 				resume := m.suspendProbes(path)
-				err := atomicfile.WriteFileAt(tvRoot, rel, data, 0644)
+				err := atomicfile.WriteFileAt(p.root, p.rel, data, 0644)
 				resume()
 				if err != nil {
 					rollback()
 					return addResult{}, errf(http.StatusInternalServerError, "cannot write the stub for S%02dE%02d: %v", w.season, w.episode, err)
 				}
 				p.stubWritten = true
+				if protectOutputs {
+					p.published = data
+				}
 			}
-			if hasConflict {
+			if protectOutputs {
 				outputs[strings.ToLower(filepath.Base(rel))] = packOutput{rel: rel}
 			}
 			written = append(written, f)
@@ -1351,7 +1486,17 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 	// The pack is complete: now the releases it replaced can go.
 	var replaced []ReplacedFile
 	for _, p := range prior {
-		if !p.hadEntry || p.entry.FilePath == "" || p.entry.FilePath == p.path {
+		if old := p.inPlace; old != nil {
+			// The new stub already occupies this path. Retire only the old identity.
+			if m.cfg.InvalidateReplacedPath != nil {
+				m.cfg.InvalidateReplacedPath(p.path)
+			}
+			m.cfg.WarmPolicies.forgetFile(old.Hash, p.path)
+			dropped[old.Hash] = true
+			replaced = append(replaced, ReplacedFile{Path: p.path, Hash: old.Hash, FileIndex: old.FileIndex})
+			continue
+		}
+		if !p.hadEntry || p.entry.FilePath == "" || filepath.Clean(p.entry.FilePath) == p.path {
 			continue
 		}
 		oldRel, err := localMediaPath(m.cfg.TVDir, p.entry.FilePath)
@@ -1376,7 +1521,10 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			}
 		}
 		oldHash := canonicalHashKey(p.entry.Hash)
-		unlock := m.removalLocks.Lock(oldHash)
+		unlock := func() {}
+		if !sharedPath {
+			unlock = m.removalLocks.Lock(oldHash)
+		}
 		st, _ := readStubAt(oldRoot, oldName)
 		old := ReplacedFile{Path: p.entry.FilePath, Hash: p.entry.Hash, FileIndex: st.FileIndex}
 		_, statErr := oldRoot.Lstat(oldName)
@@ -1410,22 +1558,16 @@ type replaceDecision struct {
 	refused   bool
 	reason    string               // why it was refused
 	replacing *metadb.EpisodeEntry // the row an allowed add would replace, nil when none
+	inPlace   *stub                // the old stream when both releases share the destination
+	kept      os.FileInfo          // verified identity of a refused in-place replacement
 }
 
-// replaceVerdict decides one episode against the registry: when a row holds a release
-// stored at another path than this add's, policy says whether it may be replaced.
-// never refuses; if-better replaces only for a score greater than the stored one (0 is
-// never better, so a caller that sends no score cannot replace by accident); always
-// replaces. No row, an empty row and the same stub are not a replacement. It reads the
-// registry only: no engine call, so it is safe before one, and a dry run is exactly
-// this.
-func (m *Manager) replaceVerdict(policy, key, path string, score int) (replaceDecision, error) {
+// A single-episode refusal and a preview use the same local evidence
+// as real filing, before contacting the engine.
+func (m *Manager) replaceVerdict(policy, key, path, hash string, score int) (replaceDecision, error) {
 	prev, _, err := m.cfg.Registry.GetEpisode(key)
 	if err != nil {
 		return replaceDecision{}, errf(http.StatusServiceUnavailable, "cannot read the registry entry for %s: %v", key, err)
-	}
-	if prev == nil || prev.FilePath == "" || prev.FilePath == path {
-		return replaceDecision{}, nil
 	}
 	root, err := m.openTVRoot()
 	if err != nil {
@@ -1434,11 +1576,26 @@ func (m *Manager) replaceVerdict(policy, key, path string, score int) (replaceDe
 	if root != nil {
 		defer func() { _ = root.Close() }()
 	}
-	return m.episodeReplacement(root, policy, path, score, prev)
+	return m.planEpisodeReplacement(root, policy, key, path, hash, score, prev)
 }
 
-func (m *Manager) episodeReplacement(root *os.Root, policy, path string, score int, prev *metadb.EpisodeEntry) (replaceDecision, error) {
-	if prev == nil || prev.FilePath == "" || prev.FilePath == path {
+func (m *Manager) planEpisodeReplacement(root *os.Root, policy, key, path, hash string, score int, prev *metadb.EpisodeEntry) (replaceDecision, error) {
+	// A foreign destination without its own matching row can never be
+	// replaced. Check before sampling and again on the backed-up bytes.
+	if root != nil && (prev == nil || filepath.Clean(prev.FilePath) != path || canonicalHashKey(prev.Hash) == hash) {
+		rel, err := localMediaPath(m.cfg.TVDir, path)
+		if err != nil {
+			return replaceDecision{}, err
+		}
+		if st, err := readStubAt(root, rel); err == nil && st.Hash != "" && st.Hash != hash {
+			return replaceDecision{}, errf(http.StatusConflict, "the existing stub and registry entry for %s disagree", key)
+		}
+	}
+	return m.episodeReplacement(root, policy, key, path, hash, score, prev)
+}
+
+func (m *Manager) episodeReplacement(root *os.Root, policy, key, path, hash string, score int, prev *metadb.EpisodeEntry) (replaceDecision, error) {
+	if prev == nil || prev.FilePath == "" || (filepath.Clean(prev.FilePath) == path && canonicalHashKey(prev.Hash) == hash) {
 		return replaceDecision{}, nil
 	}
 	rel, err := localMediaPath(m.cfg.TVDir, prev.FilePath)
@@ -1448,22 +1605,36 @@ func (m *Manager) episodeReplacement(root *os.Root, policy, path string, score i
 	if root == nil {
 		return replaceDecision{}, nil
 	}
-	// A row whose stub is gone holds no release: there is nothing to keep or replace.
-	if _, err := root.Lstat(rel); errors.Is(err, fs.ErrNotExist) {
+	var inPlace *stub
+	var verified os.FileInfo
+	// The path contains only eight hash digits. A different owner at the
+	// same destination requires a matching registry row and confined stub.
+	if filepath.Clean(prev.FilePath) == path && canonicalHashKey(prev.Hash) != hash {
+		data, fi, err := vfs.ReadStubBytesAt(root, rel)
+		if errors.Is(err, fs.ErrNotExist) {
+			return replaceDecision{}, nil
+		}
+		st, parseErr := parseStub(data)
+		if err != nil || parseErr != nil || prev.EpisodeKey != key || st.Hash != canonicalHashKey(prev.Hash) ||
+			!strings.HasPrefix(st.Hash, hash[:8]) || !matchesEpisodeStream(data, fi, path, st.Hash, FileStat{ID: st.FileIndex, Length: st.Size}) {
+			return replaceDecision{}, errf(http.StatusConflict, "the existing stub and registry entry for %s disagree", key)
+		}
+		inPlace, verified = &st, fi
+	} else if _, err := root.Lstat(rel); errors.Is(err, fs.ErrNotExist) {
 		return replaceDecision{}, nil
 	} else if err != nil {
 		return replaceDecision{}, errf(http.StatusInternalServerError, "cannot inspect the previous episode stub: %v", err)
 	}
 	switch policy {
 	case ReplaceNever:
-		return replaceDecision{refused: true, reason: "replace=never: the episode is already filed"}, nil
+		return replaceDecision{refused: true, kept: verified, reason: "replace=never: the episode is already filed"}, nil
 	case ReplaceIfBetter:
 		if score <= 0 || score <= prev.QualityScore {
-			return replaceDecision{refused: true, reason: fmt.Sprintf(
+			return replaceDecision{refused: true, kept: verified, reason: fmt.Sprintf(
 				"replace=if-better: quality_score %d is not greater than the stored %d", score, prev.QualityScore)}, nil
 		}
 	}
-	return replaceDecision{replacing: prev}, nil
+	return replaceDecision{replacing: prev, inPlace: inPlace}, nil
 }
 
 // dryRun answers a dry-run add from the stubs and the registry alone. It makes no
@@ -1496,7 +1667,7 @@ func (m *Manager) dryRun(req AddRequest, kind, hash string) (*AddResponse, error
 			EpisodeKey(req.Title, req.Season, req.Episode), err)
 	}
 	path := m.singleEpisodePath(req, hash)
-	v, err := m.replaceVerdict(req.Replace, key, path, req.QualityScore)
+	v, err := m.replaceVerdict(req.Replace, key, path, hash, req.QualityScore)
 	if err != nil {
 		return nil, err
 	}
@@ -1508,8 +1679,12 @@ func (m *Manager) dryRun(req AddRequest, kind, hash string) (*AddResponse, error
 	resp.Files = append(resp.Files, AddedFile{Path: path, FileIndex: req.FileIndex, Season: req.Season, Episode: req.Episode})
 	if v.replacing != nil {
 		resp.Decision = DecisionReplaced
-		resp.Replaced = []ReplacedFile{{Path: v.replacing.FilePath, Hash: v.replacing.Hash,
-			FileIndex: m.tvStubIndex(v.replacing.FilePath)}}
+		if old := v.inPlace; old != nil {
+			resp.Replaced = []ReplacedFile{{Path: path, Hash: old.Hash, FileIndex: old.FileIndex}}
+		} else {
+			resp.Replaced = []ReplacedFile{{Path: v.replacing.FilePath, Hash: v.replacing.Hash,
+				FileIndex: m.tvStubIndex(v.replacing.FilePath)}}
+		}
 	}
 	return resp, nil
 }

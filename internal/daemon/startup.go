@@ -41,6 +41,7 @@ var libraryUnstored atomic.Pointer[int]
 type StartupCacheBuilder struct {
 	sourcePath string
 	metaCache  *cache.LRUCache
+	lockPath   func(string) func()
 	logger     *slog.Logger
 
 	// Statistics
@@ -77,7 +78,7 @@ type StartupCacheBuilder struct {
 
 // NewStartupCacheBuilder creates a new startup cache builder
 func NewStartupCacheBuilder(sourcePath string, metaCache *cache.LRUCache, logger *slog.Logger) *StartupCacheBuilder {
-	return &StartupCacheBuilder{
+	b := &StartupCacheBuilder{
 		sourcePath:   sourcePath,
 		metaCache:    metaCache,
 		logger:       logger,
@@ -86,6 +87,10 @@ func NewStartupCacheBuilder(sourcePath string, metaCache *cache.LRUCache, logger
 		foundHashes:  make(map[string]bool),
 		storedStatus: torr.StoredStatus,
 	}
+	if globalLockManager != nil {
+		b.lockPath = globalLockManager.Lock
+	}
+	return b
 }
 
 // Start begins background cache population
@@ -249,8 +254,7 @@ func (b *StartupCacheBuilder) processDirectory(dirPath string, recursive bool) {
 
 // processFile reads metadata for a single file and adds to cache
 func (b *StartupCacheBuilder) processFile(path string) {
-	// Read metadata from file
-	fileMeta, err := vfs.ReadVideoMetadata(path, filepath.Join(b.sourcePath, "tv"))
+	meta, err := b.cacheFile(path)
 	if errors.Is(err, vfs.ErrInvalidSize) {
 		b.noteInvalidStub(path, err)
 		return
@@ -261,7 +265,21 @@ func (b *StartupCacheBuilder) processFile(path string) {
 		return
 	}
 
-	// Convert to Metadata format
+	b.noteHash(meta.URL)
+	b.incrementProcessed(path)
+}
+
+// Serialize the read and publication with same-path replacement eviction.
+// Release the path lock before error handling or taking the walk's mutex.
+func (b *StartupCacheBuilder) cacheFile(path string) (*vfs.Metadata, error) {
+	if b.lockPath != nil {
+		unlock := b.lockPath(path)
+		defer unlock()
+	}
+	fileMeta, err := vfs.ReadVideoMetadata(path, filepath.Join(b.sourcePath, "tv"))
+	if err != nil {
+		return nil, err
+	}
 	meta := &vfs.Metadata{
 		URL:    fileMeta.URL,
 		Size:   fileMeta.Size,
@@ -280,9 +298,7 @@ func (b *StartupCacheBuilder) processFile(path string) {
 	// This ensures Plex sees the same inode after restarts
 	// BUG FIX: Pass full path instead of just filename to avoid collisions
 	addFileToInodeMap(path, fileMeta.URL)
-
-	b.noteHash(fileMeta.URL)
-	b.incrementProcessed(path)
+	return meta, nil
 }
 
 // noteInvalidStub counts a stub that parses but declares a size outside the valid
