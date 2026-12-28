@@ -4124,7 +4124,9 @@ def manifest_selection(answer):
 
 
 def folded_name(name):
-    return unicodedata.normalize("NFC", name.casefold())
+    # Order combining marks before folding can turn one into a base letter.
+    decomposed = unicodedata.normalize("NFD", name)
+    return unicodedata.normalize("NFC", decomposed.casefold())
 
 
 def check_unambiguous(names):

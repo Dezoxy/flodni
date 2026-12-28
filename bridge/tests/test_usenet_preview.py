@@ -223,6 +223,43 @@ class UsenetPreview(LocalBridgeTest):
         self.folder.parent.rename(self.folder.parent.with_name("SONARR-USENET"))
         self.preview(2, selected=self.uid, completed=1, aliases=1)
 
+    def test_canonical_alias_before_casefold_blocks_missing_folder(self):
+        self.job["name"] = "\u1fb2"
+        self.save()
+        # Emulate exact spelling on a case-sensitive filesystem even when
+        # the test volume normalizes or equates the two spellings itself.
+        entries = self.b.audit_entries
+        alias = self.folder.name.replace("Private", "\u03b1\u0345\u0300")
+
+        def on_disk(fd, budget):
+            for name in entries(fd, budget):
+                yield alias if name == self.folder.name else name
+
+        with patch.object(self.b, "audit_entries", side_effect=on_disk):
+            self.preview(2, selected=self.uid, completed=1, aliases=1)
+
+    def test_canonical_aliases_in_saved_basenames_are_unknown(self):
+        self.record["files"] = {
+            "One.mkv": 5,
+            "\u1fb2.mp4": 3,
+            "\u03b1\u0345\u0300.mp4": 4,
+        }
+        self.save()
+        self.preview(2, selected=self.uid, completed=1, unknown_jobs=1)
+
+    def test_distinct_accents_and_compatibility_spellings_remain_exact(self):
+        names = ["\u03b1\u0345\u0300.mp4", "\u03b1\u1f76.mp4", "A.mp4", "\uff21.mp4"]
+        self.record["files"] = {"One.mkv": 8, **dict.fromkeys(names, 1)}
+        self.save()
+        self.preview(
+            1,
+            selected=self.uid,
+            completed=1,
+            matched_links=1,
+            missing_links=4,
+            names=sorted(names),
+        )
+
     def test_unexpected_visible_or_hardlinked_alias(self):
         alias = self.folder / 'E\u0301pisode "2".mp4'
         alias.symlink_to(self.prefix + self.missing)

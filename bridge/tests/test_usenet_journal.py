@@ -59,6 +59,7 @@ class UsenetJournalChecks(LocalBridgeTest):
             ("Fixture", "Fixture"),
             ("Fixture", "fixture"),
             ("한", "한"),
+            ("\u1fb2", "\u1f70\u03b9"),
         ):
             with self.subTest(title=title, other=other):
                 self.row.update(name=title, status="Completed", bytes=10)
