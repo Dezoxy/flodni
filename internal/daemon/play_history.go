@@ -27,6 +27,7 @@ type playHistoryEvent struct {
 	outcome                   string
 	failures, stalls, stallMS int64
 	eligible                  bool
+	timing                    *playFailureTiming
 }
 
 type playHistoryTally struct {
@@ -43,6 +44,7 @@ type playHistoryIncident struct {
 	Minute, Release, Outcome  string
 	Failures, Stalls, StallMS int64
 	Eligible                  bool
+	timing                    *playFailureTiming
 }
 
 type playHistoryState struct {
@@ -55,6 +57,7 @@ type playHistoryState struct {
 // The compact tuples are constructed only here, after typed validation.
 // Null stall fields distinguish an ineligible play from zero observed stalls.
 type dashboardPlaybackHistory struct {
+	timing    *dashboardFailureTiming
 	Schema    int       `json:"schema"`
 	Today     string    `json:"today"`
 	Degraded  bool      `json:"degraded"`
@@ -87,6 +90,7 @@ func (h *playbackHistory) snapshot() *dashboardPlaybackHistory {
 		out.Daily = append(out.Daily, [13]any{d.Day, d.Release, d.Attempts, d.FailedStart, d.Interrupted,
 			d.Served, d.Short, d.Recovered, d.Eligible, d.Stalled, d.Failures, d.Stalls, d.StallMS})
 	}
+	out.timing = dashboardTiming(state.Incidents)
 	for _, i := range state.Incidents {
 		row := [6]any{i.Minute, i.Release, i.Outcome, i.Failures}
 		if i.Eligible {
@@ -201,6 +205,9 @@ func (s *playHistoryState) add(now time.Time, release string, e playHistoryEvent
 		s.Clipped = max(s.Clipped, s.Incidents[0].Minute[:10])
 		s.Incidents = slices.Delete(s.Incidents, 0, 1)
 	}
-	i := playHistoryIncident{now.Format(playHistoryMinute), release, e.outcome, e.failures, e.stalls, e.stallMS, e.eligible}
+	i := playHistoryIncident{now.Format(playHistoryMinute), release, e.outcome, e.failures, e.stalls, e.stallMS, e.eligible, e.timing}
+	if !i.validTiming() {
+		i.timing = nil
+	}
 	s.Incidents = append(s.Incidents, i)
 }

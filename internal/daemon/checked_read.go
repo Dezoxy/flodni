@@ -124,8 +124,8 @@ func (h *MkvHandle) repairChecked(ctx context.Context, source subtitleFileKey, o
 		data  []byte
 		errno syscall.Errno
 	}
-	// Resume a paused handle here. Even a nil owner is final for this
-	// worker, which may outlive both its request and a fresh Open.
+	// Pin the resumed session for both the terminal FUSE reply and the
+	// worker, which may outlive the request and a fresh Open.
 	owner := sessionForRequest(ctx, h.path)
 	done := make(chan result, 1)
 	go func() {

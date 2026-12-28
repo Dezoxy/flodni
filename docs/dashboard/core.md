@@ -246,6 +246,38 @@ the correction.
   integers. If an event would exceed a bound, the whole event is omitted
   to keep the counts and denominators consistent.
 
+With the same read access, Core can also return a top-level
+`playback_failure_timing` object. Its `schema` is 1. Its `incidents` array
+matches the visible history incidents by position, including duplicates.
+Core omits the object if no timing is available. Each entry is null for
+unknown timing or `[first_ms, last_ms, phase, recovery_ms]`.
+
+- The first two times measure elapsed milliseconds from the earliest
+  contributing open to the first and last failed FUSE replies. A replay
+  on an open session starts at its new confirmation. Pauses count. A
+  failed refill counts once. Late worker evidence uses the reply time.
+  Unmatched evidence or unreliable ordering can leave the row unknown.
+  Additional opens before the first byte can refresh the session's
+  first-byte measurement without resetting this origin. Elapsed timing
+  uses the process monotonic clock when available. The existing replay
+  boundary uses wall time, so clock corrections can still affect which
+  requests count toward a replay.
+- The phase estimates when the first failure happened. `after_seek` takes
+  precedence within 15 seconds of a successful body read that jumped
+  beyond the read-ahead budget in that interval. Otherwise `early` means
+  within 15 seconds of the start. Later failures use `playback` if a
+  single interval showed qualifying progress before the failure. If only
+  the combined reads across intervals meet that threshold, the outcome
+  can show an interruption while the phase stays `unknown`. File reads
+  can include multiple handles. They cannot establish a viewer's intent.
+- For a served play, recovery measures milliseconds from the last failure
+  to fresh progress in successful RAM or engine replies. This takes at
+  least 1 MiB of body reads or over 64 KiB at offsets of 8 MiB or more.
+  Warmup and tail probes do not count. A null means no measured recovery.
+  A served outcome can still have a null if earlier bytes were needed to
+  qualify or if a threshold crossing spans partial sessions. Zero means
+  a measured interval shorter than one millisecond.
+
 The state directory holds `playback-history.json`, a private 0600 file
 limited to 32 KiB. Only the time, release and numeric outcome evidence
 above are retained, without paths, identities, titles or byte totals.
@@ -258,6 +290,18 @@ The directory must belong to the Core user and refuse group and public
 writes. Unsafe, damaged, incompatible or externally changed files stop
 disk writes for the process. Core leaves the existing file in place. Check
 the directory permissions and sidecar before restarting Core.
+
+Core saves the relative times separately in
+`playback-failure-timing.json` (0600, up to 8 KiB). It checks a SHA-256
+digest of the entire history file before pairing the rows. A crash
+between writes or a rollback can leave a stale companion. Core withholds
+all stale timings, then saves only fresh evidence and nulls on a later
+checkpoint. Missing, unsafe or damaged timing data never invalidates
+the original history. Core leaves unsafe, malformed and externally
+changed companions untouched. The history's `degraded` flag concerns
+the original checkpoint and clock only. The companion writer runs
+independently during playback. An external unmount waits for both writers
+without the eight-second deadline that applies to signal shutdown.
 
 ## Optional player labels
 

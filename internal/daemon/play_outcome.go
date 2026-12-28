@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,6 +26,15 @@ type playReads struct {
 	lastFailure, lastProgress          atomic.Uint64
 	firstDeepSuccess, firstDeepFailure atomic.Int64
 	firstSwarm                         atomic.Int64
+
+	// Serialize terminal observations in this interval only. Reads never
+	// acquire plays.mu and the critical section never performs I/O.
+	timingOrigin int64 // fixed before publication, independent of TTFF refreshes
+	timingMu     sync.Mutex
+	timeline     playTimeline
+	lastBodyOff  int64
+	hasBody      bool
+	matched      atomic.Int64
 }
 
 // Order terminal FUSE results, independent of wall-clock changes and the
@@ -81,12 +91,40 @@ func (s *TTFFSession) notePlayFailure(ctx context.Context) {
 		if d.failed.Swap(true) {
 			return
 		}
+		d.matchFailure(p)
 		if s.deepRead(d.off) {
 			earliestRead(&p.firstDeepFailure, d.startedAt)
 		}
 	}
 	latestResult(&p.lastFailure, d.playResultOrder())
 	p.failures.Add(1)
+}
+
+// The final reply and the worker supplying failure evidence may arrive
+// in either order. Each calls this once. Only a match in the same interval
+// can certify timing. A timeout alone never changes a failure counter.
+func (d *deliveryRequest) matchFailure(p *playReads) {
+	if !d.failureInterval.CompareAndSwap(nil, p) && d.failureInterval.Load() == p {
+		p.matched.Add(1)
+	}
+}
+
+func (d *deliveryRequest) finishFailure(timeout bool) {
+	p := d.failureInterval.Load()
+	if p == nil && timeout && d.owner != nil {
+		if c := d.owner.playInterval(d); c != nil {
+			p = &c.play
+		}
+	}
+	if p == nil {
+		return
+	}
+	// The existing outcome order may have been reserved on a failed
+	// refill. Only timestamp the actual terminal reply here.
+	p.timingMu.Lock()
+	p.timeline.failure(playResultSeq.Add(1), playTimingAt(ttffNow()))
+	p.timingMu.Unlock()
+	d.matchFailure(p)
 }
 
 func (s *TTFFSession) deepRead(off int64) bool {
@@ -116,11 +154,26 @@ func (s *TTFFSession) notePlayDelivery(d *deliveryRequest, src ttffSource, n int
 	if d.off >= ttffDeepReadOff {
 		p.deepBody.Add(n)
 	}
-	latestResult(&p.lastProgress, d.playResultOrder())
+	p.timingMu.Lock()
+	order := d.playResultOrder()
+	latestResult(&p.lastProgress, order)
+	if d.completedAt == 0 {
+		d.completedAt = playTimingAt(ttffNow())
+	}
+	jumped := false
+	if cfg := gc(); cfg != nil && p.hasBody {
+		jumped = shouldInterruptForSeek(p.lastBodyOff, d.off, cfg.ReadAheadBudget) ||
+			p.lastBodyOff == 0 && d.off > cfg.ReadAheadBudget
+	}
+	p.lastBodyOff, p.hasBody = d.off, true
+	p.timeline.delivery(order, d.completedAt, n, d.off >= ttffDeepReadOff, jumped)
+	p.timingMu.Unlock()
 }
 
 // playSummary contains no path, hash or viewer identity.
 type playSummary struct {
+	timingOrigin                       int64
+	timeline                           playTimeline
 	openedAt, firstSwarm               int64
 	firstDeepSuccess, firstDeepFailure int64
 	body, deepBody                     int64
@@ -143,6 +196,7 @@ func (a *playSummary) merge(s *TTFFSession) {
 	}
 	p, d := &c.play, c.delivered.snapshot()
 	a.openedAt = earlierRead(a.openedAt, opened)
+	a.timingOrigin = earlierRead(a.timingOrigin, p.timingOrigin)
 	a.firstSwarm = earlierRead(a.firstSwarm, p.firstSwarm.Load())
 	a.firstDeepSuccess = earlierRead(a.firstDeepSuccess, p.firstDeepSuccess.Load())
 	a.firstDeepFailure = earlierRead(a.firstDeepFailure, p.firstDeepFailure.Load())
@@ -150,13 +204,26 @@ func (a *playSummary) merge(s *TTFFSession) {
 	a.fetched += d.FetchBytes
 	a.body += p.body.Load()
 	a.deepBody += p.deepBody.Load()
-	a.failures += p.failures.Load()
+	failures := p.failures.Load()
+	a.failures += failures
+	p.timingMu.Lock()
+	interval := p.timeline
+	p.timingMu.Unlock()
+	if interval.failures != failures || p.matched.Load() != failures || p.timingOrigin <= 0 ||
+		interval.startAt != 0 && interval.startAt < p.timingOrigin {
+		interval.uncertain = true
+	}
+	a.timeline.merge(interval)
 	a.lastFailure = max(a.lastFailure, p.lastFailure.Load())
 	a.lastProgress = max(a.lastProgress, p.lastProgress.Load())
 }
 
+func (a playSummary) failureTiming() *playFailureTiming {
+	return a.timeline.relative(a.timingOrigin, a.outcome() == playServed)
+}
+
 func (a playSummary) outcome() int {
-	progress := a.body >= ttffProbeMinRead || a.deepBody > ttffTailMinRead
+	progress := playProgress(a.body, a.deepBody)
 	if a.failures > 0 {
 		if !progress {
 			return playFailedStart

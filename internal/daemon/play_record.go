@@ -143,7 +143,10 @@ func confirmPlay(path, hash string, started bool) {
 	if !started || !s.playStopped.Load() {
 		return
 	}
-	s.replay.Store(&playReplay{openedAt: ttffNow().UnixNano()})
+	now := ttffNow()
+	replay := &playReplay{openedAt: now.UnixNano()}
+	replay.play.timingOrigin = playTimingAt(now)
+	s.replay.Store(replay)
 	s.playReported.Store(false)
 	s.playStopped.Store(false)
 }
@@ -382,12 +385,27 @@ func (ps *PlaybackState) stopWebhook(path string) time.Time {
 	return stoppedAt
 }
 
+// An external unmount bypasses the signal shutdown sequence. Fold any
+// outstanding confirmations without triggering new session verdicts,
+// changing playback holds or waiting on the writer under the play lock.
+func (h *playbackHistory) closeAfterUnmount() {
+	plays.mu.Lock()
+	sessions.Range(func(_, value any) bool {
+		value.(*TTFFSession).playMergeLocked()
+		return true
+	})
+	takeAllPlaysLocked()
+	plays.mu.Unlock()
+	h.close()
+}
+
 // Capture the anonymous result at the ownership transfer, before a verdict
 // or log can block and leave shutdown unable to find the play. record only
 // updates bounded memory and signals the writer. It never waits for disk.
 func (a *playAcc) recordHistoryLocked() {
 	processPlaybackHistory.Load().record(playHistoryEvent{
 		outcome: playOutcomeNames[a.summary.outcome()], failures: a.summary.failures,
+		timing:   a.summary.failureTiming(),
 		eligible: a.sessions > 0, stalls: a.stalls(), stallMS: time.Duration(a.stalledNS).Milliseconds(),
 	})
 }

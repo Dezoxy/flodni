@@ -34,12 +34,12 @@ func startPlaybackHistory(dir, release string, now func() time.Time, write playH
 		previous, err := readPlayHistory(root)
 		if err == nil {
 			if previous == nil {
-				go h.run(root, nil, write)
+				go h.run(root, nil, write, startTimingWriter(root, nil, &h.state, write))
 				return h
 			}
 			if state, ok := decodePlayHistory(previous, now().UTC()); ok {
 				h.state = state
-				go h.run(root, previous, write)
+				go h.run(root, previous, write, startTimingWriter(root, previous, &h.state, write))
 				return h
 			}
 		}
@@ -88,9 +88,10 @@ func (h *playbackHistory) close() {
 
 // One writer owns the directory and last published bytes. While it writes,
 // any number of updates can collapse into one pending notification.
-func (h *playbackHistory) run(root *os.Root, previous []byte, write playHistoryWrite) {
+func (h *playbackHistory) run(root *os.Root, previous []byte, write playHistoryWrite, timing *playTimingWriter) {
 	defer close(h.done)
 	defer func() { _ = root.Close() }()
+	defer timing.close()
 	prune := time.NewTicker(time.Minute)
 	defer prune.Stop()
 	for {
@@ -121,6 +122,7 @@ func (h *playbackHistory) run(root *os.Root, previous []byte, write playHistoryW
 				return
 			}
 			previous = raw
+			timing.publish(raw, state.Incidents)
 		}
 		if closed {
 			return
@@ -131,18 +133,4 @@ func (h *playbackHistory) run(root *os.Root, previous []byte, write playHistoryW
 		case <-prune.C:
 		}
 	}
-}
-
-// An external unmount bypasses the signal shutdown sequence. Fold any
-// outstanding confirmations without triggering new session verdicts,
-// changing playback holds or waiting on the writer under the play lock.
-func (h *playbackHistory) closeAfterUnmount() {
-	plays.mu.Lock()
-	sessions.Range(func(_, value any) bool {
-		value.(*TTFFSession).playMergeLocked()
-		return true
-	})
-	takeAllPlaysLocked()
-	plays.mu.Unlock()
-	h.close()
 }

@@ -18,6 +18,7 @@ type dashboardSummary struct {
 	Integrity       map[string]int64          `json:"integrity,omitempty"`
 	WarmupOutcomes  map[string]int64          `json:"warmup_outcomes,omitempty"`
 	PlaybackHistory *dashboardPlaybackHistory `json:"playback_history,omitempty"`
+	FailureTiming   *dashboardFailureTiming   `json:"playback_failure_timing,omitempty"`
 
 	Cache           *dashboardCache    `json:"cache,omitempty"`
 	Usenet          *dashboardUsenet   `json:"usenet,omitempty"`
@@ -81,6 +82,7 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 	visible := ok && id.Scopes.Has(apiauth.ScopeRead)
 	var engineHealth *dashboardEngineHealth
 	var history *dashboardPlaybackHistory
+	var timing *dashboardFailureTiming
 	var integrity, outcomes map[string]int64
 	var work warmer.Stats
 	if warmup.DiskWarmup != nil && addWarmer != nil {
@@ -93,6 +95,9 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 		}
 		engineHealth = processEngineHealth.snapshot(time.Now())
 		history = processPlaybackHistory.Load().snapshot()
+		if history != nil {
+			timing = history.timing
+		}
 	}
 	total, views := dashboardSessions(visible)
 	used, active, entries := raCache.Stats()
@@ -115,6 +120,7 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 		dashboardTrafficSummary: processTraffic.snapshot(time.Now()),
 		EngineHealth:            engineHealth,
 		PlaybackHistory:         history,
+		FailureTiming:           timing,
 
 		Integrity:      integrity,
 		WarmupOutcomes: outcomes,

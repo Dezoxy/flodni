@@ -34,6 +34,7 @@ func TestDashboardPlaybackHistory(t *testing.T) {
 	routes.Handle("/api/dashboard/v1", handleDashboard)
 	fx := authtest.New(t)
 	handler := apiauth.Middleware("", nil, routes, apiauth.WithTokens(fx.Tokens), apiauth.WithPattern(routes.Pattern))
+	var timing string
 	read := func() string {
 		req := httptest.NewRequest(http.MethodGet, "/api/dashboard/v1", nil)
 		req.Header.Set("Authorization", "Bearer "+fx.Token["read"])
@@ -43,9 +44,10 @@ func TestDashboardPlaybackHistory(t *testing.T) {
 		if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &data) != nil {
 			t.Fatal("dashboard read failed")
 		}
+		timing = string(data["playback_failure_timing"])
 		return string(data["playback_history"])
 	}
-	if read() != "" {
+	if read() != "" || timing != "" {
 		t.Fatal("history present without sampler")
 	}
 	h := startPlaybackHistory(t.TempDir(), "v2026.12.3", historyNow, atomicfile.WriteFileAt)
@@ -58,12 +60,15 @@ func TestDashboardPlaybackHistory(t *testing.T) {
 	for _, event := range []playHistoryEvent{
 		{outcome: "failed_start", failures: 2},
 		{outcome: "interrupted", failures: 1, eligible: true, stalls: 2, stallMS: 710},
-		{outcome: "served", failures: 1, eligible: true},
+		{outcome: "served", failures: 1, eligible: true, timing: &playFailureTiming{Phase: "early", RecoveryMS: new(int64)}},
 		{outcome: "short", eligible: true, stalls: 1, stallMS: 100},
 		{outcome: "served", eligible: true},
 		{outcome: "short"},
 	} {
 		h.record(event)
+	}
+	if _, ok := getDashboard(t)["playback_failure_timing"]; ok {
+		t.Fatal("open listener disclosed timing")
 	}
 	if _, ok := getDashboard(t)["playback_history"]; ok {
 		t.Fatal("open listener disclosed history")
@@ -71,6 +76,9 @@ func TestDashboardPlaybackHistory(t *testing.T) {
 	const want = `{"schema":1,"today":"2026-12-01","degraded":false,"truncated":false,"daily":[["2026-12-01","v2026.12.3",6,1,1,2,2,1,4,2,4,3,810]],"incidents":[["2026-12-01T00:03Z","v2026.12.3","failed_start",2,null,null],["2026-12-01T00:03Z","v2026.12.3","interrupted",1,2,710],["2026-12-01T00:03Z","v2026.12.3","served",1,0,0],["2026-12-01T00:03Z","v2026.12.3","short",0,1,100]]}`
 	if got := read(); got != want {
 		t.Fatalf("unexpected wire format %s", got)
+	}
+	if timing != `{"schema":1,"incidents":[null,null,[0,0,"early",0],null]}` {
+		t.Fatalf("unexpected timing wire format %s", timing)
 	}
 }
 
@@ -282,7 +290,7 @@ func maxPlaybackHistory(t *testing.T) *dashboardPlaybackHistory {
 	}
 	for range playHistoryIncidentLimit {
 		h.state.Incidents = append(h.state.Incidents, playHistoryIncident{
-			"2026-12-01T00:03Z", release, "failed_start", high, high, playHistoryTimeLimit, true,
+			"2026-12-01T00:03Z", release, "failed_start", high, high, playHistoryTimeLimit, true, nil,
 		})
 	}
 	sample := h.snapshot()
@@ -490,6 +498,9 @@ func TestPlaybackHistoryFinishedPlay(t *testing.T) {
 	restart := startPlaybackHistory(dir, "v2026.12.4", historyNow, atomicfile.WriteFileAt)
 	defer restart.close()
 	got := restart.snapshot()
+	if got.timing == nil || got.timing.Incidents[0] == nil || *got.timing.Incidents[0] != [4]any{int64(0), int64(0), "early", nil} {
+		t.Fatal("terminal failure timing missing after shutdown and restart")
+	}
 	if got.Degraded || len(got.Daily) != 1 || got.Daily[0][2] != int64(1) ||
 		len(got.Incidents) != 1 || got.Incidents[0][2] != "failed_start" ||
 		got.Incidents[0][4] != nil || got.Incidents[0][5] != nil {
