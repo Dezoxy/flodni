@@ -52,8 +52,12 @@ These are separate follow-ups to isolated failure reproductions.
 2. **Skip contradictory numeric episode guesses.** [DESIGNED] When a
    numeric filename implies a different season from its season folder,
    skip that guess, including for season zero. Keep explicit episode
-   labels and consistent guesses working. Test new filing only and
-   leave existing files and stored records alone.
+   labels and consistent guesses working. Never migrate old files.
+   When the same pack is submitted again, preserve an existing stub
+   and registry row that still identify the old conflicting choice.
+   Report it as already present if nothing else changed. Test mixed
+   packs, packs with only conflicting guesses and new files alongside
+   an old stub. A fresh pack cannot use this exception.
 3. **Record Bridge category compatibility.** [DESIGNED] Test the same
    torrent submitted in two categories in either order. Check the
    client-visible response, category filters and category-change
