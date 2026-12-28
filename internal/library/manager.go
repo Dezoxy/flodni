@@ -937,15 +937,34 @@ func (m *Manager) readReplacementSample(ctx context.Context, hash string, files 
 	return first
 }
 
+// Verify the stub format and mount identity against the known torrent
+// file. Exact size checks here do not choose a playback size policy.
+func matchesEpisodeStream(data []byte, fi os.FileInfo, path, hash string, file FileStat) bool {
+	limits := vfs.SizeLimits{Min: file.Length, Max: file.Length}
+	meta, err := vfs.ParseMetadata(data, fi, path, limits)
+	if err != nil || meta.Size <= 0 || meta.ImdbID != "" {
+		return false
+	}
+	streamHash, index, ok := subtitleStreamIdentity(meta.URL)
+	return ok && streamHash == hash && index == file.ID
+}
+
+func matchesLegacyEpisode(data []byte, fi os.FileInfo, row *metadb.EpisodeEntry, key, path, hash string, file FileStat) bool {
+	return row != nil && row.EpisodeKey == key && row.FilePath == path && canonicalHashKey(row.Hash) == hash &&
+		matchesEpisodeStream(data, fi, path, hash, file)
+}
+
 func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, info *TorrentStats, dropped map[string]bool, retry bool, prepare func() error) (addResult, error) {
 	type episodeFile struct {
-		file    FileStat
-		season  int
-		episode int
-		key     string
-		path    string
+		file     FileStat
+		season   int
+		episode  int
+		key      string
+		path     string
+		conflict bool
 	}
 	var wanted []episodeFile
+	var hasConflict bool
 
 	if req.Episode > 0 {
 		file, err := m.pickFileForEpisode(req, info.FileStats)
@@ -961,15 +980,17 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			// Season 0 with an episode is an explicit S00Exx special: it keeps season 0
 			// and is filed under Season.00, never under the requested season.
 			var season, episode int
+			var conflict bool
 			if req.EpisodeNumbering == "absolute" {
 				season, episode = req.Season, absoluteEpisode(f.Path)
 			} else {
-				season, episode = PackEpisode(f.Path, req.Season)
+				season, episode, conflict = packEpisodeCandidate(f.Path, req.Season)
+				hasConflict = hasConflict || conflict
 			}
 			if episode == 0 {
 				continue
 			}
-			wanted = append(wanted, episodeFile{file: f, season: season, episode: episode})
+			wanted = append(wanted, episodeFile{file: f, season: season, episode: episode, conflict: conflict})
 		}
 		if len(wanted) == 0 {
 			return addResult{}, errf(http.StatusUnprocessableEntity, "no episode file could be named in this torrent")
@@ -978,11 +999,19 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 
 	// One episode, one stub: a pack carrying a proper next to the original would
 	// otherwise write the same path twice, and a rollback could only half-undo it.
+	// Keep the original largest file (first on a tie) for verification and
+	// the best eligible file for a fresh add.
 	best := map[[2]int]episodeFile{}
+	eligible := map[[2]int]FileStat{}
 	for _, w := range wanted {
 		k := [2]int{w.season, w.episode}
 		if cur, ok := best[k]; !ok || w.file.Length > cur.file.Length {
 			best[k] = w
+		}
+		if hasConflict && !w.conflict {
+			if cur, ok := eligible[k]; !ok || w.file.Length > cur.Length {
+				eligible[k] = w.file
+			}
 		}
 	}
 	wanted = wanted[:0]
@@ -1011,6 +1040,13 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 	showDir := filepath.Join(m.cfg.TVDir, ShowFolderName(req.Title, req.FirstAirDate))
 	var skipped []SkippedFile
 	allowed := wanted[:0]
+	// Within this show and release each episode has a distinct basename.
+	// An unrelated registry key may also point at one of these files.
+	type packOutput struct {
+		rel      string
+		verified os.FileInfo
+	}
+	outputs := map[string]packOutput{}
 	replacing := -1
 	for _, w := range wanted {
 		key, err := m.episodeKey(req.Title, w.season, w.episode)
@@ -1024,6 +1060,27 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		prev, _, err := m.cfg.Registry.GetEpisode(key)
 		if err != nil {
 			return addResult{}, errf(http.StatusServiceUnavailable, "cannot read the registry entry for %s: %v", key, err)
+		}
+		if w.conflict {
+			matched := false
+			if tvRoot != nil && prev != nil && prev.FilePath == w.path {
+				rel, err := localMediaPath(m.cfg.TVDir, w.path)
+				if err != nil {
+					return addResult{}, err
+				}
+				data, fi, err := vfs.ReadStubBytesAt(tvRoot, rel)
+				matched = err == nil && matchesLegacyEpisode(data, fi, prev, key, w.path, hash, w.file)
+				if matched {
+					outputs[strings.ToLower(filepath.Base(rel))] = packOutput{rel, fi}
+				}
+			}
+			if !matched {
+				file, ok := eligible[[2]int{w.season, w.episode}]
+				if !ok {
+					continue
+				}
+				w.file, w.conflict = file, false
+			}
 		}
 		if req.Replace != ReplaceAlways {
 			v, err := m.episodeReplacement(tvRoot, req.Replace, w.path, req.QualityScore, prev)
@@ -1044,6 +1101,9 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 	}
 	wanted = allowed
 	if len(wanted) == 0 {
+		if len(skipped) == 0 {
+			return addResult{}, errf(http.StatusUnprocessableEntity, "no episode file could be named in this torrent")
+		}
 		return addResult{skipped: skipped}, nil
 	}
 
@@ -1051,8 +1111,11 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 	// sample proves the release; later episodes need no second check.
 	if replacing >= 0 {
 		seasons := make([]int, len(wanted))
+		// Preserved files are never eligible for a replacement read.
 		for k := range wanted {
-			seasons[k] = wanted[k].season
+			if !wanted[k].conflict {
+				seasons[k] = wanted[k].season
+			}
 		}
 		var sample []FileStat
 		for _, j := range replacementSample(seasons, replacing) {
@@ -1070,6 +1133,22 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		if err != nil {
 			return addResult{}, errf(http.StatusInternalServerError, "cannot open the TV library: %v", err)
 		}
+	}
+	// The original parent can move after verification. Prefer the open
+	// file identity, then check the current rooted paths for an alias.
+	aliasesOutput := func(root *os.Root, name, rel string, target packOutput) (bool, error) {
+		if target.rel == rel {
+			return true, nil
+		}
+		other, err := root.Lstat(name)
+		if err != nil {
+			return false, err
+		}
+		if target.verified != nil && os.SameFile(other, target.verified) {
+			return true, nil
+		}
+		current, err := tvRoot.Lstat(target.rel)
+		return err == nil && os.SameFile(other, current), err
 	}
 	var out, written, complete []AddedFile
 	// Keep the previous state needed to undo this call without touching healthy
@@ -1105,7 +1184,15 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			}
 			var err error
 			if p.hadEntry {
-				err = m.restoreEpisode(tvRoot, p.key, p.entry, p.hadOtherStub)
+				// Only a confirmed alias can bypass the concurrent removal check.
+				alias := false
+				if p.hadOtherStub && len(outputs) > 0 {
+					rel, pathErr := localMediaPath(m.cfg.TVDir, p.entry.FilePath)
+					if target, ok := outputs[strings.ToLower(filepath.Base(rel))]; pathErr == nil && ok {
+						alias, _ = aliasesOutput(tvRoot, rel, rel, target)
+					}
+				}
+				err = m.restoreEpisode(tvRoot, p.key, p.entry, p.hadOtherStub && !alias)
 			} else {
 				err = m.cfg.Registry.DeleteEpisode(p.key)
 			}
@@ -1115,6 +1202,10 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		}
 	}
 
+	// Only a verified old winner makes this an implicit retry. Cleanup
+	// protects every output of a conflicting pack, even on a fresh add.
+	preserving := len(outputs) > 0
+	retry = retry || preserving
 	readyDirs := make(map[string]bool)
 	for _, w := range wanted {
 		path, key := w.path, w.key
@@ -1146,13 +1237,30 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		f := AddedFile{Path: path, FusePath: m.fusePath(path), Size: w.file.Length,
 			FileIndex: w.file.ID, Season: w.season, Episode: w.episode}
 		complete = append(complete, f)
+		matched := false
+		var original episodeFile
+		if hasConflict {
+			original = best[[2]int{w.season, w.episode}]
+		}
+		fallback := original.conflict && !w.conflict
+		if fallback && prev != nil && filepath.Clean(prev.FilePath) == path && canonicalHashKey(prev.Hash) != hash {
+			rollback()
+			return addResult{}, errf(http.StatusConflict, "the registry entry for %s belongs to another release", key)
+		}
 		keepRow := retry && p.hadEntry && canonicalHashKey(p.entry.Hash) == hash && p.entry.FilePath == path
 		keepStub := false
 		if data, fi, err := vfs.ReadStubBytesAt(tvRoot, rel); err == nil {
 			p.stubBytes = data
+			matched = original.conflict && matchesLegacyEpisode(data, fi, prev, key, path, hash, original.file)
 			st, rerr := parseStub(p.stubBytes)
 			keepStub = retry && rerr == nil && st.Hash == hash && st.FileIndex == f.FileIndex && st.Size == f.Size && st.IMDB == ""
-			if retry && st.Hash != "" && st.Hash != hash {
+			if keepStub && preserving {
+				keepStub = matched || matchesEpisodeStream(data, fi, path, hash, w.file)
+			}
+			if keepStub && hasConflict {
+				outputs[strings.ToLower(filepath.Base(rel))] = packOutput{rel, fi}
+			}
+			if (retry || fallback) && st.Hash != "" && st.Hash != hash {
 				rollback()
 				return addResult{}, errf(http.StatusConflict, "the stub for S%02dE%02d belongs to another release", w.season, w.episode)
 			}
@@ -1164,7 +1272,13 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			rollback()
 			return addResult{}, errf(http.StatusInternalServerError, "cannot back up the stub for S%02dE%02d: %v", w.season, w.episode, err)
 		}
-		if keepStub && keepRow {
+		// The old choice can disappear or reappear after planning. Decide
+		// from the same bytes backed up for this write in both directions.
+		if matched != w.conflict {
+			rollback()
+			return addResult{}, errf(http.StatusConflict, "the existing episode for %s changed during the add", key)
+		}
+		if w.conflict || (keepStub && keepRow) {
 			continue
 		}
 		if err := prepare(); err != nil {
@@ -1195,6 +1309,9 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 					return addResult{}, errf(http.StatusInternalServerError, "cannot write the stub for S%02dE%02d: %v", w.season, w.episode, err)
 				}
 				p.stubWritten = true
+			}
+			if hasConflict {
+				outputs[strings.ToLower(filepath.Base(rel))] = packOutput{rel: rel}
 			}
 			written = append(written, f)
 		}
@@ -1242,13 +1359,33 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			// A persisted row can still name the previous TV directory.
 			continue
 		}
+		oldRoot, oldName := tvRoot, oldRel
+		if len(outputs) > 0 {
+			if target, ok := outputs[strings.ToLower(filepath.Base(oldRel))]; ok {
+				// Pin the checked parent until unlink. A directory alias may
+				// change while cleanup waits for probes to finish.
+				oldRoot, err = tvRoot.OpenRoot(filepath.Dir(oldRel))
+				if err != nil {
+					continue
+				}
+				oldName = filepath.Base(oldRel)
+				if alias, err := aliasesOutput(oldRoot, oldName, oldRel, target); err != nil || alias {
+					_ = oldRoot.Close()
+					continue
+				}
+			}
+		}
 		oldHash := canonicalHashKey(p.entry.Hash)
 		unlock := m.removalLocks.Lock(oldHash)
-		st, _ := readStubAt(tvRoot, oldRel)
+		st, _ := readStubAt(oldRoot, oldName)
 		old := ReplacedFile{Path: p.entry.FilePath, Hash: p.entry.Hash, FileIndex: st.FileIndex}
-		_, statErr := tvRoot.Lstat(oldRel)
+		_, statErr := oldRoot.Lstat(oldName)
 		stubWasThere := statErr == nil
-		if err := m.removeStub(p.entry.FilePath, func() error { return tvRoot.Remove(oldRel) }); err != nil {
+		err = m.removeStub(p.entry.FilePath, func() error { return oldRoot.Remove(oldName) })
+		if oldRoot != tvRoot {
+			_ = oldRoot.Close()
+		}
+		if err != nil {
 			unlock()
 			// Leaving it there keeps its torrent alive, which is the safe half of the
 			// failure, but it is a leak either way.

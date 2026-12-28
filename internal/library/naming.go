@@ -259,6 +259,7 @@ func absoluteEpisode(filename string) int {
 // the episode's folder name.
 var (
 	reNameSeparators = regexp.MustCompile(`[._ -]+`)
+	rePackSeasonDir  = regexp.MustCompile(`(?i)^season[._ -]?(\d{1,3})$`)
 	// 01e02: the season without its S (FULCRUM).
 	reBareSeasonEpisode = regexp.MustCompile(`(?i)(?:^|[._ -])(\d{1,2})e(\d{1,3})(?:[._ -]|$)`)
 	// ttscc109: a scene number glued to the show's abbreviation (NoScEnE).
@@ -270,23 +271,33 @@ var (
 // then from a scene number whose leading digits are the pack's season. A name with two
 // different such numbers is left unnamed.
 func PackEpisode(path string, packSeason int) (int, int) {
+	season, episode, conflict := packEpisodeCandidate(path, packSeason)
+	if conflict {
+		return 0, 0
+	}
+	return season, episode
+}
+
+// A conflicting numeric guess can identify a previous filing on a retry.
+// It must never supply a new episode.
+func packEpisodeCandidate(path string, packSeason int) (season, episode int, conflict bool) {
 	if season, episode := ParseSeasonEpisode(filepath.Base(path)); episode > 0 {
-		return season, episode
+		return season, episode, false
 	}
 	if dir := filepath.Base(filepath.Dir(path)); dir != "." && dir != string(filepath.Separator) {
 		if season, episode := ParseSeasonEpisode(dir); episode > 0 {
-			return season, episode
+			return season, episode, false
 		}
 	}
 	if packSeason <= 0 {
-		return 0, 0
+		return 0, 0, false
 	}
 	name := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	if m := reBareSeasonEpisode.FindStringSubmatch(name); m != nil {
 		season, _ := strconv.Atoi(m[1])
 		episode, _ := strconv.Atoi(m[2])
 		if season == packSeason && episode > 0 {
-			return season, episode
+			return season, episode, false
 		}
 	}
 	found := 0
@@ -302,14 +313,24 @@ func PackEpisode(path string, packSeason int) (int, int) {
 			continue
 		}
 		if found != 0 && found != n%100 {
-			return 0, 0
+			return 0, 0, false
 		}
 		found = n % 100
 	}
 	if found == 0 {
-		return 0, 0
+		return 0, 0, false
 	}
-	return packSeason, found
+	// A season folder above the file can rule out a numeric guess, even
+	// across disc subfolders. Explicit episode labels already won above.
+	for dir := range strings.SplitSeq(filepath.Dir(path), string(filepath.Separator)) {
+		if m := rePackSeasonDir.FindStringSubmatch(dir); m != nil {
+			season, _ := strconv.Atoi(m[1])
+			if season != packSeason {
+				return packSeason, found, true
+			}
+		}
+	}
+	return packSeason, found, false
 }
 
 func IsVideoFile(path string) bool {

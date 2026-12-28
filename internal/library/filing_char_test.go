@@ -527,6 +527,49 @@ func TestSeasonPackKeepsTheLargestFileWhenTwoNameTheSameEpisode(t *testing.T) {
 	}
 }
 
+func TestSeasonPackSkipsConflictingNumericGuesses(t *testing.T) {
+	e := newCharEnv(t,
+		FileStat{ID: 1, Path: "p/Season 1/Show.S01E01.mkv", Length: 20 << 20},
+		FileStat{ID: 2, Path: "p/Season 0/101.mkv", Length: 100 << 20},
+		FileStat{ID: 3, Path: "p/Season 2/101.mkv", Length: 80 << 20},
+	)
+	req := AddRequest{Type: "tv", Title: "Show", Hash: charPackHash, Season: 1}
+	resp, err := e.add(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Files) != 1 || resp.Files[0].FileIndex != 1 {
+		t.Fatalf("files = %+v, want only the labelled episode", resp.Files)
+	}
+	path := resp.Files[0].Path
+	if st := readStubOnly(path); st.Hash != charPackHash || st.FileIndex != 1 {
+		t.Fatalf("stub = %+v, want the labelled episode", st)
+	}
+	key := EpisodeKey("Show", 1, 1)
+	row := e.reg.rows[key]
+	if len(e.reg.rows) != 1 || row.Hash != charPackHash || row.FilePath != path {
+		t.Fatalf("rows = %+v", e.reg.rows)
+	}
+	before := readFile(t, path)
+
+	// A second pack with only conflicting guesses cannot replace the episode.
+	e.eng.files = e.eng.files[1:]
+	req.Hash = charOtherHash
+	_, err = e.add(req)
+	if statusOf(t, err) != http.StatusUnprocessableEntity {
+		t.Fatalf("err = %v, want 422", err)
+	}
+	if got := mkvs(t, e.tv); len(got) != 1 || readFile(t, path) != before {
+		t.Fatalf("expected the original stub unchanged, got %v", got)
+	}
+	if len(e.reg.rows) != 1 || e.reg.rows[key] != row {
+		t.Fatalf("registry changed to %+v", e.reg.rows)
+	}
+	if !reflect.DeepEqual(e.eng.removed, []string{charOtherHash}) {
+		t.Fatalf("removed = %v, want only the rejected pack dropped", e.eng.removed)
+	}
+}
+
 func TestMultiSeasonPackFilesEachSeasonUnderItsOwnFolder(t *testing.T) {
 	e := newCharEnv(t,
 		FileStat{ID: 1, Path: "p/Show.S02E01.mkv", Length: 1},

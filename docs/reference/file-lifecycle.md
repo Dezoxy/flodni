@@ -44,12 +44,21 @@ A request that names `replace` or `dry_run` also gets:
 
 `files` lists what this request wrote or, for `already_present`, what was
 already there. A [pack retry](../library/cold-releases.md#file-a-large-tv-pack)
-also includes matching
-entries from the previous attempt. Callers can link each `fuse_path` once.
+also includes matching entries from the previous attempt, including a
+[verified legacy episode](../library/filing.md#filing-and-naming) kept
+when the season folder contradicts a numeric guess. Callers can link each
+`fuse_path` once.
 A refused episode is in `skipped`, never in `files`. A `kept` answer is 200
 with `"files": []`, including a pack with every episode refused. Status is
 201 only when something was written. An unchanged retry, `kept` and a dry
 run are 200.
+
+If a new pack has no identifiable episode after conflicting guesses are
+excluded, the add returns 422. When an eligible file takes the place of
+a rejected guess, an existing stub or registry entry at that path with a
+different full torrent hash causes a 409. An add also returns 409 if the
+verified legacy choice changes between planning and writing. Check the
+existing mapping before retrying.
 
 ## Dry run
 
