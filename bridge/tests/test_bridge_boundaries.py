@@ -595,7 +595,7 @@ class RecoveryBoundaries(LocalBridgeTest):
             backend.poll("queue", {"start": "-1"})
 
     def test_paginated_queue_matches_newest_first_order_over_one_thousand_jobs(self):
-        ids = [f"{i:032x}" for i in range(1000)]
+        ids = [f"{i:012x}" + "0" * 20 for i in range(1000)]
         rows = {uid: self.usenet_row(uid) for uid in ids}
         (self.root / "usenet.json").write_text(json.dumps(rows))
         backend = self.bridge.Usenet(self.key)

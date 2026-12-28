@@ -59,3 +59,37 @@ or restore a matching backup. Compare the jobs against application
 history and staging before removing any obsolete entries. Keep the
 original intact and never truncate the file to fit the limit.
 Run [the staging check](staging.md) before restarting one instance.
+
+## Usenet journal recovery
+
+Implemented in source. A missing `usenet.json` starts an empty queue.
+Otherwise Bridge requires a regular UTF-8 JSON file of at most 16 MiB,
+with unique job IDs and no repeated fields. It validates every job before
+recovery. Queued jobs return on hold, as do older failed jobs marked
+temporary or interrupted. Recovery must fit the same limit before Bridge
+replaces the journal, counts interruptions or cleans up held links.
+
+Within each category, the release name and first 12 ID characters
+identify the staging folder. Bridge rejects a journal if two jobs share
+that folder, including aliases under Unicode normalization and case
+folding. Otherwise cleanup of a held job could remove another job's
+links. New uploads try up to eight IDs to avoid existing job IDs,
+reserved folders and entries left on disk. Removing a queued job keeps
+its ID reserved until the worker finishes, so a late probe cannot update
+another job. If no ID is free, SAB returns HTTP 500 without accepting
+the job.
+
+Bridge uses compact UTF-8 JSON near the limit and reserves room for each
+queued job to finish, fail or go on hold. If a new job cannot fit, SAB
+returns HTTP 500 without submitting it to Core. Check `journal_failure`
+under [Usenet activity](dashboard.md#usenet-activity), available disk
+space and the journal size. This limit is separate from the NZB upload
+limit. An identical upload can still return an existing active job ID.
+
+If the journal is invalid or recovery cannot save it, enabled SAB requests
+return HTTP 503. The original journal and staging links remain intact.
+Torrent service can continue. Stop Bridge before repairs and back up state
+and staging together. Check permissions, file type and size. Repair a copy
+offline or restore a matching backup. Keep the original file intact even
+when it exceeds the limit. Compare jobs against client history and staging,
+run [the staging check](staging.md) and restart one instance.
