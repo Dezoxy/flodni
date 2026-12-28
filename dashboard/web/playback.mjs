@@ -158,7 +158,7 @@ function rate(bytes) {
   return bits < 1000000 ? (bits / 1000).toFixed(1) + ' kbps' : (bits / 1000000).toFixed(1) + ' Mbps';
 }
 
-async function readPlayback(signal, request) {
+async function readPlayback(signal, request, capture) {
   const started = Date.now();
   try {
     const response = await request('/api/core', {
@@ -169,6 +169,7 @@ async function readPlayback(signal, request) {
     if (response.status === 401) return message('login');
     if (!response.ok) return message('unavailable');
     const core = await response.json();
+    capture?.(core);
     const receivedAt = Date.now();
     return playback(core, Math.max(0, receivedAt - started), receivedAt);
   } catch (error) {
@@ -180,7 +181,7 @@ export function watchPlayback(signal, receive, visibility = document, request = 
   receive(message('loading'));
   return watchVisible(signal, visibility, {
     updates, valid: data => data.total !== null,
-    read: child => readPlayback(child, request),
+    read: (child, capture) => readPlayback(child, request, capture),
     pause() {
       receive(message('loading'));
       return 'Playback paused while hidden.';

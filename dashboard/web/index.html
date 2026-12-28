@@ -57,6 +57,10 @@
           <nav id="results" aria-label="Matching views" hidden></nav>
         </div>
       </search>
+      <button id="pin" type="button" aria-controls="comparison" aria-disabled="true" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 21 6-6m-4-4 8 8 1-5 5-5 2-1-5-5-1 2-5 5Z"/></svg>
+        <span>Pin baseline</span>
+      </button>
       <div class="refresh-actions">
         <button id="pause" type="button" aria-describedby="update" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14M16 5v14" stroke-width="3"/></svg>
@@ -69,6 +73,15 @@
         </button>
       </div>
     </header>
+    <section id="comparison" class="panel" aria-labelledby="comparison-title" hidden>
+      <div class="panel-head">
+        <h2 id="comparison-title">Core traffic comparison</h2>
+        <p id="comparison-times"></p>
+        <button id="clear-baseline" type="button" aria-label="Clear baseline">Clear</button>
+      </div>
+      <p id="comparison-note"></p>
+      <dl></dl>
+    </section>
     <p id="announcement" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></p>
     <main id="content" tabindex="-1">
       <noscript>Enable JavaScript to use Flodni Dashboard.</noscript>

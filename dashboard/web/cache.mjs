@@ -115,7 +115,7 @@ export function cacheSnapshot(core, elapsedMs = 0) {
 const invalid = 'Invalid Core response. Check the Dashboard and Core versions.';
 const unavailable = 'Core unavailable. Check the connection and refresh.';
 
-export async function loadCache(signal, request = fetch) {
+export async function loadCache(signal, request = fetch, capture) {
   if (signal.aborted) return;
   const started = Date.now();
   try {
@@ -129,6 +129,7 @@ export async function loadCache(signal, request = fetch) {
     if (response.status === 404) return { error: 'Configure the Core connection to see cache usage.' };
     if (!response.ok) return { error: unavailable };
     const core = await response.json();
+    capture?.(core);
     if (!signal.aborted) return cacheSnapshot(core, Math.max(0, Date.now() - started)) ?? { error: invalid };
   } catch (error) {
     if (signal.aborted) return;
@@ -519,7 +520,7 @@ function engineDetails({ memory: m, fetch: f, data_slot, wake_lifecycle, age_ms 
 export function watchCache(signal, receive, visibility = document, request = fetch, updates) {
   return watchVisible(signal, visibility, {
     updates,
-    read: child => loadCache(child, request),
+    read: (child, capture) => loadCache(child, request, capture),
     pause: () => receive(null),
     receive(data, expire) {
       if (data?.engine_health) {

@@ -156,7 +156,7 @@ function duration(seconds) {
   return seconds >= 60 ? Math.floor(seconds / 60) + 'm' : seconds + 's';
 }
 
-async function read(signal, request) {
+async function read(signal, request, capture) {
   const started = Date.now();
   try {
     const response = await request('/api/core', {
@@ -168,6 +168,7 @@ async function read(signal, request) {
     if (response.status === 403) return [null, 'Access denied. Check the proxy settings.'];
     if (response.ok) {
       const core = await response.json();
+      capture?.(core);
       const receivedAt = Date.now();
       const data = summary(core, Math.max(0, receivedAt - started) / 1000, receivedAt);
       if (data) return [data];
@@ -182,7 +183,7 @@ async function read(signal, request) {
 export function watch(signal, receive, visibility = document, request = fetch, updates) {
   return watchVisible(signal, visibility, {
     updates, valid: ([data]) => !!data,
-    read: child => read(child, request),
+    read: (child, capture) => read(child, request, capture),
     pause: () => receive(null, updates?.paused ? 'No Core sample.' : 'Overview paused while hidden.'),
     receive([data, error], expire) {
       if (data?.swarm) {

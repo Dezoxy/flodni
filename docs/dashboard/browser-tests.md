@@ -37,7 +37,14 @@ choices, artwork, chart ranges, reader motion and opening Playback details
 after the usual expiry time. It also delays the first check on each view,
 pauses before it completes and verifies the empty state. On Usenet it
 delays each source separately and checks that the other result survives.
-Manual views have no pause control.
+Manual views have no pause or baseline control.
+
+The traffic checks pin a baseline by keyboard, compare a live poll and a
+paused manual update, and verify measured zeroes and both sample times.
+They exercise both themes and the 320-pixel layout. A counter reset, a
+same-version Core restart with larger counters and a failed poll must
+suppress differences. The suite checks replacement, clearing, keyboard
+focus, unchanged browser storage and clearing on a view change.
 
 - `/` opens Overview with the **Screening Room** heading. A five-session
   sample shows two featured sessions without Plex artwork and keeps all

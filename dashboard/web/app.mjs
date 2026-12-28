@@ -30,7 +30,8 @@ const coreRefresh = 'Core every ' + pollMs / 1000 + ' s';
 // A view has one display clock, even when Core and Bridge finish separately.
 // Parsing and request timeouts always use real time. Local interactions use
 // the frozen clock until a new Core response replaces the displayed sample.
-export function liveUpdates(signal, changed) {
+export function liveUpdates(signal, changed, comparison) {
+  if (comparison?.current) comparison.refresh();
   const sources = [];
   const timers = new Set();
   const pauseHandlers = [];
@@ -64,10 +65,11 @@ export function liveUpdates(signal, changed) {
       sources.push(source);
       changed();
     },
-    sample(valid) {
+    sample(valid, sample) {
       const wasFrozen = frozenAt !== null;
       receivedAt = valid ? Date.now() : null;
       frozenAt = paused ? Date.now() : null;
+      comparison?.observe(valid ? sample : null);
       if (wasFrozen) changed();
     },
     pause() {
@@ -76,6 +78,7 @@ export function liveUpdates(signal, changed) {
       frozenAt ??= Date.now();
       for (const source of sources) source.stop();
       clearTimers();
+      if (receivedAt === null) comparison?.observe(null);
       for (const handler of pauseHandlers) handler();
       changed();
     },
@@ -116,16 +119,20 @@ export function watchVisible(signal, visibility, {
     if (pending || signal.aborted || visibility.hidden) return;
     const controller = new AbortController();
     pending = controller;
-    const data = await read(controller.signal);
+    const started = Date.now();
+    let sample = null;
+    const data = await read(controller.signal, core => {
+      sample = trafficSample(core, started, Date.now());
+    });
     if (controller.signal.aborted) return;
     pending = null;
     clearTimeout(expiry);
     completed = true;
-    if (!once) updates?.sample(valid(data));
     // Mobile WebKit can reset the viewport while a view replaces its rows.
     // Sample after the request so scrolling during a slow poll still counts.
     const viewport = repeat ? visibility.defaultView : null;
     const top = viewport?.scrollY;
+    if (!once) updates?.sample(valid(data), sample);
     const result = receive(data, expire);
     if (top > 0 && viewport.scrollY !== top) viewport.scrollTo(viewport.scrollX, top);
     return result;
@@ -351,11 +358,82 @@ export function themePreference(value) {
   return ['light', 'dark', 'auto'].includes(value) ? value : 'dark';
 }
 
+const coreVersion = /^(dev|v?\d{4}\.([1-9]|1[0-2])\.\d{1,10})$/;
 const services = [
   { name: 'Dashboard', path: '/api/version', version: /^\d{4}\.([1-9]|1[0-2])\.\d{1,8}$/ },
-  { name: 'Core', path: '/api/core', version: /^(dev|v?\d{4}\.([1-9]|1[0-2])\.\d{1,10})$/ },
+  { name: 'Core', path: '/api/core', version: coreVersion },
   { name: 'Bridge', path: '/api/bridge', version: /^\d{4}\.([1-9]|1[0-2])\.\d{1,10}$/ },
 ];
+
+const comparisonFields = [
+  ['torrent_bytes', 'Torrent download'], ['usenet_bytes', 'Usenet download'],
+  ['torrent_delivery_bytes', 'Torrent via FUSE'], ['usenet_delivery_bytes', 'Usenet via FUSE'],
+];
+
+// Core takes all four totals together. Only traffic supplies their age.
+// Copy values at parse time, and commit only after the poll survives abort.
+export function trafficSample(core, started, received) {
+  const { version, uptime_seconds: uptime, traffic, io } = core ?? {};
+  const age = traffic?.age_ms;
+  if (typeof version !== 'string' || !coreVersion.test(version) || count(uptime) === null ||
+      count(started) === null || count(received) === null || received < started ||
+      count(age) === null || age + received - started > 6000 || age >= (uptime + 1) * 1000 ||
+      !count(traffic.interval_ms) || traffic.interval_ms > 6000) return null;
+  const totals = comparisonFields.map(([key]) => count(io?.[key]));
+  return totals.includes(null) ? null : { version, uptime, started, received, at: received - age, totals };
+}
+
+// Whole-second uptime can round in either direction. A possible restart
+// inside the request window is enough to withhold the difference.
+function discontinuity(previous, next) {
+  if (next.version !== previous.version) return 'version';
+  if (next.started < previous.received) return 'clock';
+  const elapsed = next.received - previous.started;
+  const advance = next.uptime - previous.uptime;
+  if (advance < Math.floor((next.started - previous.received) / 1000) ||
+      next.uptime * 1000 <= elapsed) return 'restart';
+  if (advance > Math.ceil(elapsed / 1000) || next.at < previous.at - (previous.received - previous.started)) return 'clock';
+  if (next.totals.some((n, i) => n < previous.totals[i])) return 'reset';
+  return null;
+}
+
+export function trafficComparison(changed = () => {}) {
+  let baseline = null, current = null, reason = null, refreshing = false;
+  return {
+    get baseline() { return baseline; },
+    get current() { return refreshing ? null : current; },
+    get reason() { return reason; },
+    get changes() {
+      if (refreshing || !baseline || reason || current.at - (current.received - current.started) <= baseline.at) return null;
+      return current.totals.map((n, i) => n - baseline.totals[i]);
+    },
+    refresh() {
+      // The new view is empty. Keep the last result only to detect resets.
+      refreshing = true;
+      changed();
+    },
+    observe(next) {
+      refreshing = false;
+      // Even if counters later pass the original totals, keep a break
+      // visible until the viewer chooses a new starting point.
+      if (baseline && !reason) {
+        reason = next ? discontinuity(current, next) || discontinuity(baseline, next) : 'gap';
+      }
+      current = next;
+      changed();
+    },
+    pin() {
+      if (refreshing || !current) return;
+      baseline = current;
+      reason = null;
+      changed();
+    },
+    clear() {
+      baseline = reason = null;
+      changed();
+    },
+  };
+}
 
 const routeLabels = {
   core: 'Core summary', bridge: 'Bridge summary', movies: 'Movies', tv: 'TV', artwork: 'Artwork',
@@ -823,6 +901,91 @@ function appearance() {
   }
 }
 
+const comparisonNotice = {
+  gap: 'Gap in Core samples.',
+  restart: 'Core restart detected or uptime no longer matches.',
+  version: 'Core version changed.',
+  reset: 'Counter reset detected.',
+  clock: 'Sample times no longer agree.',
+};
+
+function comparisonSize(n, compact = false) {
+  if (n < 1024) return n + ' B';
+  const unit = Math.floor(Math.log2(n) / 10);
+  const scaled = n / 1024 ** unit;
+  return (compact ? Number(scaled.toFixed(3)) : scaled.toFixed(1)) + ' ' +
+    ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'][unit];
+}
+
+// A small increment can disappear when the two totals are rounded.
+function comparisonRange(from, to) {
+  const [a, unit] = comparisonSize(from, true).split(' ');
+  const [b, endUnit] = comparisonSize(to, true).split(' ');
+  const start = unit === endUnit ? a : a + ' ' + unit;
+  const end = b + ' ' + endUnit;
+  const text = start === b ? (from === to ? end + ' total' : '≈ ' + end + ' total') : start + ' → ' + end;
+  const range = element('span', '', text);
+  range.title = from + ' B → ' + to + ' B';
+  return range;
+}
+
+function comparisonTime(label, sample) {
+  const box = element('span', '', label + ' ');
+  if (!sample) {
+    box.append('unavailable');
+    return box;
+  }
+  const date = new Date(sample.at);
+  const time = element('time', '', date.toLocaleTimeString([], { hourCycle: 'h23' }));
+  time.dateTime = date.toISOString();
+  time.title = 'Estimated sample time ' + date.toLocaleString() + ' · Core ' + sample.version;
+  box.append(time);
+  return box;
+}
+
+function showComparison({ baseline, current, changes, reason }) {
+  const panel = byId('comparison');
+  const pin = byId('pin');
+  const label = baseline ? 'Replace baseline' : 'Pin baseline';
+  pin.querySelector('span').textContent = label;
+  pin.setAttribute('aria-label', label);
+  pin.setAttribute('aria-disabled', String(!current));
+  pin.title = current ? label : 'A fresh Core traffic sample is required';
+  pin.setAttribute('aria-description', current ? 'Compare Core traffic in this view' : pin.title);
+  pin.classList.toggle('pinned', !!baseline);
+  panel.hidden = !baseline;
+  const times = byId('comparison-times');
+  const note = byId('comparison-note');
+  const metrics = panel.querySelector('dl');
+  if (!baseline) {
+    times.replaceChildren();
+    note.textContent = '';
+    metrics.replaceChildren();
+    return;
+  }
+  times.replaceChildren(comparisonTime('Baseline', baseline), comparisonTime('Current', current));
+  const message = reason ? comparisonNotice[reason] + (current ? ' Replace the baseline to compare again.' :
+    ' Waiting for fresh Core traffic data.') : changes ? 'Change since baseline' : 'Waiting for a later sample';
+  if (message !== note.textContent) {
+    note.textContent = message;
+    byId('announcement').textContent = message;
+  }
+  note.classList.toggle('interrupted', !!reason);
+  metrics.replaceChildren(...comparisonFields.map(([, title], i) => {
+    const row = element('div');
+    const before = baseline.totals[i];
+    const value = element('dd');
+    if (changes) {
+      value.append(element('strong', '', (changes[i] ? '+' : '') + comparisonSize(changes[i])),
+        comparisonRange(before, current.totals[i]));
+    } else {
+      value.append(element('span', '', 'Baseline ' + comparisonSize(before, true)));
+    }
+    row.append(element('dt', '', title), value);
+    return row;
+  }));
+}
+
 function start() {
   appearance();
   const restore = navigation();
@@ -836,8 +999,19 @@ function start() {
   const content = byId('content');
   const refresh = byId('refresh');
   const pause = byId('pause');
+  const pin = byId('pin');
   const announcement = byId('announcement');
-  let active, currentView, selection, controls;
+  let active, currentView, selection, controls, comparison;
+  pin.onclick = () => {
+    if (pin.getAttribute('aria-disabled') === 'true') return;
+    comparison.pin();
+    announcement.textContent = 'Baseline pinned. Waiting for a later Core sample.';
+  };
+  byId('clear-baseline').onclick = () => {
+    comparison.clear();
+    pin.focus();
+    announcement.textContent = 'Baseline cleared.';
+  };
   function inspectSession(target) {
     selection = target;
     location.hash = 'playback';
@@ -859,6 +1033,10 @@ function start() {
     active?.abort();
     // Cached views can replace a long page without ever shrinking the document.
     if (currentView && currentView !== view) window.scrollTo(0, 0);
+    if (currentView !== view) {
+      comparison = trafficComparison(() => showComparison(comparison));
+      showComparison(comparison);
+    }
     currentView = view;
     active = new AbortController();
     const { signal } = active;
@@ -867,7 +1045,8 @@ function start() {
     byId('title').textContent = view.id === 'overview' ? 'Screening Room' : view.title;
     const update = byId('update');
     update.textContent = view.refresh;
-    pause.hidden = true;
+    pause.hidden = pin.hidden = true;
+    pin.setAttribute('aria-disabled', 'true');
     const workspace = byId('workspace');
     workspace.removeAttribute('data-paused');
     workspace.removeAttribute('data-frozen');
@@ -880,7 +1059,7 @@ function start() {
     function updateControls() {
       if (signal.aborted) return;
       const { paused, frozen, busy, receivedAt } = controls;
-      pause.hidden = false;
+      pause.hidden = pin.hidden = false;
       if (!paused && !controlled) {
         pause.querySelector('span').textContent = 'Pause updates';
         return;
@@ -899,13 +1078,14 @@ function start() {
         const stamp = element('span', '', sample);
         if (receivedAt !== null) stamp.title = 'Core received ' + new Date(receivedAt).toLocaleString();
         update.replaceChildren(element('strong', '', 'Paused'), stamp);
-        announcement.textContent = busy ? 'Updates paused. Checking once…' : 'Updates paused. ' + sample + '.';
+        const notice = comparison.reason ? ' ' + byId('comparison-note').textContent : '';
+        announcement.textContent = busy ? 'Updates paused. Checking once…' : 'Updates paused. ' + sample + '.' + notice;
       } else {
         update.textContent = frozen ? 'Refreshing…' : view.refresh;
         announcement.textContent = frozen ? 'Resuming updates…' : 'Automatic updates resumed.';
       }
     }
-    controls = view.refresh === coreRefresh ? liveUpdates(signal, updateControls) : null;
+    controls = view.refresh === coreRefresh ? liveUpdates(signal, updateControls, comparison) : null;
     const connection = byId('connection');
     connection.hidden = true;
     connection.textContent = '';
@@ -930,7 +1110,8 @@ function start() {
       if (!signal.aborted && !controlled) announcement.textContent = message || view.title + ' refreshed.';
     } catch {
       if (!signal.aborted) {
-        pause.hidden = true;
+        pause.hidden = pin.hidden = true;
+        comparison.clear();
         controls = null;
         controlled = false;
         update.textContent = 'Manual refresh';
