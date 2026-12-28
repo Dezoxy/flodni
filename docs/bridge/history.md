@@ -107,6 +107,48 @@ or possible savings.
 [Synthetic checks](../../bridge/tests/test_nzb_repeats.py) cover replay,
 restart, removal, partial evidence and changes during the scan.
 
+## Jobs by submission date
+
+**Implemented in source.** [Import trends](../dashboard/trends.md) follows
+each durably accepted job on its original UTC claim day. Bridge takes the
+date once per batch before saving the journal. A sync across midnight can
+place the separate `jobs` event on the following day. A real retry counts
+again. A duplicate item, busy response or unsuccessful save adds no claim.
+A season pack counts as one job regardless of episode count.
+
+Each job has one current outcome.
+
+- **Pending** includes filing, readiness checks, holds and staged jobs
+  waiting for removal. A live history poll cannot settle this count.
+- **Imported** requires a final client check confirming every target.
+  **Failed** includes saved torrent filing failures, saved NZB rejections
+  and final checks confirming every target failed.
+- **Mixed** means both imports and failures. **Partial** means results
+  for only some targets without a mixture of successes and failures.
+- **Unknown** includes removal before staging, missing or ambiguous
+  evidence, disabled or timed out checks and dropped final checks. On
+  removal a pending job first becomes unknown. Only its own queued final
+  check can update that result, using the original removal cutoff.
+
+The private mode-0600 `submissions.json` in `STATE_DIR` holds 30 UTC
+dates, including today. It keeps totals for closed outcomes. For up to
+2,048 pending jobs per journal it keeps the claim day and category with
+opaque tags tied to that journal generation. Further claims count as
+unknown. The 512 KiB file contains no raw job IDs, titles, paths, client
+history rows or provider data. Treat the tags as private. Older versions
+ignore this file. The job journals, `stats.json` and `--stats` retain their
+existing formats.
+
+Like the other counters, this history is best effort. A separate writer
+checks for changes every 30 seconds. Shutdown allows one second for its
+final save. A crash or slow disk can lose recent observations. Restoring
+or replacing a journal, rolling back or missing a save can leave pending
+tags without a matching generation. Those jobs become unknown. Bridge
+does not reconstruct claim days for older jobs. It omits unavailable
+submission counts and leaves an unsafe, malformed or unexpectedly changed
+file alone. Filing continues. Preserve the private state before inspecting
+it and restart after correcting the cause.
+
 ## Usenet admission counts
 
 When Usenet is available, Bridge keeps a separate version 1

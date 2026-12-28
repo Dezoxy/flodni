@@ -36,7 +36,7 @@ function midnight(day) {
   return Number.isFinite(time) && new Date(time).toISOString().startsWith(day) ? time : NaN;
 }
 
-export function historyData(body) {
+function eventHistory(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return invalid();
   const history = body.history;
   if (history === undefined && Array.isArray(body.jobs)) {
@@ -65,6 +65,72 @@ export function historyData(body) {
     rows.set(key, counts);
   }
   return { today, rows };
+}
+
+const outcomes = {
+  accepted: 'Accepted', pending: 'Pending', imported: 'Imported', failed: 'Failed',
+  mixed: 'Mixed', partial: 'Partial', unknown: 'Unknown',
+};
+
+function submissionData(section) {
+  const today = midnight(section?.today);
+  if (!Number.isFinite(today) || Object.keys(section).length !== 2 ||
+      !Array.isArray(section.rows) || section.rows.length > 120) return null;
+  const rows = new Map();
+  for (const row of section.rows) {
+    const time = midnight(row?.day);
+    if (!Number.isFinite(time) || time > today || time < today - 29 * dayMS ||
+        Object.keys(row).length !== 4 || !['sonarr', 'radarr'].includes(row.app) ||
+        !['torrent', 'usenet'].includes(row.protocol)) return null;
+    const key = row.day + '/' + row.app + '-' + row.protocol;
+    const c = row.counts;
+    if (rows.has(key) || !c || Object.keys(c).length !== 7 || !c.accepted ||
+        !Object.keys(outcomes).every(k => Number.isSafeInteger(c[k]) && c[k] >= 0) ||
+        c.pending + c.imported + c.failed + c.mixed + c.partial + c.unknown !== c.accepted) return null;
+    rows.set(key, c);
+  }
+  return { today, rows };
+}
+
+export function historyData(body) {
+  const events = eventHistory(body);
+  const submissions = submissionData(body?.submissions);
+  if (!submissions) return events;
+  if (events.error) return { today: submissions.today, rows: new Map(), issue: events.error, submissions };
+  return events.today === submissions.today ? { ...events, submissions } : events;
+}
+
+function importRate(counts, gap) {
+  if (!counts || gap || counts.pending || counts.mixed || counts.partial || counts.unknown) return null;
+  const tenths = counts.imported * 1000n / counts.accepted;
+  if (counts.imported && !tenths) return '<0.1%';
+  return Number(tenths) / 10 + '%';
+}
+
+export function submissionSeries(data, span, source) {
+  if (!data.submissions) return null;
+  const keys = source === 'all' ? Object.keys(sources) : [source];
+  const empty = () => Object.fromEntries(Object.keys(outcomes).map(k => [k, 0n]));
+  const unavailable = Boolean(data.issue);
+  let total = null, gap = false;
+  const days = series(data, span, 'jobs', source).days.map(({ day }) => {
+    let counts = null, mismatch = false;
+    for (const key of keys) {
+      const row = day + '/' + key;
+      const c = data.submissions.rows.get(row);
+      if (!unavailable && c?.accepted !== data.rows.get(row)?.jobs) mismatch = true;
+      if (!c) continue;
+      counts ??= empty();
+      total ??= empty();
+      for (const k of Object.keys(outcomes)) {
+        counts[k] += BigInt(c[k]);
+        total[k] += BigInt(c[k]);
+      }
+    }
+    gap ||= mismatch;
+    return { day, counts, gap: mismatch, rate: importRate(counts, mismatch || unavailable) };
+  });
+  return { days, total, gap, unavailable, rate: importRate(total, gap || unavailable) };
 }
 
 // An absent count means no recorded observation. It cannot establish
@@ -291,6 +357,43 @@ function panel(title, control) {
   return { node, body };
 }
 
+function submissionPanel(panel, sample, source) {
+  if (!sample) {
+    panel.body.replaceChildren(el('p', 'tr-note muted', 'Submission dates unavailable. Event counts alone cannot show an import rate.'));
+    return;
+  }
+  const period = el('select', 'tr-select');
+  period.setAttribute('aria-label', 'Submission date in UTC');
+  period.append(new Option('All selected days', ''));
+  for (const { day } of sample.days.toReversed()) period.append(new Option(day + ' UTC', day));
+  const title = el('div', 'tr-period');
+  title.append(el('strong', '', columns[source]), period);
+  const stats = el('dl', 'tr-outcomes');
+  const status = el('p', 'tr-result');
+  status.setAttribute('role', 'status');
+  function select() {
+    const chosen = sample.days.find(d => d.day === period.value);
+    const { gap, rate } = chosen || sample;
+    const counts = chosen ? chosen.counts : sample.total;
+    stats.replaceChildren(...Object.entries(outcomes).map(([key, label]) => {
+      const pair = el('div');
+      pair.append(el('dt', '', label), el('dd', '', format(counts?.[key] ?? null)));
+      return pair;
+    }));
+    status.textContent = sample.unavailable ? 'Event history unavailable. Coverage and rate cannot be checked.' :
+      gap ? 'Coverage gap · Accepted jobs and event counts disagree. Rate unavailable.' :
+      !counts ? 'No submission records for this selection.' :
+      rate === null ? 'Rate unavailable while results are pending or inconclusive.' :
+      'Imported ' + format(counts.imported) + ' of ' + format(counts.accepted) + ' recorded jobs · ' + rate;
+  }
+  period.onchange = select;
+  select();
+  panel.body.replaceChildren(title, stats, status, el('p', 'muted',
+    'Best effort by claim day in UTC, including retries. Today is partial. Pending includes holds and staged jobs awaiting removal. ' +
+    'Failed includes filing failures and client failures. Only the final check of client history through removal can confirm import. ' +
+    'Missing evidence stays unknown. A dash means no records. After a crash both records can miss recent claims.'));
+}
+
 async function render(container, { signal }) {
   container.replaceChildren(el('p', 'panel tr-note muted', 'Checking Bridge history…'));
   const data = await readHistory(signal);
@@ -315,6 +418,8 @@ async function render(container, { signal }) {
   sourceSelect.append(...Object.entries(columns).map(([key, title]) => new Option(title, key)));
   sourceSelect.onchange = () => { source = sourceSelect.value; display(); };
   const comparisonPanel = panel('Staging and confirmed imports', sourceSelect);
+  const submissions = panel('Jobs by submission date');
+  submissions.node.classList.add('tr-submissions');
   comparisonPanel.node.classList.add('tr-comparison');
   const eventGroup = choices('Event group', { Jobs: 'Jobs', Stages: 'Stages', Rows: 'Rows' }, group, key => {
     group = key;
@@ -359,7 +464,8 @@ async function render(container, { signal }) {
   function display() {
     if (span !== previousSpan || source !== previousSource) {
       sourceSelect.value = source;
-      compareChart(comparisonPanel.body, comparison(data, span, source));
+      submissionPanel(submissions, submissionSeries(data, span, source), source);
+      if (!data.issue) compareChart(comparisonPanel.body, comparison(data, span, source));
       previousSpan = span;
       previousSource = source;
     }
@@ -381,7 +487,13 @@ async function render(container, { signal }) {
     showBreakdown();
   }
   container.classList.add('tr-view');
-  container.replaceChildren(controls, comparisonPanel.node, main, detail);
+  if (data.issue) {
+    submissions.node.firstChild.append(sourceSelect);
+    container.replaceChildren(controls, submissions.node, el('p', 'panel issue', data.issue));
+    display();
+    return data.issue;
+  }
+  container.replaceChildren(controls, comparisonPanel.node, submissions.node, main, detail);
   display();
   return data.rows.size ? 'Import trends refreshed. Seven UTC days, including today so far.' :
     'No events recorded in the last 30 UTC days.';

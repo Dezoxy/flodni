@@ -242,6 +242,9 @@ func bridgeFields(in fields, out output, secrets []string) bool {
 	if history := historyProjection(object(in["history"])); history != nil {
 		out["history"] = history
 	}
+	if submissions := submissionsProjection(object(in["submissions"])); submissions != nil {
+		out["submissions"] = submissions
+	}
 	projectBridgeActivity(in, out)
 	return true
 }

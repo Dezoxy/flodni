@@ -185,6 +185,18 @@ class DashboardHistoryChecks(LocalBridgeTest):
             }
             for i in range(30)
         }
+        b.Bridge.submissions = submissions = b.SubmissionDays(self.counts.directory)
+        submissions.days = {
+            day: {
+                category: {
+                    **dict.fromkeys(b.SUBMISSION_FIELDS, largest // 6),
+                    "accepted": largest,
+                    "pending": largest // 6 + largest % 6,
+                }
+                for category in groups
+            }
+            for day, groups in self.counts.days.items()
+        }
         for i in range(200):
             self.news.jobs[i] = {
                 "name": "é" * 80,
@@ -258,6 +270,8 @@ class DashboardHistoryChecks(LocalBridgeTest):
             self.assertEqual(row["age_seconds"], packs["status"]["sampled_at"] - 1)
             self.assertEqual(row["import_evidence"], evidence)
         self.assertEqual(packs["history"], snapshot["history"])
+        self.assertEqual(len(snapshot["submissions"]["rows"]), 120)
+        self.assertEqual(packs["submissions"], snapshot["submissions"])
         self.assertEqual(packs["usenet_admission"], admission)
         self.assertIn("usenet_activity", packs)
         self.assertEqual(packs["mounted_activity"], mounted.snapshot_locked())

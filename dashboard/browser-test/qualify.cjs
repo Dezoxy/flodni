@@ -755,6 +755,15 @@ async function usenet(page, lab) {
 }
 
 async function trends(page) {
+  const submitted = page.getByLabel('Submission date in UTC');
+  const results = page.locator('.tr-outcomes dd');
+  const rate = page.locator('.tr-result');
+  assert.deepEqual(await results.allTextContents(), ['17', '1', '7', '6', '1', '1', '1']);
+  assert.match(await rate.innerText(), /inconclusive/);
+  await submitted.selectOption('2027-01-01');
+  assert.match(await rate.innerText(), /No submission records/);
+  await submitted.press('Tab');
+  assert.ok(!(await submitted.evaluate(el => el === document.activeElement)));
   const days = page.locator('.tr-pair');
   const inspect = page.locator('.tr-inspect');
   assert.equal(await days.count(), 7);
@@ -773,8 +782,11 @@ async function trends(page) {
   assert.equal(await total.innerText(), '17');
   await click(page, '30 days');
   assert.equal(await total.innerText(), '28');
+  assert.match(await rate.innerText(), /Coverage gap/);
   assert.equal(await days.count(), 30);
   await page.setViewportSize({ width: 320, height: 844 });
+  await submitted.selectOption('2026-12-27');
+  assert.deepEqual(await results.allTextContents(), ['5', '0', '1', '2', '1', '1', '0']);
   const totals = page.locator('.tr-pair-totals dd');
   assert.equal((await totals.first().boundingBox()).y, (await totals.last().boundingBox()).y);
   await days.last().press('Home');
@@ -785,6 +797,8 @@ async function trends(page) {
   assert.equal(await total.innerText(), '12');
   await page.getByRole('button', { name: /Sonarr · Usenet/ }).click();
   assert.equal(await total.innerText(), '5');
+  assert.match(await rate.innerText(), /Imported 3 of 5 recorded jobs · 60%/);
+  assert.match(await page.locator('.tr-submissions .muted').innerText(), /both records can miss recent claims/i);
   assert.equal(await days.count(), 1);
   assert.match(await inspect.innerText(), /Staged · 4/);
   assert.match(await inspect.innerText(), /Confirmed · 1/);

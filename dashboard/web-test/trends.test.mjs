@@ -123,3 +123,48 @@ test('the UTC comparison pairs independent observations without inventing matchi
   assert.equal(comparison(source, 30, 'sonarr-usenet').staged, 4n);
   assert.equal(comparison(source, 30, 'radarr-usenet').confirmed, null);
 });
+
+test('submission days preserve denominators and withhold rates when outcomes or coverage are incomplete', async () => {
+  const { submissionSeries } = await import('../web/trends.mjs');
+  const counts = { accepted: 5, pending: 0, imported: 4, failed: 1, partial: 0, mixed: 0, unknown: 0 };
+  const make = rows => historyData({ history, submissions: { today, rows } });
+  const clean = make([{ ...row, counts }]);
+  const one = submissionSeries(clean, 1, 'sonarr-usenet');
+  assert.equal(one.total.accepted, 5n);
+  assert.equal(one.total.unknown, 0n);
+  assert.equal(one.rate, '80%');
+  const gap = submissionSeries(clean, 7, 'all');
+  assert.equal(gap.gap, true);
+  assert.equal(gap.rate, null);
+  assert.equal(gap.days[0].counts, null);
+  assert.equal(submissionSeries(clean, 1, 'radarr-torrent').total, null);
+  for (const key of ['pending', 'mixed', 'partial', 'unknown']) {
+    const partial = make([{ ...row, counts: { ...counts, imported: 3, [key]: 1 } }]);
+    assert.equal(submissionSeries(partial, 1, 'sonarr-usenet').rate, null);
+  }
+  assert.equal(submissionSeries(data, 7, 'all'), null);
+  for (const bad of [{...counts, pending: null}, {...counts, unknown: 1}, {...counts, private: 0}]) {
+    const suspect = make([{ ...row, counts: bad }]);
+    assert.equal(submissionSeries(suspect, 1, 'all'), null);
+    assert.equal(series(suspect, 1, 'jobs').total, 12n);
+  }
+});
+
+test('unavailable event history cannot establish a disagreement or an import rate', async () => {
+  const { submissionSeries } = await import('../web/trends.mjs');
+  const counts = { accepted: 5, pending: 0, imported: 5, failed: 0, partial: 0, mixed: 0, unknown: 0 };
+  const submissions = { today, rows: [{ ...row, counts }] };
+  for (const events of [undefined, { status: 'busy' }, { status: 'degraded' }]) {
+    const sample = submissionSeries(historyData({ history: events, submissions }), 1, 'sonarr-usenet');
+    assert.equal(sample.gap, false);
+    assert.equal(sample.unavailable, true);
+    assert.equal(sample.days[0].gap, false);
+    assert.equal(sample.rate, null);
+    assert.equal(sample.days[0].rate, null);
+    assert.equal(sample.total.imported, 5n);
+  }
+  const mismatch = submissionSeries(historyData({ history: { ...history, rows: [] }, submissions }), 1, 'all');
+  assert.equal(mismatch.gap, true);
+  assert.equal(mismatch.unavailable, false);
+  assert.equal(mismatch.rate, null);
+});

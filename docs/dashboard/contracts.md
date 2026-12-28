@@ -46,7 +46,7 @@ verified by Core and included in its nonempty email allowlist.
 | `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.8"}` |
 | `GET /api/core` | Viewer | Core version, uptime, session count, swarm, memory and optional traffic, playback, cache, engine health and Usenet details |
 | `GET /api/artwork` | Viewer | Optional JPEG for a current `plex.artwork_key` supplied in the `X-Flodni-Artwork` header |
-| `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs, optional grouped totals, process counters and daily history |
+| `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs, optional grouped totals, process counters, daily events and submission outcomes |
 | `GET /api/bridge/imports` | Viewer | One screened page of up to 200 jobs from an explicit full import snapshot |
 | `GET /api/movies` | Viewer | Movie stubs from Core `GET /api/library/list?type=movies` |
 | `GET /api/tv` | Viewer | Episode stubs from Core `GET /api/library/list?type=tv` |
@@ -250,8 +250,11 @@ They are independent of the current list and UTC history.
 Optional [history](../bridge/dashboard.md#dashboard-history) includes
 up to 120 daily rows by application and protocol across 30 UTC dates,
 including today. Only `ok` history supports [Import trends](trends.md)
-totals. Busy, degraded or missing history leaves current jobs usable.
-Historical counters contain no detailed rejection codes.
+event totals. Busy, degraded or missing history leaves current jobs
+usable. The separate optional
+[submission counts](../bridge/dashboard.md#jobs-by-submission-date)
+follow accepted jobs on their original UTC claim day. Historical counters
+contain no detailed rejection codes.
 
 ## Viewing and privacy
 
