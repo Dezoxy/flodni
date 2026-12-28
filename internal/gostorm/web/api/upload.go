@@ -36,6 +36,9 @@ const maxTorrentUploadBody = 32 << 20
 //	@Success		200	{object}	state.TorrentStatus	"Torrent status"
 //	@Router			/torrent/upload [post]
 func torrentUpload(c *gin.Context) {
+	if refuseLibraryChange(c) {
+		return
+	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxTorrentUploadBody)
 	form, err := c.MultipartForm()
 	if err != nil {

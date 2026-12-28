@@ -100,6 +100,9 @@ func stream(c *gin.Context) {
 	if refuseGetAdd(c, link, save, preload) {
 		return
 	}
+	if save && refuseLibraryChange(c) {
+		return
+	}
 
 	var spec *torrent.TorrentSpec
 	var torrsHash *torrshash.TorrsHash
@@ -154,6 +157,9 @@ func stream(c *gin.Context) {
 			c.AbortWithError(http.StatusNotFound, errors.New("torrent is not held"))
 			return
 		default:
+			if refuseLibraryChange(c) {
+				return
+			}
 			tor, err = streamAdd(c.Request.Context(), spec, title, poster, data, category)
 		}
 		if err != nil {

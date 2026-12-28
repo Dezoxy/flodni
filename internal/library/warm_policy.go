@@ -201,6 +201,9 @@ type PolicyResponse struct {
 // SetWarmPolicy changes the automatic warm policy of a filed release or
 // clears an override left by an interrupted add or removal.
 func (m *Manager) SetWarmPolicy(req PolicyRequest) (*PolicyResponse, error) {
+	if m.cfg.Replacements.Paused() {
+		return nil, replacementPaused()
+	}
 	hash := strings.ToLower(strings.TrimSpace(req.Hash))
 	if !reInfoHash.MatchString(hash) {
 		return nil, errf(http.StatusBadRequest, "malformed info hash %q", hash)
@@ -216,7 +219,14 @@ func (m *Manager) SetWarmPolicy(req PolicyRequest) (*PolicyResponse, error) {
 
 	hash = canonicalHashKey(hash)
 	defer m.lockHash(hash)()
+	if recovery := m.cfg.Replacements; recovery != nil {
+		recovery.mu.RLock()
+		defer recovery.mu.RUnlock()
+	}
 	defer m.removalLocks.Lock(hash)()
+	if m.cfg.Replacements.Paused() {
+		return nil, replacementPaused()
+	}
 	files, err := m.filedRelease(hash)
 	if err != nil {
 		return nil, err

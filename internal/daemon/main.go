@@ -16,6 +16,7 @@ import (
 	"flodni/internal/gostorm/settings"
 	"flodni/internal/gostorm/torr"
 	torrstor "flodni/internal/gostorm/torr/storage/torrstor"
+	"flodni/internal/gostorm/web/api"
 	"flodni/internal/library"
 	"flodni/internal/lockmgr"
 	"flodni/internal/metadb"
@@ -112,6 +113,7 @@ var tailFillTargets sync.Map // path -> tailFillTarget
 
 // StateDB is the optional SQLite backend for persistent state.
 var stateDB *metadb.DB
+var replacementRecovery *library.ReplacementRecovery
 
 var physicalSourcePath string
 var virtualMountPath string
@@ -325,6 +327,29 @@ func Run() {
 		os.Exit(1)
 	}
 	app.jwt = jwtVerifier
+
+	// Reconcile before serving the engine, warming caches, migrating legacy
+	// rows, or starting any watcher that might prune an interrupted pack.
+	if err := InitGlobalInodeMap(GetStateDir(), logger); err != nil {
+		logger.Warn(fmt.Sprintf("WARNING: Failed to initialize inode map: %v (falling back to filename hash)", err), "err", err)
+	}
+	statePath := gc().StateDBPath
+	if gc().EnableStateDB {
+		if statePath == "" {
+			statePath = filepath.Join(GetStateDir(), "tiramisu.db")
+		}
+		app.startup.note(func(f *startupFacts) { f.stateDBEnabled, f.stateDBPath = true, statePath })
+		var err error
+		stateDB, err = metadb.New(statePath, logger)
+		if err != nil {
+			flog.Printf(logger, stateDBOpenFailedFmt, err)
+			stateDB = nil
+			app.startup.note(func(f *startupFacts) { f.stateDBOpenFailed, f.stateDBMigration = true, migrationFailed })
+		}
+	}
+	replacementRecovery = library.RecoverReplacements(GetStateDir(), filepath.Join(source, "tv"), stateDB, logger)
+	api.LibraryChangesPaused = replacementRecovery.Paused
+
 	usenetRuntime, stopUsenet, usenetErr := startUsenet(os.Getenv("FLODNI_USENET_CONFIG"), source, GetStateDir(), auth)
 	if usenetErr != nil {
 		logger.Error("[Usenet] refusing to start: " + usenetErr.Error())
@@ -474,7 +499,6 @@ func Run() {
 		}
 		return nativeBridge.FetchBlock(hash, fileID, off, buf)
 	}
-	go registry.StartRegistryWatchdog(backgroundStopChan)
 	go processTraffic.run(backgroundStopChan)
 
 	masterDataSemaphore = make(chan struct{}, gc().MasterConcurrencyLimit)
@@ -512,77 +536,62 @@ func Run() {
 	// Metadata LRU cache: capacity from config, 24h TTL.
 	metaCache = cache.NewLRUCache(gc().MetadataCacheSize, 24*time.Hour)
 
-	// Deterministic inode map ensures Plex doesn't see "new files" after restarts.
-	if err := InitGlobalInodeMap(GetStateDir(), logger); err != nil {
-		logger.Warn(fmt.Sprintf("WARNING: Failed to initialize inode map: %v (falling back to filename hash)", err), "err", err)
-	}
-
-	// V1.7.1: Optional SQLite State DB for unified persistence.
-	if gc().EnableStateDB {
-		dbPath := gc().StateDBPath
-		if dbPath == "" {
-			dbPath = filepath.Join(GetStateDir(), "tiramisu.db")
+	if stateDB != nil {
+		var migrationErr error
+		if !replacementRecovery.Paused() {
+			migrationErr = stateDB.MigrateFromJSON(GetStateDir())
 		}
-		app.startup.note(func(f *startupFacts) { f.stateDBEnabled, f.stateDBPath = true, dbPath })
-		var err error
-		stateDB, err = metadb.New(dbPath, logger)
-		if err != nil {
-			flog.Printf(logger, stateDBOpenFailedFmt, err)
+		if err := migrationErr; err != nil {
+			logger.Warn(fmt.Sprintf("WARNING: StateDB migration failed: %v (falling back to JSON)", err), "err", err)
+			_ = stateDB.Close() // already falling back to JSON
 			stateDB = nil
-			app.startup.note(func(f *startupFacts) { f.stateDBOpenFailed, f.stateDBMigration = true, migrationFailed })
+			app.startup.note(func(f *startupFacts) { f.stateDBMigration = migrationFailed })
 		} else {
-			// Migrate JSON files if needed
-			if err := stateDB.MigrateFromJSON(GetStateDir()); err != nil {
-				logger.Warn(fmt.Sprintf("WARNING: StateDB migration failed: %v (falling back to JSON)", err), "err", err)
-				_ = stateDB.Close() // already falling back to JSON
-				stateDB = nil
-				app.startup.note(func(f *startupFacts) { f.stateDBMigration = migrationFailed })
-			} else {
-				migration := stateDB.MigrationResult()
-				app.startup.note(func(f *startupFacts) { f.stateDBMigration = migration })
-				// Wire up DB to InodeMap, then reload from DB (covers boot 2+ where JSON is gone)
-				globalInodeMap.SetDB(stateDB)
-				if err := globalInodeMap.LoadFromDisk(); err != nil {
-					logger.Warn(fmt.Sprintf("WARNING: Failed to reload InodeMap from DB: %v", err), "err", err)
-				}
-				registry.SetRegistryDB(stateDB)
-				webhookStatus.attach(stateDB)
-				if err := fileStates.attach(stateDB); err != nil {
-					logger.Warn(fmt.Sprintf("WARNING: Failed to load file state: %v (played marks stay in memory, no warm records)", err), "err", err)
-				} else if gc().WarmupDir != "" {
-					// Index mode only: elsewhere writes are not verified, so nothing is recorded.
-					// Wired only after a successful attach, so a record is never held in memory alone.
-					fileStates.deliveredAt = warmDeliveredAt
-					warmup.OnWindowsCached = fileStates.windowsCached
-					go fileStates.runRecorder(backgroundStopChan)
-				}
-				// V750: Restore playback states from previous sessions
-				restorePlaybackStates(stateDB)
-				registry.SetStateDir(GetStateDir())
-				flog.Printf(logger, stateDBActiveFmt, dbPath)
-
-				// V304 ban persistence: restore prior bans (30-day TTL) and persist new ones.
-				if ips, err := stateDB.LoadV304Bans(30 * 24 * time.Hour); err != nil {
-					logger.Warn(fmt.Sprintf("WARNING: Failed to load V304 bans: %v", err), "err", err)
-				} else if len(ips) > 0 {
-					torrent.V304LoadBans(ips)
-					logger.Info(fmt.Sprintf("[V304] Restored %d persisted peer bans", len(ips)))
-				}
-				// Reachability outcomes: the readability record at /api/torrents/health
-				// reports the counter, so a client can tell a dead release from a slow one.
-				native.ReachabilityOutcome = newReachabilityRecorder(stateDB, logger)
-				startReadabilityGauge(stateDB, globalInodeMap.LibraryHashCount, backgroundStopChan, logger)
-
-				banDB := stateDB
-				torrent.V304SetOnBan(func(ip string) {
-					if err := banDB.SaveV304Ban(ip); err != nil {
-						logger.Warn(fmt.Sprintf("WARNING: Failed to persist V304 ban for %s: %v", ip, err), "ip", ip, "err", err)
-					}
-				})
+			migration := stateDB.MigrationResult()
+			app.startup.note(func(f *startupFacts) { f.stateDBMigration = migration })
+			// Wire up DB to InodeMap, then reload from DB (covers boot 2+ where JSON is gone)
+			globalInodeMap.SetDB(stateDB)
+			if err := globalInodeMap.LoadFromDisk(); err != nil {
+				logger.Warn(fmt.Sprintf("WARNING: Failed to reload InodeMap from DB: %v", err), "err", err)
 			}
+			registry.SetRegistryDB(stateDB)
+			webhookStatus.attach(stateDB)
+			if err := fileStates.attach(stateDB); err != nil {
+				logger.Warn(fmt.Sprintf("WARNING: Failed to load file state: %v (played marks stay in memory, no warm records)", err), "err", err)
+			} else if gc().WarmupDir != "" {
+				// Index mode only: elsewhere writes are not verified, so nothing is recorded.
+				// Wired only after a successful attach, so a record is never held in memory alone.
+				fileStates.deliveredAt = warmDeliveredAt
+				warmup.OnWindowsCached = fileStates.windowsCached
+				go fileStates.runRecorder(backgroundStopChan)
+			}
+			// V750: Restore playback states from previous sessions
+			restorePlaybackStates(stateDB)
+			registry.SetStateDir(GetStateDir())
+			flog.Printf(logger, stateDBActiveFmt, statePath)
+
+			// V304 ban persistence: restore prior bans (30-day TTL) and persist new ones.
+			if ips, err := stateDB.LoadV304Bans(30 * 24 * time.Hour); err != nil {
+				logger.Warn(fmt.Sprintf("WARNING: Failed to load V304 bans: %v", err), "err", err)
+			} else if len(ips) > 0 {
+				torrent.V304LoadBans(ips)
+				logger.Info(fmt.Sprintf("[V304] Restored %d persisted peer bans", len(ips)))
+			}
+			// Reachability outcomes: the readability record at /api/torrents/health
+			// reports the counter, so a client can tell a dead release from a slow one.
+			native.ReachabilityOutcome = newReachabilityRecorder(stateDB, logger)
+			startReadabilityGauge(stateDB, globalInodeMap.LibraryHashCount, backgroundStopChan, logger)
+
+			banDB := stateDB
+			torrent.V304SetOnBan(func(ip string) {
+				if err := banDB.SaveV304Ban(ip); err != nil {
+					logger.Warn(fmt.Sprintf("WARNING: Failed to persist V304 ban for %s: %v", ip, err), "ip", ip, "err", err)
+				}
+			})
 		}
 	}
 
+	go registry.StartRegistryWatchdog(backgroundStopChan, replacementRecovery.WithMaintenance)
 	policies, policyErr := library.LoadWarmPolicies(stateDB, warmPolicyChanged)
 	switch {
 	case policyErr != nil:
@@ -777,6 +786,7 @@ func Run() {
 			GoStormURL:     gc().GoStormBaseURL,
 			GoStorm:        newLibraryEngineClient(),
 			Registry:       registry,
+			Replacements:   replacementRecovery,
 			WarmPolicies:   policies,
 			StoredFiles:    func(hash string) []library.TorrentFile { return storedFileList(hash) },
 			StoredRecords:  storedRecordList,

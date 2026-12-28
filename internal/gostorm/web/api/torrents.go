@@ -17,6 +17,18 @@ import (
 	"github.com/pkg/errors"
 )
 
+// LibraryChangesPaused is set by Core before the engine starts serving.
+// Playback and read-only actions remain available during a review hold.
+var LibraryChangesPaused func() bool
+
+func refuseLibraryChange(c *gin.Context) bool {
+	if LibraryChangesPaused == nil || !LibraryChangesPaused() {
+		return false
+	}
+	c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "TV replacement needs review. Library changes paused until restart."})
+	return true
+}
+
 // Action: add, get, set, rem, list, drop
 type torrReqJS struct {
 	requestI
@@ -53,6 +65,12 @@ func torrents(c *gin.Context) {
 	}
 	if refuseActionMismatch(c, req.Action) {
 		return
+	}
+	switch req.Action {
+	case "add", "set", "rem", "drop":
+		if refuseLibraryChange(c) {
+			return
+		}
 	}
 	c.Status(http.StatusBadRequest)
 	switch req.Action {

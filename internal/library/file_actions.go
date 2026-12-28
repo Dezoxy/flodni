@@ -211,6 +211,9 @@ func (m *Manager) repairFile(ctx context.Context, req fileActionRequest, p fileA
 	if ctx.Err() != nil || m.writers[probePath] != 0 {
 		return errf(http.StatusConflict, "stub writer active")
 	}
+	if m.cfg.Replacements.Paused() {
+		return replacementPaused()
+	}
 	if err := atomicfile.WriteFileAt(target.root, target.rel, data, info.Mode().Perm()); err != nil {
 		m.cfg.Logger.Warn("cannot publish repaired stub", "err", err)
 		return errf(http.StatusInternalServerError, "cannot publish replacement stub")
@@ -286,6 +289,10 @@ func (h *Handler) FileAction(action string) http.HandlerFunc {
 }
 
 func (m *Manager) dispatchFileAction(w http.ResponseWriter, r *http.Request, req fileActionRequest, target fileActionTarget) {
+	if m.cfg.Replacements.Paused() {
+		writeAPIError(w, replacementPaused())
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 65*time.Second)
 	defer cancel()
 	unlock, ok := m.hashLocks.TryLock(req.Hash)

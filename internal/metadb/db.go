@@ -330,6 +330,12 @@ CREATE TABLE IF NOT EXISTS metadata_failures (
 		);
 		CREATE INDEX IF NOT EXISTS idx_tv_file_path ON tv_episodes(file_path);
 		INSERT OR IGNORE INTO schema_version (version, description) VALUES (17, 'add cold_releases table');
+		CREATE TABLE IF NOT EXISTS tv_replacement (
+		    id INTEGER PRIMARY KEY CHECK(id = 1),
+		    digest TEXT NOT NULL CHECK(length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+		    committed INTEGER NOT NULL CHECK(committed IN (0, 1))
+		);
+		INSERT OR IGNORE INTO schema_version (version, description) VALUES (18, 'add TV replacement marker');
 	`)
 	return err
 }

@@ -73,6 +73,7 @@ type Config struct {
 	GoStormURL   string
 	GoStorm      GoStorm
 	Registry     EpisodeRegistry
+	Replacements *ReplacementRecovery
 	WarmPolicies *WarmPolicies
 	// InvalidatePath, when set, drops the FUSE layer's cached state for a removed stub.
 	InvalidatePath func(string)
@@ -423,6 +424,9 @@ func cleanupCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 
 // dropTorrent reports whether the engine removed the torrent.
 func (m *Manager) dropTorrent(ctx context.Context, hash string) bool {
+	if m.cfg.Replacements.Paused() {
+		return false
+	}
 	cctx, cancel := cleanupCtx(ctx)
 	defer cancel()
 	removeErr := m.cfg.GoStorm.RemoveTorrent(cctx, hash)
@@ -453,6 +457,9 @@ func (m *Manager) Add(ctx context.Context, req AddRequest) (*AddResponse, error)
 }
 
 func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error) {
+	if !req.DryRun && m.cfg.Replacements.Paused() {
+		return nil, replacementPaused()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, errf(http.StatusRequestTimeout, "request cancelled: %v", err)
 	}
@@ -632,6 +639,9 @@ func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error)
 	startedCold := false
 	needsCold := warmPolicy == WarmCold && !policies.Cold(hash)
 	prepare := func() error {
+		if m.cfg.Replacements.Paused() {
+			return replacementPaused()
+		}
 		if !needsCold || startedCold {
 			return nil
 		}
@@ -647,6 +657,10 @@ func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error)
 		retry := req.Episode <= 0 && (warmPolicy == WarmCold || req.WarmPolicy != "" || req.EpisodeNumbering != "")
 		res, err = m.addEpisodes(ctx, req, hash, info, dropped, retry, prepare)
 	} else {
+		if recovery := m.cfg.Replacements; recovery != nil {
+			recovery.mu.RLock()
+			defer recovery.mu.RUnlock()
+		}
 		res.files, err = m.addMovie(req, hash, info, prepare)
 		res.written = res.files
 	}
@@ -1153,14 +1167,35 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 	// before checking ownership again, then keep removals out until commit
 	// or rollback. Include other old paths in this pack so we never acquire
 	// a second removal lock out of order or take the same one twice.
-	if sharedPath {
+	recovery := m.cfg.Replacements
+	journal := replacing >= 0 && recovery != nil
+	if recovery != nil {
+		if journal {
+			if len(wanted) > maxReplacementEpisodes {
+				return addResult{}, errf(http.StatusConflict, "too many episodes in one TV replacement")
+			}
+			recovery.mu.Lock()
+			defer recovery.mu.Unlock()
+		} else {
+			recovery.mu.RLock()
+			defer recovery.mu.RUnlock()
+		}
+		if recovery.Paused() {
+			return addResult{}, replacementPaused()
+		}
+	}
+	lockOwners := sharedPath || journal
+	if lockOwners {
 		var owners []string
 		for _, w := range wanted {
-			if w.inPlace != nil {
+			if w.inPlace != nil || journal {
 				defer m.suspendProbes(w.path)()
 			}
 			if w.planned != nil && w.planned.FilePath != "" {
 				owners = append(owners, canonicalHashKey(w.planned.Hash))
+				if journal && w.planned.FilePath != w.path {
+					defer m.suspendProbes(w.planned.FilePath)()
+				}
 			}
 		}
 		slices.Sort(owners)
@@ -1311,6 +1346,8 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 	// protects every output of a conflicting pack, even on a fresh add.
 	retry = retry || preserving
 	readyDirs := make(map[string]bool)
+	var plans []replacementPlan
+	var planBytes int
 	for _, w := range wanted {
 		path, key := w.path, w.key
 		rel, err := localMediaPath(m.cfg.TVDir, path)
@@ -1321,7 +1358,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		p := previous{path: path, root: tvRoot, rel: rel, key: key, inPlace: w.inPlace}
 		var prev *metadb.EpisodeEntry
 		var hadOtherStub bool
-		if sharedPath {
+		if lockOwners {
 			// All previous releases are locked, including during rollback.
 			prev, _, err = m.cfg.Registry.GetEpisode(key)
 			if err == nil && ((prev == nil) != (w.planned == nil) || prev != nil && *prev != *w.planned) {
@@ -1363,7 +1400,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			return addResult{}, errf(http.StatusConflict, "the registry entry for %s belongs to another release", key)
 		}
 		keepRow := retry && p.hadEntry && canonicalHashKey(p.entry.Hash) == hash && p.entry.FilePath == path
-		if protectOutputs {
+		if protectOutputs && !journal {
 			p.root, err = pinSeason(filepath.Dir(rel), w.inPlace == nil && !w.conflict)
 			if err != nil {
 				rollback()
@@ -1392,7 +1429,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 				rollback()
 				return addResult{}, errf(http.StatusConflict, "the stub for S%02dE%02d belongs to another release", w.season, w.episode)
 			}
-			if keepStub {
+			if keepStub && !journal {
 				p.stubBytes = nil
 			}
 			p.stubMode = fi.Mode().Perm()
@@ -1409,6 +1446,34 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		if matched != w.conflict {
 			rollback()
 			return addResult{}, errf(http.StatusConflict, "the existing episode for %s changed during the add", key)
+		}
+		if journal {
+			entry := metadb.EpisodeEntry{
+				EpisodeKey: key, QualityScore: req.QualityScore, Hash: hash,
+				FilePath: path, Source: "api", Created: time.Now().Unix(), ShowIMDB: p.entry.ShowIMDB,
+			}
+			if keepRow || w.conflict {
+				entry = p.entry
+			}
+			data := p.stubBytes
+			if !keepStub && !w.conflict {
+				data, err = encodeStub(m.streamURL(hash, w.file.ID), w.file.Length, hash, "")
+				if err != nil {
+					return addResult{}, errf(http.StatusInternalServerError, "cannot encode the replacement stub")
+				}
+				written = append(written, f)
+			}
+			planBytes += len(p.stubBytes) + len(data)
+			if planBytes > maxJournalBytes {
+				return addResult{}, errf(http.StatusConflict, "too much stub data for one TV replacement")
+			}
+			plans = append(plans, replacementPlan{update: metadb.EpisodeUpdate{Before: prev, After: entry},
+				file: f, before: p.stubBytes, after: data})
+			if !w.conflict && !(keepStub && keepRow) {
+				prior = append(prior, p)
+				out = append(out, f)
+			}
+			continue
 		}
 		if w.conflict || (keepStub && keepRow) {
 			continue
@@ -1465,6 +1530,32 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			}
 		}
 	}
+	var replaced []ReplacedFile
+	if journal {
+		replaced, err = recovery.apply(req, hash, plans, prepare)
+		if err != nil {
+			for _, plan := range plans {
+				if plan.attempted && m.cfg.InvalidateReplacedPath != nil {
+					m.cfg.InvalidateReplacedPath(plan.file.Path)
+				}
+				if plan.oldRemoved && m.cfg.InvalidateReplacedPath != nil {
+					m.cfg.InvalidateReplacedPath(plan.update.Before.FilePath)
+				}
+			}
+			return addResult{}, err
+		}
+		for _, old := range replaced {
+			// The transaction already published every row. The ordinary
+			// removal hook would issue a second, path-wide registry delete.
+			if m.cfg.InvalidateReplacedPath != nil {
+				m.cfg.InvalidateReplacedPath(old.Path)
+			}
+			m.cfg.WarmPolicies.forgetFile(old.Hash, old.Path)
+			if old.Hash != hash {
+				dropped[old.Hash] = true
+			}
+		}
+	}
 	for i, f := range out {
 		// The episode is back on disk: an open gap for it is stale.
 		if gc, ok := m.cfg.Registry.(interface{ ClearEpisodeGap(string) error }); ok {
@@ -1484,7 +1575,9 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 	}
 
 	// The pack is complete: now the releases it replaced can go.
-	var replaced []ReplacedFile
+	if journal {
+		return addResult{files: complete, written: written, replaced: replaced, skipped: skipped}, nil
+	}
 	for _, p := range prior {
 		if old := p.inPlace; old != nil {
 			// The new stub already occupies this path. Retire only the old identity.
@@ -1747,6 +1840,9 @@ func (m *Manager) cleanupUnusedTorrent(ctx context.Context, hash string, clearPo
 }
 
 func (m *Manager) dropTorrentIfUnusedLocked(ctx context.Context, hash string, clearPolicy bool) (bool, string) {
+	if m.cfg.Replacements.Paused() {
+		return false, ""
+	}
 	for i, kind := range []string{"movie", "tv"} {
 		if i == 1 && m.cfg.TVDir == m.cfg.MoviesDir {
 			break
@@ -2005,6 +2101,9 @@ func (m *Manager) scanByHash(kind, hash string, cleanup bool) (out []AddedFile, 
 // Remove deletes the stubs for a title, the torrent behind them, and the registry
 // entries pointing at them.
 func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*RemoveResponse, error) {
+	if m.cfg.Replacements.Paused() {
+		return nil, replacementPaused()
+	}
 	switch strings.ToLower(strings.TrimSpace(req.Type)) {
 	case "", "movie", "movies", "film", "tv", "show", "series", "episode":
 	default:
@@ -2014,6 +2113,27 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*RemoveRespons
 	var hash string
 	var pathRoot *os.Root
 	var pathRel string
+	// Match the add order: release hash, publication barrier, removal.
+	// Holding a removal lock while waiting for the barrier could deadlock
+	// a fresh pack that is still checking its previous registry rows.
+	lockRemoval := func(hash string) func() {
+		recovery := m.cfg.Replacements
+		if recovery != nil {
+			recovery.mu.RLock()
+		}
+		var unlock func()
+		if hash != "" {
+			unlock = m.removalLocks.Lock(hash)
+		}
+		return func() {
+			if unlock != nil {
+				unlock()
+			}
+			if recovery != nil {
+				recovery.mu.RUnlock()
+			}
+		}
+	}
 
 	switch {
 	case req.Path != "":
@@ -2028,8 +2148,8 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*RemoveRespons
 		hash = st.Hash
 		if hash != "" {
 			defer m.lockHash(hash)()
-			defer m.removalLocks.Lock(hash)()
 		}
+		defer lockRemoval(hash)()
 	case req.Hash != "":
 		hash = strings.ToLower(strings.TrimSpace(req.Hash))
 		if !reInfoHash.MatchString(hash) {
@@ -2037,7 +2157,7 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*RemoveRespons
 		}
 		hash = canonicalHashKey(hash)
 		defer m.lockHash(hash)()
-		defer m.removalLocks.Lock(hash)()
+		defer lockRemoval(hash)()
 		found, err := m.filedRelease(hash)
 		if err != nil {
 			return nil, err
@@ -2061,6 +2181,9 @@ func (m *Manager) Remove(ctx context.Context, req RemoveRequest) (*RemoveRespons
 		}
 	}()
 	for _, path := range targets {
+		if m.cfg.Replacements.Paused() {
+			return nil, replacementPaused()
+		}
 		root, rel := pathRoot, pathRel
 		if root == nil {
 			var err error

@@ -354,7 +354,7 @@ func pruneGuard(logger *slog.Logger, what string, complete bool, errs, stubs int
 // guardWhy is pruneGuard with the walk's gap (a missing or stub-less directory) in the
 // skip line and in the reason, so the log and the report say the same thing.
 func guardWhy(logger *slog.Logger, what string, complete bool, errs, stubs int, gap string, skipped *atomic.Bool) bool {
-	if complete && errs == 0 && stubs > 0 {
+	if !replacementRecovery.Paused() && complete && errs == 0 && stubs > 0 {
 		if skipped != nil {
 			skipped.Store(false)
 		}
@@ -369,6 +369,9 @@ func guardWhy(logger *slog.Logger, what string, complete bool, errs, stubs int, 
 // pruneReason is the part of the "prune skipped" line after the colon, and the reason
 // the startup report carries. A gap (e.g. "movies holds no stubs") leads it.
 func pruneReason(complete bool, errs, stubs int, gap string) string {
+	if replacementRecovery.Paused() {
+		return "TV replacement needs review"
+	}
 	r := fmt.Sprintf("complete=%v errors=%d stubs=%d", complete, errs, stubs)
 	if gap != "" {
 		return gap + " (" + r + ")"

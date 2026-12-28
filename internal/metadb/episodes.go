@@ -20,7 +20,13 @@ type EpisodeEntry struct {
 
 // UpsertEpisode inserts or updates an episode entry.
 func (d *DB) UpsertEpisode(key string, entry EpisodeEntry) error {
-	_, err := d.db.Exec(
+	return upsertEpisode(d.db, key, entry)
+}
+
+func upsertEpisode(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, key string, entry EpisodeEntry) error {
+	_, err := db.Exec(
 		`INSERT OR REPLACE INTO tv_episodes
 		 (episode_key, quality_score, hash, file_path, source, created, show_imdb)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -31,8 +37,12 @@ func (d *DB) UpsertEpisode(key string, entry EpisodeEntry) error {
 
 // GetEpisode returns a single episode by its key.
 func (d *DB) GetEpisode(key string) (*EpisodeEntry, bool, error) {
+	return getEpisode(d.db, key)
+}
+
+func getEpisode(db interface{ QueryRow(string, ...any) *sql.Row }, key string) (*EpisodeEntry, bool, error) {
 	var e EpisodeEntry
-	err := d.db.QueryRow(
+	err := db.QueryRow(
 		"SELECT episode_key, quality_score, hash, file_path, source, created, COALESCE(show_imdb, '') FROM tv_episodes WHERE episode_key = ?",
 		key,
 	).Scan(&e.EpisodeKey, &e.QualityScore, &e.Hash, &e.FilePath, &e.Source, &e.Created, &e.ShowIMDB)
@@ -78,6 +88,54 @@ func (d *DB) AllEpisodes() ([]EpisodeEntry, error) {
 	}
 
 	return entries, rows.Err()
+}
+
+// VisitEpisodePaths scans the registry once in key order. The library holds
+// its publication lock across the pass. Release SQLite's single connection
+// before the caller checks each page against the filesystem.
+func (d *DB) VisitEpisodePaths(visit func(key, path string) error) error {
+	const pageSize = 512
+	type claim struct{ key, path string }
+	page := make([]claim, 0, pageSize)
+	query := "SELECT episode_key,file_path FROM tv_episodes ORDER BY episode_key LIMIT ?"
+	args := []any{pageSize}
+	for {
+		rows, err := d.db.Query(query, args...)
+		if err != nil {
+			return err
+		}
+		page = page[:0]
+		for rows.Next() {
+			// Scanning directly into strings coerces BLOBs into apparent
+			// text keys. SQLite sorts BLOBs after every text cursor, so
+			// such a page could repeat forever or hide a competing key.
+			var key, path any
+			if err := rows.Scan(&key, &path); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			k, keyOK := key.(string)
+			p, pathOK := path.(string)
+			if !keyOK || !pathOK {
+				_ = rows.Close()
+				return errors.New("non-text episode key or file path")
+			}
+			page = append(page, claim{k, p})
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, c := range page {
+			if err := visit(c.key, c.path); err != nil {
+				return err
+			}
+		}
+		if len(page) < pageSize {
+			return nil
+		}
+		query = "SELECT episode_key,file_path FROM tv_episodes WHERE episode_key>? ORDER BY episode_key LIMIT ?"
+		args = []any{page[len(page)-1].key, pageSize}
+	}
 }
 
 // EpisodesByFilePath returns all episodes that reference a given file path.

@@ -600,6 +600,9 @@ var unlinkRemove func(ctx context.Context, path string) error
 
 // Unlink handles file deletion and triggers torrent auto-remove (FASE 4.2)
 func (d *VirtualDirNode) Unlink(ctx context.Context, name string) syscall.Errno {
+	if replacementRecovery.Paused() {
+		return syscall.EROFS
+	}
 	logger.Info(fmt.Sprintf("=== UNLINK === dir=%s file=%s", d.physicalPath, name), "physical_path", d.physicalPath, "name", name)
 
 	// Only handle .mkv files
