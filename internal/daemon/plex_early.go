@@ -138,7 +138,7 @@ func (e *earlyPlexStarts) offer(ctx context.Context, file, section string, recei
 
 // Compete with offers and claims atomically, without fencing an unrelated
 // file. Only a stop or teardown needs the conservative global barrier.
-func (e *earlyPlexStarts) confirmMatched(path string, ps *PlaybackState, received time.Time, play bool) bool {
+func (e *earlyPlexStarts) confirmMatched(path string, ps *PlaybackState, received time.Time, play bool, warming ...*nextWarmEvent) bool {
 	e.mu.Lock()
 	var done chan struct{}
 	if p := e.pending[path]; p != nil && !p.received.After(received) {
@@ -147,7 +147,7 @@ func (e *earlyPlexStarts) confirmMatched(path string, ps *PlaybackState, receive
 			delete(e.pending, path)
 		}
 	}
-	started := ps.confirmWebhook(received, play, false)
+	started := ps.confirmWebhook(received, play, false, warming...)
 	e.mu.Unlock()
 	if done != nil {
 		<-done

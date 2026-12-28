@@ -629,6 +629,19 @@ it off nothing is listed, queued or counted.
   fills run on their own worker, one after another, even during playback.
   Under pressure from the shared piece cache budget, this worker waits
   until its next 5 s poll finds pressure clear.
+- **Stops and skips.** A stop for a single, uniquely matched file (basename
+  or path map) withdraws a waiting fill once its last known source stops.
+  This includes the stop during a skip. A new play alone could be another
+  viewer. If it arrives first, Flodni keeps one alternate for the show
+  and checks its eligibility and cache room again on withdrawal. The
+  alternate reserves no queue space and can still be refused.
+- **Shared work.** Flodni tracks up to eight distinct source plays per
+  target in memory. It keeps queued work when ownership is uncertain,
+  including repeated starts on a live file, multiple observed handles
+  or more sources than it tracks. A missing stop can leave work queued.
+  This uses file events only and collects no player identities. A stop
+  can interrupt the initial pressure wait. It leaves dispatched fills,
+  manual requests, warm on add and catch-up alone.
 - **Never evicts.** Before it queues anything it asks the cache whether the
   windows are warm already (`already_warm`) and whether they fit without
   evicting (`no_room`, then it skips). The fill itself runs under the
@@ -640,9 +653,12 @@ it off nothing is listed, queued or counted.
   on the playing torrent splits the engine's read-ahead, and a playing stream
   that slows down costs more than the head start gains. Only a next episode in
   another torrent is filled by default.
-- **Metrics.** `flodni_warm_next_episode_total{outcome}`: `queued`, `no_next`,
-  `same_torrent`, `no_room`, `already_warm`, `in_flight` and `error`, every
-  value present from 0. The fills themselves show as
+- **Metrics.** `flodni_warm_next_episode_total{outcome}` reports `queued`,
+  `no_next`, `same_torrent`, `no_room`, `already_warm`, `in_flight`, `stopped`
+  and `error`, every value present from 0. A stop before admission counts
+  as `stopped`. A play retained as an alternate counts once as `in_flight`.
+  `flodni_warm_next_episode_withdrawn_total` counts accepted requests
+  withdrawn before dispatch. The fills themselves show as
   `flodni_warm_fills_total{trigger="next"}`.
 - **What should decide switching it on.** Not measured yet. Switch it on for a
   trial when a series is watched episode after episode and the first read of

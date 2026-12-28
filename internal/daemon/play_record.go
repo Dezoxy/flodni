@@ -354,7 +354,7 @@ func (s *playCounters) noteStall(origin, role int, ev stallPeerEvidence, d time.
 
 // A stop and its snapshot are one transition, using the same lock order
 // as confirmation. A later replay can start while this stop is logging.
-func (ps *PlaybackState) stopWebhook(path string) time.Time {
+func (ps *PlaybackState) stopWebhook(path string, warming ...*nextWarmEvent) time.Time {
 	ps.mu.Lock()
 	if ps.superseded() {
 		ps.mu.Unlock()
@@ -377,7 +377,14 @@ func (ps *PlaybackState) stopWebhook(path string) time.Time {
 		a = takePlayLocked(path)
 	}
 	plays.mu.Unlock()
+	var finish func()
+	if len(warming) != 0 && warming[0] != nil {
+		finish = warming[0].stopLocked(ps)
+	}
 	ps.mu.Unlock()
+	if finish != nil {
+		finish()
+	}
 	if a != nil {
 		markPlayEnded(path, a.hash)
 		a.emit()
