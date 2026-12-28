@@ -24,7 +24,8 @@ const maxTorrentUploadBody = 32 << 20
 //	@Tags			API
 //
 //	@Param			file	formData	file	true	"Torrent file to insert"
-//	@Param			save	formData	string	false	"Save to DB"
+//	@Param			save	formData	string	false	"Save to DB when present"
+//	@Param			wait_for_save	formData	boolean	false	"Wait for the database save (true requires save)"
 //	@Param			title	formData	string	false	"Torrent title"
 //	@Param			category	formData	string	false	"Torrent category"
 //	@Param			poster	formData	string	false	"Torrent poster"
@@ -34,6 +35,7 @@ const maxTorrentUploadBody = 32 << 20
 //
 //	@Produce		json
 //	@Success		200	{object}	state.TorrentStatus	"Torrent status"
+//	@Header			200	{string}	X-Flodni-Save	"committed only for a successful wait_for_save=true"
 //	@Router			/torrent/upload [post]
 func torrentUpload(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxTorrentUploadBody)
@@ -49,7 +51,15 @@ func torrentUpload(c *gin.Context) {
 	}
 	defer func() { _ = form.RemoveAll() }() // temp upload files; nothing to recover
 
+	// Legacy clients request a save by presence, even with an empty value.
 	save := len(form.Value["save"]) > 0
+	values := form.Value["wait_for_save"]
+	wait := len(values) == 1 && values[0] == "true"
+	if c.Request.URL.Query().Has("wait_for_save") || len(form.File["wait_for_save"]) != 0 ||
+		len(values) > 1 || (len(values) == 1 && !wait && values[0] != "false") || (wait && !save) {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid wait_for_save"})
+		return
+	}
 	title := ""
 	if len(form.Value["title"]) > 0 {
 		title = form.Value["title"][0]
@@ -98,6 +108,18 @@ func torrentUpload(c *gin.Context) {
 			log.TLogln("torrent category:", tor.Category)
 		}
 
+		if wait {
+			if err := saveAdded(tor, spec.DisplayName, addWait(maxAddWait)); err != nil {
+				status, reason := http.StatusInternalServerError, torr.ErrNotSaved
+				if errors.Is(err, torr.ErrNoMetadata) {
+					status, reason = http.StatusGatewayTimeout, torr.ErrNoMetadata
+				}
+				c.AbortWithStatusJSON(status, gin.H{"error": reason.Error()})
+				return
+			}
+			break
+		}
+
 		go func() {
 			if !tor.GotInfo() {
 				log.TLogln("error add torrent:", "torrent connection timeout")
@@ -123,5 +145,10 @@ func torrentUpload(c *gin.Context) {
 		c.AbortWithError(http.StatusBadRequest, errors.New("no usable .torrent file in the upload"))
 		return
 	}
-	c.JSON(200, tor.Status())
+	status := tor.Status()
+	if wait {
+		// Older engines ignore the field and still return HTTP 200.
+		c.Header("X-Flodni-Save", "committed")
+	}
+	c.JSON(http.StatusOK, status)
 }

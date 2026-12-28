@@ -94,12 +94,17 @@ const uploadBoundary = "flodnitestboundary"
 // uploadBody builds a multipart body of a fixed boundary: a file part "file" that
 // holds the .torrent and a file part "pad" of padLen bytes. padFirst puts the pad
 // part before the torrent, so a big pad spills to disk before the torrent is read.
-func uploadBody(t *testing.T, torrentBytes []byte, padLen int, padFirst bool) []byte {
+func uploadBody(t *testing.T, torrentBytes []byte, padLen int, padFirst bool, fields ...[2]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
 	if err := w.SetBoundary(uploadBoundary); err != nil {
 		t.Fatal(err)
+	}
+	for _, field := range fields {
+		if err := w.WriteField(field[0], field[1]); err != nil {
+			t.Fatal(err)
+		}
 	}
 	writeTorrent := func() {
 		if err := w.WriteField("title", "Sample"); err != nil {
@@ -144,10 +149,10 @@ func (zeroReader) Read(p []byte) (int, error) {
 
 // bodyOfSize returns an upload body of exactly total bytes, found by measuring the
 // framing with no padding (the framing does not depend on the padding length).
-func bodyOfSize(t *testing.T, torrentBytes []byte, total int, padFirst bool) []byte {
+func bodyOfSize(t *testing.T, torrentBytes []byte, total int, padFirst bool, fields ...[2]string) []byte {
 	t.Helper()
-	framing := len(uploadBody(t, torrentBytes, 0, padFirst))
-	body := uploadBody(t, torrentBytes, total-framing, padFirst)
+	framing := len(uploadBody(t, torrentBytes, 0, padFirst, fields...))
+	body := uploadBody(t, torrentBytes, total-framing, padFirst, fields...)
 	if len(body) != total {
 		t.Fatalf("built a body of %d bytes, want %d", len(body), total)
 	}
@@ -187,7 +192,8 @@ func TestUploadOverTheCapAnswers413AndAddsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	body := bodyOfSize(t, torrentBytes, maxTorrentUploadBody+1, true)
+	body := bodyOfSize(t, torrentBytes, maxTorrentUploadBody+1, true,
+		[2]string{"save", "true"}, [2]string{"wait_for_save", "true"})
 	for _, c := range []struct {
 		name string
 		body io.Reader
