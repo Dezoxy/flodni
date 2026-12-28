@@ -7,10 +7,10 @@ RUN apt-get update \
 WORKDIR /src
 
 # Modules first, in their own layer: it is rebuilt only when go.mod or go.sum change.
-# The root go.mod replaces the vendored engine, which is its own module, so its go.mod
-# and go.sum are needed for the download too.
+# Include the manifests for both local module replacements.
 COPY go.mod go.sum ./
 COPY internal/anacrolix-torrent/go.mod internal/anacrolix-torrent/go.sum ./internal/anacrolix-torrent/
+COPY internal/nntppool/go.mod internal/nntppool/go.sum ./internal/nntppool/
 RUN go mod download
 
 # The source, shared by every target below. It carries no build argument, so a build of
@@ -51,6 +51,7 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY --from=build /out/flodni /usr/local/bin/flodni
+COPY internal/nntppool/LICENSE /usr/share/doc/flodni/nntppool-LICENSE
 COPY docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh \

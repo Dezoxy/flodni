@@ -38,6 +38,11 @@ func articleServerWithGates(t *testing.T, started chan<- string, release <-chan 
 
 func articleServerWithBodyGate(t *testing.T, started chan<- string, bodyGate func(string) <-chan struct{}, statStarted chan<- struct{}, statRelease <-chan struct{}) (string, *x509.CertPool, *atomic.Int32) {
 	t.Helper()
+	return articleServerWithReplies(t, started, bodyGate, statStarted, statRelease, nil)
+}
+
+func articleServerWithReplies(t *testing.T, started chan<- string, bodyGate func(string) <-chan struct{}, statStarted chan<- struct{}, statRelease <-chan struct{}, replies map[string]string) (string, *x509.CertPool, *atomic.Int32) {
+	t.Helper()
 	cert := httptest.NewTLSServer(nil)
 	defer cert.Close()
 	roots := x509.NewCertPool()
@@ -102,6 +107,10 @@ func articleServerWithBodyGate(t *testing.T, started chan<- string, bodyGate fun
 						case <-t.Context().Done():
 							return
 						}
+					}
+					if body, ok := replies[in.Text()]; ok {
+						_, _ = fmt.Fprintf(conn, "222 0 %s\r\n%s\r\n.\r\n", strings.TrimPrefix(in.Text(), "BODY "), body)
+						continue
 					}
 					header := "=ybegin part=2 total=2 line=128 size=8 name=fixture.mkv\r\n=ypart begin=5 end=8"
 					checksum := fmt.Sprintf("pcrc32=%08x", crc32.ChecksumIEEE([]byte("abcd")))

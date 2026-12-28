@@ -11,6 +11,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /out/usenetprobe /usr/local/bin/usenetprobe
+COPY internal/nntppool/LICENSE /usr/share/doc/flodni/nntppool-LICENSE
 # Supply the provider JSON line and NZB on stdin. Run with a tmpfs at /tmp.
 USER 65534:65534
 WORKDIR /tmp
