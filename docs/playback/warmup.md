@@ -222,6 +222,23 @@ evicts another file. A full or read-only cache can still allow delivery
 from verified pieces without saving the repair. The next offline read
 can therefore fail even after a successful online read.
 
+**[IMPLEMENTED] Bounded repair retry.** If the media write returns zero
+bytes with `EIO`, `EINTR`, `EAGAIN` or `ETIMEDOUT`, Core may try once
+more in the same worker. It keeps a private copy of the verified block
+and its allocation permit. It checks the original file and proof versions,
+coverage, removal generation and space again. It never requests more
+torrent data for the retry. Partial writes, failed syncs and proof
+publication errors get no retry.
+
+Only one retry can run across Core. A one-second cooldown follows each
+admission, including a failed recheck. There is no queue. With a deadline,
+at least one second must remain both before admission and before the
+second write. The original deadline still applies. A slow filesystem
+call can consume the remaining time or outlive cancellation. Its worker
+keeps the slot until the operation finishes. Monitor
+[checked repair counters](../operations/metrics.md#checked-cache-repairs)
+for persistent storage problems.
+
 After a shrink, routine cleanup can remove a head that exceeds the new
 limit by more than 16 MiB. Core cannot repair a retained oversized head
 in place, so each start may need an online source.
