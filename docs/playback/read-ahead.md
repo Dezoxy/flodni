@@ -90,6 +90,25 @@ file opened last.
   harmful drops (a chunk within the player's fair share of the budget) and
   should stay near 0; the first one per file in 30 s is also logged at INFO.
 
+## Starvation watchdog timing
+
+[SIMULATED] A [replay](../../internal/daemon/pump_starvation_replay_test.go)
+models pump loop visits and calls Core's revival decision. With a stationary
+pump and a moving player close behind, the latest 16 visits span too little
+time at 100 ms or 500 ms intervals. Even one nanosecond below 600 ms
+falls short. At 600 ms and one second, revival first becomes possible
+after nine seconds. A cursor jump clears the history. A reader budget
+refusal also skips the sample. A lead limit park keeps it.
+
+Two test alternatives keep observations at least one second apart for
+10 or 15 seconds (at most 11 or 16 samples) and check every visit. Both
+span at least nine seconds on fast and jittered visits. With
+four-second visits or a blocked read returning at 12 seconds, only the
+current and 15-second windows can fire at 12 seconds. One nanosecond
+past either time limit, a first return loses the initial observation.
+No model can evaluate during a blocked read. The replay changes no
+runtime policy and measures no playback improvement.
+
 ## Fill pacing
 
 When several streams start together, each pump fills its whole lead as fast as the
