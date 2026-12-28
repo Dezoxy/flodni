@@ -40,6 +40,26 @@ deployment identifiers and measurements out of public reports.
    Check deduplication with separate deliberate replays. Leave admission
    limits unchanged.
 
+## Bounded health checks and filing compatibility
+
+These are separate follow-ups to isolated failure reproductions.
+
+1. **Bound stuck Core health checks.** [DESIGNED] Share one in-flight
+   check per component. Give each caller its own deadline and preserve
+   the existing HTTP response. Keep the slot occupied until the check
+   returns. Test concurrent callers, repeated timeouts, independent
+   components and recovery after the blocked check completes.
+2. **Skip contradictory numeric episode guesses.** [DESIGNED] When a
+   numeric filename implies a different season from its season folder,
+   skip that guess, including for season zero. Keep explicit episode
+   labels and consistent guesses working. Test new filing only and
+   leave existing files and stored records alone.
+3. **Record Bridge category compatibility.** [DESIGNED] Test the same
+   torrent submitted in two categories in either order. Check the
+   client-visible response, category filters and category-change
+   requests. Document the limitation. Keep ownership, routing and HTTP
+   responses unchanged.
+
 ## Playback diagnostics, import reliability and Dashboard design
 
 The order sets implementation priority. Independent tests can run in
