@@ -37,18 +37,19 @@ type dashboardPlexPlayback struct {
 	title         string
 	buffering     bool // Keep the existing public state vocabulary.
 	artwork       *dashboardArtwork
-	ArtworkKey    string `json:"artwork_key,omitempty"`
-	PositionMS    *int64 `json:"position_ms"`
-	DurationMS    *int64 `json:"duration_ms"`
-	State         string `json:"state"`
-	PlayerLabel   string `json:"player_label,omitempty"`
-	ViewerLabel   string `json:"viewer_label,omitempty"`
-	TorrentShared bool   `json:"torrent_shared,omitempty"`
-	Client        string `json:"client"`
-	Decision      string `json:"decision"`
-	VideoCodec    string `json:"video_codec"`
-	AudioCodec    string `json:"audio_codec"`
-	Resolution    string `json:"resolution"`
+	ArtworkKey    string  `json:"artwork_key,omitempty"`
+	PositionMS    *int64  `json:"position_ms"`
+	DurationMS    *int64  `json:"duration_ms"`
+	State         string  `json:"state"`
+	PlayerLabel   string  `json:"player_label,omitempty"`
+	ViewerLabel   string  `json:"viewer_label,omitempty"`
+	TorrentShared bool    `json:"torrent_shared,omitempty"`
+	Client        string  `json:"client"`
+	Decision      string  `json:"decision"`
+	Stream        *[5]any `json:"stream,omitempty"`
+	VideoCodec    string  `json:"video_codec"`
+	AudioCodec    string  `json:"audio_codec"`
+	Resolution    string  `json:"resolution"`
 }
 
 type dashboardPlexSample struct {
@@ -413,7 +414,7 @@ func dashboardPlexKey(key string) string {
 		"type", "art", "grandparentArt", "grandparentRatingKey",
 		"viewOffset", "duration", "Player", "User", "state", "product", "title", "ratingKey", "id",
 		"Media", "videoCodec", "audioCodec", "videoResolution", "Part", "file", "decision",
-		"TranscodeSession", "videoDecision", "audioDecision",
+		"TranscodeSession", "videoDecision", "audioDecision", "subtitleDecision", "speed", "throttled",
 	} {
 		if strings.EqualFold(key, field) {
 			return field

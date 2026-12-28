@@ -350,3 +350,33 @@
 .pb-history-summary { border-top: 1px solid var(--line); padding-top: 10px; color: var(--muted); }
 .pb-history-summary .pb-alert { color: var(--bad); }
 .pb-current-coverage { color: var(--ink); }
+
+.pb-conversion {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px 24px;
+  padding: 12px 16px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--canvas);
+}
+.pb-conversion h4 { margin: 0; font-size: 1.05rem; font-weight: 600; }
+.pb-conversion dl {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 9px 14px;
+}
+.pb-conversion dd { font-family: var(--display); font-weight: 600; font-variant-numeric: tabular-nums; }
+.pb-converted dd { color: var(--accent); }
+@container (max-width: 760px) {
+  .pb-conversion { grid-template-columns: minmax(0, 1fr); }
+}
+@container (max-width: 560px) {
+  .pb-conversion dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container (max-width: 390px) {
+  .pb-conversion dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pb-conversion dl div:nth-child(3) { grid-column: 1/-1; }
+}

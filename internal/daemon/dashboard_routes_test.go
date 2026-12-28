@@ -27,6 +27,7 @@ func TestDashboardTrafficBodyBudget(t *testing.T) {
 			ViewerLabel: label, TorrentShared: true, ArtworkKey: strings.Repeat("a", 32),
 			Client: "Plex for Windows", Decision: "transcode", VideoCodec: "unknown",
 			AudioCodec: "unknown", Resolution: "unknown",
+			Stream: &[5]any{3, 3, 3, 999.999, false},
 		},
 	}
 	for range len(dashboardActivityHistory{}.stalls) {

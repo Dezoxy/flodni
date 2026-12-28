@@ -301,3 +301,79 @@ func TestDashboardPlexJSONDepth(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardPlexStream(t *testing.T) {
+	for _, tc := range []struct{ name, raw, decision, stream string }{
+		{"legacy", "null", "directplay", ""},
+		{"invalid group", "[]", "directplay", ""},
+		{"audio only", `{"videoDecision":"copy","audioDecision":"transcode","speed":1.23456,"throttled":false}`, "transcode", "[2,3,0,1.235,false]"},
+		{"burn", `{"videoDecision":"transcode","audioDecision":"copy","subtitleDecision":"burn","speed":0,"throttled":true}`, "transcode", "[3,2,4,0,true]"},
+		{"remux", `{"videoDecision":"copy","audioDecision":"copy"}`, "copy", "[2,2,0,null,null]"},
+		{"direct", `{"videoDecision":"directplay","audioDecision":"directplay","subtitleDecision":"copy","speed":1000}`, "directplay", "[1,1,2,1000,null]"},
+		{"subtitle only", `{"subtitleDecision":"transcode","key":"private","Track":{"file":"private"}}`, "directplay", "[0,0,3,null,null]"},
+		{"partial", `{"audioDecision":{},"videoDecision":"copy","speed":1e999,"throttled":0}`, "copy", "[2,0,0,null,null]"},
+		{"malformed", `{"videoDecision":"burn","audioDecision":"private","subtitleDecision":true,"speed":"0","throttled":"false"}`, "directplay", ""},
+		{"missing", `{"subtitleDecision":"private","throttled":null,"speed":null}`, "directplay", ""},
+		{"zero exponent", `{"speed":0e5}`, "directplay", "[0,0,0,0,null]"},
+		{"underflow", `{"speed":1e-500}`, "directplay", ""},
+		{"small", `{"speed":0.0001,"throttled":false}`, "directplay", "[0,0,0,null,false]"},
+		{"negative", `{"speed":-1}`, "directplay", ""},
+		{"large", `{"speed":1000.0001}`, "directplay", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var video dashboardPlexVideo
+			raw := strings.Replace(plexPollVideo, `"User":{"title":"private"}`, `"TranscodeSession":`+tc.raw, 1)
+			if err := json.Unmarshal([]byte(raw), &video); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := video.project()
+			data, err := json.Marshal(got)
+			var fields map[string]json.RawMessage
+			if !ok || err != nil || json.Unmarshal(data, &fields) != nil || strings.Contains(string(data), "private") {
+				t.Fatal("invalid or unsafe stream projection")
+			}
+			if got.Decision != tc.decision || string(fields["stream"]) != tc.stream {
+				t.Errorf("decision %q, stream %s, want %q and %s", got.Decision, fields["stream"], tc.decision, tc.stream)
+			}
+		})
+	}
+}
+
+func TestDashboardPlexStreamAmbiguity(t *testing.T) {
+	var body atomic.Value
+	_, p, open := plexPollSetup(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, body.Load().(string))
+	})
+	video := func(fields string) string {
+		return strings.Replace(plexPollVideo, "{", `{"TranscodeSession":{`+fields+"},", 1)
+	}
+	first := video(`"videoDecision":"copy","audioDecision":"transcode"`)
+	second := video(`"subtitleDecision":"burn","speed":2`)
+	body.Store(plexPollBody(first, second))
+	p.refresh(t.Context())
+	if len(p.snapshot()) != 0 {
+		t.Fatal("different stream decisions disambiguated a shared file")
+	}
+	for _, fields := range []string{
+		`"speed":0,"Speed":2`, `"throttled":true,"THROTTLED":false`,
+		`"subtitleDecision":"burn","\u017fubtitleDecision":"copy"`,
+		`"videoDecision":"copy","VIDEODECISION":"transcode"`,
+		`"audioDecision":"copy","audioDecision":"copy"`,
+	} {
+		body.Store(plexPollBody(video(fields)))
+		p.refresh(t.Context())
+		if len(p.snapshot()) != 0 {
+			t.Fatal("duplicated stream field admitted")
+		}
+	}
+	body.Store(plexPollBody(first))
+	p.refresh(t.Context())
+	before, err := json.Marshal(p.snapshot()[(*open)[0]])
+	if err != nil || !strings.Contains(string(before), `"stream":[2,3,0,null,null]`) {
+		t.Fatal("missing conversion")
+	}
+	t.Setenv(plexPollEnv, "")
+	if len(p.snapshot()) != 0 {
+		t.Fatal("conversion survived opt-out")
+	}
+}

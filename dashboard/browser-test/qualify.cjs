@@ -383,10 +383,22 @@ async function concurrentPlayback(page, lab) {
   await click(page, 'Show all details');
   assert.equal(await expanded.count(), 8);
   await metric(page, 'First byte', '0 ms', rows.filter({ hasText: 'Northern Lights' }));
+  const conversion = page.locator('.pb-conversion');
+  const decisions = details.locator('.pb-conversion dd');
+  assert.equal(await conversion.count(), 2);
+  assert.deepEqual(await details.locator('.pb-conversion dt').allTextContents(),
+    ['Video', 'Audio', 'Subtitles', 'Speed', 'Throttled']);
+  assert.deepEqual(await decisions.allTextContents(), ['Copy', 'Transcode', '—', '1.25×', 'No']);
+  assert.deepEqual(await rows.filter({ hasText: 'Paper Moons' }).locator('.pb-conversion dd').allTextContents(),
+    ['Transcode', 'Copy', 'Burned in', '—', '—']);
+  assert.ok(lab.safe(await page.content()));
+  await page.getByText('Dark', { exact: true }).click();
   for (const width of [1440, 320, 390]) {
     await page.setViewportSize({ width, height: 700 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= width,
       'expanded playback overflow at ' + width);
+    assert.ok(await conversion.evaluateAll(nodes => nodes.every(node =>
+      node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight)));
     if (width < 400) {
       assert.equal(await compact.first().evaluate(node => getComputedStyle(node).display), 'grid');
       const gap = await rows.evaluateAll(nodes =>
@@ -416,6 +428,7 @@ async function concurrentPlayback(page, lab) {
     assert.equal(await winter.locator('.pb-rate').innerText(), '33.6 Mbps');
     assert.equal(await winter.locator('.pb-coverage').innerText(), '≥ 4m 16s');
     await metric(page, 'Delivery', latest, details);
+    assert.deepEqual(await decisions.allTextContents(), delivery ? [] : ['Copy', 'Transcode', '—', '0×', 'Yes']);
     await metric(page, 'Est. coverage', '≥ 4m 16s', details);
   }
   assert.equal(await group.getAttribute('aria-expanded'), 'true');

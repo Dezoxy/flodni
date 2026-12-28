@@ -73,6 +73,15 @@ leaves the other groups and the rest of the session available. For
 torrents, `last_read_end` requires a known start and both offsets inside
 the file, including its exclusive end.
 
+For [Plex stream decisions](playback-api.md#plex-stream-decisions),
+Dashboard checks the five values together. The viewer receives optional
+`plex.video_decision`, `plex.audio_decision` and `plex.subtitle_decision`
+strings. The choices are `directplay`, `copy` and `transcode`, plus `burn`
+for subtitles. `plex.speed` is a number from 0 to 1000 with up to three
+decimal places. `plex.throttled` is a boolean. Unknown values are omitted.
+A malformed tuple drops these additions without losing playback time or
+the overall decision. Raw tracks and session keys are never forwarded.
+
 With opt-in support in Core, a visible, confirmed torrent session can
 include a `player_label` string of up to 64 UTF-8 bytes. Dashboard applies
 the session title character and privacy rules and rejects configured

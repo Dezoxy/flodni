@@ -21,7 +21,7 @@ func projectActivity(row fields, session output, secrets []string) {
 		}
 	}
 	// Core matches unique opens before stripping paths and identifiers.
-	if row["plex"] != nil && session["confirmed"] == true &&
+	if row["plex"] != nil && !plexAlias(row, "plex") && session["confirmed"] == true &&
 		(session["source"] == "torrent" || session["source"] == "usenet") {
 		if plex := plexProjection(object(row["plex"]), session["source"] == "torrent", secrets); plex != nil {
 			session["plex"] = plex
@@ -114,7 +114,59 @@ func plexProjection(in fields, torrent bool, secrets []string) output {
 			out["torrent_shared"] = true
 		}
 	}
+	if in["stream"] != nil && !plexAlias(in, "stream") {
+		projectPlexStream(in["stream"], out)
+	}
 	return out
+}
+
+// object rejects repeated exact keys. A differently cased alias must not
+// supply a second interpretation of the Plex match or its stream tuple.
+func plexAlias(in fields, key string) bool {
+	for name := range in {
+		if name != key && strings.EqualFold(name, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// Core rounds speed to thousandths. Accept its bounded decimal form only,
+// so an out-of-range exponent cannot underflow to a measured zero.
+var plexSpeed = regexp.MustCompile(`^(?:1000|(?:0|[1-9][0-9]{0,2})(?:\.[0-9]{1,3})?)$`)
+
+func projectPlexStream(raw json.RawMessage, out output) {
+	var values []json.RawMessage
+	if len(raw) > 64 || json.Unmarshal(raw, &values) != nil || len(values) != 5 {
+		return
+	}
+	names := [...]string{"video_decision", "audio_decision", "subtitle_decision"}
+	choices := [...]string{"", "directplay", "copy", "transcode", "burn"}
+	var codes [3]int
+	for i := range codes {
+		code, ok := read[int](values[i])
+		if !ok || code < 0 || code >= len(choices) || code == 4 && i != 2 {
+			return
+		}
+		codes[i] = code
+	}
+	speed, hasSpeed := read[float64](values[3])
+	throttled, hasThrottle := read[bool](values[4])
+	if string(values[3]) != "null" && (!hasSpeed || !plexSpeed.Match(values[3])) ||
+		string(values[4]) != "null" && !hasThrottle {
+		return
+	}
+	for i, code := range codes {
+		if code != 0 {
+			out[names[i]] = choices[code]
+		}
+	}
+	if hasSpeed {
+		out["speed"] = speed
+	}
+	if hasThrottle {
+		out["throttled"] = throttled
+	}
 }
 
 var viewerCredential = regexp.MustCompile(`fl_[a-zA-Z0-9_-]{43}`)
