@@ -31,6 +31,7 @@ example file or request log.
 | `BRIDGE_PUBLIC_TRACKERS` | Empty. Optional newline-separated public UDP tracker URLs. |
 | `BRIDGE_CLIENT_HISTORY` | `0` by default. Set to `1` for [client history checks](history.md#client-history-checks). Other values prevent server startup. |
 | `BRIDGE_CLIENT_QUEUE` | `0` by default. Set to `1` with `BRIDGE_CLIENT_HISTORY=1` for [live queue reasons](history.md#live-queue-reasons). Invalid values or enabling queue checks alone prevent server startup. |
+| `BRIDGE_TORRENT_FAIRNESS` | `0` by default. Set to `1` to [alternate torrent filings](admission.md#torrent-filing-order) between Sonarr and Radarr. Other values prevent server startup. |
 | `BRIDGE_TORRENT_READINESS` | `0` by default. Use `observe` for [mapping checks](readiness.md#torrent-mapping-observations), `mounted` for [Core header checks](readiness.md#mounted-torrent-observations) or `enforce` to [gate completion](readiness.md#torrent-readiness-enforcement). Other values prevent server startup. |
 | `FLODNI_USENET_ENABLED` | Set to `1` to enable SAB file uploads. |
 | `FLODNI_USENET_CONNECTIONS` | When enabled, match the reader's connection count. |

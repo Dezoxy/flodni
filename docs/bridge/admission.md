@@ -64,6 +64,29 @@ Radarr and duplicate-only adds skip this wait. Pending jobs report
 Check the [application tests](../../bridge/integration/README.md) for retry
 behavior. Do not assume the applications automatically retry a refused request.
 
+### Torrent filing order
+
+[IMPLEMENTED] By default the next free worker takes the oldest runnable
+torrent across both categories. To alternate movie and TV filings, set
+`BRIDGE_TORRENT_FAIRNESS=1` and restart Bridge. Unset it or use `0` on
+the next restart to restore the default. The turn is kept in memory.
+
+When both categories have runnable jobs, the category served last yields
+the next turn. Each category gets one of every two dispatches while both
+stay ready. Within a category the oldest runnable job goes first. A
+re-grab waiting for its old worker to release the hash is skipped until
+then. A single category can still use all four workers.
+
+This changes only the order of admitted torrent jobs. A full queue
+can still refuse either category. Running jobs keep their workers, so
+there is no wait-time or completion-order guarantee. Usenet is separate.
+
+[SIMULATED] The [worker test](../../bridge/tests/test_torrent_fairness.py)
+keeps three jobs from one category and one from the other waiting by
+replacing each dispatched job. Over 24 dispatches the split was 18 to 6
+by default and 12 to 12 with alternation, in both directions. The test
+controls worker completion and makes no upstream requests.
+
 ## NZB uploads
 
 SAB accepts NZB file uploads up to 16 MiB. Flodni checks the layout,

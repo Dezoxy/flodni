@@ -79,6 +79,7 @@ LINK_ROOT = Path(LINK_ROOT_RAW)
 CLOUD_ROOT = CLOUD_ROOT_RAW.rstrip("/")
 PORT = os.environ.get("PORT", "8080")
 TORRENT_READINESS = os.environ.get("BRIDGE_TORRENT_READINESS", "0")
+TORRENT_FAIRNESS = os.environ.get("BRIDGE_TORRENT_FAIRNESS", "0")
 # Category -> the application that grabs into it.
 CATEGORIES = {"radarr-cloud": "radarr", "sonarr-cloud": "sonarr"}
 USENET_CATEGORIES = ("radarr-usenet", "sonarr-usenet")
@@ -2917,6 +2918,7 @@ class Store(JobJournal):
         self.outcomes = JournalOutcomes()
         self.pending = {}
         self.running = set()
+        self.last_category = None
         self.workers = 0
         self.readiness = None
         self.gate = ReadinessGate(self) if TORRENT_READINESS == "enforce" else None
@@ -3085,19 +3087,30 @@ class Store(JobJournal):
                 time.sleep(min(delay, 1))
         return True, owner
 
+    def next_pending_locked(self):
+        # Admission bounds this scan to eight entries. Keep the oldest
+        # runnable fallback so a single category can use every free worker.
+        first = None
+        for key, (job, _, _) in self.pending.items():
+            if key in self.running:
+                # A removed job may still be making its upstream call.
+                continue
+            if TORRENT_FAIRNESS == "0" or job["category"] != self.last_category:
+                return key
+            if first is None:
+                first = key
+        return first
+
     def drain(self):
         while True:
             with self.lock:
-                # A delete can remove the row before its upstream call ends.
-                # That worker can drain the re-grab once it releases the hash.
-                info_hash = next(
-                    (h for h in self.pending if h not in self.running), None
-                )
+                info_hash = self.next_pending_locked()
                 if info_hash is None:
                     self.workers -= 1
                     return
                 job, data, magnet = self.pending.pop(info_hash)
                 self.running.add(info_hash)
+                self.last_category = job["category"]
             try:
                 file_torrent(self, job, data, magnet)
             except Exception:  # noqa: BLE001 - keep the queue moving without exposing input
@@ -6565,6 +6578,8 @@ def main(args):
         sys.exit(
             "Invalid BRIDGE_CLIENT_QUEUE setting. Requires BRIDGE_CLIENT_HISTORY=1"
         )
+    if TORRENT_FAIRNESS not in ("0", "1"):
+        sys.exit("Invalid BRIDGE_TORRENT_FAIRNESS setting")
     if TORRENT_READINESS not in ("0", "observe", "mounted", "enforce"):
         sys.exit("Invalid BRIDGE_TORRENT_READINESS setting")
     if TORRENT_READINESS == "enforce":
