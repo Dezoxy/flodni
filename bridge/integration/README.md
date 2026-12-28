@@ -157,3 +157,74 @@ command and sums the returned UTC days by category. Each removed fixture
 job contributes one outcome, even when it covers multiple episodes.
 Overflow is a subset of unavailable jobs. The eight pending queue fillers
 must contribute no client outcomes.
+
+## Optional SAB retry experiment
+
+[IMPLEMENTED] Run the [retry harness](client_retry.py) separately with
+the cached default pins above, a local Docker Unix socket and the default
+builder. It creates a fresh internal stack for each fault. It runs outside
+the default and enforced import tests.
+
+```sh
+python3 -B bridge/integration/client_retry.py
+```
+
+[SIMULATED] Each stack uses the pinned Sonarr and Radarr applications.
+Each application makes one release API grab through its SAB adapter.
+A [test entry point](retry_fixture.py) intercepts the first NZB upload
+per client while retaining Bridge authentication, workers and journals.
+
+- `busy` occupies both upload slots for that request. Bridge returns HTTP
+  503 without a retry hint.
+- `hint` repeats that case with a test-only `Retry-After` of five seconds.
+- `lost` closes the connection without a reply after Bridge accepts the
+  NZB and the fixture verifies the saved job.
+
+The fixture requires a completed response write except for `lost`. This
+cannot prove the client received or acted on a reply. The fixture times
+serialized SAB upload dispatches on one monotonic clock.
+After the release API returns, a helper starts a ten-second observation
+window inside the Bridge container. `before_window` includes retries during
+the API call or helper startup. `in_window` covers the next ten seconds.
+Together they count as `automatic_retries`. Later client attempts through
+client shutdown count separately as `late`. Each `gap_ms` measures time
+since the preceding dispatch, including any intervening replay. The first
+gap is zero. An empty window cannot rule out later retries.
+
+After the window, the helper makes two direct SAB uploads marked
+`explicit` over loopback. These reuse the original NZB bytes. If the busy
+response was never retried, the first replay creates the job. The second
+must always deduplicate. A lost reply can leave a committed job even when
+the application records no grab.
+
+The runner queries up to 100 client history rows once, after both replays
+and before stopping the client. `client_grabs_at_query` counts grabs in
+that response. Every observed grab must match the release, target and job.
+Multiple grabs fail the test. A successful release API call requires one
+matching grab.
+
+`client_attempts` counts client dispatches through shutdown, excluding the
+two replays. A retry can succeed after the history query, so zero observed
+grabs cannot establish a final zero. Even a matching grab identifies only
+the shared job. The report sets `retry_grab_match` to `inconclusive` for
+any retry, including late attempts, or `no_retry` for a single dispatch.
+
+The report identifies the first accepted upload in `claim_origin`.
+`initial_client` covers the lost reply. After a refusal, `automatic_retry`
+means a client retry before the window closed, `late_client` means a later
+client request, and `explicit_replay` means the helper created the job.
+
+The synthetic upstream holds the probe for up to 120 seconds. The runner
+checks client history and stops the application before releasing the probe
+so import cleanup cannot race the journal check. It requires the same
+upload digest, one stable job ID, one staged job and matching Bridge
+counts. More than 32 attempts per client fails the check. Each JSON line
+reports both clients after cleanup of that stack. Only a successful exit
+covers all three cases. This experiment measures submission behavior
+without testing imports or changing production retry or admission rules.
+
+Sending `SIGTERM` to this runner cancels the experiment. During setup it
+can wait for resource registration. Allow cleanup to finish. Repeated
+signals do not interrupt teardown. The runner exits nonzero and withholds
+the interrupted case's measurements. A `cleanup` failure takes precedence
+over `cancelled`. Check for leftover disposable resources in that case.

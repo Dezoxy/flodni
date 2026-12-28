@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import time
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -188,6 +189,16 @@ def rss(protocol, args, release):
     return XML.tostring(root, encoding="utf-8")
 
 
+def probe_released(app, timeout=120):
+    # Retry-only hold. The ordinary integration fixture has no gate.
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if (FIXTURES / f"resume-{app}").exists():
+            return True
+        time.sleep(0.1)
+    return False
+
+
 class Upstream(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -272,6 +283,9 @@ class Upstream(BaseHTTPRequestHandler):
         read = self.rfile.read(int(self.headers["Content-Length"]))
         release = self.release()
         if self.path == "/api/library/nzb" and read == nzb(release):
+            if release.get("pause_probe") and not probe_released(release["app"]):
+                self.send(504)
+                return
             if release.get("reject"):
                 self.send(422, headers={"X-Flodni-NZB-Reason": "archive_compression"})
                 return
