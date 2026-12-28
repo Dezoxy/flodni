@@ -671,6 +671,8 @@ HISTORY_PAGE_SIZE = 250
 HISTORY_TICKS_PER_SECOND = 10_000_000
 HISTORY_BODY_LIMIT = 1024 * 1024
 HISTORY_TIMEOUT = 5
+HISTORY_RETRY_TIMEOUT = 2
+HISTORY_RETRY_DELAY = 0.1
 HISTORY_EVENTS = {
     "grabbed": "grabbed",
     "downloadFolderImported": "imported",
@@ -972,6 +974,26 @@ def _history_json(req, timeout):
     )
 
 
+def _final_history_json(req, retry_wait):
+    # Retry only this read. Share the extra two seconds with backoff and
+    # any overrun of the first socket read, without moving the job cutoff.
+    deadline = time.monotonic() + HISTORY_TIMEOUT + HISTORY_RETRY_TIMEOUT
+    try:
+        return _history_json(req, HISTORY_TIMEOUT)
+    except urllib.error.URLError as error:
+        if not isinstance(error.reason, TimeoutError):
+            raise
+    except TimeoutError:
+        pass
+    remaining = deadline - time.monotonic()
+    if remaining <= HISTORY_RETRY_DELAY or retry_wait(HISTORY_RETRY_DELAY):
+        raise TimeoutError
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return _history_json(req, min(remaining, HISTORY_RETRY_TIMEOUT))
+
+
 def client_history(
     category,
     download_id,
@@ -981,8 +1003,9 @@ def client_history(
     observed_at=None,
     final=False,
     staged=True,
+    retry_wait=None,
 ):
-    """Read one bounded page from the mapped client, without retries or redirects."""
+    """Read one bounded history page, with an optional final timeout retry."""
     if observed_at is None:
         observed_at = time.time()
     app = _history_app(category, download_id, added_on, observed_at)
@@ -1012,7 +1035,11 @@ def client_history(
             APPS[app].rstrip("/") + "/api/v3/history?" + query,
             headers={"X-Api-Key": key},
         )
-        page = _history_json(req, HISTORY_TIMEOUT)
+        page = (
+            _final_history_json(req, retry_wait)
+            if final and retry_wait is not None
+            else _history_json(req, HISTORY_TIMEOUT)
+        )
         return classify_client_history(
             category,
             download_id,
@@ -1183,8 +1210,11 @@ class ClientHistoryObserver:
             self._live = live
             return bool(live)
 
-    @staticmethod
-    def _read(job, observed_at, *, final=False):
+    def _retry_wait(self, delay):
+        with self._condition:
+            return self._condition.wait_for(lambda: self._closed, delay)
+
+    def _read(self, job, observed_at, *, final=False):
         try:
             category = job["category"]
             torrent = category in CATEGORIES
@@ -1197,6 +1227,7 @@ class ClientHistoryObserver:
                 observed_at=observed_at,
                 final=final,
                 staged=staged,
+                retry_wait=self._retry_wait,
             )
             if not staged and result["imported"]:
                 return {**result, "outcome": "unknown", "imported": 0}
