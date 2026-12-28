@@ -11,9 +11,10 @@ manual 24-hour profile outside the current plan. The experiments below
 are also optional. Use synthetic media and disposable state. No result
 or capacity guarantee is implied.
 
-- **Interrupt state writes and fill a test disk.** [DESIGNED] Cap a scratch
-  volume, stop a write mid-flight and restart. Check the original journal,
-  cached bytes and retry behavior before considering automatic recovery.
+- **Interrupt cache writes and fill a test disk.** [DESIGNED] Cap a scratch
+  volume, stop a write mid-flight and restart. Check cached bytes and
+  retry behavior. Journal durability and TV replacement recovery moved to
+  the [reliability plan](roadmap.md#core-dashboard-and-bridge-reliability-plan).
 - **Compare a candidate against the deployed release.** [DESIGNED] Replay
   identical workloads on the same host. Compare startup, steady reads,
   failures, idle growth and recovery. Keep the results separate from the
@@ -126,22 +127,22 @@ The proposals below remain unplanned.
 
 #### Prove the whole path first
 
-1. Combine the two [bridge test suites](../bridge/TESTING.md) in one
-   deployment where Sonarr and Radarr read from the real FUSE mount.
-   The separate suites already test imports against a simulated daemon
-   and mounted reads with simulated clients. Keep real accounts out of CI.
-2. Compare bytes at the beginning, middle, end and across volume boundaries
+The combined [Bridge test](roadmap.md#bridge-durability-and-import-evidence)
+is planned. Further experiments could extend the current
+[test suites](../bridge/TESTING.md).
+
+1. Compare bytes at the beginning, middle, end and across volume boundaries
    for direct and clear or encrypted RAR4 and RAR5 fixtures in the mounted
    workflow. Test missing and corrupt middle
    articles separately. A missing article must prevent publication. A
    present but corrupt payload may pass STAT and must fail verification
    when read. Never serve a partial release as a complete import.
-3. Use the [standalone probe](deploy/usenet.md#sample-an-nzb-without-deploying)
+2. Use the [standalone probe](deploy/usenet.md#sample-an-nzb-without-deploying)
    with authorized posts on the intended network. Verify indexer searches
    and provider login separately. Count eligible results, admitted posts
    and successful plays for the same titles on each source. Track search
    quota, bytes per play, time to import, first byte, stalls and seek time.
-4. Test Plex scans, resume, Direct Play and transcoding, including external
+3. Test Plex scans, resume, Direct Play and transcoding, including external
    subtitles, embedded tracks, language selection and multiple audio
    tracks. Repeat with concurrent streams and an active torrent. Rehearse
    rollback with the existing library intact before enabling automation.
@@ -179,16 +180,13 @@ priority. Try the following in disposable profiles before rollout.
 
 #### Detect losses and recover safely
 
-- Start with a report-only rotation of the existing
-  [availability check](deploy/usenet.md#availability-before-and-after-import).
-  Check linked manifests oldest first. Try one per hour with at least six
-  hours between checks of a release. Show the oldest check age so growth
-  cannot silently leave the library unchecked. Give playback priority.
-- Treat explicit missing replies separately from authentication failures,
-  quota limits, timeouts and provider outages. Back off on inconclusive
-  checks. Pause retries across the provider during a widespread failure.
-  Verify how each app handles failed jobs before allowing automatic
-  blocklisting. Exercise an outage followed by recovery without regrabs.
+- Compare intervals for the planned
+  [availability checks](roadmap.md#core-recovery-and-playback). Try one
+  per hour with at least six hours between checks of a release. Show the
+  oldest check age so growth cannot leave a release unchecked silently.
+- Verify how each app handles failed jobs before allowing automatic
+  blocklisting. Distinguish missing articles from authentication failures,
+  quota limits, timeouts and provider outages.
 - Trial replacement only after repeated misses on separate sweeps. Start
   with two confirmations and a bounded retry budget. Have the owning app
   find another eligible release. Admit it, sample reads and verify the
