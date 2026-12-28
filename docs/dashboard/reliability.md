@@ -7,7 +7,8 @@
 **Refresh view**. This view needs a Core version that supplies optional
 `playback_history` and allows session visibility. The authenticated
 `GET /api/core` request is the same one used by [Playback](playback.md).
-Changing the release filter sends no requests.
+The date and release filters use the loaded snapshot. Refreshing or
+leaving the view clears both filters.
 
 ## Read the daily heatmap
 
@@ -20,8 +21,14 @@ no observations. It has no success rate or failure count.
 Choose a date to inspect attempts, outcomes, recoveries and the number
 of stalled plays among eligible plays. The selected date starts at the
 latest observation. Use the arrow keys to move one day at a time or
-Home and End for the first and last dates. The release comparison and
-incident list keep their own scope. These controls use the loaded data.
+Home and End for the first and last dates. Browsing dates leaves the
+incident list unchanged.
+
+On an observed date, choose **Investigate this day** to move to **Recent
+incidents** and show examples from that UTC day. The current release
+filter still applies. Daily counts include all retained releases for
+that date. The 30-day summary and release comparison stay unchanged.
+A gap has no investigation button.
 
 ## Compare Core releases
 
@@ -53,17 +60,23 @@ what the player displayed. It excludes Usenet and unconfirmed scans.
 
 ## Inspect recent incidents
 
+The active UTC date appears beside the release selector. To change it,
+choose another date on the heatmap and select **Investigate this day**
+again. **Clear day** keeps the release filter. **All releases** keeps
+the date filter. Today's UTC date is marked as a partial day.
+
 Each retained incident records a failed read or a stall. Up to 32 appear,
-newest first. Choose a release to filter this list. Two anonymous plays
+newest first, across all dates and releases before filtering. Two plays
 can have identical values in the same UTC minute. Both remain visible.
 Failed starts and interruptions are highlighted separately from stalls
 and recoveries. A recovered play is served. An ineligible play has no
 stall count or duration. An eligible play with
 failed reads can show zero stalls.
 
-A release can have daily totals without any retained incidents. The list
-has its own limit. Do not use it to reconstruct totals. The history
-contains no titles, paths, viewers or download identifiers.
+A day or release can have recorded failures without a matching retained
+example. An empty list cannot establish that playback was trouble-free.
+Use the daily counts for totals. The history contains no titles, paths,
+viewers or download identifiers.
 
 ## Understand missing evidence
 

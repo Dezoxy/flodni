@@ -91,8 +91,10 @@ the same after the refreshed content appears.
   Tests include narrow screens and independent sample expiry.
 - `#reliability` checks observed days, release comparisons, zero and
   ineligible stall measurements, repeated anonymous incidents and local
-  filtering down to 320 pixels. Refresh exercises hidden, missing,
-  unsupported, empty and limited history.
+  filtering down to 320 pixels. It checks that browsing UTC dates leaves
+  the incident list unchanged, that **Investigate this day** combines
+  with the release filter and that either filter can be cleared first.
+  Refresh exercises hidden, missing, unsupported, empty and limited history.
 - `#cache` shows separate gauges for RAM in use, active RAM and tracked
   disk space. The diagnostics show head and tail counts. Without a
   filesystem sample they report volume use as unobserved. The engine
