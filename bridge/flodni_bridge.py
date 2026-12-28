@@ -3277,6 +3277,12 @@ USENET_TEMPORARY = "temporary Flodni or staging failure"
 USENET_INTERRUPTED = "interrupted by restart"
 USENET_REJECTED = "invalid or unsupported NZB"
 USENET_QUEUE_STATES = ("Queued", "Paused")
+# Each new Queued job has zero bytes and an empty message. Paused and
+# Failed keep the same status length. Completed adds three bytes plus
+# at most 20 more digits for the sum of 64 positive int64 file sizes.
+USENET_QUEUE_RESERVE = max(
+    len(USENET_TEMPORARY), len(USENET_INTERRUPTED), len(USENET_REJECTED), 3 + 20
+)
 NZB_LIMIT = 16 * 1024 * 1024
 # Match Flodni internal/daemon/usenet.go and internal/usenet/rejection.go.
 # Provider failures outside these terminal statuses stay on hold.
@@ -3338,6 +3344,7 @@ NZB_DETAILS = {
 
 
 USENET_JOB_LIMIT = 2
+USENET_FOLDER_PREFIX = 12
 NZB_REPLY_LIMIT = 128 * 1024
 ACTIVITY_MAX = (1 << 53) - 1
 ADMISSION_FILE = "admission.json"
@@ -3789,7 +3796,7 @@ def nzb_files(answer):
             or not name.lower().endswith((".mkv", ".mp4"))
             or path in paths
             or type(length) is not int
-            or length <= 0
+            or not 0 < length < 2**63  # Core mediaFile.Size is an int64.
         ):
             raise ValueError
         paths.append(path)
@@ -3804,7 +3811,16 @@ def release_title(filename):
 
 
 def job_folder(job):
-    return LINK_ROOT / job["category"] / f"{job['name']}.{job['nzo_id'][:12]}"
+    prefix = job["nzo_id"][:USENET_FOLDER_PREFIX]
+    return LINK_ROOT / job["category"] / f"{job['name']}.{prefix}"
+
+
+def job_folder_key(job):
+    # Preserve the physical spelling but reject aliases on staging volumes
+    # that ignore case or canonical Unicode differences.
+    return job["category"], unicodedata.normalize(
+        "NFC", job_folder(job).name.casefold()
+    )
 
 
 def clear_job_links(fd):
@@ -3842,6 +3858,10 @@ def job_links(job, paths=None):
             raise
 
 
+class UsenetStagingError(Exception):
+    """The optional SAB categories cannot be prepared for recovery."""
+
+
 class Usenet:
     """Only job metadata survives restart. Neither NZBs nor provider responses do."""
 
@@ -3855,28 +3875,38 @@ class Usenet:
             log("Usenet unavailable: check the private SAB key and restart the bridge")
             return None
         try:
-            LINK_ROOT.mkdir(parents=True, exist_ok=True)
-            for category in USENET_CATEGORIES:
-                with staging_category(category, create=True) as fd:
-                    if not os.access(".", os.R_OK | os.W_OK | os.X_OK, dir_fd=fd):
-                        raise OSError
-        except OSError:
+            return cls(key, directory, guard=cls.prepare_staging)
+        except UsenetStagingError:
             log("Usenet unavailable: check category folders and restart the bridge")
             return None
-        try:
-            return cls(key, directory)
         except (OSError, ValueError, RecursionError):
             log(
                 "Usenet unavailable: check the private job journal and restart the bridge"
             )
             return None
 
-    def __init__(self, key, directory=None):
+    @staticmethod
+    def prepare_staging():
+        # Called after validation and the bounded recovery write, before replace.
+        try:
+            LINK_ROOT.mkdir(parents=True, exist_ok=True)
+            for category in USENET_CATEGORIES:
+                with staging_category(category, create=True) as fd:
+                    if not os.access(".", os.R_OK | os.W_OK | os.X_OK, dir_fd=fd):
+                        raise OSError
+        except OSError as error:
+            raise UsenetStagingError from error
+        return True
+
+    def __init__(self, key, directory=None, *, guard=None):
         self.key = key
         self.lock = threading.Lock()
         # Flodni admits one probe at a time. Hold at most one more NZB in memory.
         self.probe = threading.Lock()
         self.slots = threading.BoundedSemaphore(USENET_JOB_LIMIT)
+        # Removal can race a probe. Keep its ID until the worker has finished
+        # publishing or discarding the result, even if its job is gone.
+        self.worker_ids = set()
         self.activity = UsenetActivity(directory)
         self.uploads = threading.BoundedSemaphore(2)
         self.path = STATE_DIR / "usenet.json"
@@ -3898,7 +3928,7 @@ class Usenet:
             ):
                 # Restore the hold for jobs written by an older bridge.
                 job.update(status="Paused")
-        self.save()
+        self.save(guard=guard)
         for category, n in interrupted.items():
             count(category, interrupted=n)
         for job in self.jobs.values():
@@ -3907,19 +3937,24 @@ class Usenet:
 
     def load_jobs(self):
         try:
-            raw = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            data = read_journal(self.path)
         except FileNotFoundError:
             return {}
-        with os.fdopen(raw) as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise ValueError("invalid Usenet job journal")
-            rows = json.load(stream)
+        except ValueError as error:
+            raise ValueError("invalid Usenet job journal") from error
+        rows = json.loads(
+            data.decode(),
+            object_pairs_hook=unique_fields,
+            parse_constant=finite_number,
+            parse_float=finite_number,
+        )
         return self.validate_jobs(rows)
 
     @staticmethod
     def validate_jobs(rows):
         if not isinstance(rows, dict):
             raise ValueError("invalid Usenet job journal")  # noqa: TRY004
+        folders = set()
         for uid, job in rows.items():
             if (
                 not isinstance(job, dict)
@@ -3953,6 +3988,10 @@ class Usenet:
                 )
             ):
                 raise ValueError("invalid Usenet job journal")
+            folder = job_folder_key(job)
+            if folder in folders:
+                raise ValueError("conflicting Usenet staging folders")
+            folders.add(folder)
         return rows
 
     def clean_held_staging(self, job):
@@ -3965,9 +4004,12 @@ class Usenet:
             # Leave the hold in place. Removing it requires successful cleanup.
             log("Usenet held job staging cleanup unavailable")
 
-    def save(self):
+    def save(self, *, guard=None):
+        # Every in-flight worker must still be able to finish or recover.
+        queued = sum(job["status"] == "Queued" for job in self.jobs.values())
+        limit = AUDIT_MAX_BYTES - queued * USENET_QUEUE_RESERVE
         try:
-            save_journal(self.path, self.jobs)
+            save_journal(self.path, self.jobs, guard=guard, limit=limit)
         except Exception as error:
             self.activity.local_failure("journal_failure", error)
             raise
@@ -3977,6 +4019,32 @@ class Usenet:
         # Decrement first so a newly admitted worker cannot inflate the peak.
         self.activity.record(slots_active=-1)
         self.slots.release()
+
+    def fresh_id(self, category, name):
+        # Caller holds the journal lock through insertion. Even a queued or
+        # failed job can later clean its folder, including after a restart.
+        for _ in range(8):
+            uid = uuid.uuid4().hex
+            if uid in self.jobs or uid in self.worker_ids:
+                continue
+            candidate = {"category": category, "name": name, "nzo_id": uid}
+            key = job_folder_key(candidate)
+            prefix = uid[:USENET_FOLDER_PREFIX]
+            if any(
+                other.startswith(prefix) and job_folder_key(job) == key
+                for other, job in self.jobs.items()
+            ):
+                continue
+            # A removed job may have left links behind. A dangling symlink
+            # also occupies the name. Never follow it or its parent.
+            try:
+                with staging_category(category) as parent:
+                    os.stat(
+                        job_folder(candidate).name, dir_fd=parent, follow_symlinks=False
+                    )
+            except FileNotFoundError:
+                return uid
+        raise OSError("no unique Usenet staging folder")
 
     def add(self, category, filename, data):
         digest = hashlib.sha256(data).hexdigest()
@@ -4011,12 +4079,13 @@ class Usenet:
             uid = None
             started = False
             try:
-                uid = uuid.uuid4().hex
+                name = release_title(filename)
+                uid = self.fresh_id(category, name)
                 self.jobs[uid] = {
                     "nzo_id": uid,
                     "category": category,
                     "digest": digest,
-                    "name": release_title(filename),
+                    "name": name,
                     "status": "Queued",
                     "bytes": 0,
                     "fail_message": "",
@@ -4027,11 +4096,15 @@ class Usenet:
                 started = True
                 self.save()
             except Exception:
-                self.jobs.pop(uid, None)
-                self.activity.record(refusals=1, worker_failure=int(not started))
+                if uid is not None:
+                    self.jobs.pop(uid, None)
+                self.activity.record(
+                    refusals=1, worker_failure=int(uid is not None and not started)
+                )
                 self.release_slot()
                 raise
             self.outcomes.unstaged[uid] = self.jobs[uid]
+            self.worker_ids.add(uid)
             committed = True
             # Optional age evidence cannot turn a committed add into a refusal.
             with contextlib.suppress(OSError, OverflowError, ValueError):
@@ -4128,7 +4201,9 @@ class Usenet:
         except OSError:
             log("Usenet job state could not be saved")
         finally:
-            self.release_slot()
+            with self.lock:
+                self.worker_ids.discard(uid)
+                self.release_slot()
 
     def poll(self, mode, fields):
         category = fields.get("category")

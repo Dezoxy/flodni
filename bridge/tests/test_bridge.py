@@ -290,6 +290,19 @@ class UsenetBridgeChecks(LocalBridgeTest):
                 Flodni.code = 404
                 self.assertFalse(self.readiness())
 
+    def test_sab_journal_full_refuses_without_submitting_or_losing_capacity(self):
+        backend = self.bridge.Bridge.usenet
+        with patch.object(self.bridge, "AUDIT_MAX_BYTES", 2):
+            self.assertEqual(self.add(), 500)
+            self.assertEqual(self.state.read_bytes(), b"{}")
+            self.assertEqual(backend.jobs, {})
+            self.assertEqual(backend.activity.values["slots_active"], 0)
+            self.assertEqual(backend.activity.values["refusals"], 1)
+            self.assertEqual(self.calls, [])
+        self.assertTrue(self.add()["status"])
+        self.assertEqual(self.history()[0]["status"], "Completed")
+        self.assertEqual(self.calls, [self.nzb])
+
     def test_bad_optional_startup_preserves_journal_staging_and_torrent_listener(self):
         uid = self.add()["nzo_ids"][0]
         (completed,) = self.history()
@@ -323,6 +336,8 @@ class UsenetBridgeChecks(LocalBridgeTest):
             self.assertNotIn("invalid-secret-value", report.call_args.args[0])
             key_file.write_text(self.key)
 
+            # A corrupt journal now fails before staging is prepared.
+            self.state.write_text(json.dumps(journal))
             category.rmdir()
             category.symlink_to(
                 bridge.LINK_ROOT / self.category, target_is_directory=True
