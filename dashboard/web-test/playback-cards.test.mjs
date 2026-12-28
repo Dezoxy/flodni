@@ -319,3 +319,71 @@ test('different conversions stay on their own rows and never identify a viewer',
   assert.deepEqual(rows.map(row => row.plex), [first.plex, second.plex]);
   assert.equal(playback({ open_sessions: 2, sessions_visible: false, sessions: [] }).rows.length, 0);
 });
+
+test('one refresh orders player reports against read evidence without inferring buffering or carrying it forward', async () => {
+  const { timelineEvents } = await import('../web/playback.mjs');
+  const timeline = { pending_ms: 2100, seek_age_ms: 8000, failure_age_ms: 0,
+    plex_age_ms: 1000, buffering: true, ambiguous: false };
+  const sample = row({ timeline, failed_reads: 1, plex: { ...plex, state: 'unknown' } });
+  const events = timelineEvents(sample);
+  assert.deepEqual(events.map(e => e.age), [8000, 4500, 2100, 1000, 0, 0, 0]);
+  assert.match(events[3].label, /Plex.*buffering/);
+  assert.match(events[6].label, /available ahead/);
+  assert.doesNotMatch(JSON.stringify(timelineEvents(row())), /buffering/i);
+  assert.equal(row({ timeline: { ...timeline, pending_ms: -1 } }).timeline, undefined);
+  assert.equal(row({ timeline, confirmed: false }).timeline, undefined);
+  assert.equal(row({ timeline }).timeline, undefined);
+  const local = { ...timeline, buffering: false, plex_age_ms: null, failure_age_ms: null };
+  assert.equal(row({ timeline: local, source: 'usenet', plex: undefined }).timeline.pending_ms, 2100);
+  assert.equal(row({ timeline: local, source: 'unknown' }).timeline, undefined);
+  assert.equal(row({ timeline: local }, 6001).timeline, undefined);
+});
+
+test('ambiguous and shared histories never attribute previous read events to the player', async () => {
+  const { timelineEvents } = await import('../web/playback.mjs');
+  const timeline = { pending_ms: null, seek_age_ms: null, failure_age_ms: null,
+    plex_age_ms: null, buffering: false, ambiguous: true };
+  const duplicate = row({ timeline, plex: undefined });
+  assert.equal(duplicate.timeline.ambiguous, true);
+  assert.deepEqual(timelineEvents(duplicate), []);
+  assert.equal(row({ timeline: { ...timeline, pending_ms: 0 }, plex: undefined }).timeline, undefined);
+  const shared = { ...timeline, ambiguous: false, shared_history: true, pending_ms: 60000, plex_age_ms: 9000 };
+  assert.deepEqual(timelineEvents(row({ timeline: shared }, 999)).map(event => event.label),
+    ['Oldest pending read began', 'Plex reported paused']);
+  assert.equal(row({ timeline: shared }, 1000).timeline, undefined);
+  assert.equal(row({ timeline: shared, source: 'usenet' }).timeline, undefined);
+});
+
+test('a checked torrent read can fail without a swarm failure, while Usenet requires a failed demand', async () => {
+  const { timelineEvents } = await import('../web/playback.mjs');
+  const timeline = { pending_ms: null, seek_age_ms: null, failure_age_ms: 0,
+    plex_age_ms: null, buffering: false, ambiguous: false };
+  const sample = { timeline, failed_reads: 0, plex: undefined };
+  assert.equal(timelineEvents(row(sample)).find(e => e.kind === 'failure')?.age, 0);
+  assert.equal(row(sample).warning, 'Slow read');
+  assert.equal(row({ ...sample, source: 'usenet' }).timeline, undefined);
+  assert.equal(row({ ...sample, source: 'usenet', failed_reads: 1 }).timeline.failure_age_ms, 0);
+});
+
+test('valid exclusions outlive stale player and local timing without preserving live values', async () => {
+  const { timelineEvents } = await import('../web/playback.mjs');
+  const timeline = { pending_ms: 10, seek_age_ms: null, failure_age_ms: null,
+    plex_age_ms: 9000, buffering: false, ambiguous: false, shared_history: true };
+  const shared = { timeline, plex: { ...plex, state: 'playing' }, last_read_offset: 1, last_read_end: 10 };
+  const expired = row(shared, 1000);
+  assert.equal(expired.coverageSeconds, 3);
+  assert.equal(expired.timeline, undefined);
+  assert.equal(expired.excludeHistory, true);
+  assert.deepEqual(timelineEvents(expired), []);
+  const ambiguous = { ...timeline, pending_ms: null, shared_history: undefined, ambiguous: true, plex_age_ms: null };
+  const delayed = row({ timeline: ambiguous, plex: undefined }, 6001);
+  assert.equal(delayed.excludeHistory, true);
+  assert.equal(delayed.timeline, undefined);
+  assert.equal(delayed.activity, undefined);
+  for (const invalid of [{ pending_ms: -1 }, { shared_history: 1 }, { plex_age_ms: 10000 }, { ambiguous: true }]) {
+    const bad = row({ ...shared, timeline: { ...timeline, ...invalid } }, 1000);
+    assert.equal(bad.excludeHistory, undefined);
+    assert.equal(bad.timeline, undefined);
+  }
+  assert.equal(row().excludeHistory, undefined);
+});

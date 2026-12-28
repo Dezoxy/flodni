@@ -18,6 +18,7 @@ type dashboardSummary struct {
 	Integrity       map[string]int64          `json:"integrity,omitempty"`
 	WarmupOutcomes  map[string]int64          `json:"warmup_outcomes,omitempty"`
 	PlaybackHistory *dashboardPlaybackHistory `json:"playback_history,omitempty"`
+	Window          *dashboardWindow          `json:"playback_window,omitempty"`
 	FailureTiming   *dashboardFailureTiming   `json:"playback_failure_timing,omitempty"`
 
 	Cache           *dashboardCache    `json:"cache,omitempty"`
@@ -99,6 +100,7 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 			timing = history.timing
 		}
 	}
+	readers := windowReaders(visible)
 	total, views := dashboardSessions(visible)
 	used, active, entries := raCache.Stats()
 	sample := swarmSnapshot.Load()
@@ -110,6 +112,7 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 	plex := dashboardPlexRows(visible)
 	plex.applyTorrents(total, views, rows)
 	usenetTotal, rows := dashboardUsenetPlayback(visible, rows, plex)
+	window := readers.snapshot(total+usenetTotal, rows, time.Now())
 	local := summarizeUsenet()
 	var body *usenet.BodySummary
 	if visible && local != nil && local.Enabled && local.Ready {
@@ -121,6 +124,7 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 		EngineHealth:            engineHealth,
 		PlaybackHistory:         history,
 		FailureTiming:           timing,
+		Window:                  window,
 
 		Integrity:      integrity,
 		WarmupOutcomes: outcomes,

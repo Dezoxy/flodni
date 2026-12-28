@@ -38,6 +38,9 @@ const history = {
 };
 const core = {
   playback_history: history,
+  playback_failure_timing: { schema: 1, incidents: [
+    [18000, 18000, 'playback', null], null, null, [0, 0, 'early', null], [22000, 22000, 'after_seek', 0],
+  ] },
   version: 'core-v2026.12.29', uptime_seconds: 8412, open_sessions: 2, sessions_visible: true,
   sessions: [session, { ...session, confirmed: false, title: '/' + marker, first_byte_ms: null,
     player_offset: null, pump_offset: undefined, frontier_offset: null, ahead_bytes: null, last_read_offset: null,
@@ -505,6 +508,18 @@ function source(name, token, lab) {
     if (route === 'core' && lab.concurrent) {
       data = concurrentCore(lab.concurrent);
       const [movie, episode] = data.sessions;
+      if (lab.concurrent.delivery !== 2000000) {
+        data.sessions[2].plex = { ...movie.plex, state: 'unknown', player_label: 'Projector' };
+        // A shared session can still have a valid file-level coverage estimate.
+        data.sessions[5].activity = movie.activity;
+        data.sessions[5].last_read_end = movie.last_read_end;
+        const glass = lab.concurrent.ambiguous ? [null, null, null, 2] : [100, null, null, 4];
+        const plexAge = lab.concurrent.shared ? 9000 : lab.concurrent.expiring ? 8700 : 1000;
+        data.playback_window = { schema: 1, plex_age_ms: plexAge, sessions: [
+          [0, 8100, 2500, lab.concurrent.shared ? 4 : 0], [60000, 500, null, 0], [2100, 4500, 0, 1], null,
+          null, glass, [null, null, null, 2], [null, null, null, 2],
+        ] };
+      }
       movie.plex.decision = 'transcode';
       if (lab.concurrent.delivery !== 2000000) {
         movie.plex.stream = lab.concurrent.delivery === 0 ? [2, 3, 0, 0, true] : [2, 3, 0, 1.25, false];

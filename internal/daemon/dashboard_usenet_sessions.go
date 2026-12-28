@@ -29,12 +29,13 @@ type usenetSessionView struct {
 }
 
 type usenetSession struct {
-	entry      *list.Element
-	mu         sync.Mutex
-	opened     time.Time
-	view       usenetSessionView
-	lastOffset int64
-	activity   dashboardActivityHistory
+	entry                 *list.Element
+	mu                    sync.Mutex
+	opened                time.Time
+	view                  usenetSessionView
+	lastOffset            int64
+	lastSeek, lastFailure time.Time
+	activity              dashboardActivityHistory
 }
 
 func openUsenetSession(path string, size int64) *usenetSession {
@@ -69,6 +70,10 @@ func (s *usenetSession) record(start time.Time, off, end int64, seek bool, errno
 	v := &s.view
 	if errno == syscall.EIO || errno == syscall.ETIMEDOUT {
 		v.FailedReads++
+		// Concurrent callbacks can acquire the lock in reverse order.
+		if now.After(s.lastFailure) {
+			s.lastFailure = now
+		}
 	}
 	if errno != 0 || end <= off {
 		return
@@ -76,6 +81,9 @@ func (s *usenetSession) record(start time.Time, off, end int64, seek bool, errno
 	if v.Reads == 0 {
 		ms := now.Sub(s.opened).Milliseconds()
 		v.FirstByteMS = &ms
+	}
+	if seek && now.After(s.lastSeek) {
+		s.lastSeek = now
 	}
 	s.lastOffset = off
 	v.Reads++
@@ -145,7 +153,8 @@ func dashboardUsenetPlayback(visible bool, rows []dashboardSession, plex dashboa
 	now := time.Now()
 	for _, v := range views {
 		rows = append(rows, dashboardSession{
-			Title: "Hidden title", Source: "usenet",
+			sessionID: v.ID,
+			Title:     "Hidden title", Source: "usenet",
 			SizeBytes: v.Size, BytesServed: v.BytesServed, FirstByteMS: v.FirstByteMS,
 			Reads: v.Reads, FailedReads: v.FailedReads, Stalls: v.Stalls,
 			StallsAfterSeek: v.StallsAfterSeek, MaxStallMS: v.MaxStallMS,

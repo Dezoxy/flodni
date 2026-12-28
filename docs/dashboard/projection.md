@@ -54,6 +54,21 @@ outcome totals and incident counts against their daily rows. It omits
 an invalid group without losing the current sessions. See
 [Reliability](reliability.md) for missing data and denominators.
 
+The [timing projection](../../dashboard/projection_window.go) validates
+each optional schema 1 extension separately. It requires exact lengths
+and order from the same visible snapshot. A malformed tuple drops its
+extension without discarding the underlying sessions or history.
+
+- [Live playback](playback-api.md#live-playback-window) becomes a
+  `timeline` on each matched row. It carries nullable `pending_ms`,
+  `seek_age_ms`, `failure_age_ms` and `plex_age_ms`, boolean `buffering`
+  and `ambiguous`, and optional `shared_history`. Buffering requires a
+  confirmed Plex observation. No player age means no matched report.
+- [Failure timing](core.md#anonymous-playback-history) stays in
+  `playback_failure_timing`. Dashboard checks phase, relative times,
+  failure count and recovery eligibility before associating the tuples
+  by position. Sorting and filters run after that association.
+
 The [traffic projection](../../dashboard/projection_traffic.go) accepts
 [process counters and connection counts](traffic.md) in `io` independently
 of `traffic`. Rates require a sample no more than six seconds old and a

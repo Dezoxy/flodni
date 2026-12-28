@@ -12,6 +12,7 @@ const dashboardSessionLimit = 64
 // A separate wire type keeps paths, hashes, session IDs and free-form failure
 // reasons out of the viewer, even when sessionView gains more fields.
 type dashboardSession struct {
+	sessionID    uint64             // private link to the current in-memory reader
 	Activity     *dashboardActivity `json:"activity,omitempty"`
 	RecentStalls []dashboardStall   `json:"recent_stalls,omitempty"`
 
@@ -96,7 +97,8 @@ func dashboardPlayback(views []sessionView, sample *swarmSample) []dashboardSess
 	rows := make([]dashboardSession, 0, len(views))
 	for _, v := range views {
 		row := dashboardSession{
-			Title: dashboardTitle(v.Path, v.Hash), Source: "unknown",
+			sessionID: v.ID,
+			Title:     dashboardTitle(v.Path, v.Hash), Source: "unknown",
 			SizeBytes: v.Size, BytesServed: v.BytesServed, FirstByteMS: v.FirstByteMS,
 			Reads: v.Reads, FailedReads: v.FailedReads, Stalls: v.Stalls,
 			StallsAfterSeek: v.StallsAfterSeek, MaxStallMS: v.MaxStallMS,

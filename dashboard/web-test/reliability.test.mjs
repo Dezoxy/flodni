@@ -175,3 +175,15 @@ test('missing examples never create rows for gaps, clipped history or an empty w
   assert.deepEqual(retainedIncidents(data.incidents, data.today), []);
   assert.deepEqual(retainedIncidents(parse({ daily: [], incidents: [] }).incidents), []);
 });
+
+test('failure timing follows identical minutes through reversal and filtering without inferring recovery', () => {
+  const incidents = [null, null, [0, 99, 'early', null], [15800, 15800, 'playback', null], [200, 200, 'after_seek', 0]];
+  const timed = (rows, schema = 1) => reliability({ sessions_visible: true, playback_history: snapshot,
+    playback_failure_timing: { schema, incidents: rows } });
+  assert.deepEqual(retainedIncidents(timed(incidents).incidents, day[0]).map(r => r[6] ?? null), [...incidents].reverse());
+  for (const bad of [timed(incidents.slice(1)), timed(incidents, 2), timed(incidents.with(0, [0, 0, 'early', null])),
+    timed(incidents.with(3, [0, 0, 'early', 0])), timed(incidents.with(4, [1, 2, 'early', 0])),
+    timed(incidents.with(2, [1, 1, 'private', null])), timed(incidents.with(2, [1, 1, 'playback', null]))]) {
+    assert.deepEqual(bad.incidents, parse({}).incidents);
+  }
+});

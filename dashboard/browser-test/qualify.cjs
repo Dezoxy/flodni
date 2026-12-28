@@ -383,6 +383,26 @@ async function concurrentPlayback(page, lab) {
   await click(page, 'Show all details');
   assert.equal(await expanded.count(), 8);
   await metric(page, 'First byte', '0 ms', rows.filter({ hasText: 'Northern Lights' }));
+  const northern = rows.filter({ hasText: 'Northern Lights' });
+  assert.equal(await northern.locator('.pb-state').innerText(), 'Buffering');
+  assert.deepEqual(await northern.locator('.pb-window li strong').allTextContents(), [
+    'Read offset jump', 'Oldest pending read began', 'Plex reported buffering', 'Terminal read failure', '1.0 GiB available ahead',
+  ]);
+  assert.match(await details.locator('.pb-window').innerText(), /Plex reported playing/);
+  assert.match(await details.locator('.pb-window').innerText(), /Slow read/);
+  assert.doesNotMatch(await details.locator('.pb-window').innerText(), /reported buffering/);
+  const paper = rows.filter({ hasText: 'Paper Moons' }).locator('.pb-window');
+  assert.match(await paper.innerText(), /Plex reported paused/);
+  assert.match(await paper.innerText(), /≥60 s prior/);
+  assert.equal(await rows.locator('.pb-window').filter({ hasText: 'Multiple opens' }).count(), 2);
+  const glass = rows.filter({ hasText: 'Glass River' });
+  assert.match(await glass.locator('.pb-window').innerText(), /Shared history/);
+  assert.equal(await glass.locator('.pb-coverage').innerText(), '≥ 4m 16s');
+  assert.equal(await glass.locator('.pb-current-coverage').count(), 0);
+  assert.equal(await details.locator('.pb-current-coverage').count(), 1);
+  assert.match(await details.locator('.pb-window').innerText(), /Terminal read failure/);
+  assert.match(await details.locator('.pb-history-summary').innerText(), /0 swarm read failures since open/);
+  assert.match(await details.locator('.pb-window').innerText(), /checked read can fail/);
   const conversion = page.locator('.pb-conversion');
   const decisions = details.locator('.pb-conversion dd');
   assert.equal(await conversion.count(), 2);
@@ -397,6 +417,8 @@ async function concurrentPlayback(page, lab) {
     await page.setViewportSize({ width, height: 700 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= width,
       'expanded playback overflow at ' + width);
+    assert.ok(await rows.locator('.pb-window').evaluateAll(nodes => nodes.length === 8 &&
+      nodes.every(node => node.scrollWidth <= node.clientWidth)));
     assert.ok(await conversion.evaluateAll(nodes => nodes.every(node =>
       node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight)));
     if (width < 400) {
@@ -432,6 +454,8 @@ async function concurrentPlayback(page, lab) {
     await metric(page, 'Est. coverage', '≥ 4m 16s', details);
   }
   assert.equal(await group.getAttribute('aria-expanded'), 'true');
+  assert.equal(await northern.locator('.pb-state').innerText(), 'Confirmed');
+  assert.match(await details.locator('.pb-window').innerText(), /unavailable/);
   assert.equal(await page.evaluate(() => window.scrollY), position, 'expanded playback scroll after refresh');
   assert.ok(await toggle.evaluate(node => node === document.activeElement));
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
@@ -483,7 +507,28 @@ async function concurrentPlayback(page, lab) {
   await click(page, 'All');
   assert.ok(await details.isVisible());
   assert.equal(await details.locator('.pb-stalls').innerText(), captured);
+  await page.clock.runFor(300);
+  assert.match(await details.locator('.pb-window').innerText(), /expired/);
+  assert.equal(await northern.locator('.pb-state').innerText(), 'Confirmed');
+  lab.concurrent = { ambiguous: true };
+  await poll(page, lab);
+  await click(page, 'Show all details');
+  assert.match(await glass.locator('.pb-window').innerText(), /Multiple opens/);
+  assert.equal(await glass.locator('.pb-coverage').innerText(), '≥ 4m 16s');
+  assert.equal(await glass.locator('.pb-current-coverage').count(), 0);
   lab.expect([]);
+
+  // The Plex report expires in transit while file activity stays fresh.
+  lab.concurrent = { shared: true };
+  const held = await holdRefresh(page, lab, 'core');
+  await page.clock.runFor(1000);
+  await held.continue();
+  await loaded(page, 'playback');
+  lab.expect(['core']);
+  await toggle.press('Enter');
+  assert.equal(await winter.locator('.pb-coverage').innerText(), '≥ 4m 16s');
+  assert.equal(await details.locator('.pb-current-coverage, .pb-stalls, .pb-observations').count(), 0);
+  assert.match(await details.locator('.pb-window').innerText(), /expired/);
 }
 
 async function cache(page) {
@@ -537,6 +582,10 @@ async function reliability(page, lab) {
   const incidents = page.locator('.rel-incidents tbody tr');
   assert.equal(await incidents.count(), 5);
   assert.match(await incidents.first().innerText(), /Recovered/);
+  assert.match(await incidents.first().innerText(), /After seek.*22 s/s);
+  assert.match(await incidents.first().innerText(), /Recovery 0 ms/);
+  assert.match(await incidents.nth(1).innerText(), /Early.*0 ms/s);
+  assert.doesNotMatch(await incidents.nth(1).innerText(), /Recovery 0 ms/);
   assert.match(await incidents.nth(1).innerText(), /Failed start/);
   assert.match(await incidents.first().innerText(), /04:14/);
   assert.match(await incidents.first().innerText(), /0 ms/);
@@ -546,6 +595,7 @@ async function reliability(page, lab) {
   await filter.selectOption('v2026.12.29');
   assert.equal(await incidents.count(), 1);
   assert.match(await incidents.first().innerText(), /Interrupted/);
+  assert.match(await incidents.first().innerText(), /During playback.*18 s/s);
   const totals = await page.locator('.rel-totals').innerText();
   const comparison = await page.locator('.rel-comparison').innerText();
   await investigate.press('Enter');

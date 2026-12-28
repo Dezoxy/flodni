@@ -78,6 +78,9 @@ individual rows.
   [playback observations](playback-api.md) in `sessions`. The array holds
   up to 64 rows. It is empty on an open listener. Each visible row can
   include [delivery rates and recent stalls](activity.md).
+- With the same read access, the optional
+  [playback window](playback-api.md#live-playback-window) aligns live
+  reader observations with the visible sessions in this response.
 
 These measurements can change independently while Core builds the summary.
 The response contains no paths, hashes, addresses or session IDs.

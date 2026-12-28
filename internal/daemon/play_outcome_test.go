@@ -19,7 +19,7 @@ import (
 
 // Tests can register a synthetic session without a FUSE handle or RAM source.
 func ttffRegister(path string, size int64, hash string, fileIndex int, headReady, tailReady bool) {
-	ttffRegisterOpening(path, size, hash, fileIndex, headReady, tailReady, nil).handlePublished()
+	ttffRegisterOpening(path, size, hash, fileIndex, headReady, tailReady, nil, 0).handlePublished()
 }
 
 // A synthetic stop exercises the same transition without a live webhook.

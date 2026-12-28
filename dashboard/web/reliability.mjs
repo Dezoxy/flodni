@@ -63,6 +63,18 @@ function level(counts) {
   return counts.served ? 'served' : 'short';
 }
 
+const phases = { early: 'Early', playback: 'During playback', after_seek: 'After seek', unknown: 'Phase unknown' };
+
+function timedIncident(timing, incident) {
+  if (timing === null) return true;
+  if (!Array.isArray(timing) || timing.length !== 4) return false;
+  const [first, last, phase, recovery] = timing;
+  return incident[3] > 0 && millis(first) && millis(last) && first <= last &&
+    (incident[3] > 1 || first === last) && typeof phase === 'string' && Object.hasOwn(phases, phase) &&
+    (phase === 'after_seek' || (phase === 'early' ? first <= 15000 : first >= 15000)) &&
+    (recovery === null || (incident[2] === 'served' && millis(recovery)));
+}
+
 export function reliability(body) {
   if (body?.sessions_visible === false) return { error: 'Session visibility is restricted. History is hidden.' };
   const h = body?.playback_history;
@@ -107,6 +119,12 @@ export function reliability(body) {
   for (const rest of remaining.values()) {
     if (fields.some(key => rest[key]) && !validCounts(rest)) return unavailable();
     if (!h.truncated && !h.degraded && (rest.failedReads || rest.stalls)) return unavailable();
+  }
+  // Join by position before reversing or filtering, even for equal minutes.
+  const timing = body.playback_failure_timing;
+  if (timing?.schema === 1 && Object.keys(timing).length === 2 && Array.isArray(timing.incidents) &&
+      timing.incidents.length === incidents.length && timing.incidents.every((t, i) => timedIncident(t, incidents[i]))) {
+    timing.incidents.forEach((t, i) => { if (t) incidents[i].push([...t]); });
   }
   const calendar = Array.from({ length: 30 }, (_, i) => {
     const day = date(start + i * dayMs);
@@ -346,6 +364,17 @@ export function retainedIncidents(incidents, day = '', release = '') {
     (!day || minute.slice(0, 10) === day) && (!release || version === release));
 }
 
+function failureTiming(timing, reads) {
+  if (!timing) return reads ? 'Unavailable' : '—';
+  const [first, last, phase, recovery] = timing;
+  const cell = el('div', 'rel-timing');
+  cell.append(el('strong', '', phases[phase]),
+    el('span', '', (reads > 1 ? 'First ' : 'At ') + duration(BigInt(first))));
+  if (reads > 1) cell.append(el('span', '', 'Last ' + duration(BigInt(last))));
+  cell.append(el('span', 'muted', recovery === null ? 'Recovery unknown' : 'Recovery ' + duration(BigInt(recovery))));
+  return cell;
+}
+
 function recent(data) {
   // The committed date stays independent of the heatmap's moving selection.
   let day = '';
@@ -378,10 +407,10 @@ function recent(data) {
     status.textContent = summary + (data.truncated || data.degraded ? ' History may be incomplete.' : '');
     content.replaceChildren();
     if (rows.length) content.append(table('Anonymous incidents',
-      ['Minute (UTC)', 'Release', 'Outcome', 'Failed reads', 'Stalls', 'Stall time'],
-      rows.map(([minute, release, outcome, reads, stalls, ms]) =>
+      ['Minute (UTC)', 'Release', 'Outcome', 'Failed reads', 'Stalls', 'Stall time', 'Failure timing'],
+      rows.map(([minute, release, outcome, reads, stalls, ms, timing]) =>
         [minute.slice(0, 16).replace('T', ' '), release, incidentOutcome(outcome, reads), number(reads),
-          stalls === null ? 'Ineligible' : number(stalls), ms === null ? '—' : duration(BigInt(ms))])));
+          stalls === null ? 'Ineligible' : number(stalls), ms === null ? '—' : duration(BigInt(ms)), failureTiming(timing, reads)])));
   }
   function investigate(selected) {
     day = selected;
@@ -396,7 +425,8 @@ function recent(data) {
   };
   filter.onchange = display;
   panel.append(status, content,
-    note('Core retains up to 32 examples. An empty list cannot rule out issues. Served plays can include failed reads or stalls.'));
+    note('Failure times start at open. Recovery measures progress after the last failure. ' +
+      'Core retains up to 32 examples. An empty list cannot rule out issues. Served plays can include failed reads or stalls.'));
   display();
   return { panel, investigate };
 }

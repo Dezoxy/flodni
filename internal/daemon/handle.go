@@ -244,7 +244,7 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 		torrentFuseTimeouts.retryGuard.Add(1)
 		return nil, syscall.ETIMEDOUT
 	}
-	delivery := deliveryRequest{off: off, startedAt: started.UnixNano()}
+	delivery := deliveryRequest{openID: h.openID, off: off, startedAt: started.UnixNano()}
 	defer noteReadInFlight(h.path, &delivery)()
 	defer func() {
 		if errno == syscall.EIO || errno == syscall.ETIMEDOUT {
