@@ -2728,7 +2728,20 @@ class Store:
         }
 
     def claim(self, grabs, category):
-        """Reserve a whole request or leave the journal and queue untouched."""
+        admitted, owner = self._claim(grabs, category)
+        # One warning per accepted add, outside the journal lock. Only two
+        # categories are supported, so all cross-category duplicates share an owner.
+        if admitted and category in CATEGORIES and owner in CATEGORIES:
+            log(
+                f"Torrent category warning. {category} requested a torrent owned by {owner}. "
+                "No new job was queued for this duplicate. "
+                "Check the unfiltered torrent list and client categories."
+            )
+        return admitted
+
+    def _claim(self, grabs, category):
+        """Reserve the whole request and report any duplicate's other category."""
+        owner = None
         with (
             submission(category, len(grabs)) as delta,
             self.outcomes.updating(self.lock),
@@ -2738,7 +2751,11 @@ class Store:
             outstanding = len(self.running) + len(self.pending)
             for info_hash, name, data, magnet in grabs:
                 existing = self.torrents.get(info_hash)
-                if info_hash in batch or existing and existing["state"] != "error":
+                if existing and existing["state"] != "error":
+                    if existing["category"] != category:
+                        owner = existing["category"]
+                    continue
+                if info_hash in batch:
                     continue
                 if len(batch) >= FILING_CAPACITY:
                     raise TorrentBatchTooLarge
@@ -2755,7 +2772,7 @@ class Store:
                 )
             if not batch:
                 delta.update(deduplicated_posts=1, deduplicated_items=len(grabs))
-                return True
+                return True, owner
             if (
                 self.gate
                 and sum(t["state"] == "checkingDL" for t in self.torrents.values())
@@ -2764,11 +2781,11 @@ class Store:
             ):
                 delta["saturated"] += 1
                 log("Torrent readiness capacity exhausted")
-                return False
+                return False, None
             if outstanding + len(batch) > FILING_CAPACITY:
                 delta["saturated"] += 1
                 log("Torrent filing capacity exhausted")
-                return False
+                return False, None
 
             # Start before publishing. Workers cannot take a job until this
             # lock is released, including when a start or journal write fails.
@@ -2779,7 +2796,7 @@ class Store:
                 except RuntimeError:
                     delta["admission_failed"] += 1
                     log("Torrent filing worker unavailable")
-                    return False
+                    return False, None
                 self.workers += 1
             self.commit(self.torrents | {h: item[0] for h, item in batch.items()})
             self.pending.update(batch)
@@ -2798,7 +2815,7 @@ class Store:
             delay = latest + 1 - time.time()
             if delay > 0:
                 time.sleep(min(delay, 1))
-        return True
+        return True, owner
 
     def drain(self):
         while True:

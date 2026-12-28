@@ -92,6 +92,12 @@ configured category. Only the original category lists the job. A duplicate
 starts no new filing. If the job reaches `error`, a [new add](admission.md)
 can replace the failed job and file the same hash in the other category.
 
+[IMPLEMENTED] In source, look for `Torrent category warning` in the Bridge
+log. An accepted add with a duplicate owned by the other category produces
+one warning per request. It names the requesting and owning categories
+without the hash or title. In a mixed batch, new torrents still queue
+normally. Polling and same-category duplicates produce no warning.
+
 Sonarr and Radarr poll `/api/v2/torrents/info` by category. If a grab appears
 to be missing, check the hash in the unfiltered list and verify the original
 category against the client's settings. Avoid relying on post-import category
@@ -99,8 +105,8 @@ switching. Bridge returns HTTP 200 for `/api/v2/torrents/setCategory` and
 leaves the category and staging folder unchanged.
 
 [SIMULATED] The [loopback tests](../../bridge/tests/test_torrent_categories.py)
-cover both category orders, a batch with a duplicate and a new hash, a retry
-after failure and a journal reload.
+cover both category orders, warnings for queued and filed duplicates,
+mixed batches, refusals, a retry after failure and a journal reload.
 
 ## Releasing Bridge
 
