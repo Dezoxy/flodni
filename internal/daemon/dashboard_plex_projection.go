@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"math"
 	"regexp"
 	"strings"
 )
@@ -56,7 +57,7 @@ type dashboardPlexVideo struct {
 			File, Decision string
 		}
 	}
-	TranscodeSession struct{ VideoDecision, AudioDecision string }
+	TranscodeSession json.RawMessage
 }
 
 func (v dashboardPlexVideo) project() (dashboardPlexPlayback, bool) {
@@ -86,21 +87,86 @@ func (v dashboardPlexVideo) project() (dashboardPlexPlayback, bool) {
 	if v.ViewOffset != nil && *v.ViewOffset >= 0 && (row.DurationMS == nil || *v.ViewOffset <= *row.DurationMS) {
 		row.PositionMS = v.ViewOffset
 	}
-	// Plex can label a remux as a transcoded part even when both streams
-	// are copied. A partial decision cannot rule out a transcode.
-	if v.TranscodeSession.VideoDecision == "copy" && v.TranscodeSession.AudioDecision == "copy" {
-		row.Decision = "copy"
-	}
-	for _, decision := range []string{v.TranscodeSession.VideoDecision, v.TranscodeSession.AudioDecision} {
-		if decision == "transcode" {
-			row.Decision = decision
-			break
-		}
-		if decision == "copy" && row.Decision != "transcode" {
-			row.Decision = decision
-		}
+	if len(v.TranscodeSession) != 0 {
+		row.projectStream(v.TranscodeSession)
 	}
 	return row, true
+}
+
+// Fixed wire codes keep the optional tuple within the summary body budget.
+const (
+	plexStreamUnknown = iota
+	plexStreamDirect
+	plexStreamCopy
+	plexStreamTranscode
+	plexStreamBurn
+)
+
+func plexStreamDecision(raw json.RawMessage, subtitles bool) int {
+	var value string
+	if json.Unmarshal(raw, &value) == nil {
+		switch value {
+		case "directplay":
+			return plexStreamDirect
+		case "copy":
+			return plexStreamCopy
+		case "transcode":
+			return plexStreamTranscode
+		case "burn":
+			if subtitles {
+				return plexStreamBurn
+			}
+		}
+	}
+	return plexStreamUnknown
+}
+
+func plexStreamSpeed(raw json.RawMessage) *float64 {
+	var speed *float64
+	if json.Unmarshal(raw, &speed) != nil || speed == nil || *speed < 0 || *speed > 1000 {
+		return nil
+	}
+	rounded := math.Round(*speed*1000) / 1000
+	if rounded == 0 {
+		// Underflow and rounding must not turn a positive speed into zero.
+		mantissa, _, _ := strings.Cut(strings.ToLower(string(raw)), "e")
+		if strings.ContainsAny(mantissa, "123456789") {
+			return nil
+		}
+		return new(float64)
+	}
+	return &rounded
+}
+
+func (row *dashboardPlexPlayback) projectStream(raw json.RawMessage) {
+	// Decode each observation independently. A malformed optional value
+	// cannot remove valid playback details or substitute a measured zero.
+	var fields struct {
+		VideoDecision, AudioDecision, SubtitleDecision, Speed, Throttled json.RawMessage
+	}
+	if json.Unmarshal(raw, &fields) != nil {
+		return
+	}
+	video := plexStreamDecision(fields.VideoDecision, false)
+	audio := plexStreamDecision(fields.AudioDecision, false)
+	subtitle := plexStreamDecision(fields.SubtitleDecision, true)
+	speed := plexStreamSpeed(fields.Speed)
+	var throttled *bool
+	if json.Unmarshal(fields.Throttled, &throttled) != nil {
+		throttled = nil
+	}
+	if video != 0 || audio != 0 || subtitle != 0 || speed != nil || throttled != nil {
+		row.Stream = &[5]any{video, audio, subtitle, speed, throttled}
+	}
+
+	// Plex can label a remux as a transcoded part even when both streams
+	// are copied. A partial decision cannot rule out a transcode.
+	if video == plexStreamTranscode || audio == plexStreamTranscode {
+		row.Decision = "transcode"
+	} else if video == plexStreamCopy && audio == plexStreamCopy ||
+		row.Decision != "transcode" && (video == plexStreamCopy || audio == plexStreamCopy) {
+		row.Decision = "copy"
+	}
 }
 
 func dashboardPlexChoice(value string, allowed ...string) string {

@@ -213,7 +213,8 @@ test('handoff follows a unique row after reordering and drops stale or conflicti
   const core = { version: 'dev', uptime_seconds: 300, open_sessions: 2, sessions_visible: true,
     sessions: [first, other], memory: { used_bytes: 12, active_bytes: 4, budget_bytes: 50, entries: 2 }, swarm: null };
   const target = summary(core).features[0].target;
-  const next = playback({ ...core, sessions: [other, { ...first, reads: 800, rate_bps: 0 }] });
+  const next = playback({ ...core, sessions: [other, { ...first, reads: 800, rate_bps: 0,
+    plex: { ...plex, video_decision: 'transcode', speed: 0, throttled: false } }] });
   assert.equal(matchSession(target, next), next.rows[1]);
   for (const patch of [{ confirmed: false }, { source: 'usenet' }, { size_bytes: 0 }, { session_age_seconds: 1 },
     { plex: { ...plex, player_label: 'Office' } }, { plex: { ...plex, viewer_label: 'River' } }]) {
@@ -286,4 +287,35 @@ test('only the gap outside the two requests imposes a minimum clock advance', as
   assert.equal(follows(9501, 1, 2), true);
   assert.equal(follows(9501, 5, 6), true);
   assert.equal(follows(9501, 7, 8), false);
+});
+
+test('Plex stream decisions use only reported fields on a confirmed match', () => {
+  const conversion = { video_decision: 'copy', audio_decision: 'transcode',
+    subtitle_decision: 'burn', speed: 1.25, throttled: false };
+  const full = { ...plex, decision: 'transcode', ...conversion };
+  assert.deepEqual(row({ plex: { ...full, track: 'private' } }).plex, full);
+  const paused = { ...full, speed: 0, throttled: true };
+  assert.deepEqual(row({ source: 'usenet', plex: paused }).plex, paused);
+  assert.deepEqual(row({ plex }).plex, plex);
+  for (const patch of [{ confirmed: false }, { source: 'unknown' }]) {
+    assert.equal(row({ ...patch, plex: full }).plex, undefined);
+  }
+  for (const invalid of [null, 1, 'true', [], {}, 'private', 'burn']) {
+    assert.deepEqual(row({ plex: { ...plex, video_decision: invalid, audio_decision: invalid,
+      subtitle_decision: [invalid], throttled: invalid, speed: '1' } }).plex, plex);
+  }
+  for (const speed of [null, NaN, Infinity, -1, 1001, {}, true]) {
+    assert.deepEqual(row({ plex: { ...plex, speed, throttled: false } }).plex, { ...plex, throttled: false });
+  }
+});
+
+test('different conversions stay on their own rows and never identify a viewer', () => {
+  const first = { source: 'torrent', confirmed: true, title: 'Winter Atlas', size_bytes: 1000,
+    plex: { ...plex, viewer_label: 'River', video_decision: 'copy', speed: 1000 } };
+  const second = { ...first, plex: { ...plex, viewer_label: 'North', video_decision: 'transcode', throttled: true } };
+  const sessions = [first, second];
+  const rows = playback({ open_sessions: 2, sessions_visible: true, sessions }).rows;
+  assert.equal(detailGroups(rows).size, 1);
+  assert.deepEqual(rows.map(row => row.plex), [first.plex, second.plex]);
+  assert.equal(playback({ open_sessions: 2, sessions_visible: false, sessions: [] }).rows.length, 0);
 });

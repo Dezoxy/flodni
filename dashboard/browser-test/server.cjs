@@ -482,7 +482,16 @@ function source(name, token, lab) {
       data = { ...core, ...fixture[lab.reliability] };
     }
     if (route === 'core' && lab.telemetry) data = telemetryCore(lab.telemetry);
-    if (route === 'core' && lab.concurrent) data = concurrentCore(lab.concurrent);
+    if (route === 'core' && lab.concurrent) {
+      data = concurrentCore(lab.concurrent);
+      const [movie, episode] = data.sessions;
+      movie.plex.decision = 'transcode';
+      if (lab.concurrent.delivery !== 2000000) {
+        movie.plex.stream = lab.concurrent.delivery === 0 ? [2, 3, 0, 0, true] : [2, 3, 0, 1.25, false];
+      }
+      episode.plex.stream = [3, 2, 4, null, null];
+      data.sessions[3].plex.stream = [marker, 2, 4, 1, true];
+    }
     if (route === 'core' && lab.viewers) data = lab.viewers.count ? readerGroup(lab.viewers) : viewerCore(lab.viewers);
     if (route === 'core' && lab.artwork) {
       data = readerGroup({ count: 2 });

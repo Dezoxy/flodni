@@ -95,6 +95,14 @@ uniquely identify a session.
   a match. It can show playback state, client, stream decision, resolution
   and codecs. The time bar needs both a position and a duration. It stays
   at the sampled position until the next refresh.
+- **Plex stream** separates reported video, audio and subtitle decisions.
+  An overall **Transcode** can mean Plex copied video and converted only
+  the audio. **Burned in** means Plex drew subtitles into the video.
+  **Speed** compares conversion to real time. At **1.25×** Plex converted
+  1.25 seconds of media per second. **Throttled** can mean Plex slowed
+  down after getting ahead. Neither value establishes buffering or
+  measures file delivery. A dash means Plex supplied no usable value.
+  The panel needs [stream data](playback-api.md#plex-stream-decisions).
 - **First byte** measures time from opening to first data. A dash means
   unavailable. A measured zero stays visible.
 - **Reads** and **Failed reads** show the session counters. **After seek**

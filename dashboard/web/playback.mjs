@@ -50,6 +50,22 @@ function attention(rows) {
   };
 }
 
+// Keep only the decisions actually reported on this match. The overall
+// decision and the source codecs cannot identify a converted stream.
+function addStream(plex, reported) {
+  for (const key of ['video_decision', 'audio_decision', 'subtitle_decision']) {
+    const value = reported[key];
+    if (['directplay', 'copy', 'transcode'].includes(value) || (key === 'subtitle_decision' && value === 'burn')) {
+      plex[key] = value;
+    }
+  }
+  const { speed, throttled } = reported;
+  if (Number.isFinite(speed) && speed >= 0 && speed <= 1000 && Math.round(speed * 1000) / 1000 === speed) {
+    plex.speed = speed;
+  }
+  if (typeof throttled === 'boolean') plex.throttled = throttled;
+}
+
 export function playback(core, elapsedMs = 0, now = Date.now()) {
   const total = count(core?.open_sessions);
   if (total === null) return message('invalid');
@@ -78,7 +94,10 @@ export function playback(core, elapsedMs = 0, now = Date.now()) {
     if (end !== null && row.last_read_offset !== null && row.size_bytes !== null &&
         end >= row.last_read_offset && end <= row.size_bytes) row.last_read_end = end;
     const plex = plexDetails(session);
-    if (plex) row.plex = plex;
+    if (plex) {
+      addStream(plex, session.plex);
+      row.plex = plex;
+    }
     if (row.rate_bps !== null) row.swarmAge = age;
     addDelivery(row, session, elapsedMs, now);
     Object.assign(row, sessionStalls(session.recent_stalls, elapsedMs, now));
@@ -373,6 +392,21 @@ function ruler(row) {
   return box;
 }
 
+function addConversion(card, plex) {
+  const { video_decision: video, audio_decision: audio, subtitle_decision: subtitles, speed, throttled } = plex;
+  if (!video && !audio && !subtitles && speed === undefined && throttled === undefined) return;
+  const panel = el('section', 'pb-conversion');
+  const facts = el('dl');
+  const decision = (label, value) => metric(label,
+    value === 'burn' ? 'Burned in' : value === 'copy' ? 'Copy' : decisions[value] ?? '—',
+    value === 'transcode' || value === 'burn' ? 'pb-converted' : '');
+  facts.append(decision('Video', video), decision('Audio', audio), decision('Subtitles', subtitles),
+    metric('Speed', speed === undefined ? '—' : speed + '×'),
+    metric('Throttled', throttled === undefined ? '—' : throttled ? 'Yes' : 'No'));
+  panel.append(el('h4', '', 'Plex stream'), facts);
+  card.append(panel);
+}
+
 function diagnostics(row, now) {
   const card = el('div', 'pb-diagnostics');
   const file = el('p', 'muted', formatBytes(row.size_bytes));
@@ -380,7 +414,9 @@ function diagnostics(row, now) {
     const codecs = [row.plex.video_codec, row.plex.audio_codec].filter(value => value !== 'unknown');
     if (codecs.length) file.append(' · ', el('span', 'pb-codecs', codecs.join(' · ').toUpperCase()));
   }
-  card.append(history(row, now), file);
+  card.append(history(row, now));
+  if (row.plex) addConversion(card, row.plex);
+  card.append(file);
   const stats = el('dl', 'pb-stats');
   stats.append(
     metric('First byte', time(row.first_byte_ms)), metric('Served', formatBytes(row.bytes_served)),
@@ -534,6 +570,7 @@ function render(container, { signal, updates, target, rememberSession }) {
     el('p', '', 'Files with the same displayed title, source, player and size expand together.'),
     el('p', '', 'Plex viewer names appear on matched sessions when enabled. Shared torrent means another open session uses the same torrent. File delivery and torrent download do not measure a viewer’s connection.'),
     el('p', '', 'Dots mark byte positions within the file. The pump follows the player offset. The frontier ends the consecutive verified pieces after the last read. Available ahead also includes RAM. Both checks look up to 1 GiB ahead.'),
+    el('p', '', 'Plex stream shows how Plex handles each track. Burned in means subtitles are drawn into the video. Speed compares conversion with real time. Plex may throttle when it is ahead of playback.'),
     el('p', '', 'Plex time comes from matched playback. The file ruler shows the last read, then verified pieces and any additional availability. Gray marks unknown coverage.'),
     el('p', '', 'Avg. delivery measures successful file reads over up to 30 seconds. Delivery in Details shows the latest interval. Estimated coverage divides available bytes ahead by the recent average, even between bursts of torrent reads.'),
     el('p', '', 'RAM, disk and fetch are cumulative delivery paths. Fetch can include engine cache hits. Recent stalls are slow reads at refresh, including those after a seek.'),

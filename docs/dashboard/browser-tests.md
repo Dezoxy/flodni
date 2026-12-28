@@ -102,6 +102,10 @@ focus, unchanged browser storage and clearing on a view change.
   warning just after 30 seconds, without waiting for another response.
   Playback checks the collapsed group count, Attention filter, focused
   button and expanded details as warnings expire.
+  Separate Plex sessions show copied video with converted audio and
+  subtitle burn-in. The suite checks speeds including zero, both throttle
+  states, missing or malformed decisions and a refresh that drops the
+  previous stream details. Expanded rows fit down to 320 pixels.
 - Playback and Live network check two named sessions sharing the same
   torrent rate with different file delivery rates. A Usenet viewer has
   no torrent rate. Both views drop missing matches and hidden sessions.

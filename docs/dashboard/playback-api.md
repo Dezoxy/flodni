@@ -151,6 +151,7 @@ the following fields.
 | `state` | `playing`, `paused` or `unknown`. |
 | `client` | Recognized Plex product name or `unknown`. |
 | `decision` | `directplay`, `copy`, `transcode` or `unknown`. |
+| `stream` | Optional [stream decisions](#plex-stream-decisions) from the current Plex transcode session. |
 | `video_codec`, `audio_codec`, `resolution` | Recognized source media values or `unknown`. |
 | `player_label` | Optional screened player name, only with the separate [label setting](#optional-player-labels). |
 | `viewer_label` | Optional screened Plex account or profile name with the [viewer setting](#optional-plex-viewers). |
@@ -159,6 +160,33 @@ the following fields.
 
 Core keeps the sample in memory. The response excludes paths, addresses,
 account and client identifiers and session keys.
+
+### Plex stream decisions
+
+Core reads the optional `TranscodeSession` from the matched session.
+The existing `decision` remains the overall result. For example, copying
+both video and audio can indicate a remux even if Plex labels the part
+as transcoded.
+
+When any stream measurement is available, `plex.stream` is a five-value
+array. The compact form keeps 64 sessions within the summary size budget.
+
+| Index | Source field | Value |
+|---|---|---|
+| 0 | `videoDecision` | 0 unknown, 1 direct play, 2 copy, 3 transcode |
+| 1 | `audioDecision` | Same codes as video |
+| 2 | `subtitleDecision` | Same codes, plus 4 for burn-in |
+| 3 | `speed` | Number from 0 to 1000 times real time, or null |
+| 4 | `throttled` | Boolean or null |
+
+Core rounds speed to three decimal places. A positive value too small to
+represent stays unknown. Only a measured zero produces zero. Missing or
+unsupported answers leave their own values unknown. For example,
+`[2,3,0,1.25,false]` reports copied video, converted audio, no subtitle
+decision and conversion at 1.25 times real time without throttling.
+
+The existing session poll supplies these measurements. Core makes no
+additional request and stores no stream history.
 
 ## Optional Plex viewers
 

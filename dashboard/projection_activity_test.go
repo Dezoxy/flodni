@@ -191,3 +191,32 @@ func TestSessionProjectionViewerBudget(t *testing.T) {
 		t.Fatalf("viewer metadata added %d bytes across 64 sessions", growth)
 	}
 }
+
+func TestSessionProjectionPlexStream(t *testing.T) {
+	for _, tc := range []struct{ stream, want string }{
+		{"[2,3,0,1.25,false]", `"video_decision":"copy","audio_decision":"transcode","speed":1.25,"throttled":false`},
+		{"[3,2,4,0,true]", `"video_decision":"transcode","audio_decision":"copy","subtitle_decision":"burn","speed":0,"throttled":true`},
+		{"[1,1,2,null,null]", `"video_decision":"directplay","audio_decision":"directplay","subtitle_decision":"copy"`},
+		{"[0,0,3,1000,null]", `"subtitle_decision":"transcode","speed":1000`},
+		{"[0,0,0,null,false]", `"throttled":false`},
+		{"[0,0,0,null,null]", ""},
+	} {
+		extra := withFields(plexDTO, `"stream":`+tc.stream+`,"speed":123,"track":"private"`)
+		want := withFields(plexDTO, tc.want)
+		checkSessionProjection(t, activitySession, extra, want)
+		checkSessionProjection(t, strings.Replace(activitySession, "torrent", "usenet", 1), extra, want)
+		checkSessionProjection(t, strings.Replace(activitySession, `"confirmed":true`, `"confirmed":false`, 1), extra, "")
+	}
+	for _, bad := range []string{
+		"[2,3,4," + strings.Repeat(" ", 64) + "0,true]", "[2,3,4,1e-500,true]",
+		"{}", "null", "[]", "[2,3,4,0]", "[2,3,4,0,false,1]", "[4,2,4,0,true]", "[1,4,4,0,true]",
+		"[2,3,5,0,true]", "[2,-1,4,0,true]", "[2,3,null,1,true]", "[1,2,3,1e500,true]",
+		"[1,2,3,1001,true]", "[1,2,3,-1,false]", "[1,2,3,0.0001,false]", "[2,3,4,1,0]",
+		`["copy",2,3,0,true]`, `[1,2,3,"0",false]`, `[1,2,3,0,"true"]`,
+		`[2,3,0,1,true],"StReAm":[2,2,0,1,true]`, `[2,3,0,1,true],"\u017ftream":null`,
+	} {
+		checkSessionProjection(t, activitySession, withFields(plexDTO, `"stream":`+bad), plexDTO)
+	}
+	checkSessionProjection(t, activitySession, withFields(plexDTO, `"stream":null,"stream":[2,3,4,1,true]`), "")
+	checkSessionProjection(t, activitySession, withFields(plexDTO, `"stream":[2,3,4,1,true]`)+`,"PLEX":{}`, "")
+}
