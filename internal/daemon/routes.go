@@ -20,7 +20,7 @@ type controlHandlers struct {
 	WarmupEvict, Config, GostormSettings, Restart                        func(http.ResponseWriter, *http.Request)
 	LibraryAdd, LibraryRemove, LibraryList, LibraryInspect, LibraryAudit func(http.ResponseWriter, *http.Request)
 	LibraryReadiness                                                     func(http.ResponseWriter, *http.Request)
-	LibraryNZB, LibraryNZBCheck, LibraryNZBStatus                        func(http.ResponseWriter, *http.Request)
+	LibraryNZB, LibraryNZBCheck, LibraryNZBLookup, LibraryNZBStatus      func(http.ResponseWriter, *http.Request)
 	LibraryFile, LibraryConfirm, LibraryProbe, LibraryPolicy             func(http.ResponseWriter, *http.Request)
 	FileActionPreview, FileRetryWarmup, FileEvictCache, FileRepair       func(http.ResponseWriter, *http.Request)
 }
@@ -58,6 +58,7 @@ func registerControlRoutes(r *apiauth.Registrar, h controlHandlers) {
 	r.Handle("/api/library/readiness", h.LibraryReadiness)
 	r.Handle("/api/library/nzb", h.LibraryNZB)
 	r.Handle("/api/library/nzb/check", h.LibraryNZBCheck)
+	r.Handle("/api/library/nzb/lookup", h.LibraryNZBLookup)
 	r.Handle("/api/library/nzb/status", h.LibraryNZBStatus)
 	r.Handle("/api/library/remove", h.LibraryRemove)
 	r.Handle("/api/library/list", h.LibraryList)

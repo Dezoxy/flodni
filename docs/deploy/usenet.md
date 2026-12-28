@@ -189,6 +189,21 @@ article miss is evidence from the provider. The availability check can also
 return the article reason codes while preserving its existing JSON status
 and HTTP responses.
 
+## Local manifest lookup
+
+`POST /api/library/nzb/lookup` requires the `library` scope. Send a JSON
+object containing only `id`, the 64 lowercase hex characters from admission.
+The request limit is 1 KiB. Core returns the same release ID and selected
+file paths and sizes as admission, with HTTP 200 and
+`Cache-Control: no-store`. This reads the loaded catalog only. It never
+submits an NZB, checks articles or contacts a provider.
+
+Only HTTP 404 with `{"status":"absent"}` means the release was absent from
+the loaded catalog. An older Core or disabled Usenet can return a different
+404. Invalid input returns 400. A missing entry in an incomplete catalog
+or an unavailable catalog returns 503. Loaded entries remain visible.
+See [Bridge recovery](../bridge/operations.md#interrupted-submissions).
+
 ## Availability before and after import
 
 After layout probes, Flodni sends NNTP `STAT` for every required article,

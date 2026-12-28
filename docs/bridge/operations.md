@@ -15,7 +15,8 @@
   writer exits before touching staging or either journal, even on a
   different port. Older versions do not honor this lock.
   `--check-usenet` can still run while the lock is held.
-  Protect `torrents.json`, `usenet.json` and staging as private metadata.
+  Protect `torrents.json`, `usenet.json`, `usenet-manifests.json` and
+  staging as private metadata.
   The Usenet journal stores job metadata and a digest. It does not
   retain NZB bodies.
 - Each new torrent job gets its own directory, even when two release
@@ -30,7 +31,7 @@
   If `core_malformed` increased, check the Core response and any proxy
   limits or framing. Bridge holds the job without staging links when it
   cannot validate the complete 201 reply.
-  Diagnose the cause before explicitly removing and resubmitting it.
+  [Review interrupted jobs](#interrupted-submissions) before removal.
   Retrying the identical upload while held returns its existing job ID.
 - Before upgrading, drain active jobs and back up state and staging
   together, preserving symlinks. Keep the previous image digest and
@@ -39,8 +40,81 @@
   rollback needs a snapshot, reconcile jobs added since that snapshot
   before restoring. Never run two writers against the same journals.
 - An interrupted legacy `metaDL` job reports an error on restart.
-  Check the library before retrying a submission. A previous
-  admission may have completed even if the bridge lost its response.
+  A previous admission may have completed even if Bridge lost its response.
+
+## Interrupted submissions
+
+After recovery, Bridge compares interrupted records with Core and staging
+once in the background. It logs grouped counts under `Interrupted submissions`.
+It never resumes these jobs or retries admission. A new client submission
+can still replace a torrent error. The separate [enforced readiness
+schedule](readiness.md) is unchanged.
+
+Run the following inside Bridge to refresh the evidence once Core or a
+mount is available. The second form reads one full torrent hash or SAB
+job ID from standard input. Supply it privately, for example through a
+protected pipe. The result omits identifiers, filenames and paths.
+
+```sh
+python3 -B /app/flodni_bridge.py --interrupted-report
+python3 -B /app/flodni_bridge.py --interrupted-report --job-stdin
+```
+
+Groups include `category`, `action`, `core`, `staging` and `count`. Check
+client history and the actual library before deciding what to keep.
+Neither a match nor an absence proves that a client imported the job.
+
+| Value | Meaning |
+|---|---|
+| `review` | Interrupted torrent filing, still reported as an error. |
+| `hold` | Interrupted Usenet job, still paused even when both checks match. |
+| `matched` | Exact local catalog evidence or a complete matching set of link names and targets. |
+| `absent` | A successful lookup or inspection found no matching entry. |
+| `conflict` | Evidence disagrees or ownership is ambiguous. Preserve the files. |
+| `unknown` | Insufficient evidence, permission, time or capacity. |
+
+An empty `groups` array with `status: ok` means no selected interrupted
+job was found. If `status` is `incomplete`, repeat with stable journals.
+The commands use the configured Core token. Missing scopes, older Core
+versions and unreachable services can leave evidence unknown. No lookup
+contacts a swarm, provider or download client, or reads mounted media.
+
+- Torrent comparison uses the full hash from the appropriate
+  `GET /api/library/list` response with the `read` scope. The interrupted
+  row has no saved folder. Only a unique unclaimed folder matching the
+  full set of Core paths can give a staging match. This cannot prove
+  which attempt created the links. For torrents, `absent` means the list
+  contained no matching row. An unavailable or symlinked library root
+  can also produce an empty list. Verify the root before retrying.
+- Usenet comparison uses the
+  [local catalog lookup](../deploy/usenet.md#local-manifest-lookup)
+  with the `library` scope. Staging is checked independently against the
+  saved selection. Without trustworthy saved evidence, both are unknown.
+- A pass checks up to 32 jobs with a shared ten-second request budget,
+  two-second socket timeouts and at most one list request per torrent
+  category. Limits are 4 MiB and 16,384 rows per list, 128 KiB per
+  Usenet reply and 10,000 staging entries or 4 MiB of link text across
+  the pass. Use the single-job filter to focus on a skipped job.
+
+Bridge tries to save `usenet-manifests.json` before staging each new
+Usenet selection. The private file uses mode `0600` and holds at most
+8,192 records or 16 MiB. It binds the job ID and attempt fingerprint to
+the Core release ID and selected basenames and sizes. It contains no NZB
+body or provider reply. Include it in private backups. A missing file
+cannot supply evidence for earlier attempts.
+
+Evidence failures leave ordinary admission and job journals working.
+Check `journal_failure` and the manifest warning in the log. After a
+manifest directory sync failure, Bridge pauses only evidence writes until
+restart. A report compares the current snapshot and cannot prove that a
+write survived power loss. Back up suspect state before offline repair.
+
+Interrupted Usenet links survive repeated restarts. Explicitly removing
+the held job retires only verified names with their exact saved targets.
+A failed or ambiguous cleanup can leave links behind. Review those with
+[the offline staging check](staging.md) before taking action. Older Bridge
+versions can clear paused links on restart and ignore the companion.
+Preserve state and staging together before rollback.
 
 ## Job journal durability
 
@@ -99,7 +173,7 @@ Otherwise Bridge requires a regular UTF-8 JSON file of at most 16 MiB,
 with unique job IDs and no repeated fields. It validates every job before
 recovery. Queued jobs return on hold, as do older failed jobs marked
 temporary or interrupted. Recovery must fit the same limit before Bridge
-replaces the journal, counts interruptions or cleans up held links.
+replaces the journal, counts interruptions or cleans up temporary holds.
 
 Within each category, the release name and first 12 ID characters
 identify the staging folder. Bridge rejects a journal if two jobs share

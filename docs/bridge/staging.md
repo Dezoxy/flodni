@@ -11,7 +11,11 @@ including shared legacy folders.
 A missing torrent folder also counts all its missing links. The Usenet
 journal lacks filenames, so the check counts observed links in completed
 folders and flags empty folders. It cannot detect individual missing Usenet
-links or tell whether media targets exist.
+links or tell whether media targets exist. Both offline commands ignore
+the separate manifest companion. An interrupted job can leave intentional
+links listed as unreferenced.
+[Review the interruption](operations.md#interrupted-submissions) before
+changing those links.
 
 Exit `0` means no discrepancies observed. Exit `1` means missing or
 unreferenced entries or empty completed Usenet folders. Exit `2` means

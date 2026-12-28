@@ -884,7 +884,11 @@ class UsenetBridgeChecks(LocalBridgeTest):
                 folder.symlink_to(outside, target_is_directory=True)
                 try:
                     records = json.loads(self.state.read_text())
-                    records[uid].update(status="Queued", bytes=0)
+                    records[uid].update(
+                        status="Paused",
+                        bytes=0,
+                        fail_message=self.bridge.USENET_TEMPORARY,
+                    )
                     self.state.write_text(json.dumps(records))
                     with patch.object(self.bridge, "log") as report:
                         self.bridge.Bridge.usenet = self.bridge.Usenet(self.key)
@@ -899,7 +903,7 @@ class UsenetBridgeChecks(LocalBridgeTest):
                     folder.unlink()
                     original.rename(folder)
 
-    def test_restart_cleans_an_unpublished_stage_and_keeps_job_held(self):
+    def test_restart_preserves_an_unpublished_stage_and_keeps_job_held(self):
         uid = self.add()["nzo_ids"][0]
         (completed,) = self.history()
         stage = Path(completed["storage"])
@@ -915,7 +919,7 @@ class UsenetBridgeChecks(LocalBridgeTest):
             self.assertEqual((held["nzo_id"], held["status"]), (uid, "Paused"))
             self.assertEqual(self.add()["nzo_ids"], [uid])
             self.assertEqual(self.calls, [self.nzb])
-        self.assertFalse((stage / "sample.mkv").is_symlink())
+        self.assertTrue((stage / "sample.mkv").is_symlink())
         self.assertEqual(keep.read_text(), "untouched")
         self.assertNotIn("synthetic-article-body", self.state.read_text())
 

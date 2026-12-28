@@ -307,15 +307,53 @@ func newNZBHandler(runtime *usenetRuntime) http.HandlerFunc {
 			}
 			return
 		}
-		type mediaFile struct {
-			Path string `json:"path"`
-			Size int64  `json:"size"`
+		writeNZBRelease(w, http.StatusCreated, release)
+	}
+}
+
+func writeNZBRelease(w http.ResponseWriter, status int, release *usenet.Release) {
+	type mediaFile struct {
+		Path string `json:"path"`
+		Size int64  `json:"size"`
+	}
+	files := make([]mediaFile, 0, len(release.Files))
+	for _, file := range release.Files {
+		files = append(files, mediaFile{Path: usenetRootName + "/" + release.ID + "/" + file.Name, Size: file.Size})
+	}
+	writeJSON(w, status, map[string]any{"id": release.ID, "files": files})
+}
+
+// Lookup reads only the loaded catalog. A distinct absence response avoids
+// mistaking an older server or disabled Usenet endpoint for a missing release.
+func newNZBLookupHandler(runtime *usenetRuntime) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
 		}
-		files := make([]mediaFile, 0, len(release.Files))
-		for _, file := range release.Files {
-			files = append(files, mediaFile{Path: usenetRootName + "/" + release.ID + "/" + file.Name, Size: file.Size})
+		if runtime == nil || runtime.library == nil {
+			runtime.writeUnavailable(w)
+			return
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{"id": release.ID, "files": files})
+		id := nzbCheckID(http.MaxBytesReader(w, r.Body, 1024))
+		if id == "" {
+			http.Error(w, "invalid NZB lookup request", http.StatusBadRequest)
+			return
+		}
+		release := runtime.library.Get(id)
+		if release == nil {
+			// A partial catalog can prove presence but cannot prove absence.
+			status, ok := runtime.library.TryStatus()
+			if !ok || !status.UsageKnown || status.Unloaded > 0 || status.Locked > 0 || status.Invalid > 0 || status.Remnants > 0 {
+				http.Error(w, "incomplete Usenet catalog", http.StatusServiceUnavailable)
+				return
+			}
+			writeJSON(w, http.StatusNotFound, map[string]string{"status": "absent"})
+			return
+		}
+		writeNZBRelease(w, http.StatusOK, release)
 	}
 }
 

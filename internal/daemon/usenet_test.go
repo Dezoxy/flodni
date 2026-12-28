@@ -336,6 +336,61 @@ func (s *nzbCheckSource) CheckAvailable(ctx context.Context, _ []string) error {
 	return nil
 }
 
+func TestUsenetLookup(t *testing.T) {
+	source := &nzbCheckSource{}
+	dir := t.TempDir()
+	lib, err := usenet.Open(dir, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &usenetRuntime{enabled: true, library: lib}
+	call := func(handler http.HandlerFunc, method, data string, want int) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler(rec, httptest.NewRequest(method, "/api/library/nzb/lookup", strings.NewReader(data)))
+		if rec.Code != want || rec.Header().Get("Cache-Control") != "no-store" || strings.Contains(rec.Body.String(), "example.invalid") {
+			t.Fatalf("want %d without provider details, got %d %q", want, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	add := call(newNZBHandler(runtime), "POST", mountNZB, 201)
+	var result struct{ ID string }
+	if err := json.Unmarshal([]byte(add), &result); err != nil {
+		t.Fatal(err)
+	}
+	source.check = func(context.Context) error {
+		t.Fatal("lookup contacted the provider")
+		return nil
+	}
+	before := source.calls
+	body := `{"id":"` + result.ID + `"}`
+	lookup := newNZBLookupHandler(runtime)
+	if got := call(lookup, "POST", body, 200); got != add {
+		t.Fatal("lookup does not match the admission response")
+	}
+	call(lookup, "GET", body, 405)
+	for _, bad := range []string{"", "{}", body + "{}", body + strings.Repeat(" ", 1025-len(body)), body[:len(body)-1] + "," + body[1:], strings.ToUpper(body)} {
+		call(lookup, "POST", bad, 400)
+	}
+	absent := call(lookup, "POST", `{"id":"`+strings.Repeat("a", 64)+`"}`, 404)
+	if strings.TrimSpace(absent) != `{"status":"absent"}` || call(newNZBLookupHandler(nil), "POST", body, 404) == absent {
+		t.Fatal("lookup confused disabled Usenet with local absence")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bad.json"), []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	partial, err := usenet.Open(dir, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incomplete := newNZBLookupHandler(&usenetRuntime{enabled: true, library: partial})
+	call(incomplete, "POST", body, 200)
+	call(incomplete, "POST", `{"id":"`+strings.Repeat("a", 64)+`"}`, 503)
+	if source.calls != before || len(lib.List()) != 1 {
+		t.Fatal("lookup fetched an article or changed the catalog")
+	}
+}
+
 func TestUsenetCheck(t *testing.T) {
 	source := &nzbCheckSource{}
 	lib, err := usenet.Open(t.TempDir(), source)
