@@ -630,3 +630,134 @@ func TestSamePathFirstSiblingRollback(t *testing.T) {
 		})
 	}
 }
+
+func TestSamePathCleanupLinkedRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		shared, sibling bool
+	}{
+		{"TV with sibling", false, true},
+		{"shared library with sibling", true, true},
+		{"last episode", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, eng, old, req := sharedEpisode(t)
+			real := filepath.Join(filepath.Dir(e.tv), "real")
+			if err := os.Rename(e.tv, real); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(real, e.tv); err != nil {
+				t.Fatal(err)
+			}
+			if tc.shared {
+				e.m.cfg.MoviesDir = e.tv
+			}
+			db, err := metadb.New(filepath.Join(t.TempDir(), "state.db"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := db.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			p, err := LoadWarmPolicies(db, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := p.set(sharedPrior, true, []AddedFile{old}); err != nil {
+				t.Fatal(err)
+			}
+			e.m.cfg.WarmPolicies = p
+			var other AddedFile
+			if tc.sibling {
+				other = legacyPackFile(t, e, 2, FileStat{ID: 8, Length: old.Size}, sharedPrior)
+			}
+			// A symlink within the configured directory is not a second root.
+			outside := t.TempDir()
+			foreign := e.legacyStub(t, filepath.Join(outside, "unrelated.mkv"), sharedPrior)
+			if err := os.Symlink(outside, filepath.Join(real, "nested")); err != nil {
+				t.Fatal(err)
+			}
+			req.Replace = ReplaceAlways
+			resp, err := e.add(req)
+			if err != nil || len(resp.Replaced) != 1 || readStubOnly(old.Path).Hash != sharedIncoming {
+				t.Fatalf("replacement %+v, error %v", resp, err)
+			}
+			cold, err := db.ColdReleases()
+			if err != nil || slices.Contains(cold, sharedPrior) != tc.sibling || p.Cold(sharedPrior) != tc.sibling || slices.Contains(eng.removed, sharedPrior) == tc.sibling {
+				t.Fatalf("sibling %t, persisted cold %v, removed %v, error %v", tc.sibling, cold, eng.removed, err)
+			}
+			if tc.sibling {
+				if p.ColdFiles() != 1 || p.cold[sharedPrior].paths[other.Path] != other.FileIndex {
+					t.Fatal("expected the surviving episode under the configured path")
+				}
+				// Cleanup checks references without expanding deletion by hash.
+				_, err := e.m.Remove(t.Context(), RemoveRequest{Hash: sharedPrior})
+				if statusOf(t, err) != http.StatusNotFound || readStubOnly(other.Path).Hash != sharedPrior {
+					t.Fatalf("unexpected removal through configured link: %v", err)
+				}
+			}
+			if !exists(foreign) {
+				t.Fatal("followed a nested directory link")
+			}
+		})
+	}
+}
+
+func TestSamePathCleanupUnscannableRoot(t *testing.T) {
+	for _, kind := range []string{"dangling", "dangling with slash", "regular file", "link to regular file"} {
+		t.Run(kind, func(t *testing.T) {
+			e := newCharEnv(t)
+			target := e.tv + ".target"
+			if kind == "regular file" {
+				target = e.tv
+			}
+			if !strings.HasPrefix(kind, "dangling") {
+				if err := os.WriteFile(target, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if target != e.tv {
+				if err := os.Symlink(target, e.tv); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if kind == "dangling with slash" {
+				e.m.cfg.TVDir += "/"
+			}
+			if e.m.dropTorrentIfUnused(t.Context(), sharedPrior) || len(e.eng.removed) != 0 {
+				t.Fatal("dropped a release without checking its configured directory")
+			}
+		})
+	}
+}
+
+func TestSamePathCleanupRootChanged(t *testing.T) {
+	e := newCharEnv(t)
+	first, second := t.TempDir(), t.TempDir()
+	for _, name := range []string{"a.mkv", "b.mkv"} {
+		e.legacyStub(t, filepath.Join(first, name), sharedPrior)
+		e.legacyStub(t, filepath.Join(second, name), sharedIncoming)
+	}
+	if err := os.Symlink(first, e.tv); err != nil {
+		t.Fatal(err)
+	}
+	visited := 0
+	err := walkCleanupStubs(e.tv, func(path string, st stub, err error) error {
+		if err != nil || st.Hash != sharedPrior || filepath.Dir(path) != e.tv {
+			t.Fatalf("scan followed the new target or lost the configured path: %v", err)
+		}
+		visited++
+		if visited == 1 {
+			if err := os.Remove(e.tv); err != nil {
+				t.Fatal(err)
+			}
+			return os.Symlink(second, e.tv)
+		}
+		return nil
+	})
+	if err == nil || visited != 2 {
+		t.Fatalf("scan accepted a changed root or lost its initial directory: visited %d, error %v", visited, err)
+	}
+}

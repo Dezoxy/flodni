@@ -1751,7 +1751,7 @@ func (m *Manager) dropTorrentIfUnusedLocked(ctx context.Context, hash string, cl
 		if i == 1 && m.cfg.TVDir == m.cfg.MoviesDir {
 			break
 		}
-		found, unreadable, err := m.scanByHash(kind, hash)
+		found, unreadable, err := m.scanByHash(kind, hash, true)
 		if err != nil {
 			m.cfg.Logger.Warn(fmt.Sprintf("[LibraryAPI] WARNING: keeping torrent %s, cannot check its stubs: %v", hash, err), "hash", hash, "err", err)
 			return false, ""
@@ -1873,7 +1873,7 @@ func (m *Manager) mediaDirs() []string {
 // the name match read none. A stub that does not parse, or links to no hash, is
 // skipped and counted; the walk logs the count once.
 func (m *Manager) findByHash(kind, hash string) ([]AddedFile, error) {
-	out, _, err := m.scanByHash(kind, hash)
+	out, _, err := m.scanByHash(kind, hash, false)
 	return out, err
 }
 
@@ -1897,11 +1897,62 @@ func walkStubPaths(dir string, visit func(string, fs.FileInfo) error) error {
 	})
 }
 
+// Cleanup must see the same directory as filing, even when the configured
+// root is a symlink. Pin it for both traversal and reads. WalkDir skips
+// nested directory links. Keep this inventory separate from removal targets.
+func walkCleanupStubs(dir string, visit func(string, stub, error) error) error {
+	if dir == "" {
+		return nil
+	}
+	before, err := os.Stat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		// An uncreated library is empty. A dangling configured link
+		// is an incomplete scan, even with a trailing slash.
+		if _, lerr := os.Lstat(filepath.Clean(dir)); errors.Is(lerr, fs.ErrNotExist) {
+			return nil
+		}
+	}
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	pinned, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(before, pinned) {
+		return errors.New("media directory changed before cleanup")
+	}
+	err = fs.WalkDir(root.FS(), ".", func(rel string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || !strings.HasSuffix(strings.ToLower(rel), ".mkv") {
+			return err
+		}
+		name := filepath.FromSlash(rel)
+		st, err := readStubAt(root, name)
+		return visit(filepath.Join(dir, name), st, err)
+	})
+	if err != nil {
+		return err
+	}
+	after, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(pinned, after) {
+		return errors.New("media directory changed during cleanup")
+	}
+	return nil
+}
+
 // scanByHash is findByHash that also returns the stubs it could not read (an I/O error
 // or unparseable content), which are neither matches nor known not to match. Only the
 // "is this torrent still used" check needs them; a stub that reads fine and carries no
 // hash is in neither list.
-func (m *Manager) scanByHash(kind, hash string) (out []AddedFile, unreadable []string, err error) {
+func (m *Manager) scanByHash(kind, hash string, cleanup bool) (out []AddedFile, unreadable []string, err error) {
 	dir := m.cfg.MoviesDir
 	if kind == "tv" {
 		dir = m.cfg.TVDir
@@ -1910,8 +1961,7 @@ func (m *Manager) scanByHash(kind, hash string) (out []AddedFile, unreadable []s
 	// also what a base32 request means.
 	hash = canonicalHashKey(hash)
 	skipped, firstSkipped := 0, ""
-	err = walkStubPaths(dir, func(path string, _ fs.FileInfo) error {
-		st, rerr := readStub(path)
+	visit := func(path string, st stub, rerr error) error {
 		if errors.Is(rerr, fs.ErrNotExist) {
 			return nil
 		}
@@ -1934,7 +1984,15 @@ func (m *Manager) scanByHash(kind, hash string) (out []AddedFile, unreadable []s
 			FileIndex: st.FileIndex, Season: season, Episode: episode,
 		})
 		return nil
-	})
+	}
+	if cleanup {
+		err = walkCleanupStubs(dir, visit)
+	} else {
+		err = walkStubPaths(dir, func(path string, _ fs.FileInfo) error {
+			st, err := readStub(path)
+			return visit(path, st, err)
+		})
+	}
 	if skipped > 0 {
 		m.cfg.Logger.Warn(fmt.Sprintf("[LibraryAPI] WARNING: skipped %d stub(s) under %s with no readable hash (first: %s)", skipped, dir, firstSkipped), "skipped", skipped, "dir", dir, "first_skipped", firstSkipped)
 	}
