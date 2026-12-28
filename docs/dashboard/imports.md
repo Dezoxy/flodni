@@ -8,7 +8,8 @@ snapshot under **Library**.
 
 ## Reading the snapshot
 
-Opening Imports or using **Refresh view** requests `GET /api/bridge` once.
+Opening Imports requests `GET /api/bridge` once. **Refresh view** repeats
+that single request until you load the whole backlog.
 If Bridge returns 200 of 231 jobs, the heading reports exactly that.
 Search, quick filter counts and filters initially cover those 200 jobs.
 
@@ -21,11 +22,12 @@ separate jobs. Larger results show up to 50 jobs at a time. **Previous**
 and **Next** move through matches without more requests. The range shows
 how many matches remain after this page.
 
-The query stays in page memory. Leaving Imports cancels an active load.
-**Refresh view** goes back to the initial sample. If a load fails, the
-previous sample stays visible and partial results are discarded. Another
-load can replace the snapshot, even from a different browser. Choose
-**Load all jobs** again to retry. Check the
+After a successful full load, **Refresh view** reads a fresh set of pages.
+Choose **Use sample** to return to a single request. Canceling the initial
+expansion leaves the sample in place. If a full refresh fails or you
+cancel it, Dashboard drops the old list and partial results. The next
+refresh starts with the sample. Another load can replace the snapshot,
+even from a different browser. Check the
 [proxy path](install.md#private-listener-and-login) and
 [Bridge page support and limits](../bridge/dashboard.md#full-import-pages)
 if failures persist. Older Bridge versions still provide the initial list.
@@ -112,9 +114,8 @@ their Bridge order. Choose a quick filter to isolate one group.
 
 Combine any quick filter with a literal title search, application,
 protocol, Bridge stage and client outcome. Quick filter counts stay
-fixed as you narrow the list. **Reset** or **Refresh view** clears all
-filters and restores the default order. Filtering and sorting send no
-requests.
+fixed as you narrow the list. **Reset** clears all filters and restores
+the default order. Filtering and sorting send no requests.
 
 - **In progress** means Bridge is preparing the release. Import is pending.
 - **Staged** means Bridge prepared links. **Imported** requires matching
@@ -133,6 +134,43 @@ requests.
 This view has no background polling, persistent search history or job
 actions. It cannot establish historical import rates or count individual
 episode imports.
+
+## Keep your place
+
+Use **Refresh jobs** beside the result count while reading a long list.
+Press Ctrl+Enter or Cmd+Enter with focus in the job list or its filters
+to refresh without leaving the keyboard.
+
+Like **Refresh view**, these controls keep the literal search, filters,
+sort and current page when possible. Dashboard follows the focused row
+or the first row below the refresh button when Bridge can still identify
+it. If the row no longer matches, the list keeps the scroll position
+where possible. Moving focus during a request takes priority over
+restoring a control.
+
+Select an underlined release with a click, Enter or Space. A check mark
+and the selection summary identify the chosen job. Selecting another
+release replaces it. Use **Clear selection** to stop following it.
+
+After a successful refresh, the summary counts changed client outcomes
+among uniquely matched jobs across the loaded pages. **Changes only**
+narrows the list to those rows. It stays on even when no outcomes change.
+Press it again or choose **Reset** to show unchanged jobs. Each highlighted
+result includes its previous label. A change to **Unavailable** can mean
+evidence expired. It does not establish that the import failed.
+
+Matching requires the same visible title, application, protocol and
+unique [attempt marker](../bridge/dashboard.md) in both lists. A title
+or admission time alone cannot identify a job. A retry, missing job,
+hidden title, ambiguous marker or Bridge restart can clear the selection.
+Older sources still support search, filters and sorting.
+
+Dashboard keeps this context only in page memory. Leaving Imports,
+[entering screen sharing](interface.md#screen-sharing), reloading the
+page or a failed refresh clears it. An access refusal or
+expired batch also prevents any comparison with the next result. If
+Dashboard restarts and the browser silently signs in to the same Bridge,
+the page cannot distinguish this from a normal refresh.
 
 ## Since Bridge started
 

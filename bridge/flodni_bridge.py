@@ -1201,13 +1201,18 @@ def import_clock():
 
 
 class LiveJob(dict):
-    """Clock readings travel with the exact attempt, never its serialized keys."""
+    """Live evidence travels with the exact attempt, never its serialized keys."""
 
-    __slots__ = ("admission", "confirmation", "staged")
+    __slots__ = ("admission", "attempt", "confirmation", "staged")
 
     def __init__(self, row, previous=None):
         super().__init__(row)
         # Readiness can replace the pending row several times before staging.
+        self.attempt = getattr(previous, "attempt", None)
+        if previous is None:
+            # Optional dashboard evidence must never prevent an admission.
+            with contextlib.suppress(OSError):
+                self.attempt = secrets.token_hex(16)
         self.admission = getattr(previous, "admission", None)
         self.staged = self.confirmation = None
 
@@ -5952,12 +5957,21 @@ def dashboard_snapshot(server, history, *, batch=None):
                         if isinstance(job, LiveJob)
                         else None
                     )
+                    attempt = getattr(job, "attempt", None)
                     captured.append(
-                        (job.copy(), group, rejection, admitted_at, cached, timing)
+                        (
+                            job.copy(),
+                            group,
+                            rejection,
+                            admitted_at,
+                            cached,
+                            timing,
+                            attempt,
+                        )
                     )
         finally:
             source.lock.release()
-        for job, group, rejection, admitted_at, cached, timing in captured:
+        for job, group, rejection, admitted_at, cached, timing, attempt in captured:
             row = dashboard_job(
                 job,
                 group,
@@ -5969,6 +5983,13 @@ def dashboard_snapshot(server, history, *, batch=None):
             )
             if timing:
                 row["timing_ms"] = timing
+            if (
+                attempt
+                and group[2] != "unknown"
+                and row["title"] != "Hidden title"
+                and not any(secret in attempt for secret in server.credentials)
+            ):
+                row["attempt"] = attempt
             if batch is None:
                 rows.append(row)
             else:

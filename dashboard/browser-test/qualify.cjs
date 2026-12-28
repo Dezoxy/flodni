@@ -1034,6 +1034,16 @@ async function journal(page, lab) {
   assert.equal(await status.locator('a').getAttribute('href'), '#trends');
   const groups = status.locator('tbody tr');
   await disclose(page, '.import-journal-details');
+  await queue.press('Enter');
+  await ignored.press('Enter');
+  await page.locator('#refresh').click();
+  await page.waitForSelector('main[aria-busy=false] .import-count');
+  lab.expect(['bridge']);
+  assert.ok(await page.locator('.import-journal-details').evaluate(node => node.open));
+  assert.equal(await queue.getAttribute('aria-pressed'), 'true');
+  assert.equal(await ignored.getAttribute('aria-pressed'), 'true');
+  await page.getByRole('button', { name: 'Reset', exact: true }).click();
+  assert.ok((await status.boundingBox()).width > (await page.locator('.import-summary').boundingBox()).width * .95);
   assert.equal(await groups.count(), 9);
   const held = groups.filter({ hasText: 'Readiness unconfirmed' });
   assert.equal(await held.locator('td:last-child').textContent(), '32');
@@ -1116,6 +1126,20 @@ async function journal(page, lab) {
   const search = page.getByRole('searchbox', { name: 'Search titles' });
   assert.ok(await search.evaluate(node => node === document.activeElement));
   await search.fill('lighthouse');
+  const fullRead = ['bridge/imports', 'bridge/imports'];
+  const refresh = async (expected, action = () => page.locator('#refresh').click()) => {
+    await action();
+    await page.waitForSelector('main[aria-busy=false] .import-list');
+    lab.expect(expected);
+  };
+  for (const width of [320, 1440]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.ok(await search.evaluate(node => node === document.activeElement));
+    await refresh(fullRead, () => page.keyboard.press(width === 320 ? 'Control+Enter' : 'Meta+Enter'));
+    assert.equal(await search.inputValue(), 'lighthouse');
+    assert.ok(await search.evaluate(node => node === document.activeElement));
+  }
+  assert.equal(await page.locator('.import-quick [aria-pressed=true]').getAttribute('value'), 'held');
   assert.equal(await waiting.count(), 1);
   assert.match(await waiting.first().innerText(), /Little Lighthouse/);
   assert.deepEqual(await times(waiting.first()), ['6 ms', 'Held', 'Not staged']);
@@ -1134,12 +1158,69 @@ async function journal(page, lab) {
   assert.equal(await next.getAttribute('aria-disabled'), 'true');
   await pager.getByRole('button', { name: 'Previous' }).tap();
   assert.match(await pager.innerText(), /151–200 of 231 · 31 remaining/);
+  const selected = waiting.nth(10).locator('.import-select');
+  const local = page.getByRole('button', { name: 'Refresh jobs' });
+  await selected.press('Enter');
+  for (const width of [320, 1440]) {
+    await page.setViewportSize({ width, height: 844 });
+    await selected.focus();
+    await selected.evaluate(node => node.scrollIntoView({ block: 'start' }));
+    const strip = await page.locator('.import-refresh').boundingBox();
+    assert.ok((await selected.boundingBox()).y >= strip.y + strip.height);
+    await selected.evaluate(node => node.scrollIntoView({ block: 'center' }));
+    const top = (await selected.boundingBox()).y;
+    assert.ok((await page.locator('#refresh').boundingBox()).y < 0);
+    await refresh(fullRead, () => page.keyboard.press('Control+Enter'));
+    assert.ok(await selected.evaluate(node => document.activeElement === node));
+    assert.ok(Math.abs((await selected.boundingBox()).y - top) < 3);
+    const bar = await local.boundingBox();
+    assert.ok(bar && bar.y >= 0 && bar.y + bar.height < top);
+    await refresh(fullRead, () => width === 320 ? local.tap() : local.click());
+    assert.match(await pager.innerText(), /151–200 of 231 · 31 remaining/);
+    assert.equal(await selected.getAttribute('aria-pressed'), 'true');
+    assert.ok(Math.abs((await selected.boundingBox()).y - top) < 3);
+    assert.equal(await page.locator('.import-select[aria-pressed=true]').count(), 1);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+  await page.setViewportSize({ width: 320, height: 844 });
   await oldest.tap();
   assert.match(await waiting.first().innerText(), /Little Lighthouse/);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   lab.expect([]);
   await page.setViewportSize({ width: 1440, height: 940 });
   await page.getByText('Light', { exact: true }).click();
+  await refresh(['bridge/imports', 'bridge/imports']);
+  assert.equal(await oldest.getAttribute('aria-pressed'), 'true');
+  await page.getByRole('button', { name: 'Use sample' }).click();
+  await all.waitFor();
+  lab.expect(['bridge']);
+  for (const expired of [false, true]) {
+    await all.press('Enter');
+    await page.locator('.import-count').filter({ hasText: /^231 jobs$/ }).waitFor();
+    lab.expect(['bridge/imports', 'bridge/imports']);
+    await rows.first().locator('.import-select').press('Enter');
+    assert.equal(await page.locator('.import-select[aria-pressed=true]').count(), 1);
+    let resolve;
+    const pending = new Promise(done => { resolve = done; });
+    await page.route(lab.origin + '/api/bridge/imports', route => resolve(route), { times: 1 });
+    await page.locator('#refresh').click();
+    const late = await pending;
+    if (expired) {
+      lab.expiredRefresh = true;
+      await late.fulfill({ status: 409, body: 'private' });
+      await page.locator('.import-message').filter({ hasText: /expired/ }).waitFor();
+      lab.expiredRefresh = false;
+    } else {
+      await click(page, 'Cancel');
+      await page.locator('.import-message').filter({ hasText: /cancelled/ }).waitFor();
+      await late.fulfill({ json: {} });
+    }
+    assert.equal(await rows.count(), 0);
+    lab.expect([]);
+    await refresh(['bridge']);
+    assert.equal(await page.locator('.import-select[aria-pressed=true], .import-change').count(), 0);
+    assert.doesNotMatch(await page.locator('.import-review').innerText(), /matched jobs/);
+  }
   lab.journal = false;
   lab.invalidBridgeVersion = true;
   await page.locator('#refresh').click();
@@ -1153,6 +1234,73 @@ async function journal(page, lab) {
   assert.equal(await status.count(), 0);
   assert.equal(await activity.count(), 0);
   lab.expect(['bridge']);
+}
+
+async function refreshImports(page, lab) {
+  const refresh = async () => {
+    await page.locator('#refresh').click();
+    await page.waitForSelector('main[aria-busy=false] .import-count');
+    lab.expect(['bridge']);
+  };
+  lab.importChanges = 'initial';
+  await refresh();
+  const buttons = page.locator('.import-select');
+  await buttons.first().press('Enter');
+  const query = page.getByRole('searchbox', { name: 'Search titles' });
+  await query.fill(' Winter ');
+  await page.getByRole('combobox', { name: 'Filter by protocol' }).selectOption('torrent');
+  lab.importChanges = 'updated';
+  await refresh();
+  assert.equal(await query.inputValue(), ' Winter ');
+  assert.equal(await page.getByRole('combobox', { name: 'Filter by protocol' }).inputValue(), 'torrent');
+  assert.equal(await buttons.last().getAttribute('aria-pressed'), 'true');
+  assert.match(await page.locator('.import-change').innerText(), /Unconfirmed/);
+  assert.match(await page.locator('.import-review').innerText(), /1 outcome changed/);
+  const changes = page.getByRole('button', { name: /Changes only/ });
+  assert.equal(await changes.count(), 1);
+  await changes.press('Enter');
+  assert.equal(await buttons.count(), 1);
+  assert.equal(await buttons.first().getAttribute('aria-pressed'), 'true');
+  await refresh();
+  assert.equal(await changes.count(), 1);
+  assert.equal(await changes.getAttribute('aria-pressed'), 'true');
+  assert.equal(await changes.locator('span').textContent(), '0');
+  assert.equal(await buttons.count(), 0);
+  assert.match(await page.locator('.import-review').innerText(), /0 outcomes changed/);
+  await changes.press('Enter');
+  assert.equal(await buttons.count(), 2);
+  lab.expect([]);
+  const tag = '1'.repeat(32);
+  assert.ok(!await page.evaluate(value => [document.documentElement.outerHTML, location.href,
+    JSON.stringify([localStorage, sessionStorage, history.state])].some(text => text.includes(value)), tag));
+  await page.setViewportSize({ width: 320, height: 844 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.setViewportSize({ width: 1440, height: 940 });
+  lab.importChanges = 'retry';
+  await refresh();
+  assert.equal(await page.locator('.import-select[aria-pressed=true], .import-change').count(), 0);
+  await buttons.first().press('Enter');
+  await page.getByRole('button', { name: 'Clear selection' }).press('Enter');
+  assert.equal(await page.locator('.import-select[aria-pressed=true]').count(), 0);
+  await query.focus();
+  let resolve;
+  const pending = new Promise(done => { resolve = done; });
+  await page.route(lab.origin + '/api/bridge', route => resolve(route), { times: 1 });
+  await page.keyboard.press('Control+Enter');
+  const held = await pending;
+  await page.locator('#find').focus();
+  await held.continue();
+  await page.waitForSelector('main[aria-busy=false] .import-count');
+  assert.ok(await page.locator('#find:focus').isVisible());
+  await page.keyboard.press('Escape');
+  lab.expect(['bridge']);
+  await page.getByRole('button', { name: 'Reset', exact: true }).click();
+  lab.importChanges = 'empty';
+  await refresh();
+  assert.equal(await page.locator('.import-message').textContent(), 'Bridge has no current jobs.');
+  assert.ok(await page.getByRole('button', { name: 'Reset', exact: true }).isDisabled());
+  lab.importChanges = null;
+  await refresh();
 }
 
 async function navigation(page, lab) {
@@ -1175,6 +1323,7 @@ async function navigation(page, lab) {
   assert.equal(await page.locator('.import-quick [aria-pressed=true]').getAttribute('value'), 'all');
   lab.expect([]);
   await journal(page, lab);
+  await refreshImports(page, lab);
 
   const sidebar = page.locator('#sidebar');
   const openWidth = (await sidebar.boundingBox()).width;
@@ -2629,23 +2778,44 @@ async function sharing(page, lab) {
   lab.expect(routes['service-health'].api);
   lab.journal = true;
   await page.locator('#views a[href="#imports"]').click();
+  const imports = lab.origin + '/api/bridge/imports';
+  const last = page.waitForResponse(response => response.url() === imports &&
+    response.request().headers()['x-flodni-page'] === '1');
   await page.getByRole('button', { name: 'Load all jobs' }).click();
   await page.locator('.import-count').filter({ hasText: '231 jobs' }).waitFor();
-  await page.getByRole('searchbox', { name: 'Search titles' }).fill('lighthouse');
+  const finalPage = await (await last).json();
+  const search = page.getByRole('searchbox', { name: 'Search titles' });
+  await search.fill('lighthouse');
   await page.getByText('Little Lighthouse', { exact: false }).first().waitFor();
+  await page.locator('.import-select').press('Enter');
+  assert.match(await page.locator('.import-review').innerText(), /Selected Little Lighthouse/);
   lab.expect(['bridge', 'bridge/imports', 'bridge/imports'], ['/imports.css']);
+
+  // Delay the last page of a full refresh until the private view is gone.
+  let sendPage;
+  const waiting = new Promise(resolve => { sendPage = resolve; });
+  await page.route(imports, route => route.request().headers()['x-flodni-page'] === '1'
+    ? sendPage(route) : route.continue(), { times: 2 });
+  await page.locator('#refresh').click();
+  const delayed = await waiting;
   await page.evaluate(() => { window.allowExit = false; });
   await share.press('Enter');
   await safe('imports');
-  lab.expect(['bridge']);
+  await delayed.fulfill({ json: finalPage });
+  await safe('imports');
+  lab.expect(['bridge/imports', 'bridge']);
   assert.ok(await exit.evaluate(node => document.activeElement === node));
-  lab.journal = false;
-  // Entry while a paused view still owns artwork must release its blob.
   await page.evaluate(() => { window.allowExit = true; });
   page.once('dialog', dialog => dialog.accept());
   await exit.click();
   await page.waitForSelector('.import-list');
   lab.expect(['bridge']);
+  assert.equal(await search.inputValue(), '');
+  assert.equal(await page.locator('.import-select[aria-pressed=true], .import-change').count(), 0);
+  assert.equal(await page.locator('.import-count').innerText(), '200 of 231 jobs loaded');
+  lab.journal = false;
+
+  // Entry while a paused view still owns artwork must release its blob.
   const key = 'abcd'.repeat(8);
   lab.artwork = { keys: [key, key], jpeg: await artworkJPEG(page) };
   await page.locator('#views a[href="#overview"]').click();
@@ -2766,6 +2936,8 @@ async function visit(browser, lab, id) {
       if (!lab.safe(message.text())) errors.push('private console marker');
       if (message.type() !== 'error') return;
       // Chrome and WebKit can report the deliberately failed HTTP response.
+      if (lab.expiredRefresh && message.location().url === lab.origin + '/api/bridge/imports' &&
+          /^Failed to load resource: .*409/.test(message.text())) return;
       if (lab.invalidBridgeVersion && message.location().url === lab.origin + '/api/bridge' &&
           /^Failed to load resource: .*502/.test(message.text())) return;
       if (lab.failCore && message.location().url === lab.origin + '/api/core' &&

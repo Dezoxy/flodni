@@ -85,7 +85,8 @@ same job checks to [each page](../bridge/dashboard.md#full-import-pages).
 It requires valid first-page status and checks the page number, batch
 format, schema, version and row count. The browser checks that the batch,
 version and total stay fixed and that all rows together match the initial
-group counts. A failure leaves the initial sample intact.
+group counts. A failed expansion leaves the initial sample intact
+unless access is denied. A failed full refresh discards the old list.
 
 The [activity projection](../../dashboard/projection_activity.go) checks
 [delivery rates and recent stalls](activity.md) independently for each
@@ -158,6 +159,13 @@ unknown outcome can carry `queue_reason`. Dashboard accepts only
 `import_blocked` and `import_pending`. Invalid optional evidence leaves
 the existing job and age available.
 See the [Bridge job fields](../bridge/dashboard.md).
+
+Both job lists screen the optional `attempt` field. Only a lowercase
+32-digit hexadecimal string can pass. Hidden titles, unknown stages,
+conflicting field names and credential matches omit the marker.
+The browser compares only unique matches across the full loaded list
+before applying filters. The marker stays out of displayed text,
+attributes, URLs and browser storage.
 
 Both job lists accept optional
 [stage times](../bridge/dashboard.md#import-stage-times). Each `timing_ms`

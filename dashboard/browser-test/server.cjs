@@ -500,6 +500,20 @@ function source(name, token, lab) {
       data = { ...snapshot, page: Number(page), schema: 1, batch };
       if (page === '1') data.jobs = [...Array(30).fill(hold), { ...hold, title: 'Little Lighthouse', age_seconds: 190000, timing_ms: { admission: 6 } }];
     }
+    if (lab.journal && (route === 'bridge' || route === 'bridge/imports')) {
+      const first = (data.page || 0) * 200;
+      data.jobs = data.jobs.map((job, i) => ({ ...job, attempt: (first + i + 1).toString(16).padStart(32, '0') }));
+    }
+    if (route === 'bridge' && lab.importChanges) {
+      const current = [1, 2].map(n => ({ ...jobs[2], title: 'Winter Atlas', attempt: String(n).repeat(32) }));
+      if (lab.importChanges !== 'initial') {
+        current[0].outcome = 'imported';
+        if (lab.importChanges === 'retry') current[0].attempt = '3'.repeat(32);
+        current.reverse();
+      }
+      if (lab.importChanges === 'empty') current.length = 0;
+      data = { ...bridge, total_jobs: current.length, jobs: current };
+    }
     if (route === 'bridge' && lab.invalidBridgeVersion) data = { ...journalSnapshot(), version: 'unsupported' };
     if (route === 'bridge' && lab.emptyProbes) {
       data = { ...data, history: undefined,
