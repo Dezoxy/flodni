@@ -80,6 +80,13 @@ base history in length and sample times. A malformed extension value
 leaves the original rates and history available. Duplicate keys still
 invalidate their containing object.
 
+The [full import reader](../../dashboard/import_pages.go) applies the
+same job checks to [each page](../bridge/dashboard.md#full-import-pages).
+It requires valid first-page status and checks the page number, batch
+format, schema, version and row count. The browser checks that the batch,
+version and total stay fixed and that all rows together match the initial
+group counts. A failure leaves the initial sample intact.
+
 The [activity projection](../../dashboard/projection_activity.go) checks
 [delivery rates and recent stalls](activity.md) independently for each
 visible row. It accepts [Plex details](playback-api.md#optional-plex-sessions)

@@ -11,8 +11,9 @@ and Radarr keep their existing download clients, ports and credentials.
 
 **Check viewer access before connecting Bridge.** The former page showed
 counts only. Every Dashboard viewer can see release titles through
-`GET /api/bridge`, even when looking only at totals. If those viewers
-should not see titles, leave Bridge disconnected and use the local
+`GET /api/bridge` and can load the entire screened backlog through
+`GET /api/bridge/imports`. If those viewers should not see titles,
+leave Bridge disconnected and use the local
 [daily counts](history.md#daily-bridge-counts) for historical totals.
 
 ## Find the same information
@@ -21,8 +22,8 @@ should not see titles, leave Bridge disconnected and use the local
   jobs** shows the UTC sample time, Usenet state and client history
   setting. Expand **Job breakdown** for groups by application, protocol,
   stage, hold reason and import outcome. The totals cover both journals.
-  Search and filters cover only the loaded titles (up to 200). Use
-  **Refresh view** to request a new snapshot.
+  Search and filters start with up to 200 titles. Choose **Load all jobs**
+  to search both journals. **Refresh view** restores the initial limit.
 - **Staged** means Bridge prepared links. Use optional
   [client history checks](history.md#client-history-checks) to confirm
   import. Cached results expire after five minutes.
