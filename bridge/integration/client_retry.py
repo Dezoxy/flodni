@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import signal
 import sys
 import tempfile
 from collections import Counter
@@ -155,8 +156,11 @@ class Retry(run.Harness):
         super().__init__(root, cleanup)
         self.case = case
         self.stage = "setup"
+        self.cancelled = False
 
     def start(self, service, *options, alias=None):
+        if self.cancelled:
+            raise KeyboardInterrupt
         if service == "bridge":
             script = Path(__file__).with_name("retry_fixture.py").resolve()
             options = (
@@ -211,6 +215,8 @@ class Retry(run.Harness):
         summaries = []
         for app in apps.values():
             self.stage = "grab"
+            if self.cancelled:
+                raise KeyboardInterrupt
             category = app.name + "-usenet"
             title, search = (
                 ("Synthetic.Series.S01E01.720p.WEB-DL-GROUP", "episodeId=1")
@@ -253,40 +259,74 @@ class Retry(run.Harness):
                     self.case, release, events, start, success, history, totals, jobs
                 )
             )
-        self.stage = "cleanup"
         return summaries
+
+
+def failure(stage, case):
+    # Docker diagnostics and client exceptions can contain private text.
+    if stage not in (
+        "setup",
+        "grab",
+        "observation",
+        "client_history",
+        "bridge",
+        "evidence",
+        "cleanup",
+        "cancelled",
+    ):
+        stage = "unknown"
+    print(json.dumps({"failed": stage, "case": case}))
+    return 1
 
 
 def main():
     stack = None
+    cancelled = False
+
+    def terminate(_signum, _frame):
+        nonlocal cancelled
+        if cancelled:
+            return
+        cancelled = True
+        if stack is None or stack.stage == "cleanup":
+            return
+        if stack.stage == "setup":
+            # Let setup register cleanup callbacks for resources being created.
+            stack.cancelled = True
+            return
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGTERM, terminate)
     try:
         local_only()
         for case in retry_fixture.CASES:
+            failed = None
             with (
+                contextlib.redirect_stdout(io.StringIO()),
                 tempfile.TemporaryDirectory(prefix="flodni-retry-") as root,
                 contextlib.ExitStack() as cleanup,
-                contextlib.redirect_stdout(io.StringIO()),
             ):
                 stack = Retry(Path(root).resolve(), cleanup, case)
-                summaries = stack.exercise()
+                try:
+                    if cancelled:
+                        raise KeyboardInterrupt
+                    summaries = stack.exercise()
+                except (Exception, KeyboardInterrupt):  # noqa: BLE001 - fixed labels only
+                    failed = stack.stage
+                finally:
+                    # Keep teardown failures visible even during cancellation.
+                    stack.stage = "cleanup"
+            if cancelled:
+                return failure("cancelled", case)
+            if failed is not None:
+                return failure(failed, case)
             print(json.dumps(summaries), flush=True)
             stack = None
     except (Exception, KeyboardInterrupt):  # noqa: BLE001 - never echo client data
-        # Docker diagnostics and client exceptions can contain private text.
-        stage = stack.stage if stack else "setup"
-        if stage not in (
-            "setup",
-            "grab",
-            "observation",
-            "client_history",
-            "bridge",
-            "evidence",
-            "cleanup",
-        ):
-            stage = "unknown"
-        print(json.dumps({"failed": stage, "case": case if stack else None}))
-        return 1
-    return 0
+        return failure(stack.stage if stack else "setup", case if stack else None)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    return int(cancelled)
 
 
 if __name__ == "__main__":

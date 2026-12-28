@@ -3,8 +3,9 @@
 import hashlib
 import http.client
 import json
+import signal
 import time
-from io import BytesIO
+from io import BytesIO, StringIO
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -342,6 +343,113 @@ class ClientRetryTest(LocalBridgeTest):
             self.assertRaises(RuntimeError),
         ):
             fixture.replay(Mock(), self.category)
+
+    def test_success_restores_sigterm_and_prints_each_clean_case(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        finished = []
+
+        def setup(_root, cleanup, case):
+            cleanup.callback(finished.append, case)
+            return Mock(stage="evidence", exercise=Mock(return_value=[case]))
+
+        output = StringIO()
+        with (
+            patch.object(replay, "local_only"),
+            patch.object(replay, "Retry", side_effect=setup),
+            patch.object(replay.sys, "stdout", output),
+        ):
+            self.assertEqual(replay.main(), 0)
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+        self.assertEqual(finished, list(fixture.CASES))
+        self.assertEqual(
+            [json.loads(row) for row in output.getvalue().splitlines()],
+            [[case] for case in fixture.CASES],
+        )
+
+    def test_sigterm_stops_exercise_and_protects_teardown(self):
+        for during in ("observation", "cleanup"):
+            for fail in (False, True):
+                with self.subTest(during=during, fail=fail):
+                    self.check_termination(during, fail)
+
+    def check_termination(self, during, fail):
+        # Invoke only the handler installed by the CLI. Never send a process
+        # signal to the test runner or call an inherited handler.
+        previous = signal.getsignal(signal.SIGTERM)
+        actions = []
+        roots = []
+
+        def terminate():
+            handler = signal.getsignal(signal.SIGTERM)
+            if handler != previous and callable(handler):
+                handler(signal.SIGTERM, None)
+
+        def finish():
+            actions.append("cleanup")
+            terminate()
+            terminate()
+            actions.append("finished")
+            if fail:
+                raise RuntimeError("private diagnostic")
+
+        def exercise():
+            actions.append("observation")
+            if during == "observation":
+                terminate()
+                actions.append("continued")
+            return [{"private": 1}]
+
+        def setup(root, cleanup, _case):
+            roots.append(root)
+            cleanup.callback(actions.append, "last")
+            cleanup.callback(finish)
+            return Mock(stage="observation", exercise=exercise)
+
+        output, errors = StringIO(), StringIO()
+        with (
+            patch.object(replay, "local_only"),
+            patch.object(replay, "Retry", side_effect=setup),
+            patch.object(replay.sys, "stdout", output),
+            patch.object(replay.sys, "stderr", errors),
+        ):
+            self.assertNotEqual(replay.main(), 0)
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+        self.assertEqual(len(roots), 1)
+        self.assertFalse(roots[0].exists())
+        self.assertEqual(actions, ["observation", "cleanup", "finished", "last"])
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            {
+                "failed": "cleanup" if fail else "cancelled",
+                "case": fixture.CASES[0],
+            },
+        )
+
+    def test_sigterm_during_setup_allows_cleanup_registration(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        actions = []
+
+        def setup(stack):
+            handler = signal.getsignal(signal.SIGTERM)
+            if handler != previous and callable(handler):
+                handler(signal.SIGTERM, None)
+            stack.cleanup.callback(actions.append, "cleaned")
+            return {"sonarr": SimpleNamespace(name="sonarr")}
+
+        with (
+            patch.object(replay, "local_only"),
+            patch.object(replay.Retry, "setup", setup),
+            patch.object(
+                replay.Retry, "stage_release", side_effect=RuntimeError("private")
+            ) as release,
+            patch("builtins.print") as output,
+        ):
+            self.assertNotEqual(replay.main(), 0)
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+        self.assertEqual(actions, ["cleaned"])
+        release.assert_not_called()
+        self.assertEqual(json.loads(output.call_args.args[0])["failed"], "cancelled")
 
     def test_cleanup_error_prevents_success_output(self):
         def fail():

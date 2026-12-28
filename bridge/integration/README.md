@@ -170,3 +170,9 @@ counts. More than 32 attempts per client fails the check. Each JSON line
 reports both clients after cleanup of that stack. Only a successful exit
 covers all three cases. This experiment measures submission behavior
 without testing imports or changing production retry or admission rules.
+
+Sending `SIGTERM` to this runner cancels the experiment. During setup it
+can wait for resource registration. Allow cleanup to finish. Repeated
+signals do not interrupt teardown. The runner exits nonzero and withholds
+the interrupted case's measurements. A `cleanup` failure takes precedence
+over `cancelled`. Check for leftover disposable resources in that case.
