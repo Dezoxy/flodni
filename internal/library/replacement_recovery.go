@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
 
 	"flodni/internal/metadb"
 )
@@ -108,6 +110,43 @@ func (e replacementEntry) distinct() bool {
 	return e.Update.Before != nil && e.Update.Before.FilePath != e.Update.After.FilePath
 }
 
+// A previous TV directory or an empty path can establish row ownership
+// only. Never resolve a non-local predecessor, even to suspend probes.
+func rowOnlyPrior(tv, path string) bool {
+	if path == "" {
+		return true
+	}
+	_, err := localMediaPath(tv, path)
+	return err != nil
+}
+
+func (e replacementEntry) validPrior(tv, title string) bool {
+	b := e.Update.Before
+	if b == nil {
+		return true
+	}
+	old := canonicalHashKey(b.Hash)
+	if b.EpisodeKey != e.Update.After.EpisodeKey || !reHex40.MatchString(old) {
+		return false
+	}
+	if !e.distinct() || b.FilePath == "" {
+		return true
+	}
+	path := b.FilePath
+	if filepath.Clean(path) != path || strings.Contains(path, "\\") || !utf8.ValidString(path) || strings.IndexFunc(path, unicode.IsControl) >= 0 {
+		return false
+	}
+	if rel, err := localMediaPath(tv, path); err == nil {
+		return filepath.Base(filepath.Dir(rel)) == fmt.Sprintf("Season.%02d", e.Season) &&
+			e.validPriorName(rel, title, old) && (e.Old.Hash == "" || e.Old.Hash == old)
+	}
+	// Require a clean absolute path outside this tree even on a case-folding
+	// filesystem. Check the episode basename without walking the old tree.
+	rel, err := filepath.Rel(strings.ToLower(tv), strings.ToLower(path))
+	return err == nil && filepath.IsAbs(path) && strings.HasPrefix(rel, ".."+string(filepath.Separator)) &&
+		strings.EqualFold(filepath.Base(path), EpisodeFilename(title, e.Season, e.Episode, old[:8]))
+}
+
 var validReplacementNonce = regexp.MustCompile(`^[A-Z2-7]{26}$`)
 
 // A caller can change the case of the title or supply a different year.
@@ -145,20 +184,17 @@ func (in *replacementIntent) valid(tv string) bool {
 			return false
 		}
 		paths[strings.ToLower(dest)] = true
-		if b != nil {
-			old := canonicalHashKey(b.Hash)
-			if b.EpisodeKey != key || !reHex40.MatchString(old) {
+		if !e.validPrior(tv, in.Title) {
+			return false
+		}
+		if e.distinct() && b.FilePath != "" {
+			prior := strings.ToLower(b.FilePath)
+			if paths[prior] {
 				return false
 			}
-			if e.distinct() {
-				rel, err := localMediaPath(tv, b.FilePath)
-				if err != nil || b.FilePath != filepath.Clean(b.FilePath) || paths[strings.ToLower(b.FilePath)] || filepath.Base(filepath.Dir(rel)) != dir || !e.validPriorName(rel, in.Title, old) || e.Old.Hash != "" && e.Old.Hash != old {
-					return false
-				}
-				paths[strings.ToLower(b.FilePath)] = true
-			}
+			paths[prior] = true
 		}
-		if !e.distinct() && (e.Old != stubEvidence{} || e.OldParent != fileID{}) {
+		if (!e.distinct() || rowOnlyPrior(tv, b.FilePath)) && (e.Old != stubEvidence{} || e.OldParent != fileID{}) {
 			return false
 		}
 		if e.Before.Hash != "" && e.Before.Hash != in.Hash && (b == nil || e.distinct() || canonicalHashKey(b.Hash) != e.Before.Hash || !strings.HasPrefix(e.Before.Hash, in.Hash[:8])) {
@@ -177,7 +213,7 @@ func (in *replacementIntent) valid(tv string) bool {
 	return true
 }
 
-func (r *ReplacementRecovery) apply(req AddRequest, hash string, plans []replacementPlan, prepare func() error) ([]ReplacedFile, error) {
+func (r *ReplacementRecovery) apply(req AddRequest, hash, streamBase string, plans []replacementPlan, prepare func() error) ([]ReplacedFile, error) {
 	if r.db == nil || len(plans) > maxReplacementEpisodes {
 		return nil, errf(http.StatusServiceUnavailable, "cannot prepare TV replacement")
 	}
@@ -201,7 +237,13 @@ func (r *ReplacementRecovery) apply(req AddRequest, hash string, plans []replace
 	in := replacementIntent{Version: 1, Nonce: rand.Text(), Title: req.Title, Date: req.FirstAirDate, Hash: hash, Root: id}
 	var replaced []ReplacedFile
 	for i, p := range plans {
-		e, err := r.stage(tv, &in, i, p)
+		e := replacementEntry{Season: p.file.Season, Episode: p.file.Episode, Update: p.update}
+		if !e.validPrior(r.tv, req.Title) {
+			r.discardStages(tv, &in)
+			r.pause()
+			return nil, replacementPaused()
+		}
+		e, err := r.stage(tv, &in, i, p, e, streamBase)
 		in.Entries = append(in.Entries, e)
 		if err != nil {
 			r.discardStages(tv, &in)

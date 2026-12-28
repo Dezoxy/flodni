@@ -69,7 +69,10 @@ Recovery never drops a torrent.
 
 Use ordinary directories and single-link regular files. Core refuses
 ambiguous ownership, aliased paths and credentials in a stub it would
-need to copy for rollback. Replacement requests are limited to 10,000
+need to copy for rollback. The stream endpoint can use the configured
+GoStorm base URL with a clean path prefix or the legacy `/stream` path.
+Use only unescaped letters, digits, dots, underscores, hyphens and tildes
+within prefix components. Replacement requests are limited to 10,000
 episodes, 32 MiB of combined prior and proposed destination bytes and a
 32 MiB journal. Metadata waits and the sample reads can run concurrently.
 Publishing a replacement serializes library writes and costs extra
@@ -85,7 +88,11 @@ Keep regular files in the physical stub directory. With `replace: "never"`,
 a registered entry still occupies its path even if it is a dangling symlink.
 Check the entry before removing a broken link by path. If the TV root has
 moved, a registry row pointing outside the new root can be superseded.
-Flodni leaves the file at the old location alone.
+Flodni leaves the file at the old location alone. In a mixed replacement,
+an empty previous path or a clean absolute path outside the current TV
+root changes only the previous registry mapping. The old filename must
+match the episode and release. Core preserves that release even when
+another episode in the pack shared it.
 
 The trade-off: the check samples, it does not prove. A pack whose middle
 episodes are dead but whose sampled files read still replaces the old stubs,

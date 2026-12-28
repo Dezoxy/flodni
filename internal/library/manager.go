@@ -1193,7 +1193,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			}
 			if w.planned != nil && w.planned.FilePath != "" {
 				owners = append(owners, canonicalHashKey(w.planned.Hash))
-				if journal && w.planned.FilePath != w.path {
+				if journal && w.planned.FilePath != w.path && !rowOnlyPrior(m.cfg.TVDir, w.planned.FilePath) {
 					defer m.suspendProbes(w.planned.FilePath)()
 				}
 			}
@@ -1532,7 +1532,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 	}
 	var replaced []ReplacedFile
 	if journal {
-		replaced, err = recovery.apply(req, hash, plans, prepare)
+		replaced, err = recovery.apply(req, hash, m.cfg.GoStormURL, plans, prepare)
 		if err != nil {
 			for _, plan := range plans {
 				if plan.attempted && m.cfg.InvalidateReplacedPath != nil {
@@ -1553,6 +1553,13 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 			m.cfg.WarmPolicies.forgetFile(old.Hash, old.Path)
 			if old.Hash != hash {
 				dropped[old.Hash] = true
+			}
+		}
+		// A locally replaced sibling can share the previous directory's
+		// release. The other root is unavailable for a reference check.
+		for _, plan := range plans {
+			if old := plan.update.Before; old != nil && rowOnlyPrior(m.cfg.TVDir, old.FilePath) {
+				delete(dropped, canonicalHashKey(old.Hash))
 			}
 		}
 	}

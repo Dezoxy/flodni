@@ -5,20 +5,28 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
 
+// Only unescaped, unreserved components may precede the stream endpoint.
+var replacementStreamPath = regexp.MustCompile(`^/[A-Za-z0-9._~/-]+$`)
+
 // Never make a rollback copy of a legacy URL with credentials, custom
 // parameters, or a tracker-bearing magnet.
-func safeBackup(data []byte) bool {
+func safeBackup(data []byte, streamBase string) bool {
 	st, raw, err := parseStubURL(data)
 	if err != nil {
 		return false
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.User != nil || u.EscapedPath() != "/stream" || u.Fragment != "" {
+	endpoint, _, _ := strings.Cut(raw, "?")
+	if err != nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+		strings.ContainsAny(raw, "#%\\") || !replacementStreamPath.MatchString(u.Path) || path.Clean(u.Path) != u.Path ||
+		(u.Path != "/stream" && endpoint != streamBase+"/stream") {
 		return false
 	}
 	query, err := url.ParseQuery(u.RawQuery)
@@ -40,8 +48,7 @@ func safeBackup(data []byte) bool {
 		(len(lines) == 2 || len(lines) == 3 && lines[2] == "magnet:?xt=urn:btih:"+st.Hash)
 }
 
-func (r *ReplacementRecovery) stage(tv *os.Root, in *replacementIntent, i int, p replacementPlan) (replacementEntry, error) {
-	e := replacementEntry{Season: p.file.Season, Episode: p.file.Episode, Update: p.update}
+func (r *ReplacementRecovery) stage(tv *os.Root, in *replacementIntent, i int, p replacementPlan, e replacementEntry, streamBase string) (replacementEntry, error) {
 	parent, id, err := openSeason(tv, r.tv, p.file.Path, true)
 	if err != nil {
 		return e, err
@@ -53,7 +60,7 @@ func (r *ReplacementRecovery) stage(tv *os.Root, in *replacementIntent, i int, p
 		return e, errOwnership
 	}
 	e.Before, e.After = current, current
-	if e.distinct() {
+	if e.distinct() && !rowOnlyPrior(r.tv, p.update.Before.FilePath) {
 		oldPath := p.update.Before.FilePath
 		old, id, err := openSeason(tv, r.tv, oldPath, false)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -71,7 +78,7 @@ func (r *ReplacementRecovery) stage(tv *os.Root, in *replacementIntent, i int, p
 	if bytes.Equal(data, p.after) {
 		return e, nil
 	}
-	if data != nil && !safeBackup(data) || !safeBackup(p.after) {
+	if data != nil && !safeBackup(data, streamBase) || !safeBackup(p.after, streamBase) {
 		return e, errOwnership
 	}
 	write := func(backup bool, data []byte) (stubEvidence, error) {
@@ -189,7 +196,7 @@ func (r *ReplacementRecovery) checkCompetingClaims(tv *os.Root, in *replacementI
 	for _, e := range in.Entries {
 		keys[e.Update.After.EpisodeKey] = true
 		add(e.Update.After.FilePath, e.Parent)
-		if e.distinct() {
+		if e.distinct() && e.Update.Before.FilePath != "" {
 			add(e.Update.Before.FilePath, e.OldParent)
 		}
 		for _, proof := range []stubEvidence{e.Before, e.After, e.Backup, e.Old} {
@@ -262,7 +269,7 @@ func (r *ReplacementRecovery) checkRow(e replacementEntry, committed bool) error
 		return errOwnership
 	}
 	paths := []string{e.Update.After.FilePath}
-	if e.distinct() {
+	if e.distinct() && e.Update.Before.FilePath != "" {
 		paths = append(paths, e.Update.Before.FilePath)
 	}
 	for _, path := range paths {
@@ -335,7 +342,7 @@ func (r *ReplacementRecovery) visit(tv *os.Root, in *replacementIntent, i int, c
 	default:
 		return errOwnership
 	}
-	if e.distinct() {
+	if e.distinct() && !rowOnlyPrior(r.tv, e.Update.Before.FilePath) {
 		path := e.Update.Before.FilePath
 		old, id, err := openSeason(tv, r.tv, path, false)
 		if errors.Is(err, os.ErrNotExist) && e.OldParent == (fileID{}) && e.Old == (stubEvidence{}) {

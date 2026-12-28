@@ -46,13 +46,15 @@ adds this single marker. The private file contains paths, full hashes,
 previous and intended episode rows, file identities and byte fingerprints.
 Treat it as private library data.
 
-On startup Core checks the marker, every affected row, each physical
-directory and each file before cleanup runs. A prepared marker means the
-original registry still owns the episodes. Core restores previous stubs
-and removes only proven new outputs. The committed marker and all episode
-updates share one SQLite transaction. Core keeps those new stubs and
-finishes retiring proven old stubs. Recovery never removes either torrent.
-There can be an unused stored release or a cold override afterward.
+On startup Core checks the marker, every affected row and the directories
+and files in the current TV root before cleanup runs. A previous-directory
+row gives no authority to open or remove anything in the old root.
+A prepared marker means the original registry still owns the episodes.
+Core restores previous stubs and removes only proven new outputs.
+The committed marker and all episode updates share one SQLite transaction.
+Core keeps those new stubs and finishes retiring proven old stubs.
+Recovery never removes either torrent. There can be an unused stored
+release or a cold override afterward.
 
 If the log says `TV replacement needs review`, Core has paused library
 changes, registry cleanup and library prunes. Playback and browsing

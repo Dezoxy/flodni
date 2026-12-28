@@ -611,7 +611,7 @@ func TestReplacementUnpairedStateNeedsReview(t *testing.T) {
 func TestReplacementBackupRejectsAmbiguousCredentials(t *testing.T) {
 	raw := "https://engine/stream?index=2&link=" + strings.ToUpper(sharedPrior) + "&play"
 	line := raw + "\n104857600\n"
-	if !safeBackup([]byte(line)) {
+	if !safeBackup([]byte(line), "") {
 		t.Fatal("valid legacy line refused")
 	}
 	for _, malformed := range []string{
@@ -624,11 +624,11 @@ func TestReplacementBackupRejectsAmbiguousCredentials(t *testing.T) {
 		raw + "&index=2", raw + "&%74r=tracking", raw + "&bad=%", raw + "#secret",
 		strings.Replace(raw, "engine", "name:password@engine", 1),
 	} {
-		if safeBackup([]byte(malformed + "\n104857600\n")) {
+		if safeBackup([]byte(malformed+"\n104857600\n"), "") {
 			t.Fatal("ambiguous legacy URL accepted")
 		}
 	}
-	if safeBackup([]byte(`{"url":"` + raw + `",` + "\n" + `"size":104857600,"extra":"private"}`)) {
+	if safeBackup([]byte(`{"url":"`+raw+`",`+"\n"+`"size":104857600,"extra":"private"}`), "") {
 		t.Fatal("legacy fallback accepted JSON")
 	}
 }
@@ -703,5 +703,202 @@ func TestReplacementLegacyLineRollsBackExactly(t *testing.T) {
 	interruptAt(t, m, req, "stub-0")
 	if RecoverReplacements(dir, m.cfg.TVDir, db, nil).Paused() || readFile(t, row.FilePath) != line {
 		t.Fatal("legacy rollback failed")
+	}
+}
+
+func TestReplacementPreviousDirectory(t *testing.T) {
+	for _, step := range []string{"normal", "stub-2", "committed"} {
+		for _, kind := range []string{"previous", "empty", "shared release"} {
+			t.Run(step+"/"+kind, func(t *testing.T) {
+				dir := t.TempDir()
+				m, db, req := setupReplacement(t, dir)
+				hash := charOtherHash
+				if kind == "shared release" {
+					hash = oldHash
+				}
+				path := filepath.Join(t.TempDir(), EpisodeFilename(req.Title, 1, 3, hash[:8]))
+				if err := os.WriteFile(path, []byte("outside"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				old := metadb.EpisodeEntry{EpisodeKey: EpisodeKey(req.Title, 1, 3), Hash: hash, FilePath: path, ShowIMDB: "tt1234567"}
+				if kind == "empty" {
+					old.FilePath = ""
+				}
+				if err := db.UpsertEpisode(old.EpisodeKey, old); err != nil {
+					t.Fatal(err)
+				}
+				resolved, err := filepath.EvalSymlinks(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				done := make(chan struct{})
+				close(done)
+				m.probes = map[string]*activeProbe{resolved: {hash: hash, done: done, cancel: func() {
+					t.Error("suspended a probe in the previous directory")
+				}}}
+				var invalidated []string
+				m.cfg.InvalidateReplacedPath = func(path string) { invalidated = append(invalidated, path) }
+				if step == "normal" {
+					got, err := m.Add(t.Context(), req)
+					if err != nil || len(got.Files) != 3 || len(got.Replaced) != 2 {
+						t.Fatalf("mixed pack: %+v, %v", got, err)
+					}
+				} else {
+					interruptAt(t, m, req, step)
+					m.cfg.Replacements = RecoverReplacements(dir, m.cfg.TVDir, db, nil)
+				}
+				if m.cfg.Replacements.Paused() || readFile(t, path) != "outside" || slices.Contains(invalidated, old.FilePath) || slices.Contains(m.cfg.GoStorm.(*replaceEngine).removed, hash) {
+					t.Fatal("touched or retired a previous-directory release")
+				}
+				row, ok, err := db.GetEpisode(old.EpisodeKey)
+				if err != nil || !ok || row.ShowIMDB != old.ShowIMDB {
+					t.Fatal("lost old row or metadata")
+				}
+				if step == "stub-2" {
+					if *row != old || len(mkvs(t, m.cfg.TVDir)) != 2 {
+						t.Fatal("incomplete rollback")
+					}
+				} else {
+					verifyReplacement(t, m, db, true)
+				}
+			})
+		}
+	}
+}
+
+func TestReplacementPreviousDirectoryConflict(t *testing.T) {
+	for _, kind := range []string{"traversal", "another key", "changed row", "occupied destination", "case alias"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			m, db, req := setupReplacement(t, dir)
+			season := filepath.Join(m.cfg.TVDir, "Show", "Season.01")
+			file := EpisodeFilename("Show", 1, 3, charOtherHash[:8])
+			old := metadb.EpisodeEntry{EpisodeKey: EpisodeKey("Show", 1, 3), Hash: charOtherHash, FilePath: filepath.Join(t.TempDir(), file)}
+			switch kind {
+			case "traversal":
+				old.FilePath = m.cfg.TVDir + "/../previous/" + file
+			case "case alias":
+				old.FilePath = filepath.Join(dir, "TV", "Show", "Season.01", file)
+			case "occupied destination":
+				dest := filepath.Join(season, EpisodeFilename("Show", 1, 3, sharedIncoming[:8]))
+				if err := WriteStub(dest, m.streamURL(newHash, 3), 100<<20, newHash, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.UpsertEpisode(old.EpisodeKey, old); err != nil {
+				t.Fatal(err)
+			}
+			if kind == "another key" {
+				if err := db.UpsertEpisode("other", old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if kind == "changed row" {
+				interruptAt(t, m, req, "stub-2")
+				old.QualityScore++
+				if err := db.UpsertEpisode(old.EpisodeKey, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := mkvs(t, m.cfg.TVDir)
+			first := filepath.Join(season, EpisodeFilename("Show", 1, 1, sharedPrior[:8]))
+			bytes := readFile(t, first)
+			if kind == "changed row" {
+				m.cfg.Replacements = RecoverReplacements(dir, m.cfg.TVDir, db, nil)
+			} else if _, err := m.Add(t.Context(), req); err == nil {
+				t.Fatal("accepted uncertain prior")
+			}
+			if (kind != "occupied destination" && !m.cfg.Replacements.Paused()) || !slices.Equal(before, mkvs(t, m.cfg.TVDir)) || readFile(t, first) != bytes {
+				t.Fatal("ambiguous claim failed to preserve the whole pack")
+			}
+		})
+	}
+}
+
+func TestReplacementConfiguredStream(t *testing.T) {
+	for _, step := range []string{"distinct", "same", "legacy", "stub-0", "committed", "failure"} {
+		t.Run(step, func(t *testing.T) {
+			dir := t.TempDir()
+			m, db, req := setupReplacement(t, dir)
+			m.cfg.GoStormURL = "https://engine.example/base/b"
+			req.Episode = 1
+			if step == "distinct" {
+				req.Episode = 2
+			}
+			old, ok, err := db.GetEpisode(EpisodeKey("Show", 1, req.Episode))
+			if err != nil || !ok {
+				t.Fatal(err)
+			}
+			if step != "legacy" {
+				if err := WriteStub(old.FilePath, m.streamURL(old.Hash, req.Episode), 100<<20, old.Hash, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			original := readFile(t, old.FilePath)
+			switch step {
+			case "stub-0", "committed":
+				interruptAt(t, m, req, step)
+				if strings.Contains(readFile(t, filepath.Join(dir, journalName)), "engine.example") {
+					t.Fatal("URL in journal")
+				}
+				m.cfg.Replacements = RecoverReplacements(dir, m.cfg.TVDir, db, nil)
+			case "failure":
+				m.cfg.Replacements.step = func(s string) error {
+					if s == "stub-sync" {
+						return errors.New("injected")
+					}
+					return nil
+				}
+				if _, err := m.Add(t.Context(), req); statusOf(t, err) != http.StatusInternalServerError {
+					t.Fatal(err)
+				}
+			default:
+				if _, err := m.Add(t.Context(), req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			row, ok, err := db.GetEpisode(old.EpisodeKey)
+			if err != nil || !ok || m.cfg.Replacements.Paused() {
+				t.Fatal("row lost or held")
+			}
+			if step == "stub-0" || step == "failure" {
+				if *row != *old || readFile(t, row.FilePath) != original {
+					t.Fatal("lost rollback bytes")
+				}
+			} else if row.Hash != req.Hash || !strings.Contains(readFile(t, row.FilePath), m.cfg.GoStormURL+"/stream?") {
+				t.Fatal("incorrect stream after filing")
+			}
+		})
+	}
+}
+
+func TestReplacementRejectsUnsafeStreamBase(t *testing.T) {
+	const base = "https://engine.example/b"
+	for i, wrong := range []string{
+		"https://engine.example/other", "https://other.example/b",
+		base + "/../b", base + "//b", "https://engine.example/%62",
+		"https://name:private@engine.example/b", base + "#", base + "?extra=",
+		base + "\\x", base + ";private=value", base + "&private=value",
+	} {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			dir := t.TempDir()
+			m, db, req := setupReplacement(t, dir)
+			req.Episode = 1
+			row, _, err := db.GetEpisode(EpisodeKey("Show", 1, 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.cfg.GoStormURL = wrong
+			if err := WriteStub(row.FilePath, m.streamURL(row.Hash, 1), 100<<20, row.Hash, ""); err != nil {
+				t.Fatal(err)
+			}
+			original := readFile(t, row.FilePath)
+			if wrong == "https://engine.example/other" || wrong == "https://other.example/b" {
+				m.cfg.GoStormURL = base
+			}
+			if _, err := m.Add(t.Context(), req); err == nil || readFile(t, row.FilePath) != original || exists(filepath.Join(dir, journalName)) {
+				t.Fatal("unsafe or mismatched prefix accepted")
+			}
+		})
 	}
 }
