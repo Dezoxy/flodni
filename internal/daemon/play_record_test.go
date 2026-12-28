@@ -64,7 +64,9 @@ func playStarted(t *testing.T) *TTFFSession {
 	t.Helper()
 	s := newTestSession(time.Minute)
 	s.id = sessionSeq.Add(1) // a real open takes one; resumed_from 0 means fresh
-	s.openedAt.Store(ttffNow().UnixNano())
+	now := ttffNow()
+	s.openedAt.Store(now.UnixNano())
+	s.play.timingOrigin = playTimingAt(now)
 	return s
 }
 

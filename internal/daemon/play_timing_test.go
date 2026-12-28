@@ -100,3 +100,18 @@ func TestPlayTimingNoConfirmedProgress(t *testing.T) {
 		t.Fatalf("partial intervals cannot establish exact recovery: %+v", got)
 	}
 }
+
+func TestPlayTimingClock(t *testing.T) {
+	for _, start := range []time.Time{time.Now(), time.Unix(1, 0)} {
+		before := playTimingAt(start)
+		after := playTimingAt(start.Add(20 * time.Second))
+		if before <= 0 || after-before != int64(20*time.Second) {
+			t.Fatalf("clock %v: elapsed %d", start, after-before)
+		}
+		var s playTimeline
+		s.failure(1, before)
+		if got := s.relative(after, false); got != nil {
+			t.Fatalf("failure before open: %+v", got)
+		}
+	}
+}

@@ -9,6 +9,15 @@ const (
 	seekStallWindow = 15 * time.Second
 )
 
+// Keep one positive time base across resumed intervals. Sub uses Go's
+// monotonic clock when available, falling back to wall time for clocks
+// without a monotonic reading. Only differences leave the process.
+var playTimingEpoch = time.Now()
+
+func playTimingAt(now time.Time) int64 {
+	return playTimingEpoch.UnixNano() + int64(now.Sub(playTimingEpoch))
+}
+
 func playProgress(body, deep int64) bool {
 	return body >= ttffProbeMinRead || deep > ttffTailMinRead
 }

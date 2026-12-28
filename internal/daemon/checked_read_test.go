@@ -461,6 +461,8 @@ func TestCheckedReadTimeoutAfterPause(t *testing.T) {
 				old.closeSession()
 			}
 			var bound bool
+			var resumed *TTFFSession
+			var elapsedMS int64
 			synctest.Test(t, func(t *testing.T) {
 				release := make(chan struct{})
 				defer close(release)
@@ -468,9 +470,11 @@ func TestCheckedReadTimeoutAfterPause(t *testing.T) {
 					<-release
 					return 0, native.ErrLiveReadTimeout
 				}
+				start := time.Now()
 				if res, errno := h.Read(t.Context(), make([]byte, 4096), 0); res != nil || errno != syscall.ETIMEDOUT {
 					t.Fatalf("checked read returned %v, %v", res, errno)
 				}
+				elapsedMS = time.Since(start).Milliseconds()
 				if len(checkedReadSlots) != 1 {
 					t.Fatal("expected a pending worker")
 				}
@@ -478,6 +482,7 @@ func TestCheckedReadTimeoutAfterPause(t *testing.T) {
 				// worker can outlive it. A worker cannot create one at exit.
 				if v, ok := sessions.Load(h.path); ok {
 					cur := v.(*TTFFSession)
+					resumed = cur
 					bound = cur.resumedFrom == previous
 					if next != "active" {
 						cur.closeSession()
@@ -486,9 +491,22 @@ func TestCheckedReadTimeoutAfterPause(t *testing.T) {
 				if next == "replacement" || next == "unregistered" {
 					register()
 				}
+				time.Sleep(2 * time.Second) // evidence arrives after the terminal reply
 			})
 			if bound != (next != "unregistered") {
 				t.Errorf("session bound before dispatch = %v", bound)
+			}
+			if resumed != nil {
+				var summary playSummary
+				summary.merge(resumed)
+				got := summary.failureTiming()
+				if next == "active" {
+					if got == nil || got.FirstMS != elapsedMS || got.LastMS != elapsedMS || got.RecoveryMS != nil {
+						t.Errorf("resumed timeout at %d ms, timing=%+v", elapsedMS, got)
+					}
+				} else if got != nil || summary.failures != 0 {
+					t.Error("closed session credited late evidence")
+				}
 			}
 			if next == "closed" {
 				if _, ok := sessions.Load(h.path); ok {
@@ -500,6 +518,12 @@ func TestCheckedReadTimeoutAfterPause(t *testing.T) {
 			want := int64(0)
 			if next == "active" {
 				want = 1
+			} else {
+				var summary playSummary
+				summary.merge(current)
+				if summary.failureTiming() != nil || current.play.timeline.failures != 0 {
+					t.Error("worker attributed timing to a new session")
+				}
 			}
 			if current.failedReads.Load() != want || current.play.failures.Load() != want {
 				t.Errorf("session failures=%d, play failures=%d, want %d", current.failedReads.Load(), current.play.failures.Load(), want)
@@ -514,13 +538,14 @@ func TestCheckedReadRecoveryBeforeTimeoutEvidence(t *testing.T) {
 		resetSessionState(t)
 		h := engineHandle("/test/checked-retry.mkv", 100*mb)
 		useCheckedRead(t, h, 0)
-		ttffRegister(h.path, h.size, h.hash, h.fileID, false, false)
-		s := mustSession(t, h.path)
-		s.confirmed.Store(true)
+		var s *TTFFSession
 		var terminalMS int64
 		synctest.Test(t, func(t *testing.T) {
 			start := time.Now()
-			s.openedAt.Store(start.UnixNano()) // use the same synthetic clock as the FUSE reply
+			// Both the initial open and the reply use the synthetic clock.
+			ttffRegister(h.path, h.size, h.hash, h.fileID, false, false)
+			s = mustSession(t, h.path)
+			s.confirmed.Store(true)
 			release := make(chan struct{})
 			defer close(release)
 			engine.blockFn = func(_ int, _ int64, _ []byte) (int, error) {
@@ -558,5 +583,25 @@ func TestCheckedReadRecoveryBeforeTimeoutEvidence(t *testing.T) {
 			t.Errorf("recovered=%t: got %s, want %s, failures=%d, session failures=%d", recovered,
 				playOutcomeNames[got], playOutcomeNames[want], summary.failures, s.failedReads.Load())
 		}
+	}
+}
+
+func TestCheckedReadRequestOwnerPinned(t *testing.T) {
+	resetSessionState(t)
+	const path = "/test/checked-owner.mkv"
+	missing := context.WithValue(t.Context(), deliveryKey{}, new(deliveryRequest))
+	if sessionForRequest(missing, path) != nil {
+		t.Fatal("found an unregistered owner")
+	}
+	first := &TTFFSession{path: path}
+	sessions.Store(path, first)
+	active := context.WithValue(t.Context(), deliveryKey{}, new(deliveryRequest))
+	if sessionForRequest(active, path) != first {
+		t.Fatal("failed to bind first owner")
+	}
+	first.closed.Store(true)
+	sessions.Store(path, &TTFFSession{path: path})
+	if sessionForRequest(missing, path) != nil || sessionForRequest(active, path) != nil {
+		t.Fatal("subsequent repair adopted a replacement session")
 	}
 }

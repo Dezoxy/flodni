@@ -70,6 +70,7 @@ type deliveryKey struct{}
 type deliveryRequest struct {
 	off, startedAt  int64        // original FUSE request, including all its refills
 	owner           *TTFFSession // captured before dispatch, including delayed checked work
+	ownerResolved   bool         // if true, nil is final too
 	failed          atomic.Bool
 	resultOrder     atomic.Uint64
 	failureInterval atomic.Pointer[playReads]

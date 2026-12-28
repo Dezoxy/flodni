@@ -1455,3 +1455,70 @@ func TestPlayTimingConcurrentReplies(t *testing.T) {
 		t.Fatalf("concurrent final replies lost timing: %+v", got)
 	}
 }
+
+func TestPlayTimingStableOriginBeforeData(t *testing.T) {
+	for _, order := range []string{"reopen before failure", "reopen after failure", "backward clock"} {
+		t.Run(order, func(t *testing.T) {
+			_, advance := playEnv(t, true)
+			register := func() { ttffRegister(playPath, 1<<30, rHash, 1, false, false) }
+			register()
+			s := mustSession(t, playPath)
+			first := ttffNow()
+			if order == "reopen after failure" {
+				advance(2 * time.Second)
+				playRead(t, srcFetchBlock, 0, 0, false, nil)
+				advance(16 * time.Second)
+			} else {
+				advance(18 * time.Second)
+			}
+			register()
+			if order == "backward clock" {
+				advance(-19 * time.Second)
+			} else {
+				advance(2 * time.Second)
+			}
+			playRead(t, srcFetchBlock, 0, 0, false, nil)
+			var a playSummary
+			a.merge(s)
+			if want := first.Add(18 * time.Second).UnixNano(); s.openedAt.Load() != want || a.openedAt != want {
+				t.Fatal("additional open no longer refreshes TTFF")
+			}
+			got := a.failureTiming()
+			switch order {
+			case "reopen before failure":
+				if got == nil || got.FirstMS != 20000 || got.LastMS != 20000 || got.Phase != "unknown" {
+					t.Fatalf("failure relative to second open: %+v", got)
+				}
+			case "reopen after failure":
+				if got == nil || got.FirstMS != 2000 || got.LastMS != 20000 || got.Phase != "early" {
+					t.Fatalf("first failure displaced: %+v", got)
+				}
+			default:
+				if got != nil {
+					t.Fatalf("accepted failure before initial open: %+v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestPlayTimingStableReplayOrigin(t *testing.T) {
+	_, advance := playEnv(t, true)
+	register := func() { ttffRegister(playPath, 1<<30, rHash, 1, false, false) }
+	register()
+	s := mustSession(t, playPath)
+	stopPlay(playPath)
+	advance(30 * time.Second)
+	confirmPlay(playPath, s.hash, true)
+	advance(3 * time.Second)
+	register()
+	advance(time.Second)
+	d := &deliveryRequest{owner: s, startedAt: ttffNow().UnixNano()}
+	s.notePlayFailure(context.WithValue(t.Context(), deliveryKey{}, d))
+	d.finishFailure(false)
+	var a playSummary
+	a.merge(s)
+	if got := a.failureTiming(); got == nil || got.FirstMS != 4000 || got.Phase != "early" {
+		t.Fatalf("wrong replay origin: %+v", got)
+	}
+}

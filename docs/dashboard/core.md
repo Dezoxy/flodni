@@ -257,8 +257,11 @@ unknown timing or `[first_ms, last_ms, phase, recovery_ms]`.
   on an open session starts at its new confirmation. Pauses count. A
   failed refill counts once. Late worker evidence uses the reply time.
   Unmatched evidence or unreliable ordering can leave the row unknown.
-  The existing session clock uses wall time. A forward clock correction
-  during a play can lengthen the estimate or shift its phase.
+  Additional opens before the first byte can refresh the session's
+  first-byte measurement without resetting this origin. Elapsed timing
+  uses the process monotonic clock when available. The existing replay
+  boundary uses wall time, so clock corrections can still affect which
+  requests count toward a replay.
 - The phase estimates when the first failure happened. `after_seek` takes
   precedence within 15 seconds of a successful body read that jumped
   beyond the read-ahead budget in that interval. Otherwise `early` means

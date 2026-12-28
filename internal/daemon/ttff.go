@@ -605,7 +605,9 @@ func ttffRegisterOpening(path string, size int64, hash string, fileIndex int, he
 	ns.opening.Store(1)
 	ns.warmupHeadReady.Store(headReady)
 	ns.warmupTailReady.Store(tailReady)
-	nowN := ttffNow().UnixNano()
+	now := ttffNow()
+	nowN := now.UnixNano()
+	ns.play.timingOrigin = playTimingAt(now)
 	ns.openedAt.Store(nowN)
 	ns.lastReadAt.Store(nowN)
 	ns.lastOff.Store(-1)
@@ -807,13 +809,20 @@ var (
 // paused handle can lack one at entry. Resolve that case synchronously,
 // never from a worker that may outlive the FUSE request.
 func sessionForRequest(ctx context.Context, path string) *TTFFSession {
-	if d, _ := ctx.Value(deliveryKey{}).(*deliveryRequest); d != nil && d.owner != nil {
-		if d.owner.closed.Load() {
-			return nil
-		}
-		return d.owner
+	d, _ := ctx.Value(deliveryKey{}).(*deliveryRequest)
+	if d == nil {
+		return sessionForRead(path)
 	}
-	return sessionForRead(path)
+	// The foreground request resolves at most once, before dispatch. Pin
+	// even an absent owner across repairs and the terminal timeout.
+	if d.owner == nil && !d.ownerResolved {
+		d.owner = sessionForRead(path)
+		d.ownerResolved = true
+	}
+	if d.owner == nil || d.owner.closed.Load() {
+		return nil
+	}
+	return d.owner
 }
 
 // sessionForRead returns the session a read on path belongs to. A session closes
@@ -841,7 +850,9 @@ func sessionForRead(path string) *TTFFSession {
 		id: sessionSeq.Add(1), resumedFrom: ci.id, afterPlayEnd: ci.playEnded}
 	ns.warmupHeadReady.Store(ci.headReady)
 	ns.warmupTailReady.Store(ci.tailReady)
-	nowN := ttffNow().UnixNano()
+	now := ttffNow()
+	nowN := now.UnixNano()
+	ns.play.timingOrigin = playTimingAt(now)
 	ns.openedAt.Store(nowN)
 	ns.lastReadAt.Store(nowN)
 	ns.lastOff.Store(-1)

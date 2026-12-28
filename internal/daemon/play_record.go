@@ -143,7 +143,10 @@ func confirmPlay(path, hash string, started bool) {
 	if !started || !s.playStopped.Load() {
 		return
 	}
-	s.replay.Store(&playReplay{openedAt: ttffNow().UnixNano()})
+	now := ttffNow()
+	replay := &playReplay{openedAt: now.UnixNano()}
+	replay.play.timingOrigin = playTimingAt(now)
+	s.replay.Store(replay)
 	s.playReported.Store(false)
 	s.playStopped.Store(false)
 }
