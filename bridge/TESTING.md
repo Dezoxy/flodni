@@ -16,6 +16,7 @@ news account or public swarm.
 | [Unit and contract](tests/) | Python handlers, journals, staging and shell importer | Upstream responses and selected failure paths |
 | [Application imports](integration/run.py) | Sonarr, Radarr, Bridge and import script | Indexer results, library metadata, Flodni API and virtual media files |
 | [Mounted reads](e2e/run.py) | Bridge, import script, Flodni, FUSE, local torrent seeder and TLS news protocol | Application requests, grab history and news articles |
+| [Full import chain](integration/README.md#full-import-chain) | One pinned application at a time, Bridge, importer, Core and FUSE | Metadata, indexer, generated video and local news or private torrent source |
 | [Recovery and load](extended/run.py) | Bridge subprocess, HTTP clients, persisted state and process termination | Upstream services and media targets |
 
 The application and mounted-read suites overlap at the client API,
@@ -183,9 +184,11 @@ python3 -B bridge/e2e/run.py --enforce
   ranges. The application requests and grab history are simulated.
   Polling can miss a short hold.
 
-These suites test different parts of the import path. Neither runs the
-real applications and a real Core mount together. A successful header
-sample cannot establish tail availability, eventual playback or import.
+For the real applications and Core mount together, run the separate
+[full import chain](integration/README.md#full-import-chain) locally.
+It verifies the complete imported files before and after restart.
+A successful header sample alone cannot establish tail availability,
+eventual playback or import.
 Core can already have changed a TV stub during filing. Seeing an
 unchanged application link during a hold does not prove that the old
 stub still serves its original content.

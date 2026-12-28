@@ -56,6 +56,47 @@ timing, though the original failure log lacked enough detail to prove
 its cause. Delaying the transfer also covers automatic client refreshes.
 The production helper and history rules are unchanged.
 
+## Full import chain
+
+[IMPLEMENTED] This separate opt-in check runs the pinned Sonarr and Radarr
+versions against Bridge and a real Core FUSE mount. Cache the clients
+above and [build the three local images](../e2e/README.md) first. Use a
+local Linux Docker engine or Docker Desktop with Linux containers,
+`/dev/fuse`, OpenSSL with `req -addext` and FFmpeg with `pcm_s16le`.
+
+```sh
+python3 -B -m unittest bridge.integration.test_mounted
+python3 -B bridge/integration/mounted.py --run
+```
+
+The runner resolves `flodni:ci`, `flodni-bridge:ci`, `flodni-e2e-seeder:ci`
+and both pinned clients to local image IDs. Use `--core`, `--bridge` and
+`--seeder` to select other trusted local builds. Preparation compiles a
+test helper offline in the seeder build stage. The four cases run one at
+a time on fresh internal networks without published ports. To cancel,
+send `SIGTERM` and let the runner check removal of its containers and
+network before exiting with a nonzero status. A forced kill can leave
+fixtures behind.
+
+Each client grabs one generated video by direct NZB and, in a fresh
+stack, one by private torrent. Only the metadata, indexer and media sources
+are synthetic. The sources use TLS news articles or a private tracker
+and seeder. As in the application suite, a wrapper delays torrent
+transfers by one second before running the Bridge image's `cloud-import`.
+
+The runner starts Core's binary and mount helper with their own loader
+inside the disposable client container. Only that container gets the
+FUSE device, `SYS_ADMIN` and relaxed AppArmor. This test arrangement
+avoids submount propagation across Docker Desktop bind mounts. Keep
+these privileges out of deployed clients.
+
+Before and after restarting Core and Bridge, the runner requires a
+healthy FUSE mount, one grab and import, one staged and removed job,
+an empty queue and clean staging. It compares the entire file through
+the same library symlink as the configured client user. No grab is
+replayed. This checks same-build restarts with disposable state.
+It cannot qualify an in-place upgrade or production mount layout.
+
 ## Enforced torrent imports
 
 Run `python3 -B bridge/integration/run.py --enforce` to start a separate

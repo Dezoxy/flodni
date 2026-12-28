@@ -82,7 +82,10 @@ and `extended` suites passed with the repository fixtures. The earlier
 
 The application tests use simulated Flodni responses and generated
 videos. The separate mounted-read suite uses simulated client requests
-and a real Flodni daemon. See the [test matrix](../../bridge/TESTING.md).
+and a real Flodni daemon. To check candidate builds with both real clients
+and Core before an upgrade, use the optional local
+[full import chain](../../bridge/integration/README.md#full-import-chain).
+See the [test matrix](../../bridge/TESTING.md).
 
 ## qBittorrent category limits
 
