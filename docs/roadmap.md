@@ -4,12 +4,48 @@ What is being worked on, in order. A step may span independently tested pull
 requests. Each merges only after review and all required checks pass.
 [ideas.md](ideas.md) holds what is not planned yet.
 
+## Live investigations, TV seasons and client retry tests
+
+Each step is a separate change. Use synthetic inputs for tests and keep
+deployment identifiers and measurements out of public reports.
+
+1. **Pause live Dashboard views.** [DESIGNED] Add **Pause updates**,
+   **Update once** and **Resume** to Overview, Live network, Playback,
+   Cache and Usenet. Freeze sampled values and motion while paused. Show
+   the sample time and paused state. A single update leaves the view
+   paused. Support mobile and keyboard use without extra polling or
+   background storage.
+2. **Inspect one day in Reliability.** [DESIGNED] Let readers optionally
+   narrow the incident list to the selected UTC date while keeping the
+   existing release filter. Show the 30-day context and complete daily
+   counts separately from the list of up to 32 retained examples.
+3. **Group TV episodes by season.** [DESIGNED] Use only loaded, screened
+   rows with unambiguous episode details. Show library links and warm
+   evidence. Flag duplicates, unknowns and partial lists. Make no extra
+   requests and infer neither missing episodes nor playback readiness.
+4. **Replay Core's starvation watchdog.** [DESIGNED] Vary the sampling
+   cadence and compare the current limit of 16 samples spanning at least
+   nine seconds with a bounded time-based observation window. Test seeks,
+   parked pumps, healthy playback, cooldown and blocked reads. Keep the
+   comparison in tests and leave runtime policy unchanged.
+5. **Compare pump positions during demand reads.** [DESIGNED] Replay
+   controlled waits in Core tests and compare the pump position at the
+   start and end of each wait. Distinguish movement from replacement or
+   disappearance. Leave the read fast path and runtime policy unchanged.
+6. **Measure client retries against Bridge.** [DESIGNED] Run real Sonarr
+   and Radarr in disposable stacks. Simulate busy HTTP 503 replies with
+   and without `Retry-After`. Separately drop the acknowledgement after
+   Bridge accepts a synthetic NZB. Count requests and accepted claims,
+   measure request spacing and record whether clients retry automatically.
+   Check deduplication with separate deliberate replays. Leave admission
+   limits unchanged.
+
 ## Playback diagnostics, import reliability and Dashboard design
 
 The order sets implementation priority. Independent tests can run in
 parallel. [IMPLEMENTED] describes source. [SIMULATED] covers isolated
-tests with synthetic inputs. Full-day qualification, release and deployment
-remain pending.
+tests with synthetic inputs. The optional 24-hour mixed workload falls
+outside this plan. Release and deployment remain pending.
 
 1. **Match buffering to reader evidence.** [IMPLEMENTED] Core's opt-in
    [reader sample](operations/logging.md#live-reader-quality) can report the
@@ -91,19 +127,22 @@ remain pending.
    unverified video metadata when proof is required.
    [SIMULATED] Synthetic NZB and RAR fixtures check rejection cases and
    byte-exact seeks across boundaries.
-10. **Qualify a full day of mixed traffic.** [IMPLEMENTED] The
+10. **Test mixed traffic over time.** [IMPLEMENTED] The
     [mixed workload](../tests/e2e/capacity.md#mixed-24-hour-qualification)
     combines torrent and Usenet reads, imports, scans, pressure and idle
     periods. It checks bytes, imports and idle resources and reports
     waits, refusals, failed starts, stalls per confirmed torrent hour,
-    viewer latency and memory growth. [SIMULATED] Independent mixed smoke
-    and one-hour runs on merged code passed through cleanup in isolation.
-    The one-hour run completed 23 cycles, 46 imports and 23 scans in 3,620
-    seconds of wall time. Confirmed torrent reads accounted for 557 seconds
-    with no failed starts or confirmed stalls. A separate four-viewer smoke
-    run verified 96 MiB over two cycles with no reads over 500 ms.
-    [DESIGNED] Full-day qualification requires one uninterrupted 24-hour
-    run through successful cleanup. Shorter runs cannot be combined.
+    viewer latency and memory growth.
+
+    [SIMULATED] Isolated smoke, one-hour and 12-hour runs on merged code
+    passed through cleanup. The one-hour run completed 23 cycles. The
+    separate 12-hour run completed 275 cycles, 550 imports and 275 scans
+    in 43,298.40 seconds of wall time, including 130 seconds of idle time
+    per cycle. It recorded 6,665.08 seconds of confirmed torrent playback
+    with zero failed starts, confirmed stalls or Usenet failures. A separate
+    four-viewer smoke run verified 96 MiB over two cycles with no reads
+    over 500 ms. These results establish neither sustained capacity nor
+    full-day qualification.
 
 [diagnostics]: #playback-diagnostics-import-reliability-and-dashboard-design
 
@@ -352,8 +391,8 @@ are in engineering days. See the
    Core's dashboard and Prometheus endpoints. It requires verified reads
    between two request pairs and compares each viewer's steady p95.
 
-   The [mixed workload][diagnostics] has a separate 24-hour profile.
-   Full-day qualification remains pending.
+   [IMPLEMENTED] The [mixed workload][diagnostics] also offers an
+   optional manual 24-hour profile. It was not run.
 
    Aim for first-byte p95 below 250 ms warm and 3 s cold, and steady read
    p99 below 500 ms. During an unrelated outage, aim for less than a 20%

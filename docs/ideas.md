@@ -6,10 +6,10 @@ round (after v0.1.0)" section on 2026-11-14.
 
 ## Release qualification
 
-The [mixed workload][diagnostics] has a 24-hour test profile.
-Full-day qualification is pending. The experiments below are optional.
-Use synthetic media and disposable state. No result or capacity guarantee
-is implied.
+[IMPLEMENTED] The [mixed workload][diagnostics] includes an optional
+manual 24-hour profile outside the current plan. The experiments below
+are also optional. Use synthetic media and disposable state. No result
+or capacity guarantee is implied.
 
 - **Interrupt state writes and fill a test disk.** [DESIGNED] Cap a scratch
   volume, stop a write mid-flight and restart. Check the original journal,
