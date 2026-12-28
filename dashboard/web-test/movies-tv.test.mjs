@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { view, readLibrary, project, filterItems, pageOf, episodeTag, libraryLayout } from '../web/movies-tv.mjs';
+import { view, readLibrary, project, filterItems, pageOf, episodeTag, libraryLayout, seasonRows } from '../web/movies-tv.mjs';
 
 const movie = { title: 'River’s Edge (2024)', size_bytes: 9876543210, season: 0, episode: 0,
   linked: true, warm_policy: 'normal' };
@@ -26,6 +26,65 @@ test('layout switches change only the display of the current list and start in L
   list.onclick();
   assert.equal(results.className, 'mv-list');
   assert.equal(results.children, page);
+});
+
+test('Seasons uses exact screened labels, numeric order and only supplied episodes', () => {
+  const tv = (show, season, episode) => ({ ...movie, title: show + ' ' + episodeTag({ season, episode }), season, episode });
+  const source = [
+    tv('Été (2024)', 10, 1), tv('Été (2024)', 2, 101), tv('Été (2024)', 2, 2),
+    tv('Ete (2024)', 2, 2), tv('Été (2023)', 2, 2), tv('été (2024)', 2, 2),
+    tv('Été (2024)', 2, 9999),
+  ];
+  const { items } = project({ items: source, truncated: true });
+  const rows = seasonRows(items);
+  assert.deepEqual(rows.map(row => [row.show, row.tag]), [
+    ['Ete (2024)', 'S02E02'], ['Été (2023)', 'S02E02'], ['Été (2024)', 'S02E02'],
+    ['Été (2024)', 'S02E101'], ['Été (2024)', 'S02E9999'], ['Été (2024)', 'S10E01'],
+    ['été (2024)', 'S02E02'],
+  ]);
+  assert.equal(items[0].season, 10, 'List and Grid keep the incoming order');
+  assert.equal(filterItems(rows, 'ete (2024)').length, 6);
+  assert.equal(filterItems(rows, '.*').length, 0);
+});
+
+test('ambiguous and hidden stubs stay separate without guessing from the title', () => {
+  const base = { ...episode, title: 'Winter Atlas S03E05' };
+  const rows = seasonRows(project({ truncated: false, items: [
+    episode, { ...base, title: 'Winter Atlas' }, { ...base, title: 'Winter Atlas S02E05' },
+    { ...base, title: 'Winter Atlas S03E04 S03E05' }, { ...base, title: 'Hidden title S03E05' },
+    { ...base, title: 'Hidden title' }, { ...base, title: 'private/path S03E05' },
+    { ...base, season: 0, title: 'Winter Atlas S00E05' }, { ...base, episode: 0 },
+    { ...base, episode: Number.MAX_SAFE_INTEGER }, { ...base, title: 'S03E05' },
+  ] }).items);
+  assert.equal(rows.length, 11);
+  assert.ok(rows.every(row => !row.show));
+  assert.equal(new Set(rows.map(row => row.ordinal)).size, rows.length);
+  assert.equal(rows[7].tag, 'E05');
+  assert.equal(rows[9].tag, 'S03E9007199254740991');
+  assert.doesNotMatch(JSON.stringify(rows), /private/);
+});
+
+test('Core fallback labels never imply a shared show or duplicate episode', () => {
+  const labels = ['untitled', 'untitled', 'Untitled', 'UNTITLED', 'Untitled Project'];
+  const items = labels.map(label => ({ ...episode, title: label + ' S03E05' }));
+  const rows = seasonRows(project({ items, truncated: false }).items);
+  assert.deepEqual(rows.map(row => row.show), ['Untitled Project', '', '', '', '']);
+  assert.ok(rows.slice(1).every(row => row.copies === undefined));
+  assert.deepEqual(rows.slice(1).map(row => row.ordinal), [2, 3, 4, 5]);
+});
+
+test('duplicate numbers retain independent evidence and snapshot ordinals across filters and pages', () => {
+  const base = { ...episode, title: 'Winter Atlas S03E05', windows: 'partial' };
+  const items = Array(50000).fill(base);
+  items[24] = { ...base, linked: true, windows: 'complete' };
+  const rows = seasonRows(project({ items, truncated: true }).items);
+  assert.equal(pageOf(rows, 1).items.length, 24);
+  assert.equal(pageOf(rows, 2).items[0].ordinal, 25);
+  assert.equal(pageOf(rows, 2084).items.length, 8);
+  assert.deepEqual(filterItems(rows, 's03e05', 'linked', 'cold', 'complete'), [rows[24]]);
+  assert.equal(rows[0].windows, 'partial');
+  assert.equal(rows.at(-1).ordinal, 50000);
+  assert.equal(rows[0].copies, 50000);
 });
 
 test('only the selected local endpoint is read, and only on demand', async () => {

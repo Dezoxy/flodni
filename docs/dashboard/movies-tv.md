@@ -23,6 +23,26 @@ use the loaded snapshot. **Partial list** means the server omitted entries,
 so a missing match may still exist in Core. The view accepts up to 50,000
 entries.
 
+## Browsing by season
+
+Select **TV** and then **Seasons**. The layout groups exact display labels,
+including any year, then sorts seasons and episodes numerically. A final
+code such as `S02E03` must agree with the two positive numbers in the
+snapshot. **Ungrouped entries** keeps hidden or ambiguous labels, season
+zero and incomplete numbers individually accessible. Core uses `untitled`
+when no show name survives screening. That label stays ungrouped in any
+letter case.
+
+Select an episode number or an ungrouped entry for its file details. Each
+button shows link state and indexed warm windows for that stub. **Stub 1
+of 2** means two loaded stubs share the label and number. Each keeps its
+own evidence and position even if a filter hides the other. Different
+shows can share a screened label.
+
+Changing layouts keeps the page number, but sorting can move entries
+between pages. A season can span pages. Only loaded, matching entries
+appear. A gap does not establish that an episode is missing.
+
 ## Reading a card
 
 Each entry represents one library stub. Multiple entries can share a
@@ -41,8 +61,9 @@ does not fetch artwork, look up metadata or open media.
 
 ## Checking one file
 
-Open **Details** from either layout. Press Enter on the button to open the
-dialog and Escape to return to the same entry. This uses the loaded list.
+Open **Details** from List or Grid, or select a button in Seasons. Press
+Enter to open the dialog and Escape to return to the same entry. This uses
+the loaded list.
 **Refresh view** requests a new snapshot.
 
 - **Both windows indexed** means Core counted the configured start and end

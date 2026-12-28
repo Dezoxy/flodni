@@ -207,7 +207,7 @@
   .mv-head > span { font-size: .82rem; }
   .mv-head .mv-types { width: 100%; }
   .mv-types button { flex: 1; }
-  .mv-layouts button { min-width: 48px; padding-inline: 9px; }
+  .mv-layouts button { flex-basis: auto; min-width: 48px; padding-inline: 9px; }
   .mv-paging { order: 1; width: 100%; justify-content: center; }
   .mv-results { gap: 12px; }
   .mv-summary { gap: 9px; font-size: .87rem; scroll-margin-top: 120px; }
@@ -225,4 +225,71 @@
   .mv-grid { grid-template-columns: repeat(auto-fill, minmax(154px, 1fr)); }
   .mv-caption { padding: 9px; gap: 3px; }
   .mv-meta span:last-child { font-size: .86rem; }
+}
+
+.mv-season-note { font-size: .9rem; max-width: 90ch; }
+.mv-seasons {
+  display: grid;
+  gap: var(--gap);
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.mv-show {
+  min-width: 0;
+  padding: var(--gutter);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.mv-show h3 {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin: 0;
+  font-size: 1.24rem;
+  line-height: 1.3;
+  letter-spacing: -.02em;
+}
+.mv-show .mv-art { width: 42px; border-radius: 6px; }
+.mv-show h4 {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 16px 0 0;
+  font-size: .95rem;
+  font-weight: 650;
+}
+.mv-show h4::after { content: ''; flex: 1; border-top: 1px solid var(--line); }
+.mv-show p { font-size: .9rem; margin-top: 5px; }
+.mv-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 10rem), 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.mv-ungrouped { grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); }
+.mv-results .mv-strip .mv-episode {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  height: auto;
+  width: 100%;
+  padding: 12px;
+  text-align: left;
+  font-size: .85rem;
+  line-height: 1.35;
+  scroll-margin-block: 94px;
+}
+.mv-results .mv-strip .mv-episode:hover { border-color: var(--accent); }
+.mv-episode strong { font: 650 1.14rem/1.3 var(--mono); letter-spacing: -.02em; }
+.mv-ungrouped strong { font: 650 1rem/1.3 var(--display); }
+.mv-ordinal { color: var(--accent); font-weight: 600; }
+.mv-link { margin-top: auto; padding-top: 6px; }
+@container (max-width: 415px) {
+  .mv-show { padding: 12px; }
+  .mv-strip:not(.mv-ungrouped) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mv-results .mv-strip .mv-episode { padding: 10px; }
 }

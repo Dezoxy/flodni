@@ -44,7 +44,7 @@ export function project(data) {
     const coverage = row.size_bytes ? known(windows, row.windows) : 'unknown';
     const readability = row.size_bytes && coverage !== 'size_mismatch' ? known(readings, row.readability) : 'unknown';
     const age = ['warmed', 'failed'].includes(readability) ? known(ages, row.read_age) : 'unknown';
-    items.push({ title, tag, windows: coverage, readability, age, size: row.size_bytes, linked: row.linked, policy: row.warm_policy,
+    items.push({ title, tag, season: row.season, episode: row.episode, windows: coverage, readability, age, size: row.size_bytes, linked: row.linked, policy: row.warm_policy,
       search: fold(title + ' ' + tag) });
   }
   return { items, truncated: data.truncated };
@@ -90,6 +90,45 @@ export function filterItems(items, text, link = '', policy = '', evidence = '') 
   if (!query && !link && !policy && !evidence) return items;
   return items.filter(item => (!link || linkState(item) === link) && (!policy || item.policy === policy) &&
     item.search.includes(query) && matchesEvidence(item, evidence));
+}
+
+// The screened suffix and the supplied numbers must agree. Group by the
+// exact display label only. Search folding would merge distinct labels.
+function showLabel({ title, season, episode }) {
+  if (!season || !episode) return '';
+  const match = /^(.+) S([0-9]{2,4})E([0-9]{2,4})$/.exec(title);
+  if (!match || Number(match[2]) !== season || Number(match[3]) !== episode) return '';
+  const label = match[1];
+  if (label !== label.trim() || /^(?:hidden title|untitled)$/i.test(label) || /s\d+e\d+/i.test(label)) return '';
+  return label;
+}
+
+// Build once per TV snapshot. Assign duplicate ordinals before filtering
+// and paging, without allocating anything for unobserved episode numbers.
+export function seasonRows(items) {
+  const rows = items.map(item => ({ ...item, show: showLabel(item) }));
+  rows.sort((a, b) => {
+    if (!a.show || !b.show) return Boolean(b.show) - Boolean(a.show);
+    if (a.show !== b.show) return a.show < b.show ? -1 : 1;
+    return a.season - b.season || a.episode - b.episode;
+  });
+  for (let first = 0; first < rows.length;) {
+    const { show, season, episode } = rows[first];
+    if (!show) {
+      rows[first].ordinal = first + 1;
+      first++;
+      continue;
+    }
+    let end = first + 1;
+    while (end < rows.length && rows[end].show === show &&
+        rows[end].season === season && rows[end].episode === episode) end++;
+    for (let i = first; i < end; i++) {
+      rows[i].ordinal = i - first + 1;
+      rows[i].copies = end - first;
+    }
+    first = end;
+  }
+  return rows;
 }
 
 export function pageOf(items, requested) {
@@ -169,7 +208,7 @@ function cover(item) {
   return image;
 }
 
-function fileDetails(item, trigger) {
+function fileDetails(item, trigger, entry = '') {
   const dialog = el('dialog', 'mv-details');
   dialog.setAttribute('aria-labelledby', 'mv-detail-title');
   const top = el('div', 'mv-detail-bar');
@@ -179,7 +218,7 @@ function fileDetails(item, trigger) {
   const info = el('div');
   const heading = el('h3', '', item.title);
   heading.id = 'mv-detail-title';
-  const tags = [item.tag, size(item.size), links[linkState(item)]].filter(Boolean);
+  const tags = [item.tag, entry, size(item.size), links[linkState(item)]].filter(Boolean);
   info.append(heading, el('p', 'muted', tags.join(' · ')));
   hero.append(cover(item), info);
   const facts = el('dl', 'mv-detail-facts');
@@ -236,6 +275,49 @@ function card(item) {
   return node;
 }
 
+function episodeButton(item) {
+  const entry = !item.show ? 'Entry ' + item.ordinal.toLocaleString() : item.copies > 1 ?
+    'Stub ' + item.ordinal.toLocaleString() + ' of ' + item.copies.toLocaleString() : '';
+  const open = button('', () => fileDetails(item, open, entry));
+  open.className = 'mv-episode';
+  open.setAttribute('aria-haspopup', 'dialog');
+  const label = item.show ? episodeTag({ episode: item.episode }) : item.title;
+  open.append(el('strong', '', label));
+  if (!item.show && item.tag) open.append(el('span', 'mv-tag', item.tag));
+  if (entry) open.append(el('span', 'mv-ordinal', entry));
+  const state = linkState(item);
+  open.append(el('span', 'mv-link mv-' + state, links[state]),
+    el('span', 'mv-coverage mv-' + item.windows, windows[item.windows]));
+  open.setAttribute('aria-label', ['File details for ' + item.title, !item.show && item.tag,
+    entry, links[state], windows[item.windows]].filter(Boolean).join(' · '));
+  return open;
+}
+
+function seasonGroups(items) {
+  const groups = [];
+  let group, strip, previous;
+  for (const item of items) {
+    if (item.show !== previous?.show) {
+      group = el('li', 'mv-show');
+      const heading = el('h3');
+      if (item.show) heading.append(cover({ title: item.show, tag: '' }));
+      heading.append(el('span', '', item.show || 'Ungrouped entries'));
+      group.append(heading);
+      if (!item.show) group.append(el('p', 'muted',
+        'The title or episode numbers are hidden, incomplete or ambiguous.'));
+      groups.push(group);
+    }
+    if (item.show !== previous?.show || (item.show && item.season !== previous.season)) {
+      if (item.show) group.append(el('h4', '', 'Season ' + item.season));
+      strip = el('div', item.show ? 'mv-strip' : 'mv-strip mv-ungrouped');
+      group.append(strip);
+    }
+    strip.append(episodeButton(item));
+    previous = item;
+  }
+  return groups;
+}
+
 function select(label, empty, values) {
   const node = el('select');
   node.setAttribute('aria-label', label);
@@ -251,14 +333,18 @@ function button(name, action) {
   return node;
 }
 
-export function libraryLayout(results, list, grid) {
+export function libraryLayout(results, list, grid, seasons, onChange) {
   function choose(mode) {
+    const wasGrouped = results.className === 'mv-seasons';
     results.className = 'mv-' + mode;
     list.setAttribute('aria-pressed', mode === 'list');
     grid.setAttribute('aria-pressed', mode === 'grid');
+    seasons?.setAttribute('aria-pressed', mode === 'seasons');
+    if (wasGrouped !== (mode === 'seasons')) onChange(mode === 'seasons');
   }
   list.onclick = () => choose('list');
   grid.onclick = () => choose('grid');
+  if (seasons) seasons.onclick = () => choose('seasons');
   choose('list');
 }
 
@@ -287,7 +373,12 @@ function browserPanel(result, type) {
   const rows = button('List');
   const grid = button('Grid');
   layouts.append(rows, grid);
-  libraryLayout(list, rows, grid);
+  const seasons = type === 'tv' ? button('Seasons') : null;
+  if (seasons) layouts.append(seasons);
+  const note = el('p', 'muted mv-season-note',
+    'Shows can share a label. Repeated numbers mark separate stubs in the loaded list. ' +
+    'Gaps do not mean missing episodes. Indexed windows cannot guarantee playback.');
+  note.hidden = true;
   const status = el('div', 'mv-summary');
   const count = el('span', 'muted');
   count.setAttribute('role', 'status');
@@ -314,9 +405,14 @@ function browserPanel(result, type) {
   back.setAttribute('aria-label', 'Previous page of titles');
   forward.setAttribute('aria-label', 'Next page of titles');
   footer.append(back, forward);
-  panel.append(tools, status, list, empty, footer);
+  panel.append(tools, status, note, list, empty, footer);
 
-  let matches, page;
+  let matches, page, grouped = false, indexed;
+  libraryLayout(list, rows, grid, seasons, active => {
+    grouped = active;
+    if (grouped) indexed ??= seasonRows(result.items);
+    update(page);
+  });
   function advance(delta) {
     show(page + delta);
     field.focus({ preventScroll: true });
@@ -328,7 +424,7 @@ function browserPanel(result, type) {
     const { items, pages, start } = resultPage;
     const range = items.length ? (start + 1).toLocaleString() + '–' + (start + items.length).toLocaleString() + ' of ' : '';
     const loaded = result.items.length.toLocaleString();
-    const unit = type === 'movies' ? 'movie' : 'episode';
+    const unit = grouped ? 'stub' : type === 'movies' ? 'movie' : 'episode';
     const summary = range + matches.length.toLocaleString() + ' ' + unit + (matches.length === 1 ? '' : 's');
     const partial = matches.length === result.items.length ? ' · Partial list' : ' · Partial list (' + loaded + ' loaded)';
     count.textContent = summary + (result.truncated ? partial : '');
@@ -338,15 +434,17 @@ function browserPanel(result, type) {
     field.max = pages;
     field.value = page;
     max.textContent = 'of ' + pages.toLocaleString();
-    list.replaceChildren(...items.map(card));
+    note.hidden = !grouped || !items.length;
+    list.replaceChildren(...(grouped ? seasonGroups(items) : items.map(card)));
     list.hidden = !items.length;
     empty.hidden = Boolean(items.length);
   }
-  function filter() {
-    matches = filterItems(result.items, search.value, link.value, policy.value, evidence.value);
+  function update(requested) {
+    matches = filterItems(grouped ? indexed : result.items, search.value, link.value, policy.value, evidence.value);
     reset.disabled = !search.value && !link.value && !policy.value && !evidence.value;
-    show(1);
+    show(requested);
   }
+  function filter() { update(1); }
   search.oninput = link.onchange = policy.onchange = evidence.onchange = filter;
   filter();
   return panel;
