@@ -116,8 +116,8 @@ and Radarr history. Configure the corresponding
 [application URLs](configuration.md#environment) and API
 [key files](configuration.md#secret-files). Each request sends a download ID
 only to the client mapped to that job's category. The worker reads one page
-of at most 250 history rows and 1 MiB per check. It follows no redirects and
-never saves history responses. A five-second socket timeout and a five-second
+of at most 250 history rows and 1 MiB per request. It follows no redirects
+and never saves history responses. A five-second socket timeout and a
 deadline checked between body reads limit slow responses. A stalled header
 or a read already in progress can delay the worker past the deadline.
 
@@ -128,6 +128,13 @@ a removal, it queues a final check for that staged, failed or held job.
 Removal never waits for the client. A restart can lose pending final
 checks and counts between the journal and statistics writes. Bridge
 does not reconstruct removed jobs or retry a failed statistics write.
+
+If a final history request times out, the worker can repeat that GET
+once after 100 ms. Both requests and the delay share a seven-second
+budget starting with the first request. The retry gets at most two
+seconds. Shutdown cancels the delay. Both attempts use the original
+removal cutoff and contribute a single final outcome. Live polls, denied
+requests, invalid responses and unknown outcomes get no retry.
 
 For a current staged job, the same lookup can supply
 [Imports](../dashboard/imports.md#reading-the-snapshot) with the number

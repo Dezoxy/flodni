@@ -284,7 +284,7 @@ class HistoryWiringChecks(LocalBridgeTest):
             row(1, GRAB), row(2, GRAB, 2), row(3, IMPORT), row(4, IMPORT, 2)
         )
 
-        def lookup(category, identifier, **kwargs):
+        def lookup(category, identifier, *, retry_wait, **kwargs):
             return b.classify_client_history(category, identifier, evidence, **kwargs)
 
         def poll():

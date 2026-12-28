@@ -6,6 +6,7 @@ import json
 import queue
 import threading
 import time
+import urllib.error
 import urllib.parse
 import weakref
 from http.server import BaseHTTPRequestHandler
@@ -739,6 +740,168 @@ class ClientHistoryObserverChecks(LocalBridgeTest):
             self.assertEqual(self.finals.get(timeout=3)[1], outcome("unknown", 1))
             clock.sleep.assert_called_once_with(0.75)
 
+    def history_request(self, app="sonarr"):
+        (self.root / f"{app}-key").write_text("synthetic")
+        self.lookup.side_effect = self.real_lookup
+        send = self.enterContext(patch.object(self.bridge.HTTP, "open"))
+        response = send.return_value.__enter__.return_value
+        response.status = 200
+        response.headers = {}
+        return send, response
+
+    def test_final_timeout_retries_same_get_and_counts_once_without_reusing_hash(self):
+        send, response = self.history_request("radarr")
+        entered, release = threading.Event(), threading.Event()
+
+        def read(size):
+            if not entered.is_set():
+                entered.set()
+                release.wait(3)
+                raise TimeoutError
+            return stream.read1(size)
+
+        data = page(
+            row(1, GRAB, downloadId=TORRENT, movieId=4),
+            row(2, IMPORT, second=10, downloadId=TORRENT, movieId=4),
+        )
+        stream = io.BytesIO(json.dumps(data).encode())
+        response.read1.side_effect = read
+        old = dict(staged_torrent(), completion_on=START + 2)
+        observer = self.observer()
+        self.addCleanup(release.set)
+        observer.start()
+        self.assertTrue(observer.removed(old, observed_at=OBSERVED + 0.25))
+        self.assertTrue(entered.wait(2))
+        self.assertFalse(observer.removed(old))
+        release.set()
+        self.assertEqual(
+            self.finals.get(timeout=3),
+            ("radarr-cloud", outcome("imported", 1, 1), 1, False),
+        )
+        self.assertEqual(observer.outcome(old), "unknown")
+        self.assertTrue(observer.close())
+        self.assertTrue(self.finals.empty())
+        self.assertEqual(send.call_count, 2)
+        first, retry = send.call_args_list
+        self.assertEqual(first.args[0].get_method(), "GET")
+        self.assertEqual(first.args[0].full_url, retry.args[0].full_url)
+        self.assertEqual(first.kwargs["timeout"], 5)
+        self.assertEqual(retry.kwargs["timeout"], 2)
+
+    def test_wrapped_timeout_cannot_credit_a_later_grab_on_the_same_hash(self):
+        send, response = self.history_request("radarr")
+        send.side_effect = [urllib.error.URLError(TimeoutError()), send.return_value]
+        data = page(
+            row(1, GRAB, second=11, downloadId=TORRENT, movieId=4),
+            row(2, IMPORT, second=12, downloadId=TORRENT, movieId=4),
+        )
+        response.read1.side_effect = io.BytesIO(json.dumps(data).encode()).read1
+        self.clock.time.return_value = OBSERVED + 30
+        observer = self.observer()
+        observer._finish(dict(staged_torrent(), completion_on=START + 2), OBSERVED)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(self.finals.get_nowait()[1], outcome("unknown"))
+        self.assertTrue(self.finals.empty())
+
+        send.side_effect = None
+        response.read1.side_effect = io.BytesIO(json.dumps(data).encode()).read1
+        replacement = dict(
+            staged_torrent(), added_on=OBSERVED, completion_on=OBSERVED + 2
+        )
+        observer._finish(replacement, OBSERVED + 3)
+        self.assertEqual(self.finals.get_nowait()[1], outcome("imported", 1, 1))
+        self.assertEqual(send.call_count, 3)
+
+    def test_live_timeout_and_expired_final_backoff_do_not_send_a_second_get(self):
+        send, _ = self.history_request()
+        send.side_effect = TimeoutError
+        observer = self.observer()
+        job = staged_nzb()
+        self.rows = [job]
+        self.assertTrue(observer._batch())
+        observer._poll()
+        self.assertEqual(observer.outcome(job), "unavailable")
+        send.assert_called_once()
+        self.assertTrue(self.finals.empty())
+
+        self.clock.monotonic.return_value = 0
+
+        def delayed(*args):
+            self.clock.monotonic.return_value = 7
+            return False
+
+        with patch.object(observer._condition, "wait_for", side_effect=delayed) as stop:
+            observer._finish(job, OBSERVED)
+            stop.assert_called_once()
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(self.finals.get_nowait()[1], outcome("unavailable"))
+
+    def test_slow_final_body_shares_deadline_and_second_timeout_is_terminal(self):
+        send, response = self.history_request()
+        clock = self.clock.monotonic
+        job = dict(staged_nzb(), nzo_id=NZB)
+        for elapsed, attempts in ((5.5, 2), (6.95, 1), (8, 1)):
+            with self.subTest(elapsed=elapsed):
+                clock.return_value = 0
+                send.reset_mock()
+
+                def trickle(size, elapsed=elapsed):
+                    clock.return_value += elapsed
+                    return b" "
+
+                response.read1.side_effect = trickle
+                self.observer()._finish(job, OBSERVED)
+                self.assertEqual(self.finals.get_nowait()[1], outcome("unavailable"))
+                self.assertTrue(self.finals.empty())
+                self.assertEqual(send.call_count, attempts)
+                if attempts == 2:
+                    self.assertEqual(send.call_args.kwargs["timeout"], 1.5)
+        self.bridge.log.assert_not_called()
+
+    def test_final_denied_malformed_unknown_and_other_failures_never_retry(self):
+        send, response = self.history_request()
+        job = dict(staged_nzb(), nzo_id=NZB)
+        for error, raw, expected in (
+            (
+                urllib.error.HTTPError("url", 403, "denied", {}, None),
+                b"",
+                "unavailable",
+            ),
+            (urllib.error.URLError(OSError()), b"", "unavailable"),
+            (http.client.IncompleteRead(b""), b"", "unavailable"),
+            (None, b"{", "unavailable"),
+            (None, json.dumps(page()).encode(), "unknown"),
+        ):
+            with self.subTest(expected=expected):
+                send.reset_mock()
+                send.side_effect = error
+                response.read1.side_effect = io.BytesIO(raw).read1
+                self.observer()._finish(job, OBSERVED)
+                send.assert_called_once()
+                self.assertEqual(self.finals.get_nowait()[1], outcome(expected))
+        self.bridge.log.assert_not_called()
+
+    def test_close_cancels_final_backoff_without_another_request(self):
+        send, _ = self.history_request()
+        send.side_effect = TimeoutError
+        observer = self.observer()
+        waiting = threading.Event()
+        wait = observer._condition.wait_for
+
+        def backoff(predicate, timeout):
+            waiting.set()
+            return wait(predicate, 3)
+
+        with patch.object(observer._condition, "wait_for", side_effect=backoff) as stop:
+            self.assertTrue(observer.removed(staged_nzb(), observed_at=OBSERVED))
+            observer.start()
+            self.assertTrue(waiting.wait(1))
+            self.assertTrue(observer.close())
+            self.assertEqual(stop.call_args.args[1], 0.1)
+        send.assert_called_once()
+        self.assertEqual(self.finals.get_nowait()[1], outcome("unavailable"))
+        self.assertTrue(self.finals.empty())
+
     def test_final_wait_is_capped_even_if_the_wall_clock_moves_back(self):
         self.clock.time.return_value = OBSERVED - 2
         observer = self.observer()
@@ -761,9 +924,7 @@ class ClientHistoryObserverChecks(LocalBridgeTest):
         ]
         calls = queue.Queue()
 
-        def lookup(
-            category, identifier, *, added_on, completion_on, observed_at, final, staged
-        ):
+        def lookup(category, identifier, *, added_on, **kwargs):
             calls.put((identifier, added_on))
             return outcome("unavailable")
 
@@ -789,22 +950,13 @@ class ClientHistoryObserverChecks(LocalBridgeTest):
         pages = iter([page(), page(*grabs), page(*grabs, row(3, IMPORT)), complete])
         repeated = threading.Event()
 
-        def lookup(
-            category, identifier, *, added_on, completion_on, observed_at, final, staged
-        ):
+        def lookup(category, identifier, *, retry_wait, **kwargs):
             records = next(pages, None)
             if records is None:
                 repeated.set()
                 records = complete
             return self.bridge.classify_client_history(
-                category,
-                identifier,
-                records,
-                added_on=added_on,
-                completion_on=completion_on,
-                observed_at=observed_at,
-                final=final,
-                staged=staged,
+                category, identifier, records, **kwargs
             )
 
         self.lookup.side_effect = lookup
@@ -839,6 +991,7 @@ class ClientHistoryObserverChecks(LocalBridgeTest):
             observed_at=OBSERVED,
             final=True,
             staged=True,
+            retry_wait=second._retry_wait,
         )
 
     def test_failed_or_held_removals_only_use_asynchronous_finals(self):
@@ -937,9 +1090,7 @@ class ClientHistoryObserverChecks(LocalBridgeTest):
             threading.Event(),
         )
 
-        def lookup(
-            category, identifier, *, added_on, completion_on, observed_at, final, staged
-        ):
+        def lookup(*args, **kwargs):
             if not started.is_set():
                 started.set()
                 release.wait(5)
@@ -976,6 +1127,7 @@ class ClientHistoryObserverChecks(LocalBridgeTest):
             observed_at=OBSERVED,
             final=True,
             staged=True,
+            retry_wait=observer._retry_wait,
         )
 
     def test_final_priority_does_not_starve_pending_live_reads(self):
