@@ -4191,7 +4191,6 @@ def read_manifests(directory, jobs):
             or not 1 <= len(record["files"]) <= 64
         ):
             raise ValueError
-        check_unambiguous(record["files"])
         release = record["id"]
         _, size, selection = manifest_selection(
             {
@@ -4202,6 +4201,8 @@ def read_manifests(directory, jobs):
                 ],
             }
         )
+        # Bound each basename before Unicode normalization.
+        check_unambiguous(record["files"])
         job = jobs.get(uid)
         if job is None:  # Removal committed before its companion cleanup.
             continue
@@ -5920,6 +5921,96 @@ def audit_journal_binding(state, name):
             raise AuditInputChanged from exc
 
 
+def nzb_repeat_counts(jobs, records):
+    # One immutable Core release must agree on every filename and size,
+    # regardless of response order or the application that submitted it.
+    selections = {}
+    for record in records.values():
+        release, files = record["id"], record["files"]
+        if selections.setdefault(release, files) != files:
+            selections[release] = None
+
+    reasons = {
+        "Completed": ("",),
+        "Queued": ("",),
+        "Paused": (USENET_TEMPORARY, USENET_INTERRUPTED),
+    }
+    groups = {category: {} for category in USENET_CATEGORIES}
+    categories = {}
+    for category, manifests in groups.items():
+        digests = set()
+        total = verified = 0
+        for uid, job in jobs.items():
+            if job["category"] != category:
+                continue
+            total += 1
+            digests.add(job["digest"])
+            record = records.get(uid)
+            if (
+                not record
+                or selections[record["id"]] is None
+                or job["fail_message"] not in reasons.get(job["status"], ())
+                or (job["status"] != "Completed" and job["bytes"])
+            ):
+                continue
+            verified += 1
+            manifests.setdefault(record["id"], set()).add(job["digest"])
+        categories[category] = {
+            "jobs": total,
+            "verified_jobs": verified,
+            "unknown_jobs": total - verified,
+            "same_digest_jobs": total - len(digests),
+            "manifest_groups": len(manifests),
+            "repeated_groups": sum(len(values) > 1 for values in manifests.values()),
+            "extra_distinct_uploads": sum(
+                len(values) - 1 for values in manifests.values()
+            ),
+        }
+    owners = Counter(release for manifests in groups.values() for release in manifests)
+    for category, manifests in groups.items():
+        categories[category]["shared_groups"] = sum(
+            owners[key] > 1 for key in manifests
+        )
+    return categories
+
+
+def show_nzb_repeats():
+    """Only the current Usenet journal and its optional, bound evidence."""
+    try:
+        if (
+            STATE_DIR.anchor != "/"
+            or len(STATE_DIR.parts) < 2
+            or STATE_DIR.parts[1] in ("dev", "proc", "sys")
+        ):
+            raise ValueError
+        with (
+            audit_root(STATE_DIR, verify=True) as state,
+            audit_journal_binding(state, "usenet.json"),
+            audit_journal_binding(state, MANIFEST_FILE),
+        ):
+            jobs = Usenet.parse_jobs(
+                read_journal("usenet.json", directory=state, single_link=True)
+            )
+            try:
+                records, _ = read_manifests(state, jobs)
+            except MANIFEST_ERRORS:
+                records = {}
+            categories = nzb_repeat_counts(jobs, records)
+        status = (
+            "partial"
+            if any(row["unknown_jobs"] for row in categories.values())
+            else "ok"
+        )
+    except (*MANIFEST_ERRORS, OverflowError, AuditInputChanged):
+        status, categories = "incomplete", {}
+    print(
+        json.dumps(
+            {"version": 1, "status": status, "categories": categories}, sort_keys=True
+        )
+    )
+    return 0 if status == "ok" else 2
+
+
 def audit_references(state, journal, categories, *, strict=False):
     data = read_journal(journal, directory=state, single_link=strict)
     if strict:
@@ -6655,9 +6746,12 @@ def main(args):
         except OSError:
             sys.exit("Bridge VERSION unavailable")
         return
+    if args == ["--nzb-repeats"]:
+        sys.exit(show_nzb_repeats())
     if args == ["--stats"]:
         return show_counts()
     usage = (
+        "flodni-bridge --nzb-repeats\n"
         "flodni-bridge [--version | --stats | --interrupted-report [--job-stdin] | --check-staging | "
         "--staging-report [--library-root PATH] | --check-usenet [--require-archive-key]]"
     )

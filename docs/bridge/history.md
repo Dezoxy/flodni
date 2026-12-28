@@ -48,6 +48,65 @@ Exit `0` and `status=ok` describe a readable snapshot. It can be stale
 after a writer failure. A missing, unsafe or invalid snapshot produces
 `status=degraded` and exit `2`.
 
+## Repeated NZB work
+
+**Implemented in Bridge.** To see how often different NZB uploads led
+to the same Core manifest, run the offline report as the Bridge user
+against a stable, private copy of `STATE_DIR`.
+
+```sh
+python3 -B /app/flodni_bridge.py --nzb-repeats
+```
+
+The version 1 JSON report contains a `status` and aggregate `categories`
+for `radarr-usenet` and `sonarr-usenet`. No names, identifiers, digests
+or individual job details appear. It reads only `usenet.json` and the
+[private companion](operations.md#interrupted-submissions). It needs no
+credentials, staging tree or network. It saves nothing, starts no recovery
+and leaves admission, duplicate handling and interrupted holds unchanged.
+
+- `jobs` counts all retained job rows in the category. `verified_jobs`
+  counts rows with consistent evidence bound to that attempt. These can
+  include queued or paused jobs because Bridge can save the selection
+  before staging. `unknown_jobs` counts the rest, including failed jobs
+  and older jobs without saved evidence.
+- `manifest_groups` counts distinct verified Core release IDs. All bound
+  records for an ID must agree on every basename and size, in any order.
+  A conflict makes that ID unknown in both categories. Different IDs
+  remain separate even when every filename and size matches.
+- `repeated_groups` counts groups with more than one distinct raw upload
+  digest in this category. `extra_distinct_uploads` sums each group's
+  distinct digest count minus one. For example, four verified jobs with
+  three distinct digests for one manifest give one repeated group and
+  two extra distinct uploads.
+- `shared_groups` counts verified manifests also seen in the other
+  category. A single upload in each category for the same manifest gives
+  one shared group per category and zero extra uploads.
+- `same_digest_jobs` compares all retained rows in the category, including
+  unknown jobs. It counts rows beyond the first per raw upload digest.
+  A retry after a failed job can add a row with the same digest. A replay
+  returning an existing job adds no row. See
+  [daily counts](#daily-bridge-counts) for recorded `retries` and
+  `deduplicated_posts` events.
+
+Exit `0` with `ok` means every retained job has verified evidence, including
+the empty journal case. Exit `2` with `partial` means some jobs are unknown.
+A missing or invalid companion leaves all jobs unverified. A valid companion
+can cover only some jobs. Exit `2` with `incomplete` and empty `categories`
+means the journal was unavailable or invalid, the state path was unsafe or
+a change was detected while reading. Repeat with stable copies.
+
+Use a separate absolute state directory without symlink components.
+Keep both files single-link regular files, each at most 16 MiB. Preserve
+the companion's owner and mode `0600`. It holds at most 8,192 records
+with at most 64 files each. Removing a job removes it from the next
+report even if companion cleanup was interrupted. These snapshot counts
+cannot measure lifetime retries, provider requests, successful imports
+or possible savings.
+
+[Synthetic checks](../../bridge/tests/test_nzb_repeats.py) cover replay,
+restart, removal, partial evidence and changes during the scan.
+
 ## Usenet admission counts
 
 When Usenet is available, Bridge keeps a separate version 1
