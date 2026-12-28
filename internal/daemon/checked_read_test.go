@@ -517,7 +517,10 @@ func TestCheckedReadRecoveryBeforeTimeoutEvidence(t *testing.T) {
 		ttffRegister(h.path, h.size, h.hash, h.fileID, false, false)
 		s := mustSession(t, h.path)
 		s.confirmed.Store(true)
+		var terminalMS int64
 		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			s.openedAt.Store(start.UnixNano()) // use the same synthetic clock as the FUSE reply
 			release := make(chan struct{})
 			defer close(release)
 			engine.blockFn = func(_ int, _ int64, _ []byte) (int, error) {
@@ -534,12 +537,19 @@ func TestCheckedReadRecoveryBeforeTimeoutEvidence(t *testing.T) {
 			if res, errno := h.Read(t.Context(), make([]byte, 4096), 0); res != nil || errno != syscall.ETIMEDOUT {
 				t.Fatalf("checked read returned %v, %v", res, errno)
 			}
+			terminalMS = time.Since(start).Milliseconds()
+			time.Sleep(2 * time.Second)
 			if recovered {
 				serve() // the worker still has not returned the timeout evidence
 			}
 		})
 		var summary playSummary
 		summary.merge(s)
+		timing := summary.failureTiming()
+		if timing == nil || timing.FirstMS != terminalMS || timing.LastMS != terminalMS ||
+			recovered != (timing.RecoveryMS != nil) || recovered && *timing.RecoveryMS != 2000 {
+			t.Errorf("recovered=%t: terminal=%d ms, timing=%+v", recovered, terminalMS, timing)
+		}
 		want := playInterrupted
 		if recovered {
 			want = playServed

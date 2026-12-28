@@ -1348,3 +1348,110 @@ func TestPlayRemovalWhileFirstOpenPublishes(t *testing.T) {
 		t.Error("removed first open left an active session")
 	}
 }
+
+func TestPlayTimingFailedRefill(t *testing.T) {
+	_, advance := playEnv(t, true)
+	s := playStarted(t)
+	s.confirmed.Store(true)
+	advance(2 * time.Second)
+	playRead(t, srcFetchBlock, 80<<20, 1<<20, true, nil)
+	advance(time.Second)
+	playRead(t, srcWarmupHead, 0, 1<<20, false, nil)
+	playRead(t, srcRACacheHit, s.size-1<<20, 1<<20, false, nil)
+	advance(time.Second)
+	playRead(t, srcRACacheHit, 80<<20, 1<<20, false, nil)
+	var a playSummary
+	a.merge(s)
+	got := a.failureTiming()
+	if a.failures != 1 || got == nil || got.FirstMS != 2000 || got.LastMS != 2000 || got.Phase != "early" ||
+		got.RecoveryMS == nil || *got.RecoveryMS != 2000 {
+		t.Fatalf("bad failure attribution, failures=%d timing=%+v", a.failures, got)
+	}
+}
+
+func TestPlayTimingLateEvidence(t *testing.T) {
+	_, advance := playEnv(t, true)
+	s := playStarted(t)
+	s.confirmed.Store(true)
+	d := &deliveryRequest{owner: s, startedAt: ttffNow().UnixNano()}
+	ctx := context.WithValue(t.Context(), deliveryKey{}, d)
+	advance(time.Second)
+	d.playResultOrder()
+	d.finishFailure(true)
+	advance(2 * time.Second)
+	playRead(t, srcFetchBlock, 80<<20, 1<<20, false, nil)
+	advance(time.Second)
+	s.notePlayFailure(ctx)
+	var a playSummary
+	a.merge(s)
+	got := a.failureTiming()
+	if a.outcome() != playServed || got == nil || got.FirstMS != 1000 || got.LastMS != 1000 || got.RecoveryMS == nil || *got.RecoveryMS != 2000 {
+		t.Fatalf("late report changed terminal time: %+v", got)
+	}
+	// A second setup timeout with no corresponding failure is not evidence.
+	other := &deliveryRequest{owner: s, startedAt: ttffNow().UnixNano()}
+	other.finishFailure(true)
+	var ambiguous playSummary
+	ambiguous.merge(s)
+	if ambiguous.failures != 1 || ambiguous.failureTiming() != nil {
+		t.Fatal("unmatched timeout certified timing")
+	}
+}
+
+func TestPlayTimingReplayedSeek(t *testing.T) {
+	useTestGlobals(t)
+	_, advance := playEnv(t, true)
+	s := playStarted(t)
+	s.confirmed.Store(true)
+	old := &deliveryRequest{owner: s, startedAt: ttffNow().UnixNano()}
+	old.finishFailure(true)
+	stopPlay(playPath)
+	advance(30 * time.Second)
+	confirmPlay(playPath, s.hash, true)
+	s.notePlayFailure(context.WithValue(t.Context(), deliveryKey{}, old))
+	read := func(off int64) {
+		d := &deliveryRequest{owner: s, off: off, startedAt: ttffNow().UnixNano()}
+		deliveryPart{session: s, src: srcFetchBlock, n: 1 << 20}.stage(context.WithValue(t.Context(), deliveryKey{}, d))
+		d.commit(1 << 20)
+	}
+	read(0)
+	read(gc().ReadAheadBudget + 1)
+	advance(time.Second)
+	d := &deliveryRequest{owner: s, startedAt: ttffNow().UnixNano()}
+	s.notePlayFailure(context.WithValue(t.Context(), deliveryKey{}, d))
+	d.finishFailure(false)
+	var a playSummary
+	a.merge(s)
+	if got := a.failureTiming(); a.failures != 1 || got == nil || got.FirstMS != 1000 || got.Phase != "after_seek" {
+		t.Fatalf("bad replay interval: %+v", got)
+	}
+}
+
+func TestPlayTimingConcurrentReplies(t *testing.T) {
+	_, advance := playEnv(t, true)
+	s := playStarted(t)
+	s.confirmed.Store(true)
+	var workers sync.WaitGroup
+	for range 32 {
+		d := &deliveryRequest{owner: s, startedAt: ttffNow().UnixNano()}
+		d.playResultOrder()
+		workers.Go(func() { d.finishFailure(true) })
+		workers.Go(func() { s.notePlayFailure(context.WithValue(t.Context(), deliveryKey{}, d)) })
+	}
+	workers.Wait()
+	advance(time.Second)
+	for range 16 {
+		workers.Go(func() {
+			d := &deliveryRequest{owner: s, startedAt: ttffNow().UnixNano()}
+			deliveryPart{session: s, src: srcFetchBlock, n: 64 << 10}.stage(context.WithValue(t.Context(), deliveryKey{}, d))
+			d.commit(64 << 10)
+		})
+	}
+	workers.Wait()
+	var a playSummary
+	a.merge(s)
+	got := a.failureTiming()
+	if a.failures != 32 || got == nil || got.FirstMS != 0 || got.LastMS != 0 || got.RecoveryMS == nil || *got.RecoveryMS != 1000 {
+		t.Fatalf("concurrent final replies lost timing: %+v", got)
+	}
+}

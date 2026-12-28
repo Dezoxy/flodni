@@ -49,9 +49,12 @@ previous digests and configuration for rollback.
   [back up its state](../operations/backup-and-recovery.md). By default,
   [confirmed torrent history](../dashboard/core.md#anonymous-playback-history)
   keeps up to 30 UTC days of totals and 32 recent incidents in
-  `playback-history.json` (mode `0600`). It contains no paths, titles or
-  viewer identifiers. Restoring Core does not require this file. Keep any
-  copies private. Backups retain observations until those copies expire.
+  `playback-history.json`. Its format is unchanged. The optional
+  `playback-failure-timing.json` adds relative times for those same
+  incidents. Both files use mode `0600` and contain no paths, titles or
+  viewer identifiers. Core can start without either. Restore them together
+  to retain timing. A mismatch after rollback leaves timing unknown.
+  Keep copies private until the backups expire.
   The state directory must belong to the Core user and deny write access
   to the group and everyone else. The authenticated
   [live reader sample](../operations/logging.md#live-reader-quality)

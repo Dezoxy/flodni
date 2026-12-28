@@ -64,7 +64,7 @@ func (s playHistoryState) valid(now time.Time) bool {
 	var sums [playHistoryDayLimit]playHistoryTally
 	for n, i := range s.Incidents {
 		at, err := time.Parse(playHistoryMinute, i.Minute)
-		e := playHistoryEvent{i.Outcome, i.Failures, i.Stalls, i.StallMS, i.Eligible}
+		e := playHistoryEvent{i.Outcome, i.Failures, i.Stalls, i.StallMS, i.Eligible, nil}
 		if err != nil || i.Minute != at.Format(playHistoryMinute) || at.After(now) || !e.valid() || i.Failures == 0 && i.Stalls == 0 ||
 			n > 0 && s.Incidents[n-1].Minute > i.Minute {
 			return false
@@ -116,19 +116,23 @@ func openPlayHistoryRoot(dir string) (*os.Root, error) {
 }
 
 func readPlayHistory(root *os.Root) ([]byte, error) {
-	before, err := root.Lstat(playHistoryName)
+	return readPlayHistoryFile(root, playHistoryName, playHistorySize)
+}
+
+func readPlayHistoryFile(root *os.Root, name string, limit int64) ([]byte, error) {
+	before, err := root.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	private := func(info os.FileInfo) bool {
 		st, ok := info.Sys().(*syscall.Stat_t)
 		return ok && info.Mode() == 0600 && st.Nlink == 1 && st.Uid == uint32(os.Geteuid()) &&
-			info.Size() > 0 && info.Size() <= playHistorySize
+			info.Size() > 0 && info.Size() <= limit
 	}
 	if err != nil || !private(before) {
 		return nil, os.ErrInvalid
 	}
-	file, err := root.OpenFile(playHistoryName, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +141,7 @@ func readPlayHistory(root *os.Root) ([]byte, error) {
 	if err != nil || !os.SameFile(before, info) || !private(info) {
 		return nil, os.ErrInvalid
 	}
-	raw, err := io.ReadAll(io.LimitReader(file, playHistorySize+1))
+	raw, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil || int64(len(raw)) != info.Size() {
 		return nil, os.ErrInvalid
 	}

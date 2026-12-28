@@ -246,6 +246,11 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 	}
 	delivery := deliveryRequest{off: off, startedAt: started.UnixNano()}
 	defer noteReadInFlight(h.path, &delivery)()
+	defer func() {
+		if errno == syscall.EIO || errno == syscall.ETIMEDOUT {
+			delivery.finishFailure(errno == syscall.ETIMEDOUT)
+		}
+	}()
 	readCtx, cancelRead := context.WithDeadlineCause(fuseCtx, started.Add(budget), errFuseReadTimeout)
 	defer cancelRead()
 	var unresolvedProjection bool

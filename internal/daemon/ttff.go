@@ -128,9 +128,7 @@ func (h *TTFFHistogram) Pct(p float64) float64 {
 const (
 	ttffIdleClose     = 60 * time.Second
 	ttffMaxLife       = 30 * time.Minute
-	ttffProbeMinRead  = int64(1 << 20)  // 1MB: Plex probes never read this much
-	ttffTailMinRead   = int64(64 << 10) // 64KB: scanners read at most one Cues probe chunk
-	ttffDeepReadOff   = int64(8 << 20)  // 8MB: header/seek probes go deeper
+	ttffDeepReadOff   = int64(8 << 20) // 8MB: header/seek probes go deeper
 	ttffStallDuration = time.Second
 	// sessionVerdictFloor: below this a session that served nothing proves nothing,
 	// because the caller did not wait out even one full fetch cycle (3 x
@@ -576,10 +574,6 @@ var ttffStats ttffAgg
 
 // ttffNow is the session clock; tests replace it.
 var ttffNow = time.Now
-
-// seekStallWindow caps how long after a jump a stall still counts as a seek stall, so
-// a slow swarm after a seek is not hidden for the rest of the session.
-const seekStallWindow = 15 * time.Second
 
 // sessionOutcomes lists the outcomes a closed session can have, in the order the
 // metrics print them. The open outcome never reaches a close.
