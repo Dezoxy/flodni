@@ -131,6 +131,11 @@ Manual views have no pause control.
   layout shows per-episode links and window evidence in both themes. The
   suite checks keyboard navigation, focus return, local filtering and
   widths down to 320 pixels. Details makes no request.
+  Repeated scans compare known links and indexed warm windows across
+  all layouts. The suite checks duplicate labels on different pages,
+  changed sizes, unknown evidence, the Changes only filter and a partial
+  list of 50,001 source rows. It verifies that leaving the view clears
+  both scan records and that browser storage stays unchanged.
   Private paths and hash fragments stay out of viewer responses.
 - `#imports` orders Bridge jobs by priority and hides an unsafe title.
   The suite combines quick filters with local search and resets both.

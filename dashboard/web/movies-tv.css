@@ -293,3 +293,49 @@
   .mv-strip:not(.mv-ungrouped) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .mv-results .mv-strip .mv-episode { padding: 10px; }
 }
+
+.mv-scan {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  color: var(--muted);
+  font-size: .9rem;
+  line-height: 1.45;
+}
+.mv-scan:has(strong) {
+  padding: 11px var(--gutter);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.mv-scan strong { color: var(--ink); font-size: 1rem; }
+.mv-scan span { display: block; }
+.mv-scan.mv-incomplete strong { color: var(--bad); }
+.mv-scan button {
+  width: auto;
+  height: 40px;
+  padding-inline: 14px;
+  margin-left: auto;
+  border-radius: var(--radius);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.mv-scan button:hover { background: var(--tint); }
+.mv-scan button[aria-pressed=true] { color: var(--contrast); background: var(--active); }
+.mv-changes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  color: var(--accent);
+  font-size: .83rem;
+  line-height: 1.4;
+  font-weight: 600;
+  margin-top: 3px;
+}
+.mv-episode:has(.mv-changes), .mv-card:has(.mv-changes) { box-shadow: inset 3px 0 var(--accent); }
+@container (max-width: 610px) {
+  .mv-scan button { width: 100%; height: 44px; margin-top: 4px; }
+  .mv-scan { font-size: .85rem; }
+}

@@ -85,11 +85,11 @@ function matchesEvidence(item, filter) {
   return item.windows === filter;
 }
 
-export function filterItems(items, text, link = '', policy = '', evidence = '') {
+export function filterItems(items, text, link = '', policy = '', evidence = '', changed = false) {
   const query = fold(text.trim());
-  if (!query && !link && !policy && !evidence) return items;
+  if (!query && !link && !policy && !evidence && !changed) return items;
   return items.filter(item => (!link || linkState(item) === link) && (!policy || item.policy === policy) &&
-    item.search.includes(query) && matchesEvidence(item, evidence));
+    item.search.includes(query) && matchesEvidence(item, evidence) && (!changed || item.changes));
 }
 
 // The screened suffix and the supplied numbers must agree. Group by the
@@ -101,6 +101,62 @@ function showLabel({ title, season, episode }) {
   const label = match[1];
   if (label !== label.trim() || /^(?:hidden title|untitled)$/i.test(label) || /s\d+e\d+/i.test(label)) return '';
   return label;
+}
+
+// A repeated label is ambiguous even if filtering or a different size
+// would leave one candidate. A nonstandard TV suffix also blocks its
+// canonical episode number. Neither list order nor folded search is a key.
+function scanIndex(type, items) {
+  const index = new Map();
+  const tv = type === 'tv';
+  for (const item of items) {
+    const label = tv ? showLabel(item) : item.title;
+    const key = tv && label ? label + ' ' + item.tag : item.title;
+    const valid = item.size > 0 && label && label.trim() === label &&
+      !/^(?:hidden title|untitled)(?: (?:\d{4}|\(\d{4}\)))?$/i.test(label) &&
+      (tv ? item.title === key : !item.season && !item.episode);
+    index.set(key, valid && !index.has(key) ?
+      { size: item.size, linked: item.linked, windows: item.windows } : null);
+  }
+  return index;
+}
+
+const comparable = value => value === 'complete' || value === 'partial';
+
+export function libraryScans() {
+  const latest = new Map();
+  return {
+    clear() { latest.clear(); },
+    record(type, result) {
+      if (result.error) return result;
+      const previous = latest.get(type);
+      // A partial list may omit a duplicate. Require two complete scans.
+      const current = result.truncated ? null : scanIndex(type, result.items);
+      latest.set(type, current);
+      if (!current || !previous) {
+        const state = !current ? 'partial' : previous === null ? 'previous-partial' : 'first';
+        return { ...result, comparison: { state } };
+      }
+      const comparison = { state: 'compared', links: 0, coverage: 0, changed: 0 };
+      const items = result.items.map(item => {
+        const before = previous.get(item.title);
+        if (!before || !current.get(item.title) || before.size !== item.size) return item;
+        const changes = [];
+        if (before.linked !== null && item.linked !== null) {
+          comparison.links++;
+          if (before.linked !== item.linked) changes.push(links[linkState(before)] + ' → ' + links[linkState(item)]);
+        }
+        if (comparable(before.windows) && comparable(item.windows)) {
+          comparison.coverage++;
+          if (before.windows !== item.windows) changes.push('Windows ' + before.windows + ' → ' + item.windows);
+        }
+        if (!changes.length) return item;
+        comparison.changed++;
+        return { ...item, changes };
+      });
+      return { ...result, items, comparison };
+    },
+  };
 }
 
 // Build once per TV snapshot. Assign duplicate ordinals before filtering
@@ -242,6 +298,8 @@ function fileDetails(item, trigger, entry = '') {
     present: 'Core found the windows complete without a delivery time.',
     unknown: 'Core supplied no usable read history for this file.',
   };
+  if (item.changes) fact('Since last scan', item.changes.join(' · '),
+    'Matched by unique label and size. This does not confirm file identity.');
   fact('Warm policy', policies[item.policy]);
   fact('Warmup cache', windows[item.windows], coverageNotes[item.windows], 'mv-' + item.windows);
   fact('Read history', conflict ? 'Withheld' : readings[item.readability],
@@ -254,6 +312,13 @@ function fileDetails(item, trigger, entry = '') {
   trigger.closest('.mv-results').append(dialog);
   trigger.focus({ preventScroll: true });
   dialog.showModal();
+}
+
+function addChanges(parent, item) {
+  if (!item.changes) return;
+  const labels = el('span', 'mv-changes');
+  for (const change of item.changes) labels.append(el('span', '', change));
+  parent.append(labels);
 }
 
 function card(item) {
@@ -269,7 +334,10 @@ function card(item) {
   details.className = 'mv-open';
   details.setAttribute('aria-label', 'File details for ' + item.title);
   details.setAttribute('aria-haspopup', 'dialog');
-  body.append(el('h3', '', item.title), meta, el('p', 'muted', 'Warm policy · ' + policies[item.policy]), coverage);
+  const heading = el('div', 'mv-title');
+  heading.append(el('h3', '', item.title));
+  addChanges(heading, item);
+  body.append(heading, meta, el('p', 'muted', 'Warm policy · ' + policies[item.policy]), coverage);
   node.append(poster, body, details);
   if (item.tag) node.append(el('span', 'mv-tag', item.tag));
   return node;
@@ -288,8 +356,9 @@ function episodeButton(item) {
   const state = linkState(item);
   open.append(el('span', 'mv-link mv-' + state, links[state]),
     el('span', 'mv-coverage mv-' + item.windows, windows[item.windows]));
+  addChanges(open, item);
   open.setAttribute('aria-label', ['File details for ' + item.title, !item.show && item.tag,
-    entry, links[state], windows[item.windows]].filter(Boolean).join(' · '));
+    entry, links[state], windows[item.windows], ...(item.changes ?? [])].filter(Boolean).join(' · '));
   return open;
 }
 
@@ -348,6 +417,32 @@ export function libraryLayout(results, list, grid, seasons, onChange) {
   choose('list');
 }
 
+function scanSummary({ comparison, items }, toggle) {
+  const box = el('div', 'mv-scan');
+  const { state, changed, links, coverage } = comparison;
+  if (state === 'first') {
+    box.textContent = 'Refresh to compare links and cache coverage.';
+  } else if (state !== 'compared') {
+    box.classList.add('mv-incomplete');
+    box.append(el('strong', '', state === 'partial' ? 'Partial list' : 'Previous list was partial'),
+      el('span', '', 'Comparison needs two complete lists. Omitted entries may still exist.'));
+  } else {
+    const total = items.length.toLocaleString();
+    const title = changed ? changed.toLocaleString() + (changed === 1 ? ' entry changed' : ' entries changed') :
+      links || coverage ? 'No changes detected' : 'No comparable records';
+    const copy = el('div');
+    copy.append(el('strong', '', title + ' since last scan'),
+      el('span', '', 'Compared ' + links.toLocaleString() + ' of ' + total + ' links · ' +
+        coverage.toLocaleString() + ' of ' + total + ' cache records'));
+    if (links < items.length || coverage < items.length) {
+      copy.append(el('span', '', 'Skipped unmatched or unknown values.'));
+    }
+    box.append(copy);
+    if (changed) box.append(toggle);
+  }
+  return box;
+}
+
 function browserPanel(result, type) {
   const panel = el('div', 'mv-results');
   const tools = el('div', 'mv-tools');
@@ -360,7 +455,14 @@ function browserPanel(result, type) {
   const link = select('Link state', 'All link states', links);
   const policy = select('Warm policy', 'All policies', policies);
   const evidence = select('File evidence', 'All evidence', evidenceFilters);
+  const changed = button('Changes only', () => {
+    changed.setAttribute('aria-pressed', changed.getAttribute('aria-pressed') !== 'true');
+    filter();
+  });
+  changed.setAttribute('aria-pressed', 'false');
+  const scan = scanSummary(result, changed);
   const reset = button('Reset', () => {
+    changed.setAttribute('aria-pressed', 'false');
     search.value = link.value = policy.value = evidence.value = '';
     filter();
     search.focus();
@@ -405,7 +507,7 @@ function browserPanel(result, type) {
   back.setAttribute('aria-label', 'Previous page of titles');
   forward.setAttribute('aria-label', 'Next page of titles');
   footer.append(back, forward);
-  panel.append(tools, status, note, list, empty, footer);
+  panel.append(scan, tools, status, note, list, empty, footer);
 
   let matches, page, grouped = false, indexed;
   libraryLayout(list, rows, grid, seasons, active => {
@@ -440,8 +542,9 @@ function browserPanel(result, type) {
     empty.hidden = Boolean(items.length);
   }
   function update(requested) {
-    matches = filterItems(grouped ? indexed : result.items, search.value, link.value, policy.value, evidence.value);
-    reset.disabled = !search.value && !link.value && !policy.value && !evidence.value;
+    const onlyChanges = changed.getAttribute('aria-pressed') === 'true';
+    matches = filterItems(grouped ? indexed : result.items, search.value, link.value, policy.value, evidence.value, onlyChanges);
+    reset.disabled = !search.value && !link.value && !policy.value && !evidence.value && !onlyChanges;
     show(requested);
   }
   function filter() { update(1); }
@@ -450,10 +553,15 @@ function browserPanel(result, type) {
   return panel;
 }
 
-// Keep the selected section on shell refresh. No media data survives a render.
+// Refresh replaces the view container. Keep only the two latest indexes
+// across that replacement and discard them on navigation.
+const scans = libraryScans();
 let activeType = 'movies';
 
 function render(container, { signal }) {
+  signal.addEventListener('abort', () => {
+    if (location.hash !== '#' + view.id) scans.clear();
+  }, { once: true });
   const header = el('div', 'mv-head');
   const types = el('div', 'mv-types');
   types.setAttribute('role', 'group');
@@ -478,16 +586,19 @@ function render(container, { signal }) {
     const message = el('p', 'panel mv-empty', 'Loading ' + label + '…');
     message.setAttribute('role', 'status');
     content.replaceChildren(message);
-    const result = await readLibrary(type, current);
+    const response = await readLibrary(type, current);
     if (current.aborted) return;
+    const result = scans.record(type, response);
     if (result.error || !result.items.length) {
-      message.textContent = result.error || (result.truncated ? 'Partial library. No entries loaded.' :
-        'No ' + label + ' in the library.');
+      message.textContent = result.error || (result.truncated ?
+        'Partial library. No entries loaded. Comparison needs two complete lists.' : 'No ' + label + ' in the library.');
       return message.textContent;
     }
     content.replaceChildren(browserPanel(result, type));
     return result.items.length.toLocaleString() + ' ' + label + ' loaded.' +
-      (result.truncated ? ' Partial list.' : '');
+      (result.truncated ? ' Partial list.' : '') +
+      (result.comparison.changed ? ' ' + result.comparison.changed.toLocaleString() +
+        (result.comparison.changed === 1 ? ' entry changed.' : ' entries changed.') : '');
   }
   return choose(activeType);
 }
