@@ -243,6 +243,71 @@ with their windows. Builds predating companion support ignore those
 files and omit them from quota accounting. Re-enabling strict reads
 may require fresh source data for windows written with checks off.
 
+### Offline SSD block audit
+
+[IMPLEMENTED] Stop Core and all other writers, or use a consistent
+read-only local snapshot. Check that the intended disk is mounted.
+Run the binary as the cache owner with the absolute path of the dedicated
+torrent index. Use its real path without symlinks, a trailing slash,
+`.` or `..` components. Do not point it at a network or virtual mount.
+
+```sh
+flodni audit-cache /path/to/offline/index
+```
+
+With Docker, override the image entrypoint. The default script starts
+Core even when given extra arguments. Mount only the offline index and
+run as its owner. Set `INDEX` to its absolute host path and `IMAGE` to a
+verified Core image containing this command.
+
+```sh
+docker run --rm --network none --read-only --no-healthcheck \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --user "$(id -u):$(id -g)" --entrypoint /usr/local/bin/flodni \
+  --mount "type=bind,source=${INDEX:?},target=/index,readonly" \
+  "${IMAGE:?}" audit-cache /index
+```
+
+The command runs before daemon initialization. It reads no configuration
+or database, acquires no cache lock and does no fetching, repair or cleanup.
+It scans only the top directory for head and tail windows and their
+`.checks` companions. It checks each recorded block against the version 1
+digest and geometry on disk, independently of current settings and
+`.cover` files. It cannot establish current torrent identity, playback
+coverage or which side of a disagreement changed.
+
+The audit reads sequentially with a 16 MiB/s application limit, a 1 MiB
+burst and a 4 KiB charge per directory entry. Kernel read-ahead and
+filesystem metadata traffic can differ. Memory for reads is bounded by
+one 1 MiB block and one proof with at most 4,097 slots. Ctrl-C or SIGTERM
+cancels the pass between reads. An in-progress kernel call can delay exit.
+
+Linux must support `openat2` and `SEEK_DATA`/`SEEK_HOLE`. The process
+needs its normal `/proc/self/fd` mount and permission to use `O_NOATIME`
+on the directory and files. Leaf mounts, links and special files are
+refused. Extent checks depend on the filesystem's hole reporting.
+The audit rechecks file versions and rejects observed changes. Those
+checks cannot provide a snapshot of an active cache.
+
+One JSON object on stdout contains aggregate counts. No filenames or
+torrent identifiers are printed.
+
+- `windows` counts head and tail candidates, including orphan proofs.
+  `missing_proof`, `missing_media` and `invalid_proof` count missing
+  companions, orphan proofs and malformed or incompatible records.
+- `matched_blocks` and `mismatched_blocks` compare complete data with
+  nonzero slots. `unproven_blocks` counts empty slots. `missing_blocks`
+  counts proven ranges with a hole or truncated data. A missing companion
+  has no known slot count.
+- `complete` describes the scan. Check `canceled`, `changed`, `unsafe`,
+  `unsupported`, `denied` and `io_errors` for incomplete passes. A change
+  in the directory itself discards the totals.
+
+Exit 0 requires a completed pass with at least one match and no findings.
+Exit 1 means a completed pass found disagreements or missing or invalid
+evidence. Exit 2 means invalid usage, no candidate windows, an incomplete
+pass or an output error. A partial report cannot clear the cache.
+
 ### Cache disk
 
 With `warmup_dir` on its own disk, make the disk part of the start. This is

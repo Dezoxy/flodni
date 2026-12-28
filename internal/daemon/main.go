@@ -205,6 +205,12 @@ func Run() {
 	if len(os.Args) > 1 && os.Args[1] == "subtitle-plans" {
 		os.Exit(subtitlePassMain(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, callSubtitlePass))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "audit-cache" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		code := auditCacheMain(ctx, os.Args[2:], os.Stdout, os.Stderr)
+		stop()
+		os.Exit(code)
+	}
 	app = newApp()
 
 	// `flodni healthcheck` is the container health probe: before anything else
