@@ -131,8 +131,10 @@ on both torrent and Usenet jobs. Restored Usenet jobs lack this field.
 An absent or invalid age stays unknown. For staged jobs the optional
 `import_evidence` counts must fit a single 250-row page and agree with
 the job outcome. Radarr can have only one target. Ignored events cannot
-satisfy a target.
-Invalid optional counts leave the existing job and age available.
+satisfy a target. Only a staged job with valid target counts and an
+unknown outcome can carry `queue_reason`. Dashboard accepts only
+`import_blocked` and `import_pending`. Invalid optional evidence leaves
+the existing job and age available.
 See the [Bridge job fields](../bridge/dashboard.md).
 
 The optional [journal status](../bridge/dashboard.md#current-journal-status)

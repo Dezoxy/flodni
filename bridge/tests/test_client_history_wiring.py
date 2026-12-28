@@ -55,6 +55,29 @@ class HistoryWiringChecks(LocalBridgeTest):
             self.boot(lambda: self.assertIsNone(b.Bridge.history))
             observer.assert_not_called()
 
+    def test_queue_requires_history_and_its_own_explicit_opt_in(self):
+        for history, setting in (("0", "1"), ("1", "yes"), ("1", "")):
+            os.environ.update(
+                BRIDGE_CLIENT_HISTORY=history, BRIDGE_CLIENT_QUEUE=setting
+            )
+            with (
+                patch.object(self.bridge, "start_server", side_effect=AssertionError),
+                self.assertRaisesRegex(SystemExit, "BRIDGE_CLIENT_QUEUE"),
+            ):
+                self.bridge.main([])
+        self.assertFalse(self.path.exists())
+        for setting in (None, "0", "1"):
+            os.environ["BRIDGE_CLIENT_HISTORY"] = "1"
+            if setting is None:
+                del os.environ["BRIDGE_CLIENT_QUEUE"]
+            else:
+                os.environ["BRIDGE_CLIENT_QUEUE"] = setting
+            with patch.object(self.bridge, "ClientHistoryObserver") as start:
+                self.boot(lambda: None)
+                self.assertEqual(
+                    start.call_args.kwargs.get("queue_checks", False), setting == "1"
+                )
+
     def test_bad_setting_aborts_before_recovery_and_does_not_affect_cli(self):
         b = self.bridge
         for invalid in ("", "Private", "true", "1 ", "2"):

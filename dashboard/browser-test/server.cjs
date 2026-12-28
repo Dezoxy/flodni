@@ -288,12 +288,16 @@ function journalSnapshot() {
   current[3] = { ...current[3], age_seconds: 70 };
   current.push({ ...current[2], title: 'Winter Atlas S02', outcome: 'mixed', age_seconds: 90000,
     import_evidence: { targets: 4, imported: 2, failed: 1, ignored: 1 } });
+  current.push({ ...jobs[2], title: 'Paper Lanterns', queue_reason: 'import_blocked',
+    import_evidence: { targets: 1, imported: 0, failed: 0, ignored: 0 }, statusMessages: [marker] },
+  { ...jobs[3], title: 'Winter Atlas S03', stage: 'staged', queue_reason: 'import_pending',
+    import_evidence: { targets: 4, imported: 0, failed: 0, ignored: 0 } });
   const groups = current.map(({ app, protocol, stage, reason, outcome }) => ({
     app, protocol, stage, reason: stage === 'on_hold' ? reason : 'none', outcome,
-    count: outcome === 'imported' ? 194 : 1, private: marker,
+    count: outcome === 'imported' ? 192 : 1, private: marker,
   }));
   groups.push({ app: 'radarr', protocol: 'torrent', stage: 'on_hold', reason: 'readiness', outcome: 'unknown', count: 32 });
-  return { ...bridge, total_jobs: 231, truncated: true, jobs: [...current, hold, ...Array(193).fill(jobs[1])],
+  return { ...bridge, total_jobs: 231, truncated: true, jobs: [...current, hold, ...Array(191).fill(jobs[1])],
     usenet_admission: { status: 'ok', today, days: 30, samples: 2, window: 256,
       wait_p95_ms: 50, wait_p99_ms: 50, probe_p95_ms: 550, probe_p99_ms: 550,
       counts: { new_jobs: 45, retries: 5, deduplicated_posts: 2, refused_retries: 3, refusals: 8,

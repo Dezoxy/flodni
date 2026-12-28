@@ -151,7 +151,9 @@ focus, unchanged browser storage and clearing on a view change.
 - `#imports` orders Bridge jobs by priority and hides an unsafe title.
   The suite combines quick filters with local search and resets both.
   It checks complete journal totals alongside a capped title list and
-  identifies a torrent waiting for readiness confirmation. It checks
+  identifies a torrent waiting for readiness confirmation. It filters
+  blocked and pending queue observations by keyboard, verifies that both
+  imports stay unconfirmed and resets the filter by touch. It checks
   pre-staging removals and initial and delayed observations down to
   320 pixels. An unsupported Bridge version returns HTTP 502 without
   retaining previous figures.

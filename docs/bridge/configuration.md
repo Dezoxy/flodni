@@ -10,7 +10,7 @@ example file or request log.
 | Filename | Purpose |
 |---|---|
 | `cloud-bridge-password` | Nonempty qBittorrent login password required at startup, even for an NZB-only setup. |
-| `sonarr-key`, `radarr-key` | Application API keys for torrent grab history, metadata and optional client history checks for both protocols. |
+| `sonarr-key`, `radarr-key` | Application API keys for torrent grab history, metadata and optional client history and queue checks for both protocols. |
 | `flodni-token` | Dedicated Flodni bearer token. Required for Usenet. |
 | `cloud-bridge-usenet-key` | Separate 32-character hexadecimal API key for the optional SAB listener. |
 | `bridge-dashboard-token` | Separate bearer token for the optional [dashboard API](dashboard.md#dashboard-api). |
@@ -30,6 +30,7 @@ example file or request log.
 | `LINK_ROOT`, `CLOUD_ROOT` | `/media/cloud-downloads` and `/cloud/virtual`. Set the same values in the importer's environment if you override them. |
 | `BRIDGE_PUBLIC_TRACKERS` | Empty. Optional newline-separated public UDP tracker URLs. |
 | `BRIDGE_CLIENT_HISTORY` | `0` by default. Set to `1` for [client history checks](history.md#client-history-checks). Other values prevent server startup. |
+| `BRIDGE_CLIENT_QUEUE` | `0` by default. Set to `1` with `BRIDGE_CLIENT_HISTORY=1` for [live queue reasons](history.md#live-queue-reasons). Invalid values or enabling queue checks alone prevent server startup. |
 | `BRIDGE_TORRENT_READINESS` | `0` by default. Use `observe` for [mapping checks](readiness.md#torrent-mapping-observations), `mounted` for [Core header checks](readiness.md#mounted-torrent-observations) or `enforce` to [gate completion](readiness.md#torrent-readiness-enforcement). Other values prevent server startup. |
 | `FLODNI_USENET_ENABLED` | Set to `1` to enable SAB file uploads. |
 | `FLODNI_USENET_CONNECTIONS` | When enabled, match the reader's connection count. |

@@ -44,6 +44,19 @@ A pack’s bar shows the share imported, failed and still unconfirmed.
 Ignored events never add a segment. If history is missing, ambiguous
 or stale, the row omits these counts.
 
+With [live queue reasons](../bridge/history.md#live-queue-reasons)
+enabled, choose **With queue reasons** to narrow the loaded list.
+The button appears only when a job has a recent match. **Import blocked**
+means Sonarr or Radarr reported a block. Check that application's queue
+for its explanation. **Import pending** means the client still expects
+import work and can appear after an attempt. Neither label establishes
+success or failure. The row stays **Unconfirmed**.
+
+Bridge expires queue evidence after 60 seconds. Use **Refresh view**
+to read a new snapshot. A missing label can mean an incomplete match,
+an expired check or a disabled setting. It does not show that the
+client queue is empty.
+
 Choose **With ignored events** to see jobs with at least one attributed
 event. Its count covers loaded jobs with that evidence. If no loaded job
 reports target counts, the button is absent. Combine it with **Unresolved**

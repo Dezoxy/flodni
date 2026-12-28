@@ -51,8 +51,8 @@ journal order within each protocol. Each row has these string fields.
 | `reason` | `none`, `temporary`, `interrupted`, `rejected`, `unknown` |
 | `detail` | For rejected NZBs, a fixed reason code such as `article_missing` or a matched pair such as `archive_header.checksum`. Empty otherwise, including after restart. |
 
-Two optional fields add context to individual jobs. Older Bridge
-versions can omit either field. An absent value means unknown.
+Optional fields add context to individual jobs. Older Bridge versions
+can omit any of them. An absent value means unknown.
 
 - `age_seconds` measures whole seconds from admission to
   `status.sampled_at`. Zero means admission in the snapshot second.
@@ -68,6 +68,10 @@ versions can omit either field. An absent value means unknown.
   and `failed` count targets with matching terminal results. `ignored`
   counts matching events, which may repeat for a target. The snapshot
   includes no client history IDs, event text or timestamps for the rows.
+- `queue_reason` can be `import_blocked` or `import_pending` for a staged
+  job with matching targets and an unknown outcome. This optional
+  [queue observation](history.md#live-queue-reasons) expires after
+  60 seconds. It supplies no raw client messages or identifiers.
 
 Enabling the snapshot leaves
 [client history checks](history.md#client-history-checks)

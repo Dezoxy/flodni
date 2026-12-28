@@ -210,6 +210,7 @@ type bridgeJob struct {
 	ImportEvidence processCounts `json:"import_evidence,omitempty"`
 	Outcome        string        `json:"outcome"`
 	Protocol       string        `json:"protocol"`
+	QueueReason    string        `json:"queue_reason,omitempty"`
 	Reason         string        `json:"reason"`
 	Stage          string        `json:"stage"`
 	Title          string        `json:"title"`
@@ -252,6 +253,11 @@ func bridgeFields(in fields, out output, secrets []string) bool {
 		}
 		if evidence := row["import_evidence"]; projected.Stage == "staged" && evidence != nil {
 			projected.ImportEvidence = importEvidence(object(evidence), projected.App, projected.Outcome)
+			if projected.ImportEvidence != nil && projected.Outcome == "unknown" {
+				if reason, ok := read[string](row["queue_reason"]); ok && oneOf(reason, "import_blocked", "import_pending") {
+					projected.QueueReason = reason
+				}
+			}
 		}
 		jobs[i] = projected
 	}

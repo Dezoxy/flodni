@@ -125,6 +125,7 @@
 .import-list tbody tr[data-group=failed] { box-shadow: inset 3px 0 var(--bad); }
 .import-list [data-stage=failed], .import-list [data-outcome=mixed] { color: var(--bad); font-weight: 600; }
 .import-list tbody td:last-child { font-size: .94rem; text-wrap: pretty; }
+.import-queue { display: block; font-weight: 600; margin-bottom: 4px; }
 .import-name { display: flex; align-items: center; gap: 16px; }
 .import-name svg {
   background: var(--input);
