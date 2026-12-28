@@ -208,7 +208,11 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		app.playbackWebhookRules[matchRule].Add(1)
 		if exactMatch != "" && exactState != nil {
-			started := app.earlyPlex.confirmMatched(exactMatch, exactState, received, payload.Event == "media.play")
+			var warming *nextWarmEvent
+			if payload.Metadata.LibrarySectionType == "show" {
+				warming = warmNext.event(exactMatch, received)
+			}
+			started := app.earlyPlex.confirmMatched(exactMatch, exactState, received, payload.Event == "media.play", warming)
 			if exactState.superseded() {
 				w.WriteHeader(http.StatusOK)
 				return
@@ -251,7 +255,11 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 				}
 				countConfirmedPlay(chosen.path, chosen.key, ok)
 				if ok && warmNext != nil {
-					go warmNext.onConfirmedPlay(chosen.key)
+					var interest *nextInterest
+					if chosen.path == exactMatch && warming != nil {
+						interest = warming.owner
+					}
+					go warmNext.plan(chosen.key, interest)
 				}
 			}
 			noteSubtitlePassPressure() // confirmed play or resume
@@ -378,7 +386,12 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		if stopMatch != "" && stopState != nil && !matchByBasename && !imdbUnique && !linkedStop && anyLiveHandleFor(stopMatch) {
 			logger.Info(fmt.Sprintf("[PLEX] STOP ignored for %s: fuzzy or ambiguous match with handle still open", filepath.Base(stopMatch)), "file", filepath.Base(stopMatch))
 		} else if stopMatch != "" && stopState != nil {
-			stoppedAt := stopState.stopWebhook(stopMatch)
+			var warming *nextWarmEvent
+			if warmNext != nil && payload.Metadata.LibrarySectionType == "show" && len(payload.Metadata.Media) == 1 &&
+				len(files) == 1 && (stopRule == ruleBasename || stopRule == rulePathMap) {
+				warming = warmNext.stopEvent(stopMatch, entries, received)
+			}
+			stoppedAt := stopState.stopWebhook(stopMatch, warming)
 			session, active := sessions.Load(stopMatch)
 			if stopState.superseded() {
 				w.WriteHeader(http.StatusOK)

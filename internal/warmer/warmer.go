@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -259,9 +260,10 @@ func (j *job) policyCancelled() bool {
 
 // nextJob is one next-episode fill waiting for the next-episode worker.
 type nextJob struct {
-	j    *job
-	f    *file
-	done func()
+	ticket *NextTicket
+	j      *job
+	f      *file
+	done   func()
 }
 
 // nextQueueMax bounds the waiting next-episode fills. The daemon keeps one in flight
@@ -271,12 +273,13 @@ const nextQueueMax = 8
 // Warmer is the queue and its workers. A nil *Warmer ignores Add and Cancel and reports
 // zeroed stats.
 type Warmer struct {
-	d        Deps
-	nextCh   chan nextJob
-	nextWork atomic.Int32
-	attempts atomic.Int32
-	ctx      context.Context
-	cancel   context.CancelFunc
+	d         Deps
+	nextQueue []nextJob // under mu
+	nextReady *sync.Cond
+	nextWork  atomic.Int32
+	attempts  atomic.Int32
+	ctx       context.Context
+	cancel    context.CancelFunc
 
 	mu      sync.Mutex
 	cond    *sync.Cond
@@ -338,7 +341,7 @@ func New(d Deps) *Warmer {
 		d.EvictedSince = func(warmup.FileKey, time.Time) bool { return false }
 	}
 	w := &Warmer{
-		d: d, nextCh: make(chan nextJob, nextQueueMax), pending: map[string]*job{}, running: map[string]*job{}, tomb: map[string]bool{},
+		d: d, pending: map[string]*job{}, running: map[string]*job{}, tomb: map[string]bool{},
 		epoch: map[string]uint64{}, protected: map[warmup.FileKey]int{}, refused: map[string]bool{},
 		fills: map[string]map[string]int64{}, headBytes: map[string]int64{}, tailBytes: map[string]int64{},
 		cacheFailures: zeroed(CacheFailureReasons),
@@ -348,11 +351,12 @@ func New(d Deps) *Warmer {
 	}
 	w.ctx, w.cancel = context.WithCancel(context.Background())
 	w.cond = sync.NewCond(&w.mu)
+	w.nextReady = sync.NewCond(&w.mu)
 	go func() {
 		<-d.Stop
 		w.mu.Lock()
 		w.closed = true
-		close(w.nextCh) // drain accepted callbacks without starting more fills
+		w.nextReady.Signal() // drain accepted callbacks without starting more fills
 		w.cond.Broadcast()
 		w.mu.Unlock()
 		w.cancel()
@@ -507,13 +511,19 @@ func (w *Warmer) FileProtected(key warmup.FileKey) bool {
 // reports false. The caller can supply policy guards captured before it checked cache
 // room, including the playing episode's release.
 func (w *Warmer) AddNext(hash string, f File, done func(), guards ...context.Context) bool {
-	if w == nil || w.nextCh == nil || !w.d.Enabled() || f.Size <= 0 || f.Index < 0 {
+	return w.AddNextGuarded(hash, f, nil, done, guards...)
+}
+
+// AddNextGuarded gives the caller a queue-only withdrawal ticket. Pass a
+// fresh ticket per request. Admission and completion follow AddNext.
+func (w *Warmer) AddNextGuarded(hash string, f File, ticket *NextTicket, done func(), guards ...context.Context) bool {
+	if w == nil || w.nextReady == nil || !w.d.Enabled() || f.Size <= 0 || f.Index < 0 {
 		return false
 	}
 	hash = strings.ToLower(hash)
 	j := &job{hash: hash, noPause: true, guards: append([]context.Context{w.warmContext(hash)}, guards...)}
 	w.mu.Lock()
-	if w.closed || w.stopRequested() || w.tomb[hash] {
+	if w.closed || w.stopRequested() || w.tomb[hash] || ticket.Withdrawn() {
 		w.mu.Unlock()
 		return false
 	}
@@ -525,26 +535,37 @@ func (w *Warmer) AddNext(hash string, f File, done func(), guards ...context.Con
 		return false
 	}
 	j.epoch = w.epoch[hash]
-	nj := nextJob{
-		j:    j,
-		f:    &file{idx: f.Index, size: f.Size, trigger: TriggerNext},
-		done: done,
-	}
-	defer w.mu.Unlock() // serialize the nonblocking send with close
-	w.nextWork.Add(1)
-	select {
-	case w.nextCh <- nj:
-		return true
-	default:
-		w.nextWork.Add(-1)
+	defer w.mu.Unlock()
+	if len(w.nextQueue) == nextQueueMax {
 		w.count(TriggerNext, OutcomeDroppedQueueFull, 1)
 		return false
 	}
+	w.nextWork.Add(1)
+	w.nextQueue = append(w.nextQueue, nextJob{
+		j:      j,
+		f:      &file{idx: f.Index, size: f.Size, trigger: TriggerNext},
+		done:   done,
+		ticket: ticket,
+	})
+	w.nextReady.Signal()
+	return true
 }
 
-// nextWorker runs the next-episode fills, one at a time, until the warmer stops.
+// nextWorker drains accepted callbacks on shutdown. Use the same lock as
+// withdrawal so pruning the queue cannot reorder the surviving requests.
 func (w *Warmer) nextWorker() {
-	for nj := range w.nextCh {
+	for {
+		w.mu.Lock()
+		for len(w.nextQueue) == 0 && !w.closed {
+			w.nextReady.Wait()
+		}
+		if len(w.nextQueue) == 0 {
+			w.mu.Unlock()
+			return
+		}
+		nj := w.nextQueue[0]
+		w.nextQueue = slices.Delete(w.nextQueue, 0, 1)
+		w.mu.Unlock()
 		w.runNext(nj)
 	}
 }
@@ -556,24 +577,32 @@ func (w *Warmer) finishNext(nj nextJob) {
 	}
 }
 
+// DiscardWithdrawnNext releases queue slots even behind a busy worker.
+// It never consults or changes ordinary jobs, removal epochs or policy.
+func (w *Warmer) DiscardWithdrawnNext() {
+	if w != nil {
+		w.sweepNext(false)
+	}
+}
+
 // A long pressure pause must not pin cancelled shows behind the waiting one.
-func (w *Warmer) sweepNext() {
+func (w *Warmer) sweepNext(includePolicy bool) {
 	var stale []nextJob
 	w.mu.Lock()
 	if w.closed || w.stopRequested() {
 		w.mu.Unlock()
 		return
 	}
-	// The sole consumer rotates the original queue once, preserving order.
-	// Senders and close take mu, so each receive guarantees a free slot.
-	for range len(w.nextCh) {
-		nj := <-w.nextCh
-		if w.cancelledLocked(nj.j) {
+	keep := w.nextQueue[:0]
+	for _, nj := range w.nextQueue {
+		if nj.ticket.Withdrawn() || (includePolicy && w.cancelledLocked(nj.j)) {
 			stale = append(stale, nj)
 		} else {
-			w.nextCh <- nj
+			keep = append(keep, nj)
 		}
 	}
+	clear(w.nextQueue[len(keep):])
+	w.nextQueue = keep
 	w.mu.Unlock()
 	for _, nj := range stale {
 		if nj.j.policyCancelled() {
@@ -585,6 +614,10 @@ func (w *Warmer) sweepNext() {
 
 func (w *Warmer) runNext(nj nextJob) {
 	defer w.finishNext(nj)
+	var withdrawn <-chan struct{}
+	if nj.ticket != nil {
+		withdrawn = nj.ticket.done
+	}
 	nj.j.files = []*file{nj.f}
 	nj.j.all = []warmup.FileKey{{Hash: nj.j.hash, FileIdx: nj.f.idx}}
 	for {
@@ -596,6 +629,9 @@ func (w *Warmer) runNext(nj nextJob) {
 			return
 		}
 		if !w.memoryPressure() {
+			if !nj.ticket.dispatch() {
+				return
+			}
 			w.setProtected(nj.j, 1)
 			act := w.attemptSafe(nj.j, nj.f)
 			w.setProtected(nj.j, -1)
@@ -611,8 +647,10 @@ func (w *Warmer) runNext(nj nextJob) {
 		select {
 		case <-w.d.Stop:
 			return
+		case <-withdrawn:
+			return
 		case <-time.After(w.d.ResumePoll):
-			w.sweepNext()
+			w.sweepNext(true)
 		}
 	}
 }

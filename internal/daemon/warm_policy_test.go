@@ -290,7 +290,7 @@ func TestColdPolicyBlocksBothNextEpisodeSidesBeforeRoomCheck(t *testing.T) {
 				t.Error("ran the room check for a cold next episode")
 				return false, nil
 			}
-			e.n.onConfirmedPlay(fk(hashA, 1))
+			e.n.plan(fk(hashA, 1), nil)
 			if len(e.adds) != 0 || e.count(nextError) != 0 {
 				t.Fatalf("next episode recorded invalid results: %v", e.adds)
 			}

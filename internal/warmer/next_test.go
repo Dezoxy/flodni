@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"flodni/internal/warmup"
@@ -144,4 +145,107 @@ func TestAddNextIsNotRetriedAfterACacheFailure(t *testing.T) {
 	if got := e.w.Stats().QueueFiles; got != 0 {
 		t.Fatalf("a failed next-episode fill was queued again: %d files", got)
 	}
+}
+
+func TestNextWithdrawQueuedWhileFilling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		shutdown := make(chan struct{})
+		defer close(shutdown)
+		e := newEnv(t, func(d *Deps) { d.Stop = shutdown })
+		resume := make(chan struct{})
+		e.set(func() {
+			e.fill = func(_ int, req warmup.FillRequest) (warmup.FillResult, error) {
+				if req.Key.FileIdx == 1 && !req.RoomOnly {
+					<-resume
+				}
+				return warmup.FillResult{AlreadyWarm: req.RoomOnly && req.Key.FileIdx != 1}, nil
+			}
+		})
+		var done [nextQueueMax + 2]atomic.Int32
+		add := func(i int, ticket *NextTicket) bool {
+			return e.w.AddNextGuarded("pack", f(i+1), ticket, func() {
+				e.w.Stats()
+				done[i].Add(1)
+			})
+		}
+		active, obsolete := NewNextTicket(), NewNextTicket()
+		if !add(0, active) {
+			t.Fatal("first fill refused")
+		}
+		synctest.Wait()
+		if active.Withdraw() || !add(1, obsolete) {
+			t.Fatal("active fill withdrawn or second refused")
+		}
+		for i := 2; i <= nextQueueMax; i++ {
+			if !add(i, nil) {
+				t.Fatal("queue full early")
+			}
+		}
+		if !obsolete.Withdraw() {
+			t.Fatal("queued job already dispatched")
+		}
+		e.w.DiscardWithdrawnNext()
+		if done[1].Load() != 1 || add(1, obsolete) || !add(nextQueueMax+1, nil) || add(1, nil) {
+			t.Fatal("withdrawal did not release exactly one slot")
+		}
+		close(resume)
+		synctest.Wait()
+		if e.w.NextBusy() || e.nRecs() != nextQueueMax+1 {
+			t.Fatal("lost unrelated work")
+		}
+		for i := range done {
+			if done[i].Load() != 1 {
+				t.Fatal("wrong callback count")
+			}
+		}
+		for i := range e.nRecs() {
+			if e.rec(i).Key.FileIdx == 2 {
+				t.Fatal("recorded obsolete work")
+			}
+		}
+	})
+}
+
+func TestNextWithdrawUnderPressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		shutdown := make(chan struct{})
+		defer close(shutdown)
+		var pressure atomic.Bool
+		pressure.Store(true)
+		e := newEnv(t, func(d *Deps) {
+			d.Stop = shutdown
+			d.MemoryPressure = pressure.Load
+			d.ResumePoll = time.Hour
+		})
+		ticket := NewNextTicket()
+		var done atomic.Int32
+		if !e.w.AddNextGuarded("pack", f(1), ticket, func() { done.Add(1) }) {
+			t.Fatal("next refused")
+		}
+		if e.w.AddCatchup("pack", []File{f(1)}) != 1 || e.w.RetryFile("pack", f(2), true) != "" {
+			t.Fatal("ordinary jobs refused")
+		}
+		synctest.Wait()
+		if !ticket.Withdraw() {
+			t.Fatal("pressure wait counted as active")
+		}
+		synctest.Wait()
+		if e.w.NextBusy() || done.Load() != 1 || e.nWakes()+e.nFills()+e.nRecs() != 0 {
+			t.Fatal("waiting job survived")
+		}
+		if e.w.Stats().QueueFiles != 2 {
+			t.Fatal("withdrawal dropped unrelated work")
+		}
+		pressure.Store(false)
+		time.Sleep(2 * time.Hour)
+		synctest.Wait()
+		if e.nRecs() != 2 || done.Load() != 1 {
+			t.Fatal("ordinary requests did not survive")
+		}
+		for _, trigger := range []string{TriggerManual, TriggerCatchup} {
+			if e.w.Stats().ByTrigger[trigger].Fills[OutcomeWarmed] != 1 {
+				t.Fatalf("lost %s fill", trigger)
+			}
+		}
+	})
 }

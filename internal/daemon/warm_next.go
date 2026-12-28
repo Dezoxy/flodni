@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"flodni/internal/library"
 	"flodni/internal/promtext"
@@ -33,10 +34,11 @@ const (
 	nextNoRoom      = "no_room"      // the cache has no room without evicting
 	nextAlreadyWarm = "already_warm" // both windows are on disk already
 	nextInFlight    = "in_flight"    // a fill for this show is still running
+	nextStopped     = "stopped"      // last source retired before queue admission
 	nextError       = "error"        // the library could not be listed, or the cache cannot be asked
 )
 
-var nextOutcomes = []string{nextQueued, nextNone, nextSameTorrent, nextNoRoom, nextAlreadyWarm, nextInFlight, nextError}
+var nextOutcomes = []string{nextQueued, nextNone, nextSameTorrent, nextNoRoom, nextAlreadyWarm, nextInFlight, nextStopped, nextError}
 
 // nextEpisodeWarm is the decision. Everything it touches is a field, so a test needs no
 // engine, library or cache.
@@ -47,18 +49,20 @@ type nextEpisodeWarm struct {
 	// room asks the cache, fetching and evicting nothing: whether both windows are warm
 	// already, or ErrNoRoom when the windows would not fit.
 	room        func(k warmup.FileKey, size int64) (alreadyWarm bool, err error)
-	add         func(hash string, f warmer.File, done func(), guards ...context.Context) bool
+	add         func(hash string, f warmer.File, ticket *warmer.NextTicket, done func(), guards ...context.Context) bool
 	logf        func(format string, v ...interface{})
 	warmContext func(hash string) context.Context
 	policySkip  func()
+	discard     func()
+	withdrawn   atomic.Int64
 
 	mu       sync.Mutex
-	inflight map[string]bool // by show directory
+	inflight map[string]*nextRequest // by show directory
 	counts   map[string]*atomic.Int64
 }
 
 func newNextEpisodeWarm() *nextEpisodeWarm {
-	n := &nextEpisodeWarm{inflight: map[string]bool{}, counts: map[string]*atomic.Int64{}}
+	n := &nextEpisodeWarm{inflight: map[string]*nextRequest{}, counts: map[string]*atomic.Int64{}}
 	for _, o := range nextOutcomes {
 		n.counts[o] = new(atomic.Int64)
 	}
@@ -101,7 +105,8 @@ func startWarmNext(m *library.Manager) {
 			RoomOnly: true})
 		return res.AlreadyWarm, err
 	}
-	n.add = addWarmer.AddNext
+	n.add = addWarmer.AddNextGuarded
+	n.discard = addWarmer.DiscardWithdrawnNext
 	n.warmContext = backgroundWarmContext
 	n.policySkip = func() { countWarmPolicySkip(warmer.TriggerNext, 1) }
 	n.logf = flog.Logf(logger)
@@ -151,10 +156,117 @@ func (n *nextEpisodeWarm) skipPolicy(guards ...context.Context) {
 	}
 }
 
-// onConfirmedPlay is called, off the webhook's goroutine, for the single file a
-// webhook-confirmed play started. It does nothing with the switch off. A file that is
-// not an episode of the library (a movie) is no show and counts nothing.
-func (n *nextEpisodeWarm) onConfirmedPlay(k warmup.FileKey) {
+// A single precise stop can retire only the generation that owned this
+// file. Multiple live handles might be independent viewers.
+func multipleNextHandles(path string) bool {
+	seen := 0
+	return anyLiveHandleMatching(path, func(*MkvHandle) bool {
+		seen++
+		return seen > 1
+	})
+}
+
+// Gather configuration and handle evidence before any playback locks.
+// The webhook carries its own result through handoff and persistence.
+type nextWarmEvent struct {
+	n        *nextEpisodeWarm
+	received time.Time
+	multiple bool
+	owner    *nextInterest
+}
+
+func (n *nextEpisodeWarm) event(path string, received time.Time) *nextWarmEvent {
+	if n == nil {
+		return nil
+	}
+	if enabled, _ := n.on(); !enabled {
+		return nil
+	}
+	return &nextWarmEvent{n: n, received: received, multiple: multipleNextHandles(path)}
+}
+
+// Called with ps.mu held, after releasing plays.mu. The warming lock
+// never nests playback locks and no callbacks run under either lock.
+func (ev *nextWarmEvent) confirmLocked(ps *PlaybackState, started, play bool) {
+	ev.n.mu.Lock()
+	defer ev.n.mu.Unlock()
+	ev.owner = ps.nextWarm.confirm(ev.received, started, play)
+	if ev.multiple && ev.owner != nil {
+		ev.owner.shared = true
+	}
+}
+
+func (n *nextEpisodeWarm) stopEvent(path string, entries []exactMatchEntry, received time.Time) *nextWarmEvent {
+	for _, e := range entries {
+		if e.path != path && filepath.Base(e.path) == filepath.Base(path) {
+			return nil
+		}
+	}
+	return n.event(path, received)
+}
+
+func (ev *nextWarmEvent) stopLocked(ps *PlaybackState) func() {
+	if ps.OpenedAt.After(ev.received) || ps.SessionStart.After(ev.received) {
+		return nil
+	}
+	if current, _ := app.playbackRegistry.Load(ps.Path); current != ps || ps.removed.Load() {
+		return nil
+	}
+	return ev.n.retire(&ps.nextWarm, ev.received, ev.multiple)
+}
+
+// At most one alternate is retained for a play arriving just before the
+// prior episode's stop. No slot or cache space is reserved for it.
+type nextRequest struct {
+	show                   string
+	key                    warmup.FileKey
+	size                   int64
+	same                   bool
+	sourceGuard, destGuard context.Context
+	ticket                 *warmer.NextTicket
+	holds                  nextHolds
+	alternate              *nextRequest
+}
+
+// Retire synchronously with the stop, but sweep and promote only once
+// the caller has released the playback lock.
+func (n *nextEpisodeWarm) retire(src *nextSource, received time.Time, multiple bool) func() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	h := src.stop(received, multiple)
+	if h == nil {
+		return nil
+	}
+	r := n.inflight[h.show]
+	if r == nil {
+		return nil
+	}
+	if alt := r.alternate; alt != nil && alt.holds.drop(h) {
+		r.alternate = nil
+	}
+	if !r.holds.drop(h) || !r.ticket.Withdraw() {
+		return nil
+	}
+	delete(n.inflight, r.show)
+	alt := r.alternate
+	r.alternate = nil
+	if alt != nil {
+		n.inflight[r.show] = alt
+	}
+	return func() {
+		if n.discard != nil {
+			n.discard()
+		}
+		if alt != nil {
+			// Its play already counted in_flight. Recheck the original
+			// guards and cache room off the webhook goroutine.
+			go n.queue(alt)
+		}
+	}
+}
+
+// plan runs off the webhook goroutine. Movies and disabled warming count nothing.
+func (n *nextEpisodeWarm) plan(k warmup.FileKey, owner *nextInterest) {
 	enabled, sameTorrent := n.on()
 	if !enabled {
 		return
@@ -192,65 +304,103 @@ func (n *nextEpisodeWarm) onConfirmedPlay(k warmup.FileKey) {
 		return
 	}
 	destGuard := n.contextFor(next.Hash)
-	blocked := func() bool {
-		return warmContextBlocked(sourceGuard) || warmContextBlocked(destGuard)
-	}
-	if blocked() {
+	if warmContextBlocked(sourceGuard) || warmContextBlocked(destGuard) {
 		n.skipPolicy(sourceGuard, destGuard)
 		return
 	}
-	if strings.EqualFold(next.Hash, k.Hash) && !sameTorrent {
+	same := strings.EqualFold(next.Hash, k.Hash)
+	if same && !sameTorrent {
 		n.count(nextSameTorrent)
 		return
 	}
+	nk := warmup.FileKey{Hash: strings.ToLower(next.Hash), FileIdx: next.FileIndex}
+	r := &nextRequest{show: show, key: nk, size: next.Size, same: same,
+		sourceGuard: sourceGuard, destGuard: destGuard, ticket: warmer.NewNextTicket()}
 	n.mu.Lock()
-	if n.inflight[show] {
+	if owner != nil {
+		if owner.stopped {
+			n.mu.Unlock()
+			n.count(nextStopped)
+			return
+		}
+		owner.show = show
+	}
+	if current := n.inflight[show]; current != nil {
+		switch {
+		case current.key == nk:
+			current.holds.add(owner)
+		case current.alternate != nil && current.alternate.key == nk:
+			current.alternate.holds.add(owner)
+		case owner != nil:
+			r.holds.add(owner)
+			current.alternate = r
+		}
 		n.mu.Unlock()
 		n.count(nextInFlight)
 		return
 	}
-	n.inflight[show] = true
+	r.holds.add(owner)
+	n.inflight[show] = r
 	n.mu.Unlock()
+	if outcome := n.queue(r); outcome != "" {
+		n.count(outcome)
+	}
+}
+
+func (n *nextEpisodeWarm) queue(r *nextRequest) string {
 	release := func() {
 		n.mu.Lock()
-		delete(n.inflight, show)
+		if n.inflight[r.show] == r {
+			delete(n.inflight, r.show)
+		}
 		n.mu.Unlock()
 	}
-
-	nk := warmup.FileKey{Hash: strings.ToLower(next.Hash), FileIdx: next.FileIndex}
-	if blocked() {
+	blocked := func() bool { return warmContextBlocked(r.sourceGuard) || warmContextBlocked(r.destGuard) }
+	if enabled, same := n.on(); !enabled || r.same && !same || blocked() || r.ticket.Withdrawn() {
 		release()
-		n.skipPolicy(sourceGuard, destGuard)
-		return
+		if r.ticket.Withdrawn() {
+			return nextStopped
+		}
+		n.skipPolicy(r.sourceGuard, r.destGuard)
+		return ""
 	}
-	warm, err := n.room(nk, next.Size)
+	warm, err := n.room(r.key, r.size)
 	switch {
+	case r.ticket.Withdrawn():
+		release()
+		return nextStopped
 	case blocked():
 		release()
-		n.skipPolicy(sourceGuard, destGuard)
-		return
+		n.skipPolicy(r.sourceGuard, r.destGuard)
+		return ""
 	case errors.Is(err, warmup.ErrNoRoom):
 		release()
-		n.count(nextNoRoom)
-		return
+		return nextNoRoom
 	case err != nil:
 		release()
-		n.count(nextError)
 		n.logf("WARNING: [WarmNext] cannot check the cache for the next episode: %v", err)
-		return
+		return nextError
 	case warm:
 		release()
-		n.count(nextAlreadyWarm)
-		return
+		return nextAlreadyWarm
 	}
-	if !n.add(nk.Hash, warmer.File{Index: nk.FileIdx, Size: next.Size}, release, sourceGuard, destGuard) {
+	done := func() {
 		release()
-		if !blocked() {
-			n.count(nextError)
+		if r.ticket.Withdrawn() {
+			n.withdrawn.Add(1)
 		}
-		return
 	}
-	n.count(nextQueued)
+	if !n.add(r.key.Hash, warmer.File{Index: r.key.FileIdx, Size: r.size}, r.ticket, done, r.sourceGuard, r.destGuard) {
+		release()
+		if r.ticket.Withdrawn() {
+			return nextStopped
+		}
+		if blocked() {
+			return ""
+		}
+		return nextError
+	}
+	return nextQueued
 }
 
 func (n *nextEpisodeWarm) count(outcome string) { n.counts[outcome].Add(1) }
@@ -267,6 +417,11 @@ func collectWarmNextProm(w *promtext.Writer, n *nextEpisodeWarm) {
 		s = append(s, promSample(v, lbl("outcome", o)))
 	}
 	w.Counter("flodni_warm_next_episode_total",
-		"Confirmed plays of a library episode seen with warm_next_episode on, by outcome: queued (the next episode's windows were handed to the warmer), no_next (no next episode in the library), same_torrent (the next episode is a file of the playing torrent and warm_next_episode_same_torrent is off), no_room (the cache has no room without evicting), already_warm, in_flight (a fill for the show is still running) and error. Zero while warm_next_episode is off.",
+		"Confirmed plays of a library episode seen with warm_next_episode on, by outcome: queued (the next episode's windows were handed to the warmer), no_next (no next episode in the library), same_torrent (the next episode is a file of the playing torrent and warm_next_episode_same_torrent is off), no_room (the cache has no room without evicting), already_warm, in_flight (a fill for the show is still running), stopped (before admission) and error. Zero while warm_next_episode is off.",
 		s...)
+	var withdrawn int64
+	if n != nil {
+		withdrawn = n.withdrawn.Load()
+	}
+	w.Counter("flodni_warm_next_episode_withdrawn_total", "Accepted next-episode requests withdrawn before first dispatch after the last known source stopped.", promSample(withdrawn))
 }
