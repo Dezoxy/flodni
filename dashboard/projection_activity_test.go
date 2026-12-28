@@ -192,6 +192,70 @@ func TestSessionProjectionViewerBudget(t *testing.T) {
 	}
 }
 
+var filePlaybackDTO = strings.Replace(plexDTO, `"plex"`, `"file_playback"`, 1)
+
+func TestFilePlaybackProjection(t *testing.T) {
+	paused := strings.Replace(filePlaybackDTO, "playing", "paused", 1)
+	const labels = `"viewer_label":"Guest_2","player_label":"Study TV","torrent_shared":true`
+	named := withFields(paused, labels)
+	input := withFields(named, `"stream":[1,1,0,1.25,false],"artwork_key":"`+sampleArtworkKey+`","path":"private"`)
+	want := withFields(named, `"video_decision":"directplay","audio_decision":"directplay","speed":1.25,"throttled":false`)
+	checkSessionProjection(t, activitySession, input+`,"player_label":"Old device",`+activityDTO, want+","+activityDTO)
+	checkSessionProjection(t, activitySession, filePlaybackDTO, filePlaybackDTO)
+	checkSessionProjection(t, activitySession, withFields(paused, `"torrent_shared":true`), paused)
+	checkSessionProjection(t, activitySession, withFields(paused, `"viewer_label":"API_key","player_label":"host.local","stream":[4,2,4,0,true]`), paused)
+	base := strings.Replace(coreJSON, `"open_sessions":0`, `"open_sessions":1`, 1)
+	body := withFields(base, `"sessions_visible":true,"sessions":[`+withFields(activitySession, named)+"]")
+	got, ok := project([]byte(body), false, []string{"Guest", "Study"})
+	if !ok || !bytes.Contains(got, []byte(`"file_playback"`)) || bytes.Contains(got, []byte("_label")) || bytes.Contains(got, []byte("torrent_shared")) {
+		t.Fatal("configured secrets must suppress both labels and the sharing flag")
+	}
+	if _, ok := project([]byte(strings.Replace(body, `"sessions_visible":true`, `"sessions_visible":false`, 1)), false, nil); ok {
+		t.Fatal("accepted file playback with session visibility disabled")
+	}
+}
+
+func TestFilePlaybackProjectionConflicts(t *testing.T) {
+	named := withFields(filePlaybackDTO, `"viewer_label":"Guest"`)
+	match := strings.TrimPrefix(named, `"file_playback":`)
+	for _, row := range []string{
+		strings.Replace(activitySession, "torrent", "usenet", 1),
+		strings.Replace(activitySession, "torrent", "unknown", 1),
+		strings.Replace(activitySession, `"confirmed":true`, `"confirmed":false`, 1),
+	} {
+		checkSessionProjection(t, row, named, "")
+	}
+	for _, extra := range []string{
+		named + "," + plexDTO, named + `,"plex":null`, named + `,"PLEX":{}`,
+		`"file_playback":[` + match + "," + match + "]",
+		named + `,"FILE_PLAYBACK":{}`, plexDTO + `,"File_playback":null`,
+		named + `,"Source":"usenet"`, named + `,"Confirmed":false`,
+		withFields(named, `"Viewer_label":"Other"`), withFields(named, `"viewer_label":"Other"`),
+		withFields(named, `"State":"paused"`), strings.Replace(named, "playing", "private", 1),
+		strings.Replace(named, `"position_ms":0`, `"position_ms":3600001`, 1),
+		strings.Replace(named, "3600000", "9007199254740992", 1), `"file_playback":null`,
+	} {
+		checkSessionProjection(t, activitySession, extra+`,"player_label":"Old device",`+stallsDTO, stallsDTO)
+	}
+	base := strings.Replace(coreJSON, `"open_sessions":0`, `"open_sessions":1`, 1)
+	const visible = `"sessions_visible":true,"sessions":[`
+	for _, alias := range []string{`"Sessions":[]`, `"Sessions_visible":false`, `"Open_sessions":0`} {
+		checkProjection(t, base, visible+withFields(activitySession, named)+"],"+alias, visible+activitySession+"]")
+	}
+}
+
+func TestFilePlaybackProjectionBudget(t *testing.T) {
+	base := strings.Replace(coreJSON, `"open_sessions":0`, `"open_sessions":64`, 1)
+	label := strings.Repeat("é", 32)
+	file := withFields(filePlaybackDTO, `"viewer_label":"`+label+`","player_label":"`+label+`","torrent_shared":true,"stream":[1,1,1,999.999,false]`)
+	row := withFields(activitySession, file+","+activityDTO+","+stallsDTO)
+	body := withFields(base, `"sessions_visible":true,"sessions":[`+strings.Repeat(row+",", 63)+row+"]")
+	got, ok := project([]byte(body), false, nil)
+	if !ok || len(body) > maxSourceBody || len(got) > maxSourceBody || bytes.Count(got, []byte(`"file_playback"`)) != 64 {
+		t.Fatal("64 file observations did not fit the source body budget")
+	}
+}
+
 func TestSessionProjectionPlexStream(t *testing.T) {
 	for _, tc := range []struct{ stream, want string }{
 		{"[2,3,0,1.25,false]", `"video_decision":"copy","audio_decision":"transcode","speed":1.25,"throttled":false`},

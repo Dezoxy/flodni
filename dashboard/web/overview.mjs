@@ -1,4 +1,7 @@
-import { watchVisible, plexDetails, safeText, sessionActivity, sessionStalls, fileKey, continuesSession, lastCheck } from './app.mjs';
+import {
+  watchVisible, plexDetails, filePlayback, webhookPlayer, sessionActivity, sessionStalls, fileKey,
+  continuesSession, lastCheck, mediaTime,
+} from './app.mjs';
 
 export const view = { id: 'overview', title: 'Overview', group: 'Monitor', icon: 'overview', render };
 
@@ -22,6 +25,11 @@ function session(row) {
       !count(row.size_bytes) || ![row.first_byte_ms, row.player_offset, row.ahead_bytes].every(optional)) return null;
   const { title, confirmed, source, first_byte_ms, player_offset, ahead_bytes, size_bytes } = row;
   const result = { title: safeTitle(title), confirmed, source, first_byte_ms, player_offset, ahead_bytes, size_bytes };
+  if (row.file_playback !== undefined) {
+    const file = filePlayback(row);
+    if (file) result.file_playback = file;
+    return result;
+  }
   const { position_ms, duration_ms } = row.plex ?? {};
   if (confirmed && source !== 'unknown' && count(position_ms) && optional(duration_ms) &&
       (duration_ms === null || (duration_ms > 0 && position_ms <= duration_ms))) {
@@ -33,22 +41,24 @@ function session(row) {
 // Use labels and readings from the same confirmed file. The webhook
 // label is torrent-only, and confirmation alone says nothing about pause.
 function feature(row, source, elapsedMs, target) {
-  const plex = plexDetails(source);
+  const combined = !!row.file_playback;
+  const plex = row.file_playback ?? plexDetails(source);
   const known = value => value === 'unknown' ? null : value ?? null;
-  const player = row.source === 'torrent' && safeText(source.player_label, 64) ? source.player_label : null;
-  const activity = sessionActivity(source, elapsedMs);
-  const key = plex && source.plex.artwork_key;
+  const player = webhookPlayer(source);
+  const activity = combined ? null : sessionActivity(source, elapsedMs);
+  const key = !combined && plex && source.plex.artwork_key;
+  const progress = row.file_playback ?? row.plex;
   return {
-    title: row.title, source: row.source, target,
-    firstByte: row.first_byte_ms, ahead: row.ahead_bytes,
-    failed: count(source.failed_reads) ? source.failed_reads : null,
-    slowUntil: sessionStalls(source.recent_stalls, elapsedMs, Date.now())?.slowUntil ?? null,
+    title: row.title, source: row.source, target, combined,
+    firstByte: combined ? null : row.first_byte_ms, ahead: combined ? null : row.ahead_bytes,
+    failed: !combined && count(source.failed_reads) ? source.failed_reads : null,
+    slowUntil: combined ? null : sessionStalls(source.recent_stalls, elapsedMs, Date.now())?.slowUntil ?? null,
     artwork: elapsedMs <= 6000 && typeof key === 'string' && /^[a-f0-9]{32}$/.test(key) ? key : null,
     artworkUntil: Date.now() + 6001 - elapsedMs,
     viewer: plex?.viewer_label ?? null, device: plex?.player_label ?? player ?? known(plex?.client),
     state: known(plex?.state), decision: known(plex?.decision),
     codec: known(plex?.video_codec), resolution: known(plex?.resolution),
-    position: row.plex?.position_ms ?? null, duration: row.plex?.duration_ms ?? null,
+    position: progress?.position_ms ?? null, duration: progress?.duration_ms ?? null,
     delivery: activity?.delivery_bps ?? null,
     deliveryUntil: activity ? Date.now() + 6001 - activity.age_ms - elapsedMs : null,
   };
@@ -71,9 +81,7 @@ export function summary(core, elapsed = 0, receivedAt = Date.now()) {
       const elapsedMs = Math.round(elapsed * 1000);
       const keys = rows.map((row, i) => {
         const original = core.sessions[i];
-        const player = row.confirmed && row.source === 'torrent' && safeText(original.player_label, 64)
-          ? original.player_label : undefined;
-        return fileKey({ ...row, plex: plexDetails(original), player_label: player });
+        return fileKey({ ...row, plex: plexDetails(original), player_label: webhookPlayer(original) });
       });
       for (const [i, row] of rows.entries()) {
         if (!row.confirmed || row.source === 'unknown') continue;
@@ -81,7 +89,8 @@ export function summary(core, elapsed = 0, receivedAt = Date.now()) {
         const key = keys[i];
         const unique = rows.length === core.open_sessions && keys.indexOf(key) === keys.lastIndexOf(key);
         const target = unique && row.title !== 'Hidden title' && count(original.session_age_seconds) && elapsedMs <= 6000
-          ? { key, age: original.session_age_seconds, uptime: core.uptime_seconds, viewer: plexDetails(original)?.viewer_label,
+          ? { key, age: original.session_age_seconds, uptime: core.uptime_seconds,
+            viewer: (row.file_playback ?? plexDetails(original))?.viewer_label,
             sampledAt: receivedAt - elapsedMs, receivedAt } : null;
         features.push(feature(row, original, elapsedMs, target));
         if (features.length === 2) break;
@@ -303,16 +312,11 @@ function resources(body, data) {
   body.replaceChildren(counts, cache, service);
 }
 
-function mediaTime(ms) {
-  const seconds = Math.floor(ms / 1000);
-  const two = n => String(n).padStart(2, '0');
-  const minutes = Math.floor(seconds / 60);
-  return (minutes >= 60 ? Math.floor(minutes / 60) + ':' + two(minutes % 60) : minutes) + ':' + two(seconds % 60);
-}
-
 export function positionMetric(row) {
-  if (!row.plex) return ['Byte offset', size(row.player_offset)];
-  const { position_ms, duration_ms } = row.plex;
+  const progress = row.file_playback ?? row.plex;
+  if (!progress) return ['Byte offset', size(row.player_offset)];
+  const { position_ms, duration_ms } = progress;
+  if (position_ms === null) return ['Plex time', '—'];
   return ['Plex time', mediaTime(position_ms) + (duration_ms === null ? '' : ' / ' + mediaTime(duration_ms))];
 }
 
@@ -323,11 +327,18 @@ function sessionRow(row) {
   const description = el('div', 'ov-title');
   const source = { torrent: 'Torrent', usenet: 'Usenet', unknown: 'Unknown source' }[row.source];
   description.append(el('strong', '', row.title), el('span', 'muted', source + ' · ' + size(row.size_bytes)));
+  if (row.file_playback) {
+    const { viewer_label, player_label, state } = row.file_playback;
+    description.append(el('span', '', [viewer_label, player_label, { playing: 'Playing', paused: 'Paused' }[state]]
+      .filter(Boolean).join(' · ')), el('span', 'muted', 'Multiple opens · Combined file reads'));
+  }
   const status = el('span', 'ov-state', row.confirmed ? 'Confirmed' : 'Open only');
   if (row.confirmed) status.classList.add('ov-confirmed');
   const metrics = el('dl', 'ov-readings');
   const latency = row.first_byte_ms === null ? 'Pending' : number(row.first_byte_ms) + ' ms';
-  for (const [key, value] of [['First byte', latency], positionMetric(row), ['Ahead', size(row.ahead_bytes)]]) {
+  const readings = row.file_playback ? [positionMetric(row)] :
+    [['First byte', latency], positionMetric(row), ['Ahead', size(row.ahead_bytes)]];
+  for (const [key, value] of readings) {
     const metric = el('div');
     metric.append(el('dt', 'muted', key), el('dd', '', value));
     metrics.append(metric);
@@ -433,7 +444,7 @@ export function featureFocus(previous, index, rows) {
   // An unmatched action opens the list only. Preserve its keyboard slot
   // while its visible labels stay unchanged, never upgrade it to a match.
   const next = rows[index];
-  return next && !next.target && ['title', 'source', 'device', 'viewer'].every(key => previous[key] === next[key])
+  return next && !next.target && ['title', 'source', 'device', 'viewer', 'combined'].every(key => previous[key] === next[key])
     ? index : -1;
 }
 
@@ -545,11 +556,12 @@ function featuredSessions(signal, updates, playback, inspectSession) {
       }
       time.append(el('span', '', mediaTime(row.position) + (row.duration === null ? '' : ' / ' + mediaTime(row.duration))));
     }
-    if (row.position === null) {
+    if (!row.combined && row.position === null) {
       if (row.firstByte !== null) time.append(el('span', '', 'First byte ' + number(row.firstByte) + ' ms'));
       if (row.ahead !== null) time.append(el('span', '', size(row.ahead) + ' ahead'));
     }
-    time.append(rate);
+    if (row.combined) time.append(el('strong', '', 'Multiple opens · Combined file reads'));
+    else time.append(rate);
     item.append(time);
     const inspect = el('button', 'ov-inspect');
     inspect.type = 'button';

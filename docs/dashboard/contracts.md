@@ -43,7 +43,7 @@ verified by Core and included in its nonempty email allowlist.
 | `GET /movies-tv.css`, `GET /movies-tv.mjs` | Viewer | Movies and TV assets |
 | `GET /imports.css`, `GET /imports.mjs` | Viewer | Imports assets |
 | `GET /settings.css`, `GET /settings.mjs` | Viewer | Static Settings assets without configuration data |
-| `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.9"}` |
+| `GET /api/version` | Viewer | `200` with JSON such as `{"version":"2026.12.10"}` |
 | `GET /api/core` | Viewer | Core version, uptime, session count, swarm, memory and optional traffic, playback, cache, engine health and Usenet details |
 | `GET /api/artwork` | Viewer | Optional JPEG for a current `plex.artwork_key` supplied in the `X-Flodni-Artwork` header |
 | `GET /api/bridge` | Viewer | Bridge version, job count, truncation flag, up to 200 current jobs, optional grouped totals, process counters, daily events and submission outcomes |
@@ -299,6 +299,12 @@ detail lists distinct webhook labels from confirmed torrent sessions.
 With a separate [viewer opt-in](playback-api.md#optional-plex-viewers),
 `plex.viewer_label` identifies the displayed account or profile on
 a matched row. `plex.torrent_shared` flags a shared torrent rate.
+
+When one Plex session matches several stable opens of one torrent file,
+`file_playback` replaces `plex` and uses the same label settings.
+Dashboard skips the webhook label and artwork for these rows. Read rates
+combine all opens of the file. Two Plex sessions matching the same path
+supply no viewer name.
 
 Dashboard performs no background collection, media reads, torrent
 wakes, tracker or provider probes, LAN discovery or public IP lookups.

@@ -6,14 +6,19 @@ requests. Each merges only after review and all required checks pass.
 
 ## Plex details for a file opened more than once
 
-**[PLANNED]** Keep the viewer, device, state and progress visible when
-one fresh Plex session matches a torrent file opened through several
-handles. Require the exact same file and stable opens. Show that reads
-are combined across opens in Overview, Live network and Playback.
-Keep individual reader timing and rates separate from the viewer.
-Withhold names when more than one Plex session matches the file.
-Keep existing privacy settings, screen sharing and playback controls.
-Test paused playback, duplicate viewers, stale samples and reopens.
+**[IMPLEMENTED]** One fresh
+[Plex match](dashboard/playback-api.md#optional-plex-sessions)
+can show the viewer, device, state and progress when the same torrent
+file stays open through several handles. Overview, Live network and
+Playback label combined file reads and withhold individual measurements.
+Multiple matching Plex sessions supply no names. The existing display
+settings, numeric screen sharing and playback controls stay in place.
+
+**[SIMULATED]** With a private test torrent and two real FUSE opens,
+one simulated paused session showed its details in both APIs. A second
+Plex session removed the names. Closing one handle restored individual
+measurements on the next unique match. Tests cover stale samples, new
+opens, opt-outs and old device labels.
 
 ## Core, Dashboard and Bridge reliability plan
 

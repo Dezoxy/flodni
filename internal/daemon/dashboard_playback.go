@@ -16,7 +16,8 @@ type dashboardSession struct {
 	Activity     *dashboardActivity `json:"activity,omitempty"`
 	RecentStalls []dashboardStall   `json:"recent_stalls,omitempty"`
 
-	Plex *dashboardPlexPlayback `json:"plex,omitempty"`
+	Plex         *dashboardPlexPlayback `json:"plex,omitempty"`
+	FilePlayback *dashboardPlexPlayback `json:"file_playback,omitempty"`
 
 	PlayerLabel       string `json:"player_label,omitempty"`
 	Title             string `json:"title"`

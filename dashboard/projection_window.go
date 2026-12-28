@@ -45,6 +45,12 @@ func projectPlaybackWindow(in fields, sessions []output) {
 		s := sessions[i]
 		plex, matched := s["plex"].(output)
 		flags, ok := read[int](row[3])
+		// A file observation never carries an individual reader's timing.
+		// Keep unrelated timelines when only this row contradicts the match.
+		if s["file_playback"] != nil && (flags != 2 || string(row[0]) != "null" ||
+			string(row[1]) != "null" || string(row[2]) != "null") {
+			continue
+		}
 		if !ok || flags < 0 || flags > 5 || flags == 3 || s["source"] == "unknown" ||
 			matched && age == nil || flags&1 != 0 && plex["state"] != "unknown" ||
 			flags == 2 && matched || flags&4 != 0 && s["source"] != "torrent" {

@@ -30,6 +30,39 @@ func TestPlaybackWindowProjection(t *testing.T) {
 		rows(withFields(activitySession, `"timeline":{"pending_ms":0,"seek_age_ms":null,"failure_age_ms":null,"plex_age_ms":null,"buffering":false,"ambiguous":false}`)))
 }
 
+func TestFilePlaybackWindowProjection(t *testing.T) {
+	base := strings.Replace(coreJSON, `"open_sessions":0`, `"open_sessions":2`, 1)
+	file := withFields(activitySession, withFields(filePlaybackDTO, `"viewer_label":"Guest","player_label":"Tablet"`))
+	reader := withFields(activitySession, plexDTO)
+	rows := func(first, second string) string {
+		return `"sessions_visible":true,"sessions":[` + first + "," + second + "]"
+	}
+	const duplicate = `[null,null,null,2]`
+	const window = `"playback_window":{"schema":1,"plex_age_ms":100,"sessions":[` + duplicate + `,[0,12,null,0]]}`
+	const ambiguous = `"timeline":{"pending_ms":null,"seek_age_ms":null,"failure_age_ms":null,"plex_age_ms":null,"buffering":false,"ambiguous":true}`
+	timed := withFields(reader, `"timeline":{"pending_ms":0,"seek_age_ms":12,"failure_age_ms":null,"plex_age_ms":100,"buffering":false,"ambiguous":false}`)
+	input := rows(file, reader)
+	checkProjection(t, base, input+","+window, rows(withFields(file, ambiguous), timed))
+	// Older Core responses can carry a webhook device even without a
+	// unique Plex match. Only a single open may use that fallback.
+	legacy := withFields(activitySession, `"player_label":"Old device"`)
+	const individual = `"timeline":{"pending_ms":0,"seek_age_ms":12,"failure_age_ms":null,"plex_age_ms":null,"buffering":false,"ambiguous":false}`
+	noAge := strings.Replace(window, "100", "null", 1)
+	checkProjection(t, base, rows(legacy, legacy)+","+noAge, rows(withFields(activitySession, ambiguous), withFields(legacy, individual)))
+	checkProjection(t, base, rows(file, activitySession)+","+noAge, rows(withFields(file, ambiguous), withFields(activitySession, individual)))
+	for _, invalid := range []string{"null", "[null,null,null,0]", "[null,null,null,4]", "[0,null,null,2]", "[null,null,null,1]"} {
+		checkProjection(t, base, input+","+strings.Replace(window, duplicate, invalid, 1), rows(activitySession, timed))
+	}
+	for _, bad := range []string{
+		`"playback_window":null`, strings.Replace(window, "100", "10000", 1),
+		strings.Replace(window, duplicate+",", "", 1), window + `,"Playback_window":{}`,
+		window + "," + strings.Replace(window, "playback_window", "PLAYBACK_WINDOW", 1),
+		strings.Replace(window, "playback_window", "Playback_window", 1), window + `,"Sessions":[]`,
+	} {
+		checkProjection(t, base, input+","+bad, rows(activitySession, reader))
+	}
+}
+
 func TestPlaybackFailureTimingProjection(t *testing.T) {
 	const last = `["2028-02-29T04:30Z","v2028.2.0","interrupted",1,1,2400]`
 	base := visibleHistory + "," + playHistory(dailyPlay, recentPlay+","+recentPlay+","+last+","+missedStart)

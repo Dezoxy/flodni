@@ -54,9 +54,11 @@ type dashboardPlexPlayback struct {
 }
 
 type dashboardPlexSample struct {
-	at     time.Time
-	config *config.Config
-	rows   map[dashboardPlexOpen]dashboardPlexPlayback
+	at        time.Time
+	config    *config.Config
+	rows      map[dashboardPlexOpen]dashboardPlexPlayback
+	files     map[string]dashboardPlexPlayback // display only, keyed by mapped path
+	ambiguous map[string]bool                  // duplicate Plex sessions veto the webhook label
 	// Include observed but unmatched opens, so a scanner can be distinguished
 	// from a new reader whose generation has never been polled.
 	observed map[dashboardPlexOpen]bool
@@ -123,9 +125,13 @@ func (p *dashboardPlexPoller) snapshotAt(now time.Time) map[dashboardPlexOpen]da
 }
 
 func (p *dashboardPlexPoller) snapshotWithin(now time.Time, limit int, census map[uint64]dashboardPlexOpen) map[dashboardPlexOpen]dashboardPlexPlayback {
-	sample := p.latest.Load()
-	fresh := sample != nil && dashboardPlexEnabled() && sample.config == gc() && now.Sub(sample.at) < 2*dashboardPlexInterval
-	if !fresh && limit == 0 {
+	sample := p.freshSample(now)
+	// A display-only poll carries no evidence for the reader census,
+	// even if the matched file has since closed.
+	if sample != nil && len(sample.rows) == 0 {
+		sample = nil
+	}
+	if sample == nil && limit == 0 {
 		return nil
 	}
 	var open []dashboardPlexOpen
@@ -137,7 +143,7 @@ func (p *dashboardPlexPoller) snapshotWithin(now time.Time, limit int, census ma
 	// The poller clears its sample after the last close. Only a complete
 	// empty census proves idle without playback evidence. Check before
 	// excluding ambiguous paths, since those still have live handles.
-	if !fresh {
+	if sample == nil {
 		if open != nil && len(open) == 0 {
 			return map[dashboardPlexOpen]dashboardPlexPlayback{}
 		}
@@ -152,6 +158,10 @@ func (p *dashboardPlexPoller) snapshotWithin(now time.Time, limit int, census ma
 			if reader.row.usenetID != 0 {
 				continue
 			}
+			// A file-level observation cannot establish active-reader coverage.
+			if _, grouped := sample.files[reader.Path]; grouped {
+				return nil
+			}
 			if !sample.observed[reader] || reader.ID == 0 || reader.OpenedAt <= 0 || census[reader.ID].ID != 0 {
 				return nil
 			}
@@ -161,22 +171,34 @@ func (p *dashboardPlexPoller) snapshotWithin(now time.Time, limit int, census ma
 	rows := make(map[dashboardPlexOpen]dashboardPlexPlayback, len(sample.rows))
 	for _, reader := range readers {
 		if playback, ok := sample.rows[reader]; ok {
-			if !playerLabelsEnabled() {
-				playback.PlayerLabel = ""
-			}
-			if !dashboardPlexViewersEnabled() {
-				playback.ViewerLabel = ""
-			}
-			if playback.artwork != nil && dashboardArtworkEnabled() {
-				if image := playback.artwork.ready.Load(); image != nil {
-					playback.ArtworkKey = image.key
-				}
-			}
-			playback.observedAt = sample.at
-			rows[reader] = playback
+			rows[reader] = sample.project(playback)
 		}
 	}
 	return rows
+}
+
+func (p *dashboardPlexPoller) freshSample(now time.Time) *dashboardPlexSample {
+	sample := p.latest.Load()
+	if sample == nil || !dashboardPlexEnabled() || sample.config != gc() || now.Sub(sample.at) >= 2*dashboardPlexInterval {
+		return nil
+	}
+	return sample
+}
+
+func (sample *dashboardPlexSample) project(playback dashboardPlexPlayback) dashboardPlexPlayback {
+	if !playerLabelsEnabled() {
+		playback.PlayerLabel = ""
+	}
+	if !dashboardPlexViewersEnabled() {
+		playback.ViewerLabel = ""
+	}
+	if playback.artwork != nil && dashboardArtworkEnabled() {
+		if image := playback.artwork.ready.Load(); image != nil {
+			playback.ArtworkKey = image.key
+		}
+	}
+	playback.observedAt = sample.at
+	return playback
 }
 
 func (p *dashboardPlexPoller) uniqueOpens() map[string]dashboardPlexOpen {
@@ -184,28 +206,55 @@ func (p *dashboardPlexPoller) uniqueOpens() map[string]dashboardPlexOpen {
 }
 
 func uniquePlexOpens(open []dashboardPlexOpen) map[string]dashboardPlexOpen {
-	if open == nil || len(open) > dashboardSessionLimit {
+	groups := plexOpenGroups(open)
+	if groups == nil {
 		return nil
 	}
-	single := make(map[string]dashboardPlexOpen, len(open))
-	for _, reader := range open {
-		if _, ok := single[reader.Path]; ok || reader.ID == 0 || reader.OpenedAt <= 0 {
-			single[reader.Path] = dashboardPlexOpen{}
-		} else {
-			single[reader.Path] = reader
-		}
-	}
-	for path, reader := range single {
-		if reader.ID == 0 {
-			delete(single, path)
+	single := make(map[string]dashboardPlexOpen, len(groups))
+	for path, group := range groups {
+		if len(group) == 1 {
+			single[path] = group[0]
 		}
 	}
 	return single
 }
 
+// Multiple opens can identify a file only when every generation is
+// distinct and belongs to the same physical torrent stub and hash.
+func plexOpenGroups(open []dashboardPlexOpen) map[string][]dashboardPlexOpen {
+	if open == nil || len(open) > dashboardSessionLimit {
+		return nil
+	}
+	groups := make(map[string][]dashboardPlexOpen, len(open))
+	for _, reader := range open {
+		groups[reader.Path] = append(groups[reader.Path], reader)
+	}
+	for path, group := range groups {
+		if !validPlexGroup(group) {
+			delete(groups, path)
+		}
+	}
+	return groups
+}
+
+func validPlexGroup(group []dashboardPlexOpen) bool {
+	key := group[0].row
+	if len(group) > 1 && (key.usenetID != 0 || key.path == "" || !dashboardHash.MatchString(key.hash)) {
+		return false
+	}
+	seen := make(map[uint64]bool)
+	for _, reader := range group {
+		if reader.ID == 0 || reader.OpenedAt <= 0 || reader.row != key || seen[reader.ID] {
+			return false
+		}
+		seen[reader.ID] = true
+	}
+	return true
+}
+
 func (p *dashboardPlexPoller) refresh(ctx context.Context) {
 	sample := p.poll(ctx)
-	if sample == nil {
+	if sample == nil || len(sample.rows) == 0 && len(sample.files) == 0 {
 		p.metadata = dashboardPlexMetadata{}
 	}
 	p.latest.Store(sample)
@@ -226,8 +275,8 @@ func (p *dashboardPlexPoller) poll(ctx context.Context) *dashboardPlexSample {
 		return nil
 	}
 	open := p.open()
-	readers := uniquePlexOpens(open)
-	if len(readers) == 0 {
+	groups := plexOpenGroups(open)
+	if len(groups) == 0 {
 		return nil
 	}
 	at := time.Now()
@@ -237,7 +286,9 @@ func (p *dashboardPlexPoller) poll(ctx context.Context) *dashboardPlexSample {
 	}
 	idCounts := p.resolveMissingFiles(ctx, base, cfg, videos)
 	matcher := subtitlePartMatcher{mount: mount, pathMap: cfg.PlexPathMap}
-	rows := make(map[dashboardPlexOpen]dashboardPlexPlayback)
+	matches := make(map[string]dashboardPlexPlayback)
+	seen := make(map[string]bool)
+	ambiguous := make(map[string]bool)
 	// Consume the path on its first appearance, even if the entry itself
 	// cannot supply playback data. A second occurrence revokes any result.
 	for _, video := range videos {
@@ -247,31 +298,42 @@ func (p *dashboardPlexPoller) poll(ctx context.Context) *dashboardPlexSample {
 					return nil
 				}
 				path := dashboardPlexPath(&matcher, part.File)
-				reader, ok := readers[path]
-				if !ok || path == "" {
+				group := groups[path]
+				if len(group) == 0 || path == "" {
 					continue
 				}
 				ids := dashboardPlexIDs{video.RatingKey, media.ID, part.ID}
-				if _, seen := rows[reader]; seen || idCounts[ids] > 1 || len(video.Media) != 1 || len(media.Part) != 1 {
-					delete(rows, reader)
-					delete(readers, path)
+				if seen[path] || idCounts[ids] > 1 {
+					delete(matches, path)
+					ambiguous[path] = true
+					delete(groups, path)
+					continue
+				}
+				seen[path] = true
+				if len(video.Media) != 1 || len(media.Part) != 1 {
 					continue
 				}
 				playback, valid := video.project()
 				if !valid {
-					delete(readers, path)
 					continue
 				}
 				playback.title = dashboardPlexTitle(video.Title, cfg.Plex.Token)
-				if dashboardArtworkEnabled() && (playback.State == "playing" || playback.State == "paused") {
-					playback.artwork = p.artworkFor(cfg, base, reader, video)
+				if len(group) == 1 && dashboardArtworkEnabled() && (playback.State == "playing" || playback.State == "paused") {
+					playback.artwork = p.artworkFor(cfg, base, group[0], video)
 				}
-				rows[reader] = playback
+				matches[path] = playback
 			}
 		}
 	}
-	if len(rows) == 0 {
+	if len(matches) == 0 && len(ambiguous) == 0 {
 		return nil
+	}
+	rows := make(map[dashboardPlexOpen]dashboardPlexPlayback)
+	for path, playback := range matches {
+		if group := groups[path]; len(group) == 1 {
+			rows[group[0]] = playback
+			delete(matches, path)
+		}
 	}
 	observed := make(map[dashboardPlexOpen]bool, len(open))
 	for _, reader := range open {
@@ -279,7 +341,7 @@ func (p *dashboardPlexPoller) poll(ctx context.Context) *dashboardPlexSample {
 			observed[reader] = true
 		}
 	}
-	return &dashboardPlexSample{at: at, config: cfg, rows: rows, observed: observed}
+	return &dashboardPlexSample{at: at, config: cfg, rows: rows, files: matches, observed: observed, ambiguous: ambiguous}
 }
 
 func (p *dashboardPlexPoller) fetchVideos(ctx context.Context, endpoint *url.URL, token string) []dashboardPlexVideo {

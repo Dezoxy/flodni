@@ -63,7 +63,7 @@ extension without discarding the underlying sessions or history.
   `timeline` on each matched row. It carries nullable `pending_ms`,
   `seek_age_ms`, `failure_age_ms` and `plex_age_ms`, boolean `buffering`
   and `ambiguous`, and optional `shared_history`. Buffering requires a
-  confirmed Plex observation. No player age means no matched report.
+  confirmed Plex observation. No player age means no single-handle report.
 - [Failure timing](core.md#anonymous-playback-history) stays in
   `playback_failure_timing`. Dashboard checks phase, relative times,
   failure count and recovery eligibility before associating the tuples
@@ -95,6 +95,15 @@ only on confirmed torrent and Usenet rows. A malformed optional group
 leaves the other groups and the rest of the session available. For
 torrents, `last_read_end` requires a known start and both offsets inside
 the file, including its exclusive end.
+
+On a confirmed torrent row, `file_playback` uses the same checks for
+playback details, stream decisions and labels as `plex`. Dashboard omits
+both if they occur together. It drops the webhook player label and any
+artwork key for a file match. If Core includes a playback window, the
+corresponding row must report multiple opens with all three times null.
+Otherwise Dashboard withholds the file match. A valid file match can
+stand alone when Core omits the window.
+An ambiguous timeline also rules out a webhook label without a file match.
 
 For [Plex stream decisions](playback-api.md#plex-stream-decisions),
 Dashboard checks the five values together. The viewer receives optional

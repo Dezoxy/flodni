@@ -21,7 +21,8 @@ media scan can contribute to either count.
 |---|---|
 | `title` | Display label up to 160 UTF-8 bytes, or `Hidden title`. |
 | `player_label` | Optional screened Plex player title, up to 64 UTF-8 bytes. See [player labels](#optional-player-labels). |
-| `plex` | Optional [Plex observation](#optional-plex-sessions) for an exact match. |
+| `plex` | Optional [Plex observation](#optional-plex-sessions) for one exact open handle. |
+| `file_playback` | Optional Plex observation for one torrent file with multiple open handles. Mutually exclusive with `plex`. |
 | `source` | `torrent`, `usenet` or `unknown`. |
 | `size_bytes`, `bytes_served` | File size and cumulative bytes served. Rereads can push the second value past the first. |
 | `first_byte_ms` | Milliseconds from session opening to first data, null until then. |
@@ -83,7 +84,7 @@ the visible rows. Each entry is null when unavailable or a tuple of
   with flag 1. Zero means no flags.
 - The object's `plex_age_ms` is the age of the existing Plex poll in
   milliseconds, below 10000, or null. It applies only to rows with a
-  confirmed Plex match. Player polling and viewer labels keep their
+  confirmed single-handle `plex` match. Polling and viewer labels keep their
   existing independent opt-ins.
 
 Core compares the live handles before and after the sample. It uses
@@ -145,6 +146,11 @@ expired labels from memory even if nobody requests a summary. Labels
 stay out of logs, the state database, general session records and history.
 Webhook labels alone make no additional Plex requests.
 
+With Plex polling enabled, Core keeps the webhook label only when it
+can verify one live open for that file and no fresh poll shows multiple
+matching Plex sessions. Dashboard also hides webhook labels for rows
+marked as multiple opens, even if Core has polling turned off.
+
 ## Optional Plex sessions
 
 Set `FLODNI_DASHBOARD_PLEX_SESSIONS=1` on Core and restart to enable this
@@ -169,19 +175,28 @@ from the current session. A failed lookup leaves that session unmatched.
 Core compares exact virtual paths under the mounted root. For a different
 Plex namespace, configure `plex_path_map`. A mapped library link may
 point to a virtual path. Core reads the link without opening the media.
-A match needs one live handle and one Plex item with one media file and
-one part. Duplicate paths, ambiguous items and basename-only matches
-supply no details. Core rejects incomplete samples, including more than
-64 open handles across both sources or more than 64 Plex items or parts.
-It rechecks the handle generation and uniqueness before displaying a
-match. A failed poll, release, reopen or sample age of ten seconds
-removes the observation from the summary.
+A match needs exactly one Plex item with one media file and one part.
+Two sessions for the same path, ambiguous items and basename-only matches
+supply no Plex details. Core rejects incomplete samples, including more
+than 64 open handles across both sources or more than 64 Plex items or
+parts.
+
+- One live handle can supply `plex` for a torrent or Usenet file.
+- Several handles can supply `file_playback` only when they share the
+  exact mapped path, physical stub and torrent hash. Each handle must
+  have a distinct ID and a known opening time. Core checks that the
+  same set of opens is still present before displaying the match.
+  Reads combine all opens, including possible scans. The observation
+  cannot identify which handle belongs to the viewer.
+
+A failed poll, changed set of opens for the path, reopen or sample age
+of ten seconds removes the observation from the summary.
 
 A match sets `confirmed` on the displayed row only. Playback controls,
 reader budgets and webhook state are unchanged. Core can replace
 `Hidden title` with a screened Plex media title up to 160 UTF-8 bytes.
-A usable stub title takes precedence. The nested `plex` object includes
-the following fields.
+A usable stub title takes precedence. The two objects use the same fields
+except that only `plex` can carry artwork.
 
 | Field | Meaning |
 |---|---|
@@ -206,7 +221,7 @@ The existing `decision` remains the overall result. For example, copying
 both video and audio can indicate a remux even if Plex labels the part
 as transcoded.
 
-When any stream measurement is available, `plex.stream` is a five-value
+When any stream measurement is available, the nested `stream` is a five-value
 array. The compact form keeps 64 sessions within the summary size budget.
 
 | Index | Source field | Value |
@@ -258,8 +273,8 @@ to disable it. **Every authenticated Core reader and connected Dashboard
 viewer can see the available images.** A picture can identify a title
 even if the text is hidden. Viewer and player labels remain independent.
 
-Core prepares images for fresh, unique matches in the playing or paused
-state, even with no Dashboard open. It accepts a Plex artwork path only
+Core prepares images for fresh single-handle matches in the playing or
+paused state, even with no Dashboard open. It accepts a Plex artwork path only
 for the matched item or, for an episode, its series. Core contacts the
 configured Plex server using its existing credentials. Plex may fetch
 missing artwork from its providers or update its own cache.

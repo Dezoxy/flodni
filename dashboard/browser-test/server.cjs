@@ -200,7 +200,7 @@ function concurrentCore({ delivery = 3000000, expiring }) {
 
 // One profile on two devices, a missing match, an expired sample and
 // measured zero. The remaining sessions fill out the visible row limit.
-function readerGroup({ count, reverse, duplicate, ramOnly, expiring, advance = 0 }) {
+function readerGroup({ count, reverse, duplicate, ramOnly, expiring, advance = 0, multiple }) {
   const [torrent, paused, unmatched] = concurrentCore({}).sessions;
   const sessions = Array.from({ length: count }, (_, i) => {
     if (i === 1) return {
@@ -217,6 +217,14 @@ function readerGroup({ count, reverse, duplicate, ramOnly, expiring, advance = 0
     };
   });
   for (const session of sessions) session.session_age_seconds += advance;
+  if (multiple) {
+    const file = { ...torrent, title: 'Paper Moons', plex: undefined, player_label: undefined };
+    if (multiple === 'matched') file.file_playback = { ...paused.plex, player_label: 'Tablet',
+      viewer_label: 'Meadow', stream: [2, 3, 0, 1.25, false] };
+    else file.player_label = 'Old device';
+    return { ...core, open_sessions: 2, sessions: [sessions[0], file],
+      playback_window: { schema: 1, plex_age_ms: 1000, sessions: [[0, 1500, null, 0], [null, null, null, 2]] } };
+  }
   if (expiring) sessions[0].recent_stalls[0].age_ms = 29000;
   if (duplicate) sessions[1] = sessions[0];
   if (reverse) sessions.reverse();
