@@ -55,6 +55,44 @@ use the same sample as the summary and are null without a matching torrent
 or when `swarm.age_seconds` exceeds 45. An unknown seeder count remains null.
 Multiple sessions can share one swarm, so summing row rates can overcount.
 
+## Live playback window
+
+**Implemented in Core.** The optional top-level `playback_window` object
+requires authenticated read access and a complete list of sessions.
+Its `schema` is 1. Its `sessions` array has the same length and order as
+the visible rows. Each entry is null when unavailable or a tuple of
+`[pending_ms, seek_age_ms, failure_age_ms, flags]`.
+
+- Times are integer milliseconds from 0 to 60000. The oldest pending
+  local demand read uses 60000 for a minute or more. Null means no
+  pending read on a uniquely matched handle. A zero is a measured
+  duration below one millisecond.
+- The other times give the ages of the latest measured read offset jump
+  and terminal failure. Null means no usable event in the last minute.
+  Torrent timing uses the current play interval and the same terminal
+  replies as [failure timing](core.md#anonymous-playback-history).
+  A failed checked demand with a matched terminal reply can have timing
+  even when the torrent session reports zero swarm failures in
+  `failed_reads`. Usenet uses successful noncontiguous demand reads and
+  failed replies on the individual handle. Its failure time requires a
+  positive `failed_reads` count.
+- Flag 1 marks a Plex buffering report. The existing `plex.state` remains
+  `unknown` for that report. Flag 2 alone indicates multiple opens.
+  In that case all times are null. Flag 4 excludes session-wide history
+  from the combined view after a reopen, resume or replay. It can combine
+  with flag 1. Zero means no flags.
+- The object's `plex_age_ms` is the age of the existing Plex poll in
+  milliseconds, below 10000, or null. It applies only to rows with a
+  confirmed Plex match. Player polling and viewer labels keep their
+  existing independent opt-ins.
+
+Core compares the live handles before and after the sample. It uses
+at most 64 live handles, visits up to 128 torrent handle entries and
+checks up to 128 in-flight reads. A capped or changing census can leave
+the window unavailable. Core stores no new log, identifier or checkpoint.
+The UI orders events within this response only. Timing is approximate
+because Core samples the player, file reads and available data separately.
+
 ## Coverage and privacy
 
 Core recognizes movie and episode stub names with the expected torrent

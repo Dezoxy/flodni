@@ -48,8 +48,10 @@ func TestDashboardTrafficBodyBudget(t *testing.T) {
 	body.EngineHealth = fullEngineHealth(t)
 	body.PlaybackHistory = maxPlaybackHistory(t)
 	body.FailureTiming = maxPlaybackTiming(t)
+	body.Window = &dashboardWindow{Schema: 1, PlexAgeMS: new(int64(9999))}
 	for range dashboardSessionLimit {
 		body.Sessions = append(body.Sessions, row)
+		body.Window.Sessions = append(body.Window.Sessions, &[4]any{60000, 60000, 60000, 1})
 	}
 	buf, err := json.Marshal(body)
 	if err != nil {

@@ -109,6 +109,8 @@
 .rel-incidents :is(th, td):is(:nth-child(2), :nth-child(3)) { text-align: left; }
 .rel-counts summary { cursor: pointer; color: var(--focus); font-weight: 600; font-size: .95rem; }
 .rel-counts summary:hover { background: var(--input); }
+.rel-timing { display: grid; gap: 2px; font-size: .88rem; }
+.rel-timing strong { font-weight: 600; }
 .rel-incidents { scroll-margin-block-start: var(--gutter); }
 .rel-controls, .rel-day-filter {
   max-width: 100%;
@@ -153,6 +155,8 @@
     padding: 14px var(--gutter);
     text-align: left;
   }
+  .rel-incidents td:last-child { grid-column: span 2; }
+  .rel-timing { display: flex; flex-wrap: wrap; gap: 2px 12px; }
   .rel-table tbody tr:nth-child(even) { background: var(--input); }
   .rel-table tbody tr > :is(th, td) { padding: 0; }
   .rel-table tbody th { grid-column: 1/-1; font-size: 1rem; }

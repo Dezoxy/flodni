@@ -235,6 +235,7 @@ type TTFFSession struct {
 	refusedReads          atomic.Int64
 	confirmedAfterRefusal atomic.Bool
 
+	sharedOpens  atomic.Bool  // separate FUSE opens contributed to this Dashboard history
 	opening      atomic.Int32 // registered Opens not yet visible in activeHandles
 	closeOnce    sync.Once
 	closed       atomic.Bool
@@ -702,6 +703,9 @@ func publishSession(ns *TTFFSession, source *readahead.Source) *TTFFSession {
 			return nil // a new Open won the race with a resume
 		}
 		s.opening.Add(ns.opening.Load())
+		if ns.opening.Load() != 0 {
+			s.sharedOpens.Store(true)
+		}
 		if ps != nil && ps.IsHealthy {
 			s.confirmed.Store(true)
 		}

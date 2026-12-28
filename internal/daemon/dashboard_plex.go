@@ -35,6 +35,7 @@ type dashboardPlexOpen struct {
 
 type dashboardPlexPlayback struct {
 	title         string
+	observedAt    time.Time
 	buffering     bool // Keep the existing public state vocabulary.
 	artwork       *dashboardArtwork
 	ArtworkKey    string  `json:"artwork_key,omitempty"`
@@ -171,6 +172,7 @@ func (p *dashboardPlexPoller) snapshotWithin(now time.Time, limit int, census ma
 					playback.ArtworkKey = image.key
 				}
 			}
+			playback.observedAt = sample.at
 			rows[reader] = playback
 		}
 	}

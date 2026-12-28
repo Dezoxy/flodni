@@ -187,6 +187,9 @@ func coreFields(in fields, out output, secrets []string) bool {
 		sessions[i] = data
 	}
 	if visible {
+		if int64(len(sessions)) == out["open_sessions"].(int64) && !plexAlias(in, "sessions") {
+			projectPlaybackWindow(in, sessions)
+		}
 		projectEngineHealth(in, out)
 		projectIntegrity(in, out)
 		projectUsenetBody(in, out)
@@ -195,6 +198,7 @@ func coreFields(in fields, out output, secrets []string) bool {
 	if visible {
 		if history := playbackHistoryProjection(object(in["playback_history"])); history != nil {
 			out["playback_history"] = history
+			projectFailureTiming(in, out, history["incidents"].([][]any))
 		}
 	}
 	return true

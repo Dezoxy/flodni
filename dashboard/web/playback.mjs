@@ -66,6 +66,50 @@ function addStream(plex, reported) {
   if (typeof throttled === 'boolean') plex.throttled = throttled;
 }
 
+// All event times refer to this response alone. A refresh can match a
+// different viewer or open, even when the displayed file name is identical.
+function addTimeline(row, t, elapsed, now) {
+  if (!t || row.source === 'unknown' || count(elapsed) === null) return;
+  const { pending_ms, seek_age_ms, failure_age_ms, plex_age_ms, buffering, ambiguous, shared_history } = t;
+  const events = [pending_ms, seek_age_ms, failure_age_ms];
+  if (!events.every(n => n === null || (count(n) !== null && n <= 60000)) ||
+      typeof buffering !== 'boolean' || typeof ambiguous !== 'boolean' ||
+      (shared_history !== undefined && (shared_history !== true || row.source !== 'torrent')) ||
+      (ambiguous && (row.plex || events.some(n => n !== null) || shared_history)) ||
+      (failure_age_ms !== null && row.source === 'usenet' && !row.failed_reads) ||
+      (buffering && row.plex?.state !== 'unknown') ||
+      (row.plex ? count(plex_age_ms) === null || plex_age_ms >= 10000 : plex_age_ms !== null)) return;
+  // A stale report cannot make this session's earlier reads attributable.
+  if (ambiguous || shared_history) row.excludeHistory = true;
+  if (elapsed > 6000 || (row.plex && plex_age_ms + elapsed >= 10000)) return;
+  row.timeline = { pending_ms, seek_age_ms, failure_age_ms, plex_age_ms, buffering, ambiguous, shared_history };
+  row.timelineUntil = now - elapsed + Math.min(6001, 10000 - plex_age_ms);
+}
+
+export function timelineEvents(row) {
+  const t = row.timeline;
+  if (!t || t.ambiguous) return [];
+  const events = [];
+  if (t.seek_age_ms !== null) events.push({ age: t.seek_age_ms, label: 'Read offset jump' });
+  if (!t.shared_history) {
+    for (const stall of row.recent_stalls ?? []) {
+      if (stall.age_ms <= 60000) events.push({ age: stall.age_ms, kind: 'slow',
+        label: 'Slow read · ' + time(stall.duration_ms) + (stall.after_seek ? ' after seek' : '') });
+    }
+  }
+  if (t.pending_ms !== null) events.push({ age: t.pending_ms, label: 'Oldest pending read began', kind: 'pending' });
+  if (row.plex) {
+    const state = t.buffering ? 'buffering' : row.plex.state;
+    events.push({ age: t.plex_age_ms, kind: 'player',
+      label: state === 'unknown' ? 'Plex state unknown' : 'Plex reported ' + state });
+  }
+  if (t.failure_age_ms !== null) events.push({ age: t.failure_age_ms, kind: 'failure', label: 'Terminal read failure' });
+  if (!t.shared_history && row.ahead_bytes !== null) {
+    events.push({ age: 0, label: formatBytes(row.ahead_bytes) + ' available ahead' });
+  }
+  return events.sort((a, b) => b.age - a.age);
+}
+
 export function playback(core, elapsedMs = 0, now = Date.now()) {
   const total = count(core?.open_sessions);
   if (total === null) return message('invalid');
@@ -101,7 +145,8 @@ export function playback(core, elapsedMs = 0, now = Date.now()) {
     if (row.rate_bps !== null) row.swarmAge = age;
     addDelivery(row, session, elapsedMs, now);
     Object.assign(row, sessionStalls(session.recent_stalls, elapsedMs, now));
-    if (row.recent_stalls) row.sampledAt = now - elapsedMs;
+    if (total === sessions.length) addTimeline(row, session.timeline, elapsedMs, now);
+    if (row.timeline || row.recent_stalls) row.sampledAt = now - elapsedMs;
     row.warning = readWarning(row.failed_reads, row.slowUntil, now);
     rows.push(row);
   }
@@ -321,24 +366,65 @@ function recentStalls(events, sampledAt) {
   return box;
 }
 
+function readWindow(row, now) {
+  const box = el('div', 'pb-window');
+  const t = row.timeline;
+  if (!t || now >= row.timelineUntil) {
+    box.append(el('span', 'muted', t || row.excludeHistory ? 'Live evidence expired.' : 'Live evidence unavailable.'));
+    if (row.recent_stalls && !row.excludeHistory) {
+      box.append(recentStalls(row.recent_stalls, row.sampledAt));
+    }
+    return box;
+  }
+  if (t.ambiguous) {
+    box.append(el('span', 'muted', 'Multiple opens · Player and read timing cannot be matched.'));
+    return box;
+  }
+  const list = el('ol', 'pb-observations' + (row.recent_stalls && !t.shared_history ? ' pb-stalls' : ''));
+  for (const event of timelineEvents(row)) {
+    const item = el('li', event.kind ? 'pb-event-' + event.kind : '');
+    const age = event.age === 0 ? 'At sample' :
+      event.kind === 'pending' && event.age === 60000 ? '≥60 s prior' : event.age / 1000 + ' s prior';
+    item.append(el('span', 'muted', age), el('strong', '', event.label));
+    list.append(item);
+  }
+  const notes = [];
+  if (!row.plex) notes.push('No matched player report');
+  if (t.shared_history) notes.push('Shared history · Older reads and coverage excluded');
+  else if (row.ahead_bytes === null) notes.push('Available data unknown');
+  if (t.pending_ms === null) notes.push('No pending read');
+  if (row.failed_reads && t.failure_age_ms === null) notes.push('No recent failure time');
+  if (row.source === 'torrent' && t.failure_age_ms !== null && row.failed_reads === 0) {
+    notes.push('A checked read can fail without increasing the swarm failure count');
+  }
+  box.append(el('span', 'muted', 'Last minute at ' + new Date(row.sampledAt).toLocaleTimeString()));
+  if (list.childElementCount) box.append(list);
+  if (notes.length) box.append(el('span', 'muted', notes.join(' · ')));
+  if (row.recent_stalls && !t.shared_history) {
+    const older = row.recent_stalls.filter(stall => stall.age_ms > 60000);
+    if (older.length) box.append(recentStalls(older, row.sampledAt));
+  }
+  return box;
+}
+
 function history(row, now) {
   const box = el('section', 'pb-history');
   const header = el('div', 'pb-line');
   header.append(el('h4', '', 'Session timeline'), el('span', 'muted', 'Open ' + duration(row.session_age_seconds)));
   const start = el('div', 'pb-start');
   start.append(el('strong', '', 'First byte'), el('span', '', time(row.first_byte_ms)));
-  box.append(header, start);
-  if (row.recent_stalls) box.append(recentStalls(row.recent_stalls, row.sampledAt));
+  box.append(header, start, readWindow(row, now));
   const summary = el('div', 'pb-history-summary');
   if (row.failed_reads !== null) {
+    const failure = row.source === 'torrent' ? 'swarm read failure' : 'failed read';
     summary.append(el('span', row.failed_reads ? 'pb-alert' : '',
-      number(row.failed_reads) + (row.failed_reads === 1 ? ' failed read' : ' failed reads') + ' since open'));
+      number(row.failed_reads) + ' ' + failure + (row.failed_reads === 1 ? '' : 's') + ' since open'));
   }
   if (row.stalls_after_seek !== null) {
     summary.append(el('span', '', number(row.stalls_after_seek) +
       (row.stalls_after_seek === 1 ? ' stall after a seek' : ' stalls after seeks')));
   }
-  if (row.activityUntil > now && row.coverageSeconds !== null) {
+  if (!row.excludeHistory && row.activityUntil > now && row.coverageSeconds !== null) {
     summary.append(el('span', 'pb-current-coverage', 'Estimated coverage ' + row.coverageText));
   }
   if (summary.childElementCount) box.append(summary);
@@ -457,7 +543,9 @@ function session(row, group, timers, toggleGroup, updates) {
   if (!device.childElementCount) device.textContent = '—';
 
   const state = el('td', 'pb-status');
-  const label = { playing: 'Playing', paused: 'Paused' }[plex?.state] ?? (row.confirmed ? 'Confirmed' : 'Unconfirmed');
+  const current = row.timelineUntil > updates.now();
+  const label = current && row.timeline.buffering ? 'Buffering' :
+    { playing: 'Playing', paused: 'Paused' }[plex?.state] ?? (row.confirmed ? 'Confirmed' : 'Unconfirmed');
   state.append(el('span', 'pb-state pb-' + label.toLowerCase(), label));
   if (row.warning) state.append(el('span', 'pb-warning', row.warning));
   const progress = el('td', 'pb-position');
@@ -495,6 +583,12 @@ function session(row, group, timers, toggleGroup, updates) {
   details.append(cell);
   body.append(line, details);
 
+  if (current) {
+    timers.push(updates.after(() => {
+      if (row.timeline.buffering) state.firstChild.replaceWith(el('span', 'pb-state pb-confirmed', 'Confirmed'));
+      cell.querySelector('.pb-window')?.replaceWith(readWindow(row, updates.now()));
+    }, row.timelineUntil - updates.now()));
+  }
   const remaining = row.activityUntil - updates.now();
   if (remaining > 0) {
     speed.textContent = rate(row.activity.average_bps);
@@ -566,7 +660,7 @@ function render(container, { signal, updates, target, rememberSession }) {
   const key = el('details', 'panel pb-key');
   key.append(el('summary', '', 'How to read these measurements'),
     el('p', '', 'One torrent session may represent several open handles. Each Usenet handle has its own row when supported by Core. Scans can open files too. Confirmation means Core matched playback.'),
-    el('p', '', 'Playing and Paused count only reported Plex states. Attention counts files with a failed read this session or a slow read in the last 30 seconds. Neither proves playback is buffering.'),
+    el('p', '', 'Playing and Paused count only reported Plex states. Attention counts files with a reported swarm or Usenet read failure this session or a slow read in the last 30 seconds. Neither proves playback is buffering.'),
     el('p', '', 'Files with the same displayed title, source, player and size expand together.'),
     el('p', '', 'Plex viewer names appear on matched sessions when enabled. Shared torrent means another open session uses the same torrent. File delivery and torrent download do not measure a viewer’s connection.'),
     el('p', '', 'Dots mark byte positions within the file. The pump follows the player offset. The frontier ends the consecutive verified pieces after the last read. Available ahead also includes RAM. Both checks look up to 1 GiB ahead.'),
@@ -707,7 +801,7 @@ function render(container, { signal, updates, target, rememberSession }) {
     list.hidden = data.state !== 'ready';
     note.textContent = data.state === 'loading' && updates.paused ? 'No Core sample.' : messages[data.state] || (data.partial ?
       'Core returned ' + data.rows.length + ' of ' + data.total + ' open sessions. The selection can change on refresh.' :
-      'Playing and paused are Plex reports. Scans can also open files.');
+      'Playing, paused and buffering are Plex reports. Scans can also open files.');
     status.textContent = data.state === 'ready' ? (data.fresh ? 'Swarm age at refresh · ' + data.age + ' s' :
       data.age === null ? 'Swarm unavailable' : 'Swarm stale') : '';
     if (list.hidden) {

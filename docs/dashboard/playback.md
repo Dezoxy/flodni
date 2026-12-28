@@ -26,8 +26,9 @@ In either case, the other counts stay unknown.
 - **Playing** and **Paused** count only states reported by matched
   [Plex sessions](playback-api.md#optional-plex-sessions). A confirmed
   session can have no known Plex state.
-- **Attention** counts each sampled session once if any read has failed
-  since it opened or a slow read completed in the last 30 seconds.
+- **Attention** counts each sampled session once if the swarm or Usenet
+  failure counter is positive or a slow read completed in the last 30
+  seconds.
   Request time counts toward that limit. The badge, count and filter
   update together between refreshes. Neither signal proves that the
   player is buffering.
@@ -54,12 +55,32 @@ group is collapsed. **Attention** can include both kinds of session.
 ## Session timeline
 
 Open a file from [Overview](overview.md#featured-sessions) or expand
-**Details**. The timeline shows the age of the open file and the delay
-to its first byte. Recent stalls show when each slow read finished
-relative to the sample. A seek marker means the slow read followed a
-seek. Core does not provide a complete list of seeks or individual
-failure times. Failed reads and stalls after seeks are session totals.
-Estimated coverage describes local data available at the latest sample.
+**Details**. To investigate a stall, choose **Pause updates** and read
+the last minute from top to bottom. **Update once** replaces the sample.
+Each refresh stands alone, even if the same file stays expanded.
+
+- **Buffering** requires a fresh, matched Plex report. The player can
+  report buffering while Core has bytes available. It can also keep
+  playing during a slow file read. The order of observations alone
+  cannot establish the cause. Short events can fall between Plex polls.
+- Compare that report with the most recent **Read offset jump**, completed
+  slow reads, the start of the oldest pending file read and the latest
+  terminal failure. A jump suggests a seek but cannot establish intent.
+  A pending read marked **≥60 s prior** has waited at least a minute.
+  Missing times do not rule out an earlier failure or seek.
+- **Available ahead** measures contiguous local data at the sample. The
+  first-byte delay, failed reads and stalls after seeks describe the
+  whole file session. Estimated coverage uses the recent delivery rate.
+  Usenet has read timing but no ahead measurement.
+- Multiple opens can make a match ambiguous. **Shared history** excludes
+  earlier stalls and coverage that Core cannot tie to this play.
+  File-level coverage can still appear outside the timeline. The
+  player may be unmatched, disabled or stale. Live evidence expires
+  after six seconds or when the Plex sample reaches ten seconds.
+  Pausing freezes the displayed observation.
+
+For finished torrent plays, see [Reliability](reliability.md). Its
+anonymous examples cannot be linked back to an open file.
 
 For a featured file, Dashboard compares the screened title, source,
 player label and file size in two complete samples. It also checks
@@ -105,7 +126,10 @@ uniquely identify a session.
   The panel needs [stream data](playback-api.md#plex-stream-decisions).
 - **First byte** measures time from opening to first data. A dash means
   unavailable. A measured zero stays visible.
-- **Reads** and **Failed reads** show the session counters. **After seek**
+- **Reads** and **Failed reads** show the session counters. For torrents,
+  failed reads count swarm failures. A checked read can end in an I/O
+  error without changing the swarm verdict. Its terminal failure can
+  appear on the timeline even with zero swarm failures. **After seek**
   counts a subset of stalls. **Longest stall** is in milliseconds.
 - The ruler runs from byte zero to the file size. Its three dots locate
   the start of the last data read, the live read-ahead pump cursor and
@@ -138,9 +162,10 @@ uniquely identify a session.
   each torrent read path. Disk covers warm head and tail windows. Fetch
   can include engine cache hits. The split appears only when all three
   counts are known.
-- **Recent stalls** lists up to eight slow reads, newest first. Each shows
-  its age at the displayed sample time, duration and any seek association.
-  A slow read alone cannot establish a playback pause.
+- Core supplies up to eight slow reads with ages, durations and any seek
+  association. The timeline orders recent events oldest first. Separate
+  **Recent stalls** lists show older events or the original newest-first
+  observations when the combined timeline is unavailable.
 - Download speed and peer and seeder counts cover the whole torrent.
   Several rows may share one swarm. The view drops those figures when
   the sample is missing or more than 45 whole seconds old. Sample age

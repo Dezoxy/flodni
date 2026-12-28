@@ -73,6 +73,20 @@ and recoveries. A recovered play is served. An ineligible play has no
 stall count or duration. An eligible play with
 failed reads can show zero stalls.
 
+**Failure timing** shows the first and last terminal failure relative to
+the first contributing open or the start of a replay. Pauses count. The
+phase describes the first failure. **After seek** means a recent read
+jump. **Early** covers the first 15 seconds. **During playback** requires
+earlier read progress. **Phase unknown** means Core could not classify
+the failure further.
+
+**Recovery** measures time from the last failure to fresh read progress.
+A measured **0 ms** is shorter than one millisecond. **Recovery unknown**
+can appear even on a served play. Older or incomplete observations can
+lack timing altogether. A dash indicates a stall without a failed read.
+These are [Core read measurements](core.md#anonymous-playback-history).
+They cannot tell whether the player buffered.
+
 A day or release can have recorded failures without a matching retained
 example. An empty list cannot establish that playback was trouble-free.
 Use the daily counts for totals. The history contains no titles, paths,

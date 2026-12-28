@@ -105,7 +105,13 @@ focus, unchanged browser storage and clearing on a view change.
   Separate Plex sessions show copied video with converted audio and
   subtitle burn-in. The suite checks speeds including zero, both throttle
   states, missing or malformed decisions and a refresh that drops the
-  previous stream details. Expanded rows fit down to 320 pixels.
+  previous stream details. The timeline orders a buffering report,
+  pending read, read jump, terminal failure and available bytes. A
+  separate slow read leaves the player state alone. Tests cover ambiguous
+  opens, shared history, expired evidence, Usenet and a pending read
+  lasting at least one minute. Shared or ambiguous timelines omit file
+  coverage. Terminal failure timing survives a zero swarm failure count.
+  Expanded rows fit down to 320 pixels.
 - Playback and Live network check two named sessions sharing the same
   torrent rate with different file delivery rates. A Usenet viewer has
   no torrent rate. Both views drop missing matches and hidden sessions.
@@ -115,7 +121,9 @@ focus, unchanged browser storage and clearing on a view change.
   filtering down to 320 pixels. It checks that browsing UTC dates leaves
   the incident list unchanged, that **Investigate this day** combines
   with the release filter and that either filter can be cleared first.
-  Refresh exercises hidden, missing, unsupported, empty and limited history.
+  Failure phases and recovery times stay with their incident, including
+  measured zero and unavailable recovery. Refresh exercises hidden,
+  missing, unsupported, empty and limited history.
 - `#cache` shows separate gauges for RAM in use, active RAM and tracked
   disk space. The diagnostics show head and tail counts. Without a
   filesystem sample they report volume use as unobserved. The engine
