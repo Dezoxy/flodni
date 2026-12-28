@@ -560,7 +560,8 @@ let activeType = 'movies';
 
 function render(container, { signal }) {
   signal.addEventListener('abort', () => {
-    if (location.hash !== '#' + view.id) scans.clear();
+    // Entering screen sharing or the page cache can leave the hash unchanged.
+    if (signal.reason === 'discard' || location.hash !== '#' + view.id) scans.clear();
   }, { once: true });
   const header = el('div', 'mv-head');
   const types = el('div', 'mv-types');

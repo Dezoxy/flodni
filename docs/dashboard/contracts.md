@@ -32,6 +32,7 @@ verified by Core and included in its nonempty email allowlist.
 | `GET /healthz` | No login | `200` with `ok` and a newline, for process liveness only |
 | `GET /` | Viewer | Dashboard shell |
 | `GET /style.css`, `GET /app.mjs` | Viewer | Shared stylesheet and module |
+| `GET /share.mjs` | Viewer | Screen sharing summaries |
 | `GET /overview.css`, `GET /overview.mjs` | Viewer | Overview assets |
 | `GET /live-network.css`, `GET /live-network.mjs` | Viewer | Live network assets |
 | `GET /playback.css`, `GET /playback.mjs` | Viewer | Playback assets |
@@ -256,8 +257,12 @@ Historical counters contain no detailed rejection codes.
 
 [Overview](overview.md) opens by default. Overview, Live network,
 Playback, Cache and Usenet poll Core every two seconds while visible
-unless [updates are paused](interface.md#pause-updates). **Update once**
+unless [updates are paused](interface.md#pause-updates) or
+[screen sharing](interface.md#screen-sharing) is active. **Update once**
 checks Core and, on Usenet, Bridge. The other views load on demand.
+Screen sharing uses manual snapshots from existing viewer routes.
+It changes rendering only. Authentication, API responses and access
+to service data remain unchanged.
 A missing source or measurement is distinct from a measured zero.
 Dashboard never falls back to probing a service or scraping its operator
 pages when a version lacks a compatible endpoint.

@@ -16,7 +16,7 @@ const routes = {
 };
 const shell = ['/', '/app.mjs', '/style.css'];
 const assets = id => id === 'service-health' ? [] : ['/' + id + '.css', '/' + id + '.mjs'];
-const paths = [...shell, ...Object.keys(routes).flatMap(assets),
+const paths = [...shell, '/share.mjs', ...Object.keys(routes).flatMap(assets),
   '/api/version', '/api/core', '/api/bridge', '/api/bridge/imports', '/api/movies', '/api/tv', '/api/artwork'];
 
 async function loaded(page, id) {
@@ -203,9 +203,8 @@ async function inspection(page, lab) {
   lab.expect(['core']);
 }
 
-async function artwork(page, lab) {
-  const key = 'abcd'.repeat(8);
-  const jpeg = Buffer.from(await page.evaluate(() => {
+async function artworkJPEG(page) {
+  return Buffer.from(await page.evaluate(() => {
     const canvas = document.createElement('canvas');
     canvas.width = 16;
     canvas.height = 9;
@@ -214,7 +213,11 @@ async function artwork(page, lab) {
     context.fillRect(0, 0, canvas.width, canvas.height);
     return canvas.toDataURL('image/jpeg').split(',')[1];
   }), 'base64');
-  lab.artwork = { keys: [key, key], jpeg };
+}
+
+async function artwork(page, lab) {
+  const key = 'abcd'.repeat(8);
+  lab.artwork = { keys: [key, key], jpeg: await artworkJPEG(page) };
   const images = page.locator('.ov-feature img');
   await page.clock.runFor(2000);
   await images.nth(1).waitFor();
@@ -2400,12 +2403,324 @@ async function settings(page, lab) {
   lab.expect([]);
 }
 
+async function sharing(page, lab) {
+  const overview = 'Flodni · Overview\nOpen sessions 2\nUptime (min) 140\nRAM used (MiB) 1812\nRAM budget (MiB) 4096';
+  const exit = page.locator('#exit-share');
+  const share = page.locator('#share');
+  async function safe(id) {
+    await page.waitForSelector('#views a[href="#share/' + id + '"][aria-current=page]', { state: 'attached' });
+    await page.waitForSelector('main[aria-busy=false] .share-summary');
+    assert.equal(new URL(page.url()).hash, '#share/' + id);
+    assert.ok(await exit.isVisible());
+    assert.match(await page.title(), /Screen sharing/);
+    assert.match(await page.locator('.viewer').textContent(), /Screen sharing on/);
+    const safeDOM = await page.evaluate(() => {
+      const values = [...document.querySelectorAll('input, textarea')].map(node => node.value);
+      return !window.leak && !window.privateText([document.documentElement.outerHTML, ...values,
+        JSON.stringify(history.state), location.hash].join(' ')) &&
+        !document.querySelector('img, form, [href*="settings"], [data-admin], #comparison dd, #find') &&
+        document.documentElement.scrollWidth <= innerWidth;
+    });
+    assert.ok(safeDOM, 'unsafe or overflowing view ' + id);
+    assert.doesNotMatch(await page.locator('body').ariaSnapshot(), /Atlas|Moons|Lighthouse|Admin access|Settings/);
+  }
+  await page.addInitScript(admin => {
+    window.privateText = text => /Winter Atlas|Paper Moons|Lighthouse|Living room|Personal device|Admin access|#settings|blob:/i.test(text);
+    window.copies = [];
+    window.revoked = [];
+    const revoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = url => { window.revoked.push(url); revoke.call(URL, url); };
+    Object.defineProperty(navigator, 'clipboard', { value: {
+      writeText: async value => {
+        if (window.deny) throw Error();
+        window.copies.push(value);
+      },
+    } });
+    if (!admin) Object.defineProperty(window, 'sessionStorage', { get() { throw Error(); } });
+    new MutationObserver(records => {
+      if (!location.hash.startsWith('#share') || window.allowExit) return;
+      for (const record of records) for (const node of record.addedNodes) {
+        if (window.privateText(node.outerHTML || node.textContent)) window.leak = true;
+      }
+    }).observe(document, { subtree: true, childList: true });
+  }, !!lab.admin);
+  if (lab.admin) {
+    lab.admin.calls.length = 0;
+    lab.admin.identity = 'approved';
+  }
+  await page.goto(lab.origin + '/#share/settings');
+  await safe('overview');
+  lab.expect(['core'], [...shell, '/share.mjs']);
+  assert.deepEqual(await page.evaluate(() => window.copies), []);
+  const copy = page.getByRole('button', { name: 'Copy summary' });
+  await copy.press('Enter');
+  assert.deepEqual(await page.evaluate(() => window.copies), [overview]);
+  await page.evaluate(() => { window.deny = true; });
+  await copy.click();
+  await page.waitForSelector('.share-summary pre:focus');
+  assert.equal(await page.locator('.share-summary pre').textContent(), overview);
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.locator('#open').tap();
+  await page.locator('input[value=light] + span').tap();
+  await page.locator('#close').tap();
+  await safe('overview');
+  page.once('dialog', dialog => dialog.dismiss());
+  await exit.press('Enter');
+  await safe('overview');
+  if (lab.admin) {
+    // A different document exited sharing while this one was suspended.
+    // Back must protect the tab again before Forward can restore that page.
+    const flag = await page.evaluate(() => {
+      dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+      sessionStorage.setItem('flodni-dashboard-sharing', '0');
+      dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+      return sessionStorage.getItem('flodni-dashboard-sharing');
+    });
+    assert.equal(flag, '1');
+    await safe('overview');
+    assert.deepEqual(lab.admin.calls, []);
+    lab.expect(['core']);
+    await page.evaluate(() => { window.allowExit = true; });
+    page.once('dialog', dialog => dialog.accept());
+    await exit.click();
+    await loaded(page, 'overview');
+    await page.setViewportSize({ width: 1280, height: 850 });
+    await page.locator('#views a[href="#settings"]').click();
+    await page.waitForSelector('#flodni-form button[type=submit]:enabled');
+    await page.waitForSelector('#gostorm-form button[type=submit]:enabled');
+    await page.locator('#setting-search').fill('Personal device');
+    page.once('dialog', dialog => dialog.dismiss());
+    await share.click();
+    assert.equal(await page.locator('#setting-search').inputValue(), 'Personal device');
+    page.once('dialog', dialog => dialog.accept());
+    await page.evaluate(() => { window.allowExit = false; });
+    await share.click();
+    await safe('overview');
+    assert.deepEqual(lab.admin.calls.slice().sort(), ['access', 'config', 'engine:get']);
+    assert.deepEqual(lab.sources, ['core', 'core']);
+    assert.deepEqual(lab.errors, []);
+    lab.traffic.length = lab.sources.length = 0;
+    await page.evaluate(() => { location.hash = 'settings'; });
+    await page.waitForURL(/#share\/overview$/);
+    await safe('overview');
+    lab.expect(['core']);
+    await page.reload();
+    await safe('overview');
+    lab.expect(['core'], [...shell, '/share.mjs']);
+    await page.evaluate(() => { window.allowExit = true; });
+    page.once('dialog', dialog => dialog.accept());
+    await exit.click();
+    await loaded(page, 'overview');
+    let hold;
+    const pending = new Promise(resolve => { hold = resolve; });
+    await page.route(lab.origin + '/api/admin/config', route => hold(route), { times: 1 });
+    await page.locator('#views a[href="#settings"]').click();
+    const late = await pending;
+    await page.waitForSelector('#gostorm-form');
+    assert.match(await page.locator('main').innerText(), /Screen sharing discards unsaved edits/);
+    await page.evaluate(() => { window.allowExit = false; location.hash = 'share'; });
+    await safe('overview');
+    await late.fulfill({ json: { ...lab.admin.config, plex_url: 'Personal device' } });
+    await safe('overview');
+    assert.ok(!lab.traffic.some(r => r.status >= 400));
+    assert.deepEqual(lab.sources, ['core', 'core']);
+    lab.traffic.length = lab.sources.length = 0;
+
+    // Restore a previously private document when the tab flag could not
+    // have been saved by the intervening page. Reads work at full quota.
+    await page.evaluate(() => { window.allowExit = true; });
+    page.once('dialog', dialog => dialog.accept());
+    await exit.click();
+    await loaded(page, 'overview');
+    await page.locator('#views a[href="#settings"]').waitFor();
+    assert.deepEqual(lab.sources, ['core']);
+    lab.traffic.length = lab.sources.length = lab.admin.calls.length = 0;
+    // With a reliable private marker, ordinary back/forward still works.
+    await page.evaluate(() => {
+      dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+      dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    });
+    await loaded(page, 'overview');
+    await page.locator('#views a[href="#settings"]').waitFor();
+    assert.deepEqual(lab.sources, ['core']);
+    assert.deepEqual(lab.admin.calls, ['access']);
+    lab.traffic.length = lab.sources.length = lab.admin.calls.length = 0;
+    const protectedOnRestore = await page.evaluate(() => {
+      dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+      Object.defineProperty(window, 'sessionStorage', { value: {
+        getItem() { return null; },
+        setItem() { throw new DOMException('Full', 'QuotaExceededError'); },
+        removeItem() {},
+      } });
+      window.allowExit = false;
+      dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+      return !document.querySelector('#sharing').hidden;
+    });
+    assert.ok(protectedOnRestore, 'restore must fail closed at full quota');
+    await safe('overview');
+    assert.deepEqual(lab.admin.calls, []);
+    lab.expect(['core']);
+    return;
+  }
+  lab.viewers = { count: 2, duplicate: true };
+  await page.locator('#shortcuts a[href="#share/playback"]').tap();
+  await safe('playback');
+  lab.expect(['core']);
+  lab.viewers = null;
+  await page.goBack();
+  await safe('overview');
+  lab.expect(['core']);
+  await page.goForward();
+  await safe('playback');
+  lab.expect(['core']);
+  await page.reload();
+  await safe('playback');
+  lab.expect(['core'], [...shell, '/share.mjs']);
+  await page.setViewportSize({ width: 1280, height: 850 });
+  for (const id of Object.keys(routes).filter(id => id !== 'playback')) {
+    await page.locator('#views a[href="#share/' + id + '"]').click();
+    await safe(id);
+    assert.ok(await copy.isVisible(), 'expected totals on ' + id);
+    const readers = ['imports', 'reliability', 'movies-tv', 'trends'].includes(id) ? ['/' + id + '.mjs'] : [];
+    lab.expect(id === 'usenet' ? ['core'] : routes[id].api, readers);
+    if (id === 'movies-tv') {
+      await page.getByRole('button', { name: 'Show TV totals' }).click();
+      await page.locator('.share-summary h2').filter({ hasText: 'TV scan' }).waitFor();
+      await safe(id);
+      lab.expect(['tv']);
+      const refreshTV = async () => {
+        await page.locator('#refresh').click();
+        await safe(id);
+        lab.expect(['tv']);
+        assert.match(await page.locator('.share-summary h2').innerText(), /TV scan/);
+        assert.ok(await page.getByRole('button', { name: 'Show movie totals' }).isVisible());
+      };
+      await refreshTV();
+      await page.route(lab.origin + '/api/tv', route => route.fulfill({
+        json: { items: [{ title: 'Personal device' }], truncated: false },
+      }), { times: 1 });
+      await page.locator('#refresh').click();
+      await safe(id);
+      lab.expect([]);
+      assert.match(await page.locator('.share-summary').innerText(), /Totals unavailable/);
+      assert.equal(await copy.count(), 0);
+      assert.ok(await page.getByRole('button', { name: 'Show movie totals' }).isVisible());
+      await refreshTV();
+    }
+  }
+  await page.evaluate(() => { window.allowExit = true; });
+  page.once('dialog', dialog => dialog.accept());
+  await exit.click();
+  await loaded(page, 'service-health');
+  lab.expect(routes['service-health'].api);
+  lab.journal = true;
+  await page.locator('#views a[href="#imports"]').click();
+  await page.getByRole('button', { name: 'Load all jobs' }).click();
+  await page.locator('.import-count').filter({ hasText: '231 jobs' }).waitFor();
+  await page.getByRole('searchbox', { name: 'Search titles' }).fill('lighthouse');
+  await page.getByText('Little Lighthouse', { exact: false }).first().waitFor();
+  lab.expect(['bridge', 'bridge/imports', 'bridge/imports'], ['/imports.css']);
+  await page.evaluate(() => { window.allowExit = false; });
+  await share.press('Enter');
+  await safe('imports');
+  lab.expect(['bridge']);
+  assert.ok(await exit.evaluate(node => document.activeElement === node));
+  lab.journal = false;
+  // Entry while a paused view still owns artwork must release its blob.
+  await page.evaluate(() => { window.allowExit = true; });
+  page.once('dialog', dialog => dialog.accept());
+  await exit.click();
+  await page.waitForSelector('.import-list');
+  lab.expect(['bridge']);
+  const key = 'abcd'.repeat(8);
+  lab.artwork = { keys: [key, key], jpeg: await artworkJPEG(page) };
+  await page.locator('#views a[href="#overview"]').click();
+  await page.waitForSelector('.ov-feature img');
+  await page.locator('#pause').click();
+  const image = await page.locator('.ov-feature img').first().getAttribute('src');
+  assert.ok(image.startsWith('blob:'));
+  lab.expect(['core', 'artwork'], assets('overview'));
+  lab.artwork = null;
+  await page.evaluate(() => { window.allowExit = false; });
+  await share.click();
+  await safe('overview');
+  assert.equal(await page.evaluate(url => window.revoked.includes(url), image), true);
+  assert.equal(await page.locator('#pause').isVisible(), false);
+  lab.expect(['core']);
+
+  // A slow private response must not paint over the shared sample. Let the
+  // response finish even if the request has been cancelled by the browser.
+  let hold;
+  const pending = new Promise(resolve => { hold = resolve; });
+  await page.route(lab.origin + '/api/core', route => hold(route), { times: 1 });
+  page.once('dialog', dialog => dialog.accept());
+  await exit.click();
+  const old = await pending;
+  await share.click();
+  await safe('overview');
+  await old.fulfill({ json: { version: 'dev', sessions: [{ title: 'Personal device' }] } });
+  await safe('overview');
+  lab.expect(['core']);
+  await page.evaluate(() => {
+    dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  });
+  await safe('overview');
+  lab.expect(['core']);
+  lab.failCore = true;
+  await page.locator('#refresh').click();
+  await page.locator('main').getByText('Totals unavailable.', { exact: false }).waitFor();
+  await safe('overview');
+  assert.equal(await copy.count(), 0);
+  lab.expect(['core']);
+  lab.failCore = false;
+
+  await page.locator('#views a[href="#share/movies-tv"]').click();
+  await safe('movies-tv');
+  lab.expect(['movies']);
+  assert.match(await page.locator('.share-summary h2').innerText(), /Movie scan/);
+  await page.getByRole('button', { name: 'Show TV totals' }).click();
+  await page.locator('.share-summary h2').filter({ hasText: 'TV scan' }).waitFor();
+  await safe('movies-tv');
+  lab.expect(['tv']);
+  const leaveForLibrary = async () => {
+    await page.evaluate(() => { window.allowExit = true; });
+    page.once('dialog', dialog => dialog.accept());
+    await exit.click();
+    await loaded(page, 'movies-tv');
+  };
+  await leaveForLibrary();
+  lab.expect(['movies'], ['/movies-tv.css']);
+  await page.evaluate(() => { window.allowExit = false; });
+  await share.click();
+  await safe('movies-tv');
+  lab.expect(['movies']);
+  lab.libraryChanges = 'changed';
+  await leaveForLibrary();
+  lab.expect(['movies']);
+  assert.match(await page.locator('.mv-scan').innerText(), /Refresh to compare/);
+  lab.libraryChanges = null;
+
+  // A restored document can enter sharing after the original signal
+  // has already been aborted during page suspension.
+  await page.evaluate(() => {
+    dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    window.allowExit = false;
+    dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  });
+  await safe('movies-tv');
+  lab.expect(['movies']);
+  await leaveForLibrary();
+  lab.expect(['movies']);
+  assert.match(await page.locator('.mv-scan').innerText(), /Refresh to compare/);
+}
+
 async function visit(browser, lab, id) {
   const mobilePoll = Boolean(lab.viewers) || (!lab.telemetry && ['overview', 'playback', 'cache'].includes(id));
   const context = await browser.newContext({
     httpCredentials: lab.credentials, ignoreHTTPSErrors: true, serviceWorkers: 'block',
-    isMobile: mobilePoll || id === 'imports' || id === 'settings',
-    hasTouch: mobilePoll || id === 'imports' || id === 'settings',
+    isMobile: mobilePoll || id === 'sharing' || id === 'imports' || id === 'settings',
+    hasTouch: mobilePoll || id === 'sharing' || id === 'imports' || id === 'settings',
     viewport: { width: 1440, height: 940 }, colorScheme: 'light', reducedMotion: 'reduce',
   });
   const errors = [];
@@ -2446,6 +2761,12 @@ async function visit(browser, lab, id) {
       errors.push('browser console error');
     });
 
+    if (id === 'sharing') {
+      await sharing(page, lab);
+      assert.deepEqual(errors, []);
+      console.log('screen sharing passed');
+      return;
+    }
     if (id === 'settings') {
       await settings(page, lab);
       assert.deepEqual(errors, []);
@@ -2557,9 +2878,11 @@ async function qualify() {
         lab.telemetry = { active: false, age: 0 };
         await visit(browser, lab, 'overview');
         lab.telemetry = null;
+        await visit(browser, lab, 'sharing');
         await withDashboard(binary, async admin => {
           await admin.checkBoundary([...assets('settings'), ...adminReads, ...adminWrites]);
           await visit(browser, admin, 'settings');
+          await visit(browser, admin, 'sharing');
         }, { admin: true });
       } finally {
         await browser.close();

@@ -645,3 +645,63 @@ main:focus-visible { outline-offset: -3px; }
   .metrics div:first-child, .health-note { padding-block: 10px; }
   .health-cards .metrics div:first-child dd { font-size: 1.45rem; }
 }
+
+#share, #exit-share, .share-summary button, .view > button:has(+ .share-summary) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 44px;
+  height: auto;
+  width: fit-content;
+  padding: 8px 14px;
+  font-size: .92rem;
+  font-weight: 600;
+  color: var(--active);
+  background: var(--tint);
+}
+#share { width: 100%; margin-bottom: 12px; padding-inline: 5px; }
+#share svg { width: 18px; }
+#sharing {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: calc(6px + env(safe-area-inset-top)) var(--page-inset) 6px;
+  background: var(--active);
+  color: var(--contrast);
+}
+#exit-share { background: var(--surface); }
+#sharing:not([hidden]) + .toolbar .refresh-actions { margin-left: auto; }
+html:has(#sharing:not([hidden])) { scroll-padding-top: calc(64px + env(safe-area-inset-top)); }
+.share-summary {
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  padding: var(--gutter);
+  background: var(--surface);
+}
+.share-summary h2 { font: 600 1.28rem/1.25 var(--display); letter-spacing: -.025em; }
+.share-summary :is(p, dt, span) { color: var(--muted); font-size: .94rem; }
+.share-summary dl {
+  margin-block: 20px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: var(--gap);
+}
+.share-summary dl div { border-top: 1px solid var(--line); padding-block: 12px; }
+.share-summary dd { font: 600 1.62rem/1.4 var(--mono); overflow-wrap: anywhere; }
+.share-summary span { display: inline-block; padding: 6px 10px; }
+.share-summary pre {
+  padding: 12px;
+  margin-top: 10px;
+  font: .9rem/1.6 var(--mono);
+  background: var(--input);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.share-warning { margin-bottom: var(--gap); font-size: .9rem; color: var(--muted); }
+#exit-share:focus-visible { outline-color: var(--contrast); }
+#share:hover, #exit-share:hover, .share-summary button:hover,
+.view > button:has(+ .share-summary):hover { box-shadow: inset 0 0 0 1px currentColor; }

@@ -4,8 +4,9 @@
 opens at `/` behind Dashboard authentication. The binary serves the shell
 and [embedded assets](../../dashboard/assets.go) on exact paths. Only the
 selected view loads its own assets and requests data. A configured
-Dashboard also checks administrator access on load. The Settings link
-appears only after successful verification.
+Dashboard also checks administrator access on load outside
+[screen sharing mode](#screen-sharing). The Settings link appears only
+after successful verification.
 
 ## Using the page
 
@@ -88,6 +89,42 @@ in the browser.
   it. Local storage keeps `flodni-dashboard-theme` and an administrator's
   Simple or Advanced preference in `flodni-dashboard-settings-mode`.
   If storage is disabled the selection lasts for this page.
+
+## Screen sharing
+
+Open `/#share` before presenting to start with totals only. To switch an
+open Dashboard tab, choose **Screen sharing** in the sidebar or under
+**More** on mobile. Check for **Screen sharing on** before sharing the
+tab. This does not start a broadcast or protect other tabs, browser
+history, developer tools or notifications. The browser still receives
+the usual authenticated API responses. Share only the Dashboard tab.
+
+Entering this mode stops polling, cancels pending reads, releases artwork
+and replaces the current view with a fresh summary. It drops the paused
+sample, pinned comparison, detailed results and searches. It also removes
+Settings and its forms. Save changes first. The button warns before
+leaving Settings, but following a sharing link switches immediately.
+Previously sent requests can still complete on the server.
+
+- Use the regular navigation links to switch summaries. For example,
+  `/#share/playback` opens Playback directly. It counts sessions and
+  local reads, without identifying people or attributing buffering.
+- **Refresh view** requests a new snapshot. The receipt time uses the
+  browser clock. Source measurements can be older. Usenet shows Core
+  window cache counts. Imports uses the Bridge summary without fetching
+  backlog pages. Movies and TV starts with movies. Choose **Show TV
+  totals** for a separate scan. Refresh and retry keep the selected type
+  until you leave the view or exit screen sharing.
+- **Copy summary** writes just the fixed heading, metric labels and
+  integer totals to the clipboard. If the browser denies access, select
+  and copy the displayed text. Review the counts before sending them.
+  An unavailable summary has no copy button.
+
+The mode stays on across navigation and reloads. The URL fragment keeps
+the shared view and a tab flag in session storage also protects earlier
+links. With storage blocked, keep the shared URL for a fresh load.
+Choose **Exit** and confirm only after you stop presenting. This reveals
+the regular view and checks administrator access again when configured.
 
 ## Pause updates
 
