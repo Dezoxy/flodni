@@ -63,6 +63,16 @@ These are separate follow-ups to isolated failure reproductions.
    client-visible response, category filters and category-change
    requests. Document the limitation. Keep ownership, routing and HTTP
    responses unchanged.
+4. **Check the full release ID before replacing TV episodes.** [DESIGNED]
+   Different releases can produce the same episode filename. Compare
+   full torrent IDs and apply the existing
+   [replacement policy](reference/file-lifecycle.md#replace-policy) to
+   single episodes and packs, even when the path stays the same. Keep
+   dry runs consistent. Check readability before writing a permitted
+   replacement. Test refusals, failed reads, rollback and successful
+   replacements at the same path. Preserve same-release retries,
+   including verified older pack choices. Keep existing names and
+   require no migration.
 
 ## Playback diagnostics, import reliability and Dashboard design
 
