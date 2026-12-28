@@ -45,13 +45,12 @@ func fuseOptions(c *config.Config) *fs.Options {
 }
 
 // fuseTTLWarning is the start-up line for an attribute or entry TTL above the default
-// 1 s, "" otherwise. Flodni does not invalidate the kernel's dentries when a stub is
-// removed or replaced, so a longer TTL keeps the old name visible that long (ADR 5).
+// 1 s, "" otherwise. Targeted entry invalidation is best effort.
 func fuseTTLWarning(c *config.Config) string {
 	if c.AttrTimeoutSeconds <= 1 && c.EntryTimeoutSeconds <= 1 {
 		return ""
 	}
-	return fmt.Sprintf("[Config] WARNING: FUSE attribute/entry timeouts %.1f/%.1f s are above the default 1/1: "+
-		"Flodni has no kernel dentry invalidation, so a removed or replaced stub can stay visible for that long (ADR 5)",
+	return fmt.Sprintf("[Config] WARNING: FUSE attribute/entry timeouts %.1f/%.1f s are above the default 1/1. "+
+		"Kernel entry invalidation only covers TV adds and can fail. Stale names may persist until expiry",
 		c.AttrTimeoutSeconds, c.EntryTimeoutSeconds)
 }

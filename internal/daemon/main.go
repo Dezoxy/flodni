@@ -769,6 +769,8 @@ func Run() {
 
 	ctl.Restart = handleRestart
 
+	episodeNames := &episodeEntries{source: source, log: logger}
+
 	// Library API (external clients)
 	// Adds one title without any discovery: register the
 	// torrent, wait for its file list, write the stub. It exists so an agent that has
@@ -805,6 +807,7 @@ func Run() {
 			InvalidatePath: invalidateSyncRemovedPath,
 			// Replacement keeps the current registry row at the same path.
 			InvalidateReplacedPath: invalidateSyncReplacedPath,
+			NotifyEpisodeEntries:   episodeNames.notify,
 			// Read-only view of the holes the reaper left, for a client that can decide
 			// what to do about them.
 			Gaps: func() ([]library.Gap, error) {
@@ -1019,6 +1022,7 @@ func Run() {
 		os.Exit(1)
 	}
 
+	episodeNames.root.Store(&rootData.Inode)
 	flog.Printf(logger, fuseMountedFmt, mount)
 	app.startup.markMounted(mount)
 	if app.auth.Mode() != apiauth.ModeOpen || app.jwt != nil {
@@ -1030,6 +1034,7 @@ func Run() {
 	go ttffCleanupLoop()
 
 	server.Wait()
+	episodeNames.root.Store(nil)
 	if deferToShutdown() {
 		select {} // the shutdown goroutine exits with the right code by its deadline
 	}

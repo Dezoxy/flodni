@@ -38,8 +38,7 @@ func TestFuseOptionsMapTheConfig(t *testing.T) {
 	}
 }
 
-// Without kernel dentry invalidation a removed stub can stay visible for the entry TTL
-// (ADR 5), so a TTL above the default says so at start. The default stays silent.
+// An invalidation can fail or not apply. Long timeouts still need a warning.
 func TestFuseTTLWarning(t *testing.T) {
 	if w := fuseTTLWarning(&config.Config{AttrTimeoutSeconds: 1, EntryTimeoutSeconds: 1}); w != "" {
 		t.Fatalf("default warns: %q", w)
@@ -48,8 +47,8 @@ func TestFuseTTLWarning(t *testing.T) {
 		t.Fatalf("shorter warns: %q", w)
 	}
 	for _, c := range []config.Config{{AttrTimeoutSeconds: 5, EntryTimeoutSeconds: 1}, {AttrTimeoutSeconds: 1, EntryTimeoutSeconds: 5}} {
-		if w := fuseTTLWarning(&c); !strings.Contains(w, "invalidation") {
-			t.Fatalf("no warning for %+v: %q", c, w)
+		if w := fuseTTLWarning(&c); !strings.Contains(w, "invalidation") || !strings.Contains(w, "TV") {
+			t.Fatalf("missing TV invalidation limit in warning %q", w)
 		}
 	}
 }

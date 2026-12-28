@@ -80,6 +80,9 @@ type Config struct {
 	// InvalidateReplacedPath evicts cached state and sessions after an
 	// in-place change or rollback. The manager handles registry changes.
 	InvalidateReplacedPath func(string)
+	// NotifyEpisodeEntries refreshes published TV names, including rolled-back
+	// writes. Add calls it after releasing its locks, never from a FUSE removal.
+	NotifyEpisodeEntries func([]string)
 	// Blacklist, when set, records a removed release the way the FUSE unlink handler
 	// does, so the title is not filed back by mistake. Called only when the caller asks.
 	Blacklist func(path, hash string) error
@@ -449,14 +452,24 @@ func (m *Manager) dropTorrent(ctx context.Context, hash string) bool {
 func (m *Manager) Add(ctx context.Context, req AddRequest) (*AddResponse, error) {
 	// A request that names none of the lifecycle fields gets the v0.1.0 body.
 	optedIn := strings.TrimSpace(req.Replace) != "" || req.DryRun
-	resp, err := m.add(ctx, req)
+	var changed []string
+	resp, err := m.add(ctx, req, func(path string) {
+		if m.cfg.NotifyEpisodeEntries != nil {
+			changed = append(changed, path)
+		}
+	})
+	// Kernel invalidation can wait for FUSE. All add, probe and removal
+	// locks must be released first, including on partial failures.
+	if len(changed) != 0 {
+		m.cfg.NotifyEpisodeEntries(changed)
+	}
 	if resp != nil && !optedIn {
 		resp.Decision, resp.Replaced, resp.Skipped = "", nil, nil
 	}
 	return resp, err
 }
 
-func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error) {
+func (m *Manager) add(ctx context.Context, req AddRequest, changed func(string)) (*AddResponse, error) {
 	if !req.DryRun && m.cfg.Replacements.Paused() {
 		return nil, replacementPaused()
 	}
@@ -655,7 +668,7 @@ func (m *Manager) add(ctx context.Context, req AddRequest) (*AddResponse, error)
 	var res addResult
 	if kind == "tv" {
 		retry := req.Episode <= 0 && (warmPolicy == WarmCold || req.WarmPolicy != "" || req.EpisodeNumbering != "")
-		res, err = m.addEpisodes(ctx, req, hash, info, dropped, retry, prepare)
+		res, err = m.addEpisodes(ctx, req, hash, info, dropped, retry, prepare, changed)
 	} else {
 		if recovery := m.cfg.Replacements; recovery != nil {
 			recovery.mu.RLock()
@@ -971,7 +984,7 @@ func matchesLegacyEpisode(data []byte, fi os.FileInfo, row *metadb.EpisodeEntry,
 		matchesEpisodeStream(data, fi, path, hash, file)
 }
 
-func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, info *TorrentStats, dropped map[string]bool, retry bool, prepare func() error) (addResult, error) {
+func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, info *TorrentStats, dropped map[string]bool, retry bool, prepare func() error, changed func(string)) (addResult, error) {
 	type episodeFile struct {
 		file     FileStat
 		season   int
@@ -1506,6 +1519,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 					return addResult{}, errf(http.StatusInternalServerError, "cannot write the stub for S%02dE%02d: %v", w.season, w.episode, err)
 				}
 				p.stubWritten = true
+				changed(path)
 				if protectOutputs {
 					p.published = data
 				}
@@ -1533,15 +1547,22 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 	var replaced []ReplacedFile
 	if journal {
 		replaced, err = recovery.apply(req, hash, m.cfg.GoStormURL, plans, prepare)
-		if err != nil {
-			for _, plan := range plans {
-				if plan.attempted && m.cfg.InvalidateReplacedPath != nil {
+		// Even a rolled-back rename may have been visible to a lookup.
+		for _, plan := range plans {
+			if plan.attempted {
+				changed(plan.file.Path)
+				if err != nil && m.cfg.InvalidateReplacedPath != nil {
 					m.cfg.InvalidateReplacedPath(plan.file.Path)
 				}
-				if plan.oldRemoved && m.cfg.InvalidateReplacedPath != nil {
+			}
+			if plan.oldRemoved {
+				changed(plan.update.Before.FilePath)
+				if err != nil && m.cfg.InvalidateReplacedPath != nil {
 					m.cfg.InvalidateReplacedPath(plan.update.Before.FilePath)
 				}
 			}
+		}
+		if err != nil {
 			return addResult{}, err
 		}
 		for _, old := range replaced {
@@ -1643,6 +1664,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash string, 
 		m.cfg.WarmPolicies.forgetFile(oldHash, p.entry.FilePath)
 		unlock()
 		if stubWasThere { // a row whose stub was already gone replaced no file
+			changed(old.Path)
 			replaced = append(replaced, old)
 		}
 		if oldHash != "" && oldHash != hash {

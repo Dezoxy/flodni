@@ -55,9 +55,12 @@ hashes before applying the
 [replace policy](../reference/file-lifecycle.md#replace-policy).
 A successful replacement can reuse the path. An existing link to
 that mount path can serve the new release after a fresh lookup.
-The kernel can retain the old entry until the configured
-[FUSE timeout](../reference/fuse.md) expires. The default is one
-second. No file rename or library migration is needed.
+Core asks the kernel to refresh that name before the add returns.
+If the notification fails, wait for the configured
+[FUSE timeout](../reference/fuse.md) before reopening. The default
+entry timeout is one second. A replacement can still interrupt an old
+reader. Reopen the file to read the new release. No file rename or
+library migration is needed.
 
 **Implemented.** Core records a TV replacement before changing the first
 visible stub. One operation covers the entire request, including new
