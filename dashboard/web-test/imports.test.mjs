@@ -170,6 +170,26 @@ test('search is literal and combines with all four independent filters', () => {
   }), [imported]);
 });
 
+test('queue reasons stay separate from the history outcome and never copy client text', async () => {
+  const match = { ...show, import_evidence: { targets: 3, imported: 0, failed: 0, ignored: 0 } };
+  const expected = { ...snapshot, jobs: [match, film] };
+  for (const [queue_reason, note] of [['import_blocked', 'Import blocked'], ['import_pending', 'Import pending']]) {
+    const job = { ...match, queue_reason };
+    const result = await load({ ...snapshot, jobs: [{ ...job, statusMessages: ['private'] }, film] });
+    assert.deepEqual(result.jobs[0], job);
+    assert.equal(jobStatus(result.jobs[0]).outcome, 'Unconfirmed');
+    assert.equal(jobStatus(result.jobs[0]).queue, 'Sonarr queue · ' + note);
+    assert.deepEqual(filterJobs(result.jobs, { queue: true, group: 'unresolved' }), [job]);
+    assert.deepEqual(filterJobs(result.jobs, { queue: true, ignored: true }), []);
+    assert.deepEqual(await load({ ...snapshot, jobs: [{ ...show, queue_reason }, { ...film, queue_reason }] }), snapshot);
+    const partial = { ...match, outcome: 'partial', import_evidence: { ...match.import_evidence, imported: 1 } };
+    assert.deepEqual((await load({ ...snapshot, jobs: [{ ...partial, queue_reason }, film] })).jobs[0], partial);
+  }
+  for (const queue_reason of ['private', 'constructor', '__proto__', ['import_pending'], {}, null, true]) {
+    assert.deepEqual(await load({ ...snapshot, jobs: [{ ...match, queue_reason }, film] }), expected);
+  }
+});
+
 test('ignored events narrow any group without changing the client outcome', () => {
   const unknown = { ...show, import_evidence: { targets: 3, imported: 0, failed: 0, ignored: 2 } };
   const clean = { ...show, import_evidence: { ...unknown.import_evidence, ignored: 0 } };

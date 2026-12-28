@@ -10,6 +10,7 @@ const outcomes = {
   unknown: 'Unconfirmed', unavailable: 'Unavailable',
 };
 const labels = { ...outcomes, pending: 'Pending', unstaged: 'Not staged' };
+const queueReasons = { import_blocked: 'Import blocked', import_pending: 'Import pending' };
 const holdReasons = {
   readiness: 'Readiness unconfirmed', temporary: 'Temporary Core or staging failure',
   interrupted: 'Interrupted by restart', unknown: 'Reason unavailable',
@@ -89,7 +90,7 @@ function validJob(job) {
   return job.reason === (['in_progress', 'staged'].includes(job.stage) ? 'none' : 'unknown');
 }
 
-function importJob({ title, app, protocol, stage, outcome, reason, detail, age_seconds, import_evidence }) {
+function importJob({ title, app, protocol, stage, outcome, reason, detail, age_seconds, import_evidence, queue_reason }) {
   const job = { title, app, protocol, stage, outcome, reason, detail };
   if (Number.isSafeInteger(age_seconds) && age_seconds >= 0 && age_seconds < 253402300800) {
     job.age_seconds = age_seconds;
@@ -101,7 +102,11 @@ function importJob({ title, app, protocol, stage, outcome, reason, detail, age_s
       (app === 'radarr' && targets !== 1)) return job;
   const expected = imported === targets ? 'imported' : failed === targets ? 'failed' :
     imported && failed ? 'mixed' : imported || failed ? 'partial' : 'unknown';
-  if (expected === outcome) job.import_evidence = counts;
+  if (expected !== outcome) return job;
+  job.import_evidence = counts;
+  if (outcome === 'unknown' && typeof queue_reason === 'string' && Object.hasOwn(queueReasons, queue_reason)) {
+    job.queue_reason = queue_reason;
+  }
   return job;
 }
 
@@ -271,7 +276,9 @@ export function jobStatus(job) {
     else if (job.reason === 'interrupted') note = 'Interrupted by a restart. Review the held job.';
     else note = 'Hold reason unavailable. Check the client queue.';
   }
-  return { outcome, note, age: jobAge(job.age_seconds) };
+  const status = { outcome, note, age: jobAge(job.age_seconds) };
+  if (job.queue_reason) status.queue = apps[job.app] + ' queue · ' + queueReasons[job.queue_reason];
+  return status;
 }
 
 function jobGroup(job) {
@@ -286,6 +293,7 @@ export function filterJobs(jobs, selected) {
   const group = selected.group || 'all';
   const matches = jobs.filter(job => (group === 'all' || group === jobGroup(job)) &&
     (!selected.ignored || job.import_evidence?.ignored > 0) &&
+    (!selected.queue || job.queue_reason) &&
     job.title.toLowerCase().includes(term) && filters.every(([key]) =>
       !selected[key] || selected[key] === (key === 'outcome' ? outcomeKey(job) : job[key])));
   if (selected.oldest) return matches.sort((a, b) => (b.age_seconds ?? -1) - (a.age_seconds ?? -1));
@@ -489,7 +497,7 @@ function jobRow(job) {
     : 'M3 3h18v18H3zM7 3v18M17 3v18M3 9h4M3 15h4M17 9h4M17 15h4M7 12h10');
   icon.append(path);
   const title = element('div', '', job.title);
-  const { outcome, note, age } = jobStatus(job);
+  const { outcome, note, age, queue } = jobStatus(job);
   title.append(element('span', 'muted', apps[job.app] + ' · ' + protocols[job.protocol] + ' · ' + age));
   name.append(icon, title);
   release.append(name);
@@ -504,6 +512,7 @@ function jobRow(job) {
     row.insertCell().append(caption, value);
   }
   const detail = row.insertCell();
+  if (queue) detail.append(element('strong', 'import-queue', queue));
   detail.append(element('span', 'muted', note));
   if (job.import_evidence?.targets > 1) {
     const { targets, imported, failed } = job.import_evidence;
@@ -543,6 +552,8 @@ function showJobs(panel, snapshot, top, count) {
     focus.append(button);
     return button;
   }
+  const waiting = snapshot.jobs.filter(job => job.queue_reason).length;
+  if (waiting) toggle('queue', 'With queue reasons').append(element('span', '', String(waiting)));
   if (snapshot.jobs.some(job => job.import_evidence)) {
     const ignored = toggle('ignored', 'With ignored events');
     const matches = snapshot.jobs.filter(job => job.import_evidence?.ignored > 0).length;

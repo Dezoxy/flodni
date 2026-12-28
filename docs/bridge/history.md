@@ -114,12 +114,13 @@ events and time windows. Subtracting them cannot reveal missing imports.
 Set `BRIDGE_CLIENT_HISTORY=1` to let one background worker check Sonarr
 and Radarr history. Configure the corresponding
 [application URLs](configuration.md#environment) and API
-[key files](configuration.md#secret-files). Each request sends a download ID
-only to the client mapped to that job's category. The worker reads one page
-of at most 250 history rows and 1 MiB per request. It follows no redirects
-and never saves history responses. A five-second socket timeout and a
-deadline checked between body reads limit slow responses. A stalled header
-or a read already in progress can delay the worker past the deadline.
+[key files](configuration.md#secret-files). Each history request sends a
+download ID only to the client mapped to that job's category. The worker
+reads one page of at most 250 history rows and 1 MiB per request. It
+follows no redirects and never saves history responses. A five-second
+socket timeout and a deadline checked between body reads limit slow
+responses. A stalled header or a read already in progress can delay the
+worker past the deadline.
 
 The worker scans up to eight journal slots every 30 seconds, checking only
 staged jobs. It retains up to 256 recent outcomes in memory for five
@@ -156,6 +157,7 @@ With no imports or failures, the outcome stays unknown.
 
 These extra counts expire with the current observation. They add no
 requests or journal fields and never enter the daily statistics.
+[Live queue reasons](#live-queue-reasons) are a separate opt-in.
 
 Each final observation adds one job outcome to the configured category
 on the UTC day the worker records it. Use `--stats` to inspect the totals.
@@ -198,3 +200,34 @@ Before rolling back, preserve `stats.json` privately. Older versions with
 a smaller counter allowlist report degraded statistics when they see the
 new fields. Disabling checks stops new observations but keeps prior totals.
 Filing continues independently of statistics.
+
+## Live queue reasons
+
+Implemented in source. Set `BRIDGE_CLIENT_QUEUE=1` alongside
+`BRIDGE_CLIENT_HISTORY=1` and restart Bridge. Leave the queue setting
+unset or set it to `0` to skip this extra request. The existing worker
+uses the same application URL and key. For a staged job with clear
+grabs and no confirmed import or failure, it can read one additional
+`GET /api/v3/queue?page=1&pageSize=250` from that client per live poll.
+Final checks never read the queue.
+
+The queue page can include unrelated downloads. Bridge requires a
+complete page of at most 250 rows and 1 MiB. It follows no redirects,
+retries no queue requests and uses a two-second socket timeout and
+body deadline. A header or read already in progress can run longer.
+Extra requests can delay later checks on the same worker.
+
+Bridge matches the download ID and exactly one row per grabbed movie
+or episode. Every matching row must report `status=completed`, agree
+on `trackedDownloadState` and share an `added` timestamp matching a
+current grab at the same precision. Sonarr can repeat one grab time
+across a whole pack. Torrent checks require a known staging time and
+exclude earlier or competing grabs. Usenet requires a live admission
+time, which is lost on restart.
+
+Only `importBlocked` and `importPending` supply a
+[queue reason](dashboard.md). A timeout, missing target, truncated page
+or inconsistent result leaves the reason unknown. No outcome changes.
+The reason expires 60 seconds after the live check began and disappears
+on removal. Bridge keeps no queue response, queue ID, message or path.
+No queue fields enter the journal or daily statistics.

@@ -936,6 +936,8 @@ async function journal(page, lab) {
   assert.equal(await status.count(), 0, 'older Bridge has no full journal snapshot');
   const activity = page.locator('.import-evidence');
   assert.equal(await activity.count(), 0, 'older Bridge has no mounted or removal counters');
+  const queue = page.getByRole('button', { name: /With queue reasons/ });
+  assert.equal(await queue.count(), 0, 'older Bridge lacks client queue reasons');
   const ignored = page.getByRole('button', { name: /With ignored events/ });
   const oldest = page.getByRole('button', { name: 'Oldest first' });
   assert.equal(await ignored.count(), 0, 'older Bridge lacks ignored event evidence');
@@ -962,7 +964,7 @@ async function journal(page, lab) {
   assert.equal(await status.locator('a').getAttribute('href'), '#trends');
   const groups = status.locator('tbody tr');
   await disclose(page, '.import-journal-details');
-  assert.equal(await groups.count(), 7);
+  assert.equal(await groups.count(), 9);
   const held = groups.filter({ hasText: 'Readiness unconfirmed' });
   assert.equal(await held.locator('td:last-child').textContent(), '32');
   assert.equal(await page.locator('.import-count').innerText(), '200 of 231 jobs loaded');
@@ -973,6 +975,19 @@ async function journal(page, lab) {
   assert.match(await mixed.innerText(), /2 of 4 episodes imported · 1 failed · 1 unconfirmed · 1 ignored event/);
   assert.deepEqual(await mixed.locator('.import-track rect').evaluateAll(rects =>
     rects.map(rect => rect.getAttribute('width'))), ['50%', '25%', '25%']);
+  assert.equal(await queue.locator('span').textContent(), '2');
+  await queue.press('Enter');
+  const waiting = page.locator('.import-list tbody tr');
+  assert.equal(await waiting.count(), 2);
+  assert.match(await waiting.first().innerText(), /Radarr queue · Import blocked/);
+  assert.match(await waiting.last().innerText(), /Sonarr queue · Import pending/);
+  for (const row of await waiting.all()) assert.match(await row.innerText(), /Unconfirmed/);
+  await page.setViewportSize({ width: 320, height: 844 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.getByRole('button', { name: 'Reset', exact: true }).tap();
+  assert.equal(await queue.getAttribute('aria-pressed'), 'false');
+  await page.setViewportSize({ width: 1440, height: 940 });
+  lab.expect([]);
   assert.equal(await ignored.locator('span').textContent(), '2');
   await ignored.press('Enter');
   assert.equal(await ignored.getAttribute('aria-pressed'), 'true');

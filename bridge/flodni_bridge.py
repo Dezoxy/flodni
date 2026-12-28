@@ -673,6 +673,9 @@ HISTORY_BODY_LIMIT = 1024 * 1024
 HISTORY_TIMEOUT = 5
 HISTORY_RETRY_TIMEOUT = 2
 HISTORY_RETRY_DELAY = 0.1
+QUEUE_TIMEOUT = 2
+QUEUE_MAX_AGE = 60
+QUEUE_REASONS = {"importBlocked": "import_blocked", "importPending": "import_pending"}
 HISTORY_EVENTS = {
     "grabbed": "grabbed",
     "downloadFolderImported": "imported",
@@ -745,7 +748,7 @@ def _history_match(app, events):
     }
 
 
-def _history_records(page):
+def _complete_page(page):
     if not isinstance(page, dict) or not isinstance(page.get("records"), list):
         return None
     if any(
@@ -759,8 +762,15 @@ def _history_records(page):
         or page["totalRecords"] > page["pageSize"]
     ):
         return None
+    return page["records"]
+
+
+def _history_records(page):
+    records = _complete_page(page)
+    if records is None:
+        return None
     unique = {}
-    for row in page["records"]:
+    for row in records:
         if (
             not isinstance(row, dict)
             or type(row.get("id")) is not int
@@ -994,6 +1004,69 @@ def _final_history_json(req, retry_wait):
     return _history_json(req, min(remaining, HISTORY_RETRY_TIMEOUT))
 
 
+def _queue_reason(app, key, download_id, history, targets, admission):
+    # The validated history has one grab per target and no terminal result.
+    # Require the entire grab group, including any earlier uses of this ID,
+    # to belong to the current job before asking for the live queue.
+    if type(admission) is not int or admission < 1:
+        return None
+    target = "episodeId" if app == "sonarr" else "movieId"
+    grabs = [
+        row
+        for row in history["records"]
+        if row["eventType"] == "grabbed"
+        and row["downloadId"].lower() == download_id.lower()
+    ]
+    if len(grabs) != targets:
+        return None
+    stamps = {_history_time(row["date"]) for row in grabs}
+    if any(stamp < admission * HISTORY_TICKS_PER_SECOND for stamp, _ in stamps):
+        return None
+    remaining = {row[target] for row in grabs}
+    req = urllib.request.Request(
+        APPS[app].rstrip("/") + f"/api/v3/queue?page=1&pageSize={HISTORY_PAGE_SIZE}",
+        headers={"X-Api-Key": key},
+    )
+    records = _complete_page(_history_json(req, QUEUE_TIMEOUT))
+    if not records:
+        return None
+    # Sonarr expands a download into one queue row per episode. All rows
+    # share the timestamp of one grab, even if the other grabs differ.
+    match = None
+    seen = set()
+    other_target = "movieId" if app == "sonarr" else "episodeId"
+    for row in records:
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("downloadId"), str)
+            or type(row.get("id")) is not int
+            or row["id"] < 1
+            or row["id"] in seen
+        ):
+            return None
+        seen.add(row["id"])
+        if row["downloadId"].lower() != download_id.lower():
+            continue
+        uid = row.get(target)
+        state = row.get("trackedDownloadState")
+        if (
+            type(uid) is not int
+            or uid not in remaining
+            or row.get(other_target) is not None
+            or row.get("episodeIds") is not None
+            or row.get("status") != "completed"
+            or not isinstance(state, str)
+            or state not in QUEUE_REASONS
+        ):
+            return None
+        added = _history_time(row.get("added"))
+        if added not in stamps or (match and match != (added, state)):
+            return None
+        remaining.remove(uid)
+        match = added, state
+    return QUEUE_REASONS[match[1]] if match and not remaining else None
+
+
 def client_history(
     category,
     download_id,
@@ -1004,6 +1077,7 @@ def client_history(
     final=False,
     staged=True,
     retry_wait=None,
+    queue_admission=None,
 ):
     """Read one bounded history page, with an optional final timeout retry."""
     if observed_at is None:
@@ -1040,7 +1114,7 @@ def client_history(
             if final and retry_wait is not None
             else _history_json(req, HISTORY_TIMEOUT)
         )
-        return classify_client_history(
+        result = classify_client_history(
             category,
             download_id,
             page,
@@ -1061,6 +1135,36 @@ def client_history(
         OverflowError,
     ):
         return _history_result("unavailable")
+
+    if (
+        queue_admission is not None
+        and not final
+        and staged
+        and result["outcome"] == "unknown"
+        and "import_evidence" in result
+    ):
+        try:
+            reason = _queue_reason(
+                app,
+                key,
+                download_id,
+                page,
+                result["import_evidence"]["targets"],
+                queue_admission(),
+            )
+            if reason:
+                result["queue_reason"] = reason
+        except urllib.error.HTTPError as error:
+            error.close()
+        except (
+            OSError,
+            ValueError,
+            http.client.HTTPException,
+            RecursionError,
+            OverflowError,
+        ):
+            pass  # Independent optional evidence. Retain the history result.
+    return result
 
 
 def _history_eligible(job, *, final=False):
@@ -1093,6 +1197,7 @@ class ClientHistoryObserver:
         batch_size=8,
         capacity=256,
         max_age=300,
+        queue_checks=False,
     ):
         if any(type(n) is not int or n < 1 for n in (batch_size, capacity)) or any(
             type(n) not in (int, float) or not 0 < n <= threading.TIMEOUT_MAX
@@ -1105,6 +1210,7 @@ class ClientHistoryObserver:
         self._batch_size = batch_size
         self._capacity = capacity
         self._max_age = max_age
+        self._queue_checks = queue_checks
         self._offset = 0
         self._condition = threading.Condition(threading.Lock())
         self._closed = False
@@ -1142,7 +1248,12 @@ class ClientHistoryObserver:
         with self._condition:
             cached = self._cache.get(id(job))
             if cached and cached[0] is job and _history_eligible(job):
-                if time.monotonic() - cached[1] < self._max_age:
+                age = time.monotonic() - cached[1]
+                if age < self._max_age:
+                    if age >= QUEUE_MAX_AGE and "queue_reason" in cached[2]:
+                        return {
+                            k: v for k, v in cached[2].items() if k != "queue_reason"
+                        }
                     return cached[2]
                 if evict:
                     del self._cache[id(job)]
@@ -1214,11 +1325,37 @@ class ClientHistoryObserver:
         with self._condition:
             return self._condition.wait_for(lambda: self._closed, delay)
 
+    def _queue_admission(self, job, observed_at):
+        if job["category"] in CATEGORIES:
+            completion = job.get("completion_on")
+            if (
+                type(completion) is not int
+                or not job["added_on"] <= completion < observed_at
+            ):
+                return None
+            admitted = job["added_on"]
+        else:
+            news = Bridge.usenet
+            uid = job["nzo_id"]
+            if news is None:
+                return None
+            with news.lock:
+                if news.jobs.get(uid) is not job:
+                    return None
+                admitted = news.admitted_at.get(uid)
+        with self._condition:
+            return admitted if not self._closed and self._polling is job else None
+
     def _read(self, job, observed_at, *, final=False):
         try:
             category = job["category"]
             torrent = category in CATEGORIES
             staged = _history_eligible(job)
+            options = {}
+            if self._queue_checks and staged and not final:
+                options["queue_admission"] = lambda: self._queue_admission(
+                    job, observed_at
+                )
             result = client_history(
                 category,
                 job.get("hash" if torrent else "nzo_id"),
@@ -1228,6 +1365,7 @@ class ClientHistoryObserver:
                 final=final,
                 staged=staged,
                 retry_wait=self._retry_wait,
+                **options,
             )
             if not staged and result["imported"]:
                 return {**result, "outcome": "unknown", "imported": 0}
@@ -4881,6 +5019,15 @@ def dashboard_job(
         and sum(evidence.values()) <= HISTORY_PAGE_SIZE
     ):
         row["import_evidence"] = evidence.copy()
+        waiting = cached.get("queue_reason")
+        if (
+            outcome == "unknown"
+            and evidence["targets"] > 0
+            and not evidence["failed"]
+            and not evidence["imported"]
+            and waiting in QUEUE_REASONS.values()
+        ):
+            row["queue_reason"] = waiting
     # Earlier Dashboard versions reject the entire snapshot if a torrent
     # row uses the Usenet-only on_hold stage.
     if reason == "readiness":
@@ -5762,6 +5909,11 @@ def main(args):
     history = os.environ.get("BRIDGE_CLIENT_HISTORY", "0")
     if history not in ("0", "1"):
         sys.exit("Invalid BRIDGE_CLIENT_HISTORY setting")
+    queue_checks = os.environ.get("BRIDGE_CLIENT_QUEUE", "0")
+    if queue_checks not in ("0", "1") or (queue_checks == "1" and history != "1"):
+        sys.exit(
+            "Invalid BRIDGE_CLIENT_QUEUE setting. Requires BRIDGE_CLIENT_HISTORY=1"
+        )
     if TORRENT_READINESS not in ("0", "observe", "mounted", "enforce"):
         sys.exit("Invalid BRIDGE_TORRENT_READINESS setting")
     if TORRENT_READINESS == "enforce":
@@ -5815,7 +5967,9 @@ def main(args):
             except RuntimeError:
                 sys.exit("Bridge torrent readiness unavailable")
         if history == "1":
-            observer = ClientHistoryObserver(staged_jobs, count_client_history)
+            observer = ClientHistoryObserver(
+                staged_jobs, count_client_history, queue_checks=queue_checks == "1"
+            )
             try:
                 observer.start()
             except RuntimeError:

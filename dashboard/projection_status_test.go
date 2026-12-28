@@ -184,6 +184,19 @@ func TestImportEvidenceProjection(t *testing.T) {
 	}
 	check(jobJSON, `"age_seconds":0,`+counts, `"age_seconds":0`)
 	check(job, counts, counts)
+	unresolved := strings.Replace(job, "partial", "unknown", 1)
+	waiting := strings.Replace(counts, `"imported":1`, `"imported":0`, 1)
+	for _, reason := range []string{"import_blocked", "import_pending"} {
+		field := `"queue_reason":"` + reason + `"`
+		check(unresolved, waiting+","+field, waiting+","+field)
+		check(unresolved, field, "")
+		check(job, counts+","+field, counts)
+		check(jobJSON, field, "")
+	}
+	for _, bad := range []string{`"private"`, `true`, `["import_blocked"]`, `null`, `{"path":"private"}`} {
+		check(unresolved, waiting+`,"queue_reason":`+bad, waiting)
+	}
+
 	for _, bad := range []string{
 		strings.Replace(counts, "{", `{"private":1,`, 1),
 		strings.Replace(counts, "{", `{"ignored":2,`, 1),
