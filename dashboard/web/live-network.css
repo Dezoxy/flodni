@@ -356,7 +356,7 @@
 @container (max-width: 795px) {
   .net-measures { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .net-viewer { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .net-viewer dl { grid-column: 1/-1; }
+  .net-viewer dl, .net-viewer > .net-viewer-shared { grid-column: 1/-1; }
   .net-route-label { display: none; }
   .net-graph { display: block; margin: 0 clamp(25px, 7cqw, 60px); }
   .net-map { height: 750px; }

@@ -20,10 +20,35 @@ func projectActivity(row fields, session output, secrets []string) {
 			session["recent_stalls"] = events
 		}
 	}
-	// Core matches unique opens before stripping paths and identifiers.
-	if row["plex"] != nil && !plexAlias(row, "plex") && session["confirmed"] == true &&
-		(session["source"] == "torrent" || session["source"] == "usenet") {
-		if plex := plexProjection(object(row["plex"]), session["source"] == "torrent", secrets); plex != nil {
+	if session["confirmed"] != true || session["source"] == "unknown" || plexAlias(row, "file_playback") {
+		return
+	}
+	torrent := session["source"] == "torrent"
+	// A file match cannot identify a reader. Never combine it with a
+	// per-open match, webhook player fallback or artwork lookup.
+	if row["file_playback"] != nil {
+		if !torrent || row["plex"] != nil || plexAlias(row, "plex") ||
+			plexAlias(row, "confirmed") || plexAlias(row, "source") {
+			return
+		}
+		file := object(row["file_playback"])
+		for _, key := range [...]string{"position_ms", "duration_ms", "state", "decision", "client",
+			"video_codec", "audio_codec", "resolution", "viewer_label", "player_label", "torrent_shared"} {
+			if plexAlias(file, key) {
+				return
+			}
+		}
+		if playback := plexProjection(file, true, secrets); playback != nil {
+			delete(playback, "artwork_key")
+			session["file_playback"] = playback
+		}
+		return
+	}
+	if label, ok := read[string](row["player_label"]); torrent && ok && displayable(label, 64, secrets) && !privateSession.MatchString(label) {
+		session["player_label"] = label
+	}
+	if row["plex"] != nil && !plexAlias(row, "plex") {
+		if plex := plexProjection(object(row["plex"]), torrent, secrets); plex != nil {
 			session["plex"] = plex
 		}
 	}

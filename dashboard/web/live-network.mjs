@@ -1,6 +1,6 @@
 import {
-  watchVisible, safeText, plexDetails, sessionActivity, sessionStalls, readWarning,
-  fileCoverage, coverageExplanation, fileKey, continuesSession,
+  watchVisible, safeText, plexDetails, filePlayback, webhookPlayer, sessionActivity, sessionStalls, readWarning,
+  fileCoverage, coverageExplanation, fileKey, continuesSession, mediaTime,
 } from './app.mjs';
 
 export const view = {
@@ -21,9 +21,10 @@ function sessionLabels(core, swarm, elapsedMs) {
   const now = Date.now();
   for (const row of rows) {
     if (row?.confirmed !== true || !['torrent', 'usenet'].includes(row.source)) continue;
-    const player = row.source === 'torrent' && safeText(row.player_label, 64) ? row.player_label : null;
+    const player = webhookPlayer(row);
     if (player) labels.add(player);
     const plex = plexDetails(row);
+    const file = filePlayback(row);
     const client = plex?.client && plex.client !== 'unknown' ? plex.client : null;
     const activity = sessionActivity(row, elapsedMs);
     const deliveryAge = activity ? activity.age_ms + elapsedMs : null;
@@ -47,8 +48,13 @@ function sessionLabels(core, swarm, elapsedMs) {
       delivery: activity?.delivery_bps ?? null, deliveryAge,
       deliveryUntil: activity ? now + 6001 - deliveryAge : null,
     };
+    if (file) reader.file_playback = file;
     readers.push(reader);
-    if (reader.name) viewers.push({
+    if (file?.viewer_label) viewers.push({
+      name: file.viewer_label, device: file.player_label, state: file.state,
+      source: row.source, title: reader.title, combined: true,
+    });
+    else if (reader.name) viewers.push({
       ...reader, shared: plex.torrent_shared === true,
       torrent: swarm && row.source === 'torrent' ? count(row.rate_bps) : null,
     });
@@ -79,11 +85,12 @@ export function readerReading(reader, now = Date.now()) {
   const activity = reader.deliveryUntil > now ? reader.activity : null;
   const delivery = activity?.delivery_bps ?? null;
   const estimate = activity && reader.estimate;
-  const state = { playing: 'Playing', paused: 'Paused' }[reader.state] ?? 'Unknown';
+  const state = { playing: 'Playing', paused: 'Paused' }[reader.file_playback?.state ?? reader.state] ?? 'Unknown';
   const warning = readWarning(reader.failed, reader.slowUntil, now);
   const evidence = [];
   if (reader.failed) evidence.push(reader.failed + ' failed read' + (reader.failed === 1 ? '' : 's') + ' since open');
-  if (reader.slowUntil > now) {
+  if (reader.file_playback && reader.slowUntil > now) evidence.push('Slow file read');
+  else if (reader.slowUntil > now) {
     const slow = reader.slowRead;
     evidence.push('Slow read · ' + slow.duration_ms + ' ms' + (slow.after_seek ? ' after a seek' : ''));
   }
@@ -100,7 +107,12 @@ const shareWidth = share => 3 + 9 * share;
 const readerTolerance = .01;
 
 export function readerReadings({ readers, sessions }, total, now) {
-  const rows = readers.map(reader => readerReading(reader, now));
+  // A line ending at a named Plex viewer cannot carry the combined rate.
+  // Keep the measurements in the separate file details.
+  const rows = readers.map(reader => {
+    const reading = readerReading(reader, now);
+    return reader.file_playback ? { state: reading.state, warning: null, delivery: null, width: 1.8 } : reading;
+  });
   // Session windows and FUSE are sampled independently. Allow small timing
   // differences, then size both branches and the mobile trunk by reader sum.
   if (!total || sessions !== readers.length || rows.some(r => r.delivery === null)) return rows;
@@ -269,7 +281,7 @@ export function watchNetwork(signal, receive, visibility = document, request = f
     receive(data, expire) {
       if (data.age !== null && !data.stale) {
         expire(() => {
-          const viewers = data.viewers.map(viewer => ({ ...viewer, torrent: null }));
+          const viewers = data.viewers.map(viewer => viewer.combined ? viewer : { ...viewer, torrent: null });
           receive({ ...data, viewers, stale: true, speed: 0, rate: null, peers: null, seeders: null, active: null });
         }, data.expiresInMs);
       }
@@ -524,12 +536,14 @@ function readerBranches(graph, map, heading, total, activate) {
       const reader = readers[i];
       s.reader = reader;
       s.item.classList.toggle('net-other', !reader);
-      s.icon.setAttribute('d', reader ? readerIcon(reader) : readerIcons.other);
-      s.name.textContent = reader ? reader.name ?? 'Reader ' + (i + 1) : 'Other readers';
-      s.device.textContent = reader ? reader.device ?? 'Unknown device' : number(other) + ' open';
+      const file = reader?.file_playback;
+      const device = file ? file.player_label ?? (file.client === 'unknown' ? null : file.client) : reader?.device;
+      s.icon.setAttribute('d', reader ? readerIcon(file ? { device, client: file.client } : reader) : readerIcons.other);
+      s.name.textContent = reader ? file?.viewer_label ?? reader.name ?? (file ? 'Plex' : 'Reader ' + (i + 1)) : 'Other readers';
+      s.device.textContent = reader ? device ?? 'Unknown device' : number(other) + ' open';
       const reading = readings[i];
       s.value.hidden = s.state.hidden = !reader;
-      s.value.textContent = formatRate(reading?.delivery ?? null);
+      s.value.textContent = file ? 'Multiple opens' : formatRate(reading?.delivery ?? null);
       s.state.textContent = reading ? [reading.state, reading.warning].filter(Boolean).join(' · ') : '';
       s.state.classList.toggle('net-warning', Boolean(reading?.warning));
       s.item.title = [s.name, s.device, s.state].map(el => el.textContent).filter(Boolean).join(' · ');
@@ -778,7 +792,13 @@ function viewerList(updates) {
       const name = el('div');
       const source = viewer.source === 'torrent' ? 'Torrent' : 'Usenet';
       const state = { playing: 'Playing', paused: 'Paused' }[viewer.state];
-      name.append(el('strong', 'net-viewer-name', viewer.name), el('span', 'muted', state ? source + ' · ' + state : source));
+      const description = [source, state, viewer.combined && viewer.device].filter(Boolean).join(' · ');
+      name.append(el('strong', 'net-viewer-name', viewer.name), el('span', 'muted', description));
+      item.append(name, el('span', 'net-viewer-title', viewer.title));
+      if (viewer.combined) {
+        item.append(el('span', 'net-viewer-shared', 'Multiple opens · Combined file reads in details'));
+        return item;
+      }
       const rates = el('dl');
       const torrent = viewerRate('torrent', 'Torrent download', viewer.torrent, data.age + ' s');
       if (viewer.shared) torrent.append(el('dd', 'net-viewer-shared', 'Shared torrent'));
@@ -789,7 +809,7 @@ function viewerList(updates) {
         delivery.replaceWith(viewerRate('delivery', 'FUSE delivery', null));
       }, remaining));
       rates.append(torrent, delivery);
-      item.append(name, el('span', 'net-viewer-title', viewer.title), rates);
+      item.append(rates);
       return item;
     }));
   } };
@@ -797,8 +817,19 @@ function viewerList(updates) {
 
 function readerDetails(reader, name, explanation, focus, facts, now) {
   const { activity, delivery, coverageText, state, evidence } = readerReading(reader, now);
-  name.textContent = [reader.name ?? 'Reader', reader.device ?? 'Unknown device'].join(' · ');
-  explanation.textContent = reader.title + ' · Plex ' + state.toLowerCase();
+  const file = reader.file_playback;
+  if (file) {
+    name.textContent = [file.viewer_label ?? 'Plex', file.player_label, file.client !== 'unknown' && file.client,
+      state].filter(Boolean).join(' · ');
+    const time = file.position_ms === null ? null : mediaTime(file.position_ms) +
+      (file.duration_ms === null ? '' : ' / ' + mediaTime(file.duration_ms));
+    const decision = { directplay: 'Direct Play', copy: 'Stream copy', transcode: 'Transcode' }[file.decision];
+    explanation.textContent = [reader.title, time, decision, file.resolution !== 'unknown' && file.resolution.toUpperCase(),
+      'Multiple opens · Reads are combined across this file.'].filter(Boolean).join(' · ');
+  } else {
+    name.textContent = [reader.name ?? 'Reader', reader.device ?? 'Unknown device'].join(' · ');
+    explanation.textContent = reader.title + ' · Plex ' + state.toLowerCase();
+  }
   const path = el('ol', 'net-path');
   path.setAttribute('aria-label', 'File read path');
   path.append(el('li', '', reader.source === 'torrent' ? 'Torrent' : 'Usenet'),
@@ -811,10 +842,12 @@ function readerDetails(reader, name, explanation, focus, facts, now) {
     item.append(el('dt', '', label), el('dd', '', value));
     facts.append(item);
   }
-  fact('FUSE delivery', formatRate(delivery));
+  fact(file ? 'Combined file reads' : 'FUSE delivery', formatRate(delivery));
   fact('Recent average', formatRate(activity?.average_bps ?? null));
-  fact('Available ahead', size(reader.ahead));
-  fact('Est. coverage', coverageText);
+  if (!file) {
+    fact('Available ahead', size(reader.ahead));
+    fact('Est. coverage', coverageText);
+  }
   fact('Stalls', number(reader.stalls));
   fact('Failed reads', number(reader.failed));
   if (activity?.ram_bytes != null) {
@@ -877,7 +910,7 @@ function render(container, { signal, updates }) {
     facts.replaceChildren();
     focus.replaceChildren();
     focus.hidden = facts.hidden = typeof key === 'string';
-    coverageNote.hidden = key?.source !== 'torrent';
+    coverageNote.hidden = key?.source !== 'torrent' || !!key.file_playback;
     if (!facts.hidden) return readerDetails(key, name, explanation, focus, facts, updates.now());
     name.textContent = nodes.find(node => node.key === key).name + ' details';
     explanation.textContent = values[key][1];
@@ -900,7 +933,7 @@ function render(container, { signal, updates }) {
     const deadlines = data.readers.flatMap(r => [r.deliveryUntil, r.slowUntil]).filter(until => until > now);
     if (deadlines.length) readerExpiry = updates.after(() => displayReaders(data, flow), Math.min(...deadlines) - now);
     motion.hidden = !wires.some(([key]) => (flow.news || !key.startsWith('usenet')) && flow.rates[key] > 0) &&
-      !data.readers.some(r => r.delivery > 0 && r.deliveryUntil > now && r.state !== 'paused');
+      !data.readers.some(r => !r.file_playback && r.delivery > 0 && r.deliveryUntil > now && r.state !== 'paused');
     select(readers.update(data, flow, selected, now));
   }
   function display(data) {
@@ -918,6 +951,7 @@ function render(container, { signal, updates }) {
       return item;
     }));
     scope.textContent = (data.readers.length ? 'Select a reader to inspect file reads. ' : '') +
+      (data.readers.some(r => r.file_playback) ? 'Multiple opens show combined file reads in details. ' : '') +
       'Downloads include background work. FUSE excludes direct HTTP streams.';
     breakdown.update(flow);
     metrics.update(flow, data);

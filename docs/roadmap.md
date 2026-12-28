@@ -4,6 +4,22 @@ What is being worked on, in order. A step may span independently tested pull
 requests. Each merges only after review and all required checks pass.
 [ideas.md](ideas.md) holds what is not planned yet.
 
+## Plex details for a file opened more than once
+
+**[IMPLEMENTED]** One fresh
+[Plex match](dashboard/playback-api.md#optional-plex-sessions)
+can show the viewer, device, state and progress when the same torrent
+file stays open through several handles. Overview, Live network and
+Playback label combined file reads and withhold individual measurements.
+Multiple matching Plex sessions supply no names. The existing display
+settings, numeric screen sharing and playback controls stay in place.
+
+**[SIMULATED]** With a private test torrent and two real FUSE opens,
+one simulated paused session showed its details in both APIs. A second
+Plex session removed the names. Closing one handle restored individual
+measurements on the next unique match. Tests cover stale samples, new
+opens, opt-outs and old device labels.
+
 ## Core, Dashboard and Bridge reliability plan
 
 All 30 items below are implemented in source. The numbers follow the

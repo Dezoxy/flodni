@@ -51,6 +51,14 @@ same file, Dashboard leaves the viewer name off. Numbered readers can
 still show a [player label](playback-api.md#optional-player-labels)
 or a recognized Plex client.
 
+**Multiple opens** means one Plex session matches several open handles
+for one torrent file. Its circle can show the viewer, device and state.
+The branch has no rate or motion. The Plex viewers table shows the name
+when available and omits numeric rates for that row. Select the circle
+for Plex progress and **Combined file reads**. Delivery and the recent
+average cover all opens. They cannot establish a viewer's rate. The
+details omit estimated coverage and individual slow-read timing.
+
 **Torrent download** covers the entire torrent. A shared rate may appear
 on several rows. Usenet has no equivalent per-session download sample.
 Each confirmed session's [FUSE delivery](activity.md) rate measures bytes
@@ -79,17 +87,17 @@ line or a dash in a value means the rate is unavailable.
 
 Select a confirmed reader to highlight its source, FUSE and its own
 branch. Details open directly below the diagram. Only the final branch
-measures that file. The upstream stages show totals across readers and
+can show a file rate. The upstream stages show totals across readers and
 background work. The diagram does not assign shared download or cache
 rates to a viewer. Direct HTTP streams bypass the FUSE measurement.
 **Other readers** opens the same details as the Readers total.
-When Plex reports a pause, the branch stops moving but still shows the
-measured rate. **Slow read** flags a slow read within the last 30 seconds
+When Plex reports a pause, the branch stops moving but keeps any
+displayed rate. **Slow read** flags a slow read within the last 30 seconds
 and expires between refreshes, including time spent waiting for Core.
 **Failed read** takes priority if a read failed during the session.
-The detail view shows both observations when they overlap, including
-the latest slow read's duration and whether it followed a seek. Neither
-warning proves the player stopped to buffer.
+Outside **Multiple opens**, the detail view shows both observations when
+they overlap, including the latest slow read's duration and whether it
+followed a seek. Neither warning proves the player stopped to buffer.
 
 A quiet interval, a missing sample and a lack of contiguous local bytes
 ahead are distinct. A positive amount of data covering less than a

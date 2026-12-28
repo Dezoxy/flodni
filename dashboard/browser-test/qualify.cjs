@@ -12,7 +12,7 @@ const routes = {
   trends: { api: ['bridge'], selector: '.tr-total', evidence: 'New jobs', check: trends },
   'movies-tv': { api: ['movies'], selector: '.mv-card', evidence: 'Paper Moons', check: library },
   imports: { api: ['bridge'], selector: '.import-list', evidence: 'Winter Atlas', check: navigation },
-  'service-health': { api: ['version', 'core', 'bridge'], selector: '.health-cards section:first-child dd:text-is("2026.12.9")', evidence: 'Recent checks', check: recovery },
+  'service-health': { api: ['version', 'core', 'bridge'], selector: '.health-cards section:first-child dd:text-is("2026.12.10")', evidence: 'Recent checks', check: recovery },
 };
 const shell = ['/', '/app.mjs', '/style.css'];
 const assets = id => id === 'service-health' ? [] : ['/' + id + '.css', '/' + id + '.mjs'];
@@ -95,6 +95,7 @@ async function screeningRoom(page, lab) {
   assert.deepEqual(await cards.locator('progress').evaluateAll(nodes => nodes.map(n => [n.value, n.max])),
     [[745000, 4425000], [312000, 5430000]]);
   assert.ok(await playback.evaluate(link => link === document.activeElement));
+  await multipleOpens(page, lab, 'overview');
 
   // The next sample includes a wide viewer name. It must wrap without
   // hiding the per-file rate or triggering an artwork request.
@@ -2194,6 +2195,65 @@ async function readerGroups(page, lab) {
   lab.expect([]);
 }
 
+async function multipleOpens(page, lab, id) {
+  const playback = id === 'playback', network = id === 'live-network';
+  lab.viewers = { count: 2, multiple: 'matched' };
+  await poll(page, lab);
+  const rows = page.locator(playback ? '.pb-compact' : network ? '.net-reader button' : '.ov-feature');
+  const file = rows.last();
+  await file.getByText('Meadow', { exact: true }).waitFor();
+  assert.equal(await rows.count(), 2);
+  assert.match(await rows.first().innerText(), /River/);
+  assert.match(await rows.first().innerText(), /Mbps/);
+  const text = await file.innerText();
+  for (const word of ['Tablet', 'Paused', 'Multiple opens']) assert.ok(text.includes(word), text);
+  assert.doesNotMatch(text, /bps|Reader 2|slow read/i);
+  if (playback) {
+    await metric(page, 'Playing', '1', page.locator('.pb-summary'));
+    await metric(page, 'Paused', '1', page.locator('.pb-summary'));
+    await file.locator('.pb-toggle').press('Enter');
+    const details = page.locator('.pb-session').last();
+    assert.match(text, /0:05:12.*1:30:30/);
+    assert.match(await details.locator('.pb-conversion').innerText(), /1.25×/);
+    assert.match(await details.innerText(), /Combined file reads.*This file is open more than once.*Slow file read/s);
+    await metric(page, 'Delivery', '24.0 Mbps', details);
+    assert.equal(await details.locator('.pb-history, .pb-offsets').count(), 0);
+  } else if (network) {
+    assert.deepEqual(await page.locator('.net-viewer-name').allTextContents(), ['River', 'Meadow']);
+    const viewer = page.locator('.net-viewer').last();
+    assert.match(await viewer.innerText(), /Paused.*Multiple opens/s);
+    assert.doesNotMatch(await viewer.innerText(), /bps|slow read/i);
+    assert.equal(await viewer.locator('.net-viewer-rate').count(), 0);
+    await file.press('Enter');
+    const details = page.locator('#net-details');
+    assert.match(await details.innerText(), /5:12.*1:30:30/);
+    assert.match(await details.innerText(), /Transcode/);
+    await metric(page, 'Combined file reads', '24.0 Mbps', details);
+    assert.match(await details.innerText(), /Slow file read/);
+    assert.doesNotMatch(await details.innerText(), /seek|coverage/i);
+    await file.focus();
+  } else {
+    assert.match(text, /5:12.*1:30:30/);
+    assert.match(text, /Transcode/);
+    const listed = page.locator('.ov-session').last();
+    assert.match(await listed.innerText(), /Combined file reads.*Plex time.*5:12.*1:30:30/s);
+    assert.doesNotMatch(await listed.innerText(), /First byte|Ahead/);
+    await file.locator('.ov-inspect').focus();
+  }
+  for (const width of [1440, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), id + ' at ' + width);
+    assert.ok(await file.getByText('Meadow', { exact: true }).isVisible());
+  }
+  lab.viewers.multiple = 'ambiguous';
+  await poll(page, lab);
+  await file.getByText('Meadow', { exact: true }).waitFor({ state: 'detached' });
+  assert.doesNotMatch(await page.locator('main').textContent(), /Meadow|Tablet|Old device/);
+  if (network) await page.locator('.net-readers:focus[aria-pressed=true]').waitFor();
+  if (playback) await page.locator('.pb-filters button:focus').waitFor();
+  if (id === 'overview') await page.locator('main a[href="#playback"]:focus').waitFor();
+}
+
 async function viewerRates(page, lab, id) {
   const playback = id === 'playback';
   const names = page.locator(playback ? '.pb-viewer' : '.net-viewer-name');
@@ -2304,6 +2364,7 @@ async function viewerRates(page, lab, id) {
   await poll(page, lab);
   await names.first().waitFor({ state: 'detached' });
   assert.ok(!(await page.content()).includes('Éva_2'), 'hidden profile retained');
+  if (playback) await multipleOpens(page, lab, id);
   if (!playback) {
     assert.ok(await page.locator('.net-viewers').isHidden());
     assert.equal(await page.locator('.net-map .net-readers:focus').count(), 1);
@@ -2311,6 +2372,7 @@ async function viewerRates(page, lab, id) {
     await poll(page, lab);
     await names.first().waitFor();
     assert.equal(await page.locator('.panel-head .net-readers:focus').count(), 1);
+    await multipleOpens(page, lab, id);
     await readerGroups(page, lab);
   }
 }

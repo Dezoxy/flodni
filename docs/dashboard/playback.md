@@ -54,8 +54,16 @@ group is collapsed. **Attention** can include both kinds of session.
 
 ## Session timeline
 
-Open a file from [Overview](overview.md#featured-sessions) or expand
-**Details**. To investigate a stall, choose **Pause updates** and read
+For **Multiple opens**, one Plex session matches several stable handles
+on the same torrent file. The row can show the viewer, device, state
+and progress. Expand **Details** for **Combined file reads**. Rates and
+counters cover all opens, including possible scans. Dashboard omits
+the reader timeline, first-byte delay, file ruler and estimated coverage
+because it cannot tie those readings to the viewer. If two Plex sessions
+match the file, neither supplies a viewer name.
+
+For other rows, open a file from [Overview](overview.md#featured-sessions)
+or expand **Details**. To investigate a stall, choose **Pause updates** and read
 the last minute from top to bottom. **Update once** replaces the sample.
 Each refresh stands alone, even if the same file stays expanded.
 
@@ -84,7 +92,8 @@ anonymous examples cannot be linked back to an open file.
 
 For a featured file, Dashboard compares the screened title, source,
 player label and file size in two complete samples. It also checks
-confirmation and the optional viewer label. Session age and Core uptime
+confirmation and the optional viewer label. For multiple opens, the
+Plex client and type of match must also agree. Session age and Core uptime
 must advance together within one second of rounding. Only the gap
 between the previous response and the next request counts toward the
 minimum advance. A slow response can contain an earlier observation.
@@ -100,8 +109,9 @@ Choose a row manually if needed.
 Expand a row or card to inspect its diagnostics. Choose **Show all details**
 to compare them. In **All**, this also opens the unconfirmed group.
 Rows with the same displayed title, source, player label
-and file size expand together. On refresh, their details stay open only
-if the number of matching rows stays the same. These fields cannot
+and file size expand together. **Multiple opens** rows form separate
+groups that also compare viewer and client. Details stay open on refresh
+only if the number of matching rows stays the same. These fields cannot
 uniquely identify a session.
 
 - With [Plex viewers](playback-api.md#optional-plex-viewers) enabled,
@@ -110,7 +120,8 @@ uniquely identify a session.
   Compare [Live network](live-network.md) for individual file delivery.
 - **Player** displays a screened player label when Core supplies one for
   confirmed playback. A matched Plex label takes precedence over an older
-  torrent webhook label. A label can describe more than one session.
+  torrent webhook label. **Multiple opens** skips that fallback.
+  A label can describe more than one session.
   Dashboard keeps it only in the current sample.
 - **Plex** appears on a confirmed torrent or Usenet row when Core supplies
   a match. It can show playback state, client, stream decision, resolution

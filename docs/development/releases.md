@@ -32,14 +32,23 @@ the feature off by default. Review the
 and [rollout steps](../bridge/readiness.md#enabling-torrent-readiness) before
 enabling it.
 
+## Plex details for multiple opens
+
+This source targets `core-v2026.12.37` and
+[`dashboard-v2026.12.10`](../../dashboard/VERSION).
+[`bridge-v2026.12.7`](../../bridge/VERSION) stays unchanged.
+Both new builds are needed to show one
+[Plex session](../dashboard/playback-api.md#optional-plex-sessions)
+across several stable opens of the same torrent file. Reads are combined.
+Review who can see viewer and player names under the existing opt-ins.
+Verify each release and image digest before deployment.
+
 ## Playback reliability and import accuracy
 
-The previous pairing used Core `2026.12.35`, Bridge `2026.12.6` and
-Dashboard `2026.12.8`. This source targets Core `2026.12.36`,
-[Bridge `2026.12.7`](../../bridge/VERSION) and
-[Dashboard `2026.12.9`](../../dashboard/VERSION). The Core release build
-injects `v2026.12.36`. Check the release pages and verify each image
-digest separately. Keep previous digests and configuration.
+These upgrade steps cover the move from Core `2026.12.35`, Bridge
+`2026.12.6` and Dashboard `2026.12.8` to Core `2026.12.36`, Bridge
+`2026.12.7` and Dashboard `2026.12.9`. Check the release pages and verify
+each image digest separately. Keep previous digests and configuration.
 
 - Pause new admissions, drain jobs and stop **Bridge**. If upgrading
   Core too, do this before taking Core offline.

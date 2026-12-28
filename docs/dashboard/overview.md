@@ -41,8 +41,14 @@ The text comes from the same summary as the full **File sessions** list.
   means a slow read completed in the last 30 seconds. Neither observation
   proves that a player buffered.
 
-Select a featured file to open its
-[session timeline](playback.md#session-timeline).
+**Multiple opens** means a single Plex session matches a torrent file
+with several open handles. The card keeps Plex state, progress and
+permitted labels. It skips the webhook label and artwork and shows
+**Combined file reads** in place of a rate. The file list hides first
+byte and ahead for these rows. Missing Plex time appears as a dash.
+
+Select a featured file to inspect its
+[combined reads or session timeline](playback.md#session-timeline).
 If the current sample cannot identify one matching file, select a row
 manually in Playback.
 

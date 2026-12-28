@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 var (
@@ -20,7 +21,12 @@ type dashboardPlexRow struct {
 	usenetID   uint64
 }
 
-type dashboardPlexMatches map[dashboardPlexRow]dashboardPlexPlayback
+type dashboardPlexMatch struct {
+	playback *dashboardPlexPlayback // nil allows only the single-open webhook fallback
+	fileOnly bool
+}
+
+type dashboardPlexMatches map[dashboardPlexRow]dashboardPlexMatch
 
 func runDashboardPlex(source, mount string, stop <-chan struct{}) {
 	p := newDashboardPlexSource(source, mount)
@@ -102,32 +108,82 @@ func newDashboardPlexSource(source, mount string) *dashboardPlexPoller {
 
 func dashboardPlexRows(visible bool) dashboardPlexMatches {
 	p := processDashboardPlex.Load()
-	if !visible || p == nil {
+	if !visible || p == nil || !dashboardPlexEnabled() {
 		return nil
 	}
+	sample := p.freshSample(time.Now())
 	rows := make(dashboardPlexMatches)
-	for handle, playback := range p.snapshot() {
-		rows[handle.row] = playback
+	// Recheck opens after collecting webhook labels, even without a fresh
+	// poll. Only a proven single open can keep its webhook device name.
+	for path, group := range plexOpenGroups(p.open()) {
+		if len(group) == 1 {
+			reader := group[0]
+			if sample != nil && sample.ambiguous[path] && sample.observed[reader] {
+				continue
+			}
+			var match dashboardPlexMatch
+			if sample != nil {
+				if playback, ok := sample.rows[reader]; ok {
+					match.playback = new(sample.project(playback))
+				}
+			}
+			rows[reader.row] = match
+			continue
+		}
+		if sample != nil {
+			if playback, ok := sample.files[path]; ok && sample.sameFileOpens(path, group) {
+				rows[group[0].row] = dashboardPlexMatch{playback: new(sample.project(playback)), fileOnly: true}
+			}
+		}
 	}
 	return rows
 }
 
-// A match only confirms the display copy. Never update TTFF, playback
-// state, reader budgets or the optional webhook player label.
-func (matches dashboardPlexMatches) apply(key dashboardPlexRow, row *dashboardSession) {
-	if playback, ok := matches[key]; ok {
-		row.Plex = &playback
-		row.Confirmed = true
-		if row.Title == "Hidden title" && playback.title != "" {
-			row.Title = playback.title
+// A group contains distinct opens. Equal counts and membership in the
+// poll's census prove equality even if the registry traversal order changes.
+func (sample *dashboardPlexSample) sameFileOpens(path string, group []dashboardPlexOpen) bool {
+	count := 0
+	for reader := range sample.observed {
+		if reader.Path == path {
+			count++
 		}
 	}
+	if count != len(group) {
+		return false
+	}
+	for _, reader := range group {
+		if !sample.observed[reader] {
+			return false
+		}
+	}
+	return true
+}
+
+// A match only confirms the display copy. Never update TTFF, playback
+// state, reader budgets or the optional webhook player label.
+func (matches dashboardPlexMatches) apply(key dashboardPlexRow, row *dashboardSession) *dashboardPlexPlayback {
+	match := matches[key]
+	playback := match.playback
+	if playback == nil {
+		return nil
+	}
+	if match.fileOnly {
+		row.FilePlayback = playback
+	} else {
+		row.Plex = playback
+	}
+	row.Confirmed = true
+	if row.Title == "Hidden title" && playback.title != "" {
+		row.Title = playback.title
+	}
+	return playback
 }
 
 // A swarm rate belongs to every open file with the same hash, including
 // files without a Plex match. A truncated page can prove sharing only.
 func (matches dashboardPlexMatches) applyTorrents(total int, views []sessionView, rows []dashboardSession) {
-	if len(matches) == 0 {
+	polling := dashboardPlexEnabled()
+	if len(matches) == 0 && !polling {
 		return
 	}
 	counts := make(map[string]int)
@@ -141,10 +197,14 @@ func (matches dashboardPlexMatches) applyTorrents(total int, views []sessionView
 		if row.Source != "torrent" {
 			continue
 		}
-		matches.apply(dashboardPlexRow{path: v.Path, hash: v.Hash}, row)
-		if row.Plex != nil && row.Plex.ViewerLabel != "" {
-			row.Plex.TorrentShared = counts[strings.ToLower(v.Hash)] > 1
-			if !row.Plex.TorrentShared && total > len(views) {
+		key := dashboardPlexRow{path: v.Path, hash: v.Hash}
+		if match, ok := matches[key]; polling && (!ok || match.fileOnly) {
+			row.PlayerLabel = ""
+		}
+		playback := matches.apply(key, row)
+		if playback != nil && playback.ViewerLabel != "" {
+			playback.TorrentShared = counts[strings.ToLower(v.Hash)] > 1
+			if !playback.TorrentShared && total > len(views) {
 				row.RateBps = nil
 			}
 		}

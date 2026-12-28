@@ -54,6 +54,10 @@ even if the pump has already passed it. The estimate describes local file
 availability at that rate. Plex playback time and data already buffered
 by the player are separate measurements.
 
+Both views omit the estimate for a
+[file match](playback-api.md#optional-plex-sessions) across multiple opens.
+The combined rate cannot identify a reader.
+
 - `0 s` means zero available bytes ahead. `< 1 s` means some data is
   available but less than one second at the recent average.
 - `≥` marks a lower bound when the scan reaches 1 GiB and more file
@@ -75,4 +79,5 @@ the delivery sampler. A slow read alone cannot establish a playback pause.
 Both views flag slow reads through age 30,000 ms, including request time
 and time since refresh. The warning expires even while the next request
 is pending. Failed reads take priority and remain flagged for the session.
-The event list in Playback keeps the sample time and ages for inspection.
+Playback keeps the sample time and ages for inspection except on
+**Multiple opens** rows, where it omits the event list.

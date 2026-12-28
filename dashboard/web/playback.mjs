@@ -1,5 +1,5 @@
 import {
-  watchVisible, safeText, plexDetails, sessionActivity, sessionStalls, readWarning,
+  watchVisible, safeText, plexDetails, filePlayback, webhookPlayer, sessionActivity, sessionStalls, readWarning,
   fileCoverage, coverageExplanation, scanCap, duration, fileKey as displayKey, continuesSession,
 } from './app.mjs';
 
@@ -9,6 +9,7 @@ export const view = {
 
 const count = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
 const number = n => n === null ? '—' : n.toLocaleString();
+const report = row => row.plex ?? row.file_playback;
 const time = ms => ms === null ? '—' : number(ms) + ' ms';
 const offsets = ['last_read_offset', 'pump_offset', 'frontier_offset'];
 const network = ['peers', 'seeders', 'rate_bps'];
@@ -128,9 +129,8 @@ export function playback(core, elapsedMs = 0, now = Date.now()) {
     const source = ['torrent', 'usenet'].includes(session.source) ? session.source : 'unknown';
     const title = safeText(session.title, 160) ? session.title : 'Hidden title';
     const row = { title, confirmed: session.confirmed, source };
-    if (source === 'torrent' && row.confirmed && safeText(session.player_label, 64)) {
-      row.player_label = session.player_label;
-    }
+    const player = webhookPlayer(session);
+    if (player) row.player_label = player;
     for (const key of measures) row[key] = count(session[key]);
     if (source !== 'torrent' || row.size_bytes === null || row.pump_offset > row.size_bytes) row.pump_offset = null;
     for (const key of network) row[key] = fresh && source === 'torrent' ? count(session[key]) : null;
@@ -141,11 +141,20 @@ export function playback(core, elapsedMs = 0, now = Date.now()) {
     if (plex) {
       addStream(plex, session.plex);
       row.plex = plex;
+    } else if (session.file_playback !== undefined) {
+      const file = filePlayback(session);
+      if (file) {
+        addStream(file, session.file_playback);
+        row.file_playback = file;
+      }
+      row.excludeHistory = true;
     }
     if (row.rate_bps !== null) row.swarmAge = age;
     addDelivery(row, session, elapsedMs, now);
     Object.assign(row, sessionStalls(session.recent_stalls, elapsedMs, now));
-    if (total === sessions.length) addTimeline(row, session.timeline, elapsedMs, now);
+    if (total === sessions.length && (!row.excludeHistory || row.file_playback)) {
+      addTimeline(row, session.timeline, elapsedMs, now);
+    }
     if (row.timeline || row.recent_stalls) row.sampledAt = now - elapsedMs;
     row.warning = readWarning(row.failed_reads, row.slowUntil, now);
     rows.push(row);
@@ -154,8 +163,8 @@ export function playback(core, elapsedMs = 0, now = Date.now()) {
   return {
     state: total ? 'ready' : 'empty', rows, total, confirmed, unconfirmed: rows.length - confirmed,
     sampledAt: now - elapsedMs, receivedAt: now,
-    playing: rows.filter(row => row.plex?.state === 'playing').length,
-    paused: rows.filter(row => row.plex?.state === 'paused').length,
+    playing: rows.filter(row => report(row)?.state === 'playing').length,
+    paused: rows.filter(row => report(row)?.state === 'paused').length,
     ...attention(rows),
     partial: total > rows.length, age, fresh, uptime: count(core.uptime_seconds),
     expiresInMs: fresh ? (46 - sampleAge) * 1000 - elapsedMs : 0,
@@ -170,7 +179,7 @@ export function visibleRows(data, filter, unconfirmedOpen = false) {
   }).sort((a, b) => b.confirmed - a.confirmed);
 }
 
-const playerLabel = row => row.plex?.player_label ?? row.player_label;
+const playerLabel = row => report(row)?.player_label ?? row.player_label;
 
 // Never infer continuity from list order, changing speeds or playback offsets.
 // A missing, incomplete, restarted or ambiguous sample ends automatic focus.
@@ -179,7 +188,7 @@ export function matchSession(target, data) {
   const matches = data.rows.filter(row => displayKey(row) === target.key);
   const [row] = matches;
   if (matches.length !== 1 || !row.confirmed) return null;
-  return continuesSession(target, { key: displayKey(row), viewer: row.plex?.viewer_label,
+  return continuesSession(target, { key: displayKey(row), viewer: report(row)?.viewer_label,
     age: row.session_age_seconds, uptime: data.uptime, sampledAt: data.sampledAt, receivedAt: data.receivedAt }) ? row : null;
 }
 
@@ -329,11 +338,11 @@ function clock(ms) {
 
 const decisions = { directplay: 'Direct Play', copy: 'Stream copy', transcode: 'Transcode' };
 
-function delivery({ activity, coverageText, activityAge, plex }) {
+function delivery({ activity, coverageText, activityAge, plex, file_playback }) {
   const box = el('div', 'pb-delivery');
   const facts = el('dl', 'pb-rates');
-  facts.append(metric('Delivery', rate(activity.delivery_bps)), metric('Recent average', rate(activity.average_bps)),
-    metric('Est. coverage', coverageText));
+  facts.append(metric('Delivery', rate(activity.delivery_bps)), metric('Recent average', rate(activity.average_bps)));
+  if (!file_playback) facts.append(metric('Est. coverage', coverageText));
   box.append(facts);
   if (activity.ram_bytes !== null) {
     const split = el('div', 'pb-split');
@@ -496,28 +505,37 @@ function addConversion(card, plex) {
 function diagnostics(row, now) {
   const card = el('div', 'pb-diagnostics');
   const file = el('p', 'muted', formatBytes(row.size_bytes));
-  if (row.plex) {
-    const codecs = [row.plex.video_codec, row.plex.audio_codec].filter(value => value !== 'unknown');
+  const plex = report(row);
+  if (plex) {
+    const codecs = [plex.video_codec, plex.audio_codec].filter(value => value !== 'unknown');
     if (codecs.length) file.append(' · ', el('span', 'pb-codecs', codecs.join(' · ').toUpperCase()));
   }
-  card.append(history(row, now));
-  if (row.plex) addConversion(card, row.plex);
+  if (!row.file_playback) card.append(history(row, now));
+  if (plex) addConversion(card, plex);
   card.append(file);
+  if (row.file_playback) {
+    card.append(el('h4', 'pb-combined', 'Combined file reads'),
+      el('p', 'muted', 'This file is open more than once. Read rates and timing cannot be assigned to the viewer.'));
+    if (row.warning) card.append(el('span', 'pb-warning', row.failed_reads ? 'Failed file read' : 'Slow file read'));
+  }
   const stats = el('dl', 'pb-stats');
+  if (!row.file_playback) stats.append(metric('First byte', time(row.first_byte_ms)));
   stats.append(
-    metric('First byte', time(row.first_byte_ms)), metric('Served', formatBytes(row.bytes_served)),
+    metric('Served', formatBytes(row.bytes_served)),
     metric('Reads', number(row.reads)), metric('Failed reads', number(row.failed_reads), row.failed_reads ? 'pb-alert' : ''),
-    metric('Stalls', number(row.stalls)), metric('After seek', number(row.stalls_after_seek)),
-    metric('Longest stall', time(row.max_stall_ms)),
+    metric('Stalls', number(row.stalls)),
   );
-  card.append(ruler(row));
-  if (row.source === 'torrent') card.append(el('p', 'pb-coverage-note muted', coverageExplanation));
+  if (!row.file_playback) {
+    stats.append(metric('After seek', number(row.stalls_after_seek)), metric('Longest stall', time(row.max_stall_ms)));
+    card.append(ruler(row));
+    if (row.source === 'torrent') card.append(el('p', 'pb-coverage-note muted', coverageExplanation));
+  }
   if (row.activityUntil > now) card.append(delivery(row));
   card.append(stats);
   if (row.source === 'torrent') {
     const swarm = el('p', 'pb-swarm', 'Torrent download ' + rate(row.rate_bps) +
       ' · Peers ' + number(row.peers) + ' · Seeders ' + number(row.seeders));
-    if (row.plex?.torrent_shared) swarm.append(' · ', el('strong', 'pb-shared', 'Shared torrent'));
+    if (plex?.torrent_shared) swarm.append(' · ', el('strong', 'pb-shared', 'Shared torrent'));
     if (row.plex?.viewer_label && row.rate_bps !== null) {
       swarm.append(' · ', el('span', 'pb-swarm-age', 'Sample age at refresh · ' + row.swarmAge + ' s'));
     }
@@ -534,7 +552,8 @@ function session(row, group, timers, toggleGroup, updates) {
   const name = el('th', 'pb-name');
   name.scope = 'row';
   name.append(el('h3', '', row.title));
-  const { plex } = row;
+  if (row.file_playback) name.append(el('small', 'muted', 'Multiple opens · Combined file reads'));
+  const plex = report(row);
   const device = el('td', 'pb-device');
   const player = playerLabel(row);
   if (plex?.viewer_label) device.append(el('strong', 'pb-viewer', plex.viewer_label));
@@ -547,7 +566,7 @@ function session(row, group, timers, toggleGroup, updates) {
   const label = current && row.timeline.buffering ? 'Buffering' :
     { playing: 'Playing', paused: 'Paused' }[plex?.state] ?? (row.confirmed ? 'Confirmed' : 'Unconfirmed');
   state.append(el('span', 'pb-state pb-' + label.toLowerCase(), label));
-  if (row.warning) state.append(el('span', 'pb-warning', row.warning));
+  if (row.warning && !row.file_playback) state.append(el('span', 'pb-warning', row.warning));
   const progress = el('td', 'pb-position');
   if (plex && (plex.position_ms !== null || plex.duration_ms !== null)) {
     progress.append(el('span', 'pb-time', clock(plex.position_ms) + ' / ' + clock(plex.duration_ms)));
@@ -591,7 +610,7 @@ function session(row, group, timers, toggleGroup, updates) {
   }
   const remaining = row.activityUntil - updates.now();
   if (remaining > 0) {
-    speed.textContent = rate(row.activity.average_bps);
+    if (!row.file_playback) speed.textContent = rate(row.activity.average_bps);
     coverage.textContent = row.coverageText;
     timers.push(updates.after(() => {
       speed.textContent = coverage.textContent = '—';
@@ -755,7 +774,7 @@ function render(container, { signal, updates, target, rememberSession }) {
     if (selected) {
       focus = disclosures.get(displayKey(selected)).controls[0].toggle;
       const body = focus.closest('tbody');
-      const bottom = body.querySelector('.pb-history').getBoundingClientRect().bottom;
+      const bottom = body.querySelector('.pb-history, .pb-combined').getBoundingClientRect().bottom;
       if (bottom > window.innerHeight || document.getElementById('shortcuts').offsetHeight) {
         body.scrollIntoView({ block: 'start' });
       }

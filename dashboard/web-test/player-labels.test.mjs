@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { playback, watchPlayback } from '../web/playback.mjs';
+import { playback, watchPlayback, matchSession, timelineEvents } from '../web/playback.mjs';
+import { summary, positionMetric, featureFocus } from '../web/overview.mjs';
+import { readShare } from '../web/share.mjs';
 import { snapshot, watchNetwork, readerMatch, readerReading, readerReadings } from '../web/live-network.mjs';
 
 const session = { source: 'torrent', confirmed: true, player_label: 'Living room TV' };
@@ -19,6 +21,118 @@ const activity = {
 };
 const matched = { ...session, title: 'Winter Atlas', rate_bps: 500000, plex, activity };
 const sample = { ...core, sessions: [matched], swarm: { age_seconds: 45, rate_bps: 999999 } };
+
+const file = { ...plex, state: 'paused', viewer_label: 'Meadow', player_label: 'Tablet',
+  position_ms: 65000, duration_ms: 181000, video_decision: 'copy', subtitle_decision: 'burn' };
+const combined = {
+  confirmed: true, source: 'torrent', title: 'Paper Moons', session_age_seconds: 12, size_bytes: 2000000,
+  first_byte_ms: 8, player_offset: 1, last_read_offset: 0, last_read_end: 1, ahead_bytes: 500000,
+  activity: { ...activity, buffer_seconds: 2 }, stalls: 1, failed_reads: 0,
+  recent_stalls: [{ age_ms: 40, duration_ms: 1000, after_seek: true }],
+  file_playback: file, timeline: { ambiguous: true, buffering: false, plex_age_ms: null,
+    pending_ms: null, failure_age_ms: null, seek_age_ms: null },
+};
+const input = (...sessions) => ({ ...core, version: 'dev', uptime_seconds: 100, swarm: null,
+  open_sessions: sessions.length, sessions });
+
+test('one paused viewer on a file with multiple opens stays separate from a playing reader', async () => {
+  const single = { ...combined, title: 'Winter Atlas', plex, file_playback: undefined, timeline: undefined };
+  const sample = input(single, combined);
+  const data = playback(sample);
+  assert.deepEqual([data.confirmed, data.playing, data.paused], [2, 1, 1]);
+  const row = data.rows[1];
+  assert.deepEqual(row.file_playback, file);
+  assert.equal(row.plex, undefined);
+  assert.equal(row.coverageSeconds, null);
+  assert.equal(row.activity.delivery_bps, 125000);
+  assert.equal(row.excludeHistory, true);
+  assert.deepEqual(timelineEvents(row), []);
+  const overview = summary(sample);
+  const card = overview.features[1];
+  assert.deepEqual([card.viewer, card.device, card.state, card.position, card.delivery, card.artwork],
+    ['Meadow', 'Tablet', 'paused', 65000, null, null]);
+  assert.deepEqual([card.firstByte, card.ahead, card.slowUntil, card.failed], [null, null, null, null]);
+  assert.deepEqual(positionMetric(overview.rows[1]), ['Plex time', '1:05 / 3:01']);
+  const network = snapshot(sample);
+  assert.deepEqual(network.viewers.map(v => v.name), ['River_One', 'Meadow']);
+  const viewer = network.viewers[1];
+  assert.deepEqual([viewer.combined, viewer.device, viewer.state], [true, 'Tablet', 'paused']);
+  for (const key of ['activity', 'delivery', 'torrent', 'slowUntil', 'failed']) assert.ok(!(key in viewer));
+  const reader = network.readers[1];
+  assert.equal(reader.file_playback.viewer_label, 'Meadow');
+  assert.equal(reader.name, null);
+  assert.equal(readerReading(reader).coverage, null);
+  assert.equal(readerReading(reader).delivery, 125000);
+  assert.doesNotMatch(readerReading(reader).evidence.join(' '), /seek/);
+  assert.match(readerReading(reader).evidence.join(' '), /Slow file read/);
+  const branch = readerReadings(network, 250000)[1];
+  assert.equal(branch.delivery, null);
+  assert.equal(branch.warning, null);
+  for (const id of ['overview', 'playback', 'live-network']) {
+    const shared = await readShare(id, new AbortController().signal, async () =>
+      Response.json({ ...sample, swarm: { active: 1, peers: 1, age_seconds: 0, rate_bps: 0 } }));
+    assert.ok(shared);
+    assert.doesNotMatch(JSON.stringify(shared), /River|Meadow|Tablet|Moons/);
+  }
+});
+
+test('ambiguous opens never restore a webhook device when the file match disappears', () => {
+  const stale = { ...combined, player_label: 'Old device', file_playback: undefined };
+  const views = sample => [summary(sample), playback(sample), snapshot(sample)];
+  for (const view of views(input(stale))) assert.doesNotMatch(JSON.stringify(view), /Old device/);
+  for (const view of views(input({ ...stale, timeline: undefined }))) assert.match(JSON.stringify(view), /Old device/);
+});
+
+test('file labels and progress fail closed on conflicts or malformed evidence', () => {
+  for (const patch of [
+    { source: 'usenet' }, { source: 'unknown' }, { confirmed: false }, { plex },
+    { file_playback: { ...file, state: 'bad' } }, { file_playback: { ...file, duration_ms: 1 } },
+    { timeline: { ...combined.timeline, ambiguous: false } }, { timeline: { ...combined.timeline, seek_age_ms: 5 } },
+  ]) {
+    const sample = input({ ...combined, ...patch });
+    const views = [playback(sample), summary(sample), snapshot(sample)];
+    assert.doesNotMatch(JSON.stringify(views), /Meadow|Tablet|River_One/);
+    assert.equal(views[1].features[0]?.position ?? null, null);
+  }
+  const hidden = input({ ...combined, timeline: undefined, file_playback: { ...file,
+    viewer_label: 'hidden@example.invalid', player_label: '/private', artwork_key: 'a'.repeat(32) } });
+  assert.doesNotMatch(JSON.stringify([playback(hidden), summary(hidden), snapshot(hidden)]), /hidden@|private|a{32}/);
+  assert.equal(playback(hidden).paused, 1);
+  assert.equal(playback(hidden).rows[0].excludeHistory, true);
+  assert.equal(snapshot(hidden).viewers.length, 0);
+});
+
+test('a playing file match without a viewer label keeps device and state while file delivery expires', () => {
+  const sample = input({ ...combined, player_label: 'Old device',
+    file_playback: { ...file, state: 'playing', viewer_label: undefined } });
+  const playbackData = playback(sample, 501);
+  assert.equal(playbackData.playing, 1);
+  assert.equal(playbackData.rows[0].player_label, undefined);
+  assert.equal(playbackData.rows[0].activity, undefined);
+  const card = summary(sample).features[0];
+  assert.deepEqual([card.viewer, card.device, card.state], [null, 'Tablet', 'playing']);
+  const network = snapshot(sample);
+  const [reader] = network.readers;
+  assert.equal(readerReading(reader, reader.deliveryUntil).delivery, null);
+  assert.equal(readerReading(reader, reader.deliveryUntil).state, 'Playing');
+  assert.deepEqual(network.viewers, []);
+  assert.deepEqual(network.players, []);
+});
+
+test('selection follows a file match only while its scope and viewer stay the same', () => {
+  const first = input(combined);
+  const card = summary(first).features[0];
+  const initial = snapshot(first).readers;
+  assert.ok(matchSession(card.target, playback(first)));
+  assert.ok(readerMatch(initial[0], initial, snapshot(first).readers));
+  for (const patch of [{ file_playback: undefined }, { file_playback: { ...file, viewer_label: 'New' } },
+    { file_playback: undefined, plex: file, timeline: undefined }]) {
+    const next = input({ ...combined, ...patch });
+    assert.equal(matchSession(card.target, playback(next)), null);
+    assert.equal(featureFocus(card, 0, summary(next).features), -1);
+    assert.equal(readerMatch(initial[0], initial, snapshot(next).readers), null);
+  }
+});
 
 test('reader selection requires an unambiguous display match across refreshes', () => {
   const one = snapshot({ ...sample, uptime_seconds: 100,

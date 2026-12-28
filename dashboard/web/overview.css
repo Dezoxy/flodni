@@ -268,6 +268,7 @@
 .ov-confirmed { color: var(--good); background: color-mix(in srgb, var(--good) 8%, var(--surface)); font-weight: 600; }
 .ov-readings { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, 1fr); gap: 10px; text-align: right; }
 .ov-readings dd { font: 1rem var(--mono); }
+.ov-readings div:only-child { grid-column: 1/3; }
 .ov-footer { padding-inline: 2px; }
 @media (max-width: 1090px) {
   .ov-grid-panels { grid-template-columns: minmax(0, 1fr); }

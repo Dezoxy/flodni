@@ -178,17 +178,26 @@ func coreFields(in fields, out output, secrets []string) bool {
 				}
 			}
 		}
-		if visible && confirmed && source == "torrent" {
-			if label, ok := read[string](row["player_label"]); ok && displayable(label, 64, secrets) && !privateSession.MatchString(label) {
-				data["player_label"] = label
-			}
-		}
 		projectActivity(row, data, secrets)
 		sessions[i] = data
 	}
 	if visible {
-		if int64(len(sessions)) == out["open_sessions"].(int64) && !plexAlias(in, "sessions") {
+		aliased := plexAlias(in, "sessions") || plexAlias(in, "sessions_visible") || plexAlias(in, "open_sessions")
+		if int64(len(sessions)) == out["open_sessions"].(int64) && !aliased {
 			projectPlaybackWindow(in, sessions)
+		}
+		// The window is optional, but when supplied it must independently
+		// confirm duplicate opens on this exact row.
+		if aliased || in["playback_window"] != nil || plexAlias(in, "playback_window") {
+			for _, session := range sessions {
+				timeline, _ := session["timeline"].(output)
+				if timeline["ambiguous"] == true {
+					// Older Core versions can retain a previous webhook device.
+					delete(session, "player_label")
+				} else {
+					delete(session, "file_playback")
+				}
+			}
 		}
 		projectEngineHealth(in, out)
 		projectIntegrity(in, out)

@@ -199,7 +199,9 @@ A complete empty census proves idle even after Plex clears its last sample.
 With live torrent opens, missing or stale Plex evidence leaves the metrics
 null. A new or reopened handle needs a fresh poll, even at the same path.
 A change of open handles between the sampler's two checks also leaves the
-metrics null. Paused and unmatched opens present at the poll stay excluded.
+metrics null. A match for a file with multiple opens cannot establish
+reader coverage and leaves these metrics null. Paused and unmatched opens
+present at the poll stay excluded.
 
 The first row, a counter reset or more than 90 seconds between observations
 leaves the interval and both repair counts null. Break the chart there.
@@ -330,15 +332,18 @@ Set `FLODNI_DASHBOARD_PLEX_SESSIONS=1` on Core and restart to enable
 [background Plex observations](playback-api.md#optional-plex-sessions).
 Core uses the configured Plex URL and token. Authenticated readers can
 see matched playback details and screened titles for torrent and Usenet
-rows. Player names still require the separate label setting. Remove the
-variable and restart to return to webhook-only operation.
+rows. One exact Plex session can match several stable opens of the same
+torrent file for display only. Player names still require the separate
+label setting. Remove the variable and restart to return to webhook-only
+operation.
 
 [Viewer names](playback-api.md#optional-plex-viewers) require polling
 and a separate opt-in on Core. Review reader access before enabling it.
 
 With polling and control authentication enabled, set
 `FLODNI_DASHBOARD_PLEX_ARTWORK=1` on Core and restart to prepare
-[Plex artwork](playback-api.md#optional-plex-artwork) for matched files.
+[Plex artwork](playback-api.md#optional-plex-artwork) for files matched
+to a single open handle.
 The summary can then include a temporary `plex.artwork_key`. The JPEG
 uses a separate authenticated request. Artwork is off by default and
 independent of viewer names.

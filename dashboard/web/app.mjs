@@ -196,8 +196,8 @@ function safeViewer(value) {
   return safeText(text, 64) && !/secret|token|password|passkey|bearer|api[ -]*key/iu.test(text);
 }
 
-export function plexDetails({ confirmed, source, plex: match }) {
-  if (!match || confirmed !== true || !['torrent', 'usenet'].includes(source)) return;
+export function plexDetails({ confirmed, source, plex: match, file_playback }) {
+  if (file_playback !== undefined || !match || confirmed !== true || !['torrent', 'usenet'].includes(source)) return;
   const { position_ms, duration_ms } = match;
   if (!nullableCount(position_ms) || !nullableCount(duration_ms) || duration_ms === 0 ||
       (duration_ms !== null && position_ms > duration_ms)) return;
@@ -214,9 +214,29 @@ export function plexDetails({ confirmed, source, plex: match }) {
   return plex;
 }
 
+// A file match describes one Plex session across multiple opens. It cannot
+// coexist with individual reader evidence, even when the labels agree.
+export function filePlayback({ confirmed, source, plex, file_playback, timeline }) {
+  if (!file_playback || source !== 'torrent' || plex !== undefined) return;
+  if (timeline !== undefined && (timeline?.ambiguous !== true || timeline.buffering !== false ||
+      timeline.shared_history !== undefined || timeline.plex_age_ms !== null ||
+      timeline.pending_ms !== null || timeline.seek_age_ms !== null || timeline.failure_age_ms !== null)) return;
+  return plexDetails({ confirmed, source, plex: file_playback });
+}
+
+// Older Core samples may still carry a webhook device across multiple opens.
+export function webhookPlayer({ confirmed, source, file_playback, timeline, player_label }) {
+  if (confirmed === true && source === 'torrent' && file_playback === undefined &&
+      timeline?.ambiguous !== true && safeText(player_label, 64)) return player_label;
+}
+
 // Only screened display fields cross the Overview → Playback boundary.
 // Never serialize this comparison into navigation, markup or browser storage.
 export function fileKey(row) {
+  if (row.file_playback) {
+    const { player_label, viewer_label, client } = row.file_playback;
+    return JSON.stringify([row.title, row.source, player_label, row.size_bytes, 'file', viewer_label, client]);
+  }
   const player = row.plex?.player_label ?? row.player_label;
   return JSON.stringify([row.title, row.source, player, row.size_bytes]);
 }
@@ -256,6 +276,13 @@ export function duration(seconds, compact = false) {
   return minutes ? minutes + m + ' ' + seconds % 60 + s : seconds + s;
 }
 
+export function mediaTime(ms) {
+  const seconds = Math.floor(ms / 1000);
+  const two = n => String(n).padStart(2, '0');
+  const minutes = Math.floor(seconds / 60);
+  return (minutes >= 60 ? Math.floor(minutes / 60) + ':' + two(minutes % 60) : minutes) + ':' + two(seconds % 60);
+}
+
 export const scanCap = 1024 ** 3;
 export const coverageExplanation = 'Coverage uses contiguous local bytes ahead at the recent average FUSE rate. ' +
   'The pump can pass gaps. Plex time and the player’s buffer are separate. ' +
@@ -265,7 +292,8 @@ export const coverageExplanation = 'Coverage uses contiguous local bytes ahead a
 // explicit null during active delivery means Core withheld the estimate.
 export function fileCoverage(session, activity, plex) {
   const { source, size_bytes: size, ahead_bytes: ahead, last_read_offset: start, last_read_end: end } = session;
-  if (source !== 'torrent' || !activity?.average_bps || (session.plex && plex?.state !== 'playing') ||
+  if (source !== 'torrent' || session.file_playback !== undefined || !activity?.average_bps ||
+      (session.plex && plex?.state !== 'playing') ||
       (activity.delivery_bps && activity.buffer_seconds === null)) return null;
   const frontier = session.frontier_offset;
   if ([size, ahead, start, end].some(value => count(value) === null) ||
