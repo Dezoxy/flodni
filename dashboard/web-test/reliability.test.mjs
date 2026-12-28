@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readReliability, reliability, duration } from '../web/reliability.mjs';
+import { readReliability, reliability, duration, retainedIncidents } from '../web/reliability.mjs';
 
 const version = 'v2028.2.0';
 const day = ['2028-02-29', version, 6, 1, 1, 2, 2, 1, 4, 3, 4, 3, 810];
@@ -142,4 +142,36 @@ test('outcome levels come from daily evidence even when retained incidents are m
   assert.equal(empty.calendar.filter(entry => entry.level === 'gap').length, 30);
   assert.equal(empty.totals, null);
   assert.equal(parse({ schema: 2 }).calendar, undefined);
+});
+
+test('day and release narrow only retained rows in their original newest-first order', () => {
+  const other = 'v2028.2.1';
+  const today = snapshot.today;
+  const counts = [1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0];
+  const late = [day[0] + 'T23:59Z', other, 'failed_start', 1, null, null];
+  const midnight = [today + 'T00:00Z', version, 'failed_start', 1, null, null];
+  const data = parse({
+    daily: [day, [day[0], other, ...counts], [today, version, ...counts]],
+    incidents: [...snapshot.incidents, late, midnight],
+  });
+  const original = structuredClone(data);
+  const old = [recovered, interrupted, first, event, event];
+  assert.deepEqual(retainedIncidents(data.incidents, day[0]), [late, ...old]);
+  assert.deepEqual(retainedIncidents(data.incidents, day[0], version), old);
+  assert.deepEqual(retainedIncidents(data.incidents, today, version), [midnight]);
+  assert.deepEqual(retainedIncidents(data.incidents, today, other), []);
+  assert.deepEqual(retainedIncidents(data.incidents, '', version), [midnight, ...old]);
+  assert.deepEqual(retainedIncidents(data.incidents), [midnight, late, ...old]);
+  assert.equal(data.calendar[28].attempts, 7);
+  assert.equal(data.calendar[29].attempts, 1);
+  assert.deepEqual(data, original);
+});
+
+test('missing examples never create rows for gaps, clipped history or an empty window', () => {
+  const data = parse({ truncated: true, incidents: [first] });
+  assert.equal(data.calendar[28].interrupted, 1);
+  assert.deepEqual(retainedIncidents(data.incidents, day[0]), [first]);
+  assert.deepEqual(retainedIncidents(data.incidents, '2028-02-28'), []);
+  assert.deepEqual(retainedIncidents(data.incidents, data.today), []);
+  assert.deepEqual(retainedIncidents(parse({ daily: [], incidents: [] }).incidents), []);
 });

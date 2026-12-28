@@ -486,12 +486,17 @@ async function reliability(page, lab) {
   assert.equal(await coverage.locator('[data-level=failure]').count(), 2);
   assert.match(await panel.locator('.rel-totals').innerText(), /3 of 18/);
   const detail = panel.locator('.rel-day-detail');
+  const investigate = detail.getByRole('button', { name: 'Investigate this day' });
+  const list = page.locator('.rel-incidents');
+  const clear = list.getByRole('button', { name: 'Clear day' });
+  assert.ok(await investigate.isVisible());
   await days.last().press('Home');
   assert.match(await detail.innerText(), /2026-12-04/);
   assert.match(await detail.innerText(), /Short only/);
   await days.first().press('ArrowRight');
   assert.match(await detail.innerText(), /No observations/);
   assert.doesNotMatch(await detail.innerText(), /0 attempts/);
+  assert.ok(await investigate.isHidden());
   await days.nth(1).press('End');
   assert.match(await detail.innerText(), /2 of 7/);
   assert.equal(await coverage.locator('button[aria-pressed=true]:focus').count(), 1);
@@ -517,15 +522,49 @@ async function reliability(page, lab) {
   await filter.selectOption('v2026.12.29');
   assert.equal(await incidents.count(), 1);
   assert.match(await incidents.first().innerText(), /Interrupted/);
+  const totals = await page.locator('.rel-totals').innerText();
+  const comparison = await page.locator('.rel-comparison').innerText();
+  await investigate.press('Enter');
+  assert.equal(await list.locator('h2:focus').count(), 1);
+  assert.match(await list.innerText(), /2026-12-20 UTC/);
+  assert.equal(await filter.inputValue(), 'v2026.12.29');
+  assert.equal(await incidents.count(), 1);
+  await days.nth(16).press('End');
+  assert.match(await detail.innerText(), /2027-01-02 UTC · Partial day/);
+  assert.match(await list.innerText(), /2026-12-20 UTC/);
+  assert.equal(await incidents.count(), 1);
+  await investigate.click();
+  assert.match(await list.innerText(), /2027-01-02 UTC · Partial day/);
+  assert.match(await list.innerText(), /No retained incidents/);
+  assert.equal(await incidents.count(), 0);
+  await filter.selectOption('');
+  assert.equal(await incidents.count(), 4);
+  assert.equal(await incidents.filter({ hasText: '03:01' }).count(), 2);
+  assert.match(await incidents.first().innerText(), /04:14/);
+  await days.nth(1).click();
+  assert.ok(await investigate.isHidden());
+  assert.equal(await incidents.count(), 4);
+  await filter.selectOption('v2026.12.29');
+  await clear.press('Enter');
+  assert.ok(await filter.evaluate(node => node === document.activeElement));
+  assert.equal(await filter.inputValue(), 'v2026.12.29');
+  assert.equal(await incidents.count(), 1);
+  assert.ok(await clear.isHidden());
+  assert.equal(await page.locator('.rel-totals').innerText(), totals);
+  assert.equal(await page.locator('.rel-comparison').innerText(), comparison);
   await filter.selectOption('dev');
   assert.equal(await incidents.count(), 0);
   await filter.selectOption('');
-  for (const width of [768, 320]) {
+  await days.last().click();
+  await investigate.click();
+  for (const width of [768, 390, 320]) {
     await page.setViewportSize({ width, height: 844 });
     assert.ok(await days.evaluateAll(nodes => nodes.every(node =>
       node.querySelector('b').getBoundingClientRect().bottom <= node.getBoundingClientRect().bottom - 4)),
       'day symbols fit above the selection marker at ' + width);
     assert.ok(await incidents.first().isVisible());
+    assert.ok(await clear.isVisible());
+    assert.ok(await investigate.evaluate(node => node.scrollWidth <= node.clientWidth));
     assert.ok(await releases.last().isVisible());
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'history overflow at ' + width);
   }
@@ -536,8 +575,20 @@ async function reliability(page, lab) {
     await page.locator('#refresh').click();
     await page.waitForSelector('main[aria-busy=false] .rel-summary');
     assert.match(await panel.innerText(), pattern);
-    if (mode === 'limited') assert.match(await panel.innerText(), /truncated/i);
-    else assert.equal(await releases.count(), 0);
+    assert.ok(await clear.isHidden());
+    if (mode === 'limited') {
+      assert.match(await panel.innerText(), /truncated/i);
+      assert.equal(await incidents.count(), 5);
+      await days.first().click();
+      await investigate.click();
+      assert.match(await list.innerText(), /No retained incidents/);
+      assert.match(await list.innerText(), /incomplete/i);
+      assert.equal(await incidents.count(), 0);
+    } else {
+      assert.equal(await releases.count(), 0);
+      assert.ok(await investigate.isHidden());
+      assert.ok(await list.isHidden());
+    }
     lab.expect(['core']);
   }
   lab.reliability = null;

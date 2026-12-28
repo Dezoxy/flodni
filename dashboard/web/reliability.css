@@ -26,7 +26,7 @@
   margin-top: 3px;
 }
 .rel-coverage { display: grid; gap: 12px; margin-top: 18px; }
-.rel-coverage-head, .rel-legend, .rel-day-detail {
+.rel-coverage-head, .rel-legend, .rel-day-facts {
   display: flex;
   flex-wrap: wrap;
   gap: 6px 16px;
@@ -62,11 +62,25 @@
 .rel-legend { color: var(--muted); font-size: .86rem; }
 .rel-legend b { margin-right: 2px; }
 .rel-day-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
   padding: 14px;
   border-radius: 8px;
   border-left: 3px solid var(--signal);
   background: var(--input);
 }
+.rel-investigate, .rel-day-filter button {
+  width: auto;
+  height: auto;
+  min-height: 40px;
+  padding: 7px 14px;
+  font-weight: 600;
+  font-size: .92rem;
+}
+.rel-investigate { color: var(--contrast); background: var(--active); }
+.rel-investigate:hover { color: var(--contrast); background: var(--active); text-decoration: underline; }
 .rel-signal { color: var(--signal); font-weight: 600; }
 .rel-day-counts { flex-basis: 100%; }
 @container (max-width: 1030px) {
@@ -95,6 +109,25 @@
 .rel-incidents :is(th, td):is(:nth-child(2), :nth-child(3)) { text-align: left; }
 .rel-counts summary { cursor: pointer; color: var(--focus); font-weight: 600; font-size: .95rem; }
 .rel-counts summary:hover { background: var(--input); }
+.rel-incidents { scroll-margin-block-start: var(--gutter); }
+.rel-controls, .rel-day-filter {
+  max-width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.rel-day-filter {
+  background: var(--tint);
+  color: var(--accent);
+  border-radius: 7px;
+  font-size: .92rem;
+  padding-inline: 12px 3px;
+  gap: 0 6px;
+}
+.rel-day-filter strong { font-weight: 600; }
+.rel-day-filter button { text-decoration: underline; text-underline-offset: 3px; padding-inline: 9px; }
+.rel-day-filter button:hover { color: var(--ink); background: transparent; }
 .rel-filter {
   max-width: 100%;
   color: var(--ink);
@@ -108,6 +141,7 @@
 @media (min-width: 1100px) and (pointer: fine) {
   .rel-note, .rel-warning, .rel-table :is(td, th), .rel-counts summary { padding-block: 9px; }
   .rel-filter { padding-block: 5px; }
+  .rel-day-filter button { min-height: 34px; }
 }
 @container (max-width: 900px) {
   .rel-table, .rel-table tbody { display: block; }
@@ -125,5 +159,10 @@
   .rel-table td::before { content: attr(data-label); display: block; font-size: .84rem; color: var(--muted); font-weight: 400; }
 }
 @container (max-width: 560px) {
+  .rel-day-detail { grid-template-columns: minmax(0, 1fr); }
+  .rel-controls, .rel-day-filter { width: 100%; }
+  .rel-day-filter { justify-content: space-between; }
+  .rel-day-filter strong { flex: 1 1 8rem; }
+  .rel-filter { flex: 1; }
   .rel-table tbody tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

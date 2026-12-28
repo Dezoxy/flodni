@@ -193,7 +193,9 @@ function outcomesSummary(totals) {
   return list;
 }
 
-function heatmap(data) {
+const utcLabel = (day, today) => day + ' UTC' + (day === today ? ' · Partial day' : '');
+
+function heatmap(data, investigate) {
   const coverage = el('div', 'rel-coverage');
   const heading = el('div', 'rel-coverage-head');
   heading.append(el('strong', '', data.days + ' of 30 days observed'),
@@ -202,7 +204,13 @@ function heatmap(data) {
   strip.setAttribute('role', 'group');
   strip.setAttribute('aria-label', 'Observed UTC dates include ' + [...data.observed].join(', '));
   const detail = el('div', 'rel-day-detail');
-  detail.setAttribute('role', 'status');
+  const facts = el('div', 'rel-day-facts');
+  facts.setAttribute('role', 'status');
+  const action = el('button', 'rel-investigate', 'Investigate this day');
+  action.type = 'button';
+  action.setAttribute('aria-controls', 'rel-incidents');
+  action.setAttribute('aria-describedby', 'rel-selected-date');
+  detail.append(facts, action);
   const legend = el('div', 'rel-legend');
   for (const [key, [symbol, label]] of Object.entries(levels)) {
     const entry = el('span');
@@ -213,15 +221,18 @@ function heatmap(data) {
   function select(index, focus) {
     const record = data.calendar[index];
     const label = levels[record.level][1];
-    const dateLabel = record.day + ' UTC' + (record.day === data.today ? ' · Partial day' : '');
+    const day = el('strong', '', utcLabel(record.day, data.today));
+    day.id = 'rel-selected-date';
     detail.dataset.level = record.level;
-    detail.replaceChildren(el('strong', '', dateLabel), el('span', 'rel-signal', label));
+    facts.replaceChildren(day, el('span', 'rel-signal', label));
+    action.hidden = record.level === 'gap';
+    action.onclick = action.hidden ? null : () => investigate(record.day);
     if (record.level === 'gap') {
-      detail.append(el('span', 'muted', 'No attempt count is available for this date.'));
+      facts.append(el('span', 'muted', 'No attempt count is available for this date.'));
     } else {
       const stalled = record.eligible ? share(record.stalled, record.eligible) + ' eligible plays stalled' :
         'No stall-eligible plays';
-      detail.append(el('span', 'muted', record.releases.join(' · ')),
+      facts.append(el('span', 'muted', record.releases.join(' · ')),
         el('span', 'rel-day-counts', [number(record.attempts) + (record.attempts === 1 ? ' attempt' : ' attempts'),
           number(record.served) + ' served', number(record.recovered) + ' recovered', number(record.short) + ' short',
           number(record.failedStart) + (record.failedStart === 1 ? ' failed start' : ' failed starts'),
@@ -261,7 +272,7 @@ function heatmap(data) {
   return coverage;
 }
 
-function summary(data) {
+function summary(data, investigate) {
   const range = data.error ? null : el('span', 'muted', date(data.start) + ' – ' + data.today + ' UTC');
   const panel = section('Confirmed torrent plays', 'rel-summary', range);
   if (data.error) {
@@ -274,8 +285,9 @@ function summary(data) {
     panel.append(note('No confirmed torrent plays recorded in these 30 UTC days.'));
     return panel;
   }
-  panel.append(outcomesSummary(data.totals), heatmap(data),
-    note('Select a UTC day to inspect its outcomes. Core records finished attempts and cannot verify what reached the player.'));
+  panel.append(outcomesSummary(data.totals), heatmap(data, investigate),
+    note('Daily counts include all retained releases for this date. ' +
+      'Core records finished attempts and cannot verify what reached the player.'));
   return panel;
 }
 
@@ -329,20 +341,41 @@ function incidentOutcome(outcome, reads) {
   return signal;
 }
 
+export function retainedIncidents(incidents, day = '', release = '') {
+  return incidents.filter(([minute, version]) =>
+    (!day || minute.slice(0, 10) === day) && (!release || version === release));
+}
+
 function recent(data) {
+  // The committed date stays independent of the heatmap's moving selection.
+  let day = '';
+  const controls = el('div', 'rel-controls');
+  const scope = el('div', 'rel-day-filter');
+  const label = el('strong');
+  label.id = 'rel-incident-date';
+  const clear = el('button', '', 'Clear day');
+  clear.type = 'button';
+  scope.append(label, clear);
   const filter = el('select', 'rel-filter');
   filter.setAttribute('aria-label', 'Incident release');
   filter.add(new Option('All releases', ''));
   for (const { release } of data.releases) filter.add(new Option(release, release));
-  const panel = section('Recent incidents', 'rel-incidents', filter);
+  controls.append(scope, filter);
+  const panel = section('Recent incidents', 'rel-incidents', controls);
+  panel.id = 'rel-incidents';
+  const heading = panel.querySelector('h2');
+  heading.tabIndex = -1;
+  heading.setAttribute('aria-describedby', label.id);
   const content = el('div');
   const status = el('p', 'rel-note muted');
   status.setAttribute('role', 'status');
   function display() {
-    const rows = data.incidents.filter(row => !filter.value || row[1] === filter.value);
-    status.textContent = rows.length ? 'Showing ' + rows.length + ' of ' + data.incidents.length +
-      ' retained incidents. Newest first. A failed read or stall can occur during a served attempt.' :
-      'No retained incidents for this selection.';
+    const rows = retainedIncidents(data.incidents, day, filter.value);
+    scope.hidden = !day;
+    label.textContent = day ? utcLabel(day, data.today) : '';
+    const summary = rows.length ? 'Showing ' + rows.length + ' of ' + data.incidents.length +
+      ' retained incidents, newest first.' : 'No retained incidents for this selection.';
+    status.textContent = summary + (data.truncated || data.degraded ? ' History may be incomplete.' : '');
     content.replaceChildren();
     if (rows.length) content.append(table('Anonymous incidents',
       ['Minute (UTC)', 'Release', 'Outcome', 'Failed reads', 'Stalls', 'Stall time'],
@@ -350,10 +383,22 @@ function recent(data) {
         [minute.slice(0, 16).replace('T', ' '), release, incidentOutcome(outcome, reads), number(reads),
           stalls === null ? 'Ineligible' : number(stalls), ms === null ? '—' : duration(BigInt(ms))])));
   }
+  function investigate(selected) {
+    day = selected;
+    display();
+    panel.scrollIntoView({ block: 'start' });
+    heading.focus({ preventScroll: true });
+  }
+  clear.onclick = () => {
+    day = '';
+    display();
+    filter.focus();
+  };
   filter.onchange = display;
-  panel.append(status, content);
+  panel.append(status, content,
+    note('Core retains up to 32 examples. An empty list cannot rule out issues. Served plays can include failed reads or stalls.'));
   display();
-  return panel;
+  return { panel, investigate };
 }
 
 async function render(container, { signal }) {
@@ -362,7 +407,8 @@ async function render(container, { signal }) {
   container.replaceChildren(note('Checking Core history…'));
   const data = await readReliability(signal);
   if (!data || signal.aborted) return;
-  container.replaceChildren(summary(data));
-  if (data.days) container.append(comparison(data.releases), recent(data));
+  const incidents = data.days ? recent(data) : null;
+  container.replaceChildren(summary(data, incidents?.investigate));
+  if (incidents) container.append(comparison(data.releases), incidents.panel);
   return data.error || 'Reliability refreshed. ' + data.days + ' of 30 days observed.';
 }
