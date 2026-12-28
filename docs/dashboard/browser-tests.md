@@ -29,6 +29,16 @@ Usenet keeps the selected chart period. On Overview, Playback and Cache,
 the suite scrolls down at 390 × 700 and checks that the position stays
 the same after the refreshed content appears.
 
+At 320 pixels the suite pauses each polling view by keyboard and advances
+the clock by one minute. It checks the fixed sample and timestamp, one
+manual check per source, another paused minute and immediate Core polling
+on resume. It checks failed updates, Cache scroll and focus, Usenet chart
+choices, artwork, chart ranges, reader motion and opening Playback details
+after the usual expiry time. It also delays the first check on each view,
+pauses before it completes and verifies the empty state. On Usenet it
+delays each source separately and checks that the other result survives.
+Manual views have no pause control.
+
 - `/` opens Overview with the **Screening Room** heading. A five-session
   sample shows two featured sessions without Plex artwork and keeps all
   five file rows. The suite checks playing and paused states, Plex progress,

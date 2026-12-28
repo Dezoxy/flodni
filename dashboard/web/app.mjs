@@ -27,12 +27,90 @@ function moduleView(id, title, group, refresh = 'Manual refresh') {
 const pollMs = 2000;
 const coreRefresh = 'Core every ' + pollMs / 1000 + ' s';
 
+// A view has one display clock, even when Core and Bridge finish separately.
+// Parsing and request timeouts always use real time. Local interactions use
+// the frozen clock until a new Core response replaces the displayed sample.
+export function liveUpdates(signal, changed) {
+  const sources = [];
+  const timers = new Set();
+  const pauseHandlers = [];
+  let paused = false, frozenAt = null, receivedAt = null, manual;
+  function clearTimers() {
+    timers.forEach(clearTimeout);
+    timers.clear();
+  }
+  signal.addEventListener('abort', clearTimers, { once: true });
+  return {
+    get paused() { return paused; },
+    get frozen() { return frozenAt !== null; },
+    get receivedAt() { return receivedAt; },
+    get busy() { return !!manual; },
+    now: () => frozenAt ?? Date.now(),
+    onPause(handler) { pauseHandlers.push(handler); },
+    after(callback, delay) {
+      if (frozenAt !== null || signal.aborted) return;
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        callback();
+      }, delay);
+      timers.add(timer);
+      return timer;
+    },
+    clear(timer) {
+      timers.delete(timer);
+      clearTimeout(timer);
+    },
+    register(source) {
+      sources.push(source);
+      changed();
+    },
+    sample(valid) {
+      const wasFrozen = frozenAt !== null;
+      receivedAt = valid ? Date.now() : null;
+      frozenAt = paused ? Date.now() : null;
+      if (wasFrozen) changed();
+    },
+    pause() {
+      if (paused || signal.aborted) return;
+      paused = true;
+      frozenAt ??= Date.now();
+      for (const source of sources) source.stop();
+      clearTimers();
+      for (const handler of pauseHandlers) handler();
+      changed();
+    },
+    async once() {
+      if (!paused || manual || signal.aborted) return;
+      const run = Promise.all(sources.map(source => source.poll(true)));
+      manual = run;
+      changed();
+      try {
+        await run;
+      } finally {
+        if (manual === run && !signal.aborted) {
+          manual = null;
+          changed();
+        }
+      }
+    },
+    resume() {
+      if (!paused || signal.aborted) return;
+      paused = false;
+      manual = null;
+      changed();
+      for (const source of sources) source.resume(true);
+    },
+  };
+}
+
 // The shell awaits the first check. Subsequent checks update the same view.
 // Each source has its own pending request, so slow history cannot block Core.
-export function watchVisible(signal, visibility, { read, receive, pause, once = false }) {
-  let interval, expiry, pending;
+export function watchVisible(signal, visibility, {
+  read, receive, pause, once = false, updates, valid = data => data && !data.error,
+}) {
+  let interval, expiry, pending, completed = false;
   function expire(callback, delay) {
-    expiry = setTimeout(callback, delay);
+    if (!updates?.paused) expiry = setTimeout(callback, delay);
   }
   async function poll(repeat = false) {
     if (pending || signal.aborted || visibility.hidden) return;
@@ -42,7 +120,8 @@ export function watchVisible(signal, visibility, { read, receive, pause, once = 
     if (controller.signal.aborted) return;
     pending = null;
     clearTimeout(expiry);
-    if (once) visibility.removeEventListener('visibilitychange', resume);
+    completed = true;
+    if (!once) updates?.sample(valid(data));
     // Mobile WebKit can reset the viewport while a view replaces its rows.
     // Sample after the request so scrolling during a slow poll still counts.
     const viewport = repeat ? visibility.defaultView : null;
@@ -57,15 +136,27 @@ export function watchVisible(signal, visibility, { read, receive, pause, once = 
     pending?.abort();
     pending = null;
   }
-  function resume() {
-    stop();
+  function resume(repeat = false) {
     if (signal.aborted) return;
-    if (visibility.hidden) return pause?.();
+    if (updates?.paused) {
+      if (visibility.hidden) stop();
+      return;
+    }
+    stop();
+    if (once && completed) return;
+    if (visibility.hidden) {
+      completed = false;
+      if (!once) updates?.sample(false);
+      return pause?.();
+    }
     if (!once) interval = setInterval(() => poll(true), pollMs);
-    return poll();
+    return poll(repeat);
   }
   signal.addEventListener('abort', stop, { once: true });
-  visibility.addEventListener('visibilitychange', resume, { signal });
+  visibility.addEventListener('visibilitychange', () => resume(), { signal });
+  // Only replace an unfinished check. A completed error is still a result.
+  updates?.onPause(() => { if (!completed) pause?.(); });
+  updates?.register({ stop, resume, poll });
   return resume();
 }
 
@@ -744,8 +835,9 @@ function start() {
   });
   const content = byId('content');
   const refresh = byId('refresh');
+  const pause = byId('pause');
   const announcement = byId('announcement');
-  let active, currentView, selection;
+  let active, currentView, selection, controls;
   function inspectSession(target) {
     selection = target;
     location.hash = 'playback';
@@ -775,6 +867,45 @@ function start() {
     byId('title').textContent = view.id === 'overview' ? 'Screening Room' : view.title;
     const update = byId('update');
     update.textContent = view.refresh;
+    pause.hidden = true;
+    const workspace = byId('workspace');
+    workspace.removeAttribute('data-paused');
+    workspace.removeAttribute('data-frozen');
+    function refreshLabel(label) {
+      refresh.title = label;
+      refresh.setAttribute('aria-label', label);
+    }
+    refreshLabel('Refresh view');
+    let controlled = false;
+    function updateControls() {
+      if (signal.aborted) return;
+      const { paused, frozen, busy, receivedAt } = controls;
+      pause.hidden = false;
+      if (!paused && !controlled) {
+        pause.querySelector('span').textContent = 'Pause updates';
+        return;
+      }
+      controlled = true;
+      workspace.toggleAttribute('data-paused', paused);
+      workspace.toggleAttribute('data-frozen', frozen);
+      pause.querySelector('span').textContent = paused ? 'Resume' : 'Pause updates';
+      refreshLabel(paused ? 'Update once' : 'Refresh view');
+      if (busy) refresh.setAttribute('aria-disabled', 'true');
+      else refresh.removeAttribute('aria-disabled');
+      content.setAttribute('aria-busy', String(busy));
+      if (paused) {
+        const sample = receivedAt === null ? 'No Core sample' :
+          'Core ' + new Date(receivedAt).toLocaleTimeString([], { hourCycle: 'h23' });
+        const stamp = element('span', '', sample);
+        if (receivedAt !== null) stamp.title = 'Core received ' + new Date(receivedAt).toLocaleString();
+        update.replaceChildren(element('strong', '', 'Paused'), stamp);
+        announcement.textContent = busy ? 'Updates paused. Checking once…' : 'Updates paused. ' + sample + '.';
+      } else {
+        update.textContent = frozen ? 'Refreshing…' : view.refresh;
+        announcement.textContent = frozen ? 'Resuming updates…' : 'Automatic updates resumed.';
+      }
+    }
+    controls = view.refresh === coreRefresh ? liveUpdates(signal, updateControls) : null;
     const connection = byId('connection');
     connection.hidden = true;
     connection.textContent = '';
@@ -793,25 +924,34 @@ function start() {
       const target = selection;
       selection = undefined;
       const message = await view.render(container, {
-        signal, denySettings, inspectSession, target,
+        signal, updates: controls, denySettings, inspectSession, target,
         rememberSession(next) { if (!signal.aborted) selection = next; },
       });
-      if (!signal.aborted) announcement.textContent = message || view.title + ' refreshed.';
+      if (!signal.aborted && !controlled) announcement.textContent = message || view.title + ' refreshed.';
     } catch {
       if (!signal.aborted) {
+        pause.hidden = true;
+        controls = null;
+        controlled = false;
         update.textContent = 'Manual refresh';
         announcement.textContent = view.title + ' unavailable. Refresh to try again.';
         container.replaceChildren(element('p', 'issue', 'Unable to load this view. Refresh to try again.'));
       }
     } finally {
-      if (!signal.aborted) {
+      if (!signal.aborted && !controlled) {
         refresh.removeAttribute('aria-disabled');
         content.setAttribute('aria-busy', 'false');
       }
     }
   }
+  pause.onclick = () => {
+    if (controls.paused) controls.resume();
+    else controls.pause();
+  };
   refresh.onclick = () => {
-    if (!refresh.hasAttribute('aria-disabled')) render();
+    if (refresh.hasAttribute('aria-disabled')) return;
+    if (controls?.paused) controls.once();
+    else render();
   };
   document.querySelector('.skip').onclick = event => {
     event.preventDefault();

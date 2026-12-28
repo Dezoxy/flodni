@@ -28,8 +28,9 @@ in the browser.
 | System | [Settings](administration.md) | `/#settings` | Core and engine settings for authorized administrators |
 
 - Overview, Live network, Playback, Cache and Usenet request Core every
-  two seconds while visible. A pending check skips the next tick. Hiding
-  the tab cancels these requests and timers. Returning starts a new check.
+  two seconds while visible and [updates are running](#pause-updates).
+  A pending check skips the next tick. Hiding the tab cancels outstanding
+  checks. Returning starts a new check unless updates are paused.
   Core normally samples the swarm every 15 seconds. The age shown at
   refresh describes that sample.
 - [Cache](cache.md) uses the same Core request for engine memory, wait
@@ -84,6 +85,30 @@ in the browser.
   Simple or Advanced preference in `flodni-dashboard-settings-mode`.
   If storage is disabled the selection lasts for this page.
 
+## Pause updates
+
+Choose **Pause updates** to inspect a sample. The toolbar shows **Paused**
+and the local time the browser received the displayed Core summary. With
+no valid summary it shows **No Core sample**. Individual measurements can
+be older. Usenet shows its separate Bridge receipt time above the Bridge
+panels when those measurements are available.
+
+Pausing cancels in-flight checks and freezes rates, warning deadlines
+and motion. Filters, details and chart controls keep working. Hiding and
+showing the tab leaves the sample paused. This affects only the current
+view in this tab. The services continue running.
+
+- **Update once** replaces **Refresh view** while paused. It checks each
+  source once and stays paused. Wait for the check to finish before
+  requesting another. Failed checks show the source error.
+- **Resume** immediately checks Core and restarts the two-second schedule.
+  Usenet retries an interrupted initial Bridge check if needed. The
+  display stays frozen until the Core check returns.
+
+Use Tab to reach the buttons and Enter or Space to activate them.
+Switching views or reloading clears the pause. The browser saves no
+snapshot or pause preference.
+
 ## Reading a failed check
 
 | Result | Meaning |
@@ -114,7 +139,7 @@ routes. The loader uses registry constants for both names.
 | `id` | Unique lowercase, hyphenated fragment without the leading `#`. |
 | `title`, `group` | Human-readable navigation and breadcrumb labels. |
 | `icon` | Key in the local `icons` map for a 24 by 24 SVG path. |
-| `refresh` | Toolbar label. Defaults to manual refresh. The view owns any timer. |
+| `refresh` | Toolbar label. Defaults to manual refresh. Use `coreRefresh` for the shared polling controls. |
 | `render(container, { signal })` | Fill the supplied element. May return a promise. |
 
 Return a short, privacy-safe result string from `render` for the shared
@@ -126,7 +151,11 @@ The shell gives each render a new container. A refresh or route change
 aborts the previous signal. Pass it to requests, clean up timers and check
 for cancellation before updating shared state. Use DOM text nodes for
 data and the [shared stylesheet](../../dashboard/web/style.css) for layout.
-Keep assets local and avoid inline scripts, inline styles and remote fonts.
+For polling views, pass the render context's `updates` to `watchVisible`.
+Use `updates.now()` for local inspection and `updates.after()` for display
+deadlines so pausing also freezes those values. Use real time to validate
+incoming samples. Keep assets local and avoid inline scripts, inline
+styles and remote fonts.
 
 From the repository root, run `node --test dashboard/web-test/*.test.mjs`.
 The [tests](../../dashboard/web-test/shell.test.mjs) use synthetic responses

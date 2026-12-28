@@ -4,6 +4,7 @@
   gap: 18px;
 }
 .un-panel { overflow-wrap: anywhere; }
+#workspace:not([data-paused]) .un-receipt { display: none; }
 .un-panel .panel-head, .un-local, .un-caption {
   display: flex;
   flex-wrap: wrap;

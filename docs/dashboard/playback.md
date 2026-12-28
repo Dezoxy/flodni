@@ -141,9 +141,11 @@ uniquely identify a session.
 ## Refresh
 
 The view requests same-origin `GET /api/core` on entry and every two seconds
-while visible. The timeout is eight seconds. Hiding or leaving cancels
-requests and timers. Returning clears old results until the new check
-finishes. Errors use fixed messages. No session identifiers are displayed
+while visible unless [updates are paused](interface.md#pause-updates).
+Pausing keeps warnings and rates fixed even when you change a filter
+or expand a row. The timeout is eight seconds. Hiding or leaving cancels
+requests and timers. While updating, returning clears old results until
+the new check finishes. Errors use fixed messages. No session identifiers are displayed
 or used to match rows across checks.
 
 From the repository root, run

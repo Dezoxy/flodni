@@ -239,9 +239,10 @@ Historical counters contain no detailed rejection codes.
 ## Viewing and privacy
 
 [Overview](overview.md) opens by default. Overview, Live network,
-Playback, Cache and Usenet poll Core every two seconds while visible.
-Usenet refreshes Bridge data on demand. The other views also load on
-demand. A missing source or measurement is distinct from a measured zero.
+Playback, Cache and Usenet poll Core every two seconds while visible
+unless [updates are paused](interface.md#pause-updates). **Update once**
+checks Core and, on Usenet, Bridge. The other views load on demand.
+A missing source or measurement is distinct from a measured zero.
 Dashboard never falls back to probing a service or scraping its operator
 pages when a version lacks a compatible endpoint.
 

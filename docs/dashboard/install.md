@@ -84,8 +84,9 @@ A successful version check alone cannot confirm playback.
 With an existing read, check [Playback](playback.md) for delivery and
 [Overview](overview.md) for history. Cache hits can serve data without
 a matching download. Only a verified cache filesystem can report space.
-The faster refresh cadence adds one Core request per visible monitoring
-tab every two seconds when the previous request has finished.
+Each visible monitoring tab with automatic updates running requests Core
+every two seconds when the previous request has finished.
+[Pause updates](interface.md#pause-updates) stops automatic requests.
 
 ## Private listener and login
 

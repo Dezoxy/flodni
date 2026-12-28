@@ -176,9 +176,10 @@ async function readPlayback(signal, request) {
   }
 }
 
-export function watchPlayback(signal, receive, visibility = document, request = fetch) {
+export function watchPlayback(signal, receive, visibility = document, request = fetch, updates) {
   receive(message('loading'));
   return watchVisible(signal, visibility, {
+    updates, valid: data => data.total !== null,
     read: child => readPlayback(child, request),
     pause() {
       receive(message('loading'));
@@ -300,7 +301,7 @@ function recentStalls(events, sampledAt) {
   return box;
 }
 
-function history(row) {
+function history(row, now) {
   const box = el('section', 'pb-history');
   const header = el('div', 'pb-line');
   header.append(el('h4', '', 'Session timeline'), el('span', 'muted', 'Open ' + duration(row.session_age_seconds)));
@@ -317,7 +318,7 @@ function history(row) {
     summary.append(el('span', '', number(row.stalls_after_seek) +
       (row.stalls_after_seek === 1 ? ' stall after a seek' : ' stalls after seeks')));
   }
-  if (row.activityUntil > Date.now() && row.coverageSeconds !== null) {
+  if (row.activityUntil > now && row.coverageSeconds !== null) {
     summary.append(el('span', 'pb-current-coverage', 'Estimated coverage ' + row.coverageText));
   }
   if (summary.childElementCount) box.append(summary);
@@ -371,14 +372,14 @@ function ruler(row) {
   return box;
 }
 
-function diagnostics(row) {
+function diagnostics(row, now) {
   const card = el('div', 'pb-diagnostics');
   const file = el('p', 'muted', formatBytes(row.size_bytes));
   if (row.plex) {
     const codecs = [row.plex.video_codec, row.plex.audio_codec].filter(value => value !== 'unknown');
     if (codecs.length) file.append(' · ', el('span', 'pb-codecs', codecs.join(' · ').toUpperCase()));
   }
-  card.append(history(row), file);
+  card.append(history(row, now), file);
   const stats = el('dl', 'pb-stats');
   stats.append(
     metric('First byte', time(row.first_byte_ms)), metric('Served', formatBytes(row.bytes_served)),
@@ -388,7 +389,7 @@ function diagnostics(row) {
   );
   card.append(ruler(row));
   if (row.source === 'torrent') card.append(el('p', 'pb-coverage-note muted', coverageExplanation));
-  if (row.activityUntil > Date.now()) card.append(delivery(row));
+  if (row.activityUntil > now) card.append(delivery(row));
   card.append(stats);
   if (row.source === 'torrent') {
     const swarm = el('p', 'pb-swarm', 'Torrent download ' + rate(row.rate_bps) +
@@ -404,7 +405,7 @@ function diagnostics(row) {
 
 const columns = ['Title', 'Player / client', 'State', 'Plex time', 'Source / stream', 'Avg. delivery', 'Est. coverage', 'Details'];
 
-function session(row, group, timers, toggleGroup) {
+function session(row, group, timers, toggleGroup, updates) {
   const body = el('tbody', 'pb-session' + (row.confirmed ? ' pb-confirmed' : ' pb-unconfirmed'));
   const line = el('tr', 'pb-compact');
   const name = el('th', 'pb-name');
@@ -457,11 +458,11 @@ function session(row, group, timers, toggleGroup) {
   details.append(cell);
   body.append(line, details);
 
-  const remaining = row.activityUntil - Date.now();
+  const remaining = row.activityUntil - updates.now();
   if (remaining > 0) {
     speed.textContent = rate(row.activity.average_bps);
     coverage.textContent = row.coverageText;
-    timers.push(setTimeout(() => {
+    timers.push(updates.after(() => {
       speed.textContent = coverage.textContent = '—';
       cell.querySelector('.pb-delivery')?.remove();
       cell.querySelector('.pb-current-coverage')?.remove();
@@ -470,14 +471,14 @@ function session(row, group, timers, toggleGroup) {
   function update() {
     toggle.setAttribute('aria-expanded', group.expanded);
     details.hidden = !group.expanded;
-    if (group.expanded && !cell.firstChild) cell.append(diagnostics(row));
+    if (group.expanded && !cell.firstChild) cell.append(diagnostics(row, updates.now()));
   }
   update();
   group.controls.push({ toggle, update });
   return body;
 }
 
-function render(container, { signal, target, rememberSession }) {
+function render(container, { signal, updates, target, rememberSession }) {
   const matchNote = el('p', 'panel pb-match-note', 'The selected file could not be matched uniquely. Choose a file below.');
   matchNote.setAttribute('role', 'status');
   matchNote.hidden = true;
@@ -540,10 +541,9 @@ function render(container, { signal, target, rememberSession }) {
 
   const timers = [];
   function clearDeliveryTimers() {
-    timers.forEach(clearTimeout);
+    timers.forEach(updates.clear);
     timers.length = 0;
   }
-  signal.addEventListener('abort', clearDeliveryTimers, { once: true });
   let data;
   let filter = 'all';
   let unconfirmedOpen = false;
@@ -593,7 +593,7 @@ function render(container, { signal, target, rememberSession }) {
     disclosures = detailGroups(data.rows, previous);
     for (const group of disclosures.values()) group.controls = [];
     if (selected) disclosures.get(displayKey(selected)).expanded = true;
-    const bodies = rows.map(row => session(row, disclosures.get(displayKey(row)), timers, toggleGroup));
+    const bodies = rows.map(row => session(row, disclosures.get(displayKey(row)), timers, toggleGroup, updates));
     if (hasGroup()) {
       groupToggle.setAttribute('aria-expanded', unconfirmedOpen);
       groupToggle.textContent = 'Unconfirmed · ' + number(data.unconfirmed);
@@ -667,7 +667,7 @@ function render(container, { signal, target, rememberSession }) {
       el('span', 'pb-group', 'Unconfirmed · ' + number(data.unconfirmed)));
     const tableFocused = table.contains(document.activeElement);
     list.hidden = data.state !== 'ready';
-    note.textContent = messages[data.state] || (data.partial ?
+    note.textContent = data.state === 'loading' && updates.paused ? 'No Core sample.' : messages[data.state] || (data.partial ?
       'Core returned ' + data.rows.length + ' of ' + data.total + ' open sessions. The selection can change on refresh.' :
       'Playing and paused are Plex reports. Scans can also open files.');
     status.textContent = data.state === 'ready' ? (data.fresh ? 'Swarm age at refresh · ' + data.age + ' s' :
@@ -680,5 +680,5 @@ function render(container, { signal, target, rememberSession }) {
     } else showRows(selected);
     return messages[data.state] || 'Playback refreshed. ' + data.total + ' open sessions. ' +
       data.confirmed + ' confirmed in this sample.';
-  });
+  }, document, fetch, updates);
 }

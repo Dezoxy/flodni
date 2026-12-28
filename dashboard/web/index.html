@@ -57,9 +57,17 @@
           <nav id="results" aria-label="Matching views" hidden></nav>
         </div>
       </search>
-      <button id="refresh" type="button" aria-label="Refresh view" title="Refresh view">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 5a8 8 0 1 0 4 9M12 2l4 3-4 3"/></svg>
-      </button>
+      <div class="refresh-actions">
+        <button id="pause" type="button" aria-describedby="update" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14M16 5v14" stroke-width="3"/></svg>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4v16l13-8Z"/></svg>
+          <span>Pause updates</span>
+        </button>
+        <button id="refresh" type="button" aria-label="Refresh view" title="Refresh view">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 5a8 8 0 1 0 4 9M12 2l4 3-4 3"/></svg>
+          <span>Update once</span>
+        </button>
+      </div>
     </header>
     <p id="announcement" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></p>
     <main id="content" tabindex="-1">

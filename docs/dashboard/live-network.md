@@ -145,12 +145,14 @@ Select a stage or reader with a pointer or focus it with Tab and press
 Enter or Space. Details expand below the diagram. Use the details heading
 to collapse or reopen them. Refreshing the measurements leaves that
 choice in place. **Pause motion** stops animation while checks continue.
-The view respects the system preference for reduced motion.
+[Pause updates](interface.md#pause-updates) freezes both the measurements
+and motion. **Resume** respects the previous motion choice. The view also
+respects the system preference for reduced motion.
 
 ## Sampling and failure handling
 
-On entry and every two seconds while visible the view requests
-`GET /api/core` on the same origin. It refuses redirects and sets an
+The view requests same-origin `GET /api/core` on entry and every two
+seconds while visible and updating. It refuses redirects and sets an
 eight-second timeout. Hiding the page cancels pending work. Returning
 starts a fresh check. Leaving the view aborts requests and clears timers.
 

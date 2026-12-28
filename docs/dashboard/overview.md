@@ -8,8 +8,9 @@ open sessions or [Service health](interface.md#reading-a-failed-check)
 to check each configured service.
 
 Overview requests the [Core summary](core.md) through `GET /api/core` on
-entry, on manual refresh and every two seconds while visible. Changing
-views or hiding the tab stops requests. **Reachable** means Dashboard
+entry, on manual refresh and every two seconds while visible unless
+[updates are paused](interface.md#pause-updates). Changing views or
+hiding the tab stops requests. **Reachable** means Dashboard
 returned a valid summary. It says nothing about a particular media file.
 
 **Service health** uses the current Core summary. Bridge and Dashboard
@@ -25,6 +26,7 @@ can both appear. With no eligible sessions the section stays hidden.
 The text comes from the same summary as the full **File sessions** list.
 
 - **Now playing** and **Paused** come from a matched Plex session.
+  A frozen sample uses **Playing** for the first state.
   **Confirmed** means Core confirmed the session but the Plex state is
   unknown. A progress bar requires both a valid Plex position and duration.
 - A file can show its source, playback method, video codec, resolution
@@ -48,6 +50,9 @@ With [Plex artwork](playback-api.md#optional-plex-artwork) enabled on Core,
 Overview can show a backdrop behind each featured session. Text and
 measurements remain available without artwork. A decorative landscape
 appears when the picture is absent, hidden or fails to load.
+Pausing cancels pending images and keeps displayed artwork available
+until the sample changes or you leave. **Update once** can reuse a
+matching picture. New pictures wait for automatic updates to resume.
 **Hide artwork** removes both pictures and stops image requests on this
 page. The choice survives **Refresh view** and switching views. Select
 **Show artwork** or reload the page to restore pictures. Hiding them

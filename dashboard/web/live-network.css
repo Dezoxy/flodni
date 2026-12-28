@@ -158,11 +158,12 @@
 .net-edge:is([data-speed="0"], [data-speed="unknown"], [data-speed="logical"]) .net-flow { display: none; }
 @keyframes net-intake { to { stroke-dashoffset: -48; } }
 @media (prefers-reduced-motion: no-preference) {
-  .net-panel:not(.net-paused) .net-edge:not([data-speed="0"], [data-speed="unknown"], [data-speed="logical"]) .net-track {
+  #workspace:not([data-frozen]) .net-panel:not(.net-paused) .net-edge:not([data-speed="0"], [data-speed="unknown"], [data-speed="logical"]) .net-track {
     transition: stroke-width .3s ease-out;
   }
   .net-flow { animation: net-intake var(--pulse) linear infinite; }
-  .net-paused .net-flow { animation-play-state: paused; }
+  .net-paused .net-flow, [data-frozen] .net-flow { animation-play-state: paused; }
+  [data-frozen] .net-motion { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .net-panel .net-motion { display: none; }

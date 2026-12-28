@@ -426,7 +426,7 @@ function historyPanel(rows) {
     figure.append(line);
   });
   const axis = el('div', 'ca-axis');
-  for (const label of ['1 h ago', '45 m', '30 m', '15 m', 'Now']) axis.append(el('span', '', label));
+  for (const label of ['1 h ago', '45 m', '30 m', '15 m', 'Latest']) axis.append(el('span', '', label));
   figure.append(axis);
   section.append(figure, el('p', 'ca-note',
     'Minimum ahead counts contiguous bytes up to 1 GiB for readers at least 60 s old. Gap counts include new readers. ' +
@@ -476,7 +476,7 @@ export function waitSummary(w) {
 function waitPanel(name, w) {
   const { total, mean } = waitSummary(w);
   const section = panel(name);
-  section.append(stats([['Waiting now', w.waiters], ['Completed waits', total], ['Acquired', w.acquired_total],
+  section.append(stats([['Waiting', w.waiters], ['Completed waits', total], ['Acquired', w.acquired_total],
     ['Cancelled', w.cancelled_total], ['Timed out', w.timeout_total],
     ['Total wait', w.wait_ms_total.toLocaleString() + ' ms'], ['Mean wait', mean]]),
     el('p', 'ca-note', 'Totals since startup. Mean includes every completed contended wait, across all outcomes.'));
@@ -516,8 +516,9 @@ function engineDetails({ memory: m, fetch: f, data_slot, wake_lifecycle, age_ms 
   return details;
 }
 
-export function watchCache(signal, receive, visibility = document, request = fetch) {
+export function watchCache(signal, receive, visibility = document, request = fetch, updates) {
   return watchVisible(signal, visibility, {
+    updates,
     read: child => loadCache(child, request),
     pause: () => receive(null),
     receive(data, expire) {
@@ -534,7 +535,7 @@ export function watchCache(signal, receive, visibility = document, request = fet
 // disclosure and inspector choices while this tab remains on Cache.
 const expanded = new Map();
 
-function render(container, { signal }) {
+function render(container, { signal, updates }) {
   container.replaceChildren(el('p', 'muted', 'Checking Core…'));
   function remember() {
     for (const details of container.querySelectorAll('details')) {
@@ -553,7 +554,7 @@ function render(container, { signal }) {
     remember();
     const focused = container.querySelector('details:focus-within')?.className;
     const chosen = container.querySelector('button:focus')?.value;
-    const message = display(container, data);
+    const message = display(container, data, updates.paused);
     let target;
     for (const details of container.querySelectorAll('details')) {
       details.open = expanded.get(details.className) ?? false;
@@ -562,12 +563,12 @@ function render(container, { signal }) {
     if (chosen) target = Array.from(container.querySelectorAll('button')).find(b => b.value === chosen);
     if (focused || chosen) (target ?? document.getElementById('refresh'))?.focus({ preventScroll: true });
     return message;
-  });
+  }, document, fetch, updates);
 }
 
-function display(container, data) {
+function display(container, data, paused) {
   if (!data) {
-    container.replaceChildren(el('p', 'muted', 'Checking Core…'));
+    container.replaceChildren(el('p', 'muted', paused ? 'No Core sample.' : 'Checking Core…'));
     return 'Cache paused while hidden.';
   }
   if (data.error) {
@@ -625,7 +626,7 @@ function display(container, data) {
   const lower = el('div', 'ca-more');
   const warm = panel('Disk warmup', cache.paused ? 'Paused' : 'Not paused');
   warm.append(stats([['Warm heads', cache.heads], ['Warm tails', cache.tails],
-    ['Queued now', cache.queued], ['Warmed', cache.warmed],
+    ['Queued', cache.queued], ['Warmed', cache.warmed],
     ['Failed', cache.failed], ['No room', cache.no_room]]),
     el('p', 'ca-note', 'Fill outcomes count attempts since Core started.'));
   const losses = panel('Evictions & drops');
