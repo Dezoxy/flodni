@@ -76,6 +76,19 @@ class DashboardChecks(LocalBridgeTest):
         self.assertEqual(headers.get_content_type(), "application/json")
         return json.loads(body)
 
+    def test_only_authenticated_status_reports_paused_journals(self):
+        header = "X-Flodni-Paused-Journals"
+        with self.listener():
+            self.assertNotIn(header, self.request()[1])
+            self.news.paused = True
+            self.assertEqual(self.request()[1][header], "usenet")
+            self.store.paused = True
+            self.assertEqual(self.request()[1][header], "torrent, usenet")
+            self.assertNotIn(header, self.request(headers=[])[1])
+            self.assertNotIn(
+                header, self.request(headers=[self.auth, ("Origin", "null")])[1]
+            )
+
     def test_disabled_api_ignores_legacy_settings_and_does_not_listen(self):
         self.secret.unlink()
         del os.environ["BRIDGE_DASHBOARD_API"]

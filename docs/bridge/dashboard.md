@@ -96,6 +96,13 @@ history checks. They cannot confirm import, failure or intent.
 
 ## Current journal status
 
+When [journal writes are paused](operations.md#job-journal-durability),
+a successful authenticated response includes the
+`X-Flodni-Paused-Journals` header with `torrent`, `usenet` or
+`torrent, usenet`. The header is absent otherwise and on older builds.
+This diagnostic is available on the Bridge listener. It does not change
+the JSON snapshot.
+
 The optional `status` object summarizes **all** current jobs, including
 those outside the 200 titles. Older releases omit it. Each journal is
 sampled under its own lock. The timestamp does not imply a transaction

@@ -248,8 +248,7 @@ class UsenetJournalChecks(LocalBridgeTest):
         limit = len(compact(expected))
         with patch.object(b, "AUDIT_MAX_BYTES", limit - 1):
             self.refuse(raw)
-        with patch.object(b, "tempfile") as temp:
-            temp.NamedTemporaryFile.side_effect = PermissionError
+        with patch.object(b, "_journal_stream", side_effect=PermissionError):
             self.refuse(raw)
         with patch.object(b, "AUDIT_MAX_BYTES", limit):
             self.assertEqual(b.Usenet("synthetic").jobs, expected)
