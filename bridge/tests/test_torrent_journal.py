@@ -178,7 +178,7 @@ class TorrentJournalChecks(LocalBridgeTest):
             self.first: {
                 **self.pending,
                 "state": "error",
-                "message": "interrupted by a restart; grab it again",
+                "message": b.TORRENT_INTERRUPTED,
             },
             self.second: b.Store.held(rows[self.second]),
         }

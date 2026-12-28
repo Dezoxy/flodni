@@ -869,6 +869,7 @@ func Run() {
 		ctl.LibraryAdd = libHandler.Add
 		ctl.LibraryNZB = newNZBHandler(usenetRuntime)
 		ctl.LibraryNZBCheck = newNZBCheckHandler(usenetRuntime)
+		ctl.LibraryNZBLookup = newNZBLookupHandler(usenetRuntime)
 		ctl.LibraryNZBStatus = usenetRuntime.handleStatus
 		ctl.LibraryRemove = libHandler.Remove
 		ctl.LibraryList = libHandler.List

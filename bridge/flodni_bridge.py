@@ -2872,6 +2872,10 @@ def load_torrents(path):
         data = read_journal(path)
     except FileNotFoundError:
         return {}
+    return parse_torrents(data)
+
+
+def parse_torrents(data):
     rows = json.loads(
         data.decode(),
         object_pairs_hook=unique_fields,
@@ -2885,7 +2889,8 @@ def load_torrents(path):
     return rows
 
 
-TORRENT_INTERRUPTED = "interrupted by a restart; grab it again"
+LEGACY_INTERRUPTED = "interrupted by a restart; grab it again"
+TORRENT_INTERRUPTED = "Interrupted by restart. Review filing."
 TORRENT_HELD = "Torrent readiness unconfirmed. Review manually."
 
 
@@ -2935,6 +2940,8 @@ class Store(JobJournal):
             if t["state"] == "metaDL":  # a filing cut short by a restart
                 interrupted[t["category"]] += 1
                 t["state"], t["message"] = "error", TORRENT_INTERRUPTED
+            elif t["state"] == "error" and t["message"] == LEGACY_INTERRUPTED:
+                t["message"] = TORRENT_INTERRUPTED
         self.save()
         for category, n in interrupted.items():
             count(category, interrupted=n)
@@ -3994,7 +4001,7 @@ def check_running_usenet(*, require_archive_key=False):
         return False
 
 
-def _nzb_reply(reply, deadline):
+def _nzb_reply(reply, deadline, limit=NZB_REPLY_LIMIT):
     lengths = reply.headers.get_all("Content-Length", [])
     encodings = reply.headers.get_all("Transfer-Encoding", [])
     if encodings and (lengths or len(encodings) != 1 or not reply.chunked):
@@ -4002,11 +4009,11 @@ def _nzb_reply(reply, deadline):
     if lengths and (
         len(lengths) != 1
         or not re.fullmatch("[0-9]+", lengths[0])
-        or int(lengths[0]) > NZB_REPLY_LIMIT
+        or int(lengths[0]) > limit
     ):
         raise ValueError("invalid NZB response length")
     try:
-        raw = _bounded_body(reply, deadline, NZB_REPLY_LIMIT)
+        raw = _bounded_body(reply, deadline, limit)
     except http.client.IncompleteRead:
         raise ValueError("incomplete NZB response") from None
     if lengths and int(lengths[0]) != len(raw):
@@ -4092,6 +4099,195 @@ def nzb_files(answer):
     return paths, size
 
 
+# This companion is independent of the legacy SAB journal. Keep only the
+# local names, sizes and identifiers needed to compare this exact attempt.
+MANIFEST_FILE = "usenet-manifests.json"
+MANIFEST_BYTES = 16 * 1024 * 1024
+MANIFEST_JOBS = 8192
+MANIFEST_ERRORS = (
+    OSError,
+    ValueError,
+    TypeError,
+    KeyError,
+    AttributeError,
+    RecursionError,
+)
+
+
+def manifest_selection(answer):
+    paths, size = nzb_files(answer)
+    files = {
+        path.rsplit("/", 1)[1]: row["size"]
+        for path, row in zip(paths, answer["files"], strict=True)
+    }
+    return paths, size, {"id": answer["id"], "files": files}
+
+
+def folded_name(name):
+    return unicodedata.normalize("NFC", name.casefold())
+
+
+def check_unambiguous(names):
+    if len({folded_name(name) for name in names}) != len(names):
+        raise ValueError
+
+
+def attempt_fingerprint(job, selection):
+    identity = [job[k] for k in ("nzo_id", "digest", "name", "category")]
+    return hashlib.sha256(
+        json.dumps([identity, selection], sort_keys=True).encode()
+    ).hexdigest()
+
+
+def manifest_stamp(info):
+    if stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.geteuid():
+        raise ValueError
+    return stats_stamp(info)
+
+
+def read_manifests(directory, jobs):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(MANIFEST_FILE, flags, dir_fd=directory)
+    except FileNotFoundError:
+        return {}, None
+    with os.fdopen(fd, "rb") as stream:
+        stamp = manifest_stamp(os.fstat(fd))
+        raw = stream.read(MANIFEST_BYTES + 1)
+        if len(raw) > MANIFEST_BYTES or manifest_stamp(os.fstat(fd)) != stamp:
+            raise ValueError
+    doc = json.loads(raw.decode(), object_pairs_hook=unique_fields)
+    if (
+        not isinstance(doc, dict)
+        or set(doc) != {"version", "jobs"}
+        or type(doc["version"]) is not int
+        or doc["version"] != 1
+        or not isinstance(doc["jobs"], dict)
+        or len(doc["jobs"]) > MANIFEST_JOBS
+    ):
+        raise ValueError
+    matched = {}
+    for uid, record in doc["jobs"].items():
+        if (
+            not re.fullmatch("[a-f0-9]{32}", uid)
+            or not isinstance(record, dict)
+            or set(record) != {"attempt", "id", "files"}
+            or not re.fullmatch("[a-f0-9]{64}", record["attempt"])
+            or not re.fullmatch("[a-f0-9]{64}", record["id"])
+            or not isinstance(record["files"], dict)
+            or not 1 <= len(record["files"]) <= 64
+        ):
+            raise ValueError
+        check_unambiguous(record["files"])
+        release = record["id"]
+        _, size, selection = manifest_selection(
+            {
+                "id": release,
+                "files": [
+                    {"path": f"usenet/{release}/{name}", "size": length}
+                    for name, length in record["files"].items()
+                ],
+            }
+        )
+        job = jobs.get(uid)
+        if job is None:  # Removal committed before its companion cleanup.
+            continue
+        if record["attempt"] != attempt_fingerprint(job, selection):
+            raise ValueError
+        if job["status"] == "Completed" and size != job["bytes"]:
+            raise ValueError
+        matched[uid] = record
+    return matched, stamp
+
+
+def update_manifests(jobs, job, selection=None):
+    """Called under the SAB writer lock. Never replace an unverified snapshot."""
+    with open_directory(STATE_DIR) as directory:
+        uid = job["nzo_id"]
+        # On removal the journal already committed without this row. Verify
+        # its immutable fields before retiring or using its link evidence.
+        records, stamp = read_manifests(
+            directory, jobs if selection else jobs | {uid: job}
+        )
+        previous = records.pop(uid, None)
+        if selection is not None:
+            check_unambiguous(selection["files"])
+            if len(records) >= MANIFEST_JOBS or previous is not None:
+                raise ValueError
+            records[uid] = {**selection, "attempt": attempt_fingerprint(job, selection)}
+        elif previous is None:
+            return None
+
+        def unchanged():
+            current = None
+            with contextlib.suppress(FileNotFoundError):
+                current = manifest_stamp(
+                    os.stat(MANIFEST_FILE, dir_fd=directory, follow_symlinks=False)
+                )
+            if current != stamp or not os.path.samestat(
+                os.fstat(directory), os.stat(STATE_DIR, follow_symlinks=False)
+            ):
+                raise ValueError
+            return True
+
+        save_journal(
+            STATE_DIR / MANIFEST_FILE,
+            {"version": 1, "jobs": records},
+            guard=unchanged,
+            limit=MANIFEST_BYTES,
+        )
+        return previous
+
+
+def manifest_paths(record):
+    return [f"usenet/{record['id']}/{name}" for name in record["files"]]
+
+
+def interrupted_folder(parent, job, budget):
+    folder = job_folder(job).name
+    key = folded_name(folder)
+    found = False
+    for name in audit_entries(parent, budget):
+        if budget["entries"] > OBSERVE_ENTRIES:
+            raise OverflowError
+        if folded_name(name) == key:
+            if name != folder or found:
+                raise ValueError
+            found = True
+    return folder if found else None
+
+
+def remove_interrupted_links(job, record):
+    """Only retire exact saved names and link text after a durable removal."""
+    targets = link_targets(manifest_paths(record))
+    with (
+        audit_root(LINK_ROOT, verify=True) as root,
+        audit_directory(
+            job["category"], parent=root, verify=True, check_times=False
+        ) as parent,
+    ):
+        folder = interrupted_folder(parent, job, Counter())
+        if folder is None:
+            return
+        with open_directory(folder, parent=parent) as fd:
+            # Do not let a case-folding volume turn a different leaf into a match.
+            with os.scandir(fd) as entries:
+                names = [entry.name for entry in islice(entries, OBSERVE_ENTRIES + 1)]
+            if len(names) > OBSERVE_ENTRIES:
+                raise OSError
+            check_unambiguous(names)
+            for name in names:
+                if name not in targets:
+                    continue
+                entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if (
+                    stat.S_ISLNK(entry.st_mode)
+                    and audit_target(fd, name, entry) == targets[name]
+                ):
+                    os.unlink(name, dir_fd=fd)
+        remove_empty_directory(folder, parent)
+
+
 def release_title(filename):
     title = re.sub(r"(?i)\.nzb$", "", filename)
     title = re.sub(r"[^\w .()+\[\]-]", "_", title).strip(" .")
@@ -4106,9 +4302,7 @@ def job_folder(job):
 def job_folder_key(job):
     # Preserve the physical spelling but reject aliases on staging volumes
     # that ignore case or canonical Unicode differences.
-    return job["category"], unicodedata.normalize(
-        "NFC", job_folder(job).name.casefold()
-    )
+    return job["category"], folded_name(job_folder(job).name)
 
 
 def clear_job_links(fd):
@@ -4198,6 +4392,7 @@ class Usenet(JobJournal):
         self.activity = UsenetActivity(directory)
         self.uploads = threading.BoundedSemaphore(2)
         self.path = STATE_DIR / "usenet.json"
+        self.manifests_paused = False
         self.jobs = self.load_jobs()
         self.outcomes = JournalOutcomes()
         # Both maps belong to live jobs and never enter the SAB journal.
@@ -4220,7 +4415,7 @@ class Usenet(JobJournal):
         for category, n in interrupted.items():
             count(category, interrupted=n)
         for job in self.jobs.values():
-            if job["status"] == "Paused":
+            if job["status"] == "Paused" and job["fail_message"] != USENET_INTERRUPTED:
                 self.clean_held_staging(job)
 
     def load_jobs(self):
@@ -4230,13 +4425,17 @@ class Usenet(JobJournal):
             return {}
         except ValueError as error:
             raise ValueError("invalid Usenet job journal") from error
+        return self.parse_jobs(data)
+
+    @staticmethod
+    def parse_jobs(data):
         rows = json.loads(
             data.decode(),
             object_pairs_hook=unique_fields,
             parse_constant=finite_number,
             parse_float=finite_number,
         )
-        return self.validate_jobs(rows)
+        return Usenet.validate_jobs(rows)
 
     @staticmethod
     def validate_jobs(rows):
@@ -4406,7 +4605,7 @@ class Usenet(JobJournal):
         start = time.monotonic_ns()
         cause = None
         try:
-            return nzb_files(submit_nzb(data))
+            return manifest_selection(submit_nzb(data))
         except UnsupportedNZB as error:
             cause = "article_missing" if error.missing else "admission_rejected"
             raise
@@ -4432,6 +4631,25 @@ class Usenet(JobJournal):
                 **({cause: 1} if cause else {}),
             )
 
+    def record_manifest(self, job, selection=None):
+        # Recovery evidence is optional. Its failure must not stop admission
+        # or change the strict journal's independent durability policy.
+        if self.manifests_paused:
+            return None
+        try:
+            return update_manifests(self.jobs, job, selection)
+        except MANIFEST_ERRORS as error:
+            self.activity.local_failure("journal_failure", error)
+            self.manifests_paused = isinstance(error, JournalPublished)
+            with contextlib.suppress(OSError):
+                if self.manifests_paused:
+                    log(
+                        "Usenet manifest sync failed after replacement. Evidence writes paused until restart."
+                    )
+                else:
+                    log("Usenet manifest evidence unavailable")
+            return None
+
     def file(self, uid, data, queued_at=None):
         if queued_at is None:
             queued_at = time.monotonic_ns()
@@ -4442,11 +4660,12 @@ class Usenet(JobJournal):
                     with self.lock:
                         if self.paused or uid not in self.jobs:
                             return
-                    paths, size = self.timed_probe(data, queued_at)
+                    paths, size, selection = self.timed_probe(data, queued_at)
                 with self.outcomes.updating(self.lock):
                     job = self.jobs.get(uid)
                     if self.paused or job is None:  # changed during the probe
                         return
+                    self.record_manifest(job, selection)
                     # A failed save can temporarily restore Queued after links exist.
                     self.outcomes.unstaged.pop(uid, None)
                     try:
@@ -4574,17 +4793,24 @@ class Usenet(JobJournal):
                 removed.callback(observer.removed, job, observed_at=cutoff)
             self.rejection_messages.pop(uid, None)
             self.admitted_at.pop(uid, None)
-            if clean_links:
+            record = self.record_manifest(job)
+            if interruption(job):
+                if record:
+                    self.clean_removed_staging(job, record)
+            elif clean_links:
                 # After the durable removal, a cleanup error can leave staging
                 # behind but cannot resurrect a Completed job with no file.
                 self.clean_removed_staging(job)
 
-    def clean_removed_staging(self, job):
+    def clean_removed_staging(self, job, record=None):
         try:
-            job_links(job)
+            if record:
+                remove_interrupted_links(job, record)
+            else:
+                job_links(job)
         except FileNotFoundError:
             pass
-        except OSError as error:
+        except (OSError, ValueError, OverflowError, AuditInputChanged) as error:
             self.activity.local_failure("staging_failure", error)
             log("Usenet job removed; staging cleanup incomplete")
 
@@ -5963,6 +6189,298 @@ def check_staging(report=None):
     return int(any(counts[key] for key in discrepancies))
 
 
+# --- Read-only interruption evidence. No client calls or mount reads. -----------------
+
+OBSERVE_JOBS = 32
+OBSERVE_BYTES = 4 * 1024 * 1024
+OBSERVE_ENTRIES = 10000
+OBSERVE_ERRORS = (
+    *MANIFEST_ERRORS,
+    OverflowError,
+    http.client.HTTPException,
+    AuditInputChanged,
+)
+
+
+def interruption(job):
+    return (
+        job.get("state") == "error"
+        and job.get("message") in (TORRENT_INTERRUPTED, LEGACY_INTERRUPTED)
+    ) or (
+        job.get("status") == "Paused" and job.get("fail_message") == USENET_INTERRUPTED
+    )
+
+
+def local_catalog(deadline, *, release=None, kind=None):
+    """Fixed Core routes only. Never follow redirects or query a provider."""
+    url = urllib.parse.urlsplit(FLODNI_URL)
+    headers = flodni_auth()
+    timeout = min(2, deadline - time.monotonic())
+    if (
+        not headers
+        or timeout <= 0
+        or url.scheme not in ("http", "https")
+        or not url.hostname
+        or url.username is not None
+        or url.fragment
+        or url.query
+    ):
+        raise ValueError
+    client = (
+        http.client.HTTPSConnection
+        if url.scheme == "https"
+        else http.client.HTTPConnection
+    )
+    base = url.path.rstrip("/") + "/api/library/"
+    with contextlib.closing(client(url.netloc, timeout=timeout)) as conn:
+        if release is not None:
+            conn.request(
+                "POST",
+                base + "nzb/lookup",
+                json.dumps({"id": release}).encode(),
+                {"Content-Type": "application/json", **headers},
+            )
+        else:
+            conn.request("GET", base + "list?type=" + kind, headers=headers)
+        with conn.getresponse() as reply:
+            if (
+                release is not None
+                and reply.status == 404
+                and _nzb_reply(reply, deadline) == {"status": "absent"}
+            ):
+                return None
+            if reply.status != 200:
+                raise ValueError
+            result = _nzb_reply(
+                reply, deadline, NZB_REPLY_LIMIT if release else OBSERVE_BYTES
+            )
+            if result is None:
+                raise ValueError
+            return result
+
+
+def torrent_catalog(category, deadline):
+    kind = "tv" if category == "sonarr-cloud" else "movies"
+    rows = local_catalog(deadline, kind=kind)
+    if not isinstance(rows, list) or len(rows) > 16384:
+        raise ValueError
+    paths, owners = {}, {}
+    for row in rows:
+        key, path = row["hash"], row["fuse_path"]
+        if (
+            not re.fullmatch("[a-fA-F0-9]{40}", key)
+            or not path.startswith(kind + "/")
+            or not audit_virtual_target(f"{CLOUD_ROOT}/{path}")
+            or any(
+                type(row[k]) is not int or not 0 < row[k] < 2**63
+                for k in ("file_index", "size")
+            )
+        ):
+            raise ValueError
+        key = key.lower()
+        owned = paths.setdefault(key, set())
+        if path in owners:
+            paths[owners[path]] = paths[key] = None
+        elif owned is not None:
+            owned.add(path)
+        owners[path] = key
+    return paths
+
+
+def usenet_observation(record, deadline):
+    try:
+        answer = local_catalog(deadline, release=record["id"])
+        if answer is None:
+            return "absent"
+        _, _, selection = manifest_selection(answer)
+        if selection["id"] != record["id"] or selection["files"] != record["files"]:
+            return "conflict"
+        return "matched"
+    except OBSERVE_ERRORS:
+        return "unknown"
+
+
+def staged_links(parent, folder, budget):
+    links = {}
+    with audit_directory(folder, parent=parent, verify=True) as fd:
+        for name in audit_entries(fd, budget):
+            if budget["entries"] > OBSERVE_ENTRIES:
+                raise OverflowError
+            entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            target = audit_target(fd, name, entry)
+            budget["bytes"] += len(target.encode())
+            if budget["bytes"] > OBSERVE_BYTES:
+                raise OverflowError
+            links[name] = target
+    check_unambiguous(links)
+    return links
+
+
+def staged_evidence(job, expected, owned, budget):
+    """Link text proves a mapping, never availability or which caller made it."""
+    if not expected:
+        return "unknown"
+    category = job["category"]
+    torrent = category in CATEGORIES
+    try:
+        with (
+            audit_root(LINK_ROOT, verify=True) as root,
+            audit_directory(category, parent=root, verify=True) as parent,
+        ):
+            if not torrent:
+                folder = interrupted_folder(parent, job, budget)
+                if folder is None:
+                    return "absent"
+                links = staged_links(parent, folder, budget)
+                return "matched" if links == link_targets(expected) else "conflict"
+
+            # A metaDL row has no saved folder. A title or a short suffix
+            # cannot establish a match. Compare every exact target from Core.
+            targets = {f"{CLOUD_ROOT}/{path}" for path in expected}
+            found = False
+            seen = set()
+            for folder in audit_entries(parent, budget):
+                if budget["entries"] > OBSERVE_ENTRIES:
+                    raise OverflowError
+                key = folded_name(folder)
+                if key in seen:
+                    return "conflict"
+                seen.add(key)
+                links = staged_links(parent, folder, budget)
+                if targets.isdisjoint(links.values()):
+                    continue
+                if (
+                    found
+                    or (category, key) in owned
+                    or not re.fullmatch(r".+\.[0-9a-f]{32}", folder)
+                    or len(links) != len(targets)
+                    or set(links.values()) != targets
+                    or any(
+                        not matches_torrent_link(
+                            job, name, target.removeprefix(f"{CLOUD_ROOT}/")
+                        )
+                        for name, target in links.items()
+                    )
+                ):
+                    return "conflict"
+                found = True
+            return "matched" if found else "absent"
+    except OSError as error:
+        return "conflict" if error.errno in (errno.ENOTDIR, errno.ELOOP) else "unknown"
+    except ValueError:
+        return "conflict"
+    except (OverflowError, AuditInputChanged):
+        return "unknown"
+
+
+def observe_interruptions(torrents, news, records, selected):
+    counts, catalogs, budget = Counter(), {}, Counter()
+    owned = {
+        (job["category"], folded_name(Path(job["content_path"]).name))
+        for job in torrents.values()
+        if "content_path" in job
+    }
+    deadline = time.monotonic() + 10
+    remaining = OBSERVE_JOBS
+    for jobs, action in ((torrents, "review"), (news, "hold")):
+        for key, job in jobs.items():
+            if not interruption(job) or (selected is not None and key != selected):
+                continue
+            category = job["category"]
+            core = staging = "unknown"
+            if remaining and time.monotonic() < deadline:
+                remaining -= 1
+                expected = None
+                if action == "review":
+                    if category not in catalogs:
+                        try:
+                            catalogs[category] = torrent_catalog(category, deadline)
+                        except OBSERVE_ERRORS:
+                            catalogs[category] = None
+                    catalog = catalogs[category]
+                    if catalog is not None:
+                        expected = catalog.get(key)
+                        core = (
+                            "matched"
+                            if expected
+                            else "conflict"
+                            if key in catalog
+                            else "absent"
+                        )
+                elif key in records:
+                    record = records[key]
+                    core = usenet_observation(record, deadline)
+                    expected = manifest_paths(record)
+                staging = staged_evidence(job, expected, owned, budget)
+            counts[category, action, core, staging] += 1
+    return {
+        "status": "ok",
+        "groups": [
+            {
+                "category": category,
+                "action": action,
+                "core": core,
+                "staging": staging,
+                "count": n,
+            }
+            for (category, action, core, staging), n in sorted(counts.items())
+        ],
+    }
+
+
+def interrupted_report(selected=None, *, include_usenet=True):
+    # No writer locks across HTTP. A racing journal publication invalidates
+    # the whole report rather than assigning a result to a later attempt.
+    try:
+        with audit_root(STATE_DIR) as state, contextlib.ExitStack() as stack:
+
+            def snapshot(name, parse):
+                stack.enter_context(audit_journal_binding(state, name))
+                try:
+                    return parse(read_journal(name, directory=state, single_link=True))
+                except FileNotFoundError:
+                    return {}
+
+            torrents = snapshot("torrents.json", parse_torrents)
+            news = snapshot("usenet.json", Usenet.parse_jobs) if include_usenet else {}
+            records = {}
+            if news:
+                stack.enter_context(audit_journal_binding(state, MANIFEST_FILE))
+                with contextlib.suppress(*MANIFEST_ERRORS):
+                    records, _ = read_manifests(state, news)
+            result = observe_interruptions(torrents, news, records, selected)
+            if not os.path.samestat(
+                os.fstat(state), os.stat(STATE_DIR, follow_symlinks=False)
+            ):
+                raise AuditInputChanged
+            return result
+    except OBSERVE_ERRORS:
+        return {"status": "incomplete", "groups": []}
+
+
+def observe_at_startup(store, news):
+    # Called once before serving, after both recovery saves. A slow or
+    # unavailable Core must not delay either client or change its answers.
+    if not (
+        any(map(interruption, store.torrents.values()))
+        or news
+        and any(map(interruption, news.jobs.values()))
+    ):
+        return
+
+    def observe():
+        try:
+            result = interrupted_report(include_usenet=news is not None)
+            log("Interrupted submissions " + json.dumps(result, sort_keys=True))
+        except OBSERVE_ERRORS:
+            log("Interrupted submission evidence unavailable")
+
+    try:
+        threading.Thread(target=observe, daemon=True).start()
+    except RuntimeError:
+        log("Interrupted submission evidence unavailable")
+
+
 def staged_jobs(offset, limit):
     """Page original staged rows under one journal lock at a time.
 
@@ -6013,11 +6531,19 @@ def main(args):
     if args == ["--stats"]:
         return show_counts()
     usage = (
-        "flodni-bridge [--version | --stats | --check-staging | "
+        "flodni-bridge [--version | --stats | --interrupted-report [--job-stdin] | --check-staging | "
         "--staging-report [--library-root PATH] | --check-usenet [--require-archive-key]]"
     )
     if args in (["-h"], ["--help"]):
         print(usage)
+        return
+    if args in (["--interrupted-report"], ["--interrupted-report", "--job-stdin"]):
+        selected = None
+        if len(args) == 2:
+            selected = sys.stdin.readline(43).removesuffix("\n").lower()
+            if not re.fullmatch("[a-f0-9]{32}(?:[a-f0-9]{8})?", selected):
+                sys.exit("Invalid job selection")
+        print(json.dumps(interrupted_report(selected), sort_keys=True))
         return
     if args == ["--check-staging"]:
         sys.exit(check_staging())
@@ -6106,6 +6632,7 @@ def main(args):
         if Bridge.usenet is not None and not Bridge.usenet.activity.degraded:
             lifetime.enter_context(Bridge.usenet.activity.writer())
         try:
+            observe_at_startup(Bridge.store, Bridge.usenet)
             log(f"Bridge listening on port {port}")
             server.serve_forever()
         except _StopServing:

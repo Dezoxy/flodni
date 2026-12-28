@@ -61,12 +61,15 @@ def crash():
             news.add(NEWS, "Fixture.nzb", b"fixture")
 
 
-def fail_sync(directory=True, code=errno.EIO):
+def fail_sync(directory=True, code=errno.EIO, *, skip=0):
     sync = os.fsync
 
     def fail(fd):
+        nonlocal skip
         if stat.S_ISDIR(os.fstat(fd).st_mode) == directory:
-            raise OSError(code, "private fixture")
+            if skip == 0:
+                raise OSError(code, "private fixture")
+            skip -= 1
         sync(fd)
 
     return patch.object(os, "fsync", fail)
@@ -227,7 +230,8 @@ class DurabilityChecks(LocalBridgeTest):
         uid = self.nzb()
         with fail_sync(), self.assertRaises(OSError):
             self.store.complete(job, pack()["files"])
-        with fail_sync(), patch.object(self.b, "submit_nzb", return_value=ANSWER):
+        # The private manifest is synced before link creation and completion.
+        with fail_sync(skip=1), patch.object(self.b, "submit_nzb", return_value=ANSWER):
             self.news.file(uid, b"fixture")
         self.assertFalse(self.store.fail(job, "late"))
         self.assertEqual(self.store.torrents[HASH]["state"], "stoppedUP")
@@ -323,7 +327,7 @@ class DurabilityChecks(LocalBridgeTest):
         self.assertEqual(store.torrents, json.loads(store.path.read_bytes()))
         self.assertIs(store.torrents[HASH], job)
 
-    def test_hold_publication_failure_does_not_remove_links_at_restart_until_synced(
+    def test_interrupted_hold_preserves_links_even_after_successful_restart(
         self,
     ):
         uid = self.nzb()
@@ -337,7 +341,7 @@ class DurabilityChecks(LocalBridgeTest):
             json.loads(self.news.path.read_bytes())[uid]["status"], "Paused"
         )
         self.assertEqual(self.b.Usenet("synthetic").jobs[uid]["status"], "Paused")
-        self.assertFalse(link.is_symlink())
+        self.assertTrue(link.is_symlink())
 
     def test_only_authenticated_writes_report_paused_and_reads_stay_available(self):
         b = self.b
