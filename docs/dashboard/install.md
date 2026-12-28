@@ -13,6 +13,15 @@ Dashboard needs no media, state directory, Docker socket or FUSE device.
 
 ## Release pairing
 
+[Dashboard source 2026.12.9](../../dashboard/VERSION) targets Core
+`2026.12.36` and [Bridge `2026.12.7`](../bridge/compatibility.md).
+Before updating Core or Bridge, check the
+[backup and rollback requirements](../development/releases.md).
+Older summaries still work. The new fields support the
+[session timeline](playback.md#session-timeline),
+[import comparisons](imports.md#keep-your-place) and
+[submission dates](trends.md).
+
 The published measurement update paired Core `core-v2026.12.30` and
 Dashboard `dashboard-v2026.12.2` with Bridge `bridge-v2026.12.3`.
 It added [aggregate traffic](traffic.md) and [session activity](activity.md).
@@ -41,7 +50,7 @@ Overview using the existing Core summary. Text and measurements need
 no new routes or tokens. Browsers without a saved theme start in
 **Dark**. Select **Auto** to follow the system appearance.
 
-Dashboard source `2026.12.8` adds [Reliability](reliability.md) and
+Dashboard `2026.12.8` added [Reliability](reliability.md) and
 [engine health](cache.md#engine-memory-and-waits) using the existing
 Core summary. Playback and Live network can
 [estimate coverage](activity.md#reading-estimated-coverage) from measured
@@ -62,11 +71,17 @@ publication and the actual image digests separately before deployment.
 
 ### Upgrading an existing installation
 
-Upgrade each service independently. Keep the existing private origins
-and tokens. Dashboard accepts older summaries. Missing optional fields
-leave the corresponding measurements unavailable. If your proxy lists
-individual assets, allow authenticated requests for `/reliability.css`
-and `/reliability.mjs` alongside the other [assets](contracts.md#http-contract).
+Keep the existing private origins and tokens. Missing optional fields
+leave the corresponding measurements unavailable. Check the
+[asset list](contracts.md#http-contract) at the private HTTPS proxy.
+Include authenticated `GET /share.mjs` alongside `/reliability.css` and
+`/reliability.mjs`. Reload open tabs and verify
+[screen sharing](interface.md#screen-sharing) before sharing a window.
+
+With Bridge configured, check the
+[page route and headers](#configure-the-private-https-proxy) using
+**Load all jobs** when the [Imports](imports.md) list is truncated.
+A successful summary alone cannot verify paging.
 
 For [Service health history](contracts.md#service-health), preserve
 `X-Flodni-Health: 1` on `GET /api/version`. Older Dashboard versions or

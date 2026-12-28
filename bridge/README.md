@@ -83,9 +83,19 @@ application imports, mounted reads and recovery checks.
 
 ## Releases and licence
 
-This tree builds [Bridge 2026.12.6](VERSION). Before upgrading, review
-[torrent journal recovery](../docs/bridge/operations.md#torrent-journal-recovery).
-An invalid or oversized journal can prevent Bridge from starting.
+[Bridge source 2026.12.7](VERSION) targets Core `2026.12.36` and optional
+Dashboard `2026.12.9`. Check [compatibility](../docs/bridge/compatibility.md)
+and verify each release and image digest before deployment.
+
+**Breaking change.** An invalid or oversized
+[Usenet journal](../docs/bridge/operations.md#usenet-journal-recovery)
+can leave SAB requests returning HTTP 503. Back up state and staging
+together. Review [interrupted jobs](../docs/bridge/operations.md#interrupted-submissions)
+before rollback. Older builds can clear their links.
+
+Bridge 2026.12.6 added strict
+[torrent journal checks](../docs/bridge/operations.md#torrent-journal-recovery).
+An invalid or oversized torrent journal can prevent Bridge from starting.
 Bridge 2026.12.5 removed the standalone [Bridge page](../docs/bridge/status.md).
 
 Torrent readiness first shipped in

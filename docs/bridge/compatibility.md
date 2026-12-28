@@ -6,6 +6,31 @@ The bridge reports its own [build version](../../bridge/VERSION) with
 `--version`. The versions advertised by its qBittorrent and SABnzbd endpoints
 describe protocol compatibility and stay independent of that build.
 
+[Bridge source 2026.12.7](../../bridge/VERSION) targets Core `2026.12.36`
+and optional [Dashboard `2026.12.9`](../dashboard/install.md#release-pairing).
+Verify each release and image digest before deployment. Older viewers
+can still use the existing summary.
+[Full import pages](dashboard.md#full-import-pages) need support in both
+Bridge and Dashboard.
+
+**Breaking change for Usenet.** Enabled SAB requests return HTTP 503 if
+`usenet.json` fails
+[validation or recovery](operations.md#usenet-journal-recovery).
+The file must fit within 16 MiB. Duplicate IDs, repeated fields and
+colliding staging folders fail validation. Torrent service can continue.
+Preserve the original and repair a copy offline.
+
+[Interrupted Usenet submissions](operations.md#interrupted-submissions)
+stay on hold with existing links intact, even when the evidence matches.
+Older builds can clear those links on restart. Before rollback, stop
+Bridge and back up state, including `usenet-manifests.json`, with staging
+and its symlinks. Reconcile newer jobs before restoring a snapshot.
+
+[Queue reasons](history.md#live-queue-reasons) require both
+`BRIDGE_CLIENT_HISTORY=1` and `BRIDGE_CLIENT_QUEUE=1`.
+[Alternating torrent filings](admission.md#torrent-filing-order) requires
+`BRIDGE_TORRENT_FAIRNESS=1`. Both options default to off.
+
 Bridge
 [2026.12.6](https://github.com/Dezoxy/flodni/releases/tag/bridge-v2026.12.6)
 is published. It checks `torrents.json` before recovery and stops on

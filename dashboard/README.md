@@ -92,6 +92,15 @@ or later. Running the viewer requires only the Dashboard binary.
 
 ## Releases
 
+[Dashboard source 2026.12.9](VERSION) targets Core `2026.12.36` and
+Bridge `2026.12.7`. Verify each release and image digest before deployment.
+Inspect a [session timeline](../docs/dashboard/playback.md#session-timeline),
+[track an import](../docs/dashboard/imports.md#keep-your-place) across
+refreshes or open
+[screen sharing](../docs/dashboard/interface.md#screen-sharing) for
+aggregate views. Sharing changes the display only. Keep viewer access
+private.
+
 [Dashboard 2026.12.4](https://github.com/Dezoxy/flodni/releases/tag/dashboard-v2026.12.4)
 introduced the redesigned views and separate rows for concurrent sessions.
 Dashboard `2026.12.5` added a live pump marker in Playback when Core
@@ -106,7 +115,7 @@ Optional [Plex artwork](../docs/dashboard/playback-api.md#optional-plex-artwork)
 requires a compatible Core, explicit opt-in and one extra viewer route.
 Dashboard needs no Plex credentials.
 
-[Source version 2026.12.8](VERSION) refines
+Dashboard `2026.12.8` refined
 [estimated coverage](../docs/dashboard/activity.md#reading-estimated-coverage)
 in Playback and Live network. Both views expire slow-read warnings after
 30 seconds. Live network keeps active paths connected through FUSE and
