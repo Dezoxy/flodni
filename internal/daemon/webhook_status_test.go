@@ -381,8 +381,8 @@ func TestStartupLine(t *testing.T) {
 	}
 }
 
-func healthWithWarnings(w func() []string) healthChecks {
-	return healthChecks{mount: okCheck, engine: okCheck, stateDB: okCheck, warnings: w, timeout: time.Second}
+func healthWithWarnings(w func() []string) *healthChecks {
+	return &healthChecks{mount: okCheck, engine: okCheck, stateDB: okCheck, warnings: w, timeout: time.Second}
 }
 
 func TestHealthWarningsAlwaysPresentAndNeverChangeStatusOrCode(t *testing.T) {
@@ -492,7 +492,7 @@ func TestPlayRecordedReportsAnyRecordedPlay(t *testing.T) {
 	}
 }
 
-func httptestGet(h healthChecks, t *testing.T) *httptest.ResponseRecorder {
+func httptestGet(h *healthChecks, t *testing.T) *httptest.ResponseRecorder {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	h.handler(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))

@@ -16,6 +16,13 @@ parsed at that moment (an edit in progress), it asks the port the file
 names if that key still decoded, else the default 9080, rather than report
 the daemon unhealthy.
 
+The three checks run independently. Each request waits up to two seconds
+per component and reports `timeout` for any check still running at its
+deadline. Requests that overlap on a component share its running check.
+A stuck mount operation can outlast the request. Further requests wait
+on that same operation, each with its own deadline. Once it returns, the
+next request starts a fresh check. Warnings are read for each report.
+
 `GET /api/live` on the control port answers `200` and `ok` and checks nothing, so
 a container or load balancer that only needs to know the process serves can poll
 it cheaply. Unlike `/api/health` it runs no mount, engine or database check and
