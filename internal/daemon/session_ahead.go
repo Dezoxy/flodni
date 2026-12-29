@@ -234,13 +234,21 @@ func aheadHistogram(vs []sessionView) promtext.Histogram {
 }
 
 func pumpGapCount(vs []sessionView) int64 {
-	var gaps int64
+	gaps, _ := pumpGapSummary(vs)
+	return gaps
+}
+
+func pumpGapSummary(vs []sessionView) (gaps int64, shortest *int64) {
 	for _, v := range vs {
 		if v.activeReader && v.gapOffset != nil && v.PumpOffset != nil && *v.gapOffset < *v.PumpOffset {
 			gaps++
+			// A proven gap ends the measured run from the last read end.
+			if v.AheadBytes != nil && (shortest == nil || *v.AheadBytes < *shortest) {
+				shortest = v.AheadBytes
+			}
 		}
 	}
-	return gaps
+	return gaps, shortest
 }
 
 // collectSessionAheadProm writes the ahead families from one snapshot at scrape.
@@ -255,9 +263,17 @@ func collectSessionAheadProm(w *promtext.Writer) {
 	w.Gauge("flodni_sessions_min_ahead_bytes",
 		"Smallest measured ahead_bytes over active torrent readers at least 60 seconds old. No sample while none qualify.",
 		minSample...)
+	gaps, distance := pumpGapSummary(views)
 	w.Gauge("flodni_sessions_with_pump_gap",
 		"Active torrent readers with a byte missing from both RAM and verified engine pieces before the pump cursor, within 1 GiB of the last read end.",
-		promSample(pumpGapCount(views)))
+		promSample(gaps))
+	var minDistance []promtext.Sample
+	if distance != nil {
+		minDistance = append(minDistance, promSample(*distance))
+	}
+	w.Gauge("flodni_sessions_min_pump_gap_distance_bytes",
+		"Shortest distance from the last read end to a known gap before the pump cursor among active torrent readers. No sample without a known gap.",
+		minDistance...)
 	w.Histogram("flodni_session_ahead_bytes",
 		"ahead_bytes of each open session at scrape: bytes the player can read from its last read offset without waiting, capped at 1 GiB.",
 		histogram)

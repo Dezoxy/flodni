@@ -233,6 +233,7 @@ func collectProm(w *promtext.Writer) {
 	collectScrapeEvidenceProm(w)
 	collectReadAheadProm(w)
 	collectFetchProm(w)
+	collectPumpRepairProm(w)
 	collectStubIndexProm(w)
 	collectAuthRefusalsProm(w)
 

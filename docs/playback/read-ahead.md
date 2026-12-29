@@ -33,38 +33,69 @@ file opened last.
   state unchanged still counts while the primary handle stays open.
 - **A file with a player is never idle.** Its viewer may be paused, so its
   chunks survive opens of other paths and any eviction of the idle class.
-- **Over budget**, one chunk goes at a time, in this order:
-  1. a chunk of an idle file;
-  2. a chunk entirely behind its player (already consumed), the least recently
-     touched first;
-  3. the chunk farthest ahead of its player, taken first from a file with no
-     player (a scan), then from the file that holds the most bytes. The chunk
-     just written is never the one dropped.
+- **Over budget**, the cache drops one chunk at a time in this order.
+  1. The least recently touched chunk among idle files.
+  2. A chunk entirely behind its player (already consumed), the least
+     recently touched first.
+  3. A chunk from a file with no player (a scan).
+  4. A chunk starting at least one fair share ahead of its player.
+  5. Any remaining chunk, including a partly consumed one.
+
+  Within each of the last three groups, the file holding the most bytes
+  gives up a chunk first. Ties go to the start farthest ahead of its own
+  player or, for scans, the oldest write. The new write survives its eviction
+  pass even if it is the only chunk and exceeds the budget.
+- **Fair share for eviction** divides the whole budget by the number of
+  cached paths with a known player, with a 32 MiB floor capped at the
+  budget. This is separate from the pump lead calculation. Distance helps
+  protect nearby data without walking every file for gaps. It cannot tell
+  whether a distant chunk is connected or guarantee a minimum run.
 - **The player offset** is the offset the pump follows for the file. A file with
   no known player gives up its oldest-written chunk instead, as a lone stream
   always did.
-- **One stream** behaves as before: what the player has passed goes first, what
-  is ahead stays.
+- **One stream** gives up consumed chunks first, then the eligible chunk
+  farthest ahead of its player.
 - **Gaps behind the pump.** During confirmed or inferred torrent playback,
-  the pump checks the unread part of the current chunk and the next two
-  chunks up to twice a second. It needs a recently streaming primary
-  handle and a live piece map. When RAM and verified pieces both miss,
-  the pump can fetch the first affected chunk before continuing forward,
-  even while its lead limit would otherwise keep it parked. The forward
-  cursor stays in place. The gap check skips cold files, SSD windows,
-  refused reads and chunks beyond the stream's must-serve margin or lead.
-- **Repair limits.** The pump tries each target once per player chunk.
-  It allows one second when less than a quarter chunk remains before the
-  gap and four seconds otherwise. A primary handoff, seek, release or
-  request reaching the gap cancels the repair. Demand reads proceed
-  independently. Playback predictions check the entire next chunk,
+  a pump with a recently streaming primary checks for gaps before the next
+  forward read, even when parked at its lead limit. The player offset must
+  be past the first 2 MiB. Starting at the end of the primary's request,
+  the pump looks for the first byte missing from both RAM and verified
+  engine pieces. It can fetch one affected chunk per check without moving
+  the forward cursor. Cold files, SSD windows and refused reads remain
+  excluded.
+- **Search bounds.** The near range covers the current player chunk and
+  the next two. The pump can check up to nine aligned chunk starts in all.
+  Each start must fall within both the lead and the
+  [must-serve margin](#fill-pacing), including their boundaries. The scan
+  stops at the cursor or EOF if either comes first. If RAM covers the range
+  there is no piece lookup. For a longer scan the pump tries a nonblocking
+  snapshot of at most 16,384 pieces. If unavailable, it can still use the
+  ordinary lookup for the near range. Unknown coverage cannot trigger a
+  repair.
+- **Admission.** Repairs never queue for a data slot or take the last free
+  one. Outside the near range they also yield to
+  [piece pressure](../operations/engine.md#shared-piece-cache-budget),
+  foreground fetches on any file and readers waiting for a slot. This
+  includes the tail of a demand `FetchAhead` still filling after the read
+  returns. A distant repair rechecks its margin before publication in case
+  the share shrank. A primary handoff, seek, release or request reaching
+  the gap can cancel the repair. Demand reads proceed independently.
+- **Repair limits.** Checks are at least 500 ms apart. A repair gets one
+  second when less than a quarter chunk remains before the gap and four
+  seconds otherwise. An attempt starts another 500 ms wait on completion.
+  Each near target gets one try per player chunk. A distant attempt stays
+  recorded as the reader advances until the target enters the near range.
+  Deferral does not spend a try. After a publication extends coverage to
+  another untried gap in the window, the pump can delay forward reads in
+  steps of up to 100 ms until the next check. It releases the repair slot
+  first. The [repair tests](../../internal/daemon/pump_gap_window_test.go)
+  simulate consecutive gaps, contention and a shrinking share.
+- **Predictions.** Playback predictions check the entire next chunk,
   including for resolved cold files with playback evidence. With
   `pump_on_open` off, an ordinary unconfirmed reader without a pump can
   still predict an absent next chunk after a streaming miss in the final
   quarter of a chunk. A cache hit or a partial next chunk skips this
-  prediction. Under pressure from the
-  [shared piece cache budget](../operations/engine.md#shared-piece-cache-budget)
-  Core skips predictions but continues pump gap repairs.
+  prediction. Under piece pressure Core skips predictions.
   Each handle remembers its last four predictive targets and
   skips retries of those targets for two seconds. Both paths skip busy
   slots and discard incomplete, invalidated or superseded fills.
@@ -86,9 +117,12 @@ file opened last.
   future cache reads. A responsive read can still return bytes before their
   checksum is known. Each drop logs one `[HashFail]` line.
 - **Metrics.** `flodni_readahead_evictions_total` is split by `reason` (`idle`,
-  `behind`, `ahead`). `flodni_readahead_evictions_near_player_total` counts the
-  harmful drops (a chunk within the player's fair share of the budget) and
-  should stay near 0; the first one per file in 30 s is also logged at INFO.
+  `behind`, `ahead`). `flodni_readahead_evictions_near_player_total` counts
+  starts at or ahead of the player but less than one fair share away. The
+  first one per file in 30 s is also logged at INFO. A drop farther ahead
+  can still shorten a continuous run. See the
+  [repair metrics](../operations/metrics.md#pump-gap-repairs) to distinguish
+  a RAM publication from an observed gain in coverage.
 
 ## Starvation watchdog timing
 

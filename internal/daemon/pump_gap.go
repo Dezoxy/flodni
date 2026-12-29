@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"flodni/internal/gostorm/native"
 	"flodni/internal/readahead"
 	"flodni/internal/warmup"
 )
@@ -190,24 +191,97 @@ func (ps *NativePumpState) repairFor(owner *MkvHandle) *gapRead {
 	return nil
 }
 
-// Process totals at the repair admission and publication boundaries.
-var pumpRepairAttempts, pumpRepairPublications atomic.Int64
+const (
+	nearGapChunks = 3
+	maxGapChunks  = 9
+	// Covers nine unaligned 16 MiB chunks even with 16 KiB pieces.
+	maxGapPieces = 16384
+	gapInterval  = 500 * time.Millisecond
+)
 
-// Only the pump loop owns this state. Check at most twice a second and
-// attempt each target once per player chunk, even on timeout or eviction.
+var pumpGapFilePieces = native.FilePiecesBounded
+
+// Only the pump loop owns this state. Keep distant attempts across reader
+// advances, but give each near target its usual try per player chunk.
 type pumpGap struct {
-	next  time.Time
-	base  int64
-	tried [3]bool
+	next     time.Time
+	base     int64
+	tried    [maxGapChunks]bool
+	followup *MkvHandle
+}
+
+func (g *pumpGap) move(base, chunk int64) {
+	if g.base == base {
+		return
+	}
+	n := 0
+	if base > g.base {
+		delta := min((base-g.base)/chunk, maxGapChunks)
+		n = copy(g.tried[:], g.tried[delta:])
+	}
+	clear(g.tried[n:])
+	clear(g.tried[:nearGapChunks])
+	g.base = base
+}
+
+func repairMargin(share, chunk int64) int64 {
+	lead := pumpLeadLimit(share, chunk)
+	return min(lead, paceMargin(gc().FillPaceMarginMB<<20, lead, chunk))
+}
+
+// Bound aligned starts, including the last start exactly on the margin.
+// Clamp before adding to stay within the file even at MaxInt64.
+func repairLimits(base, player, chunk, stop, margin int64) (near, limit int64) {
+	limit = base
+	for i := 0; i < maxGapChunks && limit < stop && chunkWithinLead(limit, player, margin); i++ {
+		limit += min(chunk, stop-limit)
+		if i < nearGapChunks {
+			near = limit
+		}
+	}
+	return near, limit
+}
+
+func distantDeferral() *atomic.Int64 {
+	if piecePressure.active.Load() {
+		return &repairStats.pressure
+	}
+	for i := range fetchMetrics.inFlight {
+		if fetchMetrics.inFlight[i].Load() > 0 {
+			return &repairStats.demand
+		}
+	}
+	if dataSlotWaits.Snapshot().Waiters > 0 {
+		return &repairStats.slots
+	}
+	return nil
+}
+
+// Yield the loop in short steps instead of starting a potentially blocking
+// forward read while a known follow-up is cooling down. No slot is held.
+func (g *pumpGap) cooling(ctx context.Context, ps *NativePumpState, wait time.Duration) bool {
+	h := g.followup
+	if h == nil || h.released.Load() || !h.isPrimaryHandle.Load() || ps.resumeTarget.Load() != 0 ||
+		ps.interruptPending.Load() || distantDeferral() != nil {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(min(wait, 100*time.Millisecond)):
+	}
+	return true
 }
 
 func (g *pumpGap) repair(ctx context.Context, h *MkvHandle, ps *NativePumpState, cursor, chunk, player, share int64) bool {
 	now := time.Now()
-	if ps == nil || now.Before(g.next) || player <= resumeHeaderLimit || cursor <= player || player >= h.size ||
+	if ps == nil || player <= resumeHeaderLimit || cursor <= player || player >= h.size ||
 		chunk <= 0 || h.cold != nil || ctx.Err() != nil {
 		return false
 	}
-	g.next = now.Add(500 * time.Millisecond)
+	if now.Before(g.next) {
+		return g.cooling(ctx, ps, g.next.Sub(now))
+	}
+	g.next, g.followup = now.Add(gapInterval), nil
 	owner := activeStreamingPrimary(h.path, nil)
 	if owner == nil || owner.cold != nil || owner.state.Load() != stateStreaming || owner.released.Load() ||
 		owner.tailHold.Load() != 0 || owner.seqRun.Load() < primaryProofReads || !h.playbackIsLive() {
@@ -215,18 +289,28 @@ func (g *pumpGap) repair(ctx context.Context, h *MkvHandle, ps *NativePumpState,
 	}
 	owner.mu.Lock()
 	from := owner.requestEnd
+	source := tailFillTarget{owner.hash, owner.fileID, owner.size}
 	same := owner.pumpState == ps && owner.hash == h.hash && owner.fileID == h.fileID && owner.size == h.size &&
 		atomic.LoadInt64(&owner.lastOff) == player
 	owner.mu.Unlock()
 	base := player / chunk * chunk
-	limit := min(cursor, h.size)
-	if (limit-base)/chunk >= int64(len(g.tried)) {
-		limit = base + int64(len(g.tried))*chunk
-	}
+	near, limit := repairLimits(base, player, chunk, min(cursor, h.size), repairMargin(share, chunk))
 	if !same || from <= player || from >= limit || raCache.CoveredRun(h.path, from, limit) == limit-from {
 		return false
 	}
-	pm := sessionFilePieces(h.hash, h.fileID, from, limit)
+	// The longer snapshot must never wait on engine locks. Preserve the
+	// original near-only lookup if a busy engine cannot provide it.
+	var pm *native.FilePieceMap
+	if limit > near {
+		pm = pumpGapFilePieces(source.hash, source.fileID, from, limit, maxGapPieces)
+	}
+	if pm == nil {
+		if from >= near || limit > near && raCache.CoveredRun(h.path, from, near) == near-from {
+			return false
+		}
+		limit = near
+		pm = sessionFilePieces(source.hash, source.fileID, from, limit)
+	}
 	_, _, gap := computeAhead(from, limit, pm, func(off, end int64) int64 { return raCache.CoveredRun(h.path, off, end) })
 	if gap == nil {
 		return false
@@ -236,19 +320,16 @@ func (g *pumpGap) repair(ctx context.Context, h *MkvHandle, ps *NativePumpState,
 	if h.usesWarmup && warmup.DiskWarmup != nil && (start < warmup.FileSize || end > warmup.TailStart(h.size)) {
 		return false
 	}
-	if g.base != base {
-		g.base, g.tried = base, [3]bool{}
-	}
+	g.move(base, chunk)
 	i := (start - base) / chunk
 	if g.tried[i] {
 		return false
 	}
-
-	// Use the same share as the forward reader, including its reservation
-	// for other players' unread tails. Repairs never draw bulk tokens.
-	lead := pumpLeadLimit(share, chunk)
-	if !chunkWithinLead(start, player, min(lead, paceMargin(gc().FillPaceMarginMB<<20, lead, chunk))) {
-		return false
+	if i >= nearGapChunks {
+		if reason := distantDeferral(); reason != nil {
+			reason.Add(1)
+			return false
+		}
 	}
 	valid := func() bool {
 		if pumpStateFor(h.path) != ps || ps.resumeTarget.Load() != 0 || ps.interruptPending.Load() ||
@@ -257,42 +338,102 @@ func (g *pumpGap) repair(ctx context.Context, h *MkvHandle, ps *NativePumpState,
 			return false
 		}
 		owner.mu.Lock()
-		defer owner.mu.Unlock()
 		off := atomic.LoadInt64(&owner.lastOff)
-		return owner.pumpState == ps && owner.hash == h.hash && owner.fileID == h.fileID &&
+		current := owner.pumpState == ps && owner.hash == h.hash && owner.fileID == h.fileID &&
+			owner.hash == source.hash && owner.fileID == source.fileID &&
 			off >= player && off < owner.requestEnd && owner.requestEnd <= *gap
+		owner.mu.Unlock()
+		if !current || i < nearGapChunks {
+			return current
+		}
+		// A second player may have joined during the fetch. Never walk
+		// registries or cache shards while holding the primary's mutex.
+		live := currentPumpBudget(h.path).share(gc().ReadAheadBudget, chunk)
+		return chunkWithinLead(start, off, repairMargin(live, chunk))
 	}
 	if !valid() {
 		return false
 	}
+	attempted, published := g.fetch(ctx, owner, ps, chunk, *gap, from, valid)
+	if !attempted {
+		return false
+	}
+	g.next = time.Now().Add(gapInterval)
+	if published {
+		pumpRepairPublications.Add(1)
+		fillPace.NoteFill(false, end-start)
+		g.afterPublication(owner, source, from, limit, *gap, chunk)
+	} else {
+		repairStats.unpublished.Add(1)
+	}
+	return true
+}
+
+func (g *pumpGap) fetch(ctx context.Context, owner *MkvHandle, ps *NativePumpState, chunk, gap, from int64, valid func() bool) (attempted, published bool) {
+	start := gap / chunk * chunk
 	r, ok := owner.reserveChunk(start, chunk, false)
 	if !ok {
-		return false
+		return false, false
 	}
 	defer r.release()
 	if !trySpeculativeSlot() {
-		return false
+		repairStats.slots.Add(1)
+		return false, false
 	}
 	defer func() { <-masterDataSemaphore }()
+	// Foreground work may have arrived while reserving the chunk.
+	// Pressure after admission does not invalidate an in-flight fill.
+	i := (start - g.base) / chunk
+	if i >= nearGapChunks {
+		if reason := distantDeferral(); reason != nil {
+			reason.Add(1)
+			return false, false
+		}
+	}
 	// Allow a full 16 MiB chunk at 50 Mbit/s when there is runway.
 	// An immediate miss is better left to demand after a short attempt.
 	timeout := 4 * time.Second
-	if *gap-from < chunk/4 {
+	if gap-from < chunk/4 {
 		timeout = time.Second
 	}
 	fetch, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	repair := &gapRead{owner: owner, gap: *gap, cancel: cancel}
+	repair := &gapRead{owner: owner, gap: gap, cancel: cancel}
 	if !ps.gapRead.CompareAndSwap(nil, repair) {
-		return false
+		return false, false
 	}
 	defer ps.gapRead.CompareAndSwap(repair, nil)
 	g.tried[i] = true
 	pumpRepairAttempts.Add(1)
-	if r.fetch(fetch, valid) {
-		pumpRepairPublications.Add(1)
-		fillPace.NoteFill(false, end-start)
+	return true, r.fetch(fetch, valid)
+}
+
+// Compare from the same byte, even if the player advanced during I/O.
+// A truncated or unavailable snapshot cannot prove a new frontier.
+func (g *pumpGap) afterPublication(h *MkvHandle, source tailFillTarget, from, limit, before, chunk int64) {
+	after := limit
+	if raCache.CoveredRun(h.path, from, limit) != limit-from {
+		pm := pumpGapFilePieces(source.hash, source.fileID, from, limit, maxGapPieces)
+		ahead, _, gap := computeAhead(from, limit, pm, func(off, end int64) int64 { return raCache.CoveredRun(h.path, off, end) })
+		after = from + ahead
+		if gap == nil && after < limit {
+			repairStats.unknown.Add(1)
+			return
+		}
 	}
-	g.next = time.Now().Add(500 * time.Millisecond)
-	return true
+	// RAM coverage is keyed by path. A replacement during the observations
+	// can make either a longer or shorter run belong to another file.
+	if h.ram.Stale() {
+		repairStats.unknown.Add(1)
+		return
+	}
+	if after <= before {
+		repairStats.noGain.Add(1)
+		return
+	}
+	repairStats.advanced.Add(1)
+	repairStats.prefixBytes.Add(after - before)
+	if after < limit && !g.tried[(after-g.base)/chunk] {
+		g.followup = h
+	}
 }

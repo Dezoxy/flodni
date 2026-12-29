@@ -32,14 +32,26 @@ func gapPump(t *testing.T) (*fakeEngine, *MkvHandle, *NativePumpState) {
 	app.activeHandles.Store(h, true)
 	app.activePumps.Store(h.path, ps)
 	app.playbackRegistry.Store(h.path, &PlaybackState{IsHealthy: true, Hash: h.hash})
-	old := sessionFilePieces
-	sessionFilePieces = func(hash string, file int, from, limit int64) *native.FilePieceMap {
-		if hash != h.hash || file != h.fileID || limit-from > 12*mb || limit > h.size {
-			t.Errorf("unexpected piece lookup %d..%d", from, limit)
+	old, oldBounded := sessionFilePieces, pumpGapFilePieces
+	pumpGapFilePieces = func(hash string, file int, from, limit int64, maxPieces int) *native.FilePieceMap {
+		if maxPieces <= 0 || maxPieces > 16384 {
+			t.Errorf("unexpected repair bitmap bound %d", maxPieces)
 		}
-		return &native.FilePieceMap{PieceLen: 4 * mb, First: int(from / (4 * mb)), Complete: make([]bool, 4)}
+		return sessionFilePieces(hash, file, from, limit)
 	}
-	t.Cleanup(func() { app.activePumps.Delete(h.path); sessionFilePieces = old })
+	sessionFilePieces = func(hash string, file int, from, limit int64) *native.FilePieceMap {
+		// At +1 MiB the 26 MiB margin admits starts through +24 MiB.
+		const piece = 4 * mb
+		if hash != h.hash || file != h.fileID || from < 0 || limit <= from || limit-from/piece*piece > 28*mb || limit > h.size {
+			t.Errorf("unexpected piece lookup %d..%d", from, limit)
+			return nil
+		}
+		return &native.FilePieceMap{PieceLen: piece, First: int(from / piece), Complete: make([]bool, (limit-1)/piece-from/piece+1)}
+	}
+	t.Cleanup(func() {
+		app.activePumps.Delete(h.path)
+		sessionFilePieces, pumpGapFilePieces = old, oldBounded
+	})
 	return fe, h, ps
 }
 

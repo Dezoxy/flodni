@@ -177,8 +177,14 @@ scraper on the same host or Docker network.
 | `flodni_pump_paced_wait_seconds_total` | counter | none | Seconds pumps spent parked by fill pacing, summed over pumps. 0 from start. |
 | `flodni_pump_time_to_full_lead_seconds` | histogram | none | Time from a pump's start to its lead reaching the soft limit (70% of its lead limit), once per pump, scan pumps included. Buckets 1, 2, 5, 10, 20, 30, 60, 120 and 300 s. |
 | `flodni_pump_paced_stalls_total` | counter | none | Reads that missed the read-ahead cache and went to FetchBlock while fill pacing had their path's pump parked. Expected to stay near 0; if it moves, the rate is too low or the margin too small. |
-| `flodni_readahead_evictions_total` | counter | `reason` | Chunks the cache dropped on a `Put` to stay under its budget: `idle` (path not read for 120 s), `behind` (already consumed by the player) or `ahead` (farthest ahead on the path holding the most bytes). Chunks the idle sweep removes are not counted. The split is breaking for an unlabelled query: wrap it in `sum()`. 0 from start. |
-| `flodni_readahead_evictions_near_player_total` | counter | none | Evictions of a chunk that starts within the player's fair share of the budget (the budget divided by the paths with a player, never under 32 MiB, the pump's lead floor), for a path whose player is known. The harmful kind, expected to stay near 0. 0 from start. |
+| `flodni_pump_repair_attempts_total` | counter | none | Admitted pump gap repairs, including those still in flight. |
+| `flodni_pump_repair_publications_total` | counter | none | Complete repair chunks accepted into RAM. See [Pump gap repairs](#pump-gap-repairs) for the separate coverage measurement. |
+| `flodni_pump_repair_unpublished_total` | counter | none | Admitted attempts that finished without publishing, including cancellations, failed or short reads and rejected fills. |
+| `flodni_pump_repair_coverage_total` | counter | `result` | Observations after publication. `advanced` means a longer contiguous run, `no_gain` means unchanged or shorter, and `unknown` means the comparison could not be made. |
+| `flodni_pump_repair_prefix_bytes_total` | counter | none | Sum of observed positive changes in contiguous bytes within the repair window. Includes previously cached data reconnected by a fill. |
+| `flodni_pump_repair_deferrals_total` | counter | `reason` | Distant repairs deferred for piece `pressure`, active `demand` fetches or waiting readers (`slots`). A failed attempt to reserve a spare data slot also counts under `slots` at any distance. |
+| `flodni_readahead_evictions_total` | counter | `reason` | Budget drops during a `Put` by class. `idle` paths have no player and no access for 120 s. `behind` chunks are fully consumed. `ahead` takes scans first, then starts at least a fair share ahead, then closer chunks. Each group prefers the largest holding, breaking ties by distance from each player or oldest write for scans. Excludes idle sweeps. Use `sum()` across reasons. |
+| `flodni_readahead_evictions_near_player_total` | counter | none | Budget drops starting at or ahead of a known player and less than one fair share away. Divide the budget by the number of cached paths with players, with a 32 MiB floor capped at the budget. A zero increase cannot rule out lost coverage farther ahead. |
 | `flodni_warmup_head_fill_duration_seconds` | histogram | none | Time from the first chunk to the last of a head fill, per file whose head completed. Buckets 2, 5, 10, 15, 30, 60 and 120 s. |
 | `flodni_fuse_oldest_in_flight_read_seconds` | gauge | none | Age of the oldest pending FUSE read, zero while idle. |
 | `flodni_usenet_scheduled_rechecks_ready` | gauge | none | 1 when [scheduled rechecks](../deploy/usenet.md#scheduled-rechecks-for-linked-releases) are enabled with usable cooldown storage. A fresh caller list is still required. |
@@ -210,6 +216,7 @@ scraper on the same host or Docker network.
 | `flodni_sessions_open` | gauge | none | Sessions open now, the length of the `open` list of `/api/sessions`. |
 | `flodni_sessions_min_ahead_bytes` | gauge | none | Smallest measured `ahead_bytes` for active torrent readers at least 60 seconds after session open. Absent when none qualify. A known empty buffer reports zero. Suggested alert threshold is under 16 MiB for 60 s. |
 | `flodni_sessions_with_pump_gap` | gauge | none | Active torrent readers where the first byte missing from both RAM and verified engine pieces falls before `pump_offset`, before EOF and less than 1 GiB from `last_read_end`. Counts from the first completed read. Zero when no gap is known. A gap alone does not establish a stall. |
+| `flodni_sessions_min_pump_gap_distance_bytes` | gauge | none | Shortest distance from the successful read end to a known gap among the readers counted by `flodni_sessions_with_pump_gap`. Zero means the very next byte is missing. Absent without a known gap. Neither gap gauge applies the 60 s grace period. |
 | `flodni_session_ahead_bytes` | histogram | none | `ahead_bytes` of every open session that has one, sampled at scrape. Buckets 1, 4, 16, 32, 64, 128, 256, 512, 768 and 1024 MiB. Capped at 1 GiB, so the top bucket and `+Inf` hold sessions with 1 GiB or more ahead. |
 | `go_goroutines` | gauge | none | Goroutines that currently exist. |
 | `go_memstats_heap_inuse_bytes` | gauge | none | Bytes in in-use heap spans. |
@@ -224,7 +231,7 @@ Every label value is exported at 0 from the start. Durations are in seconds
 and the buckets are fixed (1 ms to 120 s). Series names and labels are meant
 to be stable; buckets and help text are not.
 
-Both buffer gauges measure from the end of the last successful nonempty
+All three buffer gauges measure from the end of the last successful nonempty
 FUSE reply for the session, including any repaired bytes. A cancelled
 tail probe cannot move that position to EOF. The handle that delivered
 the reply must still be open, with another read pending or that delivery
@@ -496,6 +503,34 @@ intersect the failed span. The pump range includes 1 MiB beyond the
 requested bytes to cover stream read-ahead. Several failures can signal
 one read before it returns. Marking an idle stream stale adds no signal.
 The RAM chunk counter includes drops on both cleanup passes.
+
+## Pump gap repairs
+
+[IMPLEMENTED] The [pump](../playback/read-ahead.md#read-ahead-cache) checks
+a bounded window separate from the 1 GiB session scan. A known gap may
+lie outside its reach.
+Consecutive scrapes can count different readers or a moving gap. The
+minimum gap distance can rise when a reader drops out. These gauges
+cannot establish the age of an individual gap or a playback stall.
+
+Compare increases in the repair counters over the same interval.
+Deferrals consume no attempt. A single target can be deferred repeatedly.
+Demand includes direct and subtitle fetches and the remaining work of a
+foreground `FetchAhead` after the requested bytes return. An attempt can
+finish in a later interval. The
+[Dashboard history](../dashboard/cache.md#read-ahead-and-pump-gaps)
+records attempts and publications, including fills that leave a gap.
+
+After publication Core measures again from the same request end to the
+same limit, even if the reader moved. A missing or truncated piece
+snapshot that leaves the result uncertain, or retirement of the source
+during measurement, yields `unknown`. Changes in RAM or verified pieces
+can also affect the result. A gain can exceed the chunk size, and a
+published chunk can disappear before use. The prefix counter measures
+neither peer traffic nor bytes consumed. For estimated time at a bursty
+FUSE delivery rate, see
+[Dashboard coverage](../dashboard/activity.md#reading-estimated-coverage).
+The estimate cannot establish the player's own buffer.
 
 ## Checked cache repairs
 

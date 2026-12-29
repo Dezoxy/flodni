@@ -492,7 +492,9 @@ Each step is a separate pull request, in order.
    [shared piece cache budget](operations/engine.md#shared-piece-cache-budget)
    releases spare buffers across open torrents. If pressure persists,
    Core defers background warming and skips optional predictions until
-   pressure clears. Playback reads and pump gap repairs continue.
+   pressure clears. Playback reads and near pump gap repairs continue.
+   Pressure defers [distant repairs](playback/read-ahead.md#read-ahead-cache)
+   beyond the current and next two chunks.
 6. **Verify persistent SSD data efficiently.** [IMPLEMENTED] The internal
    [index cache checks](playback/warmup.md#index-cache-block-checks) can
    record verified writes and validate individual blocks after restart.

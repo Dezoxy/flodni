@@ -138,9 +138,11 @@ pressure and limits background work.
   two polls 5 s apart find both playback and pressure clear.
 - Next-episode warming waits for the first 5 s poll that finds pressure
   clear. It can resume during playback.
-- Core skips optional next-chunk predictions under pressure. New reads can
-  trigger predictions again once pressure clears. Demand reads, the pump
-  and its gap repairs continue throughout.
+- Core skips optional next-chunk predictions and defers new
+  [gap repairs](../playback/read-ahead.md#read-ahead-cache) beyond the
+  player's current and next two chunks. Demand reads and forward pumping
+  continue. Near repairs remain eligible when a spare slot is available.
+  Pressure alone does not discard an admitted fill.
 
 The target is soft. Core keeps downloaded pieces even when they alone
 exceed it. A low target can hold up warming indefinitely. The separate
