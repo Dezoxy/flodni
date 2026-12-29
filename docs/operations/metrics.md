@@ -164,7 +164,7 @@ scraper on the same host or Docker network.
 | `flodni_engine_waiters` | gauge | `resource` | Callers queued for a temporary read slot (`data_slot`) or the lifecycle gate (`wake_lifecycle`) for a stored wake or an authorized stream’s final record check. |
 | `flodni_engine_waits_total` | counter | `resource`, `result` | Completed contended waits by admission outcome (`acquired`, `cancelled`, `timeout`). Immediate admissions and nonblocking skips add none. |
 | `flodni_engine_wait_seconds_total` | counter | `resource`, `result` | Cumulative seconds in completed waits. Timing stops at admission or cancellation, before any subsequent read or wake failure. |
-| `flodni_readahead_cache_bytes` | gauge | none | Payload bytes in the read-ahead cache. |
+| `flodni_readahead_cache_bytes` | gauge | none | Payload bytes in the read-ahead cache. A scrape can briefly exceed the budget during writes because the cache counts new bytes before eviction. |
 | `flodni_readahead_cache_active_bytes` | gauge | none | The part that is not stale. |
 | `flodni_readahead_cache_entries` | gauge | none | Entries in the cache. |
 | `flodni_readahead_cache_budget_bytes` | gauge | none | The cache's size budget. |

@@ -33,7 +33,9 @@ file opened last.
   state unchanged still counts while the primary handle stays open.
 - **A file with a player is never idle.** Its viewer may be paused, so its
   chunks survive opens of other paths and any eviction of the idle class.
-- **Over budget**, the cache drops one chunk at a time in this order.
+- **Over budget.** Each write counts the new payload and unlocks its shard
+  before eviction. A scrape can briefly show more than `read_ahead_budget_mb`.
+  The cache drops one chunk at a time in this order.
   1. The least recently touched chunk among idle files.
   2. A chunk entirely behind its player (already consumed), the least
      recently touched first.
