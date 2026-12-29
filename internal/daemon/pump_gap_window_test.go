@@ -243,6 +243,32 @@ func TestPumpGapDistantRechecksAdmission(t *testing.T) {
 	}
 }
 
+func TestPumpGapPreservesExistingRepair(t *testing.T) {
+	fe, h, ps := gapPump(t)
+	const chunk = 4 * mb
+	const target = gapStart + 3*chunk
+	verifiedGapPrefix(3)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	active := &gapRead{owner: engineHandle(h.path, h.size), gap: gapStart, cancel: cancel}
+	ps.gapRead.Store(active)
+	held, attempts := len(masterDataSemaphore), pumpRepairAttempts.Load()
+	var g pumpGap
+	visit := func() bool { return g.repair(t.Context(), h, ps, gapStart+56*mb, chunk, h.lastOff, 64*mb) }
+	if visit() || ps.repairFor(active.owner) != active || ctx.Err() != nil {
+		t.Fatal("competing repair displaced or canceled the active owner")
+	}
+	engineQuiet(t, fe)
+	if len(masterDataSemaphore) != held || !flightFree(h.path, target)() || pumpRepairAttempts.Load() != attempts {
+		t.Fatal("competing repair leaked capacity or counted an attempt")
+	}
+	ps.gapRead.Store(nil)
+	g.next = time.Time{}
+	if !visit() || !raCache.Covered(h.path, target, target+chunk-1) {
+		t.Fatal("contention consumed the target's retry")
+	}
+}
+
 func TestPumpGapFollowupBeforeForwardRead(t *testing.T) {
 	fe, h, ps := gapPump(t)
 	const cursor = gapStart + 32*mb
@@ -267,6 +293,28 @@ func TestPumpGapFollowupBeforeForwardRead(t *testing.T) {
 }
 
 func TestPumpGapBoundedLookupFallback(t *testing.T) {
+	t.Run("near in RAM", func(t *testing.T) {
+		fe, h, ps := gapPump(t)
+		const chunk = 4 * mb
+		buf := make([]byte, chunk)
+		for off := gapStart; off < gapStart+3*chunk; off += chunk {
+			raCache.Put(h.path, off, off+chunk-1, buf)
+		}
+		checked := false
+		pumpGapFilePieces = func(string, int, int64, int64, int) *native.FilePieceMap {
+			checked = true
+			return nil
+		}
+		sessionFilePieces = func(string, int, int64, int64) *native.FilePieceMap {
+			t.Fatal("blocking fallback despite full near coverage in RAM")
+			return nil
+		}
+		var g pumpGap
+		if g.repair(t.Context(), h, ps, gapStart+56*mb, chunk, h.lastOff, 64*mb) || !checked {
+			t.Fatal("expected only a bounded lookup")
+		}
+		engineQuiet(t, fe)
+	})
 	for _, n := range []int{2, 3} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			_, h, ps := gapPump(t)
