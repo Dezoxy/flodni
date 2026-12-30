@@ -34,6 +34,13 @@ Each group accepts only its ten named nonnegative safe integer counts.
 An invalid or missing group leaves the other summaries available. Unknown
 fields are discarded.
 
+The [playback cache](core.md#playback-cache) groups also require
+`sessions_visible: true`. Dashboard validates `playback_protection` and
+`rolling_cache` independently. Only named counts and readiness flags pass
+through. The per-file limit cannot exceed the shared limit. Published
+plus pending bytes must fit the shared limit. Write charges must fit the
+24-hour allowance.
+
 The [Cache history](cache.md#read-ahead-and-pump-gaps) accepts up to 60
 seven-value rows in chronological order within the last hour. Each row
 holds age and interval in milliseconds, active readers, minimum bytes

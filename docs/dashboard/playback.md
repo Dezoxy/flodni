@@ -150,9 +150,9 @@ uniquely identify a session.
   an older Core omits its cursor, the label shows a dash. The saved
   player position never substitutes for the cursor. Gaps can remain
   behind the pump.
-- **Available ahead** includes verified pieces and RAM from the end of
-  the last read. The frontier uses verified pieces alone. Core checks
-  both up to 1 GiB ahead. Cumulative served bytes include rereads and
+- **Available ahead** includes verified pieces, RAM and rolling SSD from
+  the end of the last read. The frontier uses verified pieces alone. Core
+  checks both up to 1 GiB ahead. Cumulative served bytes include rereads and
   can exceed file size. None of these figures measures viewing time.
 - When Core also provides the end of the last read, the ruler separates
   the read itself, consecutive verified pieces and any additional bytes
@@ -170,9 +170,9 @@ uniquely identify a session.
   there is no reliable estimate. The delivery panel expires when the
   sample exceeds six seconds in age.
 - **RAM**, **Disk** and **Fetch** show cumulative bytes delivered through
-  each torrent read path. Disk covers warm head and tail windows. Fetch
-  can include engine cache hits. The split appears only when all three
-  counts are known.
+  each torrent read path. Disk covers warmup windows and rolling SSD.
+  Fetch can include engine cache hits. The split appears only when all
+  three counts are known.
 - Core supplies up to eight slow reads with ages, durations and any seek
   association. The timeline orders recent events oldest first. Separate
   **Recent stalls** lists show older events or the original newest-first

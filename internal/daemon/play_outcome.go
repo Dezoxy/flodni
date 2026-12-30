@@ -144,7 +144,7 @@ func (s *TTFFSession) notePlayDelivery(d *deliveryRequest, src ttffSource, n int
 	if s.deepRead(d.off) {
 		earliestRead(&p.firstDeepSuccess, d.startedAt)
 	}
-	if src != srcFetchBlock && src != srcRACacheHit {
+	if src != srcFetchBlock && src != srcRACacheHit && src != srcRollingHit {
 		return
 	}
 	// The warmup windows and a tail seek alone cannot establish progress.
@@ -201,7 +201,7 @@ func (a *playSummary) merge(s *TTFFSession) {
 	a.firstSwarm = earlierRead(a.firstSwarm, p.firstSwarm.Load())
 	a.firstDeepSuccess = earlierRead(a.firstDeepSuccess, p.firstDeepSuccess.Load())
 	a.firstDeepFailure = earlierRead(a.firstDeepFailure, p.firstDeepFailure.Load())
-	a.cache += d.RAMBytes + d.WarmupHeadBytes + d.WarmupTailBytes
+	a.cache += d.RAMBytes + d.RollingBytes + d.WarmupHeadBytes + d.WarmupTailBytes
 	a.fetched += d.FetchBytes
 	a.body += p.body.Load()
 	a.deepBody += p.deepBody.Load()

@@ -1608,7 +1608,7 @@ async function networkSources(page) {
   assert.equal(await page.locator('[data-route][data-speed="logical"]').count(), 2);
   const sources = page.locator('.net-contributions');
   assert.deepEqual(await sources.locator('dt').allTextContents(),
-    ['RAM cache', 'Warmup disk', 'Engine fetch', 'Usenet delivery']);
+    ['RAM cache', 'Disk cache', 'Engine fetch', 'Usenet delivery']);
   assert.deepEqual(await sources.locator('.net-rate').allTextContents(),
     ['16.0 Mbps', '8.0 Mbps', '0 bps', '8.0 Mbps']);
   assert.deepEqual(await sources.locator('.net-share').allTextContents(), ['50%', '25%', '0%', '25%']);
@@ -2003,6 +2003,14 @@ async function telemetry(page, lab) {
   assert.equal(await page.locator('.ca-filesystem .ca-legend strong').innerText(), '120.0 GiB');
   await disclose(page, '.ca-extra');
   await metric(page, 'Volume use', '384.0 GiB');
+  await metric(page, 'Protected', '256.0 MiB', page.locator('.ca-main'));
+  await metric(page, 'Additional', '1.5 GiB', page.locator('.ca-main'));
+  await metric(page, 'Positions', '2', page.locator('.ca-main'));
+  await metric(page, 'Saved now', '512.0 MiB', page.locator('.ca-main'));
+  await metric(page, 'Rolling SSD reused', '64.0 MiB', page.locator('.ca-extra'));
+  await metric(page, 'Store errors', '1', page.locator('.ca-extra'));
+  assert.ok(await page.locator('.ca-main').getByText('Read-only', { exact: true }).isVisible());
+  assert.match(await page.locator('.ca-conditions').innerText(), /Rolling SSD read-only/);
   assert.deepEqual(await values('.ca-delivery .ca-ram dd'), ['3.0 GiB', '16.0 Mbps']);
   assert.deepEqual(await values('.ca-delivery .ca-disk dd'), ['2.0 GiB', '8.0 Mbps']);
 

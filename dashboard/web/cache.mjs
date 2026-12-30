@@ -7,7 +7,11 @@ const flag = b => typeof b === 'boolean';
 const memoryFields = ['used_bytes', 'active_bytes', 'budget_bytes', 'entries'];
 const diskFields = ['limit_bytes', 'heads', 'tails', 'evicted_heads', 'evicted_tails',
   'unverified_drops', 'write_queue_drops', 'queued', 'warmed', 'failed', 'no_room'];
+const rollingFields = ['limit_bytes', 'file_limit_bytes', 'write_limit_bytes_24h', 'used_bytes',
+  'pending_bytes', 'written_bytes_24h', 'hit_bytes', 'misses', 'saved_bytes', 'skipped_bytes', 'errors'];
 const evidenceFields = {
+  playback_protection: ['protected_bytes', 'additional_bytes', 'positions', 'protected_evictions',
+    'secondary_fills', 'stops_preserved'],
   integrity: ['failures', 'repeats', 'failures_after_completion', 'completions_after_failure', 'file_spans',
     'unmapped', 'fuse_read_overlaps', 'incomplete_scans', 'pump_invalidations', 'ram_chunks_dropped'],
   warmup_outcomes: ['timeouts', 'wake_errors', 'lost', 'write_failed', 'index_mismatch', 'no_room',
@@ -87,6 +91,14 @@ export function cacheSnapshot(core, elapsedMs = 0) {
   readDelivery(result, core, elapsedMs);
   readEngine(result, core, elapsedMs);
   if (core.sessions_visible === true) {
+    const r = core.rolling_cache;
+    if (flag(r?.enabled) && flag(r.ready) && (!r.ready || r.enabled) && rollingFields.every(key => count(r[key])) &&
+        (r.writes_blocked === undefined || (flag(r.writes_blocked) && (!r.writes_blocked || r.ready))) &&
+        r.file_limit_bytes > 0 && r.file_limit_bytes <= r.limit_bytes && r.write_limit_bytes_24h > 0 &&
+        r.used_bytes + r.pending_bytes <= r.limit_bytes && r.written_bytes_24h <= r.write_limit_bytes_24h) {
+      result.rolling_cache = pick(r, ['enabled', 'ready', ...rollingFields]);
+      if (flag(r.writes_blocked)) result.rolling_cache.writes_blocked = r.writes_blocked;
+    }
     for (const [group, keys] of Object.entries(evidenceFields)) {
       if (keys.every(key => count(core[group]?.[key]))) result[group] = pick(core[group], keys);
     }
@@ -211,37 +223,77 @@ function gauge(label, used, limit, unit, cls = 'ca-used') {
 
 // Process totals describe past events. Raise current conditions only from
 // directly observed gauges or flags, without arbitrary warning thresholds.
-export function allocationSignals({ memory, cache, engine_health }) {
+export function allocationSignals({ memory, cache, engine_health, rolling_cache }) {
   const conditions = [];
   if (memory.budget_bytes && memory.used_bytes >= memory.budget_bytes) conditions.push('RAM at budget');
-  if (cache?.enabled && !cache.ready) conditions.push('Disk cache unavailable');
-  if (cache?.ready && cache.limit_bytes && cache.tracked_bytes >= cache.limit_bytes) conditions.push('Disk at quota');
+  if (cache?.enabled && !cache.ready) conditions.push('Warmup cache unavailable');
+  if (cache?.ready && cache.limit_bytes && cache.tracked_bytes >= cache.limit_bytes) conditions.push('Warmup at quota');
   if (cache?.volume.enabled && !cache.volume.startup_verified) conditions.push('Volume guard unverified');
   if (cache?.filesystem?.available_bytes === 0) conditions.push('No filesystem space available');
   if (cache?.ready && cache.paused) conditions.push('Warmup paused');
+  if (rolling_cache?.enabled && !rolling_cache.ready) conditions.push('Rolling SSD unavailable');
+  if (rolling_cache?.writes_blocked) conditions.push('Rolling SSD read-only');
+  if (rolling_cache?.ready && rolling_cache.written_bytes_24h >= rolling_cache.write_limit_bytes_24h) {
+    conditions.push('Rolling SSD write limit reached');
+  }
   const pieces = engine_health?.memory;
   if (pieces?.piece_budget_bytes && pieces.piece_pressure) conditions.push('Piece pressure after trim');
   return conditions;
 }
 
-function ramPanel(m) {
+function ramPanel(m, protection) {
   const ram = panel('Read-ahead RAM', 'Entries · ' + m.entries.toLocaleString());
   ram.append(gauge('In use', m.used_bytes, m.budget_bytes, 'budget'),
     gauge('Active', m.active_bytes, m.budget_bytes, 'budget', 'ca-active'),
     el('p', 'ca-note', 'Active buffers were accessed in the last two minutes.'));
+  if (protection) {
+    ram.append(highlights([['Protected', bytes(protection.protected_bytes)],
+      ['Additional', bytes(protection.additional_bytes)], ['Positions', protection.positions]]),
+      el('p', 'ca-note', 'Protected RAM covers consecutive unread bytes at active playback positions. Overlaps count once.'));
+  }
   return ram;
+}
+
+function rollingPanel(r) {
+  const title = !r.enabled ? 'Disabled' : !r.ready ? 'Unavailable' : r.writes_blocked ? 'Read-only' : 'Ready';
+  const section = panel('Rolling SSD', title, !r.enabled ? 'off' : title === 'Ready' ? 'online' : 'error');
+  if (r.ready) {
+    section.append(gauge('Saved and pending', r.used_bytes + r.pending_bytes, r.limit_bytes, 'quota'),
+      gauge('Writes charged · 24 h', r.written_bytes_24h, r.write_limit_bytes_24h, 'limit', 'ca-active'),
+      highlights([['Saved now', bytes(r.used_bytes)], ['Pending', bytes(r.pending_bytes)], ['Per file', bytes(r.file_limit_bytes)]]),
+      el('p', 'ca-note', r.writes_blocked ?
+        'Core could not update the write history. Saved ranges remain readable. Check the ledger before restarting Core.' :
+        'Only verified unread bytes displaced from RAM qualify. The write limit survives restarts.'));
+  } else {
+    section.append(stats([['Shared limit', bytes(r.limit_bytes)], ['Per active file', bytes(r.file_limit_bytes)],
+      ['Write limit · 24 h', bytes(r.write_limit_bytes_24h)]]),
+      el('p', 'ca-empty', r.enabled ? 'Core could not open the rolling store. Playback continues without it.' :
+      'Saving unread RAM evictions to SSD is turned off.'));
+  }
+  return section;
+}
+
+function playbackCounters(p, r) {
+  const section = panel('Playback cache', 'Since Core started');
+  const rows = [];
+  if (p) rows.push(['Protected chunks evicted', p.protected_evictions], ['Secondary position fills', p.secondary_fills],
+    ['Stops that kept another viewer playing', p.stops_preserved]);
+  if (r?.ready) rows.push(['Rolling SSD reused', bytes(r.hit_bytes)], ['Read misses', r.misses],
+    ['Bytes saved', bytes(r.saved_bytes)], ['Bytes skipped', bytes(r.skipped_bytes)], ['Store errors', r.errors]);
+  section.append(stats(rows));
+  return section;
 }
 
 function diskPanel(c) {
   const label = !c.enabled ? 'Disabled' : c.degraded ? 'Degraded' : c.ready ? 'Ready' : 'Unavailable';
-  const disk = panel('Disk cache', label, !c.enabled ? 'off' : label === 'Ready' ? 'online' : 'error');
+  const disk = panel('Warmup cache', label, !c.enabled ? 'off' : label === 'Ready' ? 'online' : 'error');
   if (c.ready) {
     disk.append(gauge('Tracked', c.tracked_bytes, c.limit_bytes, 'quota'),
       highlights([['Heads ready', c.heads], ['Full tails', c.tails], ['Queued', c.queued]]),
       el('p', 'ca-note', 'Tracked space is estimated. Warmup ' + (c.paused ? 'paused.' : 'not paused.')));
   } else {
     disk.append(el('p', 'ca-empty', c.enabled ?
-      'Disk cache unavailable. Check Core storage settings.' : 'Disk caching is disabled in Core.'));
+      'Warmup cache unavailable. Check Core storage settings.' : 'Warmup caching is disabled in Core.'));
   }
   if (c.volume.enabled && !c.volume.startup_verified) {
     disk.append(el('p', 'ca-note ca-warning', 'Volume guard unverified at startup.'));
@@ -348,7 +400,7 @@ function rate(value) {
 function deliveryPanel(io, traffic) {
   const section = panel('Torrent delivery', traffic ? 'At refresh · ' + traffic.interval_ms + ' ms sample' : 'Rates unavailable');
   const list = el('dl', 'ca-delivery');
-  for (const [label, key] of [['FUSE total', 'torrent_delivery'], ['RAM', 'ram'], ['Warm disk', 'disk'],
+  for (const [label, key] of [['FUSE total', 'torrent_delivery'], ['RAM', 'ram'], ['Disk cache', 'disk'],
     ['Engine fetch', 'fetch'], ['Unattributed', 'unknown']]) {
     const value = io?.[key + '_bytes'];
     const pair = el('div', key === 'torrent_delivery' ? 'ca-total' : 'ca-' + key);
@@ -364,7 +416,7 @@ function deliveryPanel(io, traffic) {
     list.append(pair);
   }
   section.append(list, el('p', 'ca-note',
-    'Successful file reads since Core started, including scans and rereads. Engine fetch can hit its own cache.'));
+    'Successful file reads since Core started, including scans and rereads. Disk includes warmup and rolling SSD. Engine fetch can hit its own cache.'));
   return section;
 }
 
@@ -578,7 +630,8 @@ function display(container, data, paused) {
   }
   const { memory, cache } = data;
   const top = el('div', 'ca-main');
-  top.append(ramPanel(memory));
+  top.append(ramPanel(memory, data.playback_protection));
+  if (data.rolling_cache) top.append(rollingPanel(data.rolling_cache));
   const context = el('div', 'ca-context');
   const toggle = el('button', 'ca-bytes', 'Exact bytes');
   toggle.type = 'button';
@@ -610,10 +663,12 @@ function display(container, data, paused) {
       'No recent engine sample. Check the Core version and read access.'));
   }
   const extra = disclosure('ca-extra', 'Cache diagnostics');
-  if (cache || data.io || data.traffic) container.append(extra);
+  const counters = data.playback_protection || data.rolling_cache?.ready;
+  if (cache || data.io || data.traffic || counters) container.append(extra);
+  if (counters) extra.append(playbackCounters(data.playback_protection, data.rolling_cache));
   if (data.io || data.traffic) extra.append(deliveryPanel(data.io, data.traffic));
   if (!cache) {
-    const note = 'Core omitted disk statistics. Check the Core version.';
+    const note = 'Core omitted warmup statistics. Check the Core version.';
     top.append(el('p', 'panel ca-empty', note));
     return 'RAM refreshed. ' + note;
   }
@@ -621,8 +676,8 @@ function display(container, data, paused) {
   if (cache.filesystem) top.append(filesystemPanel(cache.filesystem));
   if (!cache.ready) {
     extra.append(volumePanel(cache.volume, cache.filesystem));
-    return cache.enabled ? 'RAM refreshed. Disk cache unavailable. Check Core storage settings.' :
-      'RAM refreshed. Disk cache disabled.';
+    return cache.enabled ? 'RAM refreshed. Warmup cache unavailable. Check Core storage settings.' :
+      'RAM refreshed. Warmup cache disabled.';
   }
   const lower = el('div', 'ca-more');
   const warm = panel('Disk warmup', cache.paused ? 'Paused' : 'Not paused');
@@ -636,5 +691,5 @@ function display(container, data, paused) {
     el('p', 'ca-note', 'Counts since Core started.'));
   lower.append(warm, losses, volumePanel(cache.volume, cache.filesystem));
   extra.append(lower);
-  return 'Cache refreshed. RAM in use ' + bytes(memory.used_bytes) + '. Disk tracked ' + bytes(cache.tracked_bytes) + '.';
+  return 'Cache refreshed. RAM in use ' + bytes(memory.used_bytes) + '. Warmup tracked ' + bytes(cache.tracked_bytes) + '.';
 }

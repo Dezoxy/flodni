@@ -34,6 +34,8 @@ type PlaybackState struct {
 	LastSeekOff int64
 	LastReadAt  time.Time
 
+	viewers viewerEvidence
+
 	nextWarm nextSource // ps.mu then nextEpisodeWarm.mu, no playback decisions
 
 	redialAfter      time.Time
@@ -62,10 +64,10 @@ func (ps *PlaybackState) SetHealthy(healthy bool) {
 // The normal match and a delayed start compete for the same transition.
 // Only its owner records a start. Persist separately, outside both locks.
 func (ps *PlaybackState) confirmWebhook(received time.Time, play, early bool, warming ...*nextWarmEvent) bool {
-	return ps.confirmSource(received, play, early, redialGeneration(ps.Path, received, nil), warming...)
+	return ps.confirmSource(received, play, early, redialGeneration(ps.Path, received, nil), 0, warming...)
 }
 
-func (ps *PlaybackState) confirmSource(received time.Time, play, early bool, generation uint64, warming ...*nextWarmEvent) bool {
+func (ps *PlaybackState) confirmSource(received time.Time, play, early bool, generation, viewer uint64, warming ...*nextWarmEvent) bool {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	if ps.superseded() {
@@ -75,6 +77,7 @@ func (ps *PlaybackState) confirmSource(received time.Time, play, early bool, gen
 	if early && (!started || !received.After(ps.ConfirmedAt)) {
 		return false
 	}
+	ps.viewers.record(viewer, received, play)
 	confirmPlay(ps.Path, ps.Hash, started)
 	if len(warming) != 0 && warming[0] != nil {
 		warming[0].confirmLocked(ps, started, play)
@@ -96,6 +99,7 @@ func (ps *PlaybackState) setHealthyLocked(healthy bool) {
 	ps.IsHealthy = healthy
 	ps.ConfirmedAt = time.Now()
 	if !healthy {
+		ps.viewers = viewerEvidence{}
 		ps.coldInferredAt = time.Time{}
 	} else if ps.coldStub != nil {
 		ps.coldConfirmed = true

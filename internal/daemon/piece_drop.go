@@ -30,6 +30,8 @@ import (
 //   - The SSD only in legacy mode (no verification gate): it holds bytes nothing verified.
 //     In index mode it holds only verified bytes, the one good copy a failed refetch must not
 //     take, and the stale RAM bytes that could reach it are dropped above.
+//   - Rolling storage also keeps verified copies. An eviction passes only coordinates.
+//     Its worker must still copy completed pieces from the engine before publishing.
 //
 // Fetches that started before the failure can still land after the first drop, up to the
 // fetch timeout later: RAM (and the legacy SSD) are dropped once more after it.

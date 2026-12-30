@@ -69,11 +69,13 @@ var masterDataSemaphore chan struct{}
 var startTime = time.Now()
 var metaCache *cache.LRUCache
 var raCache = readahead.New(readahead.Config{
-	Base:      func() int64 { return gc().ReadAheadBase },
-	Budget:    func() int64 { return gc().ReadAheadBudget },
-	Logf:      func(format string, args ...any) { flog.Printf(logger, format, args...) },
-	Go:        safeGo,
-	PlayerOff: raPlayerOff,
+	Base:            func() int64 { return gc().ReadAheadBase },
+	Budget:          func() int64 { return gc().ReadAheadBudget },
+	Logf:            func(format string, args ...any) { flog.Printf(logger, format, args...) },
+	Go:              safeGo,
+	PlayerOff:       raPlayerOff,
+	PlaybackOffsets: playbackOffsets,
+	Displaced:       rollingDisplaced,
 })
 
 // raPlayerOff tells the read-ahead cache where a path's player is: the offset the pump
@@ -475,6 +477,8 @@ func Run() {
 		fmt.Fprintln(os.Stderr, "flodni: refusing to start: verified index cache unavailable")
 		os.Exit(1)
 	}
+	stopRolling := startRollingCache(gc().RollingCacheDir, gc().WarmupDir)
+	defer stopRolling()
 	stopSharedCache := startSharedCache(gc(), cacheVolume, usenetRuntime.windowStore, addWarmer)
 	defer stopSharedCache()
 	// Index mode (Dezoxy fork): nothing reaches the SSD before its pieces pass their
@@ -742,12 +746,12 @@ func Run() {
 	ctl.TTFF = func(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(w, `{"sessions_completed":%d,"sessions_filtered":%d,`+
 			`"open_to_header_ms":%s,"open_to_deep_read_ms":%s,"seek_latency_ms":%s,`+
-			`"read_latency_ms":{"warmup_head":%s,"warmup_tail":%s,"racache_hit":%s,"fetch_block":%s},`+
+			`"read_latency_ms":{"warmup_head":%s,"warmup_tail":%s,"racache_hit":%s,"fetch_block":%s,"rolling_hit":%s},`+
 			`"stalls":{"count":%d,"max_ms":%d}}`,
 			ttffStats.sessionsCompleted.Load(), ttffStats.sessionsFiltered.Load(),
 			histJSON(&ttffStats.openToHeader), histJSON(&ttffStats.openToDeepRead), histJSON(&ttffStats.seekLatency),
 			histJSON(&ttffStats.warmupHead), histJSON(&ttffStats.warmupTail),
-			histJSON(&ttffStats.raCacheHit), histJSON(&ttffStats.fetchBlock),
+			histJSON(&ttffStats.raCacheHit), histJSON(&ttffStats.fetchBlock), histJSON(&ttffStats.rollingHit),
 			ttffStats.stallCount.Load(), ttffStats.maxStallMS.Load())
 	}
 
@@ -978,6 +982,7 @@ func Run() {
 				// closeAllSessions has flushed the final confirmed plays.
 				// Drain under the existing shutdown deadline after saving state.
 				history.close()
+				stopRolling()
 				stopSharedCache()
 				backgroundStopOnce.Do(func() { close(backgroundStopChan) })
 				usenetRuntime.stopWindowWarmup()

@@ -172,8 +172,8 @@ test('allocation pressure separates capacity, guard readiness and sampled piece 
   const pressured = { ...current, paused: true, tracked_bytes: cache.limit_bytes, volume: { ...volume, startup_verified: false } };
   const result = allocationSignals({ memory: { ...memory, used_bytes: memory.budget_bytes }, cache: pressured,
     engine_health: { memory: { piece_budget_bytes: 1024, piece_pressure: 1 } } });
-  assert.deepEqual(result, ['RAM at budget', 'Disk at quota', 'Volume guard unverified', 'Warmup paused', 'Piece pressure after trim']);
+  assert.deepEqual(result, ['RAM at budget', 'Warmup at quota', 'Volume guard unverified', 'Warmup paused', 'Piece pressure after trim']);
   assert.deepEqual(allocationSignals({ memory, cache: { ...current, filesystem: { available_bytes: 0 } } }),
     ['No filesystem space available']);
-  assert.deepEqual(allocationSignals({ memory, cache: { ...current, ready: false, paused: true } }), ['Disk cache unavailable']);
+  assert.deepEqual(allocationSignals({ memory, cache: { ...current, ready: false, paused: true } }), ['Warmup cache unavailable']);
 });

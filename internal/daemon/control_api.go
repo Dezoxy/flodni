@@ -50,16 +50,17 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "POST" {
 		var posted struct {
 			config.Config
-			CatchupEvictNeverPlayed   *bool  `json:"warm_catchup_evict_never_played"`
-			PersistSubtitlePlans      *bool  `json:"persist_subtitle_plans"`
-			PrepareSubtitlePlansOnAdd *bool  `json:"prepare_subtitle_plans_on_add"`
-			SubtitlePlanMaintenance   *bool  `json:"subtitle_plan_maintenance"`
-			CacheVolumeQuotaGiB       *int64 `json:"cache_volume_quota_gib"`
-			UsenetCacheQuotaMiB       *int64 `json:"usenet_cache_quota_mib"`
-			PieceCacheBudgetMiB       *int64 `json:"piece_cache_budget_mib"`
-			DynamicCacheQuota         *bool  `json:"dynamic_cache_quota"`
-			UsenetWarmOnAdd           *bool  `json:"usenet_warm_on_add"`
-			TorrentImportReadiness    *bool  `json:"torrent_import_readiness"`
+			CatchupEvictNeverPlayed   *bool   `json:"warm_catchup_evict_never_played"`
+			PersistSubtitlePlans      *bool   `json:"persist_subtitle_plans"`
+			PrepareSubtitlePlansOnAdd *bool   `json:"prepare_subtitle_plans_on_add"`
+			SubtitlePlanMaintenance   *bool   `json:"subtitle_plan_maintenance"`
+			CacheVolumeQuotaGiB       *int64  `json:"cache_volume_quota_gib"`
+			UsenetCacheQuotaMiB       *int64  `json:"usenet_cache_quota_mib"`
+			PieceCacheBudgetMiB       *int64  `json:"piece_cache_budget_mib"`
+			RollingCacheDir           *string `json:"rolling_cache_dir"`
+			DynamicCacheQuota         *bool   `json:"dynamic_cache_quota"`
+			UsenetWarmOnAdd           *bool   `json:"usenet_warm_on_add"`
+			TorrentImportReadiness    *bool   `json:"torrent_import_readiness"`
 
 			VerifyCacheBlocks config.VerifyBlocksOption `json:"verify_cache_blocks"`
 			WarmupDir         *string                   `json:"warmup_dir"`
@@ -144,6 +145,11 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		newCfg.PieceCacheBudgetMiB = onDisk.PieceCacheBudgetMiB
 		running := gc()
+		if v := posted.RollingCacheDir; v != nil && *v != onDisk.RollingCacheDir && *v != running.RollingCacheDir {
+			http.Error(w, "edit rolling_cache_dir in config.json and restart", configValidationStatus(r))
+			return
+		}
+		newCfg.RollingCacheDir = onDisk.RollingCacheDir
 		if v := posted.VerifyCacheBlocks; v.Set && v.Value != onDisk.VerifyCacheBlocks && v.Value != running.VerifyCacheBlocks {
 			http.Error(w, "edit verify_cache_blocks in config.json and restart", configValidationStatus(r))
 			return
@@ -263,6 +269,7 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		// Keep reporting the running values while file edits await restart.
 		cfg.UsenetCacheQuotaMiB = gc().UsenetCacheQuotaMiB
 		cfg.PieceCacheBudgetMiB = gc().PieceCacheBudgetMiB
+		cfg.RollingCacheDir = running.RollingCacheDir
 		if running.VerifyCacheBlocks || cfg.VerifyCacheBlocks {
 			cfg.WarmupDir = running.WarmupDir
 			cfg.WarmupHeadSizeMB = running.WarmupHeadSizeMB

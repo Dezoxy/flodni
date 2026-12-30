@@ -136,6 +136,11 @@ function telemetryCore({ active, age, delivering = true, routes = false, engineH
   return {
     ...core, uptime_seconds: core.uptime_seconds + advance,
     engine_health: engineSample(engineHealth),
+    playback_protection: { protected_bytes: 256 * MiB, additional_bytes: 1556 * MiB, positions: 2,
+      protected_evictions: 1, secondary_fills: 4, stops_preserved: 2, by_path: marker },
+    rolling_cache: { enabled: true, ready: true, writes_blocked: true, limit_bytes: 4 * GiB, file_limit_bytes: GiB,
+      write_limit_bytes_24h: 16 * GiB, used_bytes: 512 * MiB, pending_bytes: 4 * MiB, written_bytes_24h: GiB,
+      hit_bytes: 64 * MiB, misses: 4, saved_bytes: GiB, skipped_bytes: 32 * MiB, errors: 1, path: marker },
     traffic: { age_ms: age, interval_ms: 2000, torrent_bps: torrent, usenet_bps: usenet,
       delivery_bps: delivery, torrent_delivery_bps: torrentDelivery, usenet_delivery_bps: usenetDelivery,
       ram_bps: ram, disk_bps: disk, fetch_bps: fetch, history, private: marker,

@@ -28,18 +28,19 @@ type playAcc struct {
 }
 
 type playTotals struct {
-	watchNS    int64
-	stalledNS  int64
-	byOrigin   [numStallOrigins]int64
-	byRole     [numStallRoles]int64
-	byVerdict  [numStallVerdicts]int64
-	bySlots    [numStallSlots]int64
-	peerSums   [numStallKinds]int64
-	idle       int64
-	bytesFetch int64
-	bytesRA    int64
-	bytesHead  int64
-	bytesTail  int64
+	watchNS      int64
+	stalledNS    int64
+	byOrigin     [numStallOrigins]int64
+	byRole       [numStallRoles]int64
+	byVerdict    [numStallVerdicts]int64
+	bySlots      [numStallSlots]int64
+	peerSums     [numStallKinds]int64
+	idle         int64
+	bytesFetch   int64
+	bytesRA      int64
+	bytesRolling int64
+	bytesHead    int64
+	bytesTail    int64
 }
 
 func (a *playAcc) stalls() int64 {
@@ -74,6 +75,7 @@ type playCounters struct {
 	// [Session] line. A later repair or final deadline can discard them.
 	bytesFetchBlock atomic.Int64
 	bytesRACacheHit atomic.Int64
+	bytesRollingHit atomic.Int64
 	bytesWarmupHead atomic.Int64
 	bytesWarmupTail atomic.Int64
 	watchNS         atomic.Int64
@@ -89,8 +91,11 @@ type playCounters struct {
 	stallWillingIdle atomic.Int64
 }
 
-func (s *playCounters) countRawBytes(src ttffSource, n int, disk *warmup.CheckedOrigins) {
-	primary := int64(n)
+func (s *playCounters) countRawBytes(src ttffSource, n int, disk *warmup.CheckedOrigins, ram int) {
+	primary := int64(n - ram)
+	if ram > 0 {
+		s.bytesRACacheHit.Add(int64(ram))
+	}
 	if disk != nil {
 		primary -= int64(disk.Head + disk.Tail)
 		if disk.Head > 0 {
@@ -107,6 +112,8 @@ func (s *playCounters) countRawBytes(src ttffSource, n int, disk *warmup.Checked
 		s.bytesWarmupTail.Add(primary)
 	case srcRACacheHit:
 		s.bytesRACacheHit.Add(primary)
+	case srcRollingHit:
+		s.bytesRollingHit.Add(primary)
 	case srcFetchBlock:
 		s.bytesFetchBlock.Add(primary)
 	}
@@ -173,7 +180,7 @@ func (s *TTFFSession) playMergeLocked() {
 		fd, opened = replay.firstDataAt.Load(), replay.openedAt
 		counters = &replay.playCounters
 		deep = replay.deep.Load()
-		n = counters.bytesFetchBlock.Load() + counters.bytesRACacheHit.Load() +
+		n = counters.bytesFetchBlock.Load() + counters.bytesRACacheHit.Load() + counters.bytesRollingHit.Load() +
 			counters.bytesWarmupHead.Load() + counters.bytesWarmupTail.Load()
 	}
 	if !ttffIsReal(deep, n) {
@@ -213,6 +220,7 @@ func (a *playTotals) addSession(s *playCounters) {
 	a.idle += s.stallWillingIdle.Load()
 	a.bytesFetch += s.bytesFetchBlock.Load()
 	a.bytesRA += s.bytesRACacheHit.Load()
+	a.bytesRolling += s.bytesRollingHit.Load()
 	a.bytesHead += s.bytesWarmupHead.Load()
 	a.bytesTail += s.bytesWarmupTail.Load()
 }
@@ -355,9 +363,19 @@ func (s *playCounters) noteStall(origin, role int, ev stallPeerEvidence, d time.
 // A stop and its snapshot are one transition, using the same lock order
 // as confirmation. A later replay can start while this stop is logging.
 func (ps *PlaybackState) stopWebhook(path string, warming ...*nextWarmEvent) time.Time {
+	return ps.stopViewerWebhook(path, time.Now(), 0, warming...)
+}
+
+func (ps *PlaybackState) stopViewerWebhook(path string, received time.Time, viewer uint64, warming ...*nextWarmEvent) time.Time {
+	multipleReaders := len(playbackOffsets(path)) > 1
 	ps.mu.Lock()
 	if ps.superseded() {
 		ps.mu.Unlock()
+		return time.Time{}
+	}
+	if ps.IsHealthy && ps.viewers.preserve(viewer, received, multipleReaders, ps.SessionStart.After(received)) {
+		ps.mu.Unlock()
+		multiViewerStopsPreserved.Add(1)
 		return time.Time{}
 	}
 	plays.mu.Lock()
@@ -503,6 +521,7 @@ func (a *playAcc) emit() {
 		"resumed", a.resumed,
 		"bytes_fetch_block", a.bytesFetch,
 		"bytes_racache_hit", a.bytesRA,
+		"bytes_rolling_hit", a.bytesRolling,
 		"bytes_warmup_head", a.bytesHead,
 		"bytes_warmup_tail", a.bytesTail,
 	)

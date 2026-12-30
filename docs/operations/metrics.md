@@ -168,9 +168,29 @@ scraper on the same host or Docker network.
 | `flodni_readahead_cache_active_bytes` | gauge | none | The part that is not stale. |
 | `flodni_readahead_cache_entries` | gauge | none | Entries in the cache. |
 | `flodni_readahead_cache_budget_bytes` | gauge | none | The cache's size budget. |
+| `flodni_readahead_protected_bytes` | gauge | none | Contiguous unread RAM payload protected across active playback positions. Overlapping ranges count once. |
+| `flodni_readahead_additional_bytes` | gauge | none | Remaining RAM payload outside those ranges, including scans and consumed data. |
+| `flodni_readahead_playback_positions` | gauge | none | Distinct active playback offsets on cached paths. Several can belong to one file. |
+| `flodni_readahead_protected_evictions_total` | counter | none | Budget drops of whole chunks that overlap a protected range. Included in `reason="ahead"`. |
+| `flodni_readahead_secondary_fills_total` | counter | none | Complete speculative fills published for secondary playback positions. |
+| `flodni_readahead_stops_preserved_total` | counter | none | Stop events that left playback active, including stale stops and stops where another viewer remained. |
+| `flodni_rolling_cache_enabled` | gauge | none | 1 when a rolling directory was configured at startup. |
+| `flodni_rolling_cache_ready` | gauge | none | 1 when the rolling store is open. Free space and write limits can still prevent writes. |
+| `flodni_rolling_cache_writes_blocked` | gauge | none | 1 after a write history failure blocks new saves on an open store. Existing ranges remain readable. |
+| `flodni_rolling_cache_limit_bytes` | gauge | none | Shared rolling payload limit, 4 GiB. |
+| `flodni_rolling_cache_file_limit_bytes` | gauge | none | Rolling payload limit per active file, 1 GiB. |
+| `flodni_rolling_cache_write_limit_bytes_24h` | gauge | none | Payload write allowance over 24 hours, 16 GiB. |
+| `flodni_rolling_cache_used_bytes` | gauge | none | Published rolling payload. |
+| `flodni_rolling_cache_pending_bytes` | gauge | none | Payload queued for verification or being copied and written. |
+| `flodni_rolling_cache_written_bytes_24h` | gauge | none | Recent payload write charges retained across restarts. See [rolling cache accounting](#rolling-cache-accounting). |
+| `flodni_rolling_cache_hit_bytes_total` | counter | none | Payload bytes successfully read and checked by the rolling store, including rereads. |
+| `flodni_rolling_cache_misses_total` | counter | none | Store read attempts without a complete checked hit. A request may try more than once. |
+| `flodni_rolling_cache_saved_bytes_total` | counter | none | Verified unread bytes published after displacement from RAM. |
+| `flodni_rolling_cache_skipped_bytes_total` | counter | none | Offered bytes skipped or discarded before publication. |
+| `flodni_rolling_cache_errors_total` | counter | none | Store I/O, write history and integrity check failures. |
 | `flodni_playing_pumps` | gauge | none | Registered pumps of confirmed or inferred playbacks. Files without a pump never raise this count or engage fill pacing. |
 | `flodni_readahead_reserved_bytes` | gauge | none | Cached payload in chunks still needed by playing files without a pump. Includes disjoint chunks and the whole partly consumed chunk, counted once per path. |
-| `flodni_pump_lead_limit_bytes` | gauge | none | Lead limit for a chunk of `read_ahead_base`. Divide the budget left after reservations by the playing pump count (at least one), apply the minimum share and subtract up to three chunks of slack. |
+| `flodni_pump_lead_limit_bytes` | gauge | none | Lead limit for a chunk of `read_ahead_base`. Divide remaining RAM after reservations among playing pumps and their additional playback positions, using at least one share. Apply the minimum share and subtract up to three chunks of slack. Pacing still counts pumps. |
 | `flodni_pump_fill_bytes_total` | counter | `class` | Bytes the pumps filled: `must_serve` (within the margin M of the player, never paced) or `bulk` (beyond it, what fill pacing meters). Both present from 0. See [Fill pacing](../playback/read-ahead.md#fill-pacing). |
 | `flodni_pump_fill_rate_bytes` | gauge | none | Bulk fill rate in bytes per second, a 5 s moving average. |
 | `flodni_pump_pacing_engaged` | gauge | none | 1 while fill pacing is limiting bulk fills (two or more playing pumps and one still filling), else 0. |
@@ -183,8 +203,8 @@ scraper on the same host or Docker network.
 | `flodni_pump_repair_coverage_total` | counter | `result` | Observations after publication. `advanced` means a longer contiguous run, `no_gain` means unchanged or shorter, and `unknown` means the comparison could not be made. |
 | `flodni_pump_repair_prefix_bytes_total` | counter | none | Sum of observed positive changes in contiguous bytes within the repair window. Includes previously cached data reconnected by a fill. |
 | `flodni_pump_repair_deferrals_total` | counter | `reason` | Startup repairs without an SSD cache and distant streaming repairs deferred for piece `pressure`, active `demand` fetches or waiting readers (`slots`). A failed attempt to reserve a spare data slot also counts under `slots` at any distance. |
-| `flodni_readahead_evictions_total` | counter | `reason` | Budget drops during a `Put` by class. `idle` paths have no player and no access for 120 s. `behind` chunks are fully consumed. `ahead` takes scans first, then starts at least a fair share ahead, then closer chunks. Each group prefers the largest holding, breaking ties by distance from each player or oldest write for scans. Excludes idle sweeps. Use `sum()` across reasons. |
-| `flodni_readahead_evictions_near_player_total` | counter | none | Budget drops starting at or ahead of a known player and less than one fair share away. Divide the budget by the number of cached paths with players, with a 32 MiB floor capped at the budget. A zero increase cannot rule out lost coverage farther ahead. |
+| `flodni_readahead_evictions_total` | counter | `reason` | Budget drops during a `Put` by class. `idle` paths have no player and no access for 120 s. `behind` chunks precede all playback positions. `ahead` takes scans first, then unprotected chunks, then protected chunks. Within each playback group, the farthest ahead of its nearest preceding reader goes first. Excludes idle sweeps. Use `sum()` across reasons. |
+| `flodni_readahead_evictions_near_player_total` | counter | none | Budget drops starting at or ahead of a known player and less than one fair share away. Divide the budget by the number of distinct playback positions on cached paths, with a 32 MiB floor capped at the budget. A zero increase cannot rule out lost coverage farther ahead. |
 | `flodni_warmup_head_fill_duration_seconds` | histogram | none | Time from the first chunk to the last of a head fill, per file whose head completed. Buckets 2, 5, 10, 15, 30, 60 and 120 s. |
 | `flodni_fuse_oldest_in_flight_read_seconds` | gauge | none | Age of the oldest pending FUSE read, zero while idle. |
 | `flodni_usenet_scheduled_rechecks_ready` | gauge | none | 1 when [scheduled rechecks](../deploy/usenet.md#scheduled-rechecks-for-linked-releases) are enabled with usable cooldown storage. A fresh caller list is still required. |
@@ -215,7 +235,7 @@ scraper on the same host or Docker network.
 | `flodni_engine_gradient2_backoff_samples_total` | counter | none | Gradient2 limiter samples whose latency gradient was below 1, the loop reacting to rising latency. Stays 0 while the limiter is off, which is the default. Process counter. |
 | `flodni_sessions_open` | gauge | none | Sessions open now, the length of the `open` list of `/api/sessions`. |
 | `flodni_sessions_min_ahead_bytes` | gauge | none | Smallest measured `ahead_bytes` for active torrent readers at least 60 seconds after session open. Absent when none qualify. A known empty buffer reports zero. Suggested alert threshold is under 16 MiB for 60 s. |
-| `flodni_sessions_with_pump_gap` | gauge | none | Active torrent readers where the first byte missing from both RAM and verified engine pieces falls before `pump_offset`, before EOF and less than 1 GiB from `last_read_end`. Counts from the first completed read. Zero when no gap is known. A gap alone does not establish a stall. |
+| `flodni_sessions_with_pump_gap` | gauge | none | Active torrent readers where the first byte missing from RAM, rolling SSD and verified engine pieces falls before `pump_offset`, before EOF and less than 1 GiB from `last_read_end`. Counts from the first completed read. Zero when no gap is known. A gap alone does not establish a stall. |
 | `flodni_sessions_min_pump_gap_distance_bytes` | gauge | none | Shortest distance from the successful read end to a known gap among the readers counted by `flodni_sessions_with_pump_gap`. Zero means the very next byte is missing. Absent without a known gap. Neither gap gauge applies the 60 s grace period. |
 | `flodni_session_ahead_bytes` | histogram | none | `ahead_bytes` of every open session that has one, sampled at scrape. Buckets 1, 4, 16, 32, 64, 128, 256, 512, 768 and 1024 MiB. Capped at 1 GiB, so the top bucket and `+Inf` hold sessions with 1 GiB or more ahead. |
 | `go_goroutines` | gauge | none | Goroutines that currently exist. |
@@ -226,7 +246,10 @@ scraper on the same host or Docker network.
 | `go_gc_cycles_total` | counter | none | Completed garbage collection cycles. |
 | `process_open_fds` | gauge | none | Open file descriptors, counted from `/proc/self/fd`. Not exported where there is no `/proc`. |
 
-`source` is `warmup_head`, `warmup_tail`, `racache_hit` or `fetch_block`.
+For read duration and bytes, `source` is `warmup_head`, `warmup_tail`,
+`racache_hit`, `rolling_hit` or `fetch_block`. A read spanning RAM and
+rolling SSD counts once under `rolling_hit` for duration, including in
+`/metrics/ttff`. Its bytes split across both sources.
 Every label value is exported at 0 from the start. Durations are in seconds
 and the buckets are fixed (1 ms to 120 s). Series names and labels are meant
 to be stable; buckets and help text are not.
@@ -337,16 +360,38 @@ budgets and playback controls unchanged.
   startup prune removes them), and `never_read` stops at 0 rather than
   going negative.
 
+## Rolling cache accounting
+
+[Implemented](../playback/read-ahead.md#rolling-cache). The write ledger
+keeps the oldest hourly bucket until its last charge is at least 24 hours
+old. An interrupted write can count in full after restart. The limit
+covers application payload. Filesystem metadata and SSD write amplification
+can increase physical device writes.
+
+When `writes_blocked` is 1, check storage errors, mount identity,
+ownership and permissions. Stop Core before repairing the store.
+Preserve the empty private file `.rolling-initialized` and the
+`.rolling-budget` directory together. Core requires both after first
+use. Restart Core with the intact write history to resume saves.
+If the history cannot be recovered, leave rolling storage disabled.
+Deleting the records would reset the write allowance.
+
+Saved bytes measure publication. A range can expire unread or serve
+several reads. Store hits can include bytes later discarded on a failed
+request. Use [disk delivery](../dashboard/traffic.md#totals-and-gauges)
+for bytes returned successfully through FUSE, including warmup windows.
+
 ## Confirmed play outcomes
 
 [IMPLEMENTED] Count each chain of confirmed sessions on a path once. It
-ends at a stop webhook, shutdown, successful library removal, or when both
+ends at the final stop, shutdown, successful library removal, or when both
 the session has closed and the last handle has been released. Removal also
 ends a paused play whose handles have been retired. A webhook already
 matched to the removed file cannot close its replacement's play. A new
 webhook naming only a reused path cannot distinguish the two files.
 
-Pauses can span sessions. A stop takes a snapshot of the open session.
+Pauses can span sessions. A stop that preserves another viewer leaves
+the interval open. The final stop takes a snapshot of the open session.
 It includes evidence from before initial confirmation and excludes results
 reported after the snapshot.
 A fresh playback confirmation after a stop on the same open session starts
@@ -357,17 +402,18 @@ failure to a new session on the same path. Repeated notifications during
 a play keep the current interval. An unconfirmed scan contributes nothing.
 A webhook with no matching session has no read evidence to count.
 
-Progress requires successful FUSE replies from RAM or the engine, totaling
-at least 1 MiB or more than 64 KiB from requests starting at 8 MiB or
-later. Requests starting in a separate tail window and bytes from either
-SSD warmup window add no progress. This excludes even a large cached SSD
-header. RAM can contain pump data or repeated header reads. The thresholds
-estimate progress from bytes served and cannot establish what was watched.
+Progress requires successful FUSE replies from RAM, rolling SSD or the
+engine, totaling at least 1 MiB or more than 64 KiB from requests starting
+at 8 MiB or later. Requests starting in a separate tail window and bytes
+from either SSD warmup window add no progress. This excludes even a large
+cached warmup header. RAM can contain pump data or repeated header reads.
+The thresholds estimate progress from bytes served and cannot establish
+what was watched.
 
 | `outcome` | Observation |
 | --- | --- |
 | `failed_start` | A failed read and insufficient progress by the end. |
-| `interrupted` | Progress, then a failure with no later qualifying RAM or engine delivery. |
+| `interrupted` | Progress, then a failure with no later qualifying RAM, rolling SSD or engine delivery. |
 | `served` | Progress and either no failures or a later qualifying delivery after the last failure. |
 | `short` | Insufficient progress and no failed read, including a stop before any data. |
 
@@ -402,8 +448,8 @@ stall and start metrics keep their original playback filter.
 by what the reader had just done. `cause="seek"`: the stall began after a
 non-sequential jump of the file's read position (the jump the session's
 `[TTFF]` seek count uses: a read more than the read-ahead budget away from the
-previous one, or from the header) and before the first read the read-ahead
-cache served after that jump, and no more than 15 s after the jump began (the
+previous one, or from the header) and before the first RAM or rolling SSD
+hit after that jump, and no more than 15 s after the jump began (the
 cap keeps a slow swarm after a seek from being hidden for good). The read that
 jumps counts, so a seek's cold start is a seek stall. `cause="playback"`:
 every other stall. The position is tracked per session, which is per file, so
@@ -524,8 +570,8 @@ records attempts and publications, including fills that leave a gap.
 After publication Core measures again from the same request end to the
 same limit, even if the reader moved. A missing or truncated piece
 snapshot that leaves the result uncertain, or retirement of the source
-during measurement, yields `unknown`. Changes in RAM or verified pieces
-can also affect the result. A gain can exceed the chunk size, and a
+during measurement, yields `unknown`. Changes in RAM, rolling SSD or verified
+pieces can affect the result. A gain can exceed the chunk size, and a
 published chunk can disappear before use. The prefix counter measures
 neither peer traffic nor bytes consumed. For estimated time at a bursty
 FUSE delivery rate, see

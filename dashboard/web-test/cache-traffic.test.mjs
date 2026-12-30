@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cacheSnapshot } from '../web/cache.mjs';
+import { cacheSnapshot, allocationSignals } from '../web/cache.mjs';
 import { hitRatio, usenetSnapshot } from '../web/usenet.mjs';
 
 const memory = { used_bytes: 8, active_bytes: 4, budget_bytes: 128, entries: 2 };
@@ -107,4 +107,28 @@ test('hit fractions use matching lookups and never turn no observations into a m
   assert.equal(hitRatio(0, 3), 0);
   assert.equal(hitRatio(3, 0), 1);
   assert.equal(hitRatio(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER), .5);
+});
+
+test('playback protection and rolling SSD are read-gated independent numeric summaries', () => {
+  const playback_protection = { protected_bytes: 7, additional_bytes: 1, positions: 2,
+    protected_evictions: 0, secondary_fills: 2, stops_preserved: 1 };
+  const rolling_cache = { enabled: true, ready: true, limit_bytes: 40, file_limit_bytes: 10,
+    write_limit_bytes_24h: 160, used_bytes: 33, pending_bytes: 7, written_bytes_24h: 160,
+    hit_bytes: 8, misses: 1, saved_bytes: 9, skipped_bytes: 2, errors: 0 };
+  const sample = { memory, sessions_visible: true, playback_protection: { ...playback_protection, by_path: 'private' },
+    rolling_cache: { ...rolling_cache, path: 'private' } };
+  assert.deepEqual(cacheSnapshot(sample), { memory, playback_protection, rolling_cache });
+  assert.deepEqual(cacheSnapshot({ ...sample, sessions_visible: false }), { memory });
+  const blocked = { ...rolling_cache, writes_blocked: true, written_bytes_24h: 50 };
+  const snapshot = cacheSnapshot({ ...sample, rolling_cache: blocked });
+  assert.deepEqual(snapshot.rolling_cache, blocked);
+  assert.deepEqual(allocationSignals(snapshot), ['Rolling SSD read-only']);
+  assert.deepEqual(cacheSnapshot({ ...sample, playback_protection: { ...playback_protection, positions: -1 } }),
+    { memory, rolling_cache });
+  for (const patch of [{ enabled: false }, { pending_bytes: 8 }, { written_bytes_24h: 161 },
+    { writes_blocked: 'private' }, { writes_blocked: true, ready: false }, { writes_blocked: null },
+    { file_limit_bytes: 41 }, { hit_bytes: 'private' }, { errors: 2 ** 53 }]) {
+    assert.deepEqual(cacheSnapshot({ ...sample, rolling_cache: { ...rolling_cache, ...patch } }),
+      { memory, playback_protection });
+  }
 });

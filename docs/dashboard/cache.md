@@ -22,6 +22,20 @@ do not establish current pressure.
   The second uses the same budget for buffers accessed in the last
   two minutes. These figures can change during sampling. The entry
   count covers buffers across all shards.
+- With [playback cache data](core.md#playback-cache), **Protected** counts
+  consecutive unread RAM at active playback positions. A gap ends a run.
+  Overlaps count once. **Additional** is the remaining payload. **Positions**
+  can include more than one offset per file. Core prefers to keep up to
+  128 MiB at each position, limited by its equal share of the RAM budget.
+  Delivery rate and estimated playback seconds have no effect.
+- **Rolling SSD** shows whether the
+  [optional store](../playback/read-ahead.md#rolling-cache) opened.
+  **Saved and pending** combines published payload with work in flight.
+  **Writes charged** tracks the 24-hour allowance across restarts. A full
+  allowance or unavailable store leaves ordinary reads in service.
+  **Read-only** means a
+  [write history failure](../operations/metrics.md#rolling-cache-accounting)
+  blocked new saves. Core can still serve and count existing hits.
 - The disk bar shows approximate tracked bytes against the cache quota.
   A warm head has reached the ready threshold. A warm tail has full
   coverage. One file can count in both groups.
@@ -36,6 +50,10 @@ do not establish current pressure.
 
 Expand **Cache diagnostics** for available delivery measurements, disk
 activity and volume guard details. The section stays open across polls.
+**Playback cache** shows protected evictions, secondary fills and stops
+that kept playback active. The rolling counters distinguish bytes saved
+from bytes reused, skipped offers, read misses and errors. A saved range
+may never be read. Store hits can include a read later discarded by FUSE.
 
 ![Cache allocation, paused warmup, piece checks and an hour of read-ahead and pump gaps](../screenshots/dashboard-cache.png)
 
@@ -90,8 +108,9 @@ without a trend. **Samples from the last hour** lists the observations
 and interval lengths in text, newest first.
 
 - **Minimum ahead** measures contiguous bytes available to active torrent
-  readers at least 60 seconds old. It stops at 1 GiB per reader. A reader
-  at this ceiling may have more buffered. Zero means a measured gap.
+  readers at least 60 seconds old. It combines RAM, rolling SSD and
+  verified pieces up to 1 GiB per reader. A reader at this ceiling may
+  have more buffered. Zero means a measured gap.
 - **Readers with gaps** counts active readers with a missing byte before
   the pump cursor. This count and the active reader total include readers
   in their first minute. A complete idle sample shows zero for both and
@@ -132,9 +151,9 @@ polling and manual refresh preserve the open sections.
 
 **FUSE total** counts successful torrent file reads since Core started,
 including scans and rereads. Each bar shows a share of that byte total.
-RAM covers read-ahead buffers. Warm disk covers cached head and tail
-windows. Engine fetch can include hits in the engine cache. Unattributed
-bytes have no known answering path.
+RAM covers read-ahead buffers. Disk cache covers warmup windows and rolling SSD.
+Engine fetch can include hits in the engine cache. Unattributed bytes
+have no known answering path.
 
 Rates describe the interval at refresh. Core reports bytes per second
 and the view converts to bits per second. A zero is a measured idle

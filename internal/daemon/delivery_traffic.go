@@ -11,6 +11,7 @@ import (
 type deliveryStats struct {
 	TorrentBytes, UsenetBytes                  int64
 	RAMBytes, WarmupHeadBytes, WarmupTailBytes int64
+	RollingBytes                               int64
 	FetchBytes, UnknownBytes                   int64
 	UsenetRAMBytes, UsenetDiskBytes            int64
 	UsenetNetworkBytes, UsenetUnknownBytes     int64
@@ -30,13 +31,14 @@ var (
 func (d *torrentDelivery) snapshot() deliveryStats {
 	s := deliveryStats{
 		RAMBytes:        d[srcRACacheHit].Load(),
+		RollingBytes:    d[srcRollingHit].Load(),
 		WarmupHeadBytes: d[srcWarmupHead].Load(),
 		WarmupTailBytes: d[srcWarmupTail].Load(),
 		FetchBytes:      d[srcFetchBlock].Load(),
 		UnknownBytes:    d[srcUnknown].Load(),
 	}
 	// Sum these same observations so concurrent reads cannot skew the split.
-	s.TorrentBytes = s.RAMBytes + s.WarmupHeadBytes + s.WarmupTailBytes + s.FetchBytes + s.UnknownBytes
+	s.TorrentBytes = s.RAMBytes + s.RollingBytes + s.WarmupHeadBytes + s.WarmupTailBytes + s.FetchBytes + s.UnknownBytes
 	return s
 }
 
@@ -68,6 +70,7 @@ type deliveryKey struct{}
 // The original read and its bounded refills run serially in one request.
 // Concurrent reads of the same handle each have their own request.
 type deliveryRequest struct {
+	request         *torrentRead // shared by the initial read and its bounded refills
 	openID          uint64       // immutable originating handle, even across a session change
 	off, startedAt  int64        // original FUSE request, including all its refills
 	owner           *TTFFSession // captured before dispatch, including delayed checked work

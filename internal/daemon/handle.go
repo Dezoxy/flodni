@@ -65,8 +65,9 @@ type MkvHandle struct {
 	url, path        string
 	size             int64
 	lastOff          int64
-	requestEnd       int64         // exclusive end paired with lastOff under mu, independent of completion order
-	predictions      [4]prediction // most recent predictive targets, guarded by mu
+	latestRead       atomic.Pointer[torrentRead] // latest attempted range, independent of completion order
+	requestEnd       int64                       // exclusive end paired with lastOff under mu, independent of completion order
+	predictions      [4]prediction               // most recent predictive targets, guarded by mu
 	lastLen          int
 	lastTime         time.Time
 	lastActivityTime time.Time
@@ -111,6 +112,9 @@ type MkvHandle struct {
 	openCounted     bool         // guarded by mu together with this handle's tracker update
 	tailRun         atomic.Int32 // sequential streaming reads in the tail zone since that jump
 
+	sequentialBytes atomic.Int64            // uninterrupted forward progress on this handle
+	secondary       atomic.Pointer[gapRead] // independent, cancelable same-file read-ahead
+
 	// The cache file this handle holds open, for quota eviction to skip (open_files.go).
 	openFile atomic.Pointer[openFileCount]
 
@@ -148,8 +152,9 @@ var torrentFuseTimeouts struct {
 // Torrent reads publish their immutable requested range along with the
 // existing start time. The owner resolves separately, sometimes mid-read.
 type torrentRead struct {
-	started  time.Time
-	off, end int64
+	deliveredEnd atomic.Int64 // published only on a successful, final FUSE reply
+	started      time.Time
+	off, end     int64
 }
 
 // Each request holds its own start time so completing one of several reads
@@ -244,7 +249,7 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 		torrentFuseTimeouts.retryGuard.Add(1)
 		return nil, syscall.ETIMEDOUT
 	}
-	delivery := deliveryRequest{openID: h.openID, off: off, startedAt: started.UnixNano()}
+	delivery := deliveryRequest{request: request, openID: h.openID, off: off, startedAt: started.UnixNano()}
 	defer noteReadInFlight(h.path, &delivery)()
 	defer func() {
 		if errno == syscall.EIO || errno == syscall.ETIMEDOUT {
@@ -270,12 +275,14 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 			result, errno = nil, syscall.EINTR
 		} else if errno == 0 && result != nil && result.Size() > 0 {
 			// A replacement can retire the sample during subtitle preparation.
-			if (unresolvedProjection || h.usesWarmup && gc().VerifyCacheBlocks) && h.ram.Stale() {
+			if (unresolvedProjection || h.usesWarmup && gc().VerifyCacheBlocks || activeRolling.Load() != nil) && h.ram.Stale() {
 				result, errno = nil, syscall.EIO
 				return
 			}
+			request.deliveredEnd.Store(off + int64(result.Size()))
 			delivery.commit(result.Size())
 			delivery.recordBufferRange(h, bufferOwner, off, result.Size())
+			rollingProgress(h)
 		}
 	}()
 	fuseCtx = readCtx
@@ -306,6 +313,9 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 		}
 	}
 	h.noteColdReadProgress(off, res.Size())
+	if !h.isPrimaryHandle.Load() && h.seqRun.Load() >= secondaryProof {
+		h.fillSecondary()
+	}
 	return res, 0
 }
 
@@ -424,6 +434,14 @@ func (h *MkvHandle) queueResumeCorrection(pump *NativePumpState, off int64) {
 	}
 }
 
+// Both landing fills fetch an aligned chunk, clipped at EOF. Check
+// coverage over that same range even when the FUSE request is smaller.
+func (h *MkvHandle) warmLandingRange(off int64) (start, size int64) {
+	chunk := raCache.ChunkSize(h.path)
+	start = off / chunk * chunk
+	return start, min(chunk, h.size-start)
+}
+
 func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	now := time.Now()
 	timing := &ReadTiming{StartTime: now}
@@ -522,6 +540,11 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			}
 		}
 	}
+	// A late completion updates only its own request. Refills belong to
+	// that request and cannot make an older read the latest one again.
+	if d, _ := fuseCtx.Value(deliveryKey{}).(*deliveryRequest); d != nil && d.off == off {
+		h.latestRead.Store(d.request)
+	}
 	h.requestEnd = off + min(int64(len(dest)), h.size-off)
 	prevOff := atomic.SwapInt64(&h.lastOff, off)
 	repair := pump.repairFor(h)
@@ -529,6 +552,9 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	h.mu.Unlock()
 	if cancelRepair {
 		repair.cancel()
+	}
+	if read := h.secondary.Load(); read != nil && (off < prevOff || off > read.gap || off-prevOff > int64(len(dest))+gc().SequentialTolerance) {
+		read.cancel()
 	}
 
 	followFrom := prevOff
@@ -548,7 +574,8 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	// successor: it reads what it asked for and leaves the shared pump, the primary and the
 	// read-ahead cache alone.
 	probe := h.shadowsActivePlayer()
-	coldDemand = coldDemand || (h.cold != nil && probe)
+	secondary := probe && !coldDemand && h.secondaryPlayback()
+	coldDemand = coldDemand || (h.cold != nil && probe && !secondary)
 	h.boostColdStart(off, probe)
 
 	// A newer player seek can supersede a queued correction until the
@@ -599,10 +626,10 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			// WarmLanding on new handle: pre-fetch chunk at resume position while pump catches
 			// up. Fires only for new handles (prevOff==-1) since V286b covers existing handles.
 			// A scanner's first read past the head is a probe, not a resume (Dezoxy fork).
+			warmStart, warmChunk := h.warmLandingRange(off)
 			if prevOff == -1 && h.hash != "" && !coldDemand && !probe && !isScanRead(h) &&
-				(h.cold == nil || torrentLive(h.hash)) && !budgetBlocksFetch(h.path, off, int64(len(dest)), h.size) {
-				warmChunk := raCache.ChunkSize(h.path)
-				warmStart := (off / warmChunk) * warmChunk
+				(h.cold == nil || torrentLive(h.hash)) && !budgetBlocksFetch(h.path, off, int64(len(dest)), h.size) &&
+				h.cachedRun(warmStart, warmStart+warmChunk) < warmChunk {
 				// Unified with predictive-prefetch key format to avoid double-fetching the same chunk.
 				warmKey := fmt.Sprintf("%s:%d", h.path, warmStart)
 				if _, loaded := app.inFlightPrefetches.LoadOrStore(warmKey, true); !loaded {
@@ -614,7 +641,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 					select {
 					case masterDataSemaphore <- struct{}{}:
 						goOff, goKey, goHash, goFileID, goSize := warmStart, warmKey, h.hash, h.fileID, h.size
-						write := raCache.BeginWrite(h.path, warmStart, warmStart+min(warmChunk, h.size-warmStart), h.ram)
+						write := raCache.BeginWrite(h.path, warmStart, warmStart+warmChunk, h.ram)
 						safeGo(func() {
 							defer app.inFlightPrefetches.Delete(goKey)
 							defer write.Release()
@@ -623,9 +650,6 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 								return
 							}
 							fetchEnd := goOff + warmChunk - 1
-							if fetchEnd >= goSize {
-								fetchEnd = goSize - 1
-							}
 							if fetchEnd <= goOff {
 								return
 							}
@@ -660,11 +684,19 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	// V286b: interruptPending prevents cascade — when multiple handles share a pump,
 	// only the first to detect the seek fires Interrupt(); others skip until the pump
 	// restarts and resets the flag (preventing the thrash loop seen in the logs).
-	budget := int64(gc().ReadAheadBudget)
+	budget := min(gc().ReadAheadBudget, maxSeekGap)
+	if pump != nil {
+		if share := pump.seekShare.Load(); share > 0 {
+			budget = min(budget, share)
+		}
+	}
 	h.mu.Lock()
 	seekReader := h.nativeReader // capture: a concurrent Release nils the field
 	h.mu.Unlock()
 	probing := inTail || backToHead || h.tailHold.Load() > 0 || (off <= resumeHeaderLimit && h.resumeFollow.Load() > 0)
+	if !probe && !coldDemand && off < followFrom && shouldInterruptPump(followFrom, off, min(budget, rollingFileBytes), probing) {
+		rollingBackseek(h, off)
+	}
 	if seekReader != nil && !coldDemand && shouldInterruptPump(followFrom, off, budget, probing) {
 		// Promote to primary on a genuine seek once playback is confirmed/inferred - mirrors the
 		// refCount 0->1 "primary reconnect" promotion at attach time (main.go:1030): a secondary
@@ -694,9 +726,9 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			// Warm landing zone: pre-fetch the first chunk at the seek target while the
 			// pump sleeps its 200ms retry. Starts anacrolix piece download ~200ms earlier,
 			// reducing FetchBlock blocking time in Read() and preventing smbd D-state.
-			if h.hash != "" && !budgetBlocksFetch(h.path, off, int64(len(dest)), h.size) {
-				warmChunk := raCache.ChunkSize(h.path)
-				warmStart := (off / warmChunk) * warmChunk
+			warmStart, warmChunk := h.warmLandingRange(off)
+			if h.hash != "" && !budgetBlocksFetch(h.path, off, int64(len(dest)), h.size) &&
+				h.cachedRun(warmStart, warmStart+warmChunk) < warmChunk {
 				// Unified with predictive-prefetch key format to avoid double-fetching the same chunk.
 				warmKey := fmt.Sprintf("%s:%d", h.path, warmStart)
 				if _, loaded := app.inFlightPrefetches.LoadOrStore(warmKey, true); !loaded {
@@ -705,7 +737,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 					select {
 					case masterDataSemaphore <- struct{}{}:
 						goOff, goKey, goHash, goFileID, goSize := warmStart, warmKey, h.hash, h.fileID, h.size
-						write := raCache.BeginWrite(h.path, warmStart, warmStart+min(warmChunk, h.size-warmStart), h.ram)
+						write := raCache.BeginWrite(h.path, warmStart, warmStart+warmChunk, h.ram)
 						safeGo(func() {
 							defer app.inFlightPrefetches.Delete(goKey)
 							defer write.Release()
@@ -714,9 +746,6 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 								return
 							}
 							fetchEnd := goOff + warmChunk - 1
-							if fetchEnd >= goSize {
-								fetchEnd = goSize - 1
-							}
 							if fetchEnd <= goOff {
 								return
 							}
@@ -844,7 +873,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	end := off + int64(len(dest)) - 1
 
 	cacheStart := time.Now()
-	if n := raCache.CopySourceTo(h.path, off, end, dest, h.ram); n > 0 {
+	if n := h.readCached(fuseCtx, dest, off, cacheStart, probe); n > 0 {
 		timing.CacheHitTime = time.Since(cacheStart)
 		timing.UsedCache = true
 		timing.BytesRead = n
@@ -862,10 +891,12 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		h.lastTime = now
 		h.mu.Unlock()
 
-		stageRead(fuseCtx, h.path, srcRACacheHit, time.Since(cacheStart), n, off, stallRoleOf(h, probe))
 		return fuse.ReadResultData(dest[:n]), 0
 	}
 
+	if activeRolling.Load() != nil && h.ram.Stale() {
+		return nil, syscall.EIO
+	}
 	if activity := beginSubtitlePassForeground(); activity != nil {
 		defer activity.leave()
 	}
@@ -919,7 +950,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 		fetchEnd = clampReadahead(h.path, off, end, fetchEnd, h.size)
 		fetchSize = fetchEnd - off + 1
 	}
-	if probe {
+	if probe && !secondary {
 		fetchSize = int64(target) // no read-ahead window: it would fill the shared cache
 	}
 	h.mu.Lock()
@@ -1030,12 +1061,11 @@ pumpSlotResolved:
 
 	// Queueing (semaphore/rate-limiter) is not cache service time — re-stamp.
 	cacheStart = time.Now()
-	if n := raCache.CopySourceTo(h.path, off, end, dest, h.ram); n > 0 {
+	if n := h.readCached(fuseCtx, dest, off, cacheStart, probe); n > 0 {
 		h.mu.Lock()
 		h.lastLen = n
 		h.lastTime = now
 		h.mu.Unlock()
-		stageRead(fuseCtx, h.path, srcRACacheHit, time.Since(cacheStart), n, off, stallRoleOf(h, probe))
 		return fuse.ReadResultData(dest[:n]), 0
 	}
 
@@ -1053,7 +1083,7 @@ pumpSlotResolved:
 	// Dedup concurrent misses in the same chunk: leader fetches, followers wait and copy.
 	// A probe does not lead the flight: its fetch fills no cache, so a player miss in the same
 	// chunk waiting behind it would wait for nothing. It fetches on its own.
-	if h.hash != "" && !probe {
+	if h.hash != "" && (!probe || secondary) {
 		flightChunk := raCache.ChunkSize(h.path)
 		flightKey := h.demandKey(fmt.Sprintf("%s:%d", h.path, (off/flightChunk)*flightChunk))
 		newFlight := &fetchFlight{done: make(chan struct{})}
@@ -1067,7 +1097,7 @@ pumpSlotResolved:
 			trackWait := gc().RedialDroppedPeer
 			var wait *redialWait
 			for {
-				if nCopy := raCache.CopySourceTo(h.path, off, end, dest, h.ram); nCopy > 0 {
+				if nCopy := h.readCached(fuseCtx, dest, off, copyStart, probe); nCopy > 0 {
 					wait.end()
 					fetchFlightDedupCount.Add(1)
 					timing.UsedCache = true
@@ -1076,7 +1106,6 @@ pumpSlotResolved:
 					h.lastLen = nCopy
 					h.lastTime = now
 					h.mu.Unlock()
-					stageRead(fuseCtx, h.path, srcRACacheHit, time.Since(copyStart), nCopy, off, stallRoleOf(h, probe))
 					return fuse.ReadResultData(dest[:nCopy]), 0
 				}
 				if leaderDone {
@@ -1175,7 +1204,7 @@ pumpSlotResolved:
 			// reads queued behind this one find their bytes as they land instead of waiting for
 			// the whole window; the buffer goes back to the pool only once the fill is done.
 			var write *readahead.Fill
-			if !probe {
+			if !probe || secondary {
 				write = raCache.BeginWrite(h.path, off, off+limit, h.ram)
 			}
 			// Only the serial fill callbacks advance this cumulative prefix.
@@ -1199,7 +1228,7 @@ pumpSlotResolved:
 						defer write.Release()
 						defer returnReadBuffer(loanDemand, bufPtr)
 					}
-					if total > 0 && !probe && !write.Store(buf[:total]) && !progress.discarded {
+					if total > 0 && (!probe || secondary) && !write.Store(buf[:total]) && !progress.discarded {
 						progress.discarded = true
 						fetchMetrics.discarded[loanDemand].Add(1)
 					}
@@ -1351,6 +1380,10 @@ func (h *MkvHandle) releaseResources() syscall.Errno {
 	// without slot, replaced pump) would otherwise leak this entry, and both the live
 	// handle checks (anyLiveHandleFor*) and cleanup's activePaths trust the map.
 	app.activeHandles.Delete(h)
+	pruneRolling(h.path)
+	if read := h.secondary.Load(); read != nil {
+		read.cancel()
+	}
 	// Recheck after dropping the pump reference, even if a cold handle
 	// releases before resolution and has no reference to drop.
 	defer h.finishIdlePlay()

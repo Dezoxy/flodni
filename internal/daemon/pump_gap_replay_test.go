@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"flodni/internal/gostorm/native"
+	"flodni/internal/readahead"
 )
 
 const (
@@ -21,7 +22,7 @@ const (
 	replayEnd   = 300 * time.Second
 )
 
-// TestPumpGapReplay is an opt-in simulation (up to 2 GiB of RAM payload).
+// TestPumpGapReplay is an opt-in simulation (up to 3 GiB of RAM payload).
 // FLODNI_GAP_REPLAY=1 go test -v -count=1 -run '^TestPumpGapReplay$' ./internal/daemon
 // One visit per pump per tick, with immediate full-chunk delivery, real pacing
 // and no retained engine pieces. This isolates RAM holes, without FUSE,
@@ -30,7 +31,7 @@ func TestPumpGapReplay(t *testing.T) {
 	if os.Getenv("FLODNI_GAP_REPLAY") != "1" {
 		t.Skip("manual read-ahead replay")
 	}
-	for _, budget := range []int64{256, 512, 1024, 2048} {
+	for _, budget := range []int64{256, 512, 1024, 2048, 3072} {
 		for _, mode := range []string{"solo", "burst", "joins", "holes"} {
 			t.Run(fmt.Sprintf("%d/%s", budget, mode), func(t *testing.T) {
 				runGapReplay(t, budget*mb, mode)
@@ -65,6 +66,10 @@ func runGapReplay(t *testing.T, budget int64, mode string) {
 	cfg := *gc()
 	cfg.ReadAheadBase, cfg.ReadAheadBudget = replayChunk, budget
 	globalConfig.Store(&cfg)
+	raCache = readahead.New(readahead.Config{
+		Base: func() int64 { return gc().ReadAheadBase }, Budget: func() int64 { return gc().ReadAheadBudget },
+		Logf: func(string, ...any) {}, Go: func(f func()) { f() }, PlaybackOffsets: playbackOffsets,
+	})
 	raCache.AnchorPoolToConfig()
 	readBufferPool = &sync.Pool{New: func() any { b := make([]byte, replayChunk); return &b }}
 	oldPieces, oldBounded, oldPacer := sessionFilePieces, pumpGapFilePieces, fillPace
@@ -138,12 +143,16 @@ func runGapReplay(t *testing.T, budget int64, mode string) {
 			}
 			time.Sleep(time.Until(next))
 		}
+		p := raCache.PlaybackProtection()
+		if p.Positions != int64(len(readers)) || p.ProtectedBytes <= 0 {
+			t.Fatalf("inactive protection in replay: %+v", p)
+		}
+		e := raCache.EvictionsByReason()
+		t.Logf("CACHE mode=%s mib=%d idle=%d behind=%d ahead=%d near=%d protected_bytes=%d protected_evictions=%d", mode, budget/mb, e[0], e[1], e[2], raCache.NearPlayerEvictions(), p.ProtectedBytes, p.ProtectedEvictions)
 	})
 	for _, r := range readers {
 		r.report(t, mode, budget)
 	}
-	e := raCache.EvictionsByReason()
-	t.Logf("CACHE mode=%s mib=%d idle=%d behind=%d ahead=%d near=%d", mode, budget/mb, e[0], e[1], e[2], raCache.NearPlayerEvictions())
 }
 
 func (r *replayReader) open(t *testing.T, file int, data []byte) {

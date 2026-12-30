@@ -4,8 +4,11 @@ import (
 	"context"
 	"flodni/internal/promtext"
 	"fmt"
+	"math"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -317,5 +320,160 @@ func TestPrimaryAtZeroKeepsChunkZeroOverBudget(t *testing.T) {
 	}
 	if raCache.Exists(path, 15*chunk) {
 		t.Fatal("the farthest chunk other than the new one should have gone")
+	}
+}
+
+func TestPumpSnapsToPlaybackShare(t *testing.T) {
+	useEngineReadPath(t)
+	cfg := *gc()
+	cfg.ReadAheadBudget = 3 * gb
+	globalConfig.Store(&cfg)
+	h, ps := pumpHandle("/test/share-snap.mkv", 8*gb)
+	h.lastOff = gb
+	h.isPrimaryHandle.Store(true)
+	registerHandle(t, h)
+	for _, path := range []string{h.path, "/b", "/c", "/d"} {
+		registerPump(t, path, true)
+	}
+	app.activePumps.Store(h.path, ps)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rd := &fakeReader{readFn: func(i int, p []byte, off int64) (int, error) {
+		cancel()
+		return len(p), nil
+	}}
+	h.nativePump(ctx, rd, 0, ps)
+	if calls := rd.readCalls(); len(calls) != 1 || calls[0].off != gb {
+		t.Fatalf("3 GiB split over four streams, first fetch %v", calls)
+	}
+}
+
+func TestPumpSeekResponsiveWithLargeRAM(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		landing int64
+		want    int32
+	}{
+		{"ordinary skip", 2 * gb, 0},
+		{"past old budget", 3*gb + mb, 1},
+		{"tail probe", 8*gb - mb, 0},
+		{"header probe", 0, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			useEngineReadPath(t)
+			cfg := *gc()
+			cfg.ReadAheadBudget = 3 * gb
+			globalConfig.Store(&cfg)
+			h := engineHandle("/test/seek-budget.mkv", 8*gb)
+			h.lastOff = gb
+			h.isPrimaryHandle.Store(true)
+			registerPump(t, h.path, true)
+			rd := &fakeReader{}
+			h.nativeReader = rd
+			readBytes(t, h, 4096, tt.landing)
+			if got := rd.interrupts.Load(); got != tt.want {
+				t.Fatalf("interrupts %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPumpInterruptUsesSampledShare(t *testing.T) {
+	fe := useEngineReadPath(t)
+	cfg := *gc()
+	cfg.ReadAheadBudget = 3 * gb
+	globalConfig.Store(&cfg)
+	h := engineHandle("/test/share-interrupt.mkv", 8*gb)
+	h.lastOff = gb
+	h.isPrimaryHandle.Store(true)
+	registerPump(t, h.path, true)
+	ps := pumpStateFor(h.path)
+	ps.seekShare.Store(3 * gb / 4)
+	h.pumpState = ps
+	rd := &fakeReader{}
+	h.nativeReader = rd
+	chunk := raCache.ChunkSize(h.path)
+	raCache.Put(h.path, 2*gb, 2*gb+chunk-1, make([]byte, chunk))
+	readBytes(t, h, 4096, 2*gb)
+	if got := rd.interrupts.Load(); got != 1 {
+		t.Fatalf("interrupts %d, want 1", got)
+	}
+	waitUntil(t, "landing check", flightFree(h.path, 2*gb))
+	engineQuiet(t, fe)
+}
+
+func TestPumpRewindsFromLargeLead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		useEngineReadPath(t)
+		cfg := *gc()
+		cfg.ReadAheadBudget = 3 * gb
+		globalConfig.Store(&cfg)
+		h, ps := pumpHandle("/test/rewind.mkv", 10*gb)
+		const landing = 1 * gb
+		h.lastOff = landing + 5*gb/2
+		h.isPrimaryHandle.Store(true)
+		registerHandle(t, h)
+		registerPump(t, h.path, true)
+		app.activePumps.Store(h.path, ps)
+		chunk := cfg.ReadAheadBase
+		parked := h.lastOff + pumpLeadLimit(cfg.ReadAheadBudget, chunk) + chunk
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		rd := &fakeReader{readFn: func(_ int, p []byte, _ int64) (int, error) {
+			cancel()
+			return len(p), nil
+		}}
+		go h.nativePump(ctx, rd, parked, ps)
+		synctest.Wait()
+		if ps.pumpOff.Load() != parked || len(rd.readCalls()) != 0 {
+			t.Fatal("pump did not park at its healthy lead")
+		}
+		atomic.StoreInt64(&h.lastOff, landing)
+		<-ctx.Done()
+		synctest.Wait()
+		if calls := rd.readCalls(); len(calls) != 1 || calls[0].off != landing {
+			t.Fatalf("first fetch after a 2.5 GiB rewind with 3 GiB budget: %v", calls)
+		}
+	})
+}
+
+func TestPumpStrandedLargeShareBoundary(t *testing.T) {
+	const player = 1 * gb
+	if pumpStrandedAhead(player+5*gb, player, 3*gb) || !pumpStrandedAhead(player+5*gb+1, player, 3*gb) {
+		t.Fatal("3 GiB share must allow exactly 2 GiB beyond the share")
+	}
+	if pumpStrandedAhead(math.MaxInt64, player, math.MaxInt64) ||
+		pumpStrandedAhead(math.MaxInt64, math.MaxInt64-gb, 3*gb) {
+		t.Fatal("large offset or share overflowed the reverse seek threshold")
+	}
+}
+
+func TestRollingLandingRequiresWholeChunk(t *testing.T) {
+	for _, resume := range []bool{false, true} {
+		for _, gap := range []int64{0, 1} {
+			t.Run(fmt.Sprintf("resume=%t/gap=%d", resume, gap), func(t *testing.T) {
+				fe, h, _ := rollingPlayback(t)
+				chunk := raCache.ChunkSize(h.path)
+				const start = 2 * gb
+				raCache.Put(h.path, start, start+mb-1, make([]byte, mb))
+				rollingDisplaced(h.path, h.ram.Generation(), start+mb+gap, start+chunk)
+				if resume {
+					h.state.Store(stateWarmup)
+					h.lastOff = -1
+				} else {
+					h.nativeReader = &fakeReader{}
+				}
+				// The requested 4 KiB is cached in either case. A one-byte
+				// hole earlier in the aligned landing still needs a fill.
+				readBytes(t, h, 4096, start+2*mb)
+				waitUntil(t, "landing check", flightFree(h.path, start))
+				calls := fe.blockCalls()
+				if gap == 0 {
+					engineQuiet(t, fe)
+				} else if len(calls) != 1 || calls[0] != (blockCall{h.hash, h.fileID, start, int(chunk)}) {
+					t.Fatalf("incomplete landing fetched %v", calls)
+				}
+			})
+		}
 	}
 }

@@ -20,6 +20,7 @@ const (
 	srcWarmupHead ttffSource = iota
 	srcWarmupTail
 	srcRACacheHit
+	srcRollingHit
 	srcFetchBlock
 )
 
@@ -31,6 +32,8 @@ func (s ttffSource) String() string {
 		return "warmup_tail"
 	case srcRACacheHit:
 		return "racache_hit"
+	case srcRollingHit:
+		return "rolling_hit"
 	case srcFetchBlock:
 		return "fetch_block"
 	}
@@ -305,12 +308,12 @@ func noteReadInFlight(path string, d *deliveryRequest) func() {
 // cache served after that jump, and no more than seekStallWindow after the jump began.
 // The jumping read's own stall counts. Every other stall is a playback stall.
 func (s *TTFFSession) recordRead(src ttffSource, d time.Duration, n int, off int64) (cause int) {
-	return s.recordReadParts(src, d, n, off, nil, nil)
+	return s.recordReadParts(src, d, n, off, nil, 0, nil)
 }
 
 // A checked read can combine a verified SSD hit with fresh engine data.
 // Split only byte attribution. Progress, seeks and stalls belong to one read.
-func (s *TTFFSession) recordReadParts(src ttffSource, d time.Duration, n int, off int64, disk *warmup.CheckedOrigins, replay *playReplay) (cause int) {
+func (s *TTFFSession) recordReadParts(src ttffSource, d time.Duration, n int, off int64, disk *warmup.CheckedOrigins, ram int, replay *playReplay) (cause int) {
 	if s.closed.Load() {
 		return stallCausePlayback
 	}
@@ -325,9 +328,9 @@ func (s *TTFFSession) recordReadParts(src ttffSource, d time.Duration, n int, of
 	if n > 0 {
 		s.firstDataAt.CompareAndSwap(0, nowN)
 		s.bytesRead.Add(int64(n))
-		s.countRawBytes(src, n, disk)
+		s.countRawBytes(src, n, disk, ram)
 		if replay != nil {
-			replay.countRawBytes(src, n, disk)
+			replay.countRawBytes(src, n, disk, ram)
 			replay.firstDataAt.CompareAndSwap(0, nowN)
 			if s.deepRead(off) {
 				replay.deep.Store(true)
@@ -386,7 +389,7 @@ func (s *TTFFSession) recordReadParts(src ttffSource, d time.Duration, n int, of
 	if d > ttffStallDuration && armed != 0 && start-armed <= int64(seekStallWindow) {
 		cause = stallCauseSeek
 	}
-	if n > 0 && src == srcRACacheHit {
+	if n > 0 && (src == srcRACacheHit || src == srcRollingHit) {
 		armed = 0
 	}
 	if armed != s.seekArmedAt.Load() {
@@ -567,6 +570,7 @@ type ttffAgg struct {
 	warmupHead        TTFFHistogram
 	warmupTail        TTFFHistogram
 	raCacheHit        TTFFHistogram
+	rollingHit        TTFFHistogram
 	fetchBlock        TTFFHistogram
 	stallCount        atomic.Int64
 	maxStallMS        atomic.Int64
@@ -735,7 +739,16 @@ func stageRead(ctx context.Context, path string, src ttffSource, d time.Duration
 // A non-nil disk marks a checked read and counts any window bytes
 // outside the primary origin, which determines the latency histogram.
 func ttffReadParts(ctx context.Context, path string, src ttffSource, d time.Duration, n int, off int64, role int, disk *warmup.CheckedOrigins) deliveryPart {
-	primary := n
+	return ttffReadSplit(ctx, path, src, d, n, off, role, disk, 0)
+}
+
+// One mixed read has one request range and one latency. Keep the extra
+// RAM or window bytes separate from its primary serving path.
+func ttffReadSplit(ctx context.Context, path string, src ttffSource, d time.Duration, n int, off int64, role int, disk *warmup.CheckedOrigins, ram int) deliveryPart {
+	primary := n - ram
+	if ram > 0 {
+		ttffStats.readBytes[srcRACacheHit].Add(int64(ram))
+	}
 	if disk != nil {
 		primary -= disk.Head + disk.Tail
 		if disk.Head > 0 {
@@ -755,6 +768,8 @@ func ttffReadParts(ctx context.Context, path string, src ttffSource, d time.Dura
 		ttffStats.warmupTail.Add(d)
 	case srcRACacheHit:
 		ttffStats.raCacheHit.Add(d)
+	case srcRollingHit:
+		ttffStats.rollingHit.Add(d)
 	case srcFetchBlock:
 		ttffStats.fetchBlock.Add(d)
 	}
@@ -770,10 +785,10 @@ func ttffReadParts(ctx context.Context, path string, src ttffSource, d time.Dura
 				replay = nil
 			}
 		}
-		cause = s.recordReadParts(src, d, n, off, disk, replay)
+		cause = s.recordReadParts(src, d, n, off, disk, ram, replay)
 	}
 	if d > ttffStallDuration {
-		if disk != nil {
+		if disk != nil || src == srcRollingHit {
 			// Count the stall with unknown peer evidence. Supplying no
 			// range avoids synchronous refetch and peer snapshots.
 			n = 0

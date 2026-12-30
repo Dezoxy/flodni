@@ -125,7 +125,7 @@ func (h *dashboardActivityHistory) snapshot(now time.Time, ahead *int64) (*dashb
 		a.BufferSeconds = &seconds
 	}
 	if h.known {
-		ram, disk, fetch := h.sources.RAMBytes, h.sources.WarmupHeadBytes+h.sources.WarmupTailBytes, h.sources.FetchBytes
+		ram, disk, fetch := h.sources.RAMBytes, h.sources.WarmupHeadBytes+h.sources.WarmupTailBytes+h.sources.RollingBytes, h.sources.FetchBytes
 		a.RAMBytes, a.DiskBytes, a.FetchBytes = &ram, &disk, &fetch
 	}
 	return a, stalls

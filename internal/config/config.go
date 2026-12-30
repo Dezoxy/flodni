@@ -153,6 +153,9 @@ type Config struct {
 	// CacheVolumeQuotaGiB limits growth on a dedicated cache filesystem.
 	// Zero disables the additional check. Only the config file can set it.
 	CacheVolumeQuotaGiB int64 `json:"cache_volume_quota_gib"`
+	// RollingCacheDir opts into a separate private mount for unread playback
+	// bytes displaced from RAM. File-only, read at startup. Empty disables it.
+	RollingCacheDir string `json:"rolling_cache_dir"`
 	// UsenetCacheQuotaMiB opts into a separate Usenet window cache on the guarded volume.
 	// Zero disables it. Only the config file can set it, and it takes effect at startup.
 	UsenetCacheQuotaMiB int64 `json:"usenet_cache_quota_mib"`

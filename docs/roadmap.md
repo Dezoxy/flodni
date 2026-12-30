@@ -4,6 +4,21 @@ What is being worked on, in order. A step may span independently tested pull
 requests. Each merges only after review and all required checks pass.
 [ideas.md](ideas.md) holds what is not planned yet.
 
+## Shared playback buffers
+
+**[IMPLEMENTED]** Core protects [continuous RAM ranges](playback/read-ahead.md)
+by byte capacity at distinct playback positions. Viewers of the same
+file can share cached bytes and receive independent read-ahead. A
+[matched stop](playback/plex.md#play-webhook) can leave a second viewer
+playing. An optional [rolling cache](playback/read-ahead.md#rolling-cache)
+saves verified unread evictions on a separate mount. Dashboard shows
+the protected payload and rolling cache activity.
+
+**[SIMULATED]** The [pump replay](../internal/daemon/pump_gap_replay_test.go)
+exercises up to 3 GiB of RAM with staggered readers. It measures
+continuous coverage and requests to a synthetic source. It excludes
+disk spill, retained engine pieces, FUSE and player buffering.
+
 ## Usenet catalog capacity
 
 **[IMPLEMENTED]** Core and Bridge accept a matching

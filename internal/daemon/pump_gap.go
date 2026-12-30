@@ -38,7 +38,7 @@ func (h *MkvHandle) reserveChunk(start, chunk int64, afterMiss bool) (speculativ
 		return r, false
 	}
 	limit := start + min(h.size-start, chunk)
-	if budgetBlocksFetch(h.path, start, limit-start, h.size) {
+	if budgetBlocksFetch(h.path, start, limit-start, h.size) || rollingCovered(h.path, h.ram, start, limit) {
 		return r, false
 	}
 	h.mu.Lock()
@@ -110,6 +110,25 @@ type prediction struct {
 	until time.Time
 }
 
+func (h *MkvHandle) recentPrediction(start int64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := time.Now()
+	for _, p := range h.predictions {
+		if p.start == start && now.Before(p.until) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *MkvHandle) rememberPrediction(start int64) {
+	h.mu.Lock()
+	copy(h.predictions[1:], h.predictions[:])
+	h.predictions[0] = prediction{start, time.Now().Add(2 * time.Second)}
+	h.mu.Unlock()
+}
+
 // Playback predictions check the whole next chunk even when another,
 // farther chunk has already landed.
 func (h *MkvHandle) predictChunk(start, chunk int64, afterMiss bool) {
@@ -120,17 +139,7 @@ func (h *MkvHandle) predictChunk(start, chunk int64, afterMiss bool) {
 	if !ok {
 		return
 	}
-	h.mu.Lock()
-	now := time.Now()
-	recent := false
-	for _, p := range h.predictions {
-		if p.start == start && now.Before(p.until) {
-			recent = true
-			break
-		}
-	}
-	h.mu.Unlock()
-	if recent || !trySpeculativeSlot() {
+	if h.recentPrediction(start) || !trySpeculativeSlot() {
 		r.release()
 		return
 	}
@@ -151,10 +160,7 @@ func (r speculativeChunk) runPrediction(chunk int64) {
 		return
 	}
 	h := r.h
-	h.mu.Lock()
-	copy(h.predictions[1:], h.predictions[:])
-	h.predictions[0] = prediction{r.start, time.Now().Add(2 * time.Second)}
-	h.mu.Unlock()
+	h.rememberPrediction(r.start)
 	r.fetch(context.Background(), func() bool {
 		off := atomic.LoadInt64(&h.lastOff)
 		return off >= r.start-chunk && off < r.limit && !h.shadowsActivePlayer()
@@ -325,7 +331,7 @@ func (g *pumpGap) repair(ctx context.Context, h *MkvHandle, ps *NativePumpState,
 			limit = min(limit, warmup.FileSize/chunk*chunk)
 		}
 	}
-	if !same || from <= player || from >= limit || raCache.CoveredRun(h.path, from, limit) == limit-from {
+	if !same || from <= player || from >= limit || owner.cachedRun(from, limit) == limit-from {
 		return false
 	}
 	// Only ordinary streaming falls back to the original near lookup.
@@ -335,13 +341,13 @@ func (g *pumpGap) repair(ctx context.Context, h *MkvHandle, ps *NativePumpState,
 		pm = pumpGapFilePieces(source.hash, source.fileID, from, limit, maxGapPieces)
 	}
 	if pm == nil {
-		if startup || from >= near || limit > near && raCache.CoveredRun(h.path, from, near) == near-from {
+		if startup || from >= near || limit > near && owner.cachedRun(from, near) == near-from {
 			return false
 		}
 		limit = near
 		pm = sessionFilePieces(source.hash, source.fileID, from, limit)
 	}
-	_, _, gap := computeAhead(from, limit, pm, func(off, end int64) int64 { return raCache.CoveredRun(h.path, off, end) })
+	_, _, gap := computeAhead(from, limit, pm, owner.cachedRun)
 	if gap == nil {
 		return false
 	}
@@ -443,9 +449,9 @@ func (g *pumpGap) fetch(ctx context.Context, owner *MkvHandle, ps *NativePumpSta
 // A truncated or unavailable snapshot cannot prove a new frontier.
 func (g *pumpGap) afterPublication(h *MkvHandle, source tailFillTarget, from, limit, before, chunk int64) {
 	after := limit
-	if raCache.CoveredRun(h.path, from, limit) != limit-from {
+	if h.cachedRun(from, limit) != limit-from {
 		pm := pumpGapFilePieces(source.hash, source.fileID, from, limit, maxGapPieces)
-		ahead, _, gap := computeAhead(from, limit, pm, func(off, end int64) int64 { return raCache.CoveredRun(h.path, off, end) })
+		ahead, _, gap := computeAhead(from, limit, pm, h.cachedRun)
 		after = from + ahead
 		if gap == nil && after < limit {
 			repairStats.unknown.Add(1)
