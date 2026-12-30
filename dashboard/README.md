@@ -92,8 +92,10 @@ or later. Running the viewer requires only the Dashboard binary.
 
 ## Releases
 
-[Dashboard source 2026.12.11](VERSION) targets Core `2026.12.39` and
+[Dashboard source 2026.12.12](VERSION) targets Core `2026.12.40` and
 Bridge `2026.12.8`. Verify each release and image digest before deployment.
+[Cache](../docs/dashboard/cache.md#reading-the-bars) shows protected RAM
+at active playback positions and optional rolling SSD activity.
 The optional
 [catalog maintenance](../docs/dashboard/usenet.md#catalog-maintenance)
 report shows counts and growth from Core. It has no cleanup controls.
