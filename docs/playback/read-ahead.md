@@ -177,31 +177,53 @@ budget uses hourly buckets and retains the oldest partial hour in full.
 After a crash, an outstanding reservation is charged at restart.
 The limit counts admitted payload and can include failed attempts. It
 excludes filesystem metadata and device write amplification. Temporary
-media disappears when Core closes its file descriptors. Keep both
-`.rolling-initialized` and the accounting directory `.rolling-budget`
-on the same persistent mount across restarts. Core creates them on
-first use. Missing or damaged accounting after initialization blocks
-further writes. Keep these records through rollback as well.
+media disappears when Core closes its file descriptors.
 
-The [Cache view](../dashboard/cache.md) shows whether the store is
-readable and whether writes are blocked. A write history error leaves
-existing checked hits available. Stop Core before repairing storage.
-Check the mount and permissions and restore intact accounting records
-together. If the records cannot be recovered, leave the feature off.
+**First use only.** Check the host device and available space. Use a
+dedicated bind mount from a private directory on persistent ext4 storage,
+on a separate device from `warmup_dir`. The 100 GiB check sees the mounted
+filesystem. In a VM, monitor free space on the host separately. Keep the
+directory out of backups and shares.
 
-To opt in, use a dedicated bind mount from a private directory on the
-intended ext4 filesystem. Check the host device before provisioning it.
-Give the directory mode `0700` and an empty regular file named
-`.flodni-rolling` mode `0600`. Both must belong to Core's effective user.
-Keep this directory out of backups and shares. Use a separate device
-from `warmup_dir`. With a bind target of `/rolling`, set
-`"rolling_cache_dir": "/rolling"` in the configuration file and restart
-Core. Changing this path through the control API is disabled.
+With Core stopped, run the following as Core's effective user from a
+private parent directory on the checked filesystem. The directory must
+be new. Both markers must be empty regular files with mode `0600` and
+one link each. Do this once, outside recurring deployment tasks.
 
-If the mount or marker fails validation, Core can continue without
-rolling storage. A failed read falls through to the ordinary read path.
-To turn it off, clear the setting and restart Core. Schedule restarts
-outside playback.
+```sh
+(
+  set -euC
+  umask 077
+  mkdir -m 0700 rolling
+  cd rolling
+  : > .flodni-rolling
+  : > .rolling-new
+)
+```
+
+Bind that directory at `/rolling`, set `"rolling_cache_dir": "/rolling"`
+in the configuration file and start Core. Changing this path through the
+control API is disabled. Core keeps `.flodni-rolling` as the permanent
+mount marker. On first open it renames `.rolling-new` to
+`.rolling-initialized` before creating `.rolling-budget/writes`.
+Preserve the same mount, permanent marker, initialized marker and
+accounting directory across restarts, upgrades and rollback. Never
+recreate `.rolling-new` on an existing store.
+
+**Recovery.** Core continues without rolling storage if validation fails.
+Missing or corrupt records, an extra setup marker or a leftover
+`.rolling-budget/writes.tmp` prevent the store from opening. The
+[Cache view](../dashboard/cache.md) shows availability and blocked writes.
+A history failure during operation stops new saves. Existing checked hits
+remain available. Failed reads fall through to the ordinary read path.
+
+Stop Core before repairs. Check the mount and permissions and recover
+the complete current accounting records together. Never discard an
+unfinished reservation or restore an older allowance. If recovery is
+impossible, keep rolling storage disabled for at least 24 hours after
+all writers stop before provisioning a new directory. To disable the
+feature, clear the setting and restart Core. Schedule restarts outside
+playback.
 
 ## Starvation watchdog timing
 

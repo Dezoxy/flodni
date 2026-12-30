@@ -85,14 +85,26 @@ func TestRollingPrivateMarkerAndNoFallback(t *testing.T) {
 	}
 }
 
-// Requires a disposable ext4 mount with an owner-only directory and
-// marker. Never use an existing playback volume as this test fixture.
+// Supply a disposable private ext4 mount with only .flodni-rolling and
+// .rolling-new. Never use an existing playback volume as this test fixture.
 func TestRollingMountedLifecycle(t *testing.T) {
 	dir := os.Getenv("FLODNI_TEST_ROLLING_MOUNT")
 	if dir == "" {
 		t.Skip("set FLODNI_TEST_ROLLING_MOUNT to a disposable, marked ext4 bind")
 	}
 	useTestGlobals(t)
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 2 || files[0].Name() != ".flodni-rolling" || files[1].Name() != ".rolling-new" {
+		t.Fatal("expected a disposable mount with just the two markers", err)
+	}
+	identity, err := files[0].Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := files[1].Info()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if store := openRollingCache(dir, dir); store != nil {
 		_ = store.Close()
 		t.Fatal("accepted the warmup device")
@@ -106,6 +118,15 @@ func TestRollingMountedLifecycle(t *testing.T) {
 		}
 		if _, ok := rollingStats(); ok {
 			t.Fatal("store remained available after stop")
+		}
+		if info, err := os.Lstat(filepath.Join(dir, ".flodni-rolling")); err != nil || !os.SameFile(info, identity) {
+			t.Fatal("changed the permanent marker", err)
+		}
+		if info, err := os.Lstat(filepath.Join(dir, ".rolling-initialized")); err != nil || !os.SameFile(info, token) {
+			t.Fatal("lost the one-time marker", err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, ".rolling-new")); !os.IsNotExist(err) {
+			t.Fatal("fresh token remained", err)
 		}
 	}
 }

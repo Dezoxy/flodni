@@ -368,13 +368,17 @@ old. An interrupted write can count in full after restart. The limit
 covers application payload. Filesystem metadata and SSD write amplification
 can increase physical device writes.
 
-When `writes_blocked` is 1, check storage errors, mount identity,
-ownership and permissions. Stop Core before repairing the store.
-Preserve the empty private file `.rolling-initialized` and the
-`.rolling-budget` directory together. Core requires both after first
-use. Restart Core with the intact write history to resume saves.
-If the history cannot be recovered, leave rolling storage disabled.
-Deleting the records would reset the write allowance.
+When `enabled` is 1 and `ready` is 0, check the mount, ownership,
+permissions and accounting records. After first use Core requires
+`.flodni-rolling`, `.rolling-initialized` and `.rolling-budget/writes`.
+A leftover `.rolling-budget/writes.tmp` or a second `.rolling-new`
+also prevents startup of the store. A zero charge on an unavailable
+store gives no evidence of remaining allowance.
+
+When `writes_blocked` is 1, an open store has stopped saving new ranges.
+Check storage errors and stop Core before repairs. Follow the
+[recovery steps](../playback/read-ahead.md#rolling-cache) to preserve
+the rolling limit through recovery or rollback.
 
 Saved bytes measure publication. A range can expire unread or serve
 several reads. Store hits can include bytes later discarded on a failed
