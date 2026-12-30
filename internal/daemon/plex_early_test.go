@@ -983,9 +983,10 @@ func TestEarlyPlexViewerLimit(t *testing.T) {
 	n, engine, _ := earlyPlexFixture(t)
 	for i := range 2 * maxViewerEvidence {
 		earlyViewerEvent(t, "play", fmt.Sprint(i))
+		earlyViewerEvent(t, "resume", fmt.Sprint(i))
 	}
 	p := app.earlyPlex.pending[n.vMeta.Path]
-	if len(p.viewers.receipts) != maxViewerEvidence {
+	if len(p.viewers.receipts) != maxViewerEvidence || len(p.first) != maxViewerEvidence {
 		t.Fatal("wrong pending owner limit")
 	}
 	p.received = time.Now().Add(-earlyPlexLifetime)
@@ -1074,12 +1075,13 @@ func TestEarlyPlexLateOwnerAfterOpen(t *testing.T) {
 }
 
 func TestEarlyPlexOwnerDuringRecheck(t *testing.T) {
-	for _, name := range []string{"stop", "ordinary", "ordinary then stop", "ordinary then pending stop"} {
+	for _, name := range []string{"stop", "ordinary", "ordinary then stop", "ordinary then pending stop",
+		"ordinary stop with later receipt", "ordinary stop with duplicate", "pending stop with duplicate", "pending stop with later receipt"} {
 		t.Run(name, func(t *testing.T) {
 			n, engine, _ := earlyPlexFixture(t)
 			before := playbackStarts.Load()
 			leaves, stays := "b", "a"
-			if name == "ordinary then pending stop" {
+			if strings.Contains(name, "pending stop") {
 				leaves, stays = "a", "b"
 			}
 			earlyViewerEvent(t, "play", "a")
@@ -1091,6 +1093,11 @@ func TestEarlyPlexOwnerDuringRecheck(t *testing.T) {
 			var calls atomic.Int32
 			coldRelease = func(string) bool {
 				if calls.Add(1) == 2 {
+					if strings.HasSuffix(name, "with later receipt") {
+						app.earlyPlex.offer(t.Context(), "/series/episode.mkv", "show", time.Now(), true, viewerID("c"))
+					} else if strings.HasSuffix(name, "with duplicate") {
+						app.earlyPlex.offer(t.Context(), "/series/episode.mkv", "show", time.Now(), true, viewerID("a"))
+					}
 					if name != "stop" {
 						earlyViewerEvent(t, "play", "b")
 					}
@@ -1207,5 +1214,130 @@ func TestEarlyPlexNewerAnonymousResume(t *testing.T) {
 	h := openColdScan(t, n)
 	if !playbackConfirmed(h.path) || engine.readerCount() != 1 {
 		t.Fatal("delayed stop discarded a newer anonymous resume")
+	}
+}
+
+func TestEarlyPlexPendingStopFencesDelayedPlay(t *testing.T) {
+	n, engine, _ := earlyPlexFixture(t)
+	earlyViewerEvent(t, "play", "a")
+	before := playbackStarts.Load()
+	var calls atomic.Int32
+	coldRelease = func(string) bool {
+		if calls.Add(1) == 2 {
+			// X starts parsing after Open publishes the handle. Its stop
+			// completes before X can confirm, while A awaits revalidation.
+			payload := pmPayload("media.play", "/series/episode.mkv", "")
+			body := &delayedPlayerBody{
+				Reader: strings.NewReader(strings.Replace(payload, "{", `{"Player":{"uuid":"x"},`, 1)),
+				before: func() { earlyViewerEvent(t, "stop", "x") },
+			}
+			req := httptest.NewRequest(http.MethodPost, "/plex/webhook", body)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handlePlexWebhook(rec, req)
+			if rec.Code != http.StatusOK || playbackConfirmed(n.vMeta.Path) {
+				t.Error("delayed X play bypassed its pending stop")
+			}
+		}
+		return false
+	}
+	h := openColdScan(t, n)
+	t.Cleanup(func() { finishEarlyPlexOpen(t, h) })
+	if calls.Load() < 2 || !playbackConfirmed(h.path) || playbackStarts.Load() != before+1 || engine.readerCount() != 1 {
+		t.Error("A did not start its own pump exactly once")
+	}
+	earlyViewerEvent(t, "stop", "a")
+	if _, pumping := app.activePumps.Load(h.path); pumping || playbackConfirmed(h.path) {
+		t.Fatal("X remained after A stopped")
+	}
+}
+
+func TestEarlyPlexReceiptAfterOpen(t *testing.T) {
+	for _, during := range []bool{false, true} {
+		for _, late := range []string{"a", "b", ""} {
+			t.Run(fmt.Sprintf("during_recheck=%t/late=%s", during, late), func(t *testing.T) {
+				n, engine, _ := earlyPlexFixture(t)
+				e := &app.earlyPlex
+				const file = "/series/episode.mkv"
+				before := playbackStarts.Load()
+				var h *MkvHandle
+				var first time.Time
+				if during {
+					first = time.Now()
+					e.offer(t.Context(), file, "show", first, true, viewerID("a"))
+					var calls atomic.Int32
+					coldRelease = func(string) bool {
+						if calls.Add(1) == 2 {
+							e.offer(t.Context(), file, "show", time.Now(), true, viewerID(late))
+						}
+						return false
+					}
+					h = openColdScan(t, n)
+				} else {
+					h = openColdScan(t, n)
+					first = h.openedAt.Add(-time.Millisecond)
+					// Both lookups parked before the handle was visible. The
+					// earlier receipt finishes resolving second.
+					e.offer(t.Context(), file, "show", time.Now(), true, viewerID(late))
+					e.offer(t.Context(), file, "show", first, true, viewerID("a"))
+				}
+				t.Cleanup(func() { finishEarlyPlexOpen(t, h) })
+				raw, _ := app.playbackRegistry.Load(h.path)
+				ps := raw.(*PlaybackState)
+				if !ps.GetStatus() || ps.multipleViewers() || !ps.sessionStartedAt().Equal(first) ||
+					!ps.redialAfter.Equal(first) || engine.readerCount() != 1 || playbackStarts.Load() != before+1 {
+					t.Fatal("Open did not recover exactly the earlier play")
+				}
+				earlyViewerEvent(t, "stop", "a")
+				if playbackConfirmed(h.path) {
+					t.Fatal("a later receipt claimed the earlier Open")
+				}
+			})
+		}
+	}
+}
+
+func TestEarlyPlexSurvivingReceiptBeforeOpen(t *testing.T) {
+	for _, id := range []uint64{0, 1} {
+		t.Run(fmt.Sprintf("viewer=%d/stop_after_duplicate", id), func(t *testing.T) {
+			n, _, _ := earlyPlexFixture(t)
+			start := time.Now().Add(-time.Second)
+			at := func(i int) time.Time { return start.Add(time.Duration(i) * time.Millisecond) }
+			const file = "/series/episode.mkv"
+			e := &app.earlyPlex
+			e.offer(t.Context(), file, "show", at(1), false, id)
+			e.offer(t.Context(), file, "show", at(3), true, id)
+			e.offer(t.Context(), file, "show", at(5), true, id)
+			e.stop(t.Context(), []string{file}, "show", at(2), id)
+			p := e.pending[n.vMeta.Path]
+			if p == nil || !p.received.Equal(at(1)) || p.forOpen(at(2)) != nil {
+				t.Fatal("delayed stop lost the deadline or revived an earlier resume")
+			}
+			q := p.forOpen(at(4))
+			if q == nil || !q.latest.Equal(at(3)) || !q.played.Equal(at(3)) {
+				t.Fatal("delayed stop discarded the first surviving play")
+			}
+		})
+		for _, play := range []bool{false, true} {
+			t.Run(fmt.Sprintf("viewer=%d/play=%t", id, play), func(t *testing.T) {
+				n, _, _ := earlyPlexFixture(t)
+				start := time.Now().Add(-time.Second)
+				at := func(i int) time.Time { return start.Add(time.Duration(i) * time.Millisecond) }
+				const file = "/series/episode.mkv"
+				e := &app.earlyPlex
+				e.offer(t.Context(), file, "show", at(1), true, id)
+				e.offer(t.Context(), file, "show", at(3), play, id)
+				e.stop(t.Context(), []string{file}, "show", at(2), id)
+				e.offer(t.Context(), file, "show", at(5), true, id)
+				p := e.pending[n.vMeta.Path]
+				if p == nil || !p.received.Equal(at(1)) || p.forOpen(at(2)) != nil {
+					t.Fatal("delayed stop lost the deadline or revived an earlier play")
+				}
+				q := p.forOpen(at(4))
+				if q == nil || !q.latest.Equal(at(3)) || q.played.IsZero() == play || play && !q.played.Equal(at(3)) {
+					t.Fatal("later duplicate displaced the surviving receipt")
+				}
+			})
+		}
 	}
 }

@@ -367,13 +367,13 @@ func (ps *PlaybackState) stopWebhook(path string, warming ...*nextWarmEvent) tim
 }
 
 func (ps *PlaybackState) stopViewerWebhook(path string, received time.Time, viewer uint64, warming ...*nextWarmEvent) time.Time {
-	multipleReaders := len(playbackOffsets(path)) > 1
+	offsets, newestReader := playbackReaders(path)
 	ps.mu.Lock()
 	if ps.superseded() {
 		ps.mu.Unlock()
 		return time.Time{}
 	}
-	if ps.IsHealthy && ps.viewers.preserve(viewer, received, multipleReaders, ps.viewers.anonymousPlay.After(received)) {
+	if ps.IsHealthy && ps.viewers.preserve(viewer, received, len(offsets) > 1, newestReader) {
 		ps.viewers.rememberStop(viewer, received)
 		ps.mu.Unlock()
 		multiViewerStopsPreserved.Add(1)

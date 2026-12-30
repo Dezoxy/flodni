@@ -39,17 +39,25 @@ func (h *MkvHandle) secondaryPosition(primary int64, paired bool) bool {
 // immutable handle fields here: the cache may be evicting during a write.
 // Read playback state without holding a shard lock, then check sources.
 func playbackOffsets(path string) []int64 {
+	offsets, _ := playbackReaders(path)
+	return offsets
+}
+
+// Keep the newest qualifying Open alongside the offsets. A later stop
+// can distinguish a new sustained reader from progress on the same pair.
+func playbackReaders(path string) ([]int64, time.Time) {
 	v, _ := app.playbackRegistry.Load(path)
 	ps, _ := v.(*PlaybackState)
 	if ps == nil || ps.removed.Load() {
-		return nil
+		return nil, time.Time{}
 	}
 	confirmed := ps.GetStatus()
 	if !confirmed && !ps.IsInferredPlayback() {
-		return nil
+		return nil, time.Time{}
 	}
 	paired := ps.multipleViewers()
 	primary := int64(-1)
+	var newest time.Time
 	activePrimary := false
 	var others []*MkvHandle
 	app.activeHandles.Range(func(k, _ any) bool {
@@ -63,6 +71,7 @@ func playbackOffsets(path string) []int64 {
 			if h.isPrimaryHandle.Load() {
 				if off > primary {
 					primary = off
+					newest = h.openedAt
 					activePrimary = h.streamedOnce.Load() && time.Since(time.Unix(0, h.lastRead.Load())) <= primaryActiveWindow()
 				}
 			} else if h.seqRun.Load() >= secondaryProof {
@@ -72,21 +81,24 @@ func playbackOffsets(path string) []int64 {
 		return true
 	})
 	if primary < 0 {
-		return nil
+		return nil, time.Time{}
 	}
 	offsets := []int64{primary}
 	// A paused primary keeps its cache but cannot count as a second
 	// sustained reader or defeat the last anonymous stop.
 	if !activePrimary {
-		return offsets
+		return offsets, time.Time{}
 	}
 	for _, h := range others {
 		if h.secondaryPosition(primary, paired) {
 			offsets = append(offsets, h.playbackPosition())
+			if h.openedAt.After(newest) {
+				newest = h.openedAt
+			}
 		}
 	}
 	slices.Sort(offsets)
-	return slices.Compact(offsets)
+	return slices.Compact(offsets), newest
 }
 
 func (h *MkvHandle) secondaryPlayback() bool {

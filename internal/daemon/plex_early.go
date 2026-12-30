@@ -87,7 +87,13 @@ type earlyPlexStart struct {
 	latest, played time.Time
 	anonymous      time.Time // newest unidentified play or resume
 	viewers        viewerEvidence
+	first          map[uint64]earlyPlexProof // earliest live proof per retained player, including anonymous
 	done           chan struct{}
+}
+
+type earlyPlexProof struct {
+	received, played   time.Time
+	latest, latestPlay time.Time
 }
 
 func (p *earlyPlexStart) add(viewer uint64, at time.Time, play bool) {
@@ -104,6 +110,74 @@ func (p *earlyPlexStart) add(viewer uint64, at time.Time, play bool) {
 		p.anonymous = at
 	}
 	p.viewers.record(viewer, at, play)
+	if p.first == nil {
+		p.first = make(map[uint64]earlyPlexProof)
+	}
+	proof := p.first[viewer]
+	if proof.received.IsZero() || at.Before(proof.received) {
+		proof.received = at
+	}
+	if play && (proof.played.IsZero() || at.Before(proof.played)) {
+		proof.played = at
+	}
+	if at.After(proof.latest) {
+		proof.latest = at
+	}
+	if play && at.After(proof.latestPlay) {
+		proof.latestPlay = at
+	}
+	p.first[viewer] = proof
+	if len(p.viewers.receipts) == maxViewerEvidence {
+		// A full ticket can replace its oldest receipt or decline a late
+		// arrival. Keep no extra player fingerprints in either case.
+		for id := range p.first {
+			if id != 0 && !slices.ContainsFunc(p.viewers.receipts, func(r viewerReceipt) bool { return r.id == id }) {
+				delete(p.first, id)
+			}
+		}
+	}
+}
+
+// A later duplicate can advance the latest timestamp while the handle
+// is being published or rechecked. Only evidence predating this Open can
+// confirm it. A stopped player cannot contribute an earlier start.
+func (p *earlyPlexStart) forOpen(opened time.Time) *earlyPlexStart {
+	if !p.latest.After(opened) {
+		return p
+	}
+	q := &earlyPlexStart{target: p.target, received: p.received}
+	q.viewers.readersThrough = p.viewers.readersThrough
+	include := func(id uint64, latest time.Time) {
+		proof := p.first[id]
+		if latest.After(opened) {
+			latest = proof.received
+		}
+		if latest.IsZero() || latest.After(opened) {
+			return
+		}
+		q.add(id, latest, false)
+		played := proof.latestPlay
+		if played.After(opened) {
+			played = proof.played
+		}
+		if !played.IsZero() && !played.After(opened) {
+			q.add(id, played, true)
+		}
+	}
+	include(0, p.anonymous)
+	for _, r := range p.viewers.receipts {
+		if r.stopped {
+			q.viewers.merge(r)
+		} else {
+			include(r.id, r.at)
+		}
+	}
+	// A stopped ID alone can protect an ordinary owner during recheck.
+	// confirm rechecks the owner under its lock before merging the stop.
+	if !q.live() && (len(q.viewers.receipts) == 0 || !playbackConfirmed(p.target.path)) {
+		return nil
+	}
+	return q
 }
 
 func (p *earlyPlexStart) live() bool {
@@ -113,15 +187,37 @@ func (p *earlyPlexStart) live() bool {
 // Only the identical mapped link and stub can narrow a stop to one
 // fingerprint. Keep its tombstone across Open to reject duplicate stops.
 func (p *earlyPlexStart) survives(target earlyPlexTarget, viewer uint64, at time.Time) bool {
+	named := viewer != 0 && p.target.same(target) && len(p.viewers.receipts) != 0
+	for id, proof := range p.first {
+		if named && id != 0 && id != viewer || proof.received.After(at) {
+			continue
+		}
+		if !proof.latest.After(at) {
+			delete(p.first, id)
+			continue
+		}
+		// The stop invalidates the first proof. Retain the newer one
+		// before a further duplicate can move the latest past Open.
+		if !proof.played.After(at) {
+			proof.played = proof.latestPlay
+		}
+		if proof.played.After(at) {
+			proof.received = proof.played
+		} else {
+			proof.received = proof.latest
+			proof.played, proof.latestPlay = time.Time{}, time.Time{}
+		}
+		p.first[id] = proof
+	}
 	if !p.anonymous.After(at) {
 		p.anonymous = time.Time{}
 	}
 	if !p.viewers.anonymousPlay.After(at) {
 		p.viewers.anonymousPlay = time.Time{}
 	}
-	if viewer != 0 && p.target.same(target) && len(p.viewers.receipts) != 0 {
+	if named {
 		p.viewers.merge(viewerReceipt{id: viewer, at: at, stopped: true})
-		p.viewers.departed = true
+		p.viewers.markDeparture(at, time.Time{})
 		// A competing normal match can still need the stopped ID.
 		// Its tombstone can never start playback by itself.
 		return p.live() || playbackConfirmed(p.target.path)
@@ -254,15 +350,15 @@ func (e *earlyPlexStarts) stop(ctx context.Context, files []string, section stri
 			viewer = 0
 		}
 	}
-	latest := e.cancel(target, report, received, viewer)
-	if latest.IsZero() {
+	first := e.cancel(target, report, received, viewer)
+	if first.IsZero() {
 		return ""
 	}
 	// A normal confirmation can race Open and then stop before the
 	// recheck completes. Validate the surviving ticket against that
 	// live Open before the ordinary stop can tear down its owner.
 	if playbackConfirmed(target.path) {
-		e.consumePublished(ctx, target.path, latest)
+		e.consumePublished(ctx, target.path, first)
 	}
 	return target.path
 }
@@ -272,7 +368,7 @@ func (e *earlyPlexStarts) invalidate(path string, at time.Time) {
 }
 
 func (e *earlyPlexStarts) cancel(target earlyPlexTarget, report string, at time.Time, viewer uint64) time.Time {
-	var latest time.Time
+	var first time.Time
 	var wait []chan struct{}
 	e.mu.Lock()
 	if at.After(e.barrier) {
@@ -294,10 +390,11 @@ func (e *earlyPlexStarts) cancel(target earlyPlexTarget, report string, at time.
 				continue
 			}
 		}
-		// A stop parsed late must also leave a wholly newer ticket
-		// protected during the gap between publication and confirmation.
+		// The first receipt may belong to the player who just stopped.
+		// Its stop can still protect a different owner. forOpen checks
+		// each surviving start against the chosen handle separately.
 		if p.target.same(target) {
-			latest = p.latest
+			first = p.received
 		}
 	}
 	e.mu.Unlock()
@@ -306,13 +403,13 @@ func (e *earlyPlexStarts) cancel(target earlyPlexTarget, report string, at time.
 	for _, done := range wait {
 		<-done
 	}
-	return latest
+	return first
 }
 
 func (e *earlyPlexStarts) consume(ctx context.Context, h *MkvHandle) {
 	e.mu.Lock()
 	p := e.pending[h.path]
-	if p == nil || h.openedAt.Before(p.latest) {
+	if p == nil || h.openedAt.Before(p.received) {
 		e.mu.Unlock()
 		return
 	}
@@ -332,7 +429,12 @@ func (e *earlyPlexStarts) consume(ctx context.Context, h *MkvHandle) {
 		<-done
 		return
 	}
-	if e.pending[h.path] != p || h.openedAt.Before(p.latest) {
+	if e.pending[h.path] != p {
+		e.mu.Unlock()
+		return
+	}
+	eligible := p.forOpen(h.openedAt)
+	if eligible == nil {
 		e.mu.Unlock()
 		return
 	}
@@ -345,7 +447,7 @@ func (e *earlyPlexStarts) consume(ctx context.Context, h *MkvHandle) {
 	sameSession := s != nil && !s.closed.Load() && s.hash == t.file.hash && s.fileIndex == t.file.fileID && s.size == t.file.size
 	if !valid || !sameSession || !live || h.released.Load() || id != t.file || ps == nil || ps.Hash != t.file.hash ||
 		time.Since(p.received) >= earlyPlexLifetime || ctx.Err() != nil ||
-		!p.confirm(ps, h) {
+		!eligible.confirm(ps, h) {
 		delete(e.pending, h.path)
 		e.mu.Unlock()
 		return
@@ -404,7 +506,7 @@ func (p *earlyPlexStart) confirm(ps *PlaybackState, h *MkvHandle) bool {
 		ps.viewers.merge(r)
 	}
 	ps.viewers.record(0, p.viewers.anonymousPlay, true)
-	ps.viewers.departed = ps.viewers.departed || p.viewers.departed
+	ps.viewers.markDeparture(p.viewers.readersThrough, time.Time{})
 	if p.played.After(ps.SessionStart) {
 		ps.SessionStart = p.played
 	}

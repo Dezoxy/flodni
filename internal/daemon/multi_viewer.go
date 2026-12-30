@@ -78,9 +78,8 @@ type viewerEvidence struct {
 	receipts      []viewerReceipt
 	anonymousPlay time.Time   // SessionStart also includes named players who have left
 	unassigned    []time.Time // anonymous departures, oldest receipt first
-	// The same open handles can protect only the first departure in a
-	// healthy interval. Refreshes can prove owners, never fresh handles.
-	departed bool
+	// Reusing the same handles cannot protect another departure.
+	readersThrough time.Time
 }
 
 func (e *viewerEvidence) active(now time.Time) int {
@@ -175,7 +174,19 @@ func (e *viewerEvidence) merge(v viewerReceipt) {
 	}
 }
 
-func (e *viewerEvidence) preserve(id uint64, at time.Time, multipleReaders, newerAnonymousPlay bool) bool {
+func (e *viewerEvidence) markDeparture(at, newestReader time.Time) {
+	if at.After(e.readersThrough) {
+		e.readersThrough = at
+	}
+	// A delayed stop may already see a handle opened after its receipt.
+	if newestReader.After(e.readersThrough) {
+		e.readersThrough = newestReader
+	}
+}
+
+func (e *viewerEvidence) preserve(id uint64, at time.Time, multipleReaders bool, newestReader time.Time) bool {
+	newerAnonymousPlay := e.anonymousPlay.After(at)
+	freshReaders := multipleReaders && (e.readersThrough.IsZero() || newestReader.After(e.readersThrough))
 	newerPlay := newerAnonymousPlay
 	for i, r := range e.receipts {
 		// A resume also confirms a viewer without advancing SessionStart.
@@ -189,7 +200,7 @@ func (e *viewerEvidence) preserve(id uint64, at time.Time, multipleReaders, newe
 			return true
 		}
 		if r.stopped {
-			if e.departed || newerAnonymousPlay || e.active(at) > 0 {
+			if !e.readersThrough.IsZero() || newerAnonymousPlay || e.active(at) > 0 {
 				return true
 			}
 			// An earlier session's stop cannot veto the only anonymous
@@ -199,9 +210,13 @@ func (e *viewerEvidence) preserve(id uint64, at time.Time, multipleReaders, newe
 		// active accounts for newer named viewers, including those
 		// already covered by an anonymous departure.
 		e.receipts[i] = viewerReceipt{id: id, at: at, stopped: true}
-		keep := e.active(at) > 0 || newerAnonymousPlay || multipleReaders && !e.departed
-		e.departed = true
-		return keep
+		if e.active(at) > 0 || newerAnonymousPlay {
+			// This departure needs no proof from a later Open.
+			e.markDeparture(at, time.Time{})
+			return true
+		}
+		e.markDeparture(at, newestReader)
+		return freshReaders
 	}
 	// An anonymous single-player stop retains its original semantics.
 	// A later identified or independently observed player is protected.
@@ -213,12 +228,14 @@ func (e *viewerEvidence) preserve(id uint64, at time.Time, multipleReaders, newe
 		// Even a delayed stop can account for an earlier viewer while
 		// another viewer's newer play or resume keeps the file open.
 		e.anonymousStop(at)
+		e.markDeparture(at, time.Time{})
+		return true
 	} else if newerPlay && (id != 0 || before > 0 || multipleReaders) {
 		return true
-	} else if !multipleReaders || e.departed {
+	} else if !freshReaders {
 		return false
 	}
-	e.departed = true
+	e.markDeparture(at, newestReader)
 	return true
 }
 

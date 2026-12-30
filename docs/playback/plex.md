@@ -67,7 +67,10 @@ fails, the features are just inactive.
   Each path can track up to 16 player fingerprints. The first receipt
   sets a five-second deadline for all players on the same target.
   Later events and opens clear expired records. Duplicates cannot
-  extend the deadline. This needs one media version with one
+  extend the deadline. Only starts received by the time the file
+  opens can confirm that Open. A later receipt cannot cancel an
+  eligible start just because matching is still in progress.
+  This needs one media version with one
   part and an explicit `plex_path_map` to a library symlink. For example,
   `{"/series":"/library"}` lets a sender report `/series/episode.mkv` when
   `/library/episode.mkv` points into the shared mount. When the mount prefix
@@ -160,9 +163,11 @@ fails, the features are just inactive.
   from the first player cannot end the second play. Without usable
   identifiers, two distinct sustained reads can also keep playback
   alive through the first stop. A repeated play or resume cannot use
-  the same reads to override the final stop. Separate opens alone give
-  no such evidence. Two viewers behind one identifier or one merged read
-  can be indistinguishable from a single viewer.
+  the same reads to override the final stop. A newly opened handle can
+  protect a later departure once it establishes a distinct sustained
+  read. Separate opens alone give no such evidence. Two viewers behind
+  one identifier or one merged read can be indistinguishable from a
+  single viewer.
 - **Check it.** The startup line, `[Webhook]`, says when the last matched
   play webhook arrived (`never` if none), whether played-file protection has
   a recorded play (`active`) or not (`inactive`), whether the reader budget
