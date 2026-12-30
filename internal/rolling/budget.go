@@ -15,8 +15,10 @@ import (
 
 const (
 	budgetDir     = ".rolling-budget"
+	budgetNew     = ".rolling-new"
 	budgetWitness = ".rolling-initialized"
 	budgetName    = "writes"
+	budgetTmp     = budgetName + ".tmp"
 	DailyBytes    = 16 << 30
 	floorBytes    = 100 << 30
 )
@@ -81,8 +83,8 @@ func decodeBudget(data []byte, hour int64) (budget, bool) {
 }
 
 type disk struct {
-	dir, history *os.File
-	previous     []byte
+	dir, history, witness *os.File
+	previous              []byte
 }
 
 func openAt(parent int, name string, flags, mode int) (*os.File, error) {
@@ -117,13 +119,24 @@ func (d *disk) open(dir *os.File) (budget, error) {
 	}
 	d.history, err = openAt(fd, budgetDir, unix.O_DIRECTORY, 0)
 	fresh := errors.Is(err, unix.ENOENT)
+	if err != nil && !fresh {
+		return b, errUnsafe
+	}
+	marker := budgetWitness
+	if fresh {
+		marker = budgetNew
+	}
+	d.witness, err = openAt(fd, marker, unix.O_PATH, 0)
+	if err != nil || !d.validWitness() {
+		return b, errUnsafe
+	}
 	if fresh {
 		if !d.initialize() {
 			return b, errUnsafe
 		}
 		d.history, err = openAt(fd, budgetDir, unix.O_DIRECTORY, 0)
 	}
-	if err != nil || !private(d.history, unix.S_IFDIR|0700) || !d.initialized() {
+	if err != nil || !d.attached() {
 		return b, errUnsafe
 	}
 	if fresh {
@@ -142,28 +155,17 @@ func (d *disk) open(dir *os.File) (budget, error) {
 	return b, nil
 }
 
-// Both the ledger directory and the independent witness must be absent
-// on first use. Make the witness durable first. An interrupted setup or
-// missing history must never silently grant another daily allowance.
+// A missing history alone never authorizes a fresh allowance. Consume the
+// operator's single-use marker durably before creating any accounting state.
 func (d *disk) initialize() bool {
 	fd := int(d.dir.Fd())
-	f, err := openAt(fd, budgetWitness, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)
-	if err != nil {
-		return false
-	}
-	err = f.Sync()
-	return f.Close() == nil && err == nil && d.dir.Sync() == nil &&
-		unix.Mkdirat(fd, budgetDir, 0700) == nil && d.dir.Sync() == nil
+	return unix.Renameat2(fd, budgetNew, fd, budgetWitness, unix.RENAME_NOREPLACE) == nil &&
+		d.dir.Sync() == nil && unix.Mkdirat(fd, budgetDir, 0700) == nil && d.dir.Sync() == nil
 }
 
-func (d *disk) initialized() bool {
-	f, err := openAt(int(d.dir.Fd()), budgetWitness, unix.O_RDONLY|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = f.Close() }()
-	st, err := f.Stat()
-	return err == nil && st.Size() == 0 && private(f, unix.S_IFREG|0600)
+func (d *disk) validWitness() bool {
+	st, err := d.witness.Stat()
+	return err == nil && st.Size() == 0 && private(d.witness, unix.S_IFREG|0600)
 }
 
 func (d *disk) anonymous() (*os.File, error) {
@@ -182,23 +184,33 @@ func (d *disk) read() ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, 1024))
 }
 
-// Do not keep charging a detached history directory. A replacement could
-// otherwise present stale accounting at restart.
-func (d *disk) attached() bool {
-	if !private(d.dir, unix.S_IFDIR|0700) || !private(d.history, unix.S_IFDIR|0700) || !d.initialized() {
-		return false
-	}
-	current, err := openAt(int(d.dir.Fd()), budgetDir, unix.O_DIRECTORY, 0)
+// Only ENOENT proves absence. A dangling symlink is still an entry.
+func absent(fd int, name string) bool {
+	var st unix.Stat_t
+	return unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW) == unix.ENOENT
+}
+
+func sameChild(fd int, name string, pinned *os.File) bool {
+	current, err := openAt(fd, name, unix.O_PATH, 0)
 	if err != nil {
 		return false
 	}
 	defer func() { _ = current.Close() }()
-	before, err := d.history.Stat()
+	before, err := pinned.Stat()
 	if err != nil {
 		return false
 	}
 	now, err := current.Stat()
 	return err == nil && os.SameFile(before, now)
+}
+
+// Check the same invariants on open and across each reservation. A detached
+// directory could otherwise present stale accounting at restart.
+func (d *disk) attached() bool {
+	fd := int(d.dir.Fd())
+	return private(d.dir, unix.S_IFDIR|0700) && private(d.history, unix.S_IFDIR|0700) &&
+		d.validWitness() && sameChild(fd, budgetWitness, d.witness) && sameChild(fd, budgetDir, d.history) &&
+		absent(fd, budgetNew) && absent(int(d.history.Fd()), budgetTmp)
 }
 
 // Persist the reservation before spending it. Ambiguous writes, e.g. a
@@ -208,14 +220,15 @@ func (d *disk) persist(b budget) error {
 		return errUnsafe
 	}
 	fd := int(d.history.Fd())
+	flags := uint(unix.RENAME_NOREPLACE)
 	if d.previous != nil {
+		flags = 0
 		raw, err := d.read()
 		if err != nil || !bytes.Equal(raw, d.previous) {
 			return errUnsafe
 		}
 	}
-	const tmp = budgetName + ".tmp"
-	f, err := openAt(fd, tmp, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY, 0600)
+	f, err := openAt(fd, budgetTmp, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY, 0600)
 	if err != nil {
 		return errUnsafe
 	}
@@ -224,7 +237,8 @@ func (d *disk) persist(b budget) error {
 	if err == nil {
 		err = f.Sync()
 	}
-	if f.Close() != nil || err != nil || unix.Renameat(fd, tmp, fd, budgetName) != nil || d.history.Sync() != nil || !d.attached() {
+	if f.Close() != nil || err != nil || unix.Renameat2(fd, budgetTmp, fd, budgetName, flags) != nil ||
+		d.history.Sync() != nil || !d.attached() {
 		return errUnsafe
 	}
 	d.previous = data
@@ -235,6 +249,9 @@ func (d *disk) close() error {
 	var err error
 	if d.history != nil {
 		err = d.history.Close()
+	}
+	if d.witness != nil {
+		err = errors.Join(err, d.witness.Close())
 	}
 	if d.dir != nil {
 		err = errors.Join(err, d.dir.Close())

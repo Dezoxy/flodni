@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,11 +19,20 @@ func verified(_ Key, off int64, dst []byte) bool {
 	return true
 }
 
-func testStore(t *testing.T, dir string, verify func(Key, int64, []byte) bool) *Store {
+func newStoreDir(t *testing.T) string {
 	t.Helper()
+	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, ".rolling-new"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func testStore(t *testing.T, dir string, verify func(Key, int64, []byte) bool) *Store {
+	t.Helper()
 	s, err := openTestDir(dir, verify)
 	if err != nil {
 		t.Fatal(err)
@@ -52,7 +62,7 @@ func drain(t *testing.T, s *Store) Stats {
 }
 
 func TestCoverageAndIntegrity(t *testing.T) {
-	dir := t.TempDir()
+	dir := newStoreDir(t)
 	s := testStore(t, dir, verified)
 	k := testKey
 	const start = 17
@@ -113,7 +123,7 @@ func TestForgetAndTrimCancelPending(t *testing.T) {
 	for _, forget := range []bool{false, true} {
 		started, release := make(chan struct{}), make(chan struct{})
 		var once sync.Once
-		s := testStore(t, t.TempDir(), func(k Key, off int64, dst []byte) bool {
+		s := testStore(t, newStoreDir(t), func(k Key, off int64, dst []byte) bool {
 			once.Do(func() { close(started); <-release })
 			return verified(k, off, dst)
 		})
@@ -147,7 +157,7 @@ func TestForgetAndTrimCancelPending(t *testing.T) {
 
 func TestLimitsAndUnverified(t *testing.T) {
 	k := testKey
-	s := testStore(t, t.TempDir(), func(k Key, off int64, dst []byte) bool { return false })
+	s := testStore(t, newStoreDir(t), func(k Key, off int64, dst []byte) bool { return false })
 	s.Offer(k, 0, 16)
 	if st := drain(t, s); st.SkippedBytes != 16 || st.WrittenBytes24h != 0 || st.UsedBytes != 0 {
 		t.Fatal(st)
@@ -156,7 +166,7 @@ func TestLimitsAndUnverified(t *testing.T) {
 		t.Fatal("quota boundary")
 	}
 	for _, free := range []int64{-1, floorBytes + 4095, floorBytes + 4096} {
-		s := testStore(t, t.TempDir(), verified)
+		s := testStore(t, newStoreDir(t), verified)
 		s.free = func(int) int64 { return free }
 		s.Offer(k, 0, 4096)
 		st := drain(t, s)
@@ -167,7 +177,7 @@ func TestLimitsAndUnverified(t *testing.T) {
 }
 
 func TestLedgerRestartAndPrivacy(t *testing.T) {
-	dir := t.TempDir()
+	dir := newStoreDir(t)
 	s := testStore(t, dir, verified)
 	k := testKey
 	s.Offer(k, 0, 1234)
@@ -215,7 +225,7 @@ func TestBudgetWindow(t *testing.T) {
 }
 
 func TestUnsafeDirectory(t *testing.T) {
-	dir := t.TempDir()
+	dir := newStoreDir(t)
 	if err := os.Chmod(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +245,7 @@ func openTestDir(path string, verify func(Key, int64, []byte) bool) (*Store, err
 
 func TestQueueDoesNotWaitOrRetainPayload(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
-	s := testStore(t, t.TempDir(), func(Key, int64, []byte) bool {
+	s := testStore(t, newStoreDir(t), func(Key, int64, []byte) bool {
 		close(started)
 		<-release
 		return false
@@ -260,7 +270,7 @@ func TestQueueDoesNotWaitOrRetainPayload(t *testing.T) {
 }
 
 func TestCrashReservationSurvivesRestart(t *testing.T) {
-	dir := t.TempDir()
+	dir := newStoreDir(t)
 	s := testStore(t, dir, verified)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -293,23 +303,34 @@ func TestCrashReservationSurvivesRestart(t *testing.T) {
 }
 
 func TestChangedHistoryStopsWrites(t *testing.T) {
-	for _, replace := range []bool{false, true} {
-		dir := t.TempDir()
+	for _, change := range []string{"ledger", "directory", "witness"} {
+		dir := newStoreDir(t)
 		s := testStore(t, dir, verified)
 		s.Offer(testKey, 10, 13)
 		if st := drain(t, s); st.UsedBytes != 3 || st.WritesBlocked {
 			t.Fatal(st)
 		}
 		hist := filepath.Join(dir, budgetDir)
-		if replace {
+		switch change {
+		case "witness":
+			path := filepath.Join(dir, budgetWitness)
+			if err := os.Rename(path, path+".old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		case "directory":
 			if err := os.Rename(hist, hist+".old"); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Mkdir(hist, 0700); err != nil {
 				t.Fatal(err)
 			}
-		} else if err := os.WriteFile(filepath.Join(hist, budgetName), nil, 0600); err != nil {
-			t.Fatal(err)
+		case "ledger":
+			if err := os.WriteFile(filepath.Join(hist, budgetName), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
 		}
 		s.Offer(testKey, 0, 7)
 		if st := drain(t, s); st.Errors != 1 || st.WrittenBytes24h != 3 || st.UsedBytes != 3 || !st.WritesBlocked {
@@ -327,7 +348,7 @@ func TestChangedHistoryStopsWrites(t *testing.T) {
 }
 
 func TestConcurrentReadAndRetire(t *testing.T) {
-	dir := t.TempDir()
+	dir := newStoreDir(t)
 	s := testStore(t, dir, verified)
 	k := testKey
 	const n = blockBytes * 3
@@ -413,9 +434,9 @@ func TestAliasQuotaIncludesPendingPublishedAndRetiring(t *testing.T) {
 }
 
 func TestLostWriteHistoryCannotReinitialize(t *testing.T) {
-	for _, name := range []string{budgetDir, ".rolling-initialized"} {
-		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
+	for _, names := range [][]string{{budgetDir}, {budgetWitness}, {budgetDir, budgetWitness}} {
+		t.Run(strings.Join(names, "+"), func(t *testing.T) {
+			dir := newStoreDir(t)
 			s := testStore(t, dir, verified)
 			s.Offer(testKey, 0, 9)
 			if st := drain(t, s); st.WrittenBytes24h != 9 {
@@ -424,23 +445,176 @@ func TestLostWriteHistoryCannotReinitialize(t *testing.T) {
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
 			}
-			path := filepath.Join(dir, name)
-			if err := os.Rename(path, path+".old"); err != nil {
-				t.Fatal(err)
+			for _, name := range names {
+				path := filepath.Join(dir, name)
+				if err := os.Rename(path, path+".old"); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if reopened, err := openTestDir(dir, verified); err == nil {
-				_ = reopened.Close()
-				t.Fatal("lost budget state was reinitialized")
-			}
-			if _, err := os.Lstat(path); !os.IsNotExist(err) {
-				t.Fatal("missing history silently recreated", err)
-			}
-			if err := os.Rename(path+".old", path); err != nil {
-				t.Fatal(err)
+			expectOpenFailure(t, dir)
+			for _, name := range names {
+				path := filepath.Join(dir, name)
+				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+					t.Fatal("missing history silently recreated", err)
+				}
+				if err := os.Rename(path+".old", path); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if st := testStore(t, dir, verified).Stats(); st.WrittenBytes24h != 9 {
 				t.Fatal(st)
 			}
 		})
 	}
+}
+
+func expectOpenFailure(t *testing.T, dir string) {
+	t.Helper()
+	if s, err := openTestDir(dir, verified); err == nil {
+		st := s.Stats()
+		_ = s.Close()
+		t.Fatalf("opened uncertain store, charged %d bytes", st.WrittenBytes24h)
+	}
+}
+
+func TestBudgetOpenRejectsUncertainState(t *testing.T) {
+	empty := func(path string) error { return os.WriteFile(path, nil, 0600) }
+	dangling := func(path string) error { return os.Symlink("missing", path) }
+	for _, tc := range []struct {
+		name, path string
+		change     func(string) error
+	}{
+		{"stale reservation", ".rolling-budget/writes.tmp", empty},
+		{"dangling reservation", ".rolling-budget/writes.tmp", dangling},
+		{"directory reservation", ".rolling-budget/writes.tmp", func(path string) error { return os.Mkdir(path, 0700) }},
+		{"duplicate provisioning", ".rolling-new", empty},
+		{"dangling fresh token", ".rolling-new", dangling},
+		{"readable directory", budgetDir, func(path string) error { return os.Chmod(path, 0755) }},
+		{"readable ledger", ".rolling-budget/writes", func(path string) error { return os.Chmod(path, 0644) }},
+		{"readable witness", budgetWitness, func(path string) error { return os.Chmod(path, 0644) }},
+		{"linked witness", budgetWitness, func(path string) error { return os.Link(path, path+".link") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := newStoreDir(t)
+			s := testStore(t, dir, verified)
+			if err := tc.change(filepath.Join(dir, tc.path)); err != nil {
+				t.Fatal(err)
+			}
+			s.Offer(testKey, 0, 7)
+			if st := drain(t, s); !st.WritesBlocked || st.UsedBytes != 0 || st.WrittenBytes24h != 0 {
+				t.Error(st)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			expectOpenFailure(t, dir)
+		})
+	}
+}
+
+func TestInvalidFreshMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*testing.T, string) error
+	}{
+		{"missing", func(_ *testing.T, path string) error { return os.Remove(path) }},
+		{"nonempty", func(_ *testing.T, path string) error { return os.WriteFile(path, []byte("x"), 0600) }},
+		{"readable", func(_ *testing.T, path string) error { return os.Chmod(path, 0644) }},
+		{"hard link", func(_ *testing.T, path string) error { return os.Link(path, path+".link") }},
+		{"symlink", func(_ *testing.T, path string) error {
+			if err := os.Rename(path, path+".target"); err != nil {
+				return err
+			}
+			return os.Symlink(path+".target", path)
+		}},
+		{"wrong owner", func(t *testing.T, path string) error {
+			if os.Geteuid() != 0 {
+				t.Skip("chown requires root")
+			}
+			return os.Chown(path, 1, -1)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := newStoreDir(t)
+			if err := tc.change(t, filepath.Join(dir, ".rolling-new")); err != nil {
+				t.Fatal(err)
+			}
+			expectOpenFailure(t, dir)
+			for _, name := range []string{budgetDir, budgetWitness} {
+				if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+					t.Fatal("unexpected initialization", name, err)
+				}
+			}
+		})
+	}
+}
+
+func TestConcurrentFirstOpenConsumesMarkerOnce(t *testing.T) {
+	dir := newStoreDir(t)
+	path := filepath.Join(dir, ".rolling-new")
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	var stores [8]*Store
+	start := make(chan struct{})
+	for i := range stores {
+		wg.Go(func() {
+			<-start
+			stores[i], _ = openTestDir(dir, verified)
+		})
+	}
+	close(start)
+	wg.Wait()
+	opened := 0
+	for _, s := range stores {
+		if s != nil {
+			opened++
+			if err := s.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if opened != 1 {
+		t.Fatalf("opened %d stores", opened)
+	}
+	witness, err := os.Stat(filepath.Join(dir, budgetWitness))
+	if err != nil || !os.SameFile(before, witness) {
+		t.Fatal("fresh token was not renamed", err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatal("fresh token remained", err)
+	}
+}
+
+func TestInterruptedInitializationPreservesWitness(t *testing.T) {
+	dir := newStoreDir(t)
+	fresh := filepath.Join(dir, ".rolling-new")
+	witness := filepath.Join(dir, budgetWitness)
+	if err := os.Rename(fresh, witness); err != nil {
+		t.Fatal(err)
+	}
+	expectOpenFailure(t, dir)
+	before, err := os.Stat(witness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fresh, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	expectOpenFailure(t, dir)
+	if after, err := os.Stat(witness); err != nil || !os.SameFile(before, after) {
+		t.Fatal("overwrote witness", err)
+	}
+	if _, err := os.Lstat(fresh); err != nil {
+		t.Fatal("removed fresh marker", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, budgetDir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(fresh, fresh+".old"); err != nil {
+		t.Fatal(err)
+	}
+	expectOpenFailure(t, dir)
 }
