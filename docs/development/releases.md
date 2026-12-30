@@ -32,12 +32,51 @@ the feature off by default. Review the
 and [rollout steps](../bridge/readiness.md#enabling-torrent-readiness) before
 enabling it.
 
+## Shared playback buffers
+
+This source pairs `core-v2026.12.40` with
+[`dashboard-v2026.12.12`](../../dashboard/VERSION).
+Keep [`bridge-v2026.12.8`](../../bridge/VERSION) unchanged.
+Verify both new releases and their image digests before deployment.
+
+Core prefers to keep up to 128 MiB of
+[continuous RAM data](../playback/read-ahead.md#read-ahead-cache) at
+each active playback position, capped by its share of the RAM budget.
+Overlapping ranges count once. For a 3 GiB shared read-ahead budget,
+set `read_ahead_budget_mb` to `3072`. Dashboard shows protected bytes and
+rolling SSD activity in [Cache](../dashboard/cache.md#reading-the-bars).
+
+Core uses [webhook receipt times](../playback/plex.md#play-webhook) to
+distinguish a delayed play from a replay. One identified viewer can stop
+while another keeps the shared pump. Simulated tests cover duplicate
+stops, delayed confirmations and starts received before a file opens.
+Viewers sharing an identifier or a single read can remain indistinguishable.
+
+The [rolling cache](../playback/read-ahead.md#rolling-cache) is off by
+default. It saves only verified unread torrent data evicted from RAM.
+Payload limits are 4 GiB total, 1 GiB per file and 16 GiB of writes per
+rolling 24 hours. Schedule Core restarts outside playback.
+
+- **First use.** With Core stopped, bind a new private directory on
+  persistent ext4 storage on a separate device from `warmup_dir`. Create
+  the permanent `.flodni-rolling` marker and single-use `.rolling-new`
+  marker. Set `rolling_cache_dir` in `config.json`. On first use Core
+  renames `.rolling-new` to `.rolling-initialized` before creating the
+  write ledger at `.rolling-budget/writes`.
+- **Restart, upgrade or rollback.** Keep both `.flodni-rolling` and
+  `.rolling-initialized` with the complete `.rolling-budget` directory
+  on the same mount. Never recreate `.rolling-new` on an existing store
+  or restore an older write allowance. To disable the cache or roll
+  back to a build without it, clear `rolling_cache_dir` and restart Core.
+- **Migration.** Core leaves rolling storage unavailable if an older
+  store lacks its initialized marker or valid ledger. If the current
+  records cannot be recovered, leave the cache disabled for at least
+  24 hours after all writers stop before provisioning a new directory.
+
 ## Usenet catalog upgrade
 
-This source targets `core-v2026.12.39`,
-[`bridge-v2026.12.8`](../../bridge/VERSION) and
-[`dashboard-v2026.12.11`](../../dashboard/VERSION). Verify each release
-and image digest before deployment.
+The pairing for this upgrade was `core-v2026.12.39`,
+`bridge-v2026.12.8` and `dashboard-v2026.12.11`.
 
 - **Breaking change for enabled Usenet.** Core requires Linux `openat2`
   and a shared `flock` on the catalog directory. The path must contain
