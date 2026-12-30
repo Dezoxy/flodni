@@ -13,13 +13,15 @@ Dashboard needs no media, state directory, Docker socket or FUSE device.
 
 ## Release pairing
 
-[Dashboard source 2026.12.10](../../dashboard/VERSION) targets Core
-`2026.12.37` and [Bridge `2026.12.7`](../bridge/compatibility.md).
+[Dashboard source 2026.12.11](../../dashboard/VERSION) targets Core
+`2026.12.39` and [Bridge `2026.12.8`](../bridge/compatibility.md).
 Before updating Core or Bridge, check the
 [backup and rollback requirements](../development/releases.md).
-Older summaries still work. Showing
+The optional read-only [catalog maintenance](usenet.md#catalog-maintenance)
+report uses the existing Core summary. Older summaries still work.
+
 [Plex details for multiple opens](playback-api.md#optional-plex-sessions)
-needs both new Core and Dashboard builds. Existing fields support the
+require support in both Core and Dashboard. Existing fields support the
 [session timeline](playback.md#session-timeline),
 [import comparisons](imports.md#keep-your-place) and
 [submission dates](trends.md).

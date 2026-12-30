@@ -6,15 +6,21 @@ The bridge reports its own [build version](../../bridge/VERSION) with
 `--version`. The versions advertised by its qBittorrent and SABnzbd endpoints
 describe protocol compatibility and stay independent of that build.
 
-[Bridge source 2026.12.7](../../bridge/VERSION) targets Core `2026.12.37`
-and optional [Dashboard `2026.12.10`](../dashboard/install.md#release-pairing).
+[Bridge source 2026.12.8](../../bridge/VERSION) targets Core `2026.12.39`
+and optional [Dashboard `2026.12.11`](../dashboard/install.md#release-pairing).
 Verify each release and image digest before deployment. Older viewers
 can still use the existing summary.
 [Full import pages](dashboard.md#full-import-pages) need support in both
 Bridge and Dashboard.
 
-**Breaking change for Usenet.** Enabled SAB requests return HTTP 503 if
-`usenet.json` fails
+For a [catalog quota](../deploy/usenet.md#state-checks-and-rollback) up to
+2 GiB, upgrade Core and Bridge and match `FLODNI_USENET_CATALOG_QUOTA_BYTES`
+to Core's `catalog_quota_bytes`. Core defaults to 128 MiB. Check the
+[rollback limits](../development/releases.md#usenet-catalog-upgrade)
+before increasing the quota.
+
+**Usenet breaking change in Bridge 2026.12.7.** Enabled SAB requests
+return HTTP 503 if `usenet.json` fails
 [validation or recovery](operations.md#usenet-journal-recovery).
 The file must fit within 16 MiB. Duplicate IDs, repeated fields and
 colliding staging folders fail validation. Torrent service can continue.

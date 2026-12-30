@@ -32,12 +32,38 @@ the feature off by default. Review the
 and [rollout steps](../bridge/readiness.md#enabling-torrent-readiness) before
 enabling it.
 
+## Usenet catalog upgrade
+
+This source targets `core-v2026.12.39`,
+[`bridge-v2026.12.8`](../../bridge/VERSION) and
+[`dashboard-v2026.12.11`](../../dashboard/VERSION). Verify each release
+and image digest before deployment.
+
+- **Breaking change for enabled Usenet.** Core requires Linux `openat2`
+  and a shared `flock` on the catalog directory. The path must contain
+  no symlinks. If Core cannot lock the directory, Usenet stays unavailable.
+- Upgrade Core and Bridge before raising the
+  [matching quotas](../deploy/usenet.md#state-checks-and-rollback) to
+  at most 2 GiB. Core defaults to 128 MiB. It validates manifests at
+  startup, then rereads and verifies the manifest on each new file open.
+  Core decodes article lists on demand. Allow memory for open files beyond
+  the shared cache.
+- [Offline maintenance](../deploy/usenet.md#offline-catalog-maintenance)
+  is opt-in. Stop all writers and verify a cold backup before applying
+  changes. After at least 14 days of observed absence, eligible manifests
+  can move to quarantine. There is no purge. Dashboard can show the
+  optional [read-only report](../dashboard/usenet.md#catalog-maintenance).
+
+Before rolling back to a 512 MiB build, stop admissions and disable
+maintenance automation. Verify the entire active catalog fits within
+512 MiB and reduce both quota settings to the same supported value.
+Lowering the quota alone cannot shrink the catalog.
+
 ## Plex details for multiple opens
 
-This source targets `core-v2026.12.37` and
-[`dashboard-v2026.12.10`](../../dashboard/VERSION).
-[`bridge-v2026.12.7`](../../bridge/VERSION) stays unchanged.
-Both new builds are needed to show one
+The pairing for this feature was `core-v2026.12.37` and
+`dashboard-v2026.12.10`, with Bridge unchanged at `bridge-v2026.12.7`.
+Both Core and Dashboard need support to show one
 [Plex session](../dashboard/playback-api.md#optional-plex-sessions)
 across several stable opens of the same torrent file. Reads are combined.
 Review who can see viewer and player names under the existing opt-ins.

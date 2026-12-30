@@ -83,11 +83,14 @@ application imports, mounted reads and recovery checks.
 
 ## Releases and licence
 
-[Bridge source 2026.12.7](VERSION) targets Core `2026.12.36` and optional
-Dashboard `2026.12.9`. Check [compatibility](../docs/bridge/compatibility.md)
-and verify each release and image digest before deployment.
+[Bridge source 2026.12.8](VERSION) targets Core `2026.12.39` and optional
+Dashboard `2026.12.11`. Check [compatibility](../docs/bridge/compatibility.md)
+and verify each release and image digest before deployment. Upgrade Core
+and Bridge together before raising their matching
+[Usenet catalog quota](../docs/deploy/usenet.md#state-checks-and-rollback)
+above 512 MiB, up to 2 GiB.
 
-**Breaking change.** An invalid or oversized
+**Breaking change in Bridge 2026.12.7.** An invalid or oversized
 [Usenet journal](../docs/bridge/operations.md#usenet-journal-recovery)
 can leave SAB requests returning HTTP 503. Back up state and staging
 together. Review [interrupted jobs](../docs/bridge/operations.md#interrupted-submissions)
