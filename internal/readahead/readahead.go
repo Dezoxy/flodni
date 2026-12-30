@@ -26,7 +26,7 @@ const nearLogEvery = 30 * time.Second
 const (
 	ReasonIdle   = 0 // its path had no access within staleWindow
 	ReasonBehind = 1 // entirely behind its stream's player (already consumed)
-	ReasonAhead  = 2 // farthest ahead of the player, on the path holding the most bytes
+	ReasonAhead  = 2 // scans, then player chunks outside the fair share, then the rest
 	numReasons   = 3
 )
 
@@ -769,7 +769,7 @@ type victim struct {
 
 // better reports whether a should be evicted before b (same-reason candidates compare by the
 // reason's own rule).
-func better(a, b victim) bool {
+func better(a, b victim, share int64) bool {
 	if a.reason != b.reason {
 		return a.reason < b.reason
 	}
@@ -778,16 +778,23 @@ func better(a, b victim) bool {
 		// Least recently touched first.
 		return atomic.LoadInt64(&a.buf.lastAccess) < atomic.LoadInt64(&b.buf.lastAccess)
 	}
-	// Ahead: a path with no player (a scan) before a viewer, then the path holding the most
-	// bytes gives one up first.
+	// Ahead: a path with no player (a scan) before a viewer.
 	if a.st.hasPlayer != b.st.hasPlayer {
 		return !a.st.hasPlayer
+	}
+	// Prefer a start at or beyond the sampled fair share before comparing
+	// holdings. Subtract nonnegative file offsets so player+share cannot
+	// overflow. A partly consumed chunk has a negative distance and stays
+	// with the closer candidates.
+	da, db := a.buf.start-a.st.player, b.buf.start-b.st.player
+	if a.st.hasPlayer && (da >= share) != (db >= share) {
+		return da >= share
 	}
 	if a.st.bytes != b.st.bytes {
 		return a.st.bytes > b.st.bytes
 	}
-	if a.st.hasPlayer && b.st.hasPlayer {
-		return a.buf.start > b.buf.start // farthest ahead of its player
+	if a.st.hasPlayer {
+		return da > db // farthest ahead of its own player
 	}
 	return a.buf.seq < b.buf.seq // player unknown: oldest written, as for a lone stream
 }
@@ -889,10 +896,8 @@ func (c *Cache) dropLocked(s *raShard, path string, off, end int64) (chunks int,
 }
 
 // evictOverBudget drops chunks until the cache fits its budget, never fresh (the chunk just
-// written). Order: chunks of idle paths; chunks entirely behind their player; then the chunk
-// farthest ahead of its player on the path holding the most bytes (a path whose player is
-// unknown gives up its oldest-written chunk instead). It scans every chunk once per eviction,
-// which is cheap beside the multi-MiB Put that triggers it. It holds no two locks at once.
+// written). Order: idle paths, consumed chunks, then ahead candidates ranked by better.
+// The fair share is a preference, so the cache can still make room when all chunks are near.
 func (c *Cache) evictOverBudget(fresh *raBuffer, limit int64) {
 	c.muEvict.Lock()
 	defer c.muEvict.Unlock()
@@ -916,7 +921,7 @@ func (c *Cache) evictOverBudget(fresh *raBuffer, limit int64) {
 				} else if st.hasPlayer && b.end < st.player {
 					cand.reason = ReasonBehind
 				}
-				if !found || better(cand, best) {
+				if !found || better(cand, best, share) {
 					best, found = cand, true
 				}
 			}
@@ -940,7 +945,7 @@ func (c *Cache) evictOverBudget(fresh *raBuffer, limit int64) {
 		c.evictions[best.reason].Add(1)
 
 		st := best.st
-		if st.hasPlayer && best.buf.start >= st.player && best.buf.start < st.player+share {
+		if st.hasPlayer && best.buf.start >= st.player && best.buf.start-st.player < share {
 			c.nearPlayer.Add(1)
 			last, seen := c.lastNear[best.buf.path]
 			if !seen || time.Since(last) >= nearLogEvery {

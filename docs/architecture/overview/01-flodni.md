@@ -66,6 +66,14 @@ play. [Cold releases](../decisions/0009-cold-releases.md) skip automatic
 fills. They can still cache data during playback. A scan can read existing
 windows and request missing ranges from the engine.
 
+Torrent pumps share a bounded [read-ahead cache](../../playback/read-ahead.md)
+in RAM. Eviction prefers distant chunks over those close to a player.
+A pump can repair a gap behind its cursor one chunk at a time when both
+RAM and verified engine pieces lack data. It checks a bounded window
+before extending its lead. Distant repairs yield to demand and piece
+pressure. Core measures whether contiguous coverage grew after publication
+because a cached chunk can still be separated from the reader by a gap.
+
 With embedded subtitle hiding enabled, the virtual filesystem builds a
 length-preserving overlay for Matroska and supported MOV_TEXT in
 conventional self-contained, nonfragmented MP4. MP4 changes only the

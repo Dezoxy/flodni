@@ -981,9 +981,9 @@ func (b pumpBudget) leadLimit(budget, chunkSize int64) int64 {
 	return streamLeadLimit(b.available(budget, chunkSize), b.streams, chunkSize)
 }
 
-// leadBudget is one stream's share of the global read-ahead budget. The cache evicts the
-// chunk farthest ahead of the path holding the most bytes, so streams that each lead by the
-// whole budget still evict each other's far chunks. One stream keeps the remaining budget.
+// leadBudget is one stream's share of the remaining read-ahead budget.
+// Eviction uses a separate share across paths with a player, preferring
+// chunks at or beyond that distance before comparing each path's holdings.
 func leadBudget(budget, streams int64) int64 {
 	if streams <= 1 || budget <= 0 {
 		return budget

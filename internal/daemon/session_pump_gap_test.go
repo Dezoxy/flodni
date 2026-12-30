@@ -21,6 +21,39 @@ func checkPumpGapGauge(t *testing.T, want int) {
 	}
 }
 
+func TestSessionPumpGapDistance(t *testing.T) {
+	newTestApp(t)
+	resetSessionState(t)
+	withAheadSources(t, aheadPieces(true, false), func(string, int64, int64) int64 { return 0 })
+	check := func(want string) {
+		t.Helper()
+		const name = "flodni_sessions_min_pump_gap_distance_bytes"
+		body := scrape(t).Body.String()
+		if !strings.Contains(body, "# TYPE "+name+" gauge\n") || strings.Count(body, "\n"+name) != boolToInt(want != "") ||
+			want != "" && !strings.Contains(body, "\n"+name+" "+want+"\n") {
+			t.Fatalf("want gap distance %q", want)
+		}
+	}
+	open := func(path string, end int64) *TTFFSession {
+		s := openAheadSession(path, 500, 1, end, time.Second)
+		liveAheadReader(t, s, nil)
+		registerPump(t, path, false)
+		pumpStateFor(path).pumpOff.Store(100)
+		return s
+	}
+	check("")
+	open("/test/first.mkv", 25)
+	check("25") // the verified piece ends at file offset 50
+	b := open("/test/second.mkv", 40)
+	check("10")
+	pumpStateFor(b.path).pumpOff.Store(50)
+	check("25") // shorter prefix belongs to a reader without a pump gap
+	c := open("/test/third.mkv", 50)
+	check("0")
+	c.confirmed.Store(false)
+	check("25")
+}
+
 func TestSessionPumpGapGauge(t *testing.T) {
 	newTestApp(t)
 	resetSessionState(t)

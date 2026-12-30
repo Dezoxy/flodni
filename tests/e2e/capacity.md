@@ -438,6 +438,54 @@ other memory outside Go. The [memory metrics](../../docs/operations/metrics.md)
 overlap. Compare them separately. These short tests change no defaults
 and cannot establish a safe target for sustained playback.
 
+## Read-ahead RAM replay
+
+[SIMULATED] Run the
+[opt-in replay](../../internal/daemon/pump_gap_replay_test.go) from the
+repository root on Linux with the Go build dependencies. Allow
+space for up to 2 GiB of cached payload plus buffers and Go overhead.
+
+```bash
+GOMEMLIMIT=2500MiB FLODNI_GAP_REPLAY=1 \
+  go test -count=2 -v -run '^TestPumpGapReplay$' ./internal/daemon
+```
+
+Each repeat runs 300 virtual seconds per case with 16 MiB chunks and
+256, 512, 1024 and 2048 MiB budgets. The solo control reads at 10 Mbps.
+The other cases start 7, 20, 10 and 49 Mbps readers on separate files at
+0, 10, 80 and 90 seconds. Compare steady joins with four-second bursts
+and with holes injected on the 10 and 49 Mbps paths at 162 seconds.
+The replay checks every delivered byte, scheduled progress and the payload
+budget. Each pump gets one serial visit every 500 ms.
+
+Compare `READER` minimum and p10 contiguous bytes and time below 15, 30
+and 60 estimated seconds after each reader's first minute. Unknown Core
+estimates are counted separately. Follow `TRACE` for the first missing
+byte relative to the read end and cursor. A zero missing offset ends a
+gap episode. After a `DROP`, `restore` measures until the read end plus
+contiguous bytes reaches the original hole's end. Demand can contribute.
+Compare attempts, publications and immediate gains alongside `CACHE`
+evictions. The replay measures gains up to the 1 GiB session scan cap.
+Core's [repair counters](../../docs/operations/metrics.md#pump-gap-repairs)
+measure only the shorter repair window in these cases. The simulated
+source responds immediately and the engine holds no verified pieces.
+Repeated source bytes count duplicate chunk requests. This replay cannot
+measure peer traffic, FUSE latency or player buffering.
+
+For comparison with `core-v2026.12.37`, copy only the replay test into a
+scratch checkout of that tag. Add the following declaration in
+`internal/daemon/pump_gap_replay_stub_test.go` there and repeat the same
+command. The older pump uses only `sessionFilePieces`. This extra variable
+lets the same test compile without changing the older pump.
+
+```go
+package daemon
+
+import "flodni/internal/gostorm/native"
+
+var pumpGapFilePieces func(string, int, int64, int64, int) *native.FilePieceMap
+```
+
 ## Six-hour soak
 
 Run `make e2e-soak` on a host that can stay awake for six hours plus setup,
