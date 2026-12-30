@@ -874,7 +874,9 @@ func sessionForRead(path string) *TTFFSession {
 	if val, ok := sessions.Load(path); ok { // another read resumed it first
 		return val.(*TTFFSession)
 	}
-	v, ok := lastClosed.LoadAndDelete(path)
+	// Keep the paused identity visible to mapped webhooks until publication.
+	// A replacement or another close may install its own record meanwhile.
+	v, ok := lastClosed.Load(path)
 	if !ok {
 		return nil
 	}
@@ -889,7 +891,9 @@ func sessionForRead(path string) *TTFFSession {
 	ns.openedAt.Store(nowN)
 	ns.lastReadAt.Store(nowN)
 	ns.lastOff.Store(-1)
-	return publishSession(ns, nil)
+	s := publishSession(ns, nil)
+	lastClosed.CompareAndDelete(path, v)
+	return s
 }
 
 // A slotless probe can close immediately. Check its siblings under the

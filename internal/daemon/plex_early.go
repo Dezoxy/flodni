@@ -81,6 +81,67 @@ func (x earlyPlexTarget) same(y earlyPlexTarget) bool {
 		os.SameFile(x.inode, y.inode) && x.inode.ModTime().Equal(y.inode.ModTime())
 }
 
+// A verified episode identifies a file, even when a sibling has the same
+// name or series ID. A reused path alone cannot identify its current owner.
+func (x earlyPlexTarget) registered(entries []exactMatchEntry, stop bool) *PlaybackState {
+	for _, e := range entries {
+		if e.path == x.path && e.state != nil {
+			e.state.mu.RLock()
+			defer e.state.mu.RUnlock()
+			if x.ownsLocked(e.state, stop) {
+				return e.state
+			}
+			break
+		}
+	}
+	return nil
+}
+
+func (x earlyPlexTarget) matchesSession(s *TTFFSession) bool {
+	return s != nil && !s.closed.Load() && s.hash == x.file.hash && s.fileIndex == x.file.fileID && s.size == x.file.size
+}
+
+// Recheck under the playback lock when applying the event. An Open can
+// replace the resolved target before publishing a session, and a session
+// shared by hash can still refer to the previous file in the same pack.
+func (x earlyPlexTarget) ownsLocked(ps *PlaybackState, stop bool) bool {
+	current, _ := app.playbackRegistry.Load(x.path)
+	if current != ps || ps.removed.Load() || ps.Path != x.path || ps.Hash != x.file.hash {
+		return false
+	}
+	id, resolved := tailFillTargets.Load(x.path)
+	// Detach removes the session and then stores its resume record under
+	// plays.mu. Observe both together, in the same lock order as Open.
+	plays.mu.Lock()
+	raw, active := sessions.Load(x.path)
+	closed, paused := lastClosed.Load(x.path)
+	plays.mu.Unlock()
+	if ps.restored && !active {
+		// SQLite has a path and hash but no file index. Before session
+		// publication a matching resolved target still permits only a stop.
+		_, pumping := app.activePumps.Load(x.path)
+		return stop && ps.IsHealthy && !ps.IsStopped && (!resolved || id == x.file) &&
+			!paused && !pumping && !anyLiveHandleFor(x.path)
+	}
+	// Open publishes its resolved target and session before it can clear restored.
+	if ps.restored && raw.(*TTFFSession).opening.Load() == 0 {
+		return false
+	}
+	if id != x.file || active && !x.matchesSession(raw.(*TTFFSession)) {
+		return false
+	}
+	if paused {
+		c := closed.(closedInfo)
+		if c.hash != x.file.hash || c.fileIndex != x.file.fileID || c.size != x.file.size {
+			return false
+		}
+	}
+	// A resolved cold reader can outlive a policy change. The pending
+	// handoff still rejects every cold handle in consume.
+	c := ps.coldStub
+	return c == nil || c.path == x.path && c.hash == x.file.hash && c.index == x.file.fileID && c.size == x.file.size
+}
+
 type earlyPlexStart struct {
 	target         earlyPlexTarget
 	received       time.Time // earliest receipt fixes the deadline for the entire target
@@ -246,6 +307,10 @@ func (e *earlyPlexStarts) offer(ctx context.Context, file, section string, recei
 	if !ok || target.section != section {
 		return
 	}
+	e.offerTarget(ctx, target, received, play, viewer)
+}
+
+func (e *earlyPlexStarts) offerTarget(ctx context.Context, target earlyPlexTarget, received time.Time, play bool, viewer uint64) {
 	e.mu.Lock()
 	// An earlier handoff may have committed while this lookup was in
 	// flight. Wait outside the lock, then check the barriers again.
@@ -314,13 +379,22 @@ func (e *earlyPlexStarts) consumePublished(ctx context.Context, path string, rec
 // Compete with offers and claims atomically, without fencing an unrelated
 // file. Only a stop or teardown needs the conservative global barrier.
 func (e *earlyPlexStarts) confirmMatched(path string, ps *PlaybackState, received time.Time, play bool, warming ...*nextWarmEvent) bool {
-	started, _ := e.confirmViewerMatched(path, ps, received, play, 0, warming...)
+	started, _ := e.confirmViewerMatched(path, ps, received, play, 0, nil, warming...)
 	return started
 }
 
-func (e *earlyPlexStarts) confirmViewerMatched(path string, ps *PlaybackState, received time.Time, play bool, viewer uint64, warming ...*nextWarmEvent) (started, accepted bool) {
+func (e *earlyPlexStarts) confirmViewerMatched(path string, ps *PlaybackState, received time.Time, play bool, viewer uint64, episode *earlyPlexTarget, warming ...*nextWarmEvent) (started, accepted bool) {
 	e.mu.Lock()
-	started, accepted = ps.confirmSource(received, play, false, redialGeneration(path, received, nil), viewer, warming...)
+	generation := redialGeneration(path, received, nil)
+	ps.mu.Lock()
+	anonymous := episode != nil && viewer == 0
+	if (episode == nil || episode.ownsLocked(ps, false)) && (!anonymous || received.After(ps.mappedAnonymousStop)) {
+		started, accepted = ps.confirmSourceLocked(received, play, false, generation, viewer, warming...)
+		if accepted && anonymous && received.After(ps.mappedAnonymousStart) {
+			ps.mappedAnonymousStart = received
+		}
+	}
+	ps.mu.Unlock()
 	var done chan struct{}
 	if p := e.pending[path]; accepted && p != nil && !p.received.After(received) {
 		done = p.done
@@ -340,7 +414,7 @@ func (e *earlyPlexStarts) confirmViewerMatched(path string, ps *PlaybackState, r
 // Stop may reach the handler before a slower play even finishes parsing.
 // Fence such in-flight starts globally, but preserve other parked viewers
 // when the stop identifies a single mapped file.
-func (e *earlyPlexStarts) stop(ctx context.Context, files []string, section string, received time.Time, viewer uint64) string {
+func (e *earlyPlexStarts) stop(ctx context.Context, files []string, section string, received time.Time, viewer uint64) (string, earlyPlexTarget) {
 	var target earlyPlexTarget
 	var report string
 	if len(files) == 1 {
@@ -352,7 +426,7 @@ func (e *earlyPlexStarts) stop(ctx context.Context, files []string, section stri
 	}
 	first := e.cancel(target, report, received, viewer)
 	if first.IsZero() {
-		return ""
+		return "", target
 	}
 	// A normal confirmation can race Open and then stop before the
 	// recheck completes. Validate the surviving ticket against that
@@ -360,7 +434,7 @@ func (e *earlyPlexStarts) stop(ctx context.Context, files []string, section stri
 	if playbackConfirmed(target.path) {
 		e.consumePublished(ctx, target.path, first)
 	}
-	return target.path
+	return target.path, target
 }
 
 func (e *earlyPlexStarts) invalidate(path string, at time.Time) {
@@ -444,8 +518,7 @@ func (e *earlyPlexStarts) consume(ctx context.Context, h *MkvHandle) {
 	id, _ := tailFillTargets.Load(h.path)
 	current, _ := sessions.Load(h.path)
 	s, _ := current.(*TTFFSession)
-	sameSession := s != nil && !s.closed.Load() && s.hash == t.file.hash && s.fileIndex == t.file.fileID && s.size == t.file.size
-	if !valid || !sameSession || !live || h.released.Load() || id != t.file || ps == nil || ps.Hash != t.file.hash ||
+	if !valid || !t.matchesSession(s) || !live || h.released.Load() || id != t.file || ps == nil || ps.Hash != t.file.hash ||
 		time.Since(p.received) >= earlyPlexLifetime || ctx.Err() != nil ||
 		!eligible.confirm(ps, h) {
 		delete(e.pending, h.path)
@@ -504,6 +577,9 @@ func (p *earlyPlexStart) confirm(ps *PlaybackState, h *MkvHandle) bool {
 			continue
 		}
 		ps.viewers.merge(r)
+	}
+	if p.target.section == "show" && p.anonymous.After(ps.mappedAnonymousStart) {
+		ps.mappedAnonymousStart = p.anonymous
 	}
 	ps.viewers.record(0, p.viewers.anonymousPlay, true)
 	ps.viewers.markDeparture(p.viewers.readersThrough, time.Time{})

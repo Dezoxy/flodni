@@ -34,6 +34,12 @@ type PlaybackState struct {
 	LastSeekOff int64
 	LastReadAt  time.Time
 
+	restored bool // restored from SQLite, before any live Open or webhook transition
+
+	// Anonymous mapped episode receipts, under mu. Resume advances the
+	// start fence without changing SessionStart. Only a final stop fences starts.
+	mappedAnonymousStart, mappedAnonymousStop time.Time
+
 	// A resume after a final stop keeps SessionStart. Fence pending
 	// first fills without resetting grace on a healthy resume.
 	stopEpoch uint64 // in memory only, under mu
@@ -107,6 +113,7 @@ func (ps *PlaybackState) setHealthyLocked(healthy bool) {
 	if ps.IsHealthy && !healthy {
 		ps.stopEpoch++
 	}
+	ps.restored = false
 	ps.IsHealthy = healthy
 	ps.ConfirmedAt = time.Now()
 	if !healthy {
@@ -595,6 +602,7 @@ func restorePlaybackStates(db *metadb.DB) {
 				OpenedAt:    rec.OpenedAt,
 				ConfirmedAt: rec.ConfirmedAt,
 				IsHealthy:   true,
+				restored:    true,
 				ReadCount:   rec.ReadCount,
 				LastSeekOff: rec.LastSeekOff,
 				LastReadAt:  rec.LastReadAt,

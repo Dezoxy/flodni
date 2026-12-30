@@ -367,17 +367,39 @@ func (ps *PlaybackState) stopWebhook(path string, warming ...*nextWarmEvent) tim
 }
 
 func (ps *PlaybackState) stopViewerWebhook(path string, received time.Time, viewer uint64, warming ...*nextWarmEvent) time.Time {
+	return ps.stopMatchedViewer(path, received, viewer, nil, warming...)
+}
+
+func (ps *PlaybackState) stopMatchedViewer(path string, received time.Time, viewer uint64, episode *earlyPlexTarget, warming ...*nextWarmEvent) time.Time {
 	offsets, newestReader := playbackReaders(path)
 	ps.mu.Lock()
-	if ps.superseded() {
+	anonymous := episode != nil && viewer == 0
+	if ps.superseded() || episode != nil && !episode.ownsLocked(ps, true) {
 		ps.mu.Unlock()
 		return time.Time{}
 	}
-	if ps.IsHealthy && ps.viewers.preserve(viewer, received, len(offsets) > 1, newestReader) {
+	newerAnonymous := episode != nil && ps.mappedAnonymousStart.After(received)
+	if anonymous && newerAnonymous {
+		// A delayed departure can still account for an earlier viewer,
+		// but cannot spend a play or resume received after the stop.
+		if ps.viewers.active(received) > 0 {
+			ps.viewers.anonymousStop(received)
+			ps.viewers.markDeparture(received, newestReader)
+			multiViewerStopsPreserved.Add(1)
+		}
+		ps.mu.Unlock()
+		return time.Time{}
+	}
+	// Account for a named departure even when a newer anonymous mapped
+	// resume independently keeps the file playing.
+	if ps.IsHealthy && (ps.viewers.preserve(viewer, received, len(offsets) > 1, newestReader) || newerAnonymous) {
 		ps.viewers.rememberStop(viewer, received)
 		ps.mu.Unlock()
 		multiViewerStopsPreserved.Add(1)
 		return time.Time{}
+	}
+	if anonymous && received.After(ps.mappedAnonymousStop) {
+		ps.mappedAnonymousStop = received
 	}
 	plays.mu.Lock()
 	ps.IsStopped = true
