@@ -213,8 +213,8 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 				warming = warmNext.event(exactMatch, received)
 			}
 			viewer := exactViewer(payload.Player.id, exactMatch, matchRule, len(files), entries)
-			started := app.earlyPlex.confirmViewerMatched(exactMatch, exactState, received, payload.Event == "media.play", viewer, warming)
-			if exactState.superseded() {
+			started, accepted := app.earlyPlex.confirmViewerMatched(exactMatch, exactState, received, payload.Event == "media.play", viewer, warming)
+			if !accepted || exactState.superseded() {
 				w.WriteHeader(http.StatusOK)
 				return
 			}
@@ -317,7 +317,11 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		app.earlyPlex.stop(files, received)
+		var stopViewer uint64
+		if len(payload.Metadata.Media) == 1 && len(files) == 1 {
+			stopViewer = payload.Player.id
+		}
+		protected := app.earlyPlex.stop(r.Context(), files, payload.Metadata.LibrarySectionType, received, stopViewer)
 
 		// Pass 1: Exact matches (filename, plex_path_map stub name, IMDB ID) — never the
 		// shared hash suffix.
@@ -387,12 +391,25 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		if stopMatch != "" && stopState != nil && !matchByBasename && !imdbUnique && !linkedStop && anyLiveHandleFor(stopMatch) {
 			logger.Info(fmt.Sprintf("[PLEX] STOP ignored for %s: fuzzy or ambiguous match with handle still open", filepath.Base(stopMatch)), "file", filepath.Base(stopMatch))
 		} else if stopMatch != "" && stopState != nil {
+			viewer := exactViewer(payload.Player.id, stopMatch, stopRule, len(files), entries)
+			// A handle can have published its state while Open is still
+			// rechecking another player's surviving ticket. Fence an older
+			// play under the same lock as the ordinary confirmation.
+			if protected == stopMatch {
+				stopState.mu.Lock()
+				if !stopState.IsHealthy {
+					stopState.viewers.rememberStop(viewer, received)
+					stopState.mu.Unlock()
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				stopState.mu.Unlock()
+			}
 			var warming *nextWarmEvent
 			if warmNext != nil && payload.Metadata.LibrarySectionType == "show" && len(payload.Metadata.Media) == 1 &&
 				len(files) == 1 && (stopRule == ruleBasename || stopRule == rulePathMap) {
 				warming = warmNext.stopEvent(stopMatch, entries, received)
 			}
-			viewer := exactViewer(payload.Player.id, stopMatch, stopRule, len(files), entries)
 			stoppedAt := stopState.stopViewerWebhook(stopMatch, received, viewer, warming)
 			if stoppedAt.IsZero() {
 				w.WriteHeader(http.StatusOK)

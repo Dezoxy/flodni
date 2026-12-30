@@ -64,18 +64,23 @@ func (ps *PlaybackState) SetHealthy(healthy bool) {
 // The normal match and a delayed start compete for the same transition.
 // Only its owner records a start. Persist separately, outside both locks.
 func (ps *PlaybackState) confirmWebhook(received time.Time, play, early bool, warming ...*nextWarmEvent) bool {
-	return ps.confirmSource(received, play, early, redialGeneration(ps.Path, received, nil), 0, warming...)
+	started, _ := ps.confirmSource(received, play, early, redialGeneration(ps.Path, received, nil), 0, warming...)
+	return started
 }
 
-func (ps *PlaybackState) confirmSource(received time.Time, play, early bool, generation, viewer uint64, warming ...*nextWarmEvent) bool {
+func (ps *PlaybackState) confirmSource(received time.Time, play, early bool, generation, viewer uint64, warming ...*nextWarmEvent) (started, accepted bool) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	if ps.superseded() {
-		return false
+	return ps.confirmSourceLocked(received, play, early, generation, viewer, warming...)
+}
+
+func (ps *PlaybackState) confirmSourceLocked(received time.Time, play, early bool, generation, viewer uint64, warming ...*nextWarmEvent) (started, accepted bool) {
+	if ps.superseded() || viewer != 0 && ps.viewers.stoppedSince(viewer, received) {
+		return false, false
 	}
-	started := !ps.IsHealthy
+	started = !ps.IsHealthy
 	if early && (!started || !received.After(ps.ConfirmedAt)) {
-		return false
+		return false, false
 	}
 	ps.viewers.record(viewer, received, play)
 	confirmPlay(ps.Path, ps.Hash, started)
@@ -92,14 +97,14 @@ func (ps *PlaybackState) confirmSource(received time.Time, play, early bool, gen
 	if play && received.After(ps.SessionStart) {
 		ps.SessionStart = received
 	}
-	return started
+	return started, true
 }
 
 func (ps *PlaybackState) setHealthyLocked(healthy bool) {
 	ps.IsHealthy = healthy
 	ps.ConfirmedAt = time.Now()
 	if !healthy {
-		ps.viewers = viewerEvidence{}
+		ps.viewers.finish(ps.ConfirmedAt)
 		ps.coldInferredAt = time.Time{}
 	} else if ps.coldStub != nil {
 		ps.coldConfirmed = true

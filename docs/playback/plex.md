@@ -63,9 +63,14 @@ fails, the features are just inactive.
   webhook Plex Media Server sends, which names no path (above); it needs a
   sender that does.
 - **Play before Open.** An unmatched play or resume can arrive just before
-  the torrent file opens. Core keeps up to 32 starts in memory. Eligibility
-  expires after five seconds, with lazy cleanup on later events or opens.
-  Duplicates do not extend the window. This needs one media version with one
+  the torrent file opens. Core can hold 32 pending paths in memory.
+  Each path can track up to 16 player fingerprints. The first receipt
+  sets a five-second deadline for all players on the same target.
+  Later events and opens clear expired records. Duplicates cannot
+  extend the deadline. Only starts received by the time the file
+  opens can confirm that Open. A later receipt cannot cancel an
+  eligible start just because matching is still in progress.
+  This needs one media version with one
   part and an explicit `plex_path_map` to a library symlink. For example,
   `{"/series":"/library"}` lets a sender report `/series/episode.mkv` when
   `/library/episode.mkv` points into the shared mount. When the mount prefix
@@ -73,10 +78,12 @@ fails, the features are just inactive.
   Core reads only the physical stub. It rechecks the mapping, section,
   canonical relative path, stub identity, torrent hash, file index and size
   against the opened file. A successful Open can use the start once. Cold
-  policy, Usenet and readiness probes are excluded. A stop cancels the
-  pending start for that link or target. An ambiguous stop clears all older
-  starts. A stop or file teardown can also discard another notification
-  still being resolved.
+  policy, Usenet and readiness probes are excluded. An identified stop
+  on the same verified link and stub can leave another known player's
+  start in place. A stop without a usable identity cancels earlier
+  starts for the target. An ambiguous stop can clear all older starts.
+  A stop or file teardown can also discard another notification still
+  being resolved.
 
   Recovery confirms playback in memory, enables normal pump startup and
   refreshes the matched timestamp. The original receipt still counts once
@@ -146,15 +153,21 @@ fails, the features are just inactive.
   resume helps Core tell two players apart. A repeated event from the
   same player adds no viewer. Core holds only a process-local fingerprint
   for this check, independent of the optional Dashboard player labels.
-  It keeps at most 16 receipts per file, valid for four hours.
+  It keeps at most 16 receipts per file, valid for four hours. While
+  the playback state exists, a stop receipt can outlive the session.
+  This prevents an older play or resume from the same player from
+  reopening it after slow matching. A later play can still start it.
 
   A stop from one of two known players leaves the other player's
   confirmation and shared read-ahead pump in place. A repeated stop
   from the first player cannot end the second play. Without usable
   identifiers, two distinct sustained reads can also keep playback
-  alive through the first stop. Separate opens alone give no such
-  evidence. Two viewers behind one identifier or one merged read
-  can be indistinguishable from a single viewer.
+  alive through the first stop. A repeated play or resume cannot use
+  the same reads to override the final stop. A newly opened handle can
+  protect a later departure once it establishes a distinct sustained
+  read. Separate opens alone give no such evidence. Two viewers behind
+  one identifier or one merged read can be indistinguishable from a
+  single viewer.
 - **Check it.** The startup line, `[Webhook]`, says when the last matched
   play webhook arrived (`never` if none), whether played-file protection has
   a recorded play (`active`) or not (`inactive`), whether the reader budget

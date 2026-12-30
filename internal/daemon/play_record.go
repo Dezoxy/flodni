@@ -367,13 +367,14 @@ func (ps *PlaybackState) stopWebhook(path string, warming ...*nextWarmEvent) tim
 }
 
 func (ps *PlaybackState) stopViewerWebhook(path string, received time.Time, viewer uint64, warming ...*nextWarmEvent) time.Time {
-	multipleReaders := len(playbackOffsets(path)) > 1
+	offsets, newestReader := playbackReaders(path)
 	ps.mu.Lock()
 	if ps.superseded() {
 		ps.mu.Unlock()
 		return time.Time{}
 	}
-	if ps.IsHealthy && ps.viewers.preserve(viewer, received, multipleReaders, ps.SessionStart.After(received)) {
+	if ps.IsHealthy && ps.viewers.preserve(viewer, received, len(offsets) > 1, newestReader) {
+		ps.viewers.rememberStop(viewer, received)
 		ps.mu.Unlock()
 		multiViewerStopsPreserved.Add(1)
 		return time.Time{}
@@ -381,6 +382,7 @@ func (ps *PlaybackState) stopViewerWebhook(path string, received time.Time, view
 	plays.mu.Lock()
 	ps.IsStopped = true
 	ps.setHealthyLocked(false)
+	ps.viewers.rememberStop(viewer, received)
 	ps.redialAfter, ps.redialGeneration = ps.ConfirmedAt, 0
 	stoppedAt := ps.ConfirmedAt
 	if v, ok := sessions.Load(path); ok {
