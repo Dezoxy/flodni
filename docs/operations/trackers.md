@@ -83,7 +83,7 @@ the copies afterwards: they hold passkeys.
 
 Built, on by default, no switch. After an engine rebuild
 a playing torrent can come back with one connected peer while its tracker lists
-many, and only a fresh announce finds the others. A torrent with a
+many. A fresh announce may find more peers. A torrent with a
 webhook-confirmed playback that is not stopped is announced to when it
 starves.
 
@@ -102,23 +102,29 @@ starves.
   leaves the samples (an engine rebuild, an idle close, a moment without a
   session) keeps its gap, so it cannot fire again 60 s after it comes back. The
   constants are in `internal/daemon/starved.go`, not config keys.
-- **Private torrents** re-announce after the tracker's `min interval` when it
-  sends one, never earlier (the engine's `AnnounceWhenDue`, which sends nothing
-  when no `min interval` is known or a tracker is UDP). A torrent whose
+- **Private torrents** can re-announce early once between regular announces
+  if a successful HTTP or HTTPS response supplied a positive `min interval`
+  shorter than the regular interval. Core waits for both the tracker minimum
+  and the client floor. UDP trackers supply no minimum. A torrent whose
   metadata is not known yet is never announced. An announce that sends nothing
   is a deferral: it is not counted, consumes no backoff, and is tried again on
   the next sample. `flodni_private_torrents_early_announce{state}` shows
   without any extra tracker request whether this path can fire: how many
   loaded private torrents have an eligible tracker, none, or no successful
   announce yet.
+- **Next regular announce.** When an early announce finishes, Core wakes
+  the regular timer. If the tracker returned a shorter interval, Core uses
+  it from completion, subject to the client floor. On failure, Core keeps
+  the previous deadline or waits out the tracker minimum and client floor
+  from the failure, whichever is later.
 - **Priority after a rebuild.** A torrent the engine re-adds while a confirmed
   playback of it is open gets its priority flag back (the flag lived on the
   replaced object). Aggressive mode is not restored by this.
 - **Observability.** One `[Starved] re-announce` log line per forced announce
   (reason, private, connected peers, stalls, ahead; never a tracker URL) and
   `flodni_reannounce_total{reason="starved",private="true"|"false"}`, both
-  series present from 0. The `private="true"` series is how to confirm the
-  private path fires.
+  series present from 0. Each increment records one recovery attempt for a
+  torrent. It does not confirm a successful response or a new connection.
 - **Not changed.** The weak-swarm discovery boost for a public torrent keeps
   its own rule and cooldown; both can announce the same public torrent.
   Measured on a real swarm: not yet.

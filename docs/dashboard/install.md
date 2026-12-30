@@ -14,7 +14,7 @@ Dashboard needs no media, state directory, Docker socket or FUSE device.
 ## Release pairing
 
 [Dashboard source 2026.12.12](../../dashboard/VERSION) targets Core
-`2026.12.41` and [Bridge `2026.12.8`](../bridge/compatibility.md).
+`2026.12.42` and [Bridge `2026.12.8`](../bridge/compatibility.md).
 The [Cache view](cache.md#reading-the-bars) uses Core's optional playback
 measurements for
 [shared buffers](../development/releases.md#shared-playback-buffers).

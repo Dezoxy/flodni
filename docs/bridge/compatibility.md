@@ -6,7 +6,7 @@ The bridge reports its own [build version](../../bridge/VERSION) with
 `--version`. The versions advertised by its qBittorrent and SABnzbd endpoints
 describe protocol compatibility and stay independent of that build.
 
-[Bridge source 2026.12.8](../../bridge/VERSION) targets Core `2026.12.41`
+[Bridge source 2026.12.8](../../bridge/VERSION) targets Core `2026.12.42`
 and optional [Dashboard `2026.12.12`](../dashboard/install.md#release-pairing).
 Verify each release and image digest before deployment. Older viewers
 can still use the existing summary.

@@ -32,12 +32,23 @@ the feature off by default. Review the
 and [rollout steps](../bridge/readiness.md#enabling-torrent-readiness) before
 enabling it.
 
-## TV episode webhook matching
+## Private tracker announce timing
 
-This source pairs `core-v2026.12.41` with the unchanged
+This source pairs `core-v2026.12.42` with the unchanged
 [`dashboard-v2026.12.12`](../../dashboard/VERSION) and
 [`bridge-v2026.12.8`](../../bridge/VERSION). Verify the Core release and
 image digest before deployment. No configuration change is needed.
+
+After an allowed
+[early announce](../operations/trackers.md#starved-torrent-re-announce)
+to a private HTTP or HTTPS tracker, Core wakes the regular timer so a
+shorter interval takes effect from completion. Eligibility, tracker
+minimums, the client floor and failure handling are unchanged.
+
+## TV episode webhook matching
+
+The pairing for this fix was `core-v2026.12.41`,
+`dashboard-v2026.12.12` and `bridge-v2026.12.8`.
 
 When a [webhook](../playback/plex.md#play-webhook) names one TV part and
 Core verifies its mapped library link to a warm torrent, only that episode
