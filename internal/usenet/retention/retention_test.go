@@ -89,6 +89,28 @@ func (f *fixture) throughDay13(t *testing.T) {
 	}
 }
 
+func TestRetireInspectHoldUsesOnlyPinnedDirectory(t *testing.T) {
+	f := setup(t, 4)
+	dir := filepath.Dir(f.held(3))
+	must(t, os.MkdirAll(dir, 0700))
+	must(t, os.Rename(f.path(3), f.held(3)))
+	state, err := openDirectory(nil, filepath.Dir(dir))
+	must(t, err)
+	defer func() { _ = state.Close() }()
+
+	t.Chdir(t.TempDir())
+	name := filepath.Base(dir)
+	must(t, os.Mkdir(name, 0700))
+	write(t, filepath.Join(name, filepath.Base(f.held(3))), "decoy")
+	if id, _, err := inspectHold(state, name); err != nil || id != f.ids[3] {
+		t.Fatalf("valid hold with working directory decoy: %q, %v", id, err)
+	}
+	must(t, os.Symlink("missing", filepath.Join(dir, ".extra")))
+	if _, _, err := inspectHold(state, name); !errors.Is(err, errUnsafe) {
+		t.Fatalf("hold with unexpected sibling: %v", err)
+	}
+}
+
 func TestRetirePreviewApplyRestore(t *testing.T) {
 	f := setup(t, 4)
 	f.Mode = "preview"

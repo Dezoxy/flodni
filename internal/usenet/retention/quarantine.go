@@ -30,14 +30,14 @@ func inspectHold(state *os.File, name string) (string, stamp, error) {
 		return "", stamp{}, errUnsafe
 	}
 	defer func() { _ = d.Close() }()
-	names, err := d.ReadDir(2)
+	names, err := d.Readdirnames(2)
 	if errors.Is(err, io.EOF) && len(names) == 0 {
 		return "", stamp{}, nil
 	}
 	if err != nil {
 		return "", stamp{}, errUnsafe
 	}
-	if len(names) != 1 || names[0].Name() != id+".json" {
+	if len(names) != 1 || names[0] != id+".json" {
 		return "", stamp{}, errUnsafe
 	}
 	_, s, err := readFile(d, id+".json", usenet.MaxNZBBytes)
