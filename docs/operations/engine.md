@@ -139,10 +139,11 @@ pressure and limits background work.
 - Next-episode warming waits for the first 5 s poll that finds pressure
   clear. It can resume during playback.
 - Core skips optional next-chunk predictions and defers new
-  [gap repairs](../playback/read-ahead.md#read-ahead-cache) beyond the
-  player's current and next two chunks. Demand reads and forward pumping
-  continue. Near repairs remain eligible when a spare slot is available.
-  Pressure alone does not discard an admitted fill.
+  [gap repairs](../playback/read-ahead.md#read-ahead-cache) during startup
+  without an SSD cache and beyond the near range during streaming. Demand
+  reads and forward pumping continue. During streaming the current and
+  next two chunks remain eligible when a spare slot is available. Pressure
+  alone does not discard an admitted fill.
 
 The target is soft. Core keeps downloaded pieces even when they alone
 exceed it. A low target can hold up warming indefinitely. The separate
