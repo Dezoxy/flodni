@@ -190,3 +190,100 @@ func TestCatalogTryStatusSkipsBusyWriter(t *testing.T) {
 		t.Fatalf("idle catalog = %+v, ok = %v", got, ok)
 	}
 }
+
+func TestCatalogQuotaBoundary(t *testing.T) {
+	const ceiling int64 = 2 << 30
+	if DefaultCatalogQuotaBytes != 128<<20 || MaxCatalogQuotaBytes != ceiling {
+		t.Errorf("catalog limits = %d, %d", DefaultCatalogQuotaBytes, MaxCatalogQuotaBytes)
+	}
+	for _, size := range []int64{536870913, ceiling, ceiling + 1} {
+		lib, err := OpenWithQuota(t.TempDir(), articleFixture(), size)
+		if size > ceiling {
+			if err == nil || lib != nil {
+				t.Fatal("accepted quota above 2 GiB")
+			}
+		} else if err != nil || lib.Status().LimitBytes != size {
+			t.Errorf("quota %d rejected: %v", size, err)
+		}
+	}
+}
+
+func TestCatalogPublishesOnlySummaries(t *testing.T) {
+	dir := t.TempDir()
+	source := articleFixture()
+	lib, err := Open(dir, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := lib.Add(t.Context(), []byte(videoNZB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range []*Library{lib, reopened} {
+		release := l.Get(r.ID)
+		if release == nil || l.List()[0] != release {
+			t.Fatal("unstable catalog entry")
+		}
+		f := release.Files[0]
+		for range 2 {
+			if f.spans != nil || f.crypt != nil || f.Name != "test file.mkv" || f.Size != 10 {
+				t.Fatal("catalog retained the payload layout or lost file metadata")
+			}
+			var buf [4]byte
+			if n, err := l.ReadAt(t.Context(), f, buf[:], 4); err != nil || n != 4 || string(buf[:]) != "abcd" {
+				t.Fatalf("cold or warm read %q: %v", buf, err)
+			}
+		}
+	}
+}
+
+func TestCatalogRejectsChangedSelectionBeforeProvider(t *testing.T) {
+	for _, change := range []string{"removed", "corrupt", "permissions", "symlink", "directory"} {
+		t.Run(change, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "catalog")
+			source := articleFixture()
+			lib, err := Open(dir, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := lib.Add(t.Context(), []byte(videoNZB))
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, r.ID+".json")
+			switch change {
+			case "removed":
+				err = os.Remove(path)
+			case "corrupt":
+				err = os.WriteFile(path, []byte("[]"), 0600)
+			case "permissions":
+				err = os.Chmod(path, 0644)
+			case "symlink":
+				if err = os.Rename(path, path+".other"); err == nil {
+					err = os.Symlink(filepath.Base(path)+".other", path)
+				}
+			case "directory":
+				if err := os.Rename(dir, dir+".other"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				err = os.Link(filepath.Join(dir+".other", filepath.Base(path)), path)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := lib.ReadAt(t.Context(), r.Files[0], make([]byte, 1), 0); err == nil || n != 0 {
+				t.Error("played an unverified manifest")
+			}
+			if err := lib.Recheck(t.Context(), r.ID); err == nil || len(source.checks) != 1 || len(source.calls) != 2 {
+				t.Error("used an unverified manifest for provider requests")
+			}
+		})
+	}
+}

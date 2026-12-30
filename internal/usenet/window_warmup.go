@@ -52,6 +52,7 @@ type WindowWarmStats struct {
 }
 
 type windowWarmer struct {
+	library  *Library
 	store    WindowStore
 	capacity windowCapacity
 	fetcher  windowFetcher
@@ -89,7 +90,7 @@ func (l *Library) StartWindowWarmup(busy func() bool) bool {
 		return false
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	w := &windowWarmer{store: l.windowStore, capacity: capacity, fetcher: fetcher, busy: busy,
+	w := &windowWarmer{library: l, store: l.windowStore, capacity: capacity, fetcher: fetcher, busy: busy,
 		ctx: ctx, stop: stop, done: make(chan struct{}), queue: make(chan *File, windowWarmQueue)}
 	if !l.windowWarm.CompareAndSwap(nil, w) {
 		stop()

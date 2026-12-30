@@ -156,10 +156,10 @@ func (l *Library) readFilePayload(ctx context.Context, file *File, off, count in
 		length := int64(len(data))
 		if !ok || !validStoredWindow(file, side, start, length) {
 			noteWindowLookup(false)
-			file.windowCoverage[side].Store(0)
+			file.summary().windowCoverage[side].Store(0)
 			continue
 		}
-		file.windowCoverage[side].Store(length)
+		file.summary().windowCoverage[side].Store(length)
 		overlap := start < end && start+length > off
 		noteWindowLookup(overlap)
 		if !overlap {
@@ -201,9 +201,18 @@ func validStoredWindow(file *File, side int, offset, length int64) bool {
 	return length <= limit && offset+length == packed
 }
 
+// All incarnations of a decoded layout share the published file's atomic
+// coverage hints, including after eviction or a concurrent window save.
+func (f *File) summary() *File {
+	if f.release != nil {
+		return f.release.Files[f.ordinal]
+	}
+	return f
+}
+
 // A successful Save may report coverage by a longer existing record.
 func (f *File) noteWindowCoverage(side int, length int64) {
-	coverage := &f.windowCoverage[side]
+	coverage := &f.summary().windowCoverage[side]
 	for known := coverage.Load(); known < length; known = coverage.Load() {
 		if coverage.CompareAndSwap(known, length) {
 			return
@@ -214,11 +223,11 @@ func (f *File) noteWindowCoverage(side int, length int64) {
 // coversPrefetch observes only geometry already loaded or saved by a read or
 // fill. A later Load refreshes the hint after eviction or unavailable storage.
 func (f *File) coversPrefetch(start, end int64) bool {
-	head := f.windowCoverage[windowHead].Load()
+	head := f.summary().windowCoverage[windowHead].Load()
 	if head >= end {
 		return true
 	}
-	tail := f.windowCoverage[windowTail].Load()
+	tail := f.summary().windowCoverage[windowTail].Load()
 	packed := packedMemberSize(f.Size, f.crypt)
 	return tail > 0 && packed-tail <= max(start, head)
 }

@@ -30,13 +30,16 @@ type Fetcher interface {
 // Release and its files are immutable after publication. Only the names,
 // decoded sizes and content identity are safe to expose through the API.
 type Release struct {
-	ID    string  `json:"id"`
-	Files []*File `json:"files"`
+	ID     string            `json:"id"`
+	Files  []*File           `json:"files"`
+	digest [sha256.Size]byte // Full envelope, including any sealed member key.
 }
 
 type File struct {
 	Name           string `json:"name"`
 	Size           int64  `json:"size"`
+	release        *Release
+	ordinal        int
 	spans          []span
 	crypt          *archiveKey
 	windowKeys     [2][32]byte
@@ -71,6 +74,7 @@ type Library struct {
 	source      Fetcher
 	mu          sync.RWMutex
 	releases    map[string]*Release
+	manifests   manifestCache
 	used        int64
 	limit       int64
 	invalid     int64
@@ -148,8 +152,15 @@ func mediaFiles(records []record, key *archiveKey) []*File {
 	return files
 }
 
-func (l *Library) publish(id string, files []*File) *Release {
-	rel := &Release{ID: id, Files: files}
+// Both startup and admission validate the complete manifest before publishing.
+// Drop the article lists and decrypted member key before sharing any pointer.
+func (l *Library) publish(id string, files []*File, digest [sha256.Size]byte) *Release {
+	rel := &Release{ID: id, Files: files, digest: digest}
+	setWindowKeys(files, digest)
+	for i, file := range files {
+		file.release, file.ordinal = rel, i
+		file.spans, file.crypt = nil, nil
+	}
 	l.releases[id] = rel
 	return rel
 }
@@ -168,7 +179,11 @@ func (l *Library) Recheck(ctx context.Context, id string) error {
 	if r == nil {
 		return os.ErrNotExist
 	}
-	return l.checkAvailable(ctx, r.Files)
+	files, err := l.reopen(ctx, r, nil)
+	if err != nil {
+		return err
+	}
+	return l.checkAvailable(ctx, files)
 }
 
 func (l *Library) checkAvailable(ctx context.Context, files []*File) error {
@@ -265,7 +280,6 @@ func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
 	if err != nil {
 		return nil, err
 	}
-	setWindowKeys(files, sha256.Sum256(data))
 	release, committed, err := l.commit(ctx, id, data, files)
 	if committed {
 		if shortVideo {
@@ -281,13 +295,23 @@ func (l *Library) Add(ctx context.Context, nzb []byte) (*Release, error) {
 }
 
 func (l *Library) commit(ctx context.Context, id string, data []byte, files []*File) (*Release, bool, error) {
+	digest := sha256.Sum256(data)
 	l.mu.Lock()
+	if prev := l.releases[id]; prev != nil {
+		l.mu.Unlock()
+		// The catalog is append-only. Check the original envelope outside
+		// the lock because a duplicate sealed import uses a fresh nonce.
+		if _, err := l.reopen(ctx, prev, prev.Files); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, false, ErrManifestConflict
+			}
+			return nil, false, err
+		}
+		return prev, false, nil
+	}
 	defer l.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
-	}
-	if prev := l.releases[id]; prev != nil {
-		return prev, false, nil
 	}
 	if !l.usageKnown || int64(len(data)) > l.limit-l.used {
 		return nil, false, ErrCatalogFull
@@ -296,5 +320,5 @@ func (l *Library) commit(ctx context.Context, id string, data []byte, files []*F
 		return nil, false, fmt.Errorf("save manifest: %w", err)
 	}
 	l.used += int64(len(data))
-	return l.publish(id, files), true, nil
+	return l.publish(id, files, digest), true, nil
 }

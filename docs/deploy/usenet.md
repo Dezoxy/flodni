@@ -44,9 +44,9 @@ Both numeric settings are optional. `connections` accepts integers from
 playback gets half the slots rounded up. Setting `"connections": 12` opts
 into ten playback slots and two maintenance slots. Admission, rechecks
 and prefetch share the maintenance pool.
-`catalog_quota_bytes` accepts integers from 1 through 536870912 and defaults
-to 134217728 (128 MiB). The optional `identify_obfuscated` setting accepts
-one JSON boolean and defaults to `false`. See
+`catalog_quota_bytes` accepts integers from 1 through 2147483648 (2 GiB)
+and defaults to 134217728 (128 MiB). The optional `identify_obfuscated`
+setting accepts one JSON boolean and defaults to `false`. See
 [Identify an obfuscated direct post](#identify-an-obfuscated-direct-post).
 Remove the setting before rolling back to a binary that does not recognize it.
 
@@ -699,12 +699,38 @@ exclude file names, release IDs and article IDs.
 Keep `STATE/usenet/` under the daemon's root and outside the physical
 stub directory. This protected part of the state volume stores private
 article IDs and file names in atomic 0600 manifests. A new manifest must
-keep usage within the catalog quota. If the quota is lowered, existing
-healthy manifests still load up to the separate 512 MiB limit on serialized
-manifest bytes at startup. Decoded records and lookup structures add to
-memory use. Back up the catalog with the library links and restore them
-together. Back up provider credentials separately. A restored manifest
-still depends on the provider having its articles.
+keep usage within the catalog quota. A manifest larger than the space
+left can fail with HTTP 507 before the catalog reaches 100%. At the
+limit, Bridge refuses new submissions. Healthy releases remain readable.
+Evicting video windows cannot make space for a manifest.
+
+Use one integer in the deployment inventory for both services. For
+example, a YAML setting of `catalog_bytes: 2147483648` can supply
+`catalog_quota_bytes` in the private Core JSON and the decimal string
+`FLODNI_USENET_CATALOG_QUOTA_BYTES` in
+[Bridge](../bridge/configuration.md). The deployment renders these values.
+Core and Bridge do not read an inventory file directly. Verify both
+images accept the value before changing it, then check the reported
+limit, used bytes and Bridge readiness after restart.
+
+Startup validates existing manifests up to a separate absolute limit
+of 2 GiB of serialized data even when the admission quota is lower.
+It retains a directory of names, sizes and content identities. The
+reader loads article lists and any decrypted member key on demand,
+with at most two concurrent loads and twelve recently decoded releases.
+Each new file open checks the saved bytes against the original manifest.
+An open handle retains its verified file through cache eviction or a
+failed later open. Its article list and any member key can stay in memory
+until the handle closes and its reads finish. Allow for active readers
+and other memory in addition to the shared cache and the index.
+
+Back up the catalog with the library links and restore them together.
+Back up provider credentials separately. A restored manifest still
+depends on the provider having its articles. Before returning to a build
+limited to 512 MiB, stop admissions and verify that the whole catalog
+fits its startup limit. Restore matching configuration on both sides.
+Lowering the setting alone cannot shrink the catalog. Keep a compatible
+reader if any valid entry would be left out.
 
 Encrypted manifests seal the derived member AES key and initialization
 vector under the separate archive recovery key using AES-GCM. The archive

@@ -4360,7 +4360,7 @@ def usenet_ready(*, require_archive_key=False):
         connections = int(os.environ["FLODNI_USENET_CONNECTIONS"])
         quota = int(os.environ["FLODNI_USENET_CATALOG_QUOTA_BYTES"])
         if not (
-            (2 <= connections <= 8 or connections == 12) and 1 <= quota <= 536870912
+            (2 <= connections <= 8 or connections == 12) and 1 <= quota <= 2147483648
         ):
             return False
         url = urllib.parse.urlsplit(FLODNI_URL)
