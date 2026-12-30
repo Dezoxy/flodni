@@ -434,6 +434,14 @@ func (h *MkvHandle) queueResumeCorrection(pump *NativePumpState, off int64) {
 	}
 }
 
+// Both landing fills fetch an aligned chunk, clipped at EOF. Check
+// coverage over that same range even when the FUSE request is smaller.
+func (h *MkvHandle) warmLandingRange(off int64) (start, size int64) {
+	chunk := raCache.ChunkSize(h.path)
+	start = off / chunk * chunk
+	return start, min(chunk, h.size-start)
+}
+
 func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	now := time.Now()
 	timing := &ReadTiming{StartTime: now}
@@ -618,11 +626,10 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			// WarmLanding on new handle: pre-fetch chunk at resume position while pump catches
 			// up. Fires only for new handles (prevOff==-1) since V286b covers existing handles.
 			// A scanner's first read past the head is a probe, not a resume (Dezoxy fork).
+			warmStart, warmChunk := h.warmLandingRange(off)
 			if prevOff == -1 && h.hash != "" && !coldDemand && !probe && !isScanRead(h) &&
 				(h.cold == nil || torrentLive(h.hash)) && !budgetBlocksFetch(h.path, off, int64(len(dest)), h.size) &&
-				!rollingCovered(h.path, h.ram, off, off+min(int64(len(dest)), h.size-off)) {
-				warmChunk := raCache.ChunkSize(h.path)
-				warmStart := (off / warmChunk) * warmChunk
+				h.cachedRun(warmStart, warmStart+warmChunk) < warmChunk {
 				// Unified with predictive-prefetch key format to avoid double-fetching the same chunk.
 				warmKey := fmt.Sprintf("%s:%d", h.path, warmStart)
 				if _, loaded := app.inFlightPrefetches.LoadOrStore(warmKey, true); !loaded {
@@ -634,7 +641,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 					select {
 					case masterDataSemaphore <- struct{}{}:
 						goOff, goKey, goHash, goFileID, goSize := warmStart, warmKey, h.hash, h.fileID, h.size
-						write := raCache.BeginWrite(h.path, warmStart, warmStart+min(warmChunk, h.size-warmStart), h.ram)
+						write := raCache.BeginWrite(h.path, warmStart, warmStart+warmChunk, h.ram)
 						safeGo(func() {
 							defer app.inFlightPrefetches.Delete(goKey)
 							defer write.Release()
@@ -643,9 +650,6 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 								return
 							}
 							fetchEnd := goOff + warmChunk - 1
-							if fetchEnd >= goSize {
-								fetchEnd = goSize - 1
-							}
 							if fetchEnd <= goOff {
 								return
 							}
@@ -722,11 +726,9 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 			// Warm landing zone: pre-fetch the first chunk at the seek target while the
 			// pump sleeps its 200ms retry. Starts anacrolix piece download ~200ms earlier,
 			// reducing FetchBlock blocking time in Read() and preventing smbd D-state.
-			want := min(int64(len(dest)), h.size-off)
+			warmStart, warmChunk := h.warmLandingRange(off)
 			if h.hash != "" && !budgetBlocksFetch(h.path, off, int64(len(dest)), h.size) &&
-				h.cachedRun(off, off+want) < want {
-				warmChunk := raCache.ChunkSize(h.path)
-				warmStart := (off / warmChunk) * warmChunk
+				h.cachedRun(warmStart, warmStart+warmChunk) < warmChunk {
 				// Unified with predictive-prefetch key format to avoid double-fetching the same chunk.
 				warmKey := fmt.Sprintf("%s:%d", h.path, warmStart)
 				if _, loaded := app.inFlightPrefetches.LoadOrStore(warmKey, true); !loaded {
@@ -735,7 +737,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 					select {
 					case masterDataSemaphore <- struct{}{}:
 						goOff, goKey, goHash, goFileID, goSize := warmStart, warmKey, h.hash, h.fileID, h.size
-						write := raCache.BeginWrite(h.path, warmStart, warmStart+min(warmChunk, h.size-warmStart), h.ram)
+						write := raCache.BeginWrite(h.path, warmStart, warmStart+warmChunk, h.ram)
 						safeGo(func() {
 							defer app.inFlightPrefetches.Delete(goKey)
 							defer write.Release()
@@ -744,9 +746,6 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 								return
 							}
 							fetchEnd := goOff + warmChunk - 1
-							if fetchEnd >= goSize {
-								fetchEnd = goSize - 1
-							}
 							if fetchEnd <= goOff {
 								return
 							}

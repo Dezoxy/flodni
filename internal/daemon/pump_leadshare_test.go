@@ -392,7 +392,8 @@ func TestPumpInterruptUsesSampledShare(t *testing.T) {
 	h.pumpState = ps
 	rd := &fakeReader{}
 	h.nativeReader = rd
-	raCache.Put(h.path, 2*gb, 2*gb+4095, make([]byte, 4096))
+	chunk := raCache.ChunkSize(h.path)
+	raCache.Put(h.path, 2*gb, 2*gb+chunk-1, make([]byte, chunk))
 	readBytes(t, h, 4096, 2*gb)
 	if got := rd.interrupts.Load(); got != 1 {
 		t.Fatalf("interrupts %d, want 1", got)
@@ -444,5 +445,35 @@ func TestPumpStrandedLargeShareBoundary(t *testing.T) {
 	if pumpStrandedAhead(math.MaxInt64, player, math.MaxInt64) ||
 		pumpStrandedAhead(math.MaxInt64, math.MaxInt64-gb, 3*gb) {
 		t.Fatal("large offset or share overflowed the reverse seek threshold")
+	}
+}
+
+func TestRollingLandingRequiresWholeChunk(t *testing.T) {
+	for _, resume := range []bool{false, true} {
+		for _, gap := range []int64{0, 1} {
+			t.Run(fmt.Sprintf("resume=%t/gap=%d", resume, gap), func(t *testing.T) {
+				fe, h, _ := rollingPlayback(t)
+				chunk := raCache.ChunkSize(h.path)
+				const start = 2 * gb
+				raCache.Put(h.path, start, start+mb-1, make([]byte, mb))
+				rollingDisplaced(h.path, h.ram.Generation(), start+mb+gap, start+chunk)
+				if resume {
+					h.state.Store(stateWarmup)
+					h.lastOff = -1
+				} else {
+					h.nativeReader = &fakeReader{}
+				}
+				// The requested 4 KiB is cached in either case. A one-byte
+				// hole earlier in the aligned landing still needs a fill.
+				readBytes(t, h, 4096, start+2*mb)
+				waitUntil(t, "landing check", flightFree(h.path, start))
+				calls := fe.blockCalls()
+				if gap == 0 {
+					engineQuiet(t, fe)
+				} else if len(calls) != 1 || calls[0] != (blockCall{h.hash, h.fileID, start, int(chunk)}) {
+					t.Fatalf("incomplete landing fetched %v", calls)
+				}
+			})
+		}
 	}
 }
