@@ -557,6 +557,31 @@ func TestForcedAnnounceTakesChangedTrackerValues(t *testing.T) {
 	})
 }
 
+// A shorter interval in a forced response must wake Run before its original timer fires.
+// Check the next HTTP request, since the stored interval alone can be correct while Run sleeps.
+func TestForcedAnnounceShorterIntervalWakesRun(t *testing.T) {
+	const shorter = 2 * time.Second
+	tr := newFakeTracker(t)
+	tr.set(func(ft *fakeTracker) { ft.interval = 8 * time.Second })
+	_, tor, _ := newPrivateTorrent(t, tr)
+	ts := scraperOf(t, tor)
+	settled(t, tr, ts, 1)
+	tr.set(func(ft *fakeTracker) { ft.interval = shorter })
+	sleepSinceLastAnnounce(ts, fakeMinInterval+100*time.Millisecond)
+	if n := tor.AnnounceWhenDue(); n != 1 {
+		t.Fatalf("forced announce sent %d, want 1", n)
+	}
+	done, wait, ok := ts.ann.nextWait()
+	if !ok || wait != shorter {
+		t.Fatalf("forced response: success=%v wait=%v, want success and %v", ok, wait, shorter)
+	}
+	settled(t, tr, ts, 3)
+	gap := tr.snapshot()[2].start.Sub(done)
+	if gap < shorter || gap > shorter+2*time.Second {
+		t.Fatalf("next regular request %v after forced completion, want %v plus up to 2s scheduling delay", gap, shorter)
+	}
+}
+
 // A forced announce is the torrent's last announce: the status line and the failed-announce
 // check read lastAnnounce, so it carries the forced announce's completion and next wait.
 func TestForcedAnnounceUpdatesLastAnnounce(t *testing.T) {
@@ -602,24 +627,37 @@ func TestForcedAnnounceTryBeginReturnsInsteadOfWaiting(t *testing.T) {
 	ts := scraperOf(t, tor)
 	settled(t, tr, ts, 1)
 	a := &ts.ann
+	lastDone := time.Now()
 	a.mu.Lock()
-	a.lastDone = time.Now()
+	a.lastDone = lastDone
 	a.mu.Unlock()
-	if retry, ok := ts.tryBegin(time.Hour); ok || retry != nil {
+	if retry, ok := ts.tryBegin(lastDone, time.Hour); ok || retry != nil {
 		t.Errorf("not due: ok=%v retry=%v, want false and no channel", ok, retry)
 	}
 	a.mu.Lock()
 	inFlight := a.inFlight
 	a.inFlight, a.done = true, make(chan struct{})
 	a.mu.Unlock()
-	if retry, ok := ts.tryBegin(0); ok || retry == nil {
+	if retry, ok := ts.tryBegin(lastDone, 0); ok || retry == nil {
 		t.Errorf("in flight: ok=%v retry=%v, want false and the in-flight channel", ok, retry)
 	}
 	a.mu.Lock()
 	a.inFlight = inFlight
 	a.mu.Unlock()
-	if _, ok := ts.tryBegin(0); !ok {
+	if _, ok := ts.tryBegin(lastDone, 0); !ok {
 		t.Error("control: a due tracker was not reserved")
+	}
+}
+
+// The old timer can win the select even when the forced completion is ready. A delayed
+// Run must not reserve using that timer's shorter interval after a longer one took effect.
+func TestForcedAnnounceStaleTimerCannotReserve(t *testing.T) {
+	var ts trackerScraper
+	ts.ann.lastDone, ts.ann.wait = time.Now().Add(-time.Minute), time.Second
+	previous, oldWait, _ := ts.ann.nextWait()
+	ts.ann.lastDone, ts.ann.wait = time.Now().Add(-2*time.Second), time.Hour
+	if retry, ok := ts.tryBegin(previous, oldWait); ok || retry != nil {
+		t.Fatal("stale timer should recalculate without reserving or waiting")
 	}
 }
 

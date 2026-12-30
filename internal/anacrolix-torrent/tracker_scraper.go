@@ -34,9 +34,10 @@ type trackerScraper struct {
 // announceState is the one per-tracker record Run and announceWhenDue share. mu is a leaf lock:
 // nothing is acquired while holding it, and it is never held across an announce.
 type announceState struct {
-	mu       sync.Mutex
-	inFlight bool
-	done     chan struct{} // closed when the announce in flight finishes
+	mu         sync.Mutex
+	inFlight   bool
+	done       chan struct{} // closed when the announce in flight finishes
+	forcedDone chan struct{} // wakes Run when a forced announce changes its deadline
 	// The completion of the last announce of either kind, and how long after it the next regular
 	// announce may start.
 	lastDone time.Time
@@ -68,14 +69,15 @@ func (a *announceState) releaseLocked() {
 // passed since the last announce of either kind. Otherwise it returns false, with a channel that
 // fires when the announce in flight ends, or nil when Run should recalculate at once: a forced
 // announce moved the last announce, and the new wait must see wantPeers like any other.
-func (me *trackerScraper) tryBegin(interval time.Duration) (retry <-chan struct{}, ok bool) {
+func (me *trackerScraper) tryBegin(lastDone time.Time, interval time.Duration) (retry <-chan struct{}, ok bool) {
 	a := &me.ann
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.inFlight {
 		return a.done, false
 	}
-	if time.Until(a.lastDone.Add(interval)) > 0 {
+	// The old timer can win the select even when forcedDone is ready.
+	if !a.lastDone.Equal(lastDone) || time.Until(lastDone.Add(interval)) > 0 {
 		return nil, false
 	}
 	a.reserveLocked()
@@ -162,6 +164,11 @@ func (me *trackerScraper) announceWhenDue(ctx context.Context) bool {
 	}
 	a.record(ar, wait)
 	a.releaseLocked()
+	// A pending wake suffices: Run reads the latest result, including a failed announce.
+	select {
+	case a.forcedDone <- struct{}{}:
+	default:
+	}
 	a.mu.Unlock()
 
 	ar.Interval = wait
@@ -446,7 +453,9 @@ func (me *trackerScraper) Run() {
 
 	// The first announce takes the reservation outright: a forced announce needs a successful
 	// one before it may start.
+	forcedDone := make(chan struct{}, 1)
 	me.ann.mu.Lock()
+	me.ann.forcedDone = forcedDone
 	me.ann.reserveLocked()
 	me.ann.mu.Unlock()
 
@@ -487,6 +496,8 @@ func (me *trackerScraper) Run() {
 		select {
 		case <-me.t.closed.Done():
 			return
+		case <-forcedDone:
+			goto recalculate
 		case <-reconsider:
 			// Recalculate the interval.
 			goto recalculate
@@ -495,7 +506,7 @@ func (me *trackerScraper) Run() {
 
 		// Due. Start only when no forced announce is in flight and none has completed since
 		// the wait was computed; otherwise wait again.
-		retry, ok := me.tryBegin(interval)
+		retry, ok := me.tryBegin(lastDone, interval)
 		if !ok {
 			if retry != nil {
 				select {
