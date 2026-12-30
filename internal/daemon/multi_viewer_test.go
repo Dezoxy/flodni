@@ -401,3 +401,133 @@ func TestMultiViewerSecondaryRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestMultiViewerReconfirmAfterAnonymousStop(t *testing.T) {
+	for _, tt := range []struct {
+		name                    string
+		plays, refreshed, stops []string
+	}{
+		{"both return", []string{"a", "b"}, []string{"a", "b"}, []string{"a", "b"}},
+		{"only one returns", []string{"a", "b"}, []string{"a"}, []string{"a"}},
+		{"unconfirmed leaves first", []string{"a", "b"}, []string{"a"}, []string{"b", "a"}},
+		{"two of three return", []string{"a", "b", "c"}, []string{"b", "a"}, []string{"b", "a"}},
+		{"all three return", []string{"a", "b", "c"}, []string{"c", "a", "b"}, []string{"c", "b", "a"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path, _ := playedEnv(t)
+			for _, id := range tt.plays {
+				viewerEvent(t, "play", id)
+			}
+			viewerEvent(t, "stop", "")
+			for _, id := range tt.refreshed {
+				viewerEvent(t, "play", id)
+			}
+			ps, _ := app.playbackRegistry.Load(path)
+			if paired := ps.(*PlaybackState).multipleViewers(); paired != (len(tt.refreshed) > 1) {
+				t.Errorf("multiple viewers after reconfirmation = %v", paired)
+			}
+			for i, id := range tt.stops {
+				viewerEvent(t, "stop", id)
+				if alive := playbackConfirmed(path); alive != (i < len(tt.stops)-1) {
+					t.Fatalf("stop %d, confirmed %v", i, alive)
+				}
+			}
+		})
+	}
+}
+
+func TestMultiViewerAnonymousReceiptLifetime(t *testing.T) {
+	var e viewerEvidence
+	start := time.Now()
+	at := func(n int) time.Time { return start.Add(time.Duration(n) * time.Second) }
+	e.record(1, at(0), true)
+	e.record(2, at(1), true)
+	e.preserve(0, at(2), false, false)
+	e.record(1, at(3), true)
+	e.record(1, at(1), true) // late, older confirmation
+	if got := e.active(at(4)); got != 1 {
+		t.Fatalf("stale confirmation restored a viewer: %d", got)
+	}
+	e.record(3, at(4), true)
+	if got := e.active(at(4)); got != 2 {
+		t.Fatalf("new viewer lost: %d", got)
+	}
+	if got := e.active(at(1).Add(viewerLifetime)); got != 2 {
+		t.Fatalf("expired receipt discounted a fresh viewer: %d", got)
+	}
+	// The second departure can apply to a newer group. Refreshing the
+	// first group must not carry two discounts over to the later one.
+	e.preserve(0, at(5), false, false)
+	e.record(2, at(6), true)
+	e.record(1, at(7), true)
+	if got := e.active(at(8)); got != 2 {
+		t.Fatalf("departures overlapped fresh receipts: %d", got)
+	}
+	for i := 4; i <= maxViewerEvidence*2; i++ {
+		e.record(uint64(i), at(i+8), true)
+	}
+	if got := e.active(at(60)); got != maxViewerEvidence {
+		t.Fatalf("displaced receipts discounted new viewers: %d", got)
+	}
+}
+
+func TestMultiViewerExpiredGroupCannotAbsorbLaterDeparture(t *testing.T) {
+	var e viewerEvidence
+	start := time.Now()
+	at := func(n int) time.Time { return start.Add(time.Duration(n) * time.Second) }
+	e.record(1, start.Add(-viewerLifetime+3*time.Second), true)
+	e.record(2, at(1), true)
+	e.preserve(0, at(2), false, false)
+	// The first receipt expires. The second group has three candidates
+	// and two departures, one from each group.
+	e.record(3, at(4), true)
+	e.record(4, at(5), true)
+	e.preserve(0, at(6), false, false)
+	e.record(2, at(7), true)
+	e.record(3, at(8), true)
+	if got := e.active(at(9)); got != 2 {
+		t.Fatalf("later departure lost when older receipt expired: %d", got)
+	}
+}
+
+func TestMultiViewerDelayedAnonymousStopAfterResume(t *testing.T) {
+	for _, oldStopsFirst := range []bool{false, true} {
+		var e viewerEvidence
+		start := time.Now()
+		e.record(1, start, true)
+		e.record(2, start, true)
+		e.record(2, start.Add(2*time.Second), false)
+		e.preserve(0, start.Add(time.Second), false, false)
+		if got := e.active(start.Add(2 * time.Second)); got != 1 {
+			t.Errorf("older anonymous stop left %d viewers, want only the newer resume", got)
+		}
+		if oldStopsFirst && !e.preserve(1, start.Add(3*time.Second), false, false) {
+			t.Fatal("late anonymous stop consumed a newer resume")
+		}
+		if e.preserve(2, start.Add(4*time.Second), false, false) {
+			t.Fatal("stale evidence prevented final stop")
+		}
+	}
+}
+
+func TestMultiViewerLateConfirmationsBeforeDeparture(t *testing.T) {
+	var e viewerEvidence
+	start := time.Now()
+	e.record(1, start, true)
+	e.record(2, start, true)
+	e.preserve(0, start.Add(2*time.Second), false, false)
+	e.record(1, start.Add(time.Second), true)
+	e.record(2, start.Add(time.Second), true)
+	if got := e.active(start.Add(3 * time.Second)); got != 1 {
+		t.Fatalf("delayed confirmations predating a stop restored a viewer: %d", got)
+	}
+	for i := range maxViewerEvidence * 3 {
+		now := start.Add(time.Duration(4+i) * time.Second)
+		e.record(1, now, true)
+		e.record(2, now, true)
+		e.preserve(0, now.Add(time.Millisecond), false, false)
+		if len(e.unassigned) > maxViewerEvidence || e.active(now.Add(time.Millisecond)) != 1 {
+			t.Fatalf("departure history grew or masked new receipts on cycle %d", i)
+		}
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"hash/maphash"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -71,50 +72,87 @@ type viewerReceipt struct {
 
 type viewerEvidence struct {
 	receipts   []viewerReceipt
-	unassigned int
+	unassigned []time.Time // anonymous departures, oldest receipt first
 	departed   bool
 }
 
 func (e *viewerEvidence) active(now time.Time) int {
+	// A delayed stop may already have newer owners. Include them in the
+	// count, but never charge a departure against a later confirmation.
+	cutoff := now.Add(-viewerLifetime)
 	count := 0
 	for _, r := range e.receipts {
-		if !r.stopped && now.Sub(r.at) < viewerLifetime {
+		if !r.stopped && r.at.After(cutoff) {
 			count++
 		}
 	}
-	return max(count-e.unassigned, 0)
+	// Each later stop can match all the candidates of the earlier ones.
+	// Reserve the narrowest choices first, one receipt per departure.
+	used := 0
+	for _, stop := range e.unassigned {
+		eligible := 0
+		for _, r := range e.receipts {
+			if !r.stopped && r.at.After(cutoff) && !r.at.After(stop) {
+				eligible++
+			}
+		}
+		if eligible > used {
+			used++
+		}
+	}
+	return count - used
+}
+
+func (e *viewerEvidence) anonymousStop(at time.Time) {
+	// With at most 16 receipts, only the 16 newest stops can matter.
+	if len(e.unassigned) < maxViewerEvidence {
+		e.unassigned = append(e.unassigned, at)
+	} else if at.After(e.unassigned[0]) {
+		e.unassigned[0] = at
+	}
+	slices.SortFunc(e.unassigned, time.Time.Compare)
 }
 
 func (e *viewerEvidence) record(id uint64, at time.Time, play bool) {
-	if play {
-		e.departed = false
-	}
-	if id == 0 {
+	if id != 0 && !e.recordViewer(id, at) {
 		return
 	}
+	if play && (len(e.unassigned) == 0 || at.After(e.unassigned[len(e.unassigned)-1])) {
+		e.departed = false
+	}
+}
+
+func (e *viewerEvidence) recordViewer(id uint64, at time.Time) bool {
+	v := viewerReceipt{id: id, at: at}
 	oldest := 0
 	for i, r := range e.receipts {
 		if r.id == id {
-			if at.After(r.at) {
-				e.receipts[i] = viewerReceipt{id: id, at: at}
+			if !at.After(r.at) {
+				return false
 			}
-			return
+			e.receipts[i] = v
+			return true
 		}
 		if r.at.Before(e.receipts[oldest].at) {
 			oldest = i
 		}
 	}
-	v := viewerReceipt{id: id, at: at}
 	if len(e.receipts) < maxViewerEvidence {
 		e.receipts = append(e.receipts, v)
-	} else {
+	} else if at.After(e.receipts[oldest].at) {
 		e.receipts[oldest] = v
+	} else {
+		return false
 	}
+	return true
 }
 
 func (e *viewerEvidence) preserve(id uint64, at time.Time, multipleReaders, newerPlay bool) bool {
-	before := e.active(at)
 	for i, r := range e.receipts {
+		// A resume also confirms a viewer without advancing SessionStart.
+		if !r.stopped && at.Before(r.at) {
+			newerPlay = true
+		}
 		if r.id != id || at.Sub(r.at) >= viewerLifetime {
 			continue
 		}
@@ -123,19 +161,20 @@ func (e *viewerEvidence) preserve(id uint64, at time.Time, multipleReaders, newe
 		}
 		// Consume this receipt even when a newer play protects the file.
 		// The same two open handles cannot veto the final stop twice.
-		keep := before > 1 || newerPlay || multipleReaders && !e.departed
-		e.receipts[i].stopped = true
-		e.receipts[i].at = at
+		e.receipts[i] = viewerReceipt{id: id, at: at, stopped: true}
+		keep := e.active(at) > 0 || newerPlay || multipleReaders && !e.departed
 		e.departed = true
 		return keep
 	}
 	// An anonymous single-player stop retains its original semantics.
 	// A later identified or independently observed player is protected.
-	if newerPlay && (id != 0 || before > 0 || multipleReaders) {
-		return true
-	}
+	before := e.active(at)
 	if before > 1 {
-		e.unassigned++
+		// Even a delayed stop can account for an earlier viewer while
+		// another viewer's newer play or resume keeps the file open.
+		e.anonymousStop(at)
+	} else if newerPlay && (id != 0 || before > 0 || multipleReaders) {
+		return true
 	} else if !multipleReaders || e.departed {
 		return false
 	}
