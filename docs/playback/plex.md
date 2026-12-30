@@ -23,20 +23,46 @@ fails, the features are just inactive.
   401 and nothing is counted. A webhook counts when it is a play or resume
   of a movie or an episode. It is matched when it resolves to one file of
   the library.
-- **How a webhook is matched.** Plex Media Server's own webhook names no
-  file: its `Metadata` has no `Media`, `Part` or `file` (seen on a live
-  server). So a play from Plex is matched by steps 3 to 5 below, and steps 1
-  and 2 apply only to a sender that includes the path, in Plex's JSON shape
-  (`Metadata.Media[].Part[].file`; see "Other senders"). The first match
-  wins: (1) the base name of a reported path, byte for byte, against the
-  registered files; (2) with
-  `plex_path_map` set, the stub name behind a library symlink (below);
-  (3) the IMDb id; (4) when only a library type and an IMDb id are known, the
-  one registered file of that type with no id yet; (5) a fuzzy title match,
-  which can pick the wrong file. When several files tie on the title and the
-  webhook carries a year, only those whose name holds that year stay ("Alien"
-  is a substring of "Aliens"). A play is confirmed and marked played only for
-  the file the match resolved to.
+- **Verified TV episode links (implemented).** When a show webhook names
+  one media version with one `.mkv` part, Core checks whether `plex_path_map`
+  resolves it through a library symlink to a torrent under `tv/` with
+  `warm_policy` set to `normal`. Core verifies the physical stub. A play,
+  resume or stop normally requires a registered file with the same path,
+  torrent hash, file index and size. A conflicting file name, a shared
+  IMDb id, the IMDb bootstrap and a fuzzy title match cannot redirect
+  the event to another episode.
+
+  **Stop after restart.** SQLite restores a playback confirmation with
+  the path and torrent hash but no file index. Before the first reopen,
+  a stop with that exact mapped path and hash can clear the confirmation
+  only if the path has no active or paused session, conflicting target, open
+  handle or pump. This exception cannot confirm a play or resume, mark
+  a file played or override a conflicting file identity.
+
+  Once Core registers the full matching file identity, the usual rules
+  apply. This includes a reader that resolved the file under `cold`
+  policy before the policy changed to `normal`. A cold handle still
+  cannot claim a pending start at Open.
+
+  A matched play or resume counts as `basename` if the reported file name
+  equals the stub's name and `path_map` otherwise. Only that episode can
+  be marked played. If the registration is missing or stale, the start
+  counts as unmatched and can wait up to five seconds for the same file
+  to open. Stops still cancel pending starts under the player identity
+  rules below.
+- **Other webhooks.** Movies, shows with multiple versions or parts and
+  events without a verified TV link use the usual matching order. Steps
+  1 and 2 require a sender that includes `Metadata.Media[].Part[].file`.
+  Plex Media Server's own webhook carried no file path in a live check,
+  so it used steps 3 to 5.
+
+  Core tries (1) the reported file's base name, byte for byte, (2) the
+  mapped symlink target's base name, (3) the IMDb id, (4) for a play or
+  resume with an IMDb id, the only registered file of that library type
+  with no id yet (bootstrap), then (5) a fuzzy title match. The first
+  match wins. A fuzzy match can pick the wrong file. When several files
+  tie on the title and the webhook carries a year, only those whose name
+  holds that year stay ("Alien" is a substring of "Aliens").
 - **`plex_path_map`** in `config.json` (default empty = off, read live) is for
   a library of Sonarr or Radarr named symlinks into the mount, where the
   media server's file name never equals the stub's (`Show Name - S01E02 -
@@ -44,24 +70,19 @@ fails, the features are just inactive.
   media server path prefix to the path of the same files inside this
   container, for example `{"/movies/": "/media/movies/", "/series/":
   "/media/series/"}`; both sides must be absolute, and an entry that is not
-  is logged as a `WARNING` and ignored. Only when no file name matched, each
-  reported path is taken through the longest matching prefix, checked once
-  with `lstat`, and when it is a symlink its target's base name is matched
-  against the registered files like a file name (a relative target is read
-  against the link's folder). It does not walk directories or follow a chain,
-  and a missing path or a regular file matches nothing, so the later steps
-  run as without it. The same name decides which file a play marks as played
-  (the strictness of that choice is unchanged) and which file a stop
-  releases. Use it when
+  is logged as a `WARNING` and ignored. For step 2, Core uses the longest
+  matching prefix and checks each mapped path with `lstat`. For a symlink
+  it compares the target's base name with the registered file names.
+  It resolves relative targets from the link's folder. It does not walk
+  directories or follow a chain. A missing path or regular file gives
+  no match at this step. Use the map when
   `flodni_playback_webhooks_received_total{matched="false"}` moves for a
   library of symlinks; the library must be mounted read-only in this container
   at the mapped path. The lookup is meant for a local (not network) library
   bind and runs inline in the webhook handler, at most 8 paths per webhook: a
   hung mount delays that webhook. Prefixes and targets are cleaned at load;
   a prefix given twice keeps the first in sorted order, with a warning.
-  Unit-tested against symlinks in a temporary folder. It never matches a
-  webhook Plex Media Server sends, which names no path (above); it needs a
-  sender that does.
+  Unit-tested against symlinks in a temporary folder.
 - **Play before Open.** An unmatched play or resume can arrive just before
   the torrent file opens. Core can hold 32 pending paths in memory.
   Each path can track up to 16 player fingerprints. The first receipt
@@ -141,7 +162,7 @@ fails, the features are just inactive.
   - `Metadata.librarySectionType`: `movie` or `show` (not `episode`);
     anything else is ignored.
   - `Metadata.Media[].Part[].file`: the file's path in the sender's library,
-    for steps 1 and 2.
+    for verified TV links and steps 1 and 2.
   - For the fallbacks: `Metadata.title`, `grandparentTitle`, `year`,
     `parentIndex` and `index`. Numbers may be quoted.
   - An IMDb id anywhere in the body as `"imdb://tt…"`, for example

@@ -32,12 +32,23 @@ the feature off by default. Review the
 and [rollout steps](../bridge/readiness.md#enabling-torrent-readiness) before
 enabling it.
 
+## TV episode webhook matching
+
+This source pairs `core-v2026.12.41` with the unchanged
+[`dashboard-v2026.12.12`](../../dashboard/VERSION) and
+[`bridge-v2026.12.8`](../../bridge/VERSION). Verify the Core release and
+image digest before deployment. No configuration change is needed.
+
+When a [webhook](../playback/plex.md#play-webhook) names one TV part and
+Core verifies its mapped library link to a warm torrent, only that episode
+can receive the play, resume or stop. A conflicting file name or shared
+series metadata can no longer select another episode. If the file has yet
+to open, Core can hold a play or resume for up to five seconds.
+
 ## Shared playback buffers
 
-This source pairs `core-v2026.12.40` with
-[`dashboard-v2026.12.12`](../../dashboard/VERSION).
-Keep [`bridge-v2026.12.8`](../../bridge/VERSION) unchanged.
-Verify both new releases and their image digests before deployment.
+The pairing for this feature was `core-v2026.12.40`,
+`dashboard-v2026.12.12` and `bridge-v2026.12.8`.
 
 Core prefers to keep up to 128 MiB of
 [continuous RAM data](../playback/read-ahead.md#read-ahead-cache) at

@@ -999,6 +999,7 @@ func publishOpenHandle(h *MkvHandle, state *PlaybackState, session *TTFFSession)
 		if !state.OpenedAt.Before(prior.OpenedAt) {
 			prior.OpenedAt = state.OpenedAt
 		}
+		prior.restored = false
 		prior.IsStopped = false
 		prior.coldStub = state.coldStub
 		if h.cold != nil {

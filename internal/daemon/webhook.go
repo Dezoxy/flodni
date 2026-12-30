@@ -111,53 +111,86 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if payload.Event == "media.play" || payload.Event == "media.resume" {
-		targetTitle := strings.ToLower(payload.Metadata.Title)
-		seriesTitle := strings.ToLower(payload.Metadata.GrandparentTitle)
-		snap := app.linked.snapshot() // one read of the set for the match and the mark
-		targetYear := payload.Metadata.Year.v
+	start := payload.Event == "media.play" || payload.Event == "media.resume"
+	if !start && payload.Event != "media.stop" {
+		return
+	}
+	section := payload.Metadata.LibrarySectionType
+	targetTitle := strings.ToLower(payload.Metadata.Title)
+	seriesTitle := strings.ToLower(payload.Metadata.GrandparentTitle)
+	snap := app.linked.snapshot() // one read of the set for the match and the mark
+	// Plex can send both lowercase "guid" and capital "Guid" fields.
+	webhookImdbID := ""
+	if m := reImdbID.FindStringSubmatch(payloadStr); len(m) > 1 {
+		webhookImdbID = m[1]
+	}
+	var basenames, files []string
+	for _, m := range payload.Metadata.Media {
+		for _, p := range m.Part {
+			files = append(files, p.File)
+			if b := filepath.Base(p.File); b != "" && b != "." {
+				basenames = append(basenames, b)
+			}
+		}
+	}
 
+	single := len(payload.Metadata.Media) == 1 && len(files) == 1
+	var target earlyPlexTarget
+	var protected string
+	if !start {
+		var stopViewer uint64
+		if single {
+			stopViewer = payload.Player.id
+		}
+		protected, target = app.earlyPlex.stop(r.Context(), files, section, received, stopViewer)
+	}
+	// Snapshot before resolving a start. An Open racing the lookup must
+	// still claim the ticket with the full handoff checks.
+	entries := snapshotPlaybackEntries()
+	if start && single && section == "show" {
+		target, _ = resolveEarlyPlex(files[0])
+	}
+	verified := single && section == "show" && target.section == "show"
+	mappedNames := lazyPathMapStubNames(files)
+	var exactMatch string
+	var exactState *PlaybackState
+	var episode *earlyPlexTarget
+	matchRule := ruleNone
+	if verified {
+		// A mapped episode is authoritative even when it hasn't opened.
+		// Keep the same target for the player label and played mark.
+		if exactState = target.registered(entries, !start); exactState != nil {
+			episode = &target
+			exactMatch = target.path
+			base := filepath.Base(target.path)
+			if basenames[0] == base {
+				matchRule = ruleBasename
+			} else {
+				matchRule = rulePathMap
+				basenames = nil
+			}
+			mappedNames = func() []string { return []string{base} }
+		}
+	} else {
+		exactMatch, exactState, matchRule = findExactMatchRule(
+			exactMatchKeys{imdbID: webhookImdbID, basenames: basenames, mappedBasenames: mappedNames, linked: snap,
+				section: section, season: payload.Metadata.ParentIndex, episode: payload.Metadata.Index},
+			entries,
+		)
+	}
+
+	if start {
+		targetYear := payload.Metadata.Year.v
 		logger.Debug(fmt.Sprintf("[DEBUG] Webhook for '%s' / '%s' (%d). Current registry:", targetTitle, seriesTitle, targetYear), "target_title", targetTitle, "series_title", seriesTitle, "target_year", targetYear)
 		app.playbackRegistry.Range(func(key, value interface{}) bool {
 			logger.Debug(fmt.Sprintf("  - Registered: %s", key.(string)))
 			return true
 		})
 
-		// Two-pass matching: exact first (filename, IMDB), fuzzy only as fallback.
-		// The hash suffix is not a key: season-pack episodes share it (HashPrefix =
-		// hash[:8]), so a suffix-only match can bind the wrong episode.
-
-		// Extract IMDB ID via regex on raw payload (struct unmarshal would cause UnmarshalTypeError
-		// due to Plex sending both lowercase "guid" and capital "Guid" fields).
-		webhookImdbID := ""
-		if m := reImdbID.FindStringSubmatch(payloadStr); len(m) > 1 {
-			webhookImdbID = m[1]
-		}
-
-		// Pass 1: Exact matches only (filename, IMDB ID).
-		var basenames, files []string
-		for _, m := range payload.Metadata.Media {
-			for _, p := range m.Part {
-				files = append(files, p.File)
-				if b := filepath.Base(p.File); b != "" && b != "." {
-					basenames = append(basenames, b)
-				}
-			}
-		}
-		// plex_path_map: library symlinks into the mount, resolved only when no file
-		// name matched; nil with the key empty.
-		mappedNames := lazyPathMapStubNames(files)
-		entries := snapshotPlaybackEntries()
-		exactMatch, exactState, matchRule := findExactMatchRule(
-			exactMatchKeys{imdbID: webhookImdbID, basenames: basenames, mappedBasenames: mappedNames, linked: snap,
-				section: payload.Metadata.LibrarySectionType, season: payload.Metadata.ParentIndex, episode: payload.Metadata.Index},
-			entries,
-		)
-
 		// Pass 1c: IMDB bootstrap — if webhookImdbID is available but no state has it yet,
 		// find the unique registered path of the matching library type with empty ImdbID.
 		// One-time bootstrap: saves webhookImdbID into state so future sessions match via 0a.
-		if exactMatch == "" && webhookImdbID != "" {
+		if !verified && exactMatch == "" && webhookImdbID != "" {
 			sectionDir := ""
 			switch payload.Metadata.LibrarySectionType {
 			case "show":
@@ -189,7 +222,7 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Pass 2: Fuzzy matches only if no exact match found.
-		if exactMatch == "" {
+		if !verified && exactMatch == "" {
 			f := fuzzyMatch(snap, payload.Metadata.LibrarySectionType, targetTitle, seriesTitle, payload.Metadata.Year, payload.Metadata.ParentIndex, payload.Metadata.Index)
 			exactMatch, exactState = f.path, f.state
 			if exactMatch != "" {
@@ -213,7 +246,7 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 				warming = warmNext.event(exactMatch, received)
 			}
 			viewer := exactViewer(payload.Player.id, exactMatch, matchRule, len(files), entries)
-			started, accepted := app.earlyPlex.confirmViewerMatched(exactMatch, exactState, received, payload.Event == "media.play", viewer, warming)
+			started, accepted := app.earlyPlex.confirmViewerMatched(exactMatch, exactState, received, payload.Event == "media.play", viewer, episode, warming)
 			if !accepted || exactState.superseded() {
 				w.WriteHeader(http.StatusOK)
 				return
@@ -254,6 +287,9 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 					w.WriteHeader(http.StatusOK)
 					return
 				}
+				if verified && (chosen.path != target.path || chosen.key.Hash != target.file.hash || chosen.key.FileIdx != target.file.fileID) {
+					ok = false
+				}
 				countConfirmedPlay(chosen.path, chosen.key, ok)
 				if ok && warmNext != nil {
 					var interest *nextInterest
@@ -286,57 +322,27 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		// After the confirmation, never before it: this stamp writes to SQLite when its
 		// hourly write is due (usually the first webhook of a play), and a read held by
 		// budgetGate waits for the confirmation above, not for the database.
-		if matchRule == ruleNone && len(payload.Metadata.Media) == 1 && len(files) == 1 {
+		if matchRule == ruleNone && single {
 			// Stamp the receipt first, but don't spend the handoff window
 			// waiting for SQLite before the file can claim this start.
 			at, due := webhookStatus.stamp(&webhookStatus.unmatched)
-			app.earlyPlex.offer(r.Context(), files[0], payload.Metadata.LibrarySectionType, received, payload.Event == "media.play", payload.Player.id)
+			if verified {
+				app.earlyPlex.offerTarget(r.Context(), target, received, payload.Event == "media.play", payload.Player.id)
+			} else if section == "movie" {
+				app.earlyPlex.offer(r.Context(), files[0], section, received, payload.Event == "media.play", payload.Player.id)
+			}
 			if due {
 				webhookStatus.persist(markPlayWebhookUnmatched, at)
 			}
 		} else {
 			webhookStatus.noteWebhook(exactMatch != "" && exactState != nil)
 		}
-	} else if payload.Event == "media.stop" {
-		targetTitle := strings.ToLower(payload.Metadata.Title)
-		seriesTitle := strings.ToLower(payload.Metadata.GrandparentTitle)
-		snap := app.linked.snapshot() // one read of the set for the match and the mark
-
-		stopImdbID := ""
-		if m := reImdbID.FindStringSubmatch(payloadStr); len(m) > 1 {
-			stopImdbID = m[1]
-		}
-
-		var basenames, files []string
-		for _, m := range payload.Metadata.Media {
-			for _, p := range m.Part {
-				files = append(files, p.File)
-				if b := filepath.Base(p.File); b != "" && b != "." {
-					basenames = append(basenames, b)
-				}
-			}
-		}
-
-		var stopViewer uint64
-		if len(payload.Metadata.Media) == 1 && len(files) == 1 {
-			stopViewer = payload.Player.id
-		}
-		protected := app.earlyPlex.stop(r.Context(), files, payload.Metadata.LibrarySectionType, received, stopViewer)
-
-		// Pass 1: Exact matches (filename, plex_path_map stub name, IMDB ID) — never the
-		// shared hash suffix.
-		entries := snapshotPlaybackEntries()
-		mappedNames := lazyPathMapStubNames(files)
-		stopMatch, stopState, stopRule := findExactMatchRule(
-			exactMatchKeys{imdbID: stopImdbID, basenames: basenames, mappedBasenames: mappedNames, linked: snap,
-				section: payload.Metadata.LibrarySectionType, season: payload.Metadata.ParentIndex, episode: payload.Metadata.Index},
-			entries,
-		)
-
+	} else {
+		stopMatch, stopState, stopRule := exactMatch, exactState, matchRule
 		stopMatchFromFuzzy := false
 
 		// Pass 2: Fuzzy matches only if no exact match.
-		if stopMatch == "" {
+		if !verified && stopMatch == "" {
 			f := fuzzyMatch(snap, payload.Metadata.LibrarySectionType, targetTitle, seriesTitle, payload.Metadata.Year, payload.Metadata.ParentIndex, payload.Metadata.Index)
 			stopMatch, stopState = f.path, f.state
 			stopMatchFromFuzzy = f.path != "" && !f.linked
@@ -368,14 +374,14 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		// A linked match is trusted only when the file is the episode or the movie year the webhook says.
 		linkedStop := stopRule == ruleLinked && fileAgrees(stopMatch, payload.Metadata.LibrarySectionType, payload.Metadata.ParentIndex, payload.Metadata.Index, payload.Metadata.Year)
 		imdbUnique := false
-		if stopMatch != "" && !matchByBasename && !stopMatchFromFuzzy && stopImdbID != "" {
+		if stopMatch != "" && !matchByBasename && !stopMatchFromFuzzy && webhookImdbID != "" {
 			n := 0
 			app.playbackRegistry.Range(func(_, v interface{}) bool {
 				ps, ok := v.(*PlaybackState)
 				if !ok || ps == nil {
 					return true
 				}
-				if ps.GetImdbID() == stopImdbID {
+				if ps.GetImdbID() == webhookImdbID {
 					n++
 				}
 				return n <= 1
@@ -410,7 +416,7 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 				len(files) == 1 && (stopRule == ruleBasename || stopRule == rulePathMap) {
 				warming = warmNext.stopEvent(stopMatch, entries, received)
 			}
-			stoppedAt := stopState.stopViewerWebhook(stopMatch, received, viewer, warming)
+			stoppedAt := stopState.stopMatchedViewer(stopMatch, received, viewer, episode, warming)
 			if stoppedAt.IsZero() {
 				w.WriteHeader(http.StatusOK)
 				return
