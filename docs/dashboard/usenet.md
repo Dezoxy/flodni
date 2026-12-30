@@ -51,13 +51,41 @@ queue. Expand **Library reads** when Core reports read measurements.
   download adds no miss. Each hit percentage uses its own hits and
   misses. With no lookups there is no percentage.
 - **Catalog** compares known manifest and temporary file bytes with the
-  configured quota. **Window cache** compares allocations with its own
-  limit. Unknown usage has no bar. Counters stay hidden for components
-  that are disabled or unavailable.
+  configured quota, up to 2 GiB. **Space left** is the remaining quota
+  for new manifests. **Window cache** has a separate limit for playback
+  data. Unknown usage has no bar. Counters stay hidden for components that
+  are disabled or unavailable.
 - **Warmup** shows the current queue, in-flight work and pause state.
   Estimated bytes cover attempted fetches. Fetched bytes count returned
   decoded payloads. The cache and warmup event counters accumulate since
   Core started. Expand **More warmup counters** for additional outcomes.
+
+### Catalog maintenance
+
+**Implemented in source.** Expand **Storage & warmup** for the most
+recent [offline maintenance](../deploy/usenet.md#offline-catalog-maintenance)
+report that Core loaded at startup.
+The [report](storage-api.md#catalog-maintenance) shows the age at refresh.
+**Overdue** means the check is more than 36 hours old. **Deferred** and
+**Failed** show no inventory. No report can mean an older Core, a missing
+file or an invalid report. Dashboard cannot move, restore or delete files.
+
+Each inventory row gives a manifest count and size at the end of the run.
+The live catalog above can change between checks.
+
+- **Referenced** counts manifests protected by a detected reference.
+  **Unlinked** includes **Eligible**, the subset that passed the configured
+  grace period of at least 14 days. The eligible size previews how much
+  catalog space could be recovered. A future pass rechecks references
+  and can move fewer files under its daily limits.
+- **Quarantined** files can be restored. They still consume disk space
+  outside the active quota. **Moved this run** and **Restored this run**
+  count only changes made during that pass.
+- **Net growth per day** compares active bytes over up to seven days of
+  checks. It can be negative. Fewer than 23 hours of history leaves it
+  unknown. **Estimated time to quota** uses the space left at that check
+  and positive growth, rounded up to whole days. An overdue report or
+  changed quota hides the estimate.
 
 ### Article transfers
 

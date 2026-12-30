@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+	"time"
 
 	"flodni/internal/usenet"
+	"flodni/internal/usenet/retention"
 	"flodni/internal/usenetcache"
 	"flodni/internal/warmup"
 )
@@ -142,6 +144,55 @@ func TestDashboardStorageLegacyFailure(t *testing.T) {
 	cache := summarizeCache(warmup.StartInfo{LegacyRequested: true}, addWarmer.Stats())
 	if !cache.Enabled || !cache.Degraded || cache.Ready || cache.TrackedBytes != nil {
 		t.Fatalf("legacy disk failure: %+v", cache)
+	}
+}
+
+func TestDashboardCatalogRetirement(t *testing.T) {
+	a := setupDashboardStorage(t)
+	lib, err := usenet.OpenWithQuota(t.TempDir(), dashboardNoFetch{}, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	r := retention.Report{Version: 1, AsOf: now.Add(-time.Hour), Mode: "apply", Status: "ok",
+		GraceDays: 14, QuotaBytes: 1 << 20, Active: retention.Total{Count: 1, Bytes: 100},
+		Referenced: retention.Total{Count: 1, Bytes: 100}}
+	a.usenet = &usenetRuntime{enabled: true, library: lib, retention: &r}
+	if n := testing.AllocsPerRun(100, func() { _ = summarizeRetirement(&r, now) }); n != 0 {
+		t.Fatalf("report sampling allocated %.0f times", n)
+	}
+	_, row := dashboardStorageRows(t)
+	report := row["retirement"].(map[string]any)
+	stats := report["stats"].(map[string]any)
+	if len(report) != 4 || report["age_seconds"].(float64) < 3600 || report["mode"] != "apply" ||
+		report["status"] != "ok" || len(stats) != 11 || stats["grace_days"] != float64(14) ||
+		stats["growth_bytes_per_day"] != nil || stats["days_to_quota"] != nil ||
+		stats["referenced"].(map[string]any)["bytes"] != float64(100) {
+		t.Fatal("wrong report projection or extra private fields")
+	}
+	for _, status := range []string{"deferred", "failed"} {
+		r.Status = status
+		_, row = dashboardStorageRows(t)
+		report = row["retirement"].(map[string]any)
+		if len(report) != 3 || report["status"] != status {
+			t.Fatal("incomplete pass exposed counts")
+		}
+	}
+	r.Status = "ok"
+	for _, change := range []func(*retention.Report){
+		func(r *retention.Report) { r.Mode = "private" },
+		func(r *retention.Report) { r.Mode = "preview" },
+		func(r *retention.Report) { r.Status = "private" },
+		func(r *retention.Report) { r.Active.Bytes++ },
+		func(r *retention.Report) { r.AsOf = now.Add(time.Hour) },
+	} {
+		bad := r
+		change(&bad)
+		a.usenet.retention = &bad
+		_, row = dashboardStorageRows(t)
+		if _, ok := row["retirement"]; ok || row["ready"] != true {
+			t.Fatal("bad maintenance report affected catalog readiness or reached viewer")
+		}
 	}
 }
 

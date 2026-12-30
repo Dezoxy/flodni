@@ -18,6 +18,16 @@ across article boundaries and at the end matched. Further admission
 failed without changing the catalog. This measures a local fixture
 with a simulated source. It does not establish provider availability.
 
+**[IMPLEMENTED]**
+[Offline maintenance](deploy/usenet.md#offline-catalog-maintenance)
+checks library links, staging and Bridge jobs. A backup job can run
+it with all writers stopped after verifying a cold backup. At least
+14 days of observed absence precede a reversible move. Quarantined
+copies stay available for explicit restore.
+[Dashboard](dashboard/usenet.md#catalog-maintenance)
+shows aggregate counts, sizes and growth from the last saved report.
+It has no maintenance controls.
+
 ## Plex details for a file opened more than once
 
 **[IMPLEMENTED]** One fresh

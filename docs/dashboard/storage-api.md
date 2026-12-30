@@ -10,8 +10,8 @@ is busy. Both may be absent from one response. Treat a missing object as
 temporarily unavailable. A disabled component still reports `enabled: false`.
 The next refresh tries each snapshot independently.
 
-All fields below are integers except the named booleans, nested objects and
-nullable byte counts. Limits and sizes use bytes. Unknown usage is `null`.
+Fields are integers except the named booleans, nested objects, maintenance
+labels and nullable values. Limits and sizes use bytes. Unknown usage is `null`.
 Treat activity counts as unavailable when their component is disabled or
 unready. Event counters cover the current process lifetime. Measurements
 can change independently while Core builds the response.
@@ -66,3 +66,26 @@ can change independently while Core builds the response.
   `skipped`, `failed`, `pauses`, `canceled` and `fetch_starts` count events
   during warmup of new imports. `estimated_bytes` uses manifest estimates
   for attempted fetches. `fetched_bytes` counts decoded payload bytes.
+
+### Catalog maintenance
+
+**Implemented in source.** The optional `usenet.retirement` object comes
+from the aggregate report loaded at Core startup. An unavailable library
+or an absent, invalid or future-dated report omits this object. Older Core
+versions can omit it.
+See [Dashboard interpretation](usenet.md#catalog-maintenance).
+
+- `age_seconds` measures time since the report at refresh. `mode` is
+  `apply`, `restore` or `rebind`. `status` is `ok`, `deferred` or `failed`.
+- Only `ok` includes `stats`. Its `grace_days` and `quota_bytes` describe
+  the maintenance run. Each of `active`, `referenced`, `unlinked`,
+  `eligible`, `quarantined`, `moved` and `restored` has a `count` and
+  `bytes`. The last two measure changes during the pass. The others
+  describe the resulting inventory.
+- `stats.growth_bytes_per_day` is a signed net rate or `null` without
+  enough history. `stats.days_to_quota` is a whole-day estimate for
+  positive growth and `null` otherwise. The estimate uses the report's
+  quota and active bytes.
+
+Dashboard drops an inconsistent report independently of the live catalog.
+The response includes no manifest names, IDs, links or paths.

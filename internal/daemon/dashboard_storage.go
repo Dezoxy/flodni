@@ -5,6 +5,7 @@ import (
 
 	"flodni/internal/gostorm/torr/storage/torrstor"
 	"flodni/internal/usenet"
+	"flodni/internal/usenet/retention"
 	"flodni/internal/warmer"
 	"flodni/internal/warmup"
 )
@@ -85,8 +86,57 @@ type dashboardUsenet struct {
 	Degraded     bool                  `json:"degraded"`
 	Connections  int                   `json:"connections"` // configured limit
 	Catalog      dashboardCatalog      `json:"catalog"`
+	Retirement   dashboardRetirement   `json:"retirement,omitzero"`
 	WindowCache  dashboardWindowCache  `json:"window_cache"`
 	WindowWarmup dashboardWindowWarmup `json:"window_warmup"`
+}
+
+type dashboardRetirement struct {
+	AgeSeconds int64                    `json:"age_seconds"`
+	Mode       string                   `json:"mode"`
+	Status     string                   `json:"status"`
+	Stats      dashboardRetirementStats `json:"stats,omitzero"`
+}
+
+type dashboardRetirementTotal struct {
+	Count int64 `json:"count"`
+	Bytes int64 `json:"bytes"`
+}
+
+type dashboardRetirementStats struct {
+	GraceDays         int                      `json:"grace_days"`
+	QuotaBytes        int64                    `json:"quota_bytes"`
+	Active            dashboardRetirementTotal `json:"active"`
+	Referenced        dashboardRetirementTotal `json:"referenced"`
+	Unlinked          dashboardRetirementTotal `json:"unlinked"`
+	Eligible          dashboardRetirementTotal `json:"eligible"`
+	Quarantined       dashboardRetirementTotal `json:"quarantined"`
+	Moved             dashboardRetirementTotal `json:"moved"`
+	Restored          dashboardRetirementTotal `json:"restored"`
+	GrowthBytesPerDay *int64                   `json:"growth_bytes_per_day"`
+	DaysToQuota       *int64                   `json:"days_to_quota"`
+}
+
+// Project only the immutable report loaded at startup. An unsuccessful
+// inventory cannot establish even a zero count.
+func summarizeRetirement(r *retention.Report, now time.Time) dashboardRetirement {
+	if r == nil || !r.Valid() || r.Mode == "preview" || r.AsOf.After(now) {
+		return dashboardRetirement{}
+	}
+	out := dashboardRetirement{
+		AgeSeconds: int64(now.Sub(r.AsOf) / time.Second), Mode: r.Mode, Status: r.Status,
+	}
+	if r.Status == "ok" {
+		out.Stats = dashboardRetirementStats{
+			GraceDays: r.GraceDays, QuotaBytes: r.QuotaBytes,
+			Active: dashboardRetirementTotal(r.Active), Referenced: dashboardRetirementTotal(r.Referenced),
+			Unlinked: dashboardRetirementTotal(r.Unlinked), Eligible: dashboardRetirementTotal(r.Eligible),
+			Quarantined: dashboardRetirementTotal(r.Quarantined), Moved: dashboardRetirementTotal(r.Moved),
+			Restored:          dashboardRetirementTotal(r.Restored),
+			GrowthBytesPerDay: r.GrowthBytesPerDay, DaysToQuota: r.DaysToQuota,
+		}
+	}
+	return out
 }
 
 type dashboardCatalog struct {
@@ -165,6 +215,9 @@ func summarizeUsenet() *dashboardUsenet {
 	}
 	if c.UsageKnown {
 		out.Catalog.UsedBytes = &c.UsedBytes
+	}
+	if s.Enabled && s.Ready {
+		out.Retirement = summarizeRetirement(u.retention, time.Now())
 	}
 	if w.Ready {
 		out.WindowCache.UsedBytes = &w.UsedBytes

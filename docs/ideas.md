@@ -234,11 +234,9 @@ priority. Try the following in disposable profiles before rollout.
   cache hits, admission time, start and seek latency, stale checks,
   failed reads and replacement outcomes. Keep credentials, queries,
   titles, article IDs and per-release labels out of telemetry.
-- Use the reported catalog usage and quota to guide a retirement design.
-  Preview unreferenced manifests, allow a grace period and recheck
-  library links, queued jobs and open handles before retirement. Test
-  backup and restore of links and manifests together. Recheck availability
-  after restore.
+- Evaluate [offline catalog maintenance](deploy/usenet.md#offline-catalog-maintenance)
+  over a full import and recovery cycle. Compare forecast and actual
+  growth, including the space retained in quarantine.
 - Compare a second indexer for search gaps and a second provider for
   confirmed article gaps. Measure unique recoveries, retention, connection
   limits, quotas, subscription cost and EU data handling. Try a secondary

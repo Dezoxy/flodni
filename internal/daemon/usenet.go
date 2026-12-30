@@ -15,6 +15,7 @@ import (
 
 	"flodni/internal/apiauth"
 	"flodni/internal/usenet"
+	"flodni/internal/usenet/retention"
 )
 
 // The mount can serve ordinary files from source. Check both the configured
@@ -195,12 +196,22 @@ func startUsenet(path, source, state string, auth *apiauth.Tokens) (*usenetRunti
 		result.detail = "cannot initialize the configured NNTP provider"
 		return result, noop, nil
 	}
+	catalogLock, lockErr := retention.LockDaemon(dir)
 	stop := sync.OnceFunc(func() {
 		result.schedule.close()
 		if err := provider.Close(); err != nil {
 			logger.Warn("[Usenet] failed to close provider")
 		}
+		if catalogLock != nil {
+			_ = catalogLock.Close()
+		}
 	})
+	if lockErr != nil {
+		stop()
+		result.reason = "catalog_unavailable"
+		return result, noop, nil
+	}
+	result.retention = retention.ReadReport(dir)
 	var key []byte
 	var keyErr error
 	if keyPath != "" {
@@ -216,7 +227,7 @@ func startUsenet(path, source, state string, auth *apiauth.Tokens) (*usenetRunti
 		keyErr = err
 		lib, err = usenet.OpenWithQuota(dir, provider, cfg.CatalogQuotaBytes)
 	}
-	if err != nil {
+	if err != nil || !retention.DaemonCurrent(catalogLock) {
 		stop()
 		result.reason = "catalog_unavailable"
 		return result, noop, nil
