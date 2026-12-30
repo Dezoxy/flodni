@@ -35,6 +35,13 @@ type windowFill struct {
 }
 
 func (f *windowFill) run(ctx context.Context) error {
+	if f.file.release != nil && len(f.file.spans) == 0 {
+		file, err := f.worker.library.resolveFile(ctx, f.file, false)
+		if err != nil {
+			return err
+		}
+		f.file = file
+	}
 	if f.parts == nil {
 		if err := f.prepare(ctx); err != nil {
 			return err
@@ -132,9 +139,9 @@ func (f *windowFill) prepare(ctx context.Context) error {
 		cancel()
 		if ok && validStoredWindow(f.file, side, start, int64(len(data))) {
 			stored[side] = verifiedBoundary{start, data}
-			f.file.windowCoverage[side].Store(int64(len(data)))
+			f.file.summary().windowCoverage[side].Store(int64(len(data)))
 		} else {
-			f.file.windowCoverage[side].Store(0)
+			f.file.summary().windowCoverage[side].Store(0)
 		}
 	}
 	var edges [2]fillEdge

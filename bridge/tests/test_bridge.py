@@ -290,6 +290,55 @@ class UsenetBridgeChecks(LocalBridgeTest):
                 Flodni.code = 404
                 self.assertFalse(self.readiness())
 
+    def test_usenet_catalog_quota_requires_matching_limit_and_free_space(self):
+        quota = "FLODNI_USENET_CATALOG_QUOTA_BYTES"
+        env = {"FLODNI_USENET_ENABLED": "1", "FLODNI_USENET_CONNECTIONS": "4"}
+        b = self.bridge
+        b.FLODNI_URL = "http://fixture.invalid"
+        with (
+            patch.dict(os.environ, env),
+            patch.object(b, "flodni_auth", return_value={"Authorization": "fixture"}),
+            patch.object(b.http.client, "HTTPConnection") as client,
+        ):
+            reply = client.return_value.getresponse.return_value.__enter__.return_value
+            reply.status = 200
+
+            def ready(limit, used):
+                reply.read.return_value = json.dumps(
+                    {
+                        "enabled": True,
+                        "ready": True,
+                        "degraded": False,
+                        "connections": 4,
+                        "catalog": {
+                            "limit_bytes": limit,
+                            "used_bytes": used,
+                            "releases": 1,
+                            "invalid": 0,
+                        },
+                    }
+                ).encode()
+                return self.readiness()
+
+            maximum = 2147483648
+            for limit in (1, 128 << 20, 512 << 20, (512 << 20) + 1, maximum):
+                with self.subTest(limit=limit):
+                    os.environ[quota] = str(limit)
+                    self.assertTrue(ready(limit, limit - 1))
+                    self.assertFalse(ready(limit, limit))
+            os.environ[quota] = str(maximum)
+            for reported in (maximum - 1, str(maximum), float(maximum), True):
+                self.assertFalse(ready(reported, 0))
+            for used in (-1, maximum + 1, "0", 0.0, False):
+                self.assertFalse(ready(maximum, used))
+            client.reset_mock()
+            for invalid in ("", "2GiB", "-1", "0", str(maximum + 1)):
+                os.environ[quota] = invalid
+                self.assertFalse(ready(maximum + 1, 0))
+            del os.environ[quota]
+            self.assertFalse(ready(maximum, 0))
+            client.assert_not_called()
+
     def test_sab_journal_full_refuses_without_submitting_or_losing_capacity(self):
         backend = self.bridge.Bridge.usenet
         with patch.object(self.bridge, "AUDIT_MAX_BYTES", 2):

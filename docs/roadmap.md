@@ -4,6 +4,20 @@ What is being worked on, in order. A step may span independently tested pull
 requests. Each merges only after review and all required checks pass.
 [ideas.md](ideas.md) holds what is not planned yet.
 
+## Usenet catalog capacity
+
+**[IMPLEMENTED]** Core and Bridge accept a matching
+[catalog quota](deploy/usenet.md#state-checks-and-rollback) up to
+2 GiB. The default stays at 128 MiB. Core validates saved manifests
+on startup and loads full article maps on demand. The quota counts
+serialized metadata independently of the rolling video cache.
+
+**[SIMULATED]** A private synthetic catalog filled exactly 2 GiB.
+All 9,321 releases loaded on two starts. Sampled reads at the start,
+across article boundaries and at the end matched. Further admission
+failed without changing the catalog. This measures a local fixture
+with a simulated source. It does not establish provider availability.
+
 ## Plex details for a file opened more than once
 
 **[IMPLEMENTED]** One fresh

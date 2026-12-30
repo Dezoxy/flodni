@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	DefaultCatalogQuotaBytes = 128 << 20
-	MaxCatalogQuotaBytes     = 512 << 20
+	DefaultCatalogQuotaBytes       = 128 << 20
+	MaxCatalogQuotaBytes     int64 = 2 << 30
 )
 
 // ErrInvalidArchiveKey identifies a supplied key that cannot be used to seal a catalog.
@@ -125,7 +125,7 @@ func openCatalogWithSeal(dir string, source Fetcher, maxBytes, loadLimit int64, 
 	}
 	l := &Library{
 		dir: dir, dirInfo: info, source: source, releases: make(map[string]*Release),
-		limit: maxBytes, usageKnown: true, archiveSeal: seal,
+		limit: maxBytes, usageKnown: true, archiveSeal: seal, manifests: newManifestCache(),
 	}
 	var loaded int64
 	for {
@@ -173,7 +173,13 @@ func (l *Library) loadEntry(root *os.Root, name string, remaining int64) int64 {
 		l.unloaded++ // Neither opened nor verified.
 		return 0
 	}
-	files, err := readManifest(root, name, id, st, l.archiveSeal)
+	data, err := readManifest(root, name, st)
+	if err != nil {
+		l.invalid++
+		return 0
+	}
+	digest := sha256.Sum256(data)
+	files, err := decodeManifest(id, data, digest, l.archiveSeal)
 	switch {
 	case errors.Is(err, errLockedManifest):
 		l.locked++
@@ -181,7 +187,7 @@ func (l *Library) loadEntry(root *os.Root, name string, remaining int64) int64 {
 		l.invalid++
 		return 0
 	default:
-		l.publish(id, files)
+		l.publish(id, files, digest)
 	}
 	return st.Size()
 }
@@ -199,7 +205,7 @@ func isManifestRemnant(name string) bool {
 	return true
 }
 
-func readManifest(root *os.Root, name, id string, entry os.FileInfo, seal cipher.AEAD) ([]*File, error) {
+func readManifest(root *os.Root, name string, entry os.FileInfo) ([]byte, error) {
 	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, ErrInvalidNZB
@@ -209,29 +215,28 @@ func readManifest(root *os.Root, name, id string, entry os.FileInfo, seal cipher
 	if err != nil || !os.SameFile(info, entry) || info.Size() != entry.Size() || info.Mode() != entry.Mode() {
 		return nil, ErrInvalidNZB
 	}
-	data, err := io.ReadAll(io.LimitReader(f, MaxNZBBytes+1))
-	if err != nil || int64(len(data)) != info.Size() {
+	// One bounded allocation per manifest. Read an extra byte to detect growth.
+	data := make([]byte, info.Size()+1)
+	n, err := io.ReadFull(f, data)
+	if int64(n) != info.Size() || err != io.ErrUnexpectedEOF {
 		return nil, ErrInvalidNZB
 	}
-	digest := sha256.Sum256(data)
-	// Use the full persisted envelope for window keys. A sealed release ID
-	// identifies the layout alone and does not distinguish archive keys.
+	return data[:n], nil
+}
+
+func decodeManifest(id string, data []byte, digest [32]byte, seal cipher.AEAD) ([]*File, error) {
 	if len(data) > 0 && data[0] == '{' {
 		records, key, err := sealedRecords(data, id, seal)
 		if err != nil {
 			return nil, err
 		}
-		files := mediaFiles(records, key)
-		setWindowKeys(files, digest)
-		return files, nil
+		return mediaFiles(records, key), nil
 	}
 	var records []record
 	if hex.EncodeToString(digest[:]) != id || json.Unmarshal(data, &records) != nil || !validRecords(records) {
 		return nil, ErrInvalidNZB
 	}
-	files := mediaFiles(records, nil)
-	setWindowKeys(files, digest)
-	return files, nil
+	return mediaFiles(records, nil), nil
 }
 
 // Publish complete files with an exclusive hard link. A corrupt manifest,

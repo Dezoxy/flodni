@@ -350,3 +350,31 @@ func TestUsenetKernelMount(t *testing.T) {
 		}
 	}
 }
+
+func TestUsenetOpenRevalidatesCachedManifest(t *testing.T) {
+	dir := t.TempDir()
+	source := &mountArticles{}
+	lib, err := usenet.Open(dir, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := lib.Add(t.Context(), []byte(mountNZB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := &usenetVideo{lib: lib, file: r.Files[0]}
+	if _, err := lib.ReadAt(t.Context(), node.file, make([]byte, 1), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, r.ID+".json")); err != nil {
+		t.Fatal(err)
+	}
+	before := source.calls
+	h, _, errno := node.Open(t.Context(), syscall.O_RDONLY)
+	if h != nil {
+		_ = h.(fs.FileReleaser).Release(t.Context())
+	}
+	if h != nil || errno != syscall.EIO || source.calls != before {
+		t.Fatalf("new handle used a stale cached manifest: %v", errno)
+	}
+}

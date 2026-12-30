@@ -35,5 +35,5 @@ example file or request log.
 | `BRIDGE_TORRENT_READINESS` | `0` by default. Use `observe` for [mapping checks](readiness.md#torrent-mapping-observations), `mounted` for [Core header checks](readiness.md#mounted-torrent-observations) or `enforce` to [gate completion](readiness.md#torrent-readiness-enforcement). Other values prevent server startup. |
 | `FLODNI_USENET_ENABLED` | Set to `1` to enable SAB file uploads. |
 | `FLODNI_USENET_CONNECTIONS` | When enabled, match the reader's connection count. |
-| `FLODNI_USENET_CATALOG_QUOTA_BYTES` | When enabled, match the reader's catalog limit in bytes. |
+| `FLODNI_USENET_CATALOG_QUOTA_BYTES` | When enabled, match [Core's catalog limit](../deploy/usenet.md) exactly, from 1 to 2147483648 bytes (2 GiB). A full catalog blocks new uploads. |
 | `FLODNI_USENET_ARCHIVE_KEY_REQUIRED` | Set to `1` to require an available archive key and no locked releases. |

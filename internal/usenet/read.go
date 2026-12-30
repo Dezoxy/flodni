@@ -140,11 +140,15 @@ type ReadSources struct {
 // it can return those bytes to the reader.
 func (l *Library) ReadAtWithSources(ctx context.Context, file *File, p []byte, off int64) (int, ReadSources, error) {
 	var sources ReadSources
-	if off < 0 || file == nil || len(file.spans) == 0 {
+	if off < 0 || file == nil {
 		return 0, sources, os.ErrInvalid
 	}
 	if len(p) > 0 {
 		defer l.HoldWindowWarmup()()
+	}
+	file, err := l.resolveFile(ctx, file, false)
+	if err != nil {
+		return 0, sources, err
 	}
 	if file.crypt != nil {
 		n, err := l.readEncryptedAt(ctx, file, p, off)
@@ -153,7 +157,7 @@ func (l *Library) ReadAtWithSources(ctx context.Context, file *File, p []byte, o
 		return n, sources, err
 	}
 	n := 0
-	err := l.readFilePayload(ctx, file, off, int64(len(p)), func(data []byte, source payloadSource) error {
+	err = l.readFilePayload(ctx, file, off, int64(len(p)), func(data []byte, source payloadSource) error {
 		copied := copy(p[n:], data)
 		n += copied
 		switch source {

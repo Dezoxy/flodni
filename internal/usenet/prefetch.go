@@ -14,12 +14,16 @@ func (l *Library) PrefetchNextContext(ctx context.Context, file *File, lastOffse
 	if ctx.Err() != nil || file == nil || lastOffset < 0 || lastOffset >= file.Size {
 		return
 	}
+	file = l.cachedFile(file)
+	if file == nil {
+		return
+	}
 	if file.crypt != nil {
 		// Playback consumes the full ciphertext block even when the caller
 		// asks for only part of its plaintext.
 		lastOffset |= archiveBlockMask
 	}
-	if lastOffset < file.windowCoverage[windowHead].Load() {
+	if lastOffset < file.summary().windowCoverage[windowHead].Load() {
 		return
 	}
 	id, start, end := nextPayloadArticle(file.spans, lastOffset)
@@ -41,6 +45,10 @@ func (l *Library) KeepPrefetchForRead(ctx context.Context, file *File, off int64
 		KeepPrefetch(context.Context, func(string) bool) func()
 	})
 	if !ok || ctx.Err() != nil || file == nil || off < 0 || off >= file.Size || size <= 0 {
+		return func() {}
+	}
+	file = l.cachedFile(file)
+	if file == nil {
 		return func() {}
 	}
 	end := off + min(int64(size), file.Size-off)

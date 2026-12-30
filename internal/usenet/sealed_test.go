@@ -84,7 +84,8 @@ func TestSealedManifestStableIdentityAndPrivateEncoding(t *testing.T) {
 			t.Fatal("encrypted release identity or catalog accounting changed after restart")
 		}
 		f := release.Files[0]
-		if f.Size != records[0].Size || !f.crypt.equal(member) {
+		detail, err := restored.resolveFile(t.Context(), f, false)
+		if err != nil || f.Size != records[0].Size || f.crypt != nil || !detail.crypt.equal(member) {
 			t.Fatal("restored catalog did not preserve the logical size and archive cipher")
 		}
 		api, err := json.Marshal(release)
@@ -385,5 +386,45 @@ func TestClearManifestIdentityIgnoresNZBPassword(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCatalogRejectsDifferentSealedEnvelopeWithSameReleaseID(t *testing.T) {
+	dir := t.TempDir()
+	key := syntheticWrappingKey(7)
+	source := articleFixture()
+	seed, err := OpenWithArchiveKey(dir, source, DefaultCatalogQuotaBytes, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, member := syntheticSealedRecords("fixture.mkv", 16)
+	id, data, err := seed.encodeManifest(records, member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.writeManifest(id+".json", data); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := OpenWithArchiveKey(dir, source, DefaultCatalogQuotaBytes, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := lib.Get(id)
+	member.key[0]++
+	other, data, err := seed.encodeManifest(records, member)
+	if err != nil || other != id {
+		t.Fatal("fixture changed release ID")
+	}
+	if err := os.WriteFile(filepath.Join(dir, id+".json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := lib.Recheck(t.Context(), id); err == nil {
+		t.Error("rechecked a substituted envelope")
+	}
+	if err := lib.RecheckScheduled(t.Context(), id); !errors.Is(err, os.ErrNotExist) {
+		t.Error("scheduled recheck accepted a substituted envelope")
+	}
+	if _, err := lib.ReadAt(t.Context(), r.Files[0], make([]byte, 1), 0); err == nil || len(source.calls)+len(source.checks) != 0 {
+		t.Error("substituted envelope reached the provider")
 	}
 }

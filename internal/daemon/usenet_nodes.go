@@ -241,7 +241,15 @@ func (v *usenetVideo) Open(ctx context.Context, flags uint32) (fs.FileHandle, ui
 	if ctx.Err() != nil {
 		return nil, 0, syscall.EINTR
 	}
-	return &usenetHandle{releaseWarmup: v.lib.HoldWindowWarmup(), session: openUsenetSession(v.path, v.file.Size)}, 0, 0
+	release := v.lib.HoldWindowWarmup()
+	if err := v.lib.PreparePlayback(ctx, v.file); err != nil {
+		release()
+		if ctx.Err() != nil {
+			return nil, 0, syscall.EINTR
+		}
+		return nil, 0, syscall.EIO
+	}
+	return &usenetHandle{releaseWarmup: release, session: openUsenetSession(v.path, v.file.Size)}, 0, 0
 }
 
 func (v *usenetVideo) Read(ctx context.Context, handle fs.FileHandle, dest []byte, off int64) (result fuse.ReadResult, errno syscall.Errno) {

@@ -40,6 +40,20 @@ func TestUsenetProviderConnectionLimits(t *testing.T) {
 	}
 }
 
+func TestUsenetCatalogQuotaLimits(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "provider.json")
+	for _, quota := range []int64{1, 536870913, 2 << 30} {
+		config := `{"address":"localhost:563","username":"fixture","password":"fixture","catalog_quota_bytes":` + strconv.FormatInt(quota, 10) + "}"
+		if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := loadUsenetProviderConfig(path)
+		if err != nil || got.CatalogQuotaBytes != quota {
+			t.Errorf("quota %d returned %d, %v", quota, got.CatalogQuotaBytes, err)
+		}
+	}
+}
+
 func TestUsenetStartup(t *testing.T) {
 	t.Setenv(usenetArchiveKeyEnv, "")
 	source, state := t.TempDir(), t.TempDir()
@@ -91,7 +105,7 @@ func TestUsenetStartup(t *testing.T) {
 		strings.Replace(valid, "}", `,"connections":1}`, 1),
 		strings.Replace(valid, "}", `,"connections":null}`, 1),
 		strings.Replace(valid, "}", `,"catalog_quota_bytes":0}`, 1),
-		strings.Replace(valid, "}", `,"catalog_quota_bytes":536870913}`, 1),
+		strings.Replace(valid, "}", `,"catalog_quota_bytes":2147483649}`, 1),
 	} {
 		set(content)
 		degrade()
