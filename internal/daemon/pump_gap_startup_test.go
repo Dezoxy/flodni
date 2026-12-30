@@ -98,7 +98,7 @@ func TestPumpGapHeadEligibility(t *testing.T) {
 	const chunk = 4 * mb
 	for _, name := range []string{
 		"inferred", "restored", "stopped", "wrong source", "disk", "no warmup", "header", "short sequence",
-		"pressure", "demand", "waiter",
+		"pressure", "demand", "waiter", "registry entry removed",
 	} {
 		t.Run(name, func(t *testing.T) {
 			fe, h, ps := headGapPump(t, 0, chunk)
@@ -133,6 +133,14 @@ func TestPumpGapHeadEligibility(t *testing.T) {
 				defer fetchMetrics.inFlight[demandDirect].Add(-1)
 			case "waiter":
 				defer dataSlotWaits.Finish(dataSlotWaits.Start(), nil)
+			case "registry entry removed":
+				if !h.playbackIsLive() || !h.confirmedHeadRepair(h.hash) {
+					t.Fatal("expected live playback with a confirmed head repair")
+				}
+				app.playbackRegistry.Delete(h.path)
+				if h.confirmedHeadRepair(h.hash) {
+					t.Fatal("head repair remained eligible after playback removal")
+				}
 			}
 			var g pumpGap
 			if g.repair(t.Context(), h, ps, ps.pumpOff.Load(), chunk, h.lastOff, gapShare(h, chunk)) || h.state.Load() != stateWarmup {
