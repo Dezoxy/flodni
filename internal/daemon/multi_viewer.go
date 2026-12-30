@@ -50,20 +50,24 @@ func viewerID(id string) uint64 {
 }
 
 func exactViewer(id uint64, path string, rule, files int, entries []exactMatchEntry) uint64 {
-	if files != 1 || (rule != ruleBasename && rule != rulePathMap) {
+	if files != 1 || (rule != ruleBasename && rule != rulePathMap) || !uniqueViewerPath(path, entries) {
 		return 0
-	}
-	for _, entry := range entries {
-		if entry.path != path && filepath.Base(entry.path) == filepath.Base(path) {
-			return 0
-		}
 	}
 	return id
 }
 
-// All access under PlaybackState.mu. Keep stopped IDs too, so a duplicate
-// stop cannot remove another viewer. Count unidentified departures without
-// pretending to know which named viewer left.
+func uniqueViewerPath(path string, entries []exactMatchEntry) bool {
+	for _, entry := range entries {
+		if entry.path != path && filepath.Base(entry.path) == filepath.Base(path) {
+			return false
+		}
+	}
+	return true
+}
+
+// Guarded by PlaybackState.mu or, before Open, earlyPlexStarts.mu.
+// Keep stopped IDs so duplicate stops cannot remove another viewer.
+// Count unidentified departures without assigning them to a player.
 type viewerReceipt struct {
 	id      uint64
 	at      time.Time
@@ -71,9 +75,12 @@ type viewerReceipt struct {
 }
 
 type viewerEvidence struct {
-	receipts   []viewerReceipt
-	unassigned []time.Time // anonymous departures, oldest receipt first
-	departed   bool
+	receipts      []viewerReceipt
+	anonymousPlay time.Time   // SessionStart also includes named players who have left
+	unassigned    []time.Time // anonymous departures, oldest receipt first
+	// The same open handles can protect only the first departure in a
+	// healthy interval. Refreshes can prove owners, never fresh handles.
+	departed bool
 }
 
 func (e *viewerEvidence) active(now time.Time) int {
@@ -114,24 +121,47 @@ func (e *viewerEvidence) anonymousStop(at time.Time) {
 }
 
 func (e *viewerEvidence) record(id uint64, at time.Time, play bool) {
-	if id != 0 && !e.recordViewer(id, at) {
-		return
-	}
-	if play && (len(e.unassigned) == 0 || at.After(e.unassigned[len(e.unassigned)-1])) {
-		e.departed = false
+	if id != 0 {
+		e.merge(viewerReceipt{id: id, at: at})
+	} else if play && at.After(e.anonymousPlay) {
+		e.anonymousPlay = at
 	}
 }
 
-func (e *viewerEvidence) recordViewer(id uint64, at time.Time) bool {
-	v := viewerReceipt{id: id, at: at}
+// A final stop clears the session, but an older play or resume can still
+// be resolving. Keep only the bounded stop receipts on this playback state.
+func (e *viewerEvidence) finish(now time.Time) {
+	cutoff := now.Add(-viewerLifetime)
+	*e = viewerEvidence{receipts: slices.DeleteFunc(e.receipts, func(r viewerReceipt) bool {
+		return !r.stopped || !r.at.After(cutoff)
+	})}
+}
+
+func (e *viewerEvidence) stoppedSince(id uint64, at time.Time) bool {
+	for _, r := range e.receipts {
+		if r.id == id && r.stopped && !at.After(r.at) && time.Since(r.at) < viewerLifetime {
+			return true
+		}
+	}
+	return false
+}
+
+// A stop can finish before the player's first confirmation, even when
+// another viewer keeps the session alive. Never replace a newer play.
+func (e *viewerEvidence) rememberStop(id uint64, at time.Time) {
+	if id != 0 && time.Since(at) < viewerLifetime {
+		e.merge(viewerReceipt{id: id, at: at, stopped: true})
+	}
+}
+
+func (e *viewerEvidence) merge(v viewerReceipt) {
 	oldest := 0
 	for i, r := range e.receipts {
-		if r.id == id {
-			if !at.After(r.at) {
-				return false
+		if r.id == v.id {
+			if v.at.After(r.at) || v.stopped && v.at.Equal(r.at) {
+				e.receipts[i] = v
 			}
-			e.receipts[i] = v
-			return true
+			return
 		}
 		if r.at.Before(e.receipts[oldest].at) {
 			oldest = i
@@ -139,15 +169,14 @@ func (e *viewerEvidence) recordViewer(id uint64, at time.Time) bool {
 	}
 	if len(e.receipts) < maxViewerEvidence {
 		e.receipts = append(e.receipts, v)
-	} else if at.After(e.receipts[oldest].at) {
+	} else if (!v.stopped || e.receipts[oldest].stopped) && v.at.After(e.receipts[oldest].at) {
+		// A stop for an unknown player must not displace a known owner.
 		e.receipts[oldest] = v
-	} else {
-		return false
 	}
-	return true
 }
 
-func (e *viewerEvidence) preserve(id uint64, at time.Time, multipleReaders, newerPlay bool) bool {
+func (e *viewerEvidence) preserve(id uint64, at time.Time, multipleReaders, newerAnonymousPlay bool) bool {
+	newerPlay := newerAnonymousPlay
 	for i, r := range e.receipts {
 		// A resume also confirms a viewer without advancing SessionStart.
 		if !r.stopped && at.Before(r.at) {
@@ -156,18 +185,29 @@ func (e *viewerEvidence) preserve(id uint64, at time.Time, multipleReaders, newe
 		if r.id != id || at.Sub(r.at) >= viewerLifetime {
 			continue
 		}
-		if r.stopped || at.Before(r.at) {
+		if at.Before(r.at) {
 			return true
 		}
-		// Consume this receipt even when a newer play protects the file.
-		// The same two open handles cannot veto the final stop twice.
+		if r.stopped {
+			if e.departed || newerAnonymousPlay || e.active(at) > 0 {
+				return true
+			}
+			// An earlier session's stop cannot veto the only anonymous
+			// replay. Apply the ordinary reader check below.
+			break
+		}
+		// active accounts for newer named viewers, including those
+		// already covered by an anonymous departure.
 		e.receipts[i] = viewerReceipt{id: id, at: at, stopped: true}
-		keep := e.active(at) > 0 || newerPlay || multipleReaders && !e.departed
+		keep := e.active(at) > 0 || newerAnonymousPlay || multipleReaders && !e.departed
 		e.departed = true
 		return keep
 	}
 	// An anonymous single-player stop retains its original semantics.
 	// A later identified or independently observed player is protected.
+	if !e.anonymousPlay.After(at) {
+		e.anonymousPlay = time.Time{}
+	}
 	before := e.active(at)
 	if before > 1 {
 		// Even a delayed stop can account for an earlier viewer while

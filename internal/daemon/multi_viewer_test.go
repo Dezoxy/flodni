@@ -98,6 +98,188 @@ func TestMultiViewerStopsExpireAndIgnoreEarlierReceipts(t *testing.T) {
 	}
 }
 
+func TestMultiViewerDuplicateStopFencesResume(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		resume int
+		joined bool
+	}{
+		{"older", 3, false},
+		{"equal", 4, false},
+		{"newer", 5, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ps := &PlaybackState{Path: "/test/duplicate-stop.mkv"}
+			start := time.Now().Add(-time.Second)
+			at := func(i int) time.Time { return start.Add(time.Duration(i) * time.Millisecond) }
+			ps.confirmSource(at(1), true, false, 0, 1)
+			ps.confirmSource(at(1), true, false, 0, 2)
+			for _, i := range []int{2, 4, 2} {
+				if !ps.stopViewerWebhook(ps.Path, at(i), 1).IsZero() || !ps.GetStatus() {
+					t.Fatal("duplicate stop ended the other viewer")
+				}
+			}
+			before := ps.ConfirmedAt
+			ps.confirmSource(at(tt.resume), false, false, 0, 1)
+			if !tt.joined && !ps.ConfirmedAt.Equal(before) {
+				t.Error("stale resume refreshed the remaining viewer")
+			}
+			if ps.stopViewerWebhook(ps.Path, at(6), 2).IsZero() != tt.joined || ps.GetStatus() != tt.joined {
+				t.Fatal("last stop disagreed with the resume order")
+			}
+			if tt.joined && ps.stopViewerWebhook(ps.Path, at(7), 1).IsZero() {
+				t.Fatal("resumed viewer could not stop")
+			}
+		})
+	}
+}
+
+func TestMultiViewerFinalStopFencesConfirmation(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		viewer   uint64
+		received int
+		play     bool
+		started  bool
+	}{
+		{"older play", 1, 3, true, false},
+		{"older resume", 1, 3, false, false},
+		{"equal play", 1, 4, true, false},
+		{"newer play", 1, 5, true, true},
+		{"newer resume", 1, 5, false, true},
+		{"another viewer", 2, 3, true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ps := &PlaybackState{Path: "/test/final-stop.mkv"}
+			start := time.Now().Add(-time.Second)
+			at := func(i int) time.Time { return start.Add(time.Duration(i) * time.Millisecond) }
+			ps.confirmSource(at(1), true, false, 0, 1)
+			stopped := ps.stopViewerWebhook(ps.Path, at(4), 1)
+			if stopped.IsZero() || ps.GetStatus() {
+				t.Fatal("final stop did not commit")
+			}
+			started, accepted := ps.confirmSource(at(tt.received), tt.play, false, 0, tt.viewer)
+			if started != tt.started || accepted != tt.started || ps.GetStatus() != tt.started || ps.IsStopped == tt.started {
+				t.Fatalf("started=%v accepted=%v healthy=%v stopped=%v", started, accepted, ps.GetStatus(), ps.IsStopped)
+			}
+			if !started && (!ps.ConfirmedAt.Equal(stopped) || !ps.SessionStart.Equal(at(1))) {
+				t.Fatal("rejected confirmation changed playback timestamps")
+			}
+			if started && ps.stopViewerWebhook(ps.Path, at(6), tt.viewer).IsZero() {
+				t.Fatal("a prior stop prevented the new viewer's final stop")
+			}
+		})
+	}
+}
+
+func TestMultiViewerStopFenceRejectsWebhookSideEffects(t *testing.T) {
+	path, key := playedEnv(t)
+	raw, _ := app.playbackRegistry.Load(path)
+	ps := raw.(*PlaybackState)
+	// Give the stop a later receipt than the next webhook, even though
+	// it finishes first. This player has no prior confirmation.
+	stopped := ps.stopViewerWebhook(path, time.Now().Add(time.Minute), viewerID("a"))
+	starts := playbackStarts.Load()
+	viewerEvent(t, "play", "a")
+	if stopped.IsZero() || !ps.ConfirmedAt.Equal(stopped) || ps.GetStatus() ||
+		fileStates.IsPlayed(key) || playbackStarts.Load() != starts {
+		t.Fatal("delayed play restarted or marked the stopped file")
+	}
+	viewerEvent(t, "play", "b")
+	if !ps.GetStatus() || !fileStates.IsPlayed(key) || playbackStarts.Load() != starts+1 {
+		t.Fatal("another player's play did not start normally")
+	}
+	viewerEvent(t, "stop", "b")
+	if ps.GetStatus() {
+		t.Fatal("another player's stop left stale playback")
+	}
+}
+
+func TestMultiViewerStopFenceExpiry(t *testing.T) {
+	now := time.Now()
+	var e viewerEvidence
+	e.merge(viewerReceipt{id: 1, at: now.Add(-viewerLifetime), stopped: true})
+	e.merge(viewerReceipt{id: 2, at: now.Add(-viewerLifetime + time.Second), stopped: true})
+	e.record(3, now, true)
+	e.record(0, now, true)
+	e.anonymousStop(now)
+	e.departed = true
+	e.finish(now)
+	if len(e.receipts) != 1 || e.receipts[0].id != 2 || !e.anonymousPlay.IsZero() || len(e.unassigned) != 0 || e.departed {
+		t.Fatal("session cleanup must keep only unexpired stops")
+	}
+}
+
+func TestMultiViewerStopAfterAnonymousReplay(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		viewer uint64
+		stop   int
+		keep   bool
+	}{
+		{"single anonymous viewer", 0, 4, false},
+		{"stop before anonymous replay", 0, 2, true},
+		{"another named viewer", 2, 4, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ps := &PlaybackState{Path: "/test/replay-stop.mkv"}
+			start := time.Now().Add(-time.Second)
+			at := func(i int) time.Time { return start.Add(time.Duration(i) * time.Millisecond) }
+			ps.confirmSource(at(1), true, false, 0, 1)
+			if ps.stopViewerWebhook(ps.Path, at(2), 1).IsZero() {
+				t.Fatal("first session did not end")
+			}
+			ps.confirmSource(at(3), true, false, 0, tt.viewer)
+			if ps.stopViewerWebhook(ps.Path, at(tt.stop), 1).IsZero() != tt.keep || ps.GetStatus() != tt.keep {
+				t.Fatal("old stop receipt changed the replay's stop decision")
+			}
+			if tt.keep && ps.stopViewerWebhook(ps.Path, at(5), tt.viewer).IsZero() {
+				t.Fatal("remaining viewer could not stop")
+			}
+		})
+	}
+	t.Run("independent readers", func(t *testing.T) {
+		var e viewerEvidence
+		start := time.Now()
+		e.merge(viewerReceipt{id: 1, at: start, stopped: true})
+		e.record(0, start.Add(time.Second), true)
+		if !e.preserve(1, start.Add(2*time.Second), true, false) || e.preserve(0, start.Add(3*time.Second), true, false) {
+			t.Fatal("two readers should protect only the first departure")
+		}
+	})
+}
+
+func TestMultiViewerPreservedStopFencesFirstPlay(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		play   int
+		joined bool
+	}{
+		{"delayed first play", 1, false},
+		{"equal receipt", 2, false},
+		{"later replay", 3, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ps := &PlaybackState{Path: "/test/first-play.mkv"}
+			start := time.Now().Add(-time.Second)
+			at := func(i int) time.Time { return start.Add(time.Duration(i) * time.Millisecond) }
+			ps.confirmSource(at(3), true, false, 0, 2)
+			if !ps.stopViewerWebhook(ps.Path, at(2), 1).IsZero() || !ps.GetStatus() {
+				t.Fatal("earlier stop ended a newer viewer")
+			}
+			if _, accepted := ps.confirmSource(at(tt.play), true, false, 0, 1); accepted != tt.joined {
+				t.Errorf("play accepted=%v, want %v", accepted, tt.joined)
+			}
+			if ps.stopViewerWebhook(ps.Path, at(4), 2).IsZero() != tt.joined || ps.GetStatus() != tt.joined {
+				t.Fatal("final stop disagreed with the delayed play order")
+			}
+			if tt.joined && ps.stopViewerWebhook(ps.Path, at(5), 1).IsZero() {
+				t.Fatal("replayed viewer could not stop")
+			}
+		})
+	}
+}
+
 func TestMultiViewerStaggeredPlayback(t *testing.T) {
 	const path = "/test/staggered.mkv"
 	const first, second = 2 * gb, 3 * gb
@@ -268,6 +450,23 @@ func TestMultiViewerEvidenceBounded(t *testing.T) {
 	}
 }
 
+func sustainedViewerHandles(t *testing.T) string {
+	t.Helper()
+	path, _ := playedEnv(t)
+	useTestGlobals(t)
+	a, b := newTestHandle(path), newTestHandle(path)
+	registerHandle(t, a, b)
+	a.isPrimaryHandle.Store(true)
+	for i, h := range []*MkvHandle{a, b} {
+		h.lastOff = int64(i+1) * gb
+		h.lastRead.Store(time.Now().UnixNano())
+		h.streamedOnce.Store(true)
+		h.seqRun.Store(80)
+		h.sequentialBytes.Store(20 * mb)
+	}
+	return path
+}
+
 func TestMultiViewerMixedStops(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
@@ -277,18 +476,7 @@ func TestMultiViewerMixedStops(t *testing.T) {
 		{"anonymous leaves first", []string{"", "a"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			path, _ := playedEnv(t)
-			useTestGlobals(t)
-			a, b := newTestHandle(path), newTestHandle(path)
-			registerHandle(t, a, b)
-			a.isPrimaryHandle.Store(true)
-			for i, h := range []*MkvHandle{a, b} {
-				h.lastOff = int64(i+1) * gb
-				h.lastRead.Store(time.Now().UnixNano())
-				h.streamedOnce.Store(true)
-				h.seqRun.Store(80)
-				h.sequentialBytes.Store(20 * mb)
-			}
+			path := sustainedViewerHandles(t)
 			viewerEvent(t, "play", "a")
 			viewerEvent(t, "play", "")
 			for i, id := range tt.stops {
@@ -529,5 +717,96 @@ func TestMultiViewerLateConfirmationsBeforeDeparture(t *testing.T) {
 		if len(e.unassigned) > maxViewerEvidence || e.active(now.Add(time.Millisecond)) != 1 {
 			t.Fatalf("departure history grew or masked new receipts on cycle %d", i)
 		}
+	}
+}
+
+func TestMultiViewerRefreshCannotReuseReaders(t *testing.T) {
+	for _, tt := range []struct {
+		name, first    string
+		refresh, stops []string
+	}{
+		{"survivor refresh", "a", []string{"b"}, []string{"a", "b"}},
+		{"anonymous departure", "", []string{"b", "b"}, []string{"b"}},
+		{"both return", "", []string{"b", "a"}, []string{"a", "b"}},
+		{"new player", "a", []string{"c"}, []string{"b", "c"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := sustainedViewerHandles(t)
+			viewerEvent(t, "play", "a")
+			viewerEvent(t, "play", "b")
+			viewerEvent(t, "stop", tt.first)
+			if !playbackConfirmed(path) {
+				t.Fatal("first stop ended both plays")
+			}
+			for _, id := range tt.refresh {
+				viewerEvent(t, "play", id)
+			}
+			for i, id := range tt.stops {
+				viewerEvent(t, "stop", id)
+				if alive := playbackConfirmed(path); alive != (i < len(tt.stops)-1) {
+					t.Fatalf("stop %d, confirmed %v", i, alive)
+				}
+			}
+			viewerEvent(t, "play", "")
+			viewerEvent(t, "stop", "")
+			if !playbackConfirmed(path) {
+				t.Fatal("fresh playback lost independent read evidence")
+			}
+			viewerEvent(t, "stop", "")
+			if playbackConfirmed(path) {
+				t.Fatal("fresh playback ignored final stop")
+			}
+		})
+	}
+}
+
+func TestMultiViewerDelayedStopAfterNewerDeparture(t *testing.T) {
+	for _, anonymous := range []bool{false, true} {
+		t.Run(fmt.Sprintf("later_anonymous_play=%t", anonymous), func(t *testing.T) {
+			ps := &PlaybackState{Path: "/test/late-stop.mkv"}
+			start := time.Now().Add(-time.Second)
+			at := func(i int) time.Time { return start.Add(time.Duration(i) * time.Millisecond) }
+			ps.confirmSource(at(1), true, false, 0, 1)
+			if anonymous {
+				ps.confirmSource(at(3), true, false, 0, 0)
+			}
+			ps.confirmSource(at(4), true, false, 0, 2)
+			if stop := ps.stopViewerWebhook(ps.Path, at(5), 2); !stop.IsZero() {
+				t.Fatal("newer viewer removed an earlier active owner")
+			}
+			stop := ps.stopViewerWebhook(ps.Path, at(2), 1)
+			if stop.IsZero() != anonymous || ps.GetStatus() != anonymous {
+				t.Fatal("late stop confused a historical play with a surviving anonymous play")
+			}
+			if anonymous && ps.stopViewerWebhook(ps.Path, at(6), 0).IsZero() {
+				t.Fatal("anonymous viewer could not stop")
+			}
+		})
+	}
+}
+
+func TestMultiViewerAnonymousDepartureBeforeDelayedStop(t *testing.T) {
+	for _, tt := range []struct {
+		name                   string
+		first, second, refresh uint64
+	}{
+		{"anonymous play", 1, 2, 0},
+		{"refreshed viewer first", 2, 1, 2},
+		{"refreshed viewer second", 1, 2, 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ps := &PlaybackState{Path: "/test/anonymous-stop.mkv"}
+			start := time.Now().Add(-time.Second)
+			at := func(i int) time.Time { return start.Add(time.Duration(i) * time.Millisecond) }
+			ps.confirmSource(at(1), true, false, 0, tt.first)
+			ps.confirmSource(at(2), true, false, 0, tt.second)
+			ps.confirmSource(at(4), true, false, 0, tt.refresh)
+			if !ps.stopViewerWebhook(ps.Path, at(5), 0).IsZero() || !ps.GetStatus() {
+				t.Fatal("first anonymous stop ended both owners")
+			}
+			if ps.stopViewerWebhook(ps.Path, at(3), 1).IsZero() || ps.GetStatus() {
+				t.Fatal("a departed viewer vetoed the final stop")
+			}
+		})
 	}
 }
