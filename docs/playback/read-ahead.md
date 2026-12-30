@@ -57,7 +57,7 @@ file opened last.
   always did.
 - **One stream** gives up consumed chunks first, then the eligible chunk
   farthest ahead of its player.
-- **Gaps behind the pump.** During confirmed or inferred torrent playback,
+- **Gaps behind the pump.** During confirmed or inferred torrent streaming,
   a pump with a recently streaming primary checks for gaps before the next
   forward read, even when parked at its lead limit. The player offset must
   be past the first 2 MiB. Starting at the end of the primary's request,
@@ -66,7 +66,8 @@ file opened last.
   the forward cursor. Cold files, SSD windows and refused reads remain
   excluded.
 - **Search bounds.** The near range covers the current player chunk and
-  the next two. The pump can check up to nine aligned chunk starts in all.
+  the next two. During streaming the pump can check up to nine aligned
+  chunk starts in all.
   Each start must fall within both the lead and the
   [must-serve margin](#fill-pacing), including their boundaries. The scan
   stops at the cursor or EOF if either comes first. If RAM covers the range
@@ -74,8 +75,18 @@ file opened last.
   snapshot of at most 16,384 pieces. If unavailable, it can still use the
   ordinary lookup for the near range. Unknown coverage cannot trigger a
   repair.
+- **Startup without an SSD cache.** While a warmup-eligible primary is
+  still in warmup, the pump can repair only the near range. It requires
+  three consecutive sequential advances and a player offset past 2 MiB.
+  Core must have applied a still-active confirmation for the same path
+  and torrent at or after the primary opened. A delayed confirmation can
+  qualify. Inference alone cannot. The pump rechecks confirmation before
+  publication. It skips chunks crossing the head boundary and uses only
+  the bounded nonblocking piece lookup. If the lookup is busy, the pump
+  skips that check. The repair leaves the handle in warmup. See the
+  [startup tests](../../internal/daemon/pump_gap_startup_test.go).
 - **Admission.** Repairs never queue for a data slot or take the last free
-  one. Outside the near range they also yield to
+  one. Startup repairs and distant streaming repairs also yield to
   [piece pressure](../operations/engine.md#shared-piece-cache-budget),
   foreground fetches on any file and readers waiting for a slot. This
   includes the tail of a demand `FetchAhead` still filling after the read

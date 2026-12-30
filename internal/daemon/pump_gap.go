@@ -272,6 +272,24 @@ func (g *pumpGap) cooling(ctx context.Context, ps *NativePumpState, wait time.Du
 	return true
 }
 
+// A handle can remain in warmup without an SSD. Only a confirmation
+// since this primary opened qualifies it for a speculative head repair.
+// Check playback outside the handle lock, including after the fetch.
+func (h *MkvHandle) confirmedHeadRepair(hash string) bool {
+	if h.state.Load() != stateWarmup || !h.usesWarmup || warmup.DiskWarmup != nil || h.openedAt.IsZero() {
+		return false
+	}
+	raw, _ := app.playbackRegistry.Load(h.path)
+	ps, _ := raw.(*PlaybackState)
+	if ps == nil {
+		return false
+	}
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	return ps.Path == h.path && ps.Hash == hash && !ps.superseded() && ps.IsHealthy && !ps.IsStopped &&
+		!ps.ConfirmedAt.IsZero() && !ps.ConfirmedAt.Before(h.openedAt)
+}
+
 func (g *pumpGap) repair(ctx context.Context, h *MkvHandle, ps *NativePumpState, cursor, chunk, player, share int64) bool {
 	now := time.Now()
 	if ps == nil || player <= resumeHeaderLimit || cursor <= player || player >= h.size ||
@@ -283,7 +301,7 @@ func (g *pumpGap) repair(ctx context.Context, h *MkvHandle, ps *NativePumpState,
 	}
 	g.next, g.followup = now.Add(gapInterval), nil
 	owner := activeStreamingPrimary(h.path, nil)
-	if owner == nil || owner.cold != nil || owner.state.Load() != stateStreaming || owner.released.Load() ||
+	if owner == nil || owner.cold != nil || owner.released.Load() ||
 		owner.tailHold.Load() != 0 || owner.seqRun.Load() < primaryProofReads || !h.playbackIsLive() {
 		return false
 	}
@@ -295,17 +313,29 @@ func (g *pumpGap) repair(ctx context.Context, h *MkvHandle, ps *NativePumpState,
 	owner.mu.Unlock()
 	base := player / chunk * chunk
 	near, limit := repairLimits(base, player, chunk, min(cursor, h.size), repairMargin(share, chunk))
+	startup := owner.state.Load() != stateStreaming
+	if startup {
+		if !owner.confirmedHeadRepair(source.hash) {
+			return false
+		}
+		// Exclude a chunk straddling the head boundary. Only EOF can
+		// shorten the full chunk that reserveChunk would request.
+		limit = near
+		if warmup.FileSize < h.size {
+			limit = min(limit, warmup.FileSize/chunk*chunk)
+		}
+	}
 	if !same || from <= player || from >= limit || raCache.CoveredRun(h.path, from, limit) == limit-from {
 		return false
 	}
-	// The longer snapshot must never wait on engine locks. Preserve the
-	// original near-only lookup if a busy engine cannot provide it.
+	// Only ordinary streaming falls back to the original near lookup.
+	// An extra head check must never wait on engine locks.
 	var pm *native.FilePieceMap
-	if limit > near {
+	if startup || limit > near {
 		pm = pumpGapFilePieces(source.hash, source.fileID, from, limit, maxGapPieces)
 	}
 	if pm == nil {
-		if from >= near || limit > near && raCache.CoveredRun(h.path, from, near) == near-from {
+		if startup || from >= near || limit > near && raCache.CoveredRun(h.path, from, near) == near-from {
 			return false
 		}
 		limit = near
@@ -325,7 +355,7 @@ func (g *pumpGap) repair(ctx context.Context, h *MkvHandle, ps *NativePumpState,
 	if g.tried[i] {
 		return false
 	}
-	if i >= nearGapChunks {
+	if startup || i >= nearGapChunks {
 		if reason := distantDeferral(); reason != nil {
 			reason.Add(1)
 			return false
@@ -334,6 +364,7 @@ func (g *pumpGap) repair(ctx context.Context, h *MkvHandle, ps *NativePumpState,
 	valid := func() bool {
 		if pumpStateFor(h.path) != ps || ps.resumeTarget.Load() != 0 || ps.interruptPending.Load() ||
 			activeStreamingPrimary(h.path, nil) != owner || !owner.playbackIsLive() ||
+			startup && !owner.confirmedHeadRepair(source.hash) ||
 			owner.tailHold.Load() != 0 || owner.refDropped.Load() || !owner.hasSlot.Load() || owner.seqRun.Load() < primaryProofReads {
 			return false
 		}
@@ -384,7 +415,7 @@ func (g *pumpGap) fetch(ctx context.Context, owner *MkvHandle, ps *NativePumpSta
 	// Foreground work may have arrived while reserving the chunk.
 	// Pressure after admission does not invalidate an in-flight fill.
 	i := (start - g.base) / chunk
-	if i >= nearGapChunks {
+	if i >= nearGapChunks || owner.state.Load() == stateWarmup {
 		if reason := distantDeferral(); reason != nil {
 			reason.Add(1)
 			return false, false

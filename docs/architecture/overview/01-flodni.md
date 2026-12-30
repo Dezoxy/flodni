@@ -70,7 +70,9 @@ Torrent pumps share a bounded [read-ahead cache](../../playback/read-ahead.md)
 in RAM. Eviction prefers distant chunks over those close to a player.
 A pump can repair a gap behind its cursor one chunk at a time when both
 RAM and verified engine pieces lack data. It checks a bounded window
-before extending its lead. Distant repairs yield to demand and piece
+before extending its lead. Without an SSD cache, confirmed playback can
+qualify for nearby repairs while the primary is still in warmup. These
+startup repairs and distant streaming repairs yield to demand and piece
 pressure. Core measures whether contiguous coverage grew after publication
 because a cached chunk can still be separated from the reader by a gap.
 
