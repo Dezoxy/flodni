@@ -11,9 +11,9 @@ end to end by a scanner, a hasher or a copy. Flodni counts what such a reader
 takes past the head and tail windows and logs the session once. With the
 switch off it never refuses or slows a read.
 
-- **What counts.** A served read counts when the engine or the read-ahead
-  cache answered it, the bytes lie outside the head window and the tail
-  window, and the file has no playback confirmed by a webhook. Reads the
+- **What counts.** A served read counts when RAM, rolling SSD or the engine
+  answered it, the bytes lie outside the head and tail windows, and
+  the file has no playback confirmed by a webhook. Reads the
   warmup files answer never count. The unit is the session (overlapping
   opens of one file, ended after 60 s idle).
 - **The counter** `flodni_unconfirmed_read_bytes_total` is the bytes the
@@ -33,8 +33,8 @@ switch off it never refuses or slows a read.
   `cache_bytes`
   split the counted bytes by the read path that answered, for debugging:
   `swarm_bytes` waited for the engine (which can answer from pieces it
-  already holds), `cache_bytes` came from the read-ahead cache. Neither is
-  bytes downloaded; with the pump on, almost everything shows as
+  already holds). `cache_bytes` came from RAM or rolling SSD. These
+  counts measure reads. With the pump on, almost everything shows as
   `cache_bytes`.
 - **Late confirmation.** If a webhook then confirms that file, a second line,
   `"event":"confirmed_late"`, carries `hash`, `file_index`, `size`,
@@ -65,10 +65,11 @@ switch off it never refuses or slows a read.
     on that handle, it fails at once with `EIO`. The 7 s is a constant, not
     a key. A short read is never returned (the kernel would cache the zeros),
     and `EAGAIN` makes scanners loop.
-  - **What is always served.** A request the read-ahead cache covers in
-    full, the SSD head and tail windows, the tail-window fetch, reads wholly
-    inside a window, the wake at open, and warm on add and catch-up. A
-    request that is only partly cached, or that crosses a window edge, is
+  - **What is always served.** A request covered in full by RAM and
+    [rolling SSD](read-ahead.md#rolling-cache) together, the SSD head and
+    tail windows, the tail-window fetch, reads wholly inside a window, the
+    wake at open, and warm on add and catch-up. A request that is only
+    partly cached, or that crosses a window edge, is
     refused whole. The kernel retries page by page, which serves the cached
     pages and fails at the first uncached one. Measured end to end: a reader
     that started 512 KiB before the 20 MiB cut, where the read-ahead cache

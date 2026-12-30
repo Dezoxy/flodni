@@ -28,11 +28,38 @@ file opened last.
   including the whole partly consumed chunk and any chunks beyond a gap.
   It counts only cached payload, so a short last chunk costs its actual
   length. As the reader passes chunks, the other pumps can use that space.
-  The reservation changes the lead limit and gives no eviction protection.
+  The reservation changes the lead limit. Eviction uses the separate
+  playback positions below.
   Playing means confirmed or inferred by Core. A pause that leaves that
   state unchanged still counts while the primary handle stays open.
 - **A file with a player is never idle.** Its viewer may be paused, so its
   chunks survive opens of other paths and any eviction of the idle class.
+- **Playback protection (implemented).** Core prefers to keep the next
+  128 MiB of continuous RAM data at each active playback position. For
+  fewer available bytes, the target per position falls to the RAM budget
+  divided by the number of positions on cached paths. Bitrate and playback
+  duration have no effect. A gap ends the protected run. Overlapping runs
+  share their bytes and an empty run takes no space away from other readers.
+  A scan gets no protection.
+- **Example.** With `read_ahead_budget_mb` set to 3072 and four separate
+  positions, four full runs protect 512 MiB in total. The other 2560 MiB
+  remain available for read-ahead. With a 256 MiB budget and the same four
+  positions, the target falls to 64 MiB each. These are eviction priorities.
+  A slow source, a seek or a gap can leave a viewer with less.
+- **Two viewers of one file.** The primary reader steers the shared pump.
+  A secondary reader at least one base chunk away can get its own
+  read-ahead. Core requires 12 consecutive advances and either two
+  [distinct players](plex.md#play-webhook) or 16 MiB of sustained progress.
+  Each qualifying secondary can have one speculative fill in flight.
+  It uses a spare data slot and yields to pressure. A two-second retry
+  delay for recent targets keeps an unavailable chunk from causing a
+  fetch on every read. Each distinct position counts towards the
+  division of lead capacity. The shared pump counts once for fill pacing.
+- **Seeks.** The pump uses the current share, capped at 2 GiB, to
+  recognise a large forward jump. A genuine seek beyond that threshold
+  can interrupt a blocked pump read. Rolling storage uses the smaller
+  of that threshold and 1 GiB to reclaim abandoned data on a rewind.
+  Core preserves a landing cached on SSD and data for another reader.
 - **Over budget.** Each write counts the new payload and unlocks its shard
   before eviction. A scrape can briefly show more than `read_ahead_budget_mb`.
   The cache drops one chunk at a time in this order.
@@ -40,30 +67,21 @@ file opened last.
   2. A chunk entirely behind its player (already consumed), the least
      recently touched first.
   3. A chunk from a file with no player (a scan).
-  4. A chunk starting at least one fair share ahead of its player.
-  5. Any remaining chunk, including a partly consumed one.
+  4. An unread chunk outside the protected runs.
+  5. A chunk that overlaps a protected run, as a last resort.
 
-  Within each of the last three groups, the file holding the most bytes
-  gives up a chunk first. Ties go to the start farthest ahead of its own
-  player or, for scans, the oldest write. The new write survives its eviction
-  pass even if it is the only chunk and exceeds the budget.
-- **Fair share for eviction** divides the whole budget by the number of
-  cached paths with a known player, with a 32 MiB floor capped at the
-  budget. This is separate from the pump lead calculation. Distance helps
-  protect nearby data without walking every file for gaps. It cannot tell
-  whether a distant chunk is connected or guarantee a minimum run.
-- **The player offset** is the offset the pump follows for the file. A file with
-  no known player gives up its oldest-written chunk instead, as a lone stream
-  always did.
-- **One stream** gives up consumed chunks first, then the eligible chunk
-  farthest ahead of its player.
+  Within the two playback groups Core first drops the chunk farthest
+  ahead of its closest preceding reader. A new scan or speculative fill
+  can itself lose the eviction. Eviction acts on whole chunks, so even a
+  partly consumed chunk can cost more space than its protected bytes.
 - **Gaps behind the pump.** During confirmed or inferred torrent streaming,
   a pump with a recently streaming primary checks for gaps before the next
   forward read, even when parked at its lead limit. The player offset must
   be past the first 2 MiB. Starting at the end of the primary's request,
-  the pump looks for the first byte missing from both RAM and verified
-  engine pieces. It can fetch one affected chunk per check without moving
-  the forward cursor. Cold files, SSD windows and refused reads remain
+  the pump looks for the first byte missing from RAM, the
+  [rolling cache](#rolling-cache) and verified engine pieces.
+  It can fetch one affected chunk per check without moving
+  the forward cursor. Cold files, warmup windows and refused reads remain
   excluded.
 - **Search bounds.** The near range covers the current player chunk and
   the next two. During streaming the pump can check up to nine aligned
@@ -136,6 +154,54 @@ file opened last.
   can still shorten a continuous run. See the
   [repair metrics](../operations/metrics.md#pump-gap-repairs) to distinguish
   a RAM publication from an observed gain in coverage.
+
+## Rolling cache
+
+**Optional, disabled by default.** Core can save unread torrent data
+displaced from RAM during playback. A budget eviction offers the file
+identity and byte range to a bounded queue. To write it, Core must still
+be able to copy verified pieces from the engine's memory. Missing or
+unverified data is skipped. Saving a range never starts a download.
+This cache has no role in [warming heads and tails](warmup.md), Usenet,
+seeding or deciding whether a title is ready.
+
+| Limit | Scope |
+| --- | --- |
+| 4 GiB | Total payload, including pending reservations |
+| 1 GiB | Per torrent file, shared by viewers and alternate paths to the file |
+| 16 GiB | Payload writes in a rolling 24-hour window across restarts |
+| 100 GiB | Free space to leave on the backing filesystem |
+
+These are ceilings. No space is preallocated for a viewer. The write
+budget uses hourly buckets and retains the oldest partial hour in full.
+After a crash, an outstanding reservation is charged at restart.
+The limit counts admitted payload and can include failed attempts. It
+excludes filesystem metadata and device write amplification. Temporary
+media disappears when Core closes its file descriptors. Keep both
+`.rolling-initialized` and the accounting directory `.rolling-budget`
+on the same persistent mount across restarts. Core creates them on
+first use. Missing or damaged accounting after initialization blocks
+further writes. Keep these records through rollback as well.
+
+The [Cache view](../dashboard/cache.md) shows whether the store is
+readable and whether writes are blocked. A write history error leaves
+existing checked hits available. Stop Core before repairing storage.
+Check the mount and permissions and restore intact accounting records
+together. If the records cannot be recovered, leave the feature off.
+
+To opt in, use a dedicated bind mount from a private directory on the
+intended ext4 filesystem. Check the host device before provisioning it.
+Give the directory mode `0700` and an empty regular file named
+`.flodni-rolling` mode `0600`. Both must belong to Core's effective user.
+Keep this directory out of backups and shares. Use a separate device
+from `warmup_dir`. With a bind target of `/rolling`, set
+`"rolling_cache_dir": "/rolling"` in the configuration file and restart
+Core. Changing this path through the control API is disabled.
+
+If the mount or marker fails validation, Core can continue without
+rolling storage. A failed read falls through to the ordinary read path.
+To turn it off, clear the setting and restart Core. Schedule restarts
+outside playback.
 
 ## Starvation watchdog timing
 

@@ -13,13 +13,15 @@ import (
 
 type dashboardSummary struct {
 	dashboardTrafficSummary
-	UsenetBody      *usenet.BodySummary       `json:"usenet_body,omitempty"`
-	EngineHealth    *dashboardEngineHealth    `json:"engine_health,omitempty"`
-	Integrity       map[string]int64          `json:"integrity,omitempty"`
-	WarmupOutcomes  map[string]int64          `json:"warmup_outcomes,omitempty"`
-	PlaybackHistory *dashboardPlaybackHistory `json:"playback_history,omitempty"`
-	Window          *dashboardWindow          `json:"playback_window,omitempty"`
-	FailureTiming   *dashboardFailureTiming   `json:"playback_failure_timing,omitempty"`
+	PlaybackProtection *dashboardProtection      `json:"playback_protection,omitempty"`
+	RollingCache       *dashboardRolling         `json:"rolling_cache,omitempty"`
+	UsenetBody         *usenet.BodySummary       `json:"usenet_body,omitempty"`
+	EngineHealth       *dashboardEngineHealth    `json:"engine_health,omitempty"`
+	Integrity          map[string]int64          `json:"integrity,omitempty"`
+	WarmupOutcomes     map[string]int64          `json:"warmup_outcomes,omitempty"`
+	PlaybackHistory    *dashboardPlaybackHistory `json:"playback_history,omitempty"`
+	Window             *dashboardWindow          `json:"playback_window,omitempty"`
+	FailureTiming      *dashboardFailureTiming   `json:"playback_failure_timing,omitempty"`
 
 	Cache           *dashboardCache    `json:"cache,omitempty"`
 	Usenet          *dashboardUsenet   `json:"usenet,omitempty"`
@@ -81,6 +83,8 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 	// serving the aggregate count without disclosing individual sessions.
 	id, ok := apiauth.IdentityFrom(r.Context())
 	visible := ok && id.Scopes.Has(apiauth.ScopeRead)
+	var protection *dashboardProtection
+	var rollingCache *dashboardRolling
 	var engineHealth *dashboardEngineHealth
 	var history *dashboardPlaybackHistory
 	var timing *dashboardFailureTiming
@@ -90,6 +94,7 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 		work = addWarmer.Stats()
 	}
 	if visible {
+		protection, rollingCache = summarizeCachePolicy()
 		integrity = summarizeIntegrity()
 		if work.Fills != nil {
 			outcomes = summarizeWarmupOutcomes(work)
@@ -121,6 +126,8 @@ func handleDashboard(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(dashboardSummary{
 		dashboardTrafficSummary: processTraffic.snapshot(time.Now()),
+		PlaybackProtection:      protection,
+		RollingCache:            rollingCache,
 		EngineHealth:            engineHealth,
 		PlaybackHistory:         history,
 		FailureTiming:           timing,

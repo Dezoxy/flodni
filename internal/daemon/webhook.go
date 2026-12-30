@@ -82,8 +82,8 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 	logger.Debug("[DEBUG] Webhook received", "payload_bytes", len(payloadStr))
 
 	var payload struct {
-		Event    string        `json:"event"`
-		Player   webhookPlayer `json:"Player"`
+		Event    string       `json:"event"`
+		Player   viewerPlayer `json:"Player"`
 		Metadata struct {
 			Title              string `json:"title"`
 			GrandparentTitle   string `json:"grandparentTitle"` // for TV series
@@ -212,7 +212,8 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 			if payload.Metadata.LibrarySectionType == "show" {
 				warming = warmNext.event(exactMatch, received)
 			}
-			started := app.earlyPlex.confirmMatched(exactMatch, exactState, received, payload.Event == "media.play", warming)
+			viewer := exactViewer(payload.Player.id, exactMatch, matchRule, len(files), entries)
+			started := app.earlyPlex.confirmViewerMatched(exactMatch, exactState, received, payload.Event == "media.play", viewer, warming)
 			if exactState.superseded() {
 				w.WriteHeader(http.StatusOK)
 				return
@@ -232,7 +233,7 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 			}
 			var player string
 			if len(files) == 1 && (matchRule == ruleBasename || matchRule == rulePathMap) {
-				player = string(payload.Player)
+				player = string(payload.Player.label)
 			}
 			playerNames := basenames
 			if matchRule == rulePathMap {
@@ -289,7 +290,7 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 			// Stamp the receipt first, but don't spend the handoff window
 			// waiting for SQLite before the file can claim this start.
 			at, due := webhookStatus.stamp(&webhookStatus.unmatched)
-			app.earlyPlex.offer(r.Context(), files[0], payload.Metadata.LibrarySectionType, received, payload.Event == "media.play")
+			app.earlyPlex.offer(r.Context(), files[0], payload.Metadata.LibrarySectionType, received, payload.Event == "media.play", payload.Player.id)
 			if due {
 				webhookStatus.persist(markPlayWebhookUnmatched, at)
 			}
@@ -391,7 +392,12 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 				len(files) == 1 && (stopRule == ruleBasename || stopRule == rulePathMap) {
 				warming = warmNext.stopEvent(stopMatch, entries, received)
 			}
-			stoppedAt := stopState.stopWebhook(stopMatch, warming)
+			viewer := exactViewer(payload.Player.id, stopMatch, stopRule, len(files), entries)
+			stoppedAt := stopState.stopViewerWebhook(stopMatch, received, viewer, warming)
+			if stoppedAt.IsZero() {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
 			session, active := sessions.Load(stopMatch)
 			if stopState.superseded() {
 				w.WriteHeader(http.StatusOK)

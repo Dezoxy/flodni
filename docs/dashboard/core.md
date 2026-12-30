@@ -85,6 +85,30 @@ individual rows.
 These measurements can change independently while Core builds the summary.
 The response contains no paths, hashes, addresses or session IDs.
 
+## Playback cache
+
+**Implemented in Core.** Two optional summary groups require authenticated
+`read` access. They report process-wide values without file or viewer
+identifiers. The [Cache view](cache.md#reading-the-bars) can show each
+group independently. All byte counts measure payload.
+
+| Group | Fields | Meaning |
+|---|---|---|
+| `playback_protection` | `positions` | Distinct active playback offsets on cached paths. |
+| | `protected_bytes`, `additional_bytes` | Contiguous unread RAM protected at those positions, counting overlap once, and the rest of the RAM payload. |
+| | `protected_evictions`, `secondary_fills`, `stops_preserved` | Chunks evicted despite protection, published fills for secondary positions and stop events that kept playback active. |
+| `rolling_cache` | `enabled`, `ready` | Whether the startup configuration requests the store and whether Core opened it. |
+| | `writes_blocked` | Optional. A write history failure stopped new saves. The open store stays readable and keeps reporting counters. |
+| | `limit_bytes`, `file_limit_bytes`, `write_limit_bytes_24h` | Shared, per-file and 24-hour write limits. |
+| | `used_bytes`, `pending_bytes`, `written_bytes_24h` | Published payload, pending work and write charges retained across restarts. |
+| | `hit_bytes`, `misses` | Verified bytes read from the store and unsuccessful read attempts. |
+| | `saved_bytes`, `skipped_bytes`, `errors` | Bytes published, offered bytes skipped and store error count. |
+
+Event counts and cumulative byte counters start at zero on restart.
+The [write ledger](../operations/metrics.md#rolling-cache-accounting)
+uses a separate 24-hour window. A ready store can skip writes when it
+reaches a limit or has too little free space.
+
 ## Usenet article transfers
 
 **Implemented in Core.** The optional `usenet_body` group requires a
@@ -276,8 +300,9 @@ unknown timing or `[first_ms, last_ms, phase, recovery_ms]`.
   can show an interruption while the phase stays `unknown`. File reads
   can include multiple handles. They cannot establish a viewer's intent.
 - For a served play, recovery measures milliseconds from the last failure
-  to fresh progress in successful RAM or engine replies. This takes at
-  least 1 MiB of body reads or over 64 KiB at offsets of 8 MiB or more.
+  to fresh progress in successful RAM, rolling SSD or engine replies.
+  This takes at least 1 MiB of body reads or over 64 KiB at offsets of
+  8 MiB or more.
   Warmup and tail probes do not count. A null means no measured recovery.
   A served outcome can still have a null if earlier bytes were needed to
   qualify or if a threshold crossing spans partial sessions. Zero means

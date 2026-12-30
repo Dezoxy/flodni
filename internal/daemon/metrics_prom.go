@@ -152,6 +152,7 @@ func collectProm(w *promtext.Writer) {
 		{srcWarmupHead, &ttffStats.warmupHead},
 		{srcWarmupTail, &ttffStats.warmupTail},
 		{srcRACacheHit, &ttffStats.raCacheHit},
+		{srcRollingHit, &ttffStats.rollingHit},
 		{srcFetchBlock, &ttffStats.fetchBlock},
 	}
 	hists := make([]promtext.Histogram, 0, len(sources))
@@ -543,6 +544,7 @@ func collectReaderBudgetProm(w *promtext.Writer) {
 }
 
 func collectReadAheadProm(w *promtext.Writer) {
+	collectCachePolicyProm(w)
 	ra := raCache.MemoryStats()
 	pieces := torrstor.CacheMemory()
 	failures := torrstor.PieceFailureCounts()

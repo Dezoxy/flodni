@@ -310,7 +310,7 @@ const stages = [
   ['nntp', 'NNTP', 'M4 3h16v7H4zM4 14h16v7H4zM8 6h1M8 17h1'],
   ['usenet', 'Usenet', 'M5 4v9a7 7 0 1 0 14 0V4'],
   ['cache', 'RAM cache', 'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5'],
-  ['disk', 'Warmup disk', 'M3 16l3-12h12l3 12v4H3zM3 14h18M7 17h1M12 17h1'],
+  ['disk', 'Disk cache', 'M3 16l3-12h12l3 12v4H3zM3 14h18M7 17h1M12 17h1'],
   ['fuse', 'FUSE', 'M3 6h7l2 3h9v10H3z'],
   ['readers', 'Readers', 'M2 4h20v13H2zM12 17v4M7 21h10'],
 ];
@@ -580,7 +580,7 @@ function readings(data, flow) {
       'Torrent reads served from RAM. Used · ' + size(data.used) +
       ' · Active · ' + size(data.activeBytes) + ' · Budget · ' + size(data.budget) +
       ' · Entries · ' + number(data.entries)],
-    disk: [formatRate(r.disk), 'Torrent reads served from warmup head and tail windows.'],
+    disk: [formatRate(r.disk), 'Torrent reads served from warmup windows or the rolling SSD cache.'],
     fuse: [formatRate(r.delivery), 'Successful FUSE replies to all readers, including scans and rereads.'],
     readers: [number(data.sessions) + ' open', 'Open file sessions can include probes and idle readers.'],
     nntp: [number(flow.sockets) + ' sockets', 'Connected sockets include idle connections. Active transfers include connection setup.'],
@@ -602,7 +602,7 @@ function contributions(graph) {
   const list = el('dl', 'net-contributions');
   list.setAttribute('aria-label', 'Share of file delivery');
   const sources = [
-    ['ram', 'RAM cache'], ['disk', 'Warmup disk'], ['fetch', 'Engine fetch'], ['usenetDelivery', 'Usenet delivery'],
+    ['ram', 'RAM cache'], ['disk', 'Disk cache'], ['fetch', 'Engine fetch'], ['usenetDelivery', 'Usenet delivery'],
     ['torrentUnknown', 'Unattributed torrent'],
   ].map(([key, label]) => {
     const item = el('div');
@@ -682,7 +682,7 @@ function measurements(rates, news, historical = false) {
     group('Downloads and file delivery', {
       torrent: 'Torrent download', usenet: 'Usenet download', delivery: 'File delivery',
       torrentDelivery: 'Torrent delivery', usenetDelivery: 'Usenet delivery',
-      ram: 'RAM delivery', disk: 'Warmup delivery', fetch: 'Engine fetch',
+      ram: 'RAM delivery', disk: 'Disk delivery', fetch: 'Engine fetch',
     });
     if (rates.demand === undefined) {
       content.append(el('p', 'muted', 'Attribution unavailable for this interval.'));

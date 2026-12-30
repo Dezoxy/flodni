@@ -63,6 +63,12 @@ type Config struct {
 	// two primaries on a path the larger offset wins. It is called with no cache lock held. Without it, or when it says false, a path's
 	// chunks are evicted oldest-written first, as for a single unaware stream.
 	PlayerOff func(path string) (int64, bool)
+	// PlaybackOffsets supersedes PlayerOff when set. Only genuine playback
+	// positions get protection. Called without any shard lock.
+	PlaybackOffsets func(path string) []int64
+	// Displaced receives an unread [start,end) range and its bound source
+	// generation after budget eviction. It must not block or reenter eviction.
+	Displaced func(path string, generation uint64, start, end int64)
 }
 
 // Cache is a 32-shard chunk cache shared by every stream.
@@ -92,8 +98,9 @@ type Cache struct {
 	// evictions counts chunks Put dropped to stay under budget, by reason; only rises.
 	evictions [numReasons]atomic.Int64
 	// nearPlayer counts evictions of a chunk inside the player's fair-share window.
-	nearPlayer atomic.Int64
-	nearFloor  int64 // least near-player window; see nearWindow
+	nearPlayer         atomic.Int64
+	protectedEvictions atomic.Int64
+	nearFloor          int64 // least near-player window; see nearWindow
 
 	pieceLens sync.Map // path → int64 adaptive chunk size (aligned to piece boundary)
 }
@@ -535,6 +542,22 @@ func (o *Source) Generation() uint64 {
 	return o.state.generation
 }
 
+// Identity snapshots the resolved file and generation together. A pending
+// or retired handle cannot identify bytes for another tier of the cache.
+func (o *Source) Identity() (hash string, fileID int, size int64, generation uint64) {
+	if o == nil {
+		return
+	}
+	s := o.cache.getShard(o.path)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !o.current(s, o.path) {
+		return
+	}
+	file := o.state.file
+	return file.hash, file.fileID, file.size, o.state.generation
+}
+
 // Retain lets a shared pump outlive its creating handle.
 func (o *Source) Retain() *Source {
 	if o == nil {
@@ -751,6 +774,7 @@ func (c *Cache) put(p string, start, end int64, d []byte, fill *Fill, done <-cha
 
 // pathStat is what one eviction scan learns about a path.
 type pathStat struct {
+	runs      []playbackRun
 	bytes     int64
 	lastAcc   int64
 	player    int64
@@ -760,11 +784,13 @@ type pathStat struct {
 
 // victim is the best eviction candidate found so far.
 type victim struct {
-	reason int
-	st     pathStat
-	shard  *raShard
-	key    string
-	buf    *raBuffer
+	protected bool
+	unread    int64
+	reason    int
+	st        pathStat
+	shard     *raShard
+	key       string
+	buf       *raBuffer
 }
 
 // better reports whether a should be evicted before b (same-reason candidates compare by the
@@ -787,6 +813,17 @@ func better(a, b victim, share int64) bool {
 	// overflow. A partly consumed chunk has a negative distance and stays
 	// with the closer candidates.
 	da, db := a.buf.start-a.st.player, b.buf.start-b.st.player
+	if len(a.st.runs) != 0 && len(b.st.runs) != 0 {
+		// Once guaranteed prefixes are safe, lend the rest equally
+		// by distance from each position, including on the same path.
+		if a.protected != b.protected {
+			return !a.protected
+		}
+		if max(da, 0) != max(db, 0) {
+			return da > db
+		}
+		return a.buf.seq < b.buf.seq
+	}
 	if a.st.hasPlayer && (da >= share) != (db >= share) {
 		return da >= share
 	}
@@ -821,16 +858,24 @@ func (c *Cache) scanPaths(now int64, limit int64, allPlayers bool) int64 {
 	withPlayer := int64(0)
 	for path, st := range c.scratch {
 		st.idle = now-st.lastAcc > staleWindow.Nanoseconds()
-		if c.cfg.PlayerOff != nil && (allPlayers || st.idle) {
-			st.player, st.hasPlayer = c.cfg.PlayerOff(path)
-			if st.hasPlayer {
-				st.idle = false
+		if allPlayers || st.idle {
+			if c.cfg.PlaybackOffsets != nil {
+				st.runs = c.playerRuns(path)
+				if len(st.runs) > 0 {
+					st.player, st.hasPlayer = st.runs[0].off, true
+				}
+			} else if c.cfg.PlayerOff != nil {
+				st.player, st.hasPlayer = c.cfg.PlayerOff(path)
 			}
 		}
 		if st.hasPlayer {
-			withPlayer++
+			st.idle = false
+			withPlayer += max(1, int64(len(st.runs)))
 		}
 		c.scratch[path] = st
+	}
+	if allPlayers && c.cfg.PlaybackOffsets != nil && withPlayer > 0 {
+		c.measureRuns(protectionWindow(limit, withPlayer))
 	}
 	return c.nearWindow(limit, withPlayer)
 }
@@ -895,8 +940,9 @@ func (c *Cache) dropLocked(s *raShard, path string, off, end int64) (chunks int,
 	return chunks, bytes
 }
 
-// evictOverBudget drops chunks until the cache fits its budget, never fresh (the chunk just
-// written). Order: idle paths, consumed chunks, then ahead candidates ranked by better.
+// evictOverBudget drops idle paths, consumed chunks, then ahead candidates.
+// With playback positions even fresh scans and speculative fills compete
+// for space. The foreground reader always gets its bytes directly.
 // The fair share is a preference, so the cache can still make room when all chunks are near.
 func (c *Cache) evictOverBudget(fresh *raBuffer, limit int64) {
 	c.muEvict.Lock()
@@ -911,7 +957,7 @@ func (c *Cache) evictOverBudget(fresh *raBuffer, limit int64) {
 		for _, s := range c.shards {
 			s.mu.RLock()
 			for key, b := range s.buffers {
-				if b == fresh {
+				if b == fresh && (c.cfg.PlaybackOffsets == nil || int64(len(fresh.data)) > limit) {
 					continue
 				}
 				st := c.scratch[b.path]
@@ -920,6 +966,9 @@ func (c *Cache) evictOverBudget(fresh *raBuffer, limit int64) {
 					cand.reason = ReasonIdle
 				} else if st.hasPlayer && b.end < st.player {
 					cand.reason = ReasonBehind
+				}
+				if cand.reason == ReasonAhead && len(st.runs) != 0 {
+					cand.classifyRun()
 				}
 				if !found || better(cand, best, share) {
 					best, found = cand, true
@@ -939,10 +988,22 @@ func (c *Cache) evictOverBudget(fresh *raBuffer, limit int64) {
 			best.shard.mu.Unlock() // changed since the scan: look again
 			continue
 		}
+		var generation uint64
+		if c.cfg.Displaced != nil && best.reason == ReasonAhead && len(best.st.runs) != 0 {
+			if source := best.shard.sources[best.buf.path]; source != nil {
+				generation = source.generation
+			}
+		}
 		c.removeLocked(best.shard, best.key, best.buf)
 		evictedBytes.Add(uint64(len(best.buf.data)))
 		best.shard.mu.Unlock()
 		c.evictions[best.reason].Add(1)
+		if best.protected {
+			c.protectedEvictions.Add(1)
+		}
+		if generation != 0 && best.buf.end < math.MaxInt64 {
+			c.cfg.Displaced(best.buf.path, generation, best.unread, best.buf.end+1)
+		}
 
 		st := best.st
 		if st.hasPlayer && best.buf.start >= st.player && best.buf.start-st.player < share {

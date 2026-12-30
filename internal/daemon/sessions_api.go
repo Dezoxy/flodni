@@ -74,7 +74,8 @@ type sessionRecord struct {
 	ID          uint64 `json:"id"`
 	ResumedFrom uint64 `json:"resumed_from"`
 	// Added with fill pacing: time the file's pump spent parked by the pacer.
-	PacedMS int64 `json:"paced_ms"`
+	PacedMS         int64 `json:"paced_ms"`
+	BytesRollingHit int64 `json:"bytes_rolling_hit,omitempty"`
 }
 
 // record snapshots the session. closedAt is the zero time for an open session.
@@ -93,6 +94,7 @@ func (s *TTFFSession) record(closedAt time.Time, dead bool) sessionRecord {
 		FileIndex:       s.fileIndex,
 		BytesFetchBlock: s.bytesFetchBlock.Load(),
 		BytesRACacheHit: s.bytesRACacheHit.Load(),
+		BytesRollingHit: s.bytesRollingHit.Load(),
 		BytesWarmupHead: s.bytesWarmupHead.Load(),
 		BytesWarmupTail: s.bytesWarmupTail.Load(),
 		SwarmServed:     s.servedByNet.Load(),

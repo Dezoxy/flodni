@@ -34,7 +34,7 @@ type sessionView struct {
 	LastReadEnd       *int64 `json:"last_read_end,omitempty"`
 	AheadBytes        *int64 `json:"ahead_bytes,omitempty"`
 	FrontierOffset    *int64 `json:"frontier_offset,omitempty"`
-	// gapOffset is the first byte known to be missing from both sources.
+	// gapOffset is the first byte known to be missing from all sources.
 	gapOffset    *int64
 	activeReader bool // Current buffer warnings only. Confirmed is historical.
 	// stuckFor is how long the oldest read in flight has run; for the starved re-announce only.
@@ -42,10 +42,12 @@ type sessionView struct {
 	// The pump of the session's file, absent while none runs. They say why ahead_bytes is
 	// shallow: where the pump fetches against where the player is, whether a primary
 	// handle is open (the pump follows it) and how many handles share the pump.
-	PumpOffset *int64 `json:"pump_offset,omitempty"`
-	PlayerOff  *int64 `json:"player_off,omitempty"`
-	Primary    *bool  `json:"primary,omitempty"`
-	Refs       *int32 `json:"refs,omitempty"`
+	PumpOffset        *int64 `json:"pump_offset,omitempty"`
+	PlayerOff         *int64 `json:"player_off,omitempty"`
+	Primary           *bool  `json:"primary,omitempty"`
+	Refs              *int32 `json:"refs,omitempty"`
+	RollingBytes      *int64 `json:"rolling_bytes,omitempty"`
+	RollingAheadBytes *int64 `json:"rolling_ahead_bytes,omitempty"`
 }
 
 // fillPump adds the pump fields of the session's file. Read-only: atomics and the two
@@ -103,8 +105,8 @@ func engineEnd(pm *native.FilePieceMap, pos, limit int64) (int64, bool) {
 // frontier is the end of the run of verified complete pieces that starts at from, the
 // engine alone: from itself when the piece under it is not complete.
 // ahead is how many bytes from from on can be read without waiting: it walks forward over
-// the read-ahead cache and the engine's complete pieces alternately and stops at the first
-// byte neither has, or at limit. So ahead >= frontier-from.
+// RAM, rolling SSD and complete engine pieces and stops at the first
+// byte none has, or at limit. So ahead >= frontier-from.
 // gap stays nil at the scan limit, on guard exhaustion or when coverage is unknown.
 func computeAhead(from, limit int64, pm *native.FilePieceMap, cacheRun func(off, limit int64) int64) (ahead, frontier int64, gap *int64) {
 	if pm == nil || pm.PieceLen <= 0 || from >= limit {
@@ -158,11 +160,12 @@ func (s *TTFFSession) fillAheadRange(v *sessionView, off, end int64) {
 		return
 	}
 	limit := end + min(s.size-end, aheadScanCap)
+	cache, key := s.rollingCoverage(v, end, limit)
 	pm := sessionFilePieces(s.hash, s.fileIndex, end, limit)
 	if pm == nil {
 		return
 	}
-	ahead, frontier, gap := computeAhead(end, limit, pm, func(o, l int64) int64 { return sessionCacheRun(s.path, o, l) })
+	ahead, frontier, gap := computeAhead(end, limit, pm, func(o, l int64) int64 { return cache.cachedRun(key, o, l, sessionCacheRun) })
 	v.AheadBytes, v.FrontierOffset, v.gapOffset = &ahead, &frontier, gap
 }
 
@@ -265,7 +268,7 @@ func collectSessionAheadProm(w *promtext.Writer) {
 		minSample...)
 	gaps, distance := pumpGapSummary(views)
 	w.Gauge("flodni_sessions_with_pump_gap",
-		"Active torrent readers with a byte missing from both RAM and verified engine pieces before the pump cursor, within 1 GiB of the last read end.",
+		"Active torrent readers with a byte missing from RAM, rolling SSD and verified engine pieces before the pump cursor, within 1 GiB of the last read end.",
 		promSample(gaps))
 	var minDistance []promtext.Sample
 	if distance != nil {

@@ -22,7 +22,7 @@ configuration and readiness.
 | `torrent_bytes` | Useful torrent payload received before piece verification. |
 | `usenet_bytes`, `downloaded_articles` | Decoded, verified NNTP BODY payload bytes and successful article downloads across all lanes. |
 | `torrent_delivery_bytes`, `usenet_delivery_bytes` | Bytes returned in successful FUSE replies, including scans and rereads. |
-| `ram_bytes`, `disk_bytes`, `fetch_bytes`, `unknown_bytes` | Torrent delivery split by RAM read-ahead, warmup head and tail windows, engine fetch and unattributed bytes. A fetch can hit the engine cache. |
+| `ram_bytes`, `disk_bytes`, `fetch_bytes`, `unknown_bytes` | Torrent delivery split by RAM read-ahead, disk (warmup windows and rolling SSD), engine fetch and unattributed bytes. A fetch can hit the engine cache. |
 | `usenet_disk_hits`, `usenet_disk_misses` | Playback window lookups with and without usable data. |
 | `usenet_ram_hits`, `usenet_ram_misses` | Immediate article cache hits and submissions for transfer. Joining an existing download adds no miss. |
 | `usenet_served_bytes` | Bytes returned by Usenet library reads, including partial reads. |
@@ -33,6 +33,11 @@ Shared downloads, encrypted blocks and sources without attribution can
 leave bytes unclassified. A failed FUSE operation can discard a partial
 library read. Download totals exclude protocol overhead, and cache hits
 can deliver the same bytes more than once.
+
+A mixed RAM and rolling SSD reply splits its bytes between the two
+delivery counters. [Rolling cache](core.md#playback-cache) saves and
+read attempts have separate counters. The route history's warmup write
+rate excludes rolling writes.
 
 Two fields are gauges at the latest observation. `connected_sockets`
 counts authenticated NNTP connections across both pools, including idle

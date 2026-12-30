@@ -201,6 +201,7 @@ func coreFields(in fields, out output, secrets []string) bool {
 		}
 		projectEngineHealth(in, out)
 		projectIntegrity(in, out)
+		projectCachePolicy(in, out)
 		projectUsenetBody(in, out)
 	}
 	out["sessions_visible"], out["sessions"] = visible, sessions

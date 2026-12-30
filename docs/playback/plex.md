@@ -140,8 +140,21 @@ fails, the features are just inactive.
   - An IMDb id anywhere in the body as `"imdb://tt…"`, for example
     `"Guid":[{"id":"imdb://tt…"}]`.
 
-  A stop is paired by the same matching, not by a player or session id. A
-  body that does not parse is logged and dropped.
+  A body that does not parse is logged and dropped.
+- **Several viewers of one file (implemented).** The usual match finds
+  the file first. A distinct `Player.uuid` on an unambiguous play or
+  resume helps Core tell two players apart. A repeated event from the
+  same player adds no viewer. Core holds only a process-local fingerprint
+  for this check, independent of the optional Dashboard player labels.
+  It keeps at most 16 receipts per file, valid for four hours.
+
+  A stop from one of two known players leaves the other player's
+  confirmation and shared read-ahead pump in place. A repeated stop
+  from the first player cannot end the second play. Without usable
+  identifiers, two distinct sustained reads can also keep playback
+  alive through the first stop. Separate opens alone give no such
+  evidence. Two viewers behind one identifier or one merged read
+  can be indistinguishable from a single viewer.
 - **Check it.** The startup line, `[Webhook]`, says when the last matched
   play webhook arrived (`never` if none), whether played-file protection has
   a recorded play (`active`) or not (`inactive`), whether the reader budget
@@ -212,8 +225,8 @@ play is confirmed.
   is held again and nothing is left to clear. It only suppresses a close: it
   adds no tracker, DHT, PEX or wake, so a private torrent gets nothing it
   would not have had.
-- **How it ends.** A stop webhook releases the torrent at once; the engine
-  then closes it after the stop's 30 s grace. Otherwise it ends
+- **How it ends.** The final stop webhook releases the playback hold.
+  The engine can then close after the stop's 30 s grace. Otherwise it ends
   `playback_keepalive_minutes` after the last activity, which is the later of
   the last read of the file and the last play or resume webhook. A pause
   webhook does not extend it, so a pause longer than the ceiling costs one

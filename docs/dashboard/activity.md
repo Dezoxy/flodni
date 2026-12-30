@@ -27,7 +27,7 @@ sample older than six seconds also leaves the field absent.
 | `average_bps` | Bytes per second over up to 30 seconds, using at most 16 measurements. |
 | `buffer_seconds` | Estimated whole seconds of coverage at the recent average delivery rate. |
 | `ram_bytes` | Cumulative bytes from RAM read-ahead. |
-| `disk_bytes` | Cumulative bytes from warmup head and tail windows. |
+| `disk_bytes` | Cumulative bytes from warmup windows and rolling SSD. |
 | `fetch_bytes` | Cumulative bytes served by the engine's fetch path, including any hits in its own cache. |
 
 Rates use whole bytes per second. Positive rates below one appear as one
@@ -49,10 +49,10 @@ the time a player can continue without more data.
 Playback and Live network use the same estimate for a torrent. Divide
 the contiguous local bytes after the last read by the recent average
 FUSE delivery rate in bytes per second. For example, 40 MiB at 2 MiB/s
-gives about 20 seconds. A gap in RAM and verified pieces ends coverage
-even if the pump has already passed it. The estimate describes local file
-availability at that rate. Plex playback time and data already buffered
-by the player are separate measurements.
+gives about 20 seconds. Coverage ends at the first byte missing from RAM,
+rolling SSD and verified pieces, even if the pump has already passed it.
+The estimate describes local file availability at that rate. Plex playback
+time and data already buffered by the player are separate measurements.
 
 Both views omit the estimate for a
 [file match](playback-api.md#optional-plex-sessions) across multiple opens.

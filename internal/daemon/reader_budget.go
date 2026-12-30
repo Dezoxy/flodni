@@ -34,7 +34,7 @@ import (
 // with attribute_fills_to_reader on. The log line splits the served bytes by the read
 // path that answered, for debugging: swarm_bytes waited for the engine (srcFetchBlock,
 // which can answer from pieces it already holds), cache_bytes came from the read-ahead
-// cache (srcRACacheHit). Neither is a count of bytes downloaded.
+// cache (srcRACacheHit or srcRollingHit). Neither is a count of bytes downloaded.
 //
 // Read-ahead overshoot: a miss inside the head window is never refused, and its
 // read-ahead can run past the window edge into the middle. noteReadaheadOvershoot
@@ -159,7 +159,7 @@ func bytesOutsideWindows(off, n, size, head, tail int64) int64 {
 // read-ahead cache answered it, it lies past the windows, and the file has no confirmed
 // playback. Called from recordRead, the funnel every served read passes.
 func (s *TTFFSession) countUnconfirmed(src ttffSource, n int, off int64) {
-	if src != srcFetchBlock && src != srcRACacheHit {
+	if src != srcFetchBlock && src != srcRACacheHit && src != srcRollingHit {
 		return
 	}
 	out := bytesOutsideWindows(off, int64(n), s.size, warmup.FileSize, tailWindowLen(s.size))

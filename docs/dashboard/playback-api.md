@@ -34,7 +34,7 @@ media scan can contribute to either count.
 | `last_read_end` | Optional exclusive end of the last recorded torrent read, in bytes. Core and Dashboard omit it unless both offsets are available and `0 <= last_read_offset <= last_read_end <= size_bytes`. |
 | `player_offset` | Player byte position saved when a primary handle releases the file. Zero before a position is saved, null without a pump. |
 | `pump_offset` | Optional live byte cursor of the torrent read-ahead pump. Core and Dashboard omit it without a pump or outside `0 <= pump_offset <= size_bytes`. Older Core builds omit it. |
-| `ahead_bytes` | Contiguous bytes available from the end of the last read in verified pieces or the RAM cache. |
+| `ahead_bytes` | Contiguous bytes available from the end of the last read across verified pieces, RAM and rolling SSD. Overlaps count once. |
 | `frontier_offset` | Exclusive file offset reached by consecutive verified pieces alone from that same point. |
 | `peers`, `seeders`, `rate_bps` | Connected peer and seeder counts and useful download bytes per second for the whole torrent. |
 

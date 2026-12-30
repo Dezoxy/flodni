@@ -31,6 +31,7 @@ type NativePumpState struct {
 	path             string
 	refCount         int32
 	playerOff        int64                   // last known player position, saved on handle release
+	seekShare        atomic.Int64            // sampled by the pump, no registry walk on a foreground read
 	pumpOff          atomic.Int64            // where the pump fetches next; read by /api/sessions
 	gapRead          atomic.Pointer[gapRead] // repair owned by this pump generation
 	interruptPending atomic.Bool             // prevents cascade: only the first handle per seek fires Interrupt()
@@ -506,6 +507,7 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 			h.fileID = fileID
 			h.holdFile(hash, fileID)
 			h.mu.Unlock()
+			pruneRolling(h.path)
 			logger.Info(fmt.Sprintf("[Pump] Late resolution success: %s", hash[:8]), "hash", hash[:8])
 		} else {
 			logger.Warn(fmt.Sprintf("[Pump] Warning: hash empty for %s, warmup disabled", filepath.Base(h.path)), "file", filepath.Base(h.path))
@@ -599,11 +601,11 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader streamReader, sta
 		now := time.Now()
 		playerOff := primaryFollowOffset(h.path)
 
-		// Snap pump to player position when seek gap exceeds budget, aligned to chunk boundary.
-		jumpThreshold := int64(gc().ReadAheadBudget)
+		// Both seek directions use the same stream membership as lead pacing.
 		b := currentPumpBudget(h.path)
-		playing, share := b.playing, b.share(jumpThreshold, chunkSize)
-		if playerOff > offset+jumpThreshold {
+		playing, share := b.playing, b.share(gc().ReadAheadBudget, chunkSize)
+		sharedState.seekShare.Store(share)
+		if playerOff-offset > min(share, maxSeekGap) {
 			jumpTo := (playerOff / chunkSize) * chunkSize
 			if jumpTo < 0 {
 				jumpTo = 0
@@ -945,6 +947,7 @@ func currentPumpBudget(except string) pumpBudget {
 		delete(tails, path)
 		if pathPlaybackLive(path) {
 			b.playing++
+			b.streams += int64(max(0, len(playbackOffsets(path))-1))
 			if path == except {
 				counted = true
 			}
@@ -953,7 +956,7 @@ func currentPumpBudget(except string) pumpBudget {
 	})
 	// A scan or a prospective restart takes the share of one more stream,
 	// but pacing only counts actual playing pumps.
-	b.streams = b.playing
+	b.streams += b.playing
 	if except != "" && !counted {
 		b.streams++
 	}
@@ -1070,6 +1073,10 @@ func (h *MkvHandle) pumpChunkWithBudget(r streamReader, offset, chunkSize, playe
 		return false, offset + chunkSize
 	}
 
+	if rollingCovered(h.path, source, offset, end) {
+		return false, offset + chunkSize
+	}
+
 	// Skip warmup zone during initial play (SSD serves 0-80MB); pump jumps ahead to pre-fill raCache.
 	// Gated on stateWarmup to avoid skip on resume/seek.
 	if h.usesWarmup && warmup.DiskWarmup != nil && h.hash != "" && h.state.Load() == stateWarmup {
@@ -1134,6 +1141,10 @@ func (h *MkvHandle) pumpChunkWithBudget(r streamReader, offset, chunkSize, playe
 	return false, got
 }
 
+// Keep the single-player seek threshold at most the former 2 GiB budget,
+// even when extra RAM is available for concurrent streams.
+const maxSeekGap = 2 << 30
+
 // shouldInterruptForSeek returns true for genuine seeks beyond budget.
 // Ignores: new handles (prevOff<=0), Samba header probes (off==0), sequential reads.
 func shouldInterruptForSeek(prevOff, off, budget int64) bool {
@@ -1162,35 +1173,48 @@ func shouldInterruptForSeek(prevOff, off, budget int64) bool {
 // the file: streaming-sized, sequential from the previous read, and outside the tail probe zone.
 // The size floor is a quarter of StreamingThreshold so Synology's 64KB CIFS reads still count.
 func advanceProvesStreaming(prevOff, off, readLen, size, tolerance, streamingThreshold int64) bool {
+	return off < size-tailProbeZoneSize(size) && streamingStep(prevOff, off, readLen, tolerance, streamingThreshold)
+}
+
+func streamingStep(prevOff, off, readLen, tolerance, streamingThreshold int64) bool {
 	if prevOff < 0 || off <= prevOff || readLen <= 0 {
 		return false
 	}
 	if off-prevOff > readLen+tolerance {
 		return false
 	}
-	if readLen < streamingThreshold/4 {
-		return false
-	}
-	return off < size-tailProbeZoneSize(size)
+	return readLen >= streamingThreshold/4
 }
 
 const primaryProofReads = 3 // consecutive sequential reads before a handle drives the pump
 
 func (h *MkvHandle) promoteIfStreaming(prevOff, off int64, readLen int) {
-	advance := prevOff >= 0 && advanceProvesStreaming(prevOff, off, int64(readLen), h.size, gc().SequentialTolerance, gc().StreamingThreshold)
-	if !advance {
+	cfg := gc()
+	advance := advanceProvesStreaming(prevOff, off, int64(readLen), h.size, cfg.SequentialTolerance, cfg.StreamingThreshold)
+	// Continue a proven reader through the tail without granting any new
+	// proof there. A jump to the index breaks the streak as before.
+	continuing := !advance && h.seqRun.Load() >= secondaryProof && h.tailHold.Load() == 0 &&
+		streamingStep(prevOff, off, int64(readLen), cfg.SequentialTolerance, cfg.StreamingThreshold)
+	if !advance && !continuing {
 		h.seqRun.Store(0)
-	} else if h.seqRun.Add(1) >= primaryProofReads {
-		h.streamedOnce.Store(true)
+		h.sequentialBytes.Store(0)
+	} else if advance {
+		h.sequentialBytes.Add(min(int64(readLen), off-prevOff))
+		if h.seqRun.Add(1) >= primaryProofReads {
+			h.streamedOnce.Store(true)
+		}
 	}
 	if h.isPrimaryHandle.Load() || h.hash == "" || prevOff < 0 {
 		return
 	}
-	if !advance {
+	if !advance && !continuing {
 		h.seqAdvances.Store(0)
 		return
 	}
-	if h.seqAdvances.Add(1) < primaryProofFor(off, primaryOffsetFor(h.path, h), gc().ReadAheadBudget) {
+	if advance {
+		h.seqAdvances.Add(1)
+	}
+	if h.seqAdvances.Load() < primaryProofFor(off, primaryOffsetFor(h.path, h), cfg.ReadAheadBudget) {
 		return
 	}
 	// Only during real playback: a background scan reads sequentially too, and outside a
@@ -1281,8 +1305,8 @@ func shouldInterruptPump(prevOff, off, budget int64, tailProbe bool) bool {
 // seconds between bursts; once it is quiet for longer nothing watches through its primary and
 // it is up for taking, which is what a reopen or a seek through another handle needs.
 func primaryActiveWindow() time.Duration {
-	if n := gc().WarmStartIdleSeconds; n > 0 {
-		return time.Duration(n) * time.Second
+	if cfg := gc(); cfg != nil && cfg.WarmStartIdleSeconds > 0 {
+		return time.Duration(cfg.WarmStartIdleSeconds) * time.Second
 	}
 	return 6 * time.Second
 }
@@ -1327,6 +1351,11 @@ func mayTakeOverStreamingPrimary(h, inc *MkvHandle, sessionStart time.Time) bool
 // older handle that was is the player returning (after a pause, say) and retakes the primary
 // on the normal rules, a sequential proof or a seek.
 func (h *MkvHandle) defersTo(inc *MkvHandle, sessionStart time.Time) bool {
+	// Two distinct confirmed players can coexist. Neither needs to
+	// displace an actively streaming owner to get independent coverage.
+	if v, ok := app.playbackRegistry.Load(h.path); ok && v.(*PlaybackState).multipleViewers() {
+		return true
+	}
 	if inc.openedAt.After(h.openedAt) {
 		// The older handle is the player returning only if it was the primary before: a
 		// probe that opened ahead of the player (a library scan) never was, and defers.
@@ -1443,17 +1472,14 @@ func becomePrimary(h *MkvHandle, reason string, off int64, reads int32) bool {
 	return true
 }
 
-// pumpStrandedAhead reports whether the pump sits so far past the player that it can no longer
-// serve it. the hard limit already parks a healthy pump at ~its lead share (the
-// whole budget for a single stream), so only a lead beyond 2x that share means a bad anchor
-// rather than throttling. The caller passes the share, so a pump parked at its old single-stream
-// lead rejoins its player once a second stream shrinks the share. playerOff == 0 means no primary
-// handle is registered right now (handle handoff), and must never drag the pump back to 0.
+// Allow a healthy pump its full share of lead plus the same seek gap as
+// a forward jump. More RAM can grow the lead without masking a rewind.
+// A zero player offset during handoff must never drag the pump back to 0.
 func pumpStrandedAhead(offset, playerOff, share int64) bool {
-	if playerOff <= 0 || share <= 0 {
+	if playerOff <= 0 || share <= 0 || offset <= playerOff {
 		return false
 	}
-	return offset > playerOff+2*share
+	return offset-playerOff-share > min(share, maxSeekGap)
 }
 
 // shouldFireStarvationRevival decides whether the pump loop must self-revive: the

@@ -121,3 +121,25 @@ func projectUsenetBody(in fields, out output) {
 	body["latest"] = latest
 	out["usenet_body"] = body
 }
+
+// These groups arrived independently of the warmup cache. Reject a malformed
+// sample locally and never forward maps keyed by file or reader.
+func projectCachePolicy(in fields, out output) {
+	p := output{}
+	if object(in["playback_protection"]).counts(p, "protected_bytes additional_bytes positions protected_evictions secondary_fills stops_preserved", false) {
+		out["playback_protection"] = p
+	}
+	source, r := object(in["rolling_cache"]), output{}
+	if !source.readiness(r) || !source.counts(r, "limit_bytes file_limit_bytes write_limit_bytes_24h used_bytes pending_bytes written_bytes_24h hit_bytes misses saved_bytes skipped_bytes errors", false) {
+		return
+	}
+	if source["writes_blocked"] != nil && (!source.flags(r, "writes_blocked") ||
+		(r["writes_blocked"] == true && r["ready"] != true)) {
+		return
+	}
+	limit, file, write := r["limit_bytes"].(int64), r["file_limit_bytes"].(int64), r["write_limit_bytes_24h"].(int64)
+	if file > 0 && file <= limit && write > 0 && r["used_bytes"].(int64)+r["pending_bytes"].(int64) <= limit &&
+		r["written_bytes_24h"].(int64) <= write {
+		out["rolling_cache"] = r
+	}
+}

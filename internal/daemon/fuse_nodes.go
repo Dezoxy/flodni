@@ -534,6 +534,7 @@ func forceCloseVirtualFile(fullPath string) *PlaybackState {
 	raw, _ := app.playbackRegistry.Load(fullPath)
 	raCache.Retire(fullPath)
 	plays.mu.Unlock()
+	pruneRolling(fullPath)
 	removed, _ := raw.(*PlaybackState)
 	return removed
 }
@@ -932,6 +933,7 @@ func rememberOpenTarget(source *readahead.Source, path, hash string, fileID int,
 	if !source.Bind(hash, fileID, size) {
 		return false
 	}
+	pruneRolling(path)
 	// media.stop only knows the path. Keep the resolved file for EnsureTail.
 	if old, ok := tailFillTargets.Swap(path, target); (ok && old != target) || (!ok && cold) {
 		raCache.Drop(path, 0, math.MaxInt64)

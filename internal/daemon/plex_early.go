@@ -77,6 +77,7 @@ func (x earlyPlexTarget) current() bool {
 }
 
 type earlyPlexStart struct {
+	viewer   uint64
 	target   earlyPlexTarget
 	received time.Time
 	play     bool
@@ -89,7 +90,7 @@ type earlyPlexStarts struct {
 	barrier time.Time
 }
 
-func (e *earlyPlexStarts) offer(ctx context.Context, file, section string, received time.Time, play bool) {
+func (e *earlyPlexStarts) offer(ctx context.Context, file, section string, received time.Time, play bool, viewer uint64) {
 	target, ok := resolveEarlyPlex(file)
 	if !ok || target.section != section {
 		return
@@ -122,7 +123,7 @@ func (e *earlyPlexStarts) offer(ctx context.Context, file, section string, recei
 	if e.pending == nil {
 		e.pending = make(map[string]*earlyPlexStart)
 	}
-	e.pending[target.path] = &earlyPlexStart{target: target, received: received, play: play}
+	e.pending[target.path] = &earlyPlexStart{viewer: viewer, target: target, received: received, play: play}
 	e.mu.Unlock()
 	// Open publishes its handle before checking pending. Check the other
 	// direction too, in case the handle arrived during path resolution.
@@ -139,6 +140,10 @@ func (e *earlyPlexStarts) offer(ctx context.Context, file, section string, recei
 // Compete with offers and claims atomically, without fencing an unrelated
 // file. Only a stop or teardown needs the conservative global barrier.
 func (e *earlyPlexStarts) confirmMatched(path string, ps *PlaybackState, received time.Time, play bool, warming ...*nextWarmEvent) bool {
+	return e.confirmViewerMatched(path, ps, received, play, 0, warming...)
+}
+
+func (e *earlyPlexStarts) confirmViewerMatched(path string, ps *PlaybackState, received time.Time, play bool, viewer uint64, warming ...*nextWarmEvent) bool {
 	e.mu.Lock()
 	var done chan struct{}
 	if p := e.pending[path]; p != nil && !p.received.After(received) {
@@ -147,7 +152,7 @@ func (e *earlyPlexStarts) confirmMatched(path string, ps *PlaybackState, receive
 			delete(e.pending, path)
 		}
 	}
-	started := ps.confirmWebhook(received, play, false, warming...)
+	started := ps.confirmSource(received, play, false, redialGeneration(path, received, nil), viewer, warming...)
 	e.mu.Unlock()
 	if done != nil {
 		<-done
@@ -233,7 +238,7 @@ func (e *earlyPlexStarts) consume(ctx context.Context, h *MkvHandle) {
 	sameSession := s != nil && !s.closed.Load() && s.hash == t.file.hash && s.fileIndex == t.file.fileID && s.size == t.file.size
 	if !valid || !sameSession || !live || h.released.Load() || id != t.file || ps == nil || ps.Hash != t.file.hash ||
 		time.Since(p.received) >= earlyPlexLifetime || ctx.Err() != nil ||
-		!ps.confirmSource(p.received, p.play, true, redialGeneration(h.path, p.received, h)) {
+		!ps.confirmSource(p.received, p.play, true, redialGeneration(h.path, p.received, h), p.viewer) {
 		delete(e.pending, h.path)
 		e.mu.Unlock()
 		return

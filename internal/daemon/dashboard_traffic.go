@@ -50,7 +50,7 @@ func dashboardIOFrom(torrent uint64, d deliveryStats, u usenet.TrafficStats) das
 		},
 		TorrentBytes: torrent, UsenetBytes: u.DownloadedBytes,
 		TorrentDeliveryBytes: uint64(d.TorrentBytes), UsenetDeliveryBytes: uint64(d.UsenetBytes),
-		RAMBytes: uint64(d.RAMBytes), DiskBytes: uint64(d.WarmupHeadBytes + d.WarmupTailBytes),
+		RAMBytes: uint64(d.RAMBytes), DiskBytes: uint64(d.WarmupHeadBytes + d.WarmupTailBytes + d.RollingBytes),
 		FetchBytes: uint64(d.FetchBytes), UnknownBytes: uint64(d.UnknownBytes),
 		DownloadedArticles: u.DownloadedArticles, ConnectedSockets: u.ConnectedSockets, ActiveTransfers: u.ActiveTransfers,
 		UsenetDiskHits: u.DiskHits, UsenetDiskMisses: u.DiskMisses, UsenetRAMHits: u.RAMHits, UsenetRAMMisses: u.RAMMisses,

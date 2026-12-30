@@ -57,9 +57,9 @@ keeps torrents available when the provider configuration or catalog is
 unusable. A scoped route reports local readiness and catalog usage.
 
 For torrents, a read enters through the virtual filesystem. Head and index
-bytes come from the on-disk index cache. The torrent engine gets the rest
-from the swarm. The library manager owns the stubs and the per-release
-warm policy. With warming enabled, the warmer fills eligible files on add
+bytes can come from the on-disk index cache. The torrent engine fetches
+missing data from the swarm. The library manager owns the stubs and
+per-release warm policy. The warmer can fill eligible files on add
 and a catch-up pass covers the existing library. Catch-up uses free cache
 space by default and can optionally evict windows of files with no recorded
 play. [Cold releases](../decisions/0009-cold-releases.md) skip automatic
@@ -67,14 +67,22 @@ fills. They can still cache data during playback. A scan can read existing
 windows and request missing ranges from the engine.
 
 Torrent pumps share a bounded [read-ahead cache](../../playback/read-ahead.md)
-in RAM. Eviction prefers distant chunks over those close to a player.
-A pump can repair a gap behind its cursor one chunk at a time when both
-RAM and verified engine pieces lack data. It checks a bounded window
-before extending its lead. Without an SSD cache, confirmed playback can
-qualify for nearby repairs while the primary is still in warmup. These
-startup repairs and distant streaming repairs yield to demand and piece
-pressure. Core measures whether contiguous coverage grew after publication
-because a cached chunk can still be separated from the reader by a gap.
+in RAM. Eviction protects continuous bytes at each active position,
+including separate positions on one file. Independent reads can share
+the same chunks. An optional
+[rolling cache](../../playback/read-ahead.md#rolling-cache) keeps
+displaced unread ranges on a separate mount when the engine can still
+verify the bytes in memory. Payload files are anonymous and last at
+most one process lifetime. Write accounting survives restarts.
+
+A pump can repair a gap behind its cursor one chunk at a time when RAM,
+the rolling cache and verified engine pieces all lack data. It checks a
+bounded window before extending its lead. Without warmup windows,
+confirmed playback can qualify for nearby repairs while the primary
+is still in warmup. These startup repairs and distant streaming repairs
+yield to demand and piece pressure. Core measures whether contiguous
+coverage grew after publication because a gap can still separate a
+cached chunk from the reader.
 
 With embedded subtitle hiding enabled, the virtual filesystem builds a
 length-preserving overlay for Matroska and supported MOV_TEXT in

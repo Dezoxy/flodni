@@ -200,6 +200,9 @@ client identifiers, paths, headers, titles or error messages.
 - `memory` describes RAM read-ahead. `used_bytes` counts cached payload,
   `active_bytes` the payload in chunks accessed in the last 120 seconds
   and `budget_bytes` the effective limit. `entries` counts chunks.
+- Optional [playback cache groups](core.md#playback-cache) describe
+  protected RAM and rolling SSD activity. Both require authenticated
+  Core read access.
 - Optional `engine_health` carries aggregate memory, fetch and admission
   samples plus up to an hour of [reader observations](cache.md). It
   requires authenticated Core read access. Dashboard exposes only the

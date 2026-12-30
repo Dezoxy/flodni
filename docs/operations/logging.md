@@ -19,9 +19,9 @@ the same rules: one younger than 25 s is never condemned as a dead swarm.
 ```
 
 Everything after `[Session] ` is one JSON object on one line, the same
-object `/api/sessions` returns (an open session there also carries the
-four fields marked "open sessions only"); there it has outcome `open`,
-no `closed_at` and live counters, so the byte fields can differ from
+object `/api/sessions` returns. An open session also carries the fields
+marked "open sessions only". It has outcome `open`, no `closed_at` and
+live counters, so the byte fields can differ from
 `bytes_served` by a read in flight. Parse the JSON; do not grep the path,
 which `json.Marshal` escapes (`&`, `<`, `>`). Key order is not part of the
 contract. The prefix and the fields below are the
@@ -38,9 +38,10 @@ and `[DeadSwarm]` lines are unchanged, and their wording is not a contract.
 | `opened_at`, `closed_at` | string | UTC, RFC 3339, whole seconds. |
 | `duration_ms` | number | Open to close, including the idle wait before the close. |
 | `first_byte_ms` | number or null | Open to the first raw byte read before subtitle projection. `null` if no raw bytes were read. |
-| `bytes_served` | number | Raw bytes read before subtitle projection, summed across the four fields below. |
+| `bytes_served` | number | Raw bytes read before subtitle projection, summed across the five serving paths below. |
 | `bytes_fetch_block` | number | Bytes of reads that waited for the engine. |
 | `bytes_racache_hit` | number | Bytes of reads answered from the read-ahead cache in memory. |
+| `bytes_rolling_hit` | number | Raw bytes answered from the [rolling SSD cache](../playback/read-ahead.md#rolling-cache). Omitted at zero. |
 | `bytes_warmup_head`, `bytes_warmup_tail` | number | Bytes of reads answered from the head or tail window on disk. |
 | `swarm_served` | boolean | A read was answered through the engine while a peer was connected: the rule that sets `last_swarm_read_at`. |
 | `reads`, `failed_reads` | number | Completed and failed raw reads, recorded before subtitle projection. |
@@ -54,18 +55,20 @@ and `[DeadSwarm]` lines are unchanged, and their wording is not a contract.
 | `outcome` | string | `served`: 1 MiB or more, or over 64 KiB with a read past 8 MiB or in the tail window. `probe`: fewer bytes, a scan. `unserved`: no bytes. `dead_swarm`: the session counted as a failure in the readability record, whatever it served; it never appears when the state database is off. The thresholds may change. |
 | `session_age_seconds` | number | Open sessions only, not in the log line: seconds since the session opened. |
 | `last_read_offset`, `last_read_end` | number | Open sessions only, not in the log line: where the last served read started, and where it ended (start plus the bytes returned), in file bytes. Absent until a read has returned data. |
-| `ahead_bytes` | number | Open sessions only, not in the log line: how many bytes from `last_read_end` on the player can read without waiting. It walks forward over the read-ahead cache and the verified pieces together and stops at the first byte neither holds, at the end of the file, or after 1 GiB. Absent when `last_read_end` is, when the stub carries no `file_index`, or when the engine does not hold the torrent. Worked out when you ask, never on the read path. |
+| `ahead_bytes` | number | Open sessions only, not in the log line: how many bytes from `last_read_end` on the player can read without waiting. It combines RAM, rolling SSD and verified engine pieces without double counting. It stops at the first gap, EOF or 1 GiB. Absent when `last_read_end` is, when the stub carries no `file_index`, or when the engine does not hold the torrent. Worked out when you ask, never on the read path. |
+| `rolling_bytes` | number | Open sessions only. Published rolling payload for the active file, shared across opens. Omitted without a matching rolling entry or usable read position. |
+| `rolling_ahead_bytes` | number | Open sessions only. Contiguous coverage from `last_read_end` in rolling SSD alone, up to 1 GiB. It can overlap RAM and engine coverage and is already included in `ahead_bytes` when measured. |
 | `frontier_offset` | number | Open sessions only, not in the log line: the end (exclusive, in file bytes) of the run of verified pieces that starts at `last_read_end`, the engine alone, without the cache. It equals `last_read_end` when the piece under it is not complete, and stops at the end of the file or 1 GiB past `last_read_end`. Present when `ahead_bytes` is. |
 | `pump_offset` | number | Open sessions only, not in the log line: the file offset the pump of this file fetches next. Present while a pump runs for the file. Read it with `player_off` and `ahead_bytes` to see whether a shallow `ahead_bytes` is a pump that lags or one that is not following the player. |
 | `player_off` | number | Open sessions only: the player position the pump last saved (written when a primary handle is released), so it can trail the live position. Present with `pump_offset`. |
 | `primary` | bool | Open sessions only: whether a primary handle is open on the file, the handle the pump follows. Present with `pump_offset`. |
 | `refs` | number | Open sessions only: how many handles share the file's pump. Present with `pump_offset`. |
 
-- The four byte fields name the path that answered each read, not where
-  the bytes came from. Bytes fetched from the swarm in a session reappear
+- The five byte fields split each raw read by answering path. One read
+  can use both RAM and rolling SSD. Bytes fetched from the swarm reappear
   under the cache fields when later reads find them there, and the engine
-  can answer a fetch from pieces it already holds. Only `swarm_served`
-  says the swarm delivered.
+  can answer a fetch from pieces it already holds. `swarm_served` records
+  an engine response with a connected peer. A rolling hit leaves it unchanged.
 - `served` means the reader got bytes, not that the swarm sent them.
 - A session is per file, not per open or per playback. Opens that overlap
   share one. A playback that pauses for more than a minute (30 s once the
@@ -222,7 +225,7 @@ follow the message as `key=value` in text and appear as keys in JSON. Only
 sessions passing that filter contribute to the line. A pause can close a
 session and the next read opens one linked by `resumed_from`. The play ends
 when the session has closed and the last handle has been released, at
-the stop webhook, or at shutdown, whichever comes first. Releasing and
+the final stop webhook, or at shutdown, whichever comes first. Releasing and
 reopening a handle during a seek keeps the open session alive. The stop
 takes a snapshot. A new play confirmed before that session closes starts
 its own counters and start timer at reconfirmation. Its line excludes
@@ -240,7 +243,7 @@ No read, pump or cache decision uses this record.
 | `stall_peers_connected`, `stall_peers_have`, `stall_peers_willing`, `stall_peers_choking_long`, `stall_peers_delivered`, `stalls_willing_idle` | The `kind` sums of `flodni_read_stall_peer_sum_total` over the play's stalls the engine could answer for, and how many of them had willing peers and no delivery. |
 | `stalled_s` | Summed duration of those reads, in seconds. |
 | `sessions`, `resumed` | Sessions merged into the play, and whether any continued an earlier one (a pause). |
-| `bytes_fetch_block`, `bytes_racache_hit`, `bytes_warmup_head`, `bytes_warmup_tail` | Bytes handed to the caller per serving path, summed over the sessions. |
+| `bytes_fetch_block`, `bytes_racache_hit`, `bytes_rolling_hit`, `bytes_warmup_head`, `bytes_warmup_tail` | Raw bytes per serving path, summed over the sessions. FUSE can still discard a raw read. |
 
 The counter `flodni_plays_total{stalled}` and the histogram
 `flodni_play_start_seconds` use the same filter as this line. A stall is a
