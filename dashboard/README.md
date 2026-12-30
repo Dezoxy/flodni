@@ -92,8 +92,11 @@ or later. Running the viewer requires only the Dashboard binary.
 
 ## Releases
 
-[Dashboard source 2026.12.10](VERSION) targets Core `2026.12.37` and
-Bridge `2026.12.7`. Verify each release and image digest before deployment.
+[Dashboard source 2026.12.11](VERSION) targets Core `2026.12.39` and
+Bridge `2026.12.8`. Verify each release and image digest before deployment.
+The optional
+[catalog maintenance](../docs/dashboard/usenet.md#catalog-maintenance)
+report shows counts and growth from Core. It has no cleanup controls.
 Inspect a [session timeline](../docs/dashboard/playback.md#session-timeline),
 [track an import](../docs/dashboard/imports.md#keep-your-place) across
 refreshes or open
