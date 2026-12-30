@@ -169,9 +169,15 @@ func (h *MkvHandle) startNativePump(finalHash string, fileIdx int) {
 // A recovered early play cannot wait on SQLite while Open and Release
 // rendezvous. Normal pump starts keep the persisted resume fallback.
 func (h *MkvHandle) startPumpWithResume(finalHash string, fileIdx int, useDB bool) {
+	h.startPumpFor(finalHash, fileIdx, useDB, nil)
+}
+
+// Report only our own successful publication. An attachment has no new
+// pump, and a short fill may already have left the registry on return.
+func (h *MkvHandle) startPumpFor(finalHash string, fileIdx int, useDB bool, first *firstPump) bool {
 	// 1. Verify we don't already have a slot or an active pump
 	if h.hasSlot.Load() {
-		return
+		return false
 	}
 
 	isHealthy := false
@@ -203,12 +209,16 @@ func (h *MkvHandle) startPumpWithResume(finalHash string, fileIdx int, useDB boo
 	}
 
 	if !canTakeSlot {
-		return
+		return false
 	}
 
 	pumpCreationMu.Lock()
 
 	if ps := pumpForAttach(h.path); ps != nil {
+		if first != nil { // another starter already closed the observed gap
+			pumpCreationMu.Unlock()
+			return false
+		}
 		if newRefs, attached := h.attachRef(ps); attached {
 			// Primary reconnect (refCount 0→1): inherit player position.
 			// Secondary handles (Plex probes at arbitrary offsets): no inheritance.
@@ -221,7 +231,7 @@ func (h *MkvHandle) startPumpWithResume(finalHash string, fileIdx int, useDB boo
 			logger.Info(fmt.Sprintf("[V264] Attached to existing pump (Refs: %d, primary=%v): %s", newRefs, h.isPrimaryHandle.Load(), filepath.Base(h.path)), "new_refs", newRefs, "file", filepath.Base(h.path))
 		}
 		pumpCreationMu.Unlock()
-		return
+		return false
 	}
 
 	// Release mutex before blocking on semaphore to avoid holding it during I/O.
@@ -233,6 +243,10 @@ func (h *MkvHandle) startPumpWithResume(finalHash string, fileIdx int, useDB boo
 		pumpCreationMu.Lock()
 		if ps := pumpForAttach(h.path); ps != nil {
 			<-masterDataSemaphore
+			if first != nil {
+				pumpCreationMu.Unlock()
+				return false
+			}
 			if newRefs, attached := h.attachRef(ps); attached && newRefs == 1 && !h.shadowsActivePlayer() {
 				becomePrimary(h, promoteAttachFirstRefLate, atomic.LoadInt64(&ps.playerOff), h.seqAdvances.Load())
 				if curPos := atomic.LoadInt64(&ps.playerOff); curPos > 0 {
@@ -240,17 +254,17 @@ func (h *MkvHandle) startPumpWithResume(finalHash string, fileIdx int, useDB boo
 				}
 			}
 			pumpCreationMu.Unlock()
-			return
+			return false
 		}
 		if h.released.Load() { // a Release came in: a pump on this handle would have no one to end it
 			<-masterDataSemaphore
 			pumpCreationMu.Unlock()
-			return
+			return false
 		}
 
 		// The pump's creator is its primary, unless a player is watching through another handle
 		// (a probe that opens while no pump is registered must not take the primary this way).
-		if !h.shadowsActivePlayer() {
+		if first == nil && !h.shadowsActivePlayer() {
 			becomePrimary(h, promotePumpCreator, h.followOff(), h.seqAdvances.Load())
 		}
 		// Capture the reader now and pass it to the pump goroutine: re-reading h.nativeReader
@@ -273,10 +287,11 @@ func (h *MkvHandle) startPumpWithResume(finalHash string, fileIdx int, useDB boo
 			path:     h.path,
 			refCount: 1,
 		}
-		if !h.publishPump(sharedState, !useDB, pieceLen) {
+		if first != nil && h.cold != nil && !torrentLive(finalHash) ||
+			!h.publishPumpFor(sharedState, !useDB, pieceLen, first) {
 			pumpCreationMu.Unlock()
 			sharedState.discardUnpublished()
-			return
+			return false
 		}
 		h.countOpen()
 		if h.released.Load() { // as in attachRef; and no pump is left for a handle that is gone
@@ -300,11 +315,18 @@ func (h *MkvHandle) startPumpWithResume(finalHash string, fileIdx int, useDB boo
 			h.seedPumpResume(finalHash, ps, useDB)
 		}
 
-		// Start background pump — resume from last cached position
-		resumeOffset := raCache.MaxCachedOffset(h.path)
+		// First fills start at the player. A partial chunk beyond a
+		// gap can otherwise hide it all the way to EOF on a cold file.
+		// The pump skips complete chunks as usual.
+		var resumeOffset int64
+		if first != nil {
+			resumeOffset = h.playbackPosition()
+		} else {
+			resumeOffset = raCache.MaxCachedOffset(h.path)
+		}
 
 		// Start pump near end of warmup zone so it buffers past 64MB before SSD handover.
-		if h.usesWarmup && warmup.DiskWarmup != nil && h.hash != "" {
+		if first == nil && h.usesWarmup && warmup.DiskWarmup != nil && h.hash != "" {
 			diskOffset := warmup.DiskWarmup.GetAvailableRange(h.hash, h.fileID)
 			if diskOffset > 16*1024*1024 {
 				safetyMargin := int64(16 * 1024 * 1024)
@@ -358,9 +380,11 @@ func (h *MkvHandle) startPumpWithResume(finalHash string, fileIdx int, useDB boo
 		safeGo(func() {
 			h.nativePump(pumpCtx, pumpReader, pumpStart, capturedState)
 		})
+		return true
 	default:
 		// If slots are full, it will fall back to per-request slots in Read
 		logger.Info(fmt.Sprintf("[MasterSemaphore] Limit reached, %s will use Fallback mode", filepath.Base(h.path)), "file", filepath.Base(h.path))
+		return false
 	}
 }
 
@@ -377,6 +401,10 @@ func (s *NativePumpState) discardUnpublished() {
 // Reader creation can overlap stop or removal. Publish under the same
 // locks that fence this handle and its playback state, without doing I/O.
 func (h *MkvHandle) publishPump(sharedState *NativePumpState, recovered bool, pieceLen int64) bool {
+	return h.publishPumpFor(sharedState, recovered, pieceLen, nil)
+}
+
+func (h *MkvHandle) publishPumpFor(sharedState *NativePumpState, recovered bool, pieceLen int64, first *firstPump) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.forceClosed || h.released.Load() {
@@ -386,9 +414,11 @@ func (h *MkvHandle) publishPump(sharedState *NativePumpState, recovered bool, pi
 		ps := raw.(*PlaybackState)
 		ps.mu.RLock()
 		defer ps.mu.RUnlock()
-		if ps.IsStopped {
+		if ps.IsStopped || first != nil && (first.ps != ps || !first.confirmedLocked(h.hash) || !h.firstPumpReaderLocked()) {
 			return false
 		}
+	} else if first != nil {
+		return false
 	}
 	// A delayed start may arrive after a header or index probe. Arm
 	// correction before publishing this new primary pump to Read. A

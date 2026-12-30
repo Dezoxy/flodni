@@ -66,6 +66,7 @@ func newPumpSim(t *testing.T, path string, size, resumeAt int64, fetchLatency ti
 		// log line: waiting for the registry entry alone leaves it reading restored globals.
 		waitUntil(t, "the pump to end", s.pumpGone)
 		for _, sh := range s.handles {
+			sh.h.uncountOpen() // tests can end with a handle still open
 			app.activeHandles.Delete(sh.h)
 		}
 		app.playbackRegistry.Delete(path)
