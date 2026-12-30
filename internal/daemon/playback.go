@@ -34,7 +34,10 @@ type PlaybackState struct {
 	LastSeekOff int64
 	LastReadAt  time.Time
 
-	viewers viewerEvidence
+	// A resume after a final stop keeps SessionStart. Fence pending
+	// first fills without resetting grace on a healthy resume.
+	stopEpoch uint64 // in memory only, under mu
+	viewers   viewerEvidence
 
 	nextWarm nextSource // ps.mu then nextEpisodeWarm.mu, no playback decisions
 
@@ -101,6 +104,9 @@ func (ps *PlaybackState) confirmSourceLocked(received time.Time, play, early boo
 }
 
 func (ps *PlaybackState) setHealthyLocked(healthy bool) {
+	if ps.IsHealthy && !healthy {
+		ps.stopEpoch++
+	}
 	ps.IsHealthy = healthy
 	ps.ConfirmedAt = time.Now()
 	if !healthy {

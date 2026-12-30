@@ -22,6 +22,25 @@ file opened last.
   the new file's cache stays empty or keeps its own bytes.
 - **Opening another path** sweeps only idle files. A file stays active for
   120 s after any of its chunks was read or written.
+- **First fill after a late play.** With `pump_on_open` off, a play can
+  arrive after the first read. Predictions can then serve every request
+  without a cache miss to start the pump. Even if the read-ahead lead
+  reaches EOF, the watchdog gives the primary reader a first pump after
+  10 s of eligibility. It requires a current confirmation for that file
+  since the handle opened, recent reads, 12 sequential advances and at
+  least 16 MiB of sustained progress. A cold file must already be resolved
+  and active in the engine.
+  The watchdog looks for a gap in RAM and the [rolling cache](#rolling-cache)
+  within the [must-serve margin](#fill-pacing). At least 32 MiB must remain
+  from that gap to EOF. The pump starts at the player's chunk and skips
+  covered chunks so a later cached range cannot hide a gap.
+  A new primary, a new play, a refused slot or a switch between first
+  fill and ordinary restart begins another 10 s wait. A resume keeps
+  the wait already served unless a final stop ended the playback.
+  Once that handle has created or joined a pump, the usual EOF rule
+  applies even after an eviction.
+  [Synthetic tests](../../internal/daemon/pump_watchdog_test.go) cover
+  late confirmation, handoff, slot pressure and a completed fill.
 - **A pump can finish before its viewer.** For each playing file without a
   pump, the other pumps leave room for cached chunks at and beyond the
   earliest open primary reader's position. This counts each chunk once,
