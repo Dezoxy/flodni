@@ -749,11 +749,11 @@ read-only attribute on the target. Flodni rejects write access, truncation,
 and attribute changes on the virtual video. Replacing a library link
 leaves the original Usenet release in the catalog.
 
-The read-only tree has no torrent stubs, torrent warmup, subtitle rewriting,
-automatic cleanup or library removal API. History removal in automation
-must keep any still-linked release. Monitor manifest usage and review
-orphan retention before a large rollout. Before admitting archives, back
-up the catalog and its links. A version limited to direct posts cannot
+The read-only tree has no torrent stubs, torrent warmup, subtitle rewriting
+or library removal API. History removal in automation must keep any
+still-linked release. [Offline maintenance](#offline-catalog-maintenance)
+can quarantine unlinked manifests. Before admitting archives, back up
+the catalog and its links. A version limited to direct posts cannot
 read range manifests. A version without encrypted archive support cannot
 read sealed manifests. For rollback, retain the archive-capable reader
 for those links or restore a matching earlier snapshot and link set.
@@ -784,6 +784,124 @@ the same state to restore them. A corrupt manifest is skipped and kept
 on disk. Re-adding its release cannot overwrite that file. Preserve the
 damaged copy for review, restore the matching manifest from a known-good
 snapshot and restart to make that release available again.
+
+## Offline catalog maintenance
+
+**Implemented, opt-in.** The `usenet-catalog` command works on a stopped
+stack. It never requests an article or purges a manifest. Quarantine
+frees active quota and keeps the original bytes on the same filesystem.
+Allow disk and backup space for these copies. See
+[ADR 27](../architecture/decisions/0027-quarantine-unlinked-manifests.md).
+
+### Prepare a consistent check
+
+1. Hold the deployment's writer lock. Wait for readers to finish, stop
+   Core, Bridge and other writers, verify their stopped state and confirm
+   that the FUSE mount is gone. Keep this lock until the command exits.
+   The command also requires an exclusive catalog directory lock.
+2. Verify the complete physical library and staging roots, including
+   hidden entries. Supply the actual virtual Usenet prefix used in
+   link targets, even when the virtual filesystem is offline. Mount
+   these roots and Bridge state read-only. Exclude nested mounts.
+   Use the catalog owner, a private 0700 catalog and Bridge directory,
+   and private 0600 manifest and journal files. Provide the original
+   [archive key](#state-checks-and-rollback) separately when required.
+3. Before any change, back up the catalog including `.retirement/`,
+   links, staging and Bridge state together. Check the cold backup and
+   verify the writers stayed stopped. Only the operator or backup job
+   can attest to this with `--backup-verified`. A failed check must skip
+   maintenance. Schedule no pass outside the protected window.
+
+For example, set these arguments in Bash with paths inside an isolated
+maintenance environment. The default preview works on a read-only
+catalog and never starts the grace period.
+
+```bash
+args=(--catalog /catalog --library /library --staging /staging
+      --bridge /bridge --target-prefix /virtual/usenet
+      --quota-bytes 2147483648 --grace-days 14)
+flodni usenet-catalog "${args[@]}" --mode preview
+```
+
+In the same protected environment, after the backup checks, mount only
+the catalog read-write. A daily backup job can run this step before it
+restarts the writers.
+
+```bash
+flodni usenet-catalog "${args[@]}" --mode apply --backup-verified
+```
+
+### Interpret the result
+
+Read the JSON `status` as well as the process exit code. Exit 0 means
+`ok` or `deferred`. A populated Bridge Usenet journal defers the whole
+pass. Exit 1 means the command failed, including unsafe inputs. Exit 2
+means invalid arguments. Check that the maintenance process has exited
+before restarting services. Investigate failures before retrying.
+Core loads the last saved
+[aggregate report](../dashboard/usenet.md#catalog-maintenance) at
+startup. A preview prints its own result without publishing it.
+
+- A link to any member protects the whole release. A valid scan needs
+  at least one referenced release in the library. Unknown layouts,
+  unsafe paths, unreadable files, invalid or locked releases and crash
+  remnants block a move. Investigate if over a quarter of manifests
+  appear unlinked or the library loses over a quarter of its previously
+  referenced releases. Both conditions stop automatic quarantine.
+- Only successful apply passes establish absence. The default and
+  minimum grace is 14 full days. Increase `--grace-days` up to 36500.
+  Relinking or replacing the manifest starts fresh evidence. A missed
+  interval longer than 36 hours, a backwards clock or a deferred pass
+  can invalidate the history. A skipped backup supplies no observation.
+  The checks cannot detect a brief relink between scans. File age gives
+  no credit.
+- Each UTC day allows at most 50 moves totaling at most 32 MiB. The
+  command reserves this allowance and rechecks the inventory before
+  moving a batch. An interruption can leave fewer moves than reserved.
+  Already moved files stay recoverable. Inspect both locations.
+
+### Recover a quarantined manifest
+
+Under the same lock, with writers stopped and a verified cold backup,
+find the private release ID in the quarantine directory. Each held
+file is stored at `.retirement/<id>.<digest>/<id>.json`. Keep the
+ledger, report and directories private. Never publish these paths.
+Use the full 64-character lowercase hexadecimal ID.
+
+```bash
+flodni usenet-catalog "${args[@]}" --mode restore \
+  --restore-id "$release_id" --backup-verified
+```
+
+Restore verifies the saved bytes, layout, key and quota. It never
+replaces an active release. A re-admitted ID with an older held copy
+stays protected from another automatic move. Confirm `status=ok` and
+one restored file, then restart Core, verify the release and its links,
+check provider availability and resume imports. Restoring a manifest
+cannot recreate lost links or expired articles.
+
+### Reconnect a restored catalog
+
+The private ledger records the device and inode of each input root.
+A cold restore to different directories changes those identities.
+Ordinary maintenance refuses to trust the new roots automatically.
+Keep writers stopped and verify all four trees against one known-good
+snapshot, including every held file, both journals if present and the
+original archive key from separate recovery storage.
+
+If the restored ledger was initialized and the prefix is unchanged, run
+the following command once under the same lock and backup conditions.
+
+```bash
+flodni usenet-catalog "${args[@]}" --mode rebind --backup-verified
+```
+
+Rebind checks the recovered inventory twice. It moves no manifests.
+It preserves the previous link baseline as a floor and keeps reserved
+daily capacity. It discards absence history and growth samples.
+Confirm success before restoring any linked holds. The next successful
+apply starts a new grace period. A missing or corrupt ledger needs
+inspection and recovery from backup. Never schedule rebind.
 
 ## Sample an NZB without deploying
 

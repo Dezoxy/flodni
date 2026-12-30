@@ -7,6 +7,7 @@ import (
 
 	"flodni/internal/promtext"
 	"flodni/internal/usenet"
+	"flodni/internal/usenet/retention"
 )
 
 // usenetRuntime is written once before the control server and mount start.
@@ -19,6 +20,7 @@ type usenetRuntime struct {
 	detail       string
 	connections  int
 	catalogQuota int64
+	retention    *retention.Report
 	windowCache  usenetWindowCacheStatus
 	windowStore  usenetWindowCacheStore
 	windowWarmup usenetWindowWarmupStatus

@@ -725,6 +725,29 @@ async function usenet(page, lab) {
   lab.journal = false;
   await disclose(page, '.un-storage');
   await metric(page, 'Releases', '76');
+  const maintenance = page.locator('.un-maintenance');
+  assert.match(await maintenance.innerText(), /No maintenance report/);
+  lab.maintenance = 'current';
+  await poll(page, lab);
+  await metric(page, 'Space left', '512.0 MiB');
+  await metric(page, 'Eligible', '100 · 20.0 MiB', maintenance);
+  await metric(page, 'Estimated time to quota', '128 days', maintenance);
+  await metric(page, 'Net growth per day', '+4.0 MiB', maintenance);
+  assert.match(await maintenance.innerText(), /14 days/);
+  assert.match(await maintenance.innerText(), /2 h ago/);
+  assert.equal(await maintenance.locator('a,button,input').count(), 0);
+  await page.setViewportSize({ width: 320, height: 844 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'maintenance overflow');
+  await page.setViewportSize({ width: 1440, height: 940 });
+  for (const [fixture, text] of [['stale', 'Overdue'], ['deferred', 'Deferred'],
+    ['failed', 'Failed'], ['malformed', 'No maintenance report']]) {
+    lab.maintenance = fixture;
+    await poll(page, lab);
+    const detail = await maintenance.innerText();
+    assert.ok(detail.includes(text) && !detail.includes('128 days'));
+    assert.ok(lab.safe(await page.content()));
+  }
+  lab.maintenance = null;
   const activity = page.locator('.un-admission');
   await metric(page, 'Job slots', '1 / 2', activity);
   await metric(page, 'Completed probes', '2', activity);

@@ -36,6 +36,15 @@ Availability and header checks cannot
 detect all corrupt payloads or prevent a trusted caller filling the
 bounded catalog.
 
+[Offline catalog maintenance](../decisions/0027-quarantine-unlinked-manifests.md)
+trusts the operator to stop writers, supply all reference roots and
+verify the cold backup. A command-line acknowledgement cannot verify
+a backup repository. Run the command with no network access and give
+it write access only to the private catalog for a confirmed change.
+Protect its observation history and quarantined manifests like the
+active catalog. Dashboard receives aggregate counts, sizes and times.
+Neither it nor the HTTP API can move or discard these manifests.
+
 [Stored encrypted archives](../decisions/0019-seal-usenet-archive-keys.md)
 add two distinct secrets. Treat the password inside an NZB as sensitive
 input. The recovery key is separate from the NZB and provider files and

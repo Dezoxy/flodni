@@ -56,6 +56,12 @@ fetching bodies.
 keeps torrents available when the provider configuration or catalog is
 unusable. A scoped route reports local readiness and catalog usage.
 
+The reader validates manifests at startup and loads article maps on
+demand. A separate [offline command](../decisions/0027-quarantine-unlinked-manifests.md)
+can quarantine a manifest after repeated complete checks find no
+references. Quarantined copies stay on the state volume. Core reads
+the last aggregate report at startup for Dashboard.
+
 For torrents, a read enters through the virtual filesystem. Head and index
 bytes come from the on-disk index cache. The torrent engine gets the rest
 from the swarm. The library manager owns the stubs and the per-release

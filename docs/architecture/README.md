@@ -53,6 +53,7 @@ ordinary files and streams their bytes on demand to a media server.
 - [0024 Share unused cache capacity](decisions/0024-share-unused-cache-capacity.md) (accepted)
 - [0025 Torrent import readiness](decisions/0025-torrent-import-readiness.md) (accepted)
 - [0026 Consolidate browser access in Dashboard](decisions/0026-dashboard-administration.md) (accepted)
+- [0027 Quarantine unlinked Usenet manifests offline](decisions/0027-quarantine-unlinked-manifests.md) (accepted)
 
 New ADR: copy [templates/adr.md](templates/adr.md) to
 `decisions/NNNN-short-title.md`. Keep this index up to date; there is

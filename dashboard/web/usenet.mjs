@@ -75,6 +75,35 @@ function bodySnapshot(data, uptime) {
   return { ...values, latest, age_seconds: age, verified_age_seconds: verifiedAge };
 }
 
+function retirementSnapshot(data) {
+  if (!data || !count(data.age_seconds) || !['apply', 'restore', 'rebind'].includes(data.mode) ||
+      !['ok', 'deferred', 'failed'].includes(data.status)) return;
+  const { age_seconds, mode, status, stats: s } = data;
+  const report = { age_seconds, mode, status };
+  if (status !== 'ok') return Object.keys(data).length === 3 ? report : undefined;
+  if (Object.keys(data).length !== 4 || !s || Object.keys(s).length !== 11 ||
+      !count(s.grace_days) || s.grace_days < 14 || s.grace_days > 36500 ||
+      !count(s.quota_bytes) || !s.quota_bytes || s.quota_bytes > 2 ** 31) return;
+  const valid = (n, size) => count(n) && count(size) && size <= 2 ** 50 &&
+    (n === 0 ? size === 0 : n <= size);
+  const subset = (a, b) => valid(b.count - a.count, b.bytes - a.bytes);
+  for (const key of ['active', 'referenced', 'unlinked', 'eligible', 'quarantined', 'moved', 'restored']) {
+    const total = s[key];
+    if (!total || Object.keys(total).length !== 2 || !valid(total.count, total.bytes)) return;
+  }
+  const { active, referenced, unlinked, moved, restored, growth_bytes_per_day: rate, days_to_quota: days } = s;
+  if ((mode === 'rebind' && (s.eligible.count || rate !== null)) ||
+      (!referenced.count && !(mode === 'rebind' && s.quarantined.count > 0)) ||
+      active.bytes > 2 ** 31 || active.count !== referenced.count + unlinked.count ||
+      active.bytes !== referenced.bytes + unlinked.bytes || !subset(s.eligible, unlinked) ||
+      !subset(moved, s.quarantined) || !subset(restored, active) ||
+      restored.count !== Number(mode === 'restore') || (mode !== 'apply' && moved.count) ||
+      moved.count > 50 || moved.bytes > 32 * 1024 ** 2 ||
+      (rate !== null && (!Number.isSafeInteger(rate) || Math.abs(rate) > 2 ** 32)) ||
+      days !== (rate > 0 ? Math.ceil(Math.max(0, s.quota_bytes - active.bytes) / rate) : null)) return;
+  return { ...report, stats: s };
+}
+
 export function usenetSnapshot(core, elapsedMs = 0) {
   if (core?.usenet === undefined) return { error: 'Core omitted Usenet statistics. Check the Core version.' };
   const u = core.usenet;
@@ -89,6 +118,8 @@ export function usenetSnapshot(core, elapsedMs = 0) {
       'fetch_starts', 'estimated_bytes', 'fetched_bytes']);
   if (!catalog || !window_cache || !window_warmup) return invalid('Core');
   if (local.enabled && local.ready) {
+    const report = retirementSnapshot(u.retirement);
+    if (report) local.retirement = report;
     readTraffic(local, core, elapsedMs);
     const body = core.sessions_visible === true && bodySnapshot(core.usenet_body, core.uptime_seconds);
     if (body) local.body = body;
@@ -472,13 +503,49 @@ function localPanel(u) {
   return section;
 }
 
+function maintenance(report, catalog) {
+  const section = panel('Catalog maintenance');
+  section.classList.add('un-maintenance');
+  if (!report) {
+    section.append(el('p', 'un-note', 'No maintenance report was available when Core started.'));
+    return section;
+  }
+  const { age_seconds: age, mode, status, stats: s } = report;
+  const overdue = age > 36 * 3600;
+  const outcome = { ok: 'Completed', failed: 'Failed', deferred: 'Deferred' }[status];
+  const run = { apply: 'Cleanup', restore: 'Restore', rebind: 'Rebind' }[mode] + ' · ' + transferAge(age);
+  const label = el('span', 'state', (overdue ? 'Overdue · ' : '') + outcome);
+  label.dataset.state = status === 'failed' ? 'error' : overdue || !s ? 'off' : 'online';
+  section.firstChild.append(el('span', 'muted', run), label);
+  if (!s) {
+    section.append(el('p', 'un-note', 'This run did not confirm the inventory. Counts and estimates are unavailable.'));
+    return section;
+  }
+  const total = item => item.count.toLocaleString() + ' · ' + bytes(item.bytes);
+  const days = value => value.toLocaleString() + (value === 1 ? ' day' : ' days');
+  const rate = s.growth_bytes_per_day;
+  const growth = rate === null ? 'Unknown' : (rate > 0 ? '+' : rate < 0 ? '−' : '') + bytes(Math.abs(rate));
+  const estimate = !overdue && s.quota_bytes === catalog.limit_bytes && s.days_to_quota !== null
+    ? days(s.days_to_quota) : 'Unknown';
+  const groups = el('div', 'un-inventory');
+  groups.append(
+    stats([['Referenced', total(s.referenced)], ['Unlinked', total(s.unlinked)], ['Eligible', total(s.eligible)]]),
+    stats([['Quarantined', total(s.quarantined)], ['Moved this run', total(s.moved)], ['Restored this run', total(s.restored)]]),
+    stats([['Grace period', days(s.grace_days)], ['Net growth per day', growth], ['Estimated time to quota', estimate]]));
+  section.append(groups, el('p', 'un-note',
+    'These figures reflect the last check. Eligible manifests could free catalog space, but batch limits may delay moves. ' +
+    'Quarantined files still use disk space. Growth uses up to seven days of checks.'));
+  return section;
+}
+
 function storage(u) {
   const { catalog: c, window_cache: w, window_warmup: job } = u;
   const cards = el('div', 'un-cards');
   const catalog = panel('Catalog');
   catalog.append(usage(c));
   if (u.ready) {
-    catalog.append(stats([['Releases', c.releases], ['Invalid manifests', c.invalid],
+    const remaining = c.usage_known && c.limit_bytes ? Math.max(0, c.limit_bytes - c.used_bytes) : null;
+    catalog.append(stats([['Space left', bytes(remaining)], ['Releases', c.releases], ['Invalid manifests', c.invalid],
       ['Locked', c.locked], ['Unloaded', c.unloaded], ['Remnants', c.remnants]]));
   } else catalog.append(el('p', 'un-note', 'Catalog counts unavailable until the library opens.'));
 
@@ -506,6 +573,7 @@ function storage(u) {
   const details = el('details', 'un-storage');
   details.append(el('summary', 'panel', 'Storage & warmup'), cards,
     el('p', 'un-scope', 'Cache and warmup event counts cover the current Core process.'));
+  if (u.ready) details.append(maintenance(u.retirement, c));
   return details;
 }
 

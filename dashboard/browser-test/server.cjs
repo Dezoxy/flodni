@@ -540,6 +540,20 @@ function source(name, token, lab) {
         malformed: { ...recent, latest: marker } };
       data = { ...core, usenet_body: fixture[lab.bodyEvidence] };
     }
+    if (route === 'core' && lab.maintenance) {
+      const report = { age_seconds: 7200, mode: 'apply', status: 'ok', stats: {
+        grace_days: 14, quota_bytes: 2 * GiB, growth_bytes_per_day: 4 * MiB, days_to_quota: 128,
+        active: { count: 6900, bytes: 1536 * MiB }, referenced: { count: 6500, bytes: 1456 * MiB },
+        unlinked: { count: 400, bytes: 80 * MiB }, eligible: { count: 100, bytes: 20 * MiB },
+        quarantined: { count: 75, bytes: 15 * MiB }, moved: { count: 50, bytes: 10 * MiB },
+        restored: { count: 0, bytes: 0 },
+      } };
+      const states = { current: report, stale: { ...report, age_seconds: 150000 },
+        malformed: { ...report, mode: marker }, deferred: { age_seconds: 7200, mode: 'apply', status: 'deferred' },
+        failed: { age_seconds: 120, mode: 'restore', status: 'failed' } };
+      data = { ...data, usenet: { ...core.usenet, retirement: states[lab.maintenance],
+        catalog: { ...core.usenet.catalog, limit_bytes: 2 * GiB, used_bytes: 1536 * MiB, releases: 6900 } } };
+    }
     if (route === 'core' && lab.reliability) {
       const fixture = {
         missing: { playback_history: undefined },

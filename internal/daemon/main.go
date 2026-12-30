@@ -201,6 +201,12 @@ func checkHardwareSupport() {
 }
 
 func Run() {
+	if len(os.Args) > 1 && os.Args[1] == "usenet-catalog" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		code := usenetCatalogMain(ctx, os.Args[2:], os.Stdout, os.Stderr)
+		stop()
+		os.Exit(code)
+	}
 	if len(os.Args) > 1 && os.Args[1] == readinessHelperArg {
 		os.Exit(readinessHelperMain())
 	}

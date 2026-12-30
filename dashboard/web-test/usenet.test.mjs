@@ -331,3 +331,45 @@ test('BODY observations are optional, visibility gated and checked as a single b
   assert.deepEqual(read(first, { sessions_visible: undefined }), usenet);
   assert.equal(read(first, { usenet: { ...usenet, ready: false } }).body, undefined);
 });
+
+test('catalog maintenance keeps safe totals separate from live usage and unknown growth', () => {
+  const report = { age_seconds: 3600, mode: 'apply', status: 'ok', stats: {
+    grace_days: 14, quota_bytes: 4096, growth_bytes_per_day: 100, days_to_quota: 11,
+    active: { count: 10, bytes: 3072 }, referenced: { count: 6, bytes: 2048 },
+    unlinked: { count: 4, bytes: 1024 }, eligible: { count: 3, bytes: 800 },
+    quarantined: { count: 2, bytes: 600 }, moved: { count: 1, bytes: 300 }, restored: { count: 0, bytes: 0 },
+  } };
+  const read = retirement => usenetSnapshot({ usenet: { ...usenet, retirement } });
+  assert.deepEqual(read(report).retirement, report);
+  const zero = { count: 0, bytes: 0 };
+  const rebind = { ...report, mode: 'rebind', stats: { ...report.stats, eligible: zero, moved: zero,
+    growth_bytes_per_day: null, days_to_quota: null } };
+  assert.deepEqual(read(rebind).retirement, rebind);
+  const held = { ...rebind, stats: { ...rebind.stats, referenced: zero, unlinked: rebind.stats.active } };
+  assert.deepEqual(read(held).retirement, held);
+  assert.deepEqual(read({ ...held, mode: 'apply' }), usenet);
+  assert.deepEqual(read({ ...held, stats: { ...held.stats, quarantined: zero } }), usenet);
+  for (const patch of [{ eligible: report.stats.eligible }, { moved: report.stats.moved }, { growth_bytes_per_day: 0 }]) {
+    assert.deepEqual(read({ ...rebind, stats: { ...rebind.stats, ...patch } }), usenet);
+  }
+  const upper = { ...report, stats: { ...report.stats, grace_days: 36500 } };
+  assert.deepEqual(read(upper).retirement, upper);
+  for (const status of ['deferred', 'failed']) {
+    const incomplete = { age_seconds: 150000, mode: 'restore', status };
+    assert.deepEqual(read(incomplete).retirement, incomplete);
+    assert.deepEqual(read({ ...report, status }), usenet);
+  }
+  for (const rate of [null, 0, -23]) {
+    const sparse = { ...report, stats: { ...report.stats, growth_bytes_per_day: rate, days_to_quota: null } };
+    assert.deepEqual(read(sparse).retirement, sparse);
+  }
+  for (const patch of [{ age_seconds: -1 }, { id: 'private' }, { mode: 'private' }, { status: 'private' },
+    { stats: undefined }]) assert.deepEqual(read({ ...report, ...patch }), usenet);
+  for (const patch of [{ grace_days: 0 }, { grace_days: 1 }, { grace_days: 13 }, { grace_days: 36501 }, { quota_bytes: 2147483649 },
+    { growth_bytes_per_day: true }, { days_to_quota: 10 }, { growth_bytes_per_day: null },
+    { moved: { count: 20, bytes: 100 } }, { restored: { count: 0, bytes: 1 } },
+    { eligible: { count: 3, bytes: 1025 } }, { active: { count: 10, bytes: 3073 } },
+    { referenced: { ...report.stats.referenced, path: 'private' } }]) {
+    assert.deepEqual(read({ ...report, stats: { ...report.stats, ...patch } }), usenet);
+  }
+});

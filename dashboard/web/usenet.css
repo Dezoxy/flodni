@@ -26,6 +26,19 @@
 }
 .un-storage > summary:hover, .un-library > summary:hover { background: var(--input); }
 .un-storage > .un-cards { margin-top: var(--gap); gap: var(--gap); }
+.un-maintenance { margin-top: var(--gap); }
+.un-maintenance .panel-head .muted { margin-left: auto; font-size: .9rem; }
+.un-maintenance .un-note { line-height: 1.5; }
+.un-inventory {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  border-bottom: 1px solid var(--line);
+}
+.un-inventory .un-stats { padding-block: 10px; }
+.un-inventory .un-stats:first-child div:last-child dd { color: var(--un-file); }
+@container (max-width: 640px) {
+  .un-inventory .un-stats + .un-stats { border-top: 1px solid var(--line); }
+}
 .un-library .un-reads { border-top: 1px solid var(--line); }
 .un-issues {
   display: flex;
