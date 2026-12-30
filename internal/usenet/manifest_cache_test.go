@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 func TestCatalogBoundedPlaybackCache(t *testing.T) {
@@ -123,7 +124,10 @@ func TestCatalogCanceledOpenDoesNotEvictPlayback(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		canceled := make(chan error, 1)
-		go func() { canceled <- l.PreparePlayback(ctx, f) }()
+		go func() {
+			_, err := l.PreparePlayback(ctx, f)
+			canceled <- err
+		}()
 		synctest.Wait()
 		cancel()
 		if err := <-canceled; !errors.Is(err, context.Canceled) {
@@ -160,7 +164,10 @@ func TestCatalogOpenAfterRemovalDuringSharedLoad(t *testing.T) {
 			t.Fatal(err)
 		}
 		opened := make(chan error, 1)
-		go func() { opened <- l.PreparePlayback(t.Context(), r.Files[0]) }()
+		go func() {
+			_, err := l.PreparePlayback(t.Context(), r.Files[0])
+			opened <- err
+		}()
 		synctest.Wait()
 		l.manifests.finish(active)
 		if err := <-opened; !errors.Is(err, os.ErrNotExist) || l.cachedFile(r.Files[0]) != nil {
@@ -261,4 +268,41 @@ func TestCatalogDuplicateWaitsOutsideCatalogLock(t *testing.T) {
 			<-l.manifests.slots
 		}
 	})
+}
+
+func TestCatalogPinnedFileSurvivesEvictionWithoutDiskSlots(t *testing.T) {
+	l, err := Open(t.TempDir(), articleFixture())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var summary, pinned *File
+	for i := range manifestCacheEntries + 1 {
+		nzb := strings.Replace(videoNZB, "test file.mkv", fmt.Sprintf("clip%d.mkv", i), 1)
+		r, err := l.Add(t.Context(), []byte(nzb))
+		if err != nil {
+			t.Fatal(err)
+		}
+		file, err := l.PreparePlayback(t.Context(), r.Files[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			summary, pinned = r.Files[0], file
+		}
+	}
+	if l.cachedFile(summary) != nil || pinned.summary() != summary {
+		t.Fatal("expected an evicted layout with its original published summary")
+	}
+	for range cap(l.manifests.slots) {
+		l.manifests.slots <- struct{}{}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	var buf [4]byte
+	if n, err := l.ReadAt(ctx, pinned, buf[:], 4); err != nil || n != 4 || string(buf[:]) != "abcd" {
+		t.Fatalf("pinned read waited for a disk slot or returned wrong data: %v %q", err, buf)
+	}
+	if l.cachedFile(pinned) != pinned || l.cachedFile(summary) != nil {
+		t.Fatal("hint lookup lost the pin or repopulated the cache")
+	}
 }

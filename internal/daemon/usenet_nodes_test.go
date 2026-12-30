@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -376,5 +377,74 @@ func TestUsenetOpenRevalidatesCachedManifest(t *testing.T) {
 	}
 	if h != nil || errno != syscall.EIO || source.calls != before {
 		t.Fatalf("new handle used a stale cached manifest: %v", errno)
+	}
+}
+
+func TestUsenetOpenPinsLayoutThroughCacheEviction(t *testing.T) {
+	for _, change := range []string{"eviction", "removed", "corrupt"} {
+		t.Run(change, func(t *testing.T) {
+			dir := t.TempDir()
+			source := &sequentialUsenetSource{}
+			lib, err := usenet.Open(dir, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := lib.Add(t.Context(), []byte(sequentialNZB))
+			if err != nil {
+				t.Fatal(err)
+			}
+			video := &usenetVideo{lib: lib, file: r.Files[0]}
+			h := openSequentialUsenet(t, video)
+			other := openSequentialUsenet(t, video)
+			if h.file == nil || h.file == video.file || other.file != h.file {
+				t.Fatal("parallel opens did not share the verified layout")
+			}
+			_ = other.Release(t.Context())
+			readSequentialUsenet(t, video, h, 0, 1, 1)
+			readSequentialUsenet(t, video, h, 1, 1, 1)
+			hint := source.latestHint(t, 1, "b@example.invalid")
+			if change == "eviction" {
+				for i := range 12 {
+					nzb := strings.Replace(sequentialNZB, "fixture.mkv", fmt.Sprintf("clip%d.mkv", i), 1)
+					other, err := lib.Add(t.Context(), []byte(nzb))
+					if err != nil {
+						t.Fatal(err)
+					}
+					handle := openSequentialUsenet(t, &usenetVideo{lib: lib, file: other.Files[0]})
+					_ = handle.Release(t.Context())
+				}
+			} else {
+				path := filepath.Join(dir, r.ID+".json")
+				if change == "removed" {
+					err = os.Remove(path)
+				} else {
+					err = os.WriteFile(path, []byte("[]"), 0600)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				next, _, errno := video.Open(t.Context(), syscall.O_RDONLY)
+				if next != nil || errno != syscall.EIO {
+					t.Fatalf("new open accepted changed manifest: %v", errno)
+				}
+				readSequentialUsenet(t, video, h, 2, 1, 1)
+				hint = source.latestHint(t, 2, "b@example.invalid")
+			}
+			finish, _, done := blockSequentialUsenetRead(t, video, h, 4, nil, "b@example.invalid")
+			if source.retention(hint) != 1 {
+				t.Error("seek lost the matching hint after eviction")
+			}
+			if errno := h.Release(t.Context()); errno != 0 {
+				t.Fatal(errno)
+			}
+			if h.file != nil {
+				t.Error("closed handle still owns the playback layout")
+			}
+			finish()
+			checkSequentialUsenetResult(t, done, 0)
+			if source.retention(hint) != 0 {
+				t.Fatal("completed read kept the old transfer")
+			}
+		})
 	}
 }

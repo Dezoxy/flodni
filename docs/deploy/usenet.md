@@ -719,8 +719,10 @@ It retains a directory of names, sizes and content identities. The
 reader loads article lists and any decrypted member key on demand,
 with at most two concurrent loads and twelve recently decoded releases.
 Each new file open checks the saved bytes against the original manifest.
-Active work can retain a decoded release after cache eviction. Allow for
-startup time, decoded data and other memory in addition to the index.
+An open handle retains its verified file through cache eviction or a
+failed later open. Its article list and any member key can stay in memory
+until the handle closes and its reads finish. Allow for active readers
+and other memory in addition to the shared cache and the index.
 
 Back up the catalog with the library links and restore them together.
 Back up provider credentials separately. A restored manifest still

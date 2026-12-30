@@ -51,7 +51,7 @@ func (c *manifestCache) find(r *Release) []*File {
 
 // Prefetch runs under a reader lock. A miss must never wait for disk I/O.
 func (l *Library) cachedFile(f *File) *File {
-	if f.release == nil {
+	if f.release == nil || len(f.spans) != 0 {
 		return f
 	}
 	c := &l.manifests
@@ -64,17 +64,20 @@ func (l *Library) cachedFile(f *File) *File {
 }
 
 // PreparePlayback verifies the persisted envelope for each new open, even on
-// cache hits. Reads on an open handle reuse the verified immutable selection.
-func (l *Library) PreparePlayback(ctx context.Context, f *File) error {
-	_, err := l.resolveFile(ctx, f, true)
-	return err
+// cache hits. Retain the returned immutable file for this handle's lifetime,
+// so eviction or a failed later open cannot interrupt an existing reader.
+func (l *Library) PreparePlayback(ctx context.Context, f *File) (*File, error) {
+	return l.resolveFile(ctx, f, true)
 }
 
 func (l *Library) resolveFile(ctx context.Context, f *File, refresh bool) (*File, error) {
 	if f == nil || (f.release == nil && len(f.spans) == 0) {
 		return nil, os.ErrInvalid
 	}
-	if f.release == nil {
+	if f.release == nil || !refresh && len(f.spans) != 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return f, nil
 	}
 	r := f.release
