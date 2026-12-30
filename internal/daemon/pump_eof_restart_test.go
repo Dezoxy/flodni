@@ -97,7 +97,7 @@ func TestAPumpThatEndedAtTheEndOfTheFileIsStartedAgainByTheNextRead(t *testing.T
 	b.readRange(eofSize-30*mb, 8*probeStep, probeStep) // the tail, read like a player
 	p.read(2*mb, probeStep)
 	waitUntil(t, "the pump to end at the end of the file", func() bool {
-		return !pumpRegistered(path)
+		return !pumpRegistered(path) && strings.Contains(buf.String(), pumpEnded)
 	})
 	if !strings.Contains(buf.String(), v306EOF) {
 		t.Fatalf("the pump ended without the end-of-file line:\n%s", buf.String())
