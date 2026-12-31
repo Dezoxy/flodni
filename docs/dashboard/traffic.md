@@ -56,7 +56,22 @@ zero. Rates use whole **bytes per second** and round down independently.
 | `age_ms`, `interval_ms` | Age of the latest sample from 0 to 6000 ms and observation duration from 1 to 6000 ms. |
 | `torrent_bps`, `usenet_bps` | Download rates from the respective payload counters. |
 | `torrent_delivery_bps`, `usenet_delivery_bps`, `delivery_bps` | FUSE delivery rates by source and combined. |
-| `ram_bps`, `disk_bps`, `fetch_bps` | Torrent delivery rates from the three known answering paths. |
+| `ram_bps`, `disk_bps`, `fetch_bps` | Torrent delivery from RAM, combined disk caches and engine fetches. |
+
+The optional `traffic.disk_routes` object covers only the latest interval.
+Core needs rolling cache counters at both observations. It omits the
+split if the counters reset or disagree with the combined delivery.
+
+| Field | Bytes per second |
+|---|---|
+| `warmup_bps` | Successful torrent FUSE delivery from warmup head and tail windows. |
+| `rolling_bps` | Successful torrent FUSE delivery from the rolling SSD cache. |
+| `rolling_write_bps` | Verified payload saved to the rolling cache after RAM evictions. |
+
+The first two rates can sum to one byte per second less than `disk_bps`
+because Core rounds each rate down separately. Saves count cache work
+and never increase delivery. Dashboard drops an incomplete or inconsistent
+split and keeps the combined rate. Neither history array stores the split.
 
 `history` holds up to 256 rows in memory for up to one hour, oldest first.
 Each row has seven integers in this order.

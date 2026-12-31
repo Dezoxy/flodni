@@ -66,6 +66,14 @@ test('the byte ruler uses absolute measured offsets only, including zero and EOF
   assert.equal(formatBytes(1048576), '1.0 MiB');
 });
 
+test('a cached lower bound never rounds up to an unconfirmed byte count', () => {
+  const almostTwo = 2 * 1024 ** 2 - 1;
+  assert.equal(formatBytes(almostTwo), '2.0 MiB');
+  assert.equal(formatBytes(almostTwo, true), '1.9 MiB');
+  assert.equal(formatBytes(almostTwo + 1, true), '2.0 MiB');
+  assert.equal(formatBytes(1023, true), '1023 B');
+});
+
 test('the pump label and dot require a valid live torrent cursor, independent of the saved offset', () => {
   const display = session => playback({ ...core, sessions: [session] }).rows[0];
   const saved = { ...row, player_offset: 725 };

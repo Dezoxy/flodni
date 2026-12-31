@@ -46,11 +46,47 @@ func (s *TTFFSession) deliveredRange() deliveredRange {
 func (s *TTFFSession) fillDeliveredAhead(v *sessionView) {
 	if reply := s.deliveredRange(); reply.at != 0 {
 		s.fillAheadRange(v, reply.off, reply.end)
+		// With a valid range and file index, only a missing piece map
+		// leaves both measurements unset. Keep this evidence separate
+		// from a measured engine frontier or a known gap.
+		if v.AheadBytes == nil && v.FrontierOffset == nil && s.fileIndex > 0 &&
+			reply.off >= 0 && reply.end > reply.off && reply.end < s.size && reply.openID != 0 {
+			v.cachedAheadBytes = s.cachedAhead(reply)
+		}
 		// Before EOF, a truncated piece map cannot establish an empty buffer.
 		if reply.end < s.size && v.AheadBytes != nil && *v.AheadBytes == 0 && v.gapOffset == nil {
 			v.AheadBytes, v.FrontierOffset = nil, nil
 		}
 	}
+}
+
+// RAM coverage is keyed by path. Fence the metadata scan with the
+// delivering open's resolved identity so a replacement cannot supply it.
+func (s *TTFFSession) cachedAhead(reply deliveredRange) *int64 {
+	var handle *MkvHandle
+	app.activeHandles.Range(func(k, _ any) bool {
+		h := k.(*MkvHandle)
+		if h.openID != reply.openID {
+			return true
+		}
+		handle = h
+		return false
+	})
+	if handle == nil || handle.path != s.path || handle.openHash != s.hash || handle.size != s.size ||
+		handle.released.Load() || handle.wakeRefused.Load() {
+		return nil
+	}
+	key := rollingKey(s.path, handle.ram)
+	if key.Generation == 0 || key.Hash != s.hash || key.File != s.fileIndex || key.Size != s.size {
+		return nil
+	}
+	limit := reply.end + min(s.size-reply.end, aheadScanCap)
+	run := activeRolling.Load().cachedRun(key, reply.end, limit, sessionCacheRun)
+	if run <= 0 || run > limit-reply.end || s.closed.Load() || handle.released.Load() ||
+		handle.wakeRefused.Load() || rollingKey(s.path, handle.ram) != key {
+		return nil
+	}
+	return &run
 }
 
 // A session can close or be replaced while coverage is being measured.

@@ -33,6 +33,7 @@ type dashboardSession struct {
 	Confirmed         bool   `json:"confirmed"`
 	SessionAgeSeconds int64  `json:"session_age_seconds"`
 	AheadBytes        *int64 `json:"ahead_bytes"`
+	CachedAheadBytes  *int64 `json:"cached_ahead_bytes,omitempty"`
 	PlayerOffset      *int64 `json:"player_offset"`
 	PumpOffset        *int64 `json:"pump_offset,omitempty"`
 	FrontierOffset    *int64 `json:"frontier_offset"`
@@ -117,6 +118,7 @@ func dashboardPlayback(views []sessionView, sample *swarmSample) []dashboardSess
 			if start, end := v.LastReadOffset, v.LastReadEnd; start != nil && end != nil &&
 				*start >= 0 && *start <= *end && *end <= v.Size {
 				row.LastReadEnd = end
+				row.CachedAheadBytes = v.cachedAheadBytes
 			}
 			if sample != nil {
 				if h, ok := sample.byHash[strings.ToLower(v.Hash)]; ok {

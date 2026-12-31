@@ -12,7 +12,7 @@ const routes = {
   trends: { api: ['bridge'], selector: '.tr-total', evidence: 'New jobs', check: trends },
   'movies-tv': { api: ['movies'], selector: '.mv-card', evidence: 'Paper Moons', check: library },
   imports: { api: ['bridge'], selector: '.import-list', evidence: 'Winter Atlas', check: navigation },
-  'service-health': { api: ['version', 'core', 'bridge'], selector: '.health-cards section:first-child dd:text-is("2026.12.12")', evidence: 'Recent checks', check: recovery },
+  'service-health': { api: ['version', 'core', 'bridge'], selector: '.health-cards section:first-child dd:text-is("2026.12.13")', evidence: 'Recent checks', check: recovery },
 };
 const shell = ['/', '/app.mjs', '/style.css'];
 const assets = id => id === 'service-health' ? [] : ['/' + id + '.css', '/' + id + '.mjs'];
@@ -337,6 +337,37 @@ async function playback(page) {
   assert.equal(await page.locator('.pb-scale').count(), 0);
   assert.equal(await page.locator('.pb-name h3').innerText(), 'Hidden title');
   await disclose(page, '.pb-key');
+}
+
+async function playbackRuler(page, lab) {
+  lab.telemetry.ruler = true;
+  await poll(page, lab);
+  await page.locator('.pb-toggle[aria-expanded=false]').click();
+  const ruler = page.locator('.pb-offsets');
+  await ruler.locator('.pb-availability').filter({ hasText: 'Piece map unavailable' }).waitFor();
+  assert.match(await page.locator('.pb-window').innerText(), /Shared history/);
+  assert.equal(await ruler.locator('.pb-legend .pb-read').innerText(), 'Last read 128.0 KiB');
+  assert.equal(await ruler.locator('.pb-legend .pb-cached').innerText(), 'Cached ahead · at least 32.0 MiB');
+  await metric(page, 'Last read start', '1.3 GiB · 86.7%', ruler);
+  await metric(page, 'Cached ahead', 'At least 32.0 MiB', ruler);
+  await metric(page, 'Piece frontier', '—', ruler);
+  await metric(page, 'Pump position', '—', ruler);
+  assert.equal(await ruler.locator('.pb-scale .pb-verified, .pb-scale circle:not(.pb-offset-0)').count(), 0);
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    const visible = await ruler.locator('.pb-scale').evaluate(scale => {
+      const marker = scale.querySelector('.pb-read-marker');
+      const read = scale.querySelector('rect.pb-read').getBoundingClientRect();
+      const cached = scale.querySelector('rect.pb-cached').getBoundingClientRect();
+      const box = marker.getBoundingClientRect();
+      return read.width > 0 && read.width < 1 && cached.width > 1 && Math.abs(cached.left - read.right) < 1 &&
+        Math.abs(box.left - read.left) < 1 && box.height > 20 && parseFloat(getComputedStyle(marker).strokeWidth) >= 3 &&
+        document.documentElement.scrollWidth <= innerWidth;
+    });
+    assert.ok(visible, 'subpixel read marker at ' + width);
+  }
+  await page.setViewportSize({ width: 1440, height: 940 });
+  delete lab.telemetry.ruler;
 }
 
 async function concurrentPlayback(page, lab) {
@@ -1696,6 +1727,65 @@ async function networkRoutes(page, lab) {
   assert.equal(await page.locator('[data-route][data-speed="logical"]').count(), 2);
 }
 
+async function networkDiskRoutes(page, lab) {
+  // The previous sample expired 1001 ms into this poll interval.
+  lab.telemetry = { active: true, routes: true, age: 0, diskRoutes: true };
+  await page.clock.runFor(999);
+  const rolling = page.locator('.net-rolling');
+  await rolling.waitFor();
+  lab.expect(['core']);
+  assert.ok(await page.locator('.net-disk').isHidden());
+  assert.ok(await page.locator('.net-contributions [data-source=disk]').isHidden());
+  assert.equal(await page.locator('.net-fuse .net-value').innerText(), '38.0 Mbps');
+  for (const [key, name, rate, share] of [
+    ['warmup', 'Warmup disk', '2.0 Mbps', '5%'], ['rolling', 'Rolling SSD', '6.0 Mbps', '16%'],
+  ]) {
+    const node = page.locator('.net-' + key);
+    assert.ok(await node.getByText(name, { exact: true }).isVisible());
+    assert.equal(await node.locator('.net-value').innerText(), rate);
+    const item = page.locator('.net-contributions [data-source=' + key + ']');
+    assert.equal(await item.locator('.net-rate').innerText(), rate);
+    assert.equal(await item.locator('.net-share').innerText(), share);
+  }
+  assert.equal(await page.locator('.net-current [data-measure=rollingWrite] dd').innerText(), '12.0 Mbps');
+  const widths = await networkWidths(page);
+  assert.ok(widths.ramFill > widths.rollingWrite && widths.rollingWrite > widths.warmupWrite);
+  assert.ok(widths.ram > widths.rolling && widths.rolling > widths.warmup);
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    const connected = await page.evaluate(() => {
+      function joins(route, from, to) {
+        const track = document.querySelector('[data-route=' + route + '] .net-track');
+        function inside(node, at) {
+          const box = document.querySelector('.net-' + node).getBoundingClientRect();
+          const p = track.getPointAtLength(at).matrixTransform(track.getScreenCTM());
+          return p.x >= box.left && p.x <= box.right && p.y >= box.top && p.y <= box.bottom;
+        }
+        return inside(from, 0) && inside(to, track.getTotalLength());
+      }
+      return joins('rollingWrite', 'cache', 'rolling') && joins('rolling', 'rolling', 'fuse') &&
+        joins('warmup', 'warmup', 'fuse') && document.documentElement.scrollWidth <= innerWidth;
+    });
+    assert.ok(connected, 'split disk layout at ' + width);
+  }
+  await rolling.press('Enter');
+  await page.locator('#net-details[open] summary:focus').waitFor();
+  assert.match(await page.locator('#net-details').innerText(), /Verified SSD saves from RAM evictions · 12.0 Mbps/);
+  await poll(page, lab);
+  await page.locator('.net-rolling[aria-pressed=true]').waitFor();
+  await page.locator('.net-warmup').press('Space');
+  assert.equal(await page.locator('#net-details summary:focus').innerText(), 'Warmup disk details');
+  await disclose(page, '.net-history');
+  assert.equal(await page.locator('.net-history [data-measure=disk] dd').innerText(), '8.0 Mbps');
+  assert.equal(await page.locator('.net-history [data-measure=rollingWrite]').count(), 0);
+  await page.setViewportSize({ width: 1440, height: 940 });
+  lab.telemetry.diskRoutes = 'invalid';
+  await poll(page, lab);
+  await page.locator('.net-disk .net-value').filter({ hasText: '8.0 Mbps' }).waitFor();
+  assert.ok(await rolling.isHidden());
+  assert.ok(await page.locator('.net-current [data-measure=rollingWrite]').isHidden());
+}
+
 async function engineHealth(page, lab) {
   const chart = page.locator('.ca-history');
   const investigation = page.locator('.ca-investigate');
@@ -1987,6 +2077,7 @@ async function telemetry(page, lab) {
   assert.equal(await page.locator('.pb-legend .pb-read').innerText(), 'Last read 1.0 MiB');
   assert.equal(await page.locator('.pb-scale .pb-verified').getAttribute('width'), '12.5%');
   assert.match(await page.locator('.pb-events .pb-seek').innerText(), /seek/);
+  await playbackRuler(page, lab);
   await click(page, 'Pause updates');
   await page.clock.runFor(60000);
   await click(page, 'Unconfirmed');
@@ -2077,6 +2168,7 @@ async function telemetry(page, lab) {
   assert.deepEqual(await values('.net-contributions .net-share'), Array(4).fill('—'));
   assert.equal(await page.locator('[data-route][data-speed="unknown"]').count(), 7);
   await networkRoutes(page, lab);
+  await networkDiskRoutes(page, lab);
   assert.ok(lab.safe(await page.content()), 'private DOM marker');
 }
 

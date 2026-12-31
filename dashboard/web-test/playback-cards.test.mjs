@@ -203,6 +203,44 @@ test('file segments require a measured read end and distinguish verified from ad
     [{ kind: 'read', start: 100, end: 1000 }]);
 });
 
+test('a contiguous RAM and SSD lower bound belongs to the file, never the player timeline or coverage', async () => {
+  const { timelineEvents, positions } = await import('../web/playback.mjs');
+  const start = 1300 * 1024 ** 2, end = start + 128 * 1024;
+  const cached = 32 * 1024 ** 2;
+  const session = row({
+    size_bytes: 1536 * 1024 ** 2, last_read_offset: start, last_read_end: end, player_offset: 1,
+    ahead_bytes: null, frontier_offset: null, cached_ahead_bytes: cached,
+    activity: { ...activity, delivery_bps: 0, buffer_seconds: null }, plex: { ...plex, state: 'playing' },
+    timeline: { pending_ms: null, seek_age_ms: null, failure_age_ms: null,
+      plex_age_ms: 500, buffering: false, ambiguous: false, shared_history: true },
+  });
+  assert.deepEqual(bufferSegments(session), [
+    { kind: 'read', start, end }, { kind: 'cached', start: end, end: end + cached },
+  ]);
+  assert.deepEqual(positions(session), [1300 / 1536 * 100, null, null]);
+  assert.equal(session.ahead_bytes, null);
+  assert.equal(session.coverageSeconds, null);
+  assert.deepEqual(timelineEvents(session).map(e => e.label), ['Plex reported playing']);
+});
+
+test('cached ahead requires a positive bounded torrent read and explicit unknown full measurements', () => {
+  const limit = 1024 ** 3;
+  const sample = patch => row({ last_read_offset: 0, last_read_end: 200, ahead_bytes: null,
+    frontier_offset: null, cached_ahead_bytes: 800, ...patch });
+  assert.equal(sample().cached_ahead_bytes, 800);
+  assert.equal(sample({ cached_ahead_bytes: 1 }).cached_ahead_bytes, 1);
+  assert.equal(sample({ size_bytes: 2 * limit, cached_ahead_bytes: limit }).cached_ahead_bytes, limit);
+  for (const patch of [{ source: 'usenet' }, { source: 'other' }, { last_read_offset: 200 }, { last_read_offset: 201 },
+    { last_read_offset: null }, { last_read_end: undefined }, { last_read_end: 1001 }, { size_bytes: null },
+    { size_bytes: 2 * limit, cached_ahead_bytes: limit + 1 }, { frontier_offset: 200 }, { ahead_bytes: 0 },
+    { ahead_bytes: 'unknown' }, { frontier_offset: undefined }, { ahead_bytes: undefined },
+    ...[undefined, null, 0, -1, 0.1, '1', 801, 2 ** 53].map(cached_ahead_bytes => ({ cached_ahead_bytes }))]) {
+    const result = sample(patch);
+    assert.equal(result.cached_ahead_bytes, undefined);
+    assert.ok(!bufferSegments(result).some(segment => segment.kind === 'cached'));
+  }
+});
+
 test('handoff follows a unique row after reordering and drops stale or conflicting matches', async t => {
   const { summary } = await import('../web/overview.mjs');
   const { matchSession } = await import('../web/playback.mjs');

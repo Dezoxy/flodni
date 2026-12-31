@@ -27,6 +27,33 @@ func TestProjectionAggregates(t *testing.T) {
 	checkProjection(t, bridgeJSON, full, "")
 }
 
+func TestProjectionDiskRoutes(t *testing.T) {
+	const split = `"disk_routes":{"warmup_bps":1,"rolling_bps":3,"rolling_write_bps":0}`
+	base := withFields(trafficDTO, `"route_history":[[125,2500,8,1,2,0,9,10,11,12,10,2,13,0,0,1,0]]`)
+	for _, valid := range []string{
+		split,
+		`"disk_routes":{"warmup_bps":0,"rolling_bps":3,"rolling_write_bps":9007199254740991}`,
+	} {
+		full := withFields(base, valid)
+		checkProjection(t, coreJSON, full, full)
+		checkProjection(t, coreJSON, withFields(base, withFields(valid, `"path":"private"`)), full)
+	}
+	// The live split is independent of route history.
+	only := withFields(trafficDTO, split)
+	checkProjection(t, coreJSON, only, only)
+	for _, tc := range []struct{ old, bad string }{
+		{`"warmup_bps":1,`, ""}, {`"rolling_bps":3`, `"rolling_bps":null`},
+		{`"rolling_bps":3`, `"rolling_bps":3,"rolling_bps":3`},
+		{`"rolling_write_bps":0`, `"rolling_write_bps":-1`},
+		{`"rolling_write_bps":0`, `"rolling_write_bps":0.5`},
+		{`"rolling_write_bps":0`, `"rolling_write_bps":9007199254740992`},
+		{`"rolling_bps":3`, `"rolling_bps":1`}, {`"rolling_bps":3`, `"rolling_bps":4`},
+		{split, `"disk_routes":null`}, {split, `"disk_routes":[]`},
+	} {
+		checkProjection(t, coreJSON, withFields(base, strings.Replace(split, tc.old, tc.bad, 1)), base)
+	}
+}
+
 func TestProjectionTrafficBounds(t *testing.T) {
 	for _, tc := range []struct {
 		age, interval int

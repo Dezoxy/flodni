@@ -39,6 +39,15 @@ func projectTraffic(in fields, out output) {
 	if routes := routeRows(sample["route_history"], rows, rates); routes != nil {
 		rates["route_history"] = routes
 	}
+	disk := output{}
+	if object(sample["disk_routes"]).counts(disk, "warmup_bps rolling_bps rolling_write_bps", false) {
+		// Flooring both delivery rates separately can lose one byte/s.
+		// Rolling writes do not contribute to FUSE delivery.
+		gap := rates["disk_bps"].(int64) - disk["warmup_bps"].(int64) - disk["rolling_bps"].(int64)
+		if gap == 0 || gap == 1 {
+			rates["disk_routes"] = disk
+		}
+	}
 	out["traffic"] = rates
 }
 
