@@ -156,10 +156,12 @@ uniquely identify a session.
   the end of the last read. The frontier uses verified pieces alone. Core
   checks both up to 1 GiB ahead. Cumulative served bytes include rereads and
   can exceed file size. None of these figures measures viewing time.
-- **Cached ahead** gives a lower bound when Core can confirm a contiguous
-  range in RAM or rolling SSD but lacks the piece map. The ruler shows
-  only that range after the read. The frontier and estimated coverage
-  stay unknown. A missing bound does not establish an empty cache.
+- **Cached ahead** gives a lower bound when Core lacks the piece map.
+  The ruler shows the longer continuous range starting at the end of
+  the read in either RAM or rolling SSD. Core checks each cache separately,
+  so adjacent ranges can extend beyond the displayed bound. The frontier
+  and estimated coverage stay unknown. A missing bound does not establish
+  an empty cache.
 - When Core also provides the end of the last read, the ruler separates
   the read itself, consecutive verified pieces and any additional bytes
   available beyond the frontier. Gray means unknown. A seek can leave

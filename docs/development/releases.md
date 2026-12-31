@@ -42,8 +42,9 @@ image digest before deployment. No configuration change is needed.
 Core can split [live SSD traffic](../dashboard/traffic.md) into warmup
 reads, rolling reads and rolling writes. When the engine piece map is
 unavailable, the [playback ruler](../dashboard/playback.md) can show a
-lower bound from contiguous RAM and rolling cache coverage. Both
-measurements are optional. Older summaries still work.
+lower bound from the longer of two continuous ranges measured from the
+read end, one in RAM and one on rolling SSD. Both measurements are
+optional. Older summaries still work.
 
 ## Private tracker announce timing
 

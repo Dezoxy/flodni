@@ -81,7 +81,12 @@ func (s *TTFFSession) cachedAhead(reply deliveredRange) *int64 {
 		return nil
 	}
 	limit := reply.end + min(s.size-reply.end, aheadScanCap)
-	run := activeRolling.Load().cachedRun(key, reply.end, limit, sessionCacheRun)
+	// Each cache is sampled separately. Adjacent ranges might never
+	// coexist, so compare only runs starting at the same delivered end.
+	run := sessionCacheRun(s.path, reply.end, limit)
+	if cache := activeRolling.Load(); cache != nil {
+		run = max(run, cache.store.CoveredRun(key, reply.end, limit))
+	}
 	if run <= 0 || run > limit-reply.end || s.closed.Load() || handle.released.Load() ||
 		handle.wakeRefused.Load() || rollingKey(s.path, handle.ram) != key {
 		return nil

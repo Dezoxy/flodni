@@ -615,7 +615,8 @@ function readings(data, flow) {
     warmup: [formatRate(r.warmup ?? null), 'FUSE delivery from warmup windows · ' + formatRate(r.warmup ?? null) +
       '. Warmup writes · ' + formatRate(r.warmupWrite ?? null) + '.'],
     rolling: [formatRate(r.rolling ?? null), 'FUSE delivery · ' + formatRate(r.rolling ?? null) +
-      '. Verified SSD saves from RAM evictions · ' + formatRate(r.rollingWrite ?? null) + '.'],
+      '. Verified SSD saves from RAM evictions · ' + formatRate(r.rollingWrite ?? null) +
+      '. Core copies verified engine data for evicted ranges.'],
     fuse: [formatRate(r.delivery), 'Successful FUSE replies to all readers, including scans and rereads.'],
     readers: [number(data.sessions) + ' open', 'Open file sessions can include probes and idle readers.'],
     nntp: [number(flow.sockets) + ' sockets', 'Connected sockets include idle connections. Active transfers include connection setup.'],

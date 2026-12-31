@@ -135,7 +135,7 @@ func TestDashboardCachedAhead(t *testing.T) {
 	raCache.Put(h.path, gapStart, gapStart+4095, make([]byte, 4096))
 	serveBufferRead(t, h, gapStart)
 	row := dashboardRows(t, 1, true)[0].(map[string]any)
-	if row["cached_ahead_bytes"] != float64(8192-50) || row["ahead_bytes"] != nil || row["frontier_offset"] != nil ||
+	if row["cached_ahead_bytes"] != float64(4096-50) || row["ahead_bytes"] != nil || row["frontier_offset"] != nil ||
 		row["last_read_end"] != float64(gapStart+50) || f.reads != 0 {
 		t.Fatalf("expected contiguous cache metadata after successful delivery: %v", row)
 	}
@@ -149,6 +149,42 @@ func TestDashboardCachedAhead(t *testing.T) {
 	if _, ok := row["cached_ahead_bytes"]; ok || row["ahead_bytes"] != float64(8192-50) || row["frontier_offset"] == nil {
 		t.Fatalf("piece map should retain the existing measurement: %v", row)
 	}
+}
+
+func TestDashboardCachedAheadSeparatePrefixes(t *testing.T) {
+	_, h, f := rollingPlayback(t)
+	h.openID = 7
+	s := openAheadSession(h.path, h.size, h.fileID, -1, time.Minute)
+	s.hash = h.hash
+	serveBufferRead(t, h, gapStart)
+	start := gapStart + 50
+	key := rollingKey(h.path, h.ram)
+	raCache.Put(h.path, start, start+4095, make([]byte, 4096))
+	withAheadSources(t, nil, func(path string, off, limit int64) int64 {
+		run := raCache.CoveredRun(path, off, limit)
+		if off == start {
+			// Remove RAM before the SSD suffix appears without changing
+			// file identity. The two ranges never coexisted.
+			if dropped, _ := raCache.Drop(path, start, start+4096); dropped != 1 || h.ram.Generation() != key.Generation {
+				t.Fatal("expected RAM eviction within the same generation")
+			}
+			f.Offer(key, start+4096, start+8192)
+		}
+		return run
+	})
+	check := func(want float64) {
+		t.Helper()
+		row := dashboardRows(t, 1, true)[0].(map[string]any)
+		if row["cached_ahead_bytes"] != want || f.reads != 0 {
+			t.Fatalf("cached prefix = %v, want %v with no payload reads", row["cached_ahead_bytes"], want)
+		}
+	}
+	check(4096)
+	withAheadSources(t, nil, raCache.CoveredRun)
+	f.Offer(key, start, start+8192)
+	check(8192) // SSD alone
+	raCache.Put(h.path, start, start+4095, make([]byte, 4096))
+	check(8192) // Both cover the next byte. SSD covers more.
 }
 
 func TestDashboardCachedAheadBounds(t *testing.T) {

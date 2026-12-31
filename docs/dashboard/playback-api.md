@@ -35,7 +35,7 @@ media scan can contribute to either count.
 | `player_offset` | Player byte position saved when a primary handle releases the file. Zero before a position is saved, null without a pump. |
 | `pump_offset` | Optional live byte cursor of the torrent read-ahead pump. Core and Dashboard omit it without a pump or outside `0 <= pump_offset <= size_bytes`. Older Core builds omit it. |
 | `ahead_bytes` | Contiguous bytes available from the end of the last read across verified pieces, RAM and rolling SSD. Overlaps count once. |
-| `cached_ahead_bytes` | Optional positive lower bound on contiguous RAM and rolling SSD bytes from the end of a torrent read when the piece map is unavailable. |
+| `cached_ahead_bytes` | Optional positive lower bound on contiguous cached bytes from the end of a torrent read when the piece map is unavailable. |
 | `frontier_offset` | Exclusive file offset reached by consecutive verified pieces alone from that same point. |
 | `peers`, `seeders`, `rate_bps` | Connected peer and seeder counts and useful download bytes per second for the whole torrent. |
 
@@ -53,9 +53,12 @@ never loads a stored record or extends the torrent lifetime. Both fields
 are null when unavailable.
 
 When both are null, Core can still report `cached_ahead_bytes` if it can
-match the open file and confirm a contiguous cached range. Dashboard
-accepts this only for a nonempty torrent read with known offsets. The
-value cannot exceed 1 GiB or the bytes remaining after `last_read_end`.
+match the open file. It measures contiguous bytes from `last_read_end`
+separately in RAM and on rolling SSD and reports the longer range.
+These observations can occur at different times, so Core never joins
+adjacent ranges for this field. Dashboard accepts the bound only for a
+nonempty torrent read with known offsets. The value cannot exceed 1 GiB
+or the bytes remaining after `last_read_end`.
 An absent bound leaves coverage unknown. The bound never supplies the
 piece frontier or an estimate of playback time.
 
