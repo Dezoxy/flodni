@@ -39,6 +39,35 @@ func TestSessionProjectionPumpOffset(t *testing.T) {
 	}
 }
 
+func TestSessionProjectionCachedAhead(t *testing.T) {
+	row := strings.NewReplacer(`"ahead_bytes":39`, `"ahead_bytes":null`,
+		`"frontier_offset":0`, `"frontier_offset":null`).Replace(activitySession)
+	const end = `"last_read_end":100`
+	const cached = `"cached_ahead_bytes":1`
+	for _, value := range []string{"1", "900"} {
+		full := end + `,"cached_ahead_bytes":` + value
+		checkSessionProjection(t, row, full, full)
+	}
+	for _, invalid := range []string{"null", "-1", "0", "901", "0.5", "true", `"private"`, "9007199254740992"} {
+		checkSessionProjection(t, row, end+`,"cached_ahead_bytes":`+invalid, end)
+	}
+	large := strings.Replace(row, `"size_bytes":1000`, `"size_bytes":2147483648`, 1)
+	const limit = end + `,"cached_ahead_bytes":1073741824`
+	checkSessionProjection(t, large, limit, limit)
+	checkSessionProjection(t, large, end+`,"cached_ahead_bytes":1073741825`, end)
+	for _, tc := range []struct{ old, replace, want string }{
+		{"torrent", "usenet", ""}, {"torrent", "unknown", ""},
+		{`"last_read_offset":0`, `"last_read_offset":null`, ""},
+		{`"last_read_offset":0`, `"last_read_offset":101`, ""},
+		{`"last_read_offset":0`, `"last_read_offset":100`, end},
+		{`"ahead_bytes":null`, `"ahead_bytes":0`, end},
+		{`"frontier_offset":null`, `"frontier_offset":100`, end},
+	} {
+		checkSessionProjection(t, strings.Replace(row, tc.old, tc.replace, 1), end+","+cached, tc.want)
+	}
+	checkSessionProjection(t, row, cached, "")
+}
+
 func TestSessionProjectionOptionalGroups(t *testing.T) {
 	const all = activityDTO + "," + stallsDTO + "," + plexDTO
 	for _, extra := range []string{"", activityDTO, stallsDTO, plexDTO, all, `"recent_stalls":[]`} {

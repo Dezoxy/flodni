@@ -142,10 +142,12 @@ uniquely identify a session.
   error without changing the swarm verdict. Its terminal failure can
   appear on the timeline even with zero swarm failures. **After seek**
   counts a subset of stalls. **Longest stall** is in milliseconds.
-- The ruler runs from byte zero to the file size. Its three dots locate
-  the start of the last data read, the live read-ahead pump cursor and
-  the exclusive frontier of verified pieces. Hover over the offset labels
-  for exact bytes. Missing positions have no dot.
+- The ruler runs from byte zero to the file size. A vertical marker
+  locates the last read start even when the read spans less than a pixel.
+  The percentage gives its byte position in the file. Dots mark the read
+  start, live pump cursor and exclusive frontier of verified pieces.
+  Hover over the offset labels for exact bytes. Missing positions have
+  no dot.
 - **Pump position** shows where the pump is fetching. If no pump runs or
   an older Core omits its cursor, the label shows a dash. The saved
   player position never substitutes for the cursor. Gaps can remain
@@ -154,6 +156,12 @@ uniquely identify a session.
   the end of the last read. The frontier uses verified pieces alone. Core
   checks both up to 1 GiB ahead. Cumulative served bytes include rereads and
   can exceed file size. None of these figures measures viewing time.
+- **Cached ahead** gives a lower bound when Core lacks the piece map.
+  The ruler shows the longer continuous range starting at the end of
+  the read in either RAM or rolling SSD. Core checks each cache separately,
+  so adjacent ranges can extend beyond the displayed bound. The frontier
+  and estimated coverage stay unknown. A missing bound does not establish
+  an empty cache.
 - When Core also provides the end of the last read, the ruler separates
   the read itself, consecutive verified pieces and any additional bytes
   available beyond the frontier. Gray means unknown. A seek can leave

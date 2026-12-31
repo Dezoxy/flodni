@@ -22,6 +22,51 @@ function extended(patch = {}, elapsed = 0) {
   return liveFlow(snapshot({ ...core, traffic: { ...traffic, history, route_history, ...patch } }), elapsed);
 }
 
+const diskRoutes = { warmup_bps: 2, rolling_bps: 5, rolling_write_bps: 20 };
+
+test('live disk paths share FUSE delivery while verified SSD saves share the cache work scale', () => {
+  const flow = extended({ disk_routes: { ...diskRoutes, private: 'private' } }, 5900);
+  assert.equal(flow.rates.disk, 7);
+  assert.deepEqual(routeReading(flow, 'warmup'), { width: 3 + 9 * (2 / 42), rate: '16 bps', percent: '5%' });
+  assert.deepEqual(routeReading(flow, 'rolling'), { width: 3 + 9 * (5 / 42), rate: '40 bps', percent: '12%' });
+  assert.deepEqual(routeReading(flow, 'rollingWrite'), { width: 4.8, rate: '160 bps', percent: '20%' });
+  assert.equal(routeReading(flow, 'warmupWrite').width, 4.8);
+  assert.equal(routeReading(flow, 'ramFill').percent, '60%');
+  assert.deepEqual(flow.history, extended().history);
+  assert.doesNotMatch(JSON.stringify(flow), /private/);
+  assert.deepEqual(extended({ disk_routes: diskRoutes }, 5901), extended({}, 5901));
+});
+
+test('split disk rates survive a history gap, independent rounding and idle intervals', () => {
+  const sample = patch => liveFlow(snapshot({ ...core, open_sessions: 0, usenet: { enabled: false },
+    traffic: { ...traffic, disk_routes: diskRoutes, ...patch } }), 0);
+  const rounded = sample({ disk_bps: 8 });
+  assert.equal(rounded.news, false);
+  assert.deepEqual(rounded.history, []);
+  assert.equal(rounded.rates.warmup, 2);
+  assert.equal(rounded.rates.rolling, 5);
+  assert.deepEqual(routeReading(rounded, 'rollingWrite'), { width: 3, rate: '160 bps', percent: '—' });
+  const idle = sample({ delivery_bps: 0, disk_bps: 0,
+    disk_routes: { warmup_bps: 0, rolling_bps: 0, rolling_write_bps: 0 } });
+  for (const key of ['warmup', 'rolling', 'rollingWrite']) {
+    assert.deepEqual(routeReading(idle, key), { width: 1.8, rate: '0 bps', percent: '—' });
+  }
+});
+
+test('missing, malformed or inconsistent live disk routes leave aggregate disk and history intact', () => {
+  const fallback = extended();
+  for (const disk_routes of [null, [], {}, { ...diskRoutes, rolling_bps: 6 }, { ...diskRoutes, warmup_bps: 0 }]) {
+    assert.deepEqual(extended({ disk_routes }), fallback);
+  }
+  for (const field of Object.keys(diskRoutes)) {
+    for (const value of [undefined, null, -1, 0.1, 'private', 2 ** 53]) {
+      assert.deepEqual(extended({ disk_routes: { ...diskRoutes, [field]: value } }), fallback);
+    }
+  }
+  const zeros = { warmup_bps: 0, rolling_bps: 0, rolling_write_bps: 0 };
+  assert.deepEqual(extended({ disk_bps: null, disk_routes: zeros }), extended({ disk_bps: null }));
+});
+
 test('aligned route samples keep current cache work, engine demand and successful delivery separate', () => {
   const flow = extended({}, 5900);
   assert.deepEqual(flow.rates, {

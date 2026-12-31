@@ -186,6 +186,18 @@ function routeHistory(t) {
   return rows;
 }
 
+function diskRoutes(traffic) {
+  const routes = traffic?.disk_routes;
+  const disk = count(traffic?.disk_bps);
+  const warmup = count(routes?.warmup_bps);
+  const rolling = count(routes?.rolling_bps);
+  const rollingWrite = count(routes?.rolling_write_bps);
+  if ([disk, warmup, rolling, rollingWrite].includes(null)) return null;
+  // The combined counter and each source round down independently.
+  const gap = disk - warmup - rolling;
+  return gap === 0 || gap === 1 ? { warmup, rolling, rollingWrite } : null;
+}
+
 function trafficSample(core) {
   const t = core?.traffic;
   return {
@@ -193,7 +205,7 @@ function trafficSample(core) {
     enabled: core?.usenet?.enabled !== false,
     age: count(t?.age_ms), interval: count(t?.interval_ms),
     rates: Object.fromEntries(Object.entries(rateFields).map(([key, field]) => [key, count(t?.[field])])),
-    history: routeHistory(t),
+    history: routeHistory(t), diskRoutes: diskRoutes(t),
     sockets: count(core?.io?.connected_sockets), transfers: count(core?.io?.active_transfers),
   };
 }
@@ -209,6 +221,7 @@ export function liveFlow(data, elapsed = Math.max(0, Date.now() - data.requested
   const history = fresh ? s.history : [];
   const rates = Object.fromEntries(Object.keys(rateFields).map(key => [key, fresh ? s.rates[key] : null]));
   if (history.length) Object.assign(rates, history.at(-1).rates);
+  if (fresh && s.diskRoutes) Object.assign(rates, s.diskRoutes);
   if (legacy) rates.torrent = data.rate;
   return {
     rates, history, state: legacy ? 'legacy' : stale ? 'stale' : fresh ? 'fresh' : 'unavailable',
@@ -304,29 +317,40 @@ function svg(tag, attrs) {
   return node;
 }
 
+const diskIcon = 'M3 16l3-12h12l3 12v4H3zM3 14h18M7 17h1M12 17h1';
 const stages = [
   ['peers', 'Peers', 'M4 8a3 3 0 1 0 6 0 3 3 0 1 0-6 0M2 19v-2a5 5 0 0 1 10 0v2M14 5a3 3 0 0 1 0 6M16 13q5 0 5 6'],
   ['engine', 'Torrent engine', 'M12 2v13m-5-5 5 5 5-5M3 15v5h18v-5'],
   ['nntp', 'NNTP', 'M4 3h16v7H4zM4 14h16v7H4zM8 6h1M8 17h1'],
   ['usenet', 'Usenet', 'M5 4v9a7 7 0 1 0 14 0V4'],
   ['cache', 'RAM cache', 'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5'],
-  ['disk', 'Disk cache', 'M3 16l3-12h12l3 12v4H3zM3 14h18M7 17h1M12 17h1'],
+  ['rolling', 'Rolling SSD', 'M3 5h18v14H3zM7 9h4v6H7zM15 9h2M15 12h2M15 15h2'],
+  ['warmup', 'Warmup disk', diskIcon],
+  ['disk', 'Disk cache', diskIcon],
   ['fuse', 'FUSE', 'M3 6h7l2 3h9v10H3z'],
   ['readers', 'Readers', 'M2 4h20v13H2zM12 17v4M7 21h10'],
 ];
 
-// Keep paths mounted across polls so width changes can transition in place.
+// The split layout makes room for a second stage along the RAM branch.
 const wires = [
   ['torrent', 'M80 340H300'],
   ['usenet', 'M80 810H300'],
-  ['ramFill', 'M300 340C410 340 410 190 520 190'],
+  ['ramFill', 'M300 340C410 340 410 190 520 190', 'M300 340C370 340 370 190 440 190'],
   ['warmupWrite', 'M300 340C410 340 410 540 520 540'],
-  ['ram', 'M520 190C650 190 610 360 740 360'],
+  ['rollingWrite', 'M440 190H615'],
+  ['ram', 'M520 190C650 190 610 360 740 360', 'M440 190C480 325 620 280 740 360'],
+  ['rolling', 'M615 190C665 190 648 340 740 360'],
+  ['warmup', 'M520 540C650 540 610 360 740 360'],
   ['disk', 'M520 540C650 540 610 360 740 360'],
   ['fetch', 'M300 340C450 340 550 360 740 360'],
   ['usenetDelivery', 'M300 810H530C740 810 625 360 740 360'],
   ['delivery', 'M740 360H920'],
 ];
+
+function diskHidden(key, flow) {
+  const split = flow.rates.rolling !== undefined;
+  return key === 'disk' ? split : !split && ['warmup', 'rolling', 'rollingWrite'].includes(key);
+}
 
 function percentage(share) {
   if (share === null) return '—';
@@ -345,8 +369,8 @@ export function routeReading({ rates, news }, key) {
   if (key === 'torrent' || key === 'usenet') {
     const usenet = news ? rates.usenet : 0;
     total = rates.torrent === null || usenet === null ? null : rates.torrent + usenet;
-  } else if (key === 'ramFill' || key === 'warmupWrite') {
-    total = rate === null ? null : rates.ramFill + rates.warmupWrite;
+  } else if (key === 'ramFill' || key === 'warmupWrite' || key === 'rollingWrite') {
+    total = rates.ramFill === undefined ? null : rates.ramFill + rates.warmupWrite + (rates.rollingWrite ?? 0);
   }
   // Never redistribute unmeasured bytes across the known paths.
   const share = total > 0 && rate !== null && rate <= total ? rate / total : null;
@@ -370,20 +394,27 @@ function routes() {
   const group = svg('g', {});
   const fan = svg('g', { class: 'net-fan' });
   group.append(fan);
-  const edges = wires.map(([key, d]) => {
+  const edges = wires.map(([key, d, splitPath]) => {
     const edge = svg('g', { class: 'net-edge', 'data-route': key });
     const track = svg('path', { class: 'net-track', d });
     const pulse = svg('path', { class: 'net-flow', d });
     edge.append(track, pulse);
     group.append(edge);
-    return { key, edge, track, pulse, d };
+    return { key, edge, track, pulse, d, splitPath };
   });
   drawing.append(group);
   let previous;
   return { drawing, update(data, flow) {
-    for (const { key, edge, track, pulse, d } of edges) {
-      if (key === 'delivery') {
-        const path = data.readers.length ? 'M740 360H800' : d;
+    for (const { key, edge, track, pulse, d, splitPath } of edges) {
+      if (diskHidden(key, flow)) {
+        delete edge.dataset.speed;
+        edge.remove();
+        continue;
+      }
+      if (!edge.parentNode) group.prepend(edge);
+      if (key === 'delivery' || splitPath) {
+        const path = key === 'delivery' ? (data.readers.length ? 'M740 360H800' : d) :
+          flow.rates.rolling !== undefined ? splitPath : d;
         track.setAttribute('d', path);
         pulse.setAttribute('d', path);
       }
@@ -581,6 +612,11 @@ function readings(data, flow) {
       ' · Active · ' + size(data.activeBytes) + ' · Budget · ' + size(data.budget) +
       ' · Entries · ' + number(data.entries)],
     disk: [formatRate(r.disk), 'Torrent reads served from warmup windows or the rolling SSD cache.'],
+    warmup: [formatRate(r.warmup ?? null), 'FUSE delivery from warmup windows · ' + formatRate(r.warmup ?? null) +
+      '. Warmup writes · ' + formatRate(r.warmupWrite ?? null) + '.'],
+    rolling: [formatRate(r.rolling ?? null), 'FUSE delivery · ' + formatRate(r.rolling ?? null) +
+      '. Verified SSD saves from RAM evictions · ' + formatRate(r.rollingWrite ?? null) +
+      '. Core copies verified engine data for evicted ranges.'],
     fuse: [formatRate(r.delivery), 'Successful FUSE replies to all readers, including scans and rereads.'],
     readers: [number(data.sessions) + ' open', 'Open file sessions can include probes and idle readers.'],
     nntp: [number(flow.sockets) + ' sockets', 'Connected sockets include idle connections. Active transfers include connection setup.'],
@@ -602,7 +638,8 @@ function contributions(graph) {
   const list = el('dl', 'net-contributions');
   list.setAttribute('aria-label', 'Share of file delivery');
   const sources = [
-    ['ram', 'RAM cache'], ['disk', 'Disk cache'], ['fetch', 'Engine fetch'], ['usenetDelivery', 'Usenet delivery'],
+    ['ram', 'RAM cache'], ['disk', 'Disk cache'], ['warmup', 'Warmup disk'], ['rolling', 'Rolling SSD'],
+    ['fetch', 'Engine fetch'], ['usenetDelivery', 'Usenet delivery'],
     ['torrentUnknown', 'Unattributed torrent'],
   ].map(([key, label]) => {
     const item = el('div');
@@ -612,7 +649,6 @@ function contributions(graph) {
     const share = el('span', 'net-share');
     value.append(rate, share);
     item.append(el('dt', '', label), value);
-    list.append(item);
     // These two paths have no stage of their own. At narrow widths only
     // the breakdown has enough room for their labels.
     let caption;
@@ -622,14 +658,7 @@ function contributions(graph) {
       caption.setAttribute('aria-hidden', 'true');
       graph.append(caption);
     }
-    return flow => {
-      if (key === 'torrentUnknown') {
-        if (!(flow.rates[key] > 0)) {
-          item.remove();
-          return;
-        }
-        if (!item.parentNode) list.append(item);
-      }
+    return { key, item, update(flow) {
       const reading = routeReading(flow, key);
       item.hidden = key === 'usenetDelivery' && !flow.news;
       rate.textContent = reading.rate;
@@ -638,9 +667,16 @@ function contributions(graph) {
         caption.hidden = item.hidden;
         caption.textContent = label + ' · ' + reading.rate;
       }
-    };
+    } };
   });
-  return { list, update: flow => sources.forEach(set => set(flow)) };
+  return { list, update(flow) {
+    const active = sources.filter(({ key }) => !diskHidden(key, flow) &&
+      (key !== 'torrentUnknown' || flow.rates[key] > 0));
+    if (active.length !== list.children.length || active.some(s => !s.item.parentNode)) {
+      list.replaceChildren(...active.map(s => s.item));
+    }
+    active.forEach(s => s.update(flow));
+  } };
 }
 
 function flowMetrics() {
@@ -682,7 +718,7 @@ function measurements(rates, news, historical = false) {
     group('Downloads and file delivery', {
       torrent: 'Torrent download', usenet: 'Usenet download', delivery: 'File delivery',
       torrentDelivery: 'Torrent delivery', usenetDelivery: 'Usenet delivery',
-      ram: 'RAM delivery', disk: 'Disk delivery', fetch: 'Engine fetch',
+      ram: 'RAM delivery', disk: 'Combined disk delivery', fetch: 'Engine fetch',
     });
     if (rates.demand === undefined) {
       content.append(el('p', 'muted', 'Attribution unavailable for this interval.'));
@@ -690,9 +726,11 @@ function measurements(rates, news, historical = false) {
     }
   }
   group('Cache work and torrent delivery', {
-    ramFill: 'RAM fill', warmupWrite: 'Warmup writes', ramEviction: 'RAM budget evictions',
+    ramFill: 'RAM fill', warmupWrite: 'Warmup writes', rollingWrite: 'Rolling SSD saves',
+    ramEviction: 'RAM budget evictions',
     torrentUnknown: 'Unattributed torrent delivery',
   });
+  if (rates.demand === undefined) return content;
   group('Engine reads', {
     demand: 'Demand', verified: 'Verified at start', unobserved: 'Unobserved demand', readAhead: 'Read-ahead',
   });
@@ -711,12 +749,14 @@ function intervalLabel(ms) {
 
 function routeDetails(graph) {
   const current = el('section', 'net-current');
-  const captions = ['ramFill', 'warmupWrite'].map(key => {
+  const captions = [
+    ['ramFill', 'RAM fill'], ['warmupWrite', 'Warmup writes'], ['rollingWrite', 'SSD saves'],
+  ].map(([key, label]) => {
     const caption = el('span', 'net-work-label');
     caption.dataset.source = key;
     caption.setAttribute('aria-hidden', 'true');
     const value = el('span', 'net-value');
-    caption.append(key === 'ramFill' ? 'RAM fill' : 'Warmup writes', value);
+    caption.append(label, value);
     graph.append(caption);
     return rates => {
       caption.hidden = rates[key] === undefined;
@@ -749,7 +789,10 @@ function routeDetails(graph) {
   };
   return { current, history, update(flow, requestedAt) {
     const available = flow.history.length > 0;
-    current.hidden = history.hidden = !available;
+    history.hidden = !available;
+    current.hidden = !available && flow.rates.rolling === undefined;
+    if (current.hidden) current.replaceChildren();
+    else current.replaceChildren(measurements(flow.rates, flow.news));
     captions.forEach(set => set(flow.rates));
     if (!available) {
       latest = null;
@@ -757,11 +800,9 @@ function routeDetails(graph) {
       selection.onchange = null;
       selection.replaceChildren();
       sample.replaceChildren();
-      current.replaceChildren();
       return;
     }
     latest = { rows: flow.history, news: flow.news, captured: new Date(requestedAt) };
-    current.replaceChildren(measurements(flow.rates, flow.news));
   } };
 }
 
@@ -967,10 +1008,17 @@ function render(container, { signal, updates }) {
     summary.classList.toggle('net-warning', Boolean(data.error || data.stale));
     values = readings(data, flow);
     players = data.players;
+    graph.classList.toggle('net-split', flow.rates.rolling !== undefined);
+    const focused = nodes.find(node => node.button === document.activeElement);
+    const diskTarget = flow.rates.rolling !== undefined ? 'warmup' : 'disk';
     for (const node of nodes) {
-      node.button.hidden = ['nntp', 'usenet'].includes(node.key) && !flow.news;
+      node.button.hidden = diskHidden(node.key, flow) || (['nntp', 'usenet'].includes(node.key) && !flow.news);
       node.value.textContent = values[node.key][0];
       node.button.setAttribute('aria-description', values[node.key][1]);
+    }
+    if (diskHidden(selected, flow)) selected = diskTarget;
+    if (focused && diskHidden(focused.key, flow)) {
+      nodes.find(node => node.key === diskTarget).button.focus({ preventScroll: true });
     }
     if (!flow.news && ['nntp', 'usenet'].includes(selected)) selected = 'engine';
     displayReaders(data, flow);

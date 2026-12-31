@@ -7,6 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"flodni/internal/rolling"
 	"flodni/internal/usenet"
 )
 
@@ -67,6 +68,87 @@ func TestDashboardTrafficFields(t *testing.T) {
 	}
 	if age < 0 || age > 6000 || !reflect.DeepEqual(got["io"], wantIO) || !reflect.DeepEqual(rates, wantRates) {
 		t.Fatalf("unexpected fields: io=%v traffic=%v", got["io"], rates)
+	}
+}
+
+type trafficRollingStore struct {
+	rollingFixture
+	stats rolling.Stats
+}
+
+func (s *trafficRollingStore) Stats() rolling.Stats { return s.stats }
+
+func TestDashboardTrafficDiskRoutes(t *testing.T) {
+	setupDashboardPlayback(t)
+	resetDashboardTraffic(t)
+	store := &trafficRollingStore{stats: rolling.Stats{SavedBytes: 100, WrittenBytes24h: 300}}
+	old := activeRolling.Swap(newRollingCache(store))
+	t.Cleanup(func() { activeRolling.Store(old) })
+	now := time.Now()
+	processTraffic.observe(now.Add(-2500*time.Millisecond), readDashboardIO())
+
+	// Only the returned prefix counts. Neither lookup hits nor budget
+	// charges measure published writes or successful FUSE replies.
+	var request deliveryRequest
+	request.parts[0] = deliveryPart{src: srcWarmupHead, n: 5}
+	request.parts[1] = deliveryPart{src: srcWarmupTail, n: 4}
+	request.parts[2] = deliveryPart{src: srcRollingHit, n: 20}
+	request.count = 3
+	request.commit(15)
+	store.stats = rolling.Stats{SavedBytes: 118, WrittenBytes24h: 20, HitsBytes: 1000}
+	processTraffic.observe(now, readDashboardIO())
+	store.stats.SavedBytes += 500 // HTTP must return the published observation.
+	rates := getDashboard(t)["traffic"].(map[string]any)
+	want := map[string]any{"warmup_bps": 3.0, "rolling_bps": 2.0, "rolling_write_bps": 7.0}
+	if rates["disk_bps"] != 6.0 || !reflect.DeepEqual(rates["disk_routes"], want) {
+		t.Fatalf("incorrect disk rates: %v", rates)
+	}
+}
+
+func TestDashboardTrafficDiskRouteGaps(t *testing.T) {
+	sample := func(head, tail, rolling, saved int64) dashboardIO {
+		io := dashboardIOFrom(0, deliveryStats{
+			WarmupHeadBytes: head, WarmupTailBytes: tail, RollingBytes: rolling,
+			TorrentBytes: head + tail + rolling,
+		}, usenet.TrafficStats{})
+		io.disk.ready, io.disk.saved = true, saved
+		return io
+	}
+	before := sample(5, 5, 5, 10)
+	unavailable := before
+	unavailable.disk.ready = false
+	inconsistent := sample(7, 5, 5, 10)
+	inconsistent.DiskBytes++
+	inconsistent.TorrentDeliveryBytes++
+	for _, tc := range []struct {
+		name        string
+		first, next dashboardIO
+	}{
+		{"missing baseline", unavailable, before},
+		{"store unavailable", before, unavailable},
+		{"head reset", before, sample(4, 8, 5, 10)},
+		{"tail reset", before, sample(8, 4, 5, 10)},
+		{"rolling reset", before, sample(8, 5, 4, 10)},
+		{"saved reset", before, sample(7, 5, 5, 9)},
+		{"unsafe write rate", before, sample(7, 5, 5, 10+1<<54)},
+		{"inconsistent disk delta", before, inconsistent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s dashboardTrafficSampler
+			now := time.Unix(100, 0)
+			s.observe(now.Add(-2*time.Second), tc.first)
+			s.observe(now, tc.next)
+			got := s.snapshot(now).Traffic
+			if got == nil || got.DiskRoutes != nil || len(got.History) != 1 || len(got.RouteHistory) != 1 {
+				t.Fatalf("invalid disk split affected existing traffic: %+v", got)
+			}
+			now = now.Add(2 * time.Second)
+			s.observe(now, tc.next)
+			got = s.snapshot(now).Traffic
+			if tc.next.disk.ready && (got.DiskRoutes == nil || *got.DiskRoutes != (dashboardDiskRoutes{})) {
+				t.Fatalf("missing idle recovery: %+v", got)
+			}
+		})
 	}
 }
 

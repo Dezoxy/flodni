@@ -35,8 +35,9 @@ type sessionView struct {
 	AheadBytes        *int64 `json:"ahead_bytes,omitempty"`
 	FrontierOffset    *int64 `json:"frontier_offset,omitempty"`
 	// gapOffset is the first byte known to be missing from all sources.
-	gapOffset    *int64
-	activeReader bool // Current buffer warnings only. Confirmed is historical.
+	gapOffset        *int64
+	activeReader     bool   // Current buffer warnings only. Confirmed is historical.
+	cachedAheadBytes *int64 // Dashboard-only lower bound when the piece map is absent.
 	// stuckFor is how long the oldest read in flight has run; for the starved re-announce only.
 	stuckFor time.Duration
 	// The pump of the session's file, absent while none runs. They say why ahead_bytes is

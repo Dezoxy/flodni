@@ -110,7 +110,8 @@ function engineSample(mode) {
   };
 }
 
-function telemetryCore({ active, age, delivering = true, routes = false, engineHealth, advance = 0, downloaded = 0 }) {
+function telemetryCore({ active, age, delivering = true, routes = false, engineHealth, advance = 0, downloaded = 0,
+  diskRoutes, ruler }) {
   const torrent = active ? 1500000 : 0, usenet = active ? 750000 : 0;
   const ram = delivering ? 2000000 : 0, disk = delivering ? 1000000 : 0;
   const fetch = routes && delivering ? 500000 : 0, unknown = routes && delivering && active ? 250000 : 0;
@@ -133,7 +134,7 @@ function telemetryCore({ active, age, delivering = true, routes = false, engineH
   const plex = { position_ms: 745000, duration_ms: 4425000, state: 'playing', decision: 'directplay',
     player_label: 'Living room TV', client: 'Plex for Android (TV)', video_codec: 'hevc',
     audio_codec: 'eac3', resolution: '4k', private: marker };
-  return {
+  const sample = {
     ...core, uptime_seconds: core.uptime_seconds + advance,
     engine_health: engineSample(engineHealth),
     playback_protection: { protected_bytes: 256 * MiB, additional_bytes: 1556 * MiB, positions: 2,
@@ -171,6 +172,26 @@ function telemetryCore({ active, age, delivering = true, routes = false, engineH
         plex: { ...plex, player_label: marker } },
     ],
   };
+  const [movie, episode] = sample.sessions;
+  if (diskRoutes || ruler) {
+    Object.assign(movie, { failed_reads: 0, stalls: 0, stalls_after_seek: 0, max_stall_ms: 0, recent_stalls: [] });
+  }
+  if (diskRoutes) {
+    sample.traffic.disk_routes = { warmup_bps: 250000, rolling_bps: diskRoutes === 'invalid' ? 0 : 750000,
+      rolling_write_bps: 1500000, path: marker };
+    sample.rolling_cache.writes_blocked = false;
+    movie.activity.delivery_bps = torrentDelivery;
+    episode.confirmed = true;
+    episode.plex.player_label = 'Study';
+  }
+  if (ruler) {
+    const start = 1332 * MiB;
+    Object.assign(movie, { size_bytes: 1536 * MiB, last_read_offset: start, last_read_end: start + 128 * 1024,
+      player_offset: null, pump_offset: undefined, frontier_offset: null, ahead_bytes: null, cached_ahead_bytes: 32 * MiB });
+    movie.activity.buffer_seconds = null;
+    sample.playback_window = { schema: 1, plex_age_ms: 1000, sessions: [[null, null, null, 4], null] };
+  }
+  return sample;
 }
 
 // Keep playback confirmation, Plex state and read trouble independent.

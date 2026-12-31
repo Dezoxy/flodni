@@ -20,11 +20,13 @@ idle. The Usenet rate appears only when the diagram includes that branch.
 - **Torrent engine** and **Usenet** show incoming payload in decimal
   bits per second. Core counts useful torrent bytes before verification
   and verified Usenet article payloads. Download and delivery can differ.
-- **RAM cache** and **Warmup disk** show torrent bytes delivered through
-  read-ahead and warmup windows. Select RAM for occupancy, budget and
-  entry count. Incoming cache lines show RAM fills and warmup writes when
-  Core provides [route history](traffic.md#route-history). A write can
-  reuse cached data. **Engine fetch** can include data cached by the engine.
+- **RAM cache** shows torrent delivery from read-ahead. Select RAM for
+  occupancy, budget and entry count. **Engine fetch** can include data
+  cached by the engine.
+- **Warmup disk** and **Rolling SSD** show torrent delivery from saved
+  head and tail windows and from the rolling cache, respectively. If Core
+  omits the [live split](traffic.md#rates-and-history) or Dashboard
+  rejects it, **Disk cache** shows their combined delivery.
 - **FUSE** shows the combined rate of successful replies. Even a RAM
   hit goes through FUSE when a reader uses the mount. The breakdown
   includes Usenet delivery. The torrent total appears below the stage
@@ -128,9 +130,13 @@ and stay in memory while the view is open.
 
 ## Cache and engine activity
 
-With route telemetry, compare RAM fills and warmup writes on their own
-scale. These rates measure payload published or written, including data
-that was already cached. RAM evictions cover budget pressure only.
+RAM fills and warmup writes come from [route history](traffic.md#route-history).
+They share a scale with rolling SSD saves when available. The line from
+RAM to **Rolling SSD** shows saves triggered by RAM evictions. Core
+checks the displaced ranges against verified torrent pieces before saving
+them. Select **Rolling SSD** to compare saves with reads delivered to FUSE.
+Saves can reuse downloaded bytes and do not increase file delivery.
+RAM evictions cover budget pressure only.
 
 Demand measures returned engine reads. Read-ahead measures additional
 work done for future reads. **Verified at start** shows how much demand
@@ -146,7 +152,8 @@ source. Unattributed torrent bytes also remain separate.
 
 Open **Route history** to inspect a snapshot of earlier intervals. The
 live graph keeps updating while you inspect a sample. Close and reopen
-the history to capture the latest intervals. A gap in attribution leaves
+the history to capture the latest intervals. History keeps disk delivery
+combined, including for the newest interval. A gap in attribution leaves
 the original download and delivery measurements available.
 
 Select a stage or reader with a pointer or focus it with Tab and press

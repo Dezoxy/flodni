@@ -125,6 +125,138 @@ func TestDashboardPlaybackPumpOffset(t *testing.T) {
 	}
 }
 
+func TestDashboardCachedAhead(t *testing.T) {
+	fe, h, f := rollingPlayback(t)
+	h.openID = 7
+	s := openAheadSession(h.path, h.size, h.fileID, -1, time.Minute)
+	s.hash = h.hash
+	withAheadSources(t, nil, raCache.CoveredRun)
+	rollingDisplaced(h.path, h.ram.Generation(), gapStart+4096, gapStart+8192)
+	raCache.Put(h.path, gapStart, gapStart+4095, make([]byte, 4096))
+	serveBufferRead(t, h, gapStart)
+	row := dashboardRows(t, 1, true)[0].(map[string]any)
+	if row["cached_ahead_bytes"] != float64(4096-50) || row["ahead_bytes"] != nil || row["frontier_offset"] != nil ||
+		row["last_read_end"] != float64(gapStart+50) || f.reads != 0 {
+		t.Fatalf("expected contiguous cache metadata after successful delivery: %v", row)
+	}
+	engineQuiet(t, fe)
+	raw, err := json.Marshal(openSessionViews(time.Now()))
+	if err != nil || strings.Contains(string(raw), "cached_ahead_bytes") {
+		t.Fatalf("dashboard evidence escaped into session views: %s (%v)", raw, err)
+	}
+	withAheadSources(t, aheadPieces(false), raCache.CoveredRun)
+	row = dashboardRows(t, 1, true)[0].(map[string]any)
+	if _, ok := row["cached_ahead_bytes"]; ok || row["ahead_bytes"] != float64(8192-50) || row["frontier_offset"] == nil {
+		t.Fatalf("piece map should retain the existing measurement: %v", row)
+	}
+}
+
+func TestDashboardCachedAheadSeparatePrefixes(t *testing.T) {
+	_, h, f := rollingPlayback(t)
+	h.openID = 7
+	s := openAheadSession(h.path, h.size, h.fileID, -1, time.Minute)
+	s.hash = h.hash
+	serveBufferRead(t, h, gapStart)
+	start := gapStart + 50
+	key := rollingKey(h.path, h.ram)
+	raCache.Put(h.path, start, start+4095, make([]byte, 4096))
+	withAheadSources(t, nil, func(path string, off, limit int64) int64 {
+		run := raCache.CoveredRun(path, off, limit)
+		if off == start {
+			// Remove RAM before the SSD suffix appears without changing
+			// file identity. The two ranges never coexisted.
+			if dropped, _ := raCache.Drop(path, start, start+4096); dropped != 1 || h.ram.Generation() != key.Generation {
+				t.Fatal("expected RAM eviction within the same generation")
+			}
+			f.Offer(key, start+4096, start+8192)
+		}
+		return run
+	})
+	check := func(want float64) {
+		t.Helper()
+		row := dashboardRows(t, 1, true)[0].(map[string]any)
+		if row["cached_ahead_bytes"] != want || f.reads != 0 {
+			t.Fatalf("cached prefix = %v, want %v with no payload reads", row["cached_ahead_bytes"], want)
+		}
+	}
+	check(4096)
+	withAheadSources(t, nil, raCache.CoveredRun)
+	f.Offer(key, start, start+8192)
+	check(8192) // SSD alone
+	raCache.Put(h.path, start, start+4095, make([]byte, 4096))
+	check(8192) // Both cover the next byte. SSD covers more.
+}
+
+func TestDashboardCachedAheadBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		size, end, run, want int64
+	}{
+		{"partial", 500, 50, 37, 37},
+		{"no coverage", 500, 50, 0, 0},
+		{"file end", 500, 50, 700, 450},
+		{"scan cap", 3 * gb, 50, 2 * gb, aheadScanCap},
+		{"EOF", 500, 500, 700, 0},
+		{"empty delivery", 500, 0, 700, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupDashboardPlayback(t)
+			h := engineHandle("/test/ruler.mkv", tc.size)
+			h.openID = 1
+			installRollingFixture(t, h)
+			s := openAheadSession(h.path, h.size, h.fileID, 0, time.Minute)
+			s.hash = h.hash
+			s.lastDelivery = deliveredRange{openID: h.openID, end: tc.end, at: time.Now().UnixNano()}
+			withAheadSources(t, nil, func(_ string, off, limit int64) int64 {
+				if off != tc.end || limit != tc.end+min(aheadScanCap, tc.size-tc.end) {
+					t.Fatalf("wrong scan bounds [%d,%d)", off, limit)
+				}
+				return min(tc.run, limit-off)
+			})
+			row := dashboardRows(t, 1, true)[0].(map[string]any)
+			got, present := row["cached_ahead_bytes"]
+			if present != (tc.want > 0) || present && got != float64(tc.want) {
+				t.Fatalf("invalid cache lower bound: %v", row)
+			}
+		})
+	}
+}
+
+func TestDashboardCachedAheadIdentity(t *testing.T) {
+	for _, change := range []string{"hash", "file", "size", "reopen", "retired", "replacement during scan", "no delivery"} {
+		t.Run(change, func(t *testing.T) {
+			_, h, _ := rollingPlayback(t)
+			h.openID = 7
+			s := openAheadSession(h.path, h.size, h.fileID, 0, time.Minute)
+			s.hash = h.hash
+			s.lastDelivery = deliveredRange{openID: h.openID, end: 50, at: time.Now().UnixNano()}
+			switch change {
+			case "hash":
+				s.hash = dashboardTestHash
+			case "file":
+				s.fileIndex++
+			case "size":
+				s.size++
+			case "reopen":
+				s.lastDelivery.openID++
+			case "retired":
+				raCache.Retire(h.path)
+			case "no delivery":
+				s.lastDelivery.at = 0
+			}
+			withAheadSources(t, nil, func(path string, off, limit int64) int64 {
+				if change == "replacement during scan" {
+					raCache.Retire(path)
+				}
+				return 17
+			})
+			if row := dashboardRows(t, 1, true)[0].(map[string]any); row["cached_ahead_bytes"] != nil {
+				t.Fatalf("attributed unrelated cached bytes: %v", row)
+			}
+		})
+	}
+}
+
 func TestDashboardSessionLimitBeforePieceLookup(t *testing.T) {
 	setupDashboardPlayback(t)
 	prev := sessionFilePieces

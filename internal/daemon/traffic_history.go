@@ -49,7 +49,16 @@ type dashboardTraffic struct {
 
 	// Aligned with History. A null records lost attribution in an older
 	// interval. Omit the extension if the latest interval is unavailable.
-	RouteHistory []*[17]int64 `json:"route_history,omitempty"`
+	RouteHistory []*[17]int64         `json:"route_history,omitempty"`
+	DiskRoutes   *dashboardDiskRoutes `json:"disk_routes,omitempty"`
+}
+
+// DiskRoutes covers only the latest interval. DiskBps combines the read
+// deltas before rounding, so it can exceed the sum of these rates by one.
+type dashboardDiskRoutes struct {
+	WarmupBps       int64 `json:"warmup_bps"`
+	RollingBps      int64 `json:"rolling_bps"`
+	RollingWriteBps int64 `json:"rolling_write_bps"`
 }
 
 type trafficObservation struct {
@@ -62,8 +71,20 @@ type trafficWindow struct {
 	routeGap bool // a reset inside an archived window can be invisible at the endpoints
 }
 
-// rates uses the actual interval, even when the ticker runs late. Reject a
-// reset or a rate outside the dashboard's exact integer range as a gap.
+// trafficRate floors the actual interval's rate within the dashboard's
+// exact integer range, even when the ticker runs late.
+func trafficRate(delta uint64, elapsed time.Duration) (int64, bool) {
+	hi, lo := bits.Mul64(delta, uint64(time.Second))
+	if elapsed <= 0 || hi >= uint64(elapsed) {
+		return 0, false
+	}
+	perSecond, _ := bits.Div64(hi, lo, uint64(elapsed))
+	if perSecond > 1<<53-1 {
+		return 0, false
+	}
+	return int64(perSecond), true
+}
+
 func (w trafficWindow) rates() (dashboardTraffic, *[17]int64, bool) {
 	elapsed := w.to.at.Sub(w.from.at)
 	valid := true
@@ -72,17 +93,9 @@ func (w trafficWindow) rates() (dashboardTraffic, *[17]int64, bool) {
 			valid = false
 			return 0
 		}
-		hi, lo := bits.Mul64(after-before, uint64(time.Second))
-		if hi >= uint64(elapsed) {
-			valid = false
-			return 0
-		}
-		perSecond, _ := bits.Div64(hi, lo, uint64(elapsed))
-		if perSecond > 1<<53-1 {
-			valid = false
-			return 0
-		}
-		return int64(perSecond)
+		r, ok := trafficRate(after-before, elapsed)
+		valid = valid && ok
+		return r
 	}
 	a, b := w.from.counters, w.to.counters
 	out := dashboardTraffic{

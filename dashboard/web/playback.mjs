@@ -137,6 +137,11 @@ export function playback(core, elapsedMs = 0, now = Date.now()) {
     const end = count(session.last_read_end);
     if (end !== null && row.last_read_offset !== null && row.size_bytes !== null &&
         end >= row.last_read_offset && end <= row.size_bytes) row.last_read_end = end;
+    const cached = count(session.cached_ahead_bytes);
+    if (source === 'torrent' && session.ahead_bytes === null && session.frontier_offset === null &&
+        row.last_read_end > row.last_read_offset && cached > 0 && cached <= Math.min(row.size_bytes - end, scanCap)) {
+      row.cached_ahead_bytes = cached;
+    }
     const plex = plexDetails(session);
     if (plex) {
       addStream(plex, session.plex);
@@ -217,11 +222,13 @@ export function positions(row) {
   });
 }
 
-export function formatBytes(n) {
+export function formatBytes(n, lowerBound = false) {
   if (count(n) === null) return '—';
   if (n < 1024) return n + ' B';
   const unit = Math.floor(Math.log2(n) / 10);
-  return (n / 1024 ** unit).toFixed(1) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'][unit];
+  const value = n / 1024 ** unit;
+  const display = lowerBound ? Math.floor(value * 10) / 10 : value;
+  return display.toFixed(1) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'][unit];
 }
 
 function rate(bytes) {
@@ -307,6 +314,10 @@ export function bufferSegments(row) {
   const { last_read_offset: start, last_read_end: end, frontier_offset: frontier, ahead_bytes: ahead } = row;
   if (count(end) === null || count(start) === null || end < start || end > row.size_bytes) return segments;
   if (end > start) segments.push({ kind: 'read', start, end });
+  if (row.cached_ahead_bytes) {
+    segments.push({ kind: 'cached', start: end, end: end + row.cached_ahead_bytes });
+    return segments;
+  }
   const limit = Math.min(row.size_bytes - end, scanCap);
   if ((ahead !== null && ahead > limit) ||
       (frontier !== null && (frontier < end || frontier - end > (ahead ?? limit)))) return segments;
@@ -399,8 +410,8 @@ function readWindow(row, now) {
   }
   const notes = [];
   if (!row.plex) notes.push('No matched player report');
-  if (t.shared_history) notes.push('Shared history · Older reads and coverage excluded');
-  else if (row.ahead_bytes === null) notes.push('Available data unknown');
+  if (t.shared_history) notes.push('Shared history · This timeline excludes earlier reads and file coverage');
+  else if (row.ahead_bytes === null) notes.push('Full availability unknown');
   if (t.pending_ms === null) notes.push('No pending read');
   if (row.failed_reads && t.failure_age_ms === null) notes.push('No recent failure time');
   if (row.source === 'torrent' && t.failure_age_ms !== null && row.failed_reads === 0) {
@@ -440,6 +451,22 @@ function history(row, now) {
   return box;
 }
 
+function availabilityNote(row) {
+  if (row.source !== 'torrent') return;
+  if (row.last_read_offset === null) return 'No last read position reported.';
+  if (row.last_read_end === undefined) return 'Read end unavailable. Ahead ranges need both read offsets.';
+  if (row.last_read_end === row.size_bytes) return 'The last read reached the end of the file.';
+  if (row.cached_ahead_bytes) return 'Piece map unavailable. The highlighted range shows contiguous data in RAM or on SSD after the last read.';
+  if (row.ahead_bytes === 0) return 'No contiguous data available after the last read.';
+  if (row.ahead_bytes === null && row.frontier_offset === null) return 'Piece map unavailable. The amount of data available ahead is unknown.';
+}
+
+function readPercent(point) {
+  if (point > 0 && point < .1) return '<0.1%';
+  if (point > 99.9 && point < 100) return '>99.9%';
+  return point.toFixed(1) + '%';
+}
+
 function ruler(row) {
   const box = el('div', 'pb-offsets');
   const scale = svg('svg', { class: 'pb-scale', 'aria-hidden': 'true', height: 32, width: '100%' });
@@ -451,8 +478,9 @@ function ruler(row) {
     const legend = el('div', 'pb-line pb-legend');
     legend.append(el('strong', '', 'File positions'));
     for (const { kind, start, end } of segments) {
-      const label = { read: 'Last read', verified: 'Verified pieces', ahead: row.frontier_offset === null ? 'Available' : 'Additional ahead' }[kind];
-      legend.append(el('span', 'pb-' + kind, label + ' ' + formatBytes(end - start)));
+      const label = { read: 'Last read', verified: 'Verified pieces', cached: 'Cached ahead · at least',
+        ahead: row.frontier_offset === null ? 'Available' : 'Additional ahead' }[kind];
+      legend.append(el('span', 'pb-' + kind, label + ' ' + formatBytes(end - start, kind === 'cached')));
     }
     if (segments.length) legend.append(el('span', 'pb-unknown', 'Unknown'));
     box.append(legend);
@@ -471,19 +499,29 @@ function ruler(row) {
     const mark = 'pb-offset-' + index;
     if (point !== null) {
       const x = point + '%';
-      scale.append(svg('circle', { cx: x, cy: 9 + index * 7, r: 4, class: mark }));
+      if (index === 0) {
+        // A short read can span less than one pixel. Mark its start without
+        // widening the measured range, even when the pump is at the same byte.
+        const tick = { x1: x, x2: x, y1: 3, y2: 29 };
+        scale.append(svg('line', { ...tick, class: 'pb-read-halo' }), svg('line', { ...tick, class: 'pb-read-marker' }));
+      }
+      scale.append(svg('circle', { cx: x, cy: index === 0 ? 5 : 9 + index * 7, r: 4, class: mark }));
     }
     const value = row[offsets[index]];
-    const label = metric(names[index], formatBytes(value), mark);
+    const percent = index === 0 && point !== null ? ' · ' + readPercent(point) : '';
+    const label = metric(names[index], formatBytes(value) + percent, mark);
     if (value !== null) label.title = number(value) + ' bytes';
     labels.append(label);
   });
-  const ahead = metric('Available ahead', formatBytes(row.ahead_bytes));
+  const ahead = row.cached_ahead_bytes ? metric('Cached ahead', 'At least ' + formatBytes(row.cached_ahead_bytes, true)) :
+    metric('Available ahead', formatBytes(row.ahead_bytes));
   if (row.ahead_bytes !== null && row.ahead_bytes <= scanCap && row.last_read_end === undefined) {
     ahead.append(track('pb-lookahead', [['ahead', row.ahead_bytes]], scanCap), el('small', 'muted', '1 GiB scan limit'));
   }
   labels.append(ahead);
   box.append(labels);
+  const note = availabilityNote(row);
+  if (note) box.append(el('p', 'pb-availability muted', note));
   return box;
 }
 
@@ -682,7 +720,7 @@ function render(container, { signal, updates, target, rememberSession }) {
     el('p', '', 'Playing and Paused count only reported Plex states. Attention counts files with a reported swarm or Usenet read failure this session or a slow read in the last 30 seconds. Neither proves playback is buffering.'),
     el('p', '', 'Files with the same displayed title, source, player and size expand together.'),
     el('p', '', 'Plex viewer names appear on matched sessions when enabled. Shared torrent means another open session uses the same torrent. File delivery and torrent download do not measure a viewer’s connection.'),
-    el('p', '', 'Dots mark byte positions within the file. The pump follows the player offset. The frontier ends the consecutive verified pieces after the last read. Available ahead also includes RAM. Both checks look up to 1 GiB ahead.'),
+    el('p', '', 'The vertical marker and percentage locate the last read start within the file. Dots mark the pump and the end of consecutive verified pieces. Available ahead also includes RAM and SSD data. Both checks look up to 1 GiB ahead.'),
     el('p', '', 'Plex stream shows how Plex handles each track. Burned in means subtitles are drawn into the video. Speed compares conversion with real time. Plex may throttle when it is ahead of playback.'),
     el('p', '', 'Plex time comes from matched playback. The file ruler shows the last read, then verified pieces and any additional availability. Gray marks unknown coverage.'),
     el('p', '', 'Avg. delivery measures successful file reads over up to 30 seconds. Delivery in Details shows the latest interval. Estimated coverage divides available bytes ahead by the recent average, even between bursts of torrent reads.'),

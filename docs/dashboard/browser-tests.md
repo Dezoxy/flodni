@@ -98,12 +98,17 @@ focus, unchanged browser storage and clearing on a view change.
   A second sample adds cache writes, verified demand and Usenet sources.
   Selecting an older interval checks a gap in attribution and keeps that
   selection during live updates.
+  A two-reader sample separates warmup and rolling SSD delivery. The
+  suite checks the RAM-to-SSD save path, delivery shares, keyboard
+  selection and line endpoints at 1440, 390 and 320 pixels. It verifies
+  combined disk history and fallback when the live split is inconsistent.
 - `#playback` filters confirmed and unconfirmed sessions. It opens the
   measurement guide and checks first byte, bytes served, read and failure
   counts, stall duration, seeks, pump position, frontier and available
   bytes ahead. Missing offsets have no position marker. A measured zero
-  remains visible. A separate sample with
-  eight streams checks alternating desktop rows, gaps between mobile cards
+  remains visible. A 128 KiB read in a 1.5 GiB torrent checks the marker
+  and cached lower bound with shared history and no pump or piece map.
+  An eight-stream sample checks alternating desktop rows, gaps between cards
   and summary counts. The collapsed unconfirmed group flags a read failure.
   Attention shows the affected session directly. The suite checks that
   focus, expansion and scroll position survive a rate change, and that

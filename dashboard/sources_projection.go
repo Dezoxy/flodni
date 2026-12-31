@@ -169,12 +169,17 @@ func coreFields(in fields, out output, secrets []string) bool {
 			return false
 		}
 		if visible && source == "torrent" {
-			if pump, ok := read[int64](row["pump_offset"]); ok && pump >= 0 && pump <= data["size_bytes"].(int64) {
+			size := data["size_bytes"].(int64)
+			if pump, ok := read[int64](row["pump_offset"]); ok && pump >= 0 && pump <= size {
 				data["pump_offset"] = pump
 			}
-			if start, ok := data["last_read_offset"].(int64); ok {
-				if end, valid := read[int64](row["last_read_end"]); valid && start <= end && end <= data["size_bytes"].(int64) {
-					data["last_read_end"] = end
+			start, hasStart := data["last_read_offset"].(int64)
+			if end, valid := read[int64](row["last_read_end"]); hasStart && valid && start <= end && end <= size {
+				data["last_read_end"] = end
+				if cached, ok := read[int64](row["cached_ahead_bytes"]); ok && start < end &&
+					data["ahead_bytes"] == nil && data["frontier_offset"] == nil &&
+					cached > 0 && cached <= min(size-end, 1<<30) {
+					data["cached_ahead_bytes"] = cached
 				}
 			}
 		}

@@ -131,6 +131,7 @@
 }
 .pb-track rect, .pb-scale rect { stroke: none; fill: var(--mark); }
 .pb-playing, .pb-ahead, .pb-ram { --mark: var(--ahead); }
+.pb-cached { --mark: light-dark(#5251aa, #bdb1ff); }
 .pb-verified, .pb-disk { --mark: var(--piece); }
 .pb-read, .pb-fetch { --mark: var(--read); }
 .pb-unknown { --mark: var(--line); }
@@ -190,7 +191,11 @@
 }
 .pb-scale .pb-rail { stroke: var(--line); stroke-width: 8; stroke-linecap: butt; }
 .pb-scale circle { fill: var(--mark); stroke: var(--surface); stroke-width: 1.5; }
-.pb-offset-0 { --mark: var(--muted); }
+.pb-scale .pb-read-halo { stroke: var(--surface); stroke-width: 6; }
+.pb-scale .pb-read-marker { stroke: var(--read); stroke-width: 3; }
+.pb-offset-0 { --mark: var(--read); }
+.pb-labels .pb-offset-0 dt::before { width: 3px; height: 12px; border-radius: 2px; vertical-align: -1px; }
+.pb-availability { margin-top: 10px; font-size: .88rem; }
 .pb-offset-1 { --mark: var(--ink); }
 .pb-offset-2 { --mark: var(--focus); }
 .pb-labels, .pb-stats {

@@ -32,12 +32,24 @@ the feature off by default. Review the
 and [rollout steps](../bridge/readiness.md#enabling-torrent-readiness) before
 enabling it.
 
+## Live SSD traffic and cached playback ranges
+
+This source pairs `core-v2026.12.43` with
+[`dashboard-v2026.12.13`](../../dashboard/VERSION) and the unchanged
+[`bridge-v2026.12.8`](../../bridge/VERSION). Verify each release and
+image digest before deployment. No configuration change is needed.
+
+Core can split [live SSD traffic](../dashboard/traffic.md) into warmup
+reads, rolling reads and rolling writes. When the engine piece map is
+unavailable, the [playback ruler](../dashboard/playback.md) can show a
+lower bound from the longer of two continuous ranges measured from the
+read end, one in RAM and one on rolling SSD. Both measurements are
+optional. Older summaries still work.
+
 ## Private tracker announce timing
 
-This source pairs `core-v2026.12.42` with the unchanged
-[`dashboard-v2026.12.12`](../../dashboard/VERSION) and
-[`bridge-v2026.12.8`](../../bridge/VERSION). Verify the Core release and
-image digest before deployment. No configuration change is needed.
+The pairing for this fix was `core-v2026.12.42`,
+`dashboard-v2026.12.12` and `bridge-v2026.12.8`.
 
 After an allowed
 [early announce](../operations/trackers.md#starved-torrent-re-announce)
