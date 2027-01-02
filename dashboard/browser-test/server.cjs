@@ -249,6 +249,8 @@ function readerGroup({ count, reverse, duplicate, ramOnly, expiring, advance = 0
       file.file_playback = { ...paused.plex, player_label: 'Tablet', viewer_label: 'Meadow',
         state: multiple === 'playing' ? 'playing' : 'paused', stream: [2, 3, 0, 1.25, false] };
       if (multiple === 'playing') file.activity = { ...torrent.activity, age_ms: 5500 };
+      else Object.assign(file, { pump_offset: undefined, frontier_offset: null, ahead_bytes: null,
+        cached_ahead_bytes: 32 * MiB, activity: { ...torrent.activity, buffer_seconds: null } });
     } else file.player_label = 'Old device';
     return { ...core, open_sessions: 2, sessions: [sessions[0], file],
       playback_window: { schema: 1, plex_age_ms: 1000, sessions: [[0, 1500, null, 0], [null, null, null, 2]] } };

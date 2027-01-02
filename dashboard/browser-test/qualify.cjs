@@ -12,7 +12,7 @@ const routes = {
   trends: { api: ['bridge'], selector: '.tr-total', evidence: 'New jobs', check: trends },
   'movies-tv': { api: ['movies'], selector: '.mv-card', evidence: 'Paper Moons', check: library },
   imports: { api: ['bridge'], selector: '.import-list', evidence: 'Winter Atlas', check: navigation },
-  'service-health': { api: ['version', 'core', 'bridge'], selector: '.health-cards section:first-child dd:text-is("2027.1.0")', evidence: 'Recent checks', check: recovery },
+  'service-health': { api: ['version', 'core', 'bridge'], selector: '.health-cards section:first-child dd:text-is("2027.1.1")', evidence: 'Recent checks', check: recovery },
 };
 const shell = ['/', '/app.mjs', '/style.css'];
 const assets = id => id === 'service-health' ? [] : ['/' + id + '.css', '/' + id + '.mjs'];
@@ -2340,7 +2340,16 @@ async function multipleOpens(page, lab, id) {
     assert.match(await details.locator('.pb-conversion').innerText(), /1.25×/);
     assert.match(await details.innerText(), /Combined file reads.*This file is open more than once.*Slow file read/s);
     await metric(page, 'Delivery', '24.0 Mbps', details);
-    assert.equal(await details.locator('.pb-history, .pb-offsets').count(), 0);
+    const ruler = details.locator('.pb-offsets');
+    assert.ok(await ruler.isVisible(), 'combined file positions');
+    assert.equal(await ruler.locator('.pb-legend strong').innerText(), 'File positions · Combined reads');
+    await metric(page, 'Last read start', '2.0 GiB · 25.0%', ruler);
+    await metric(page, 'Cached ahead', 'At least 32.0 MiB', ruler);
+    await metric(page, 'Pump position', '—', ruler);
+    await metric(page, 'Piece frontier', '—', ruler);
+    assert.equal(await ruler.locator('.pb-scale circle').count(), 1);
+    assert.ok(await ruler.locator('rect.pb-cached').isVisible());
+    assert.equal(await details.locator('.pb-history').count(), 0);
     assert.equal(await file.locator('.pb-coverage').innerText(), '—');
     assert.doesNotMatch(await details.innerText(), /File coverage/);
 
@@ -2351,7 +2360,16 @@ async function multipleOpens(page, lab, id) {
     assert.match(await file.locator('.pb-coverage').innerText(), /File coverage\s+≥ 4m 16s/);
     await metric(page, 'File coverage', '≥ 4m 16s', details);
     assert.match(await details.locator('.pb-delivery').innerText(), /last combined read.*scans.*player’s buffer/is);
-    assert.equal(await details.locator('.pb-history, .pb-offsets').count(), 0);
+    assert.equal(await details.locator('.pb-history').count(), 0);
+    assert.doesNotMatch(await details.innerText(), /First byte|After seek|Longest stall/);
+    await metric(page, 'Pump position', '4.0 GiB', ruler);
+    await metric(page, 'Piece frontier', '3.0 GiB', ruler);
+    await metric(page, 'Available ahead', '1.0 GiB', ruler);
+    assert.equal(await ruler.locator('.pb-read-marker').getAttribute('x1'), '24.98779296875%');
+    assert.equal(await ruler.locator('circle.pb-offset-1').getAttribute('cx'), '50%');
+    assert.equal(await ruler.locator('circle.pb-offset-2').getAttribute('cx'), '37.5%');
+    assert.equal(await ruler.locator('rect.pb-verified').getAttribute('width'), '12.5%');
+    assert.equal(await ruler.locator('rect.pb-cached').count(), 0);
   } else if (network) {
     assert.deepEqual(await page.locator('.net-viewer-name').allTextContents(), ['River', 'Meadow']);
     const viewer = page.locator('.net-viewer').last();

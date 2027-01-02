@@ -58,8 +58,15 @@ For **Multiple opens**, one Plex session matches several stable handles
 on the same torrent file (`file_playback`). The row can show the viewer,
 device, state and progress. Rates and counters cover all opens, including
 possible scans. Dashboard omits the reader timeline, first-byte delay
-and file ruler. If two Plex sessions match the file, neither supplies a
-viewer name.
+and individual delivery rate. If two Plex sessions match the file,
+neither supplies a viewer name.
+
+Expand the row to see [file positions](#reading-each-file) under
+**Combined file reads**.
+The ruler shows the latest read across all handles, which can come from
+a scan. It also shows the file's pump position, verified piece frontier
+and available bytes ahead when known. Use **Plex time** for the viewer's
+playback position.
 
 When that single Plex session reports **Playing**, the row and
 **Combined file reads** in **Details** can show **File coverage**.
