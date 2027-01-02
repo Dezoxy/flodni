@@ -482,7 +482,7 @@ function ruler(row) {
   const segments = bufferSegments(row);
   if (points.some(point => point !== null)) {
     const legend = el('div', 'pb-line pb-legend');
-    legend.append(el('strong', '', 'File positions'));
+    legend.append(el('strong', '', row.file_playback ? 'File positions · Combined reads' : 'File positions'));
     for (const { kind, start, end } of segments) {
       const label = { read: 'Last read', verified: 'Verified pieces', cached: 'Cached ahead · at least',
         ahead: row.frontier_offset === null ? 'Available' : 'Additional ahead' }[kind];
@@ -559,7 +559,8 @@ function diagnostics(row, now) {
   card.append(file);
   if (row.file_playback) {
     card.append(el('h4', 'pb-combined', 'Combined file reads'),
-      el('p', 'muted', 'This file is open more than once. Read rates and timing cannot be assigned to the viewer.'));
+      el('p', 'muted', 'This file is open more than once. Reads and pump position reflect file activity, ' +
+        'which can include scans. Use Plex time for viewer progress.'));
     if (row.warning) card.append(el('span', 'pb-warning', row.failed_reads ? 'Failed file read' : 'Slow file read'));
   }
   const stats = el('dl', 'pb-stats');
@@ -571,9 +572,9 @@ function diagnostics(row, now) {
   );
   if (!row.file_playback) {
     stats.append(metric('After seek', number(row.stalls_after_seek)), metric('Longest stall', time(row.max_stall_ms)));
-    card.append(ruler(row));
-    if (row.source === 'torrent') card.append(el('p', 'pb-coverage-note muted', coverageExplanation));
   }
+  card.append(ruler(row));
+  if (!row.file_playback && row.source === 'torrent') card.append(el('p', 'pb-coverage-note muted', coverageExplanation));
   if (row.activityUntil > now) card.append(delivery(row));
   card.append(stats);
   if (row.source === 'torrent') {

@@ -7,7 +7,7 @@ The bridge reports its own [build version](../../bridge/VERSION) with
 describe protocol compatibility and stay independent of that build.
 
 [Bridge source 2026.12.8](../../bridge/VERSION) targets Core `2026.12.43`
-and optional [Dashboard `2027.1.0`](../dashboard/install.md#release-pairing).
+and optional [Dashboard `2027.1.1`](../dashboard/install.md#release-pairing).
 Verify each release and image digest before deployment. Older viewers
 can still use the existing summary.
 [Full import pages](dashboard.md#full-import-pages) need support in both

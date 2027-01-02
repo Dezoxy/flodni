@@ -32,12 +32,21 @@ the feature off by default. Review the
 and [rollout steps](../bridge/readiness.md#enabling-torrent-readiness) before
 enabling it.
 
-## File coverage for multiple opens
+## File positions for multiple opens
 
-This source pairs [`dashboard-v2027.1.0`](../../dashboard/VERSION)
+This source pairs [`dashboard-v2027.1.1`](../../dashboard/VERSION)
 with the unchanged `core-v2026.12.43` and
 [`bridge-v2026.12.8`](../../bridge/VERSION). Verify each release and
 image digest before deployment. No configuration change is needed.
+
+[Playback](../dashboard/playback.md#session-timeline) shows the file
+ruler for combined reads. The latest read can come from any open handle.
+Plex reports the viewer's playback time separately.
+
+## File coverage for multiple opens
+
+The pairing for this feature was `dashboard-v2027.1.0`,
+`core-v2026.12.43` and `bridge-v2026.12.8`.
 
 [Playback](../dashboard/playback.md#session-timeline) can show file
 coverage when one playing Plex session matches several open handles.

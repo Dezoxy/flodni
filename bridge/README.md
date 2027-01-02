@@ -84,7 +84,7 @@ application imports, mounted reads and recovery checks.
 ## Releases and licence
 
 [Bridge source 2026.12.8](VERSION) targets Core `2026.12.43` and optional
-Dashboard `2027.1.0`. Check [compatibility](../docs/bridge/compatibility.md)
+Dashboard `2027.1.1`. Check [compatibility](../docs/bridge/compatibility.md)
 and verify each release and image digest before deployment. Upgrade Core
 and Bridge together before raising their matching
 [Usenet catalog quota](../docs/deploy/usenet.md#state-checks-and-rollback)
