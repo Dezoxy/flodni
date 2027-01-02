@@ -18,7 +18,7 @@ require (
 	github.com/anacrolix/torrent v1.61.0
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/gin-contrib/location/v2 v2.0.6
-	github.com/gin-gonic/gin v1.12.0
+	github.com/gin-gonic/gin v1.13.0
 	github.com/javi11/nntppool/v5 v5.0.2
 	github.com/pkg/errors v0.9.1
 	github.com/wlynxg/anet v0.0.5
