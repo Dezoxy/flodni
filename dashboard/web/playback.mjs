@@ -39,7 +39,7 @@ function addDelivery(row, session, elapsedMs, now) {
   row.activity = activity;
   row.activityAge = activity.age_ms + elapsedMs;
   row.activityUntil = now + 6001 - row.activityAge;
-  const coverage = fileCoverage(session, activity, row.plex);
+  const coverage = fileCoverage(session, activity, report(row));
   row.coverageSeconds = coverage?.seconds ?? null;
   row.coverageText = coverage?.text ?? '—';
 }
@@ -349,11 +349,13 @@ function clock(ms) {
 
 const decisions = { directplay: 'Direct Play', copy: 'Stream copy', transcode: 'Transcode' };
 
-function delivery({ activity, coverageText, activityAge, plex, file_playback }) {
+function delivery({ activity, coverageText, coverageSeconds, activityAge, plex, file_playback }) {
   const box = el('div', 'pb-delivery');
   const facts = el('dl', 'pb-rates');
   facts.append(metric('Delivery', rate(activity.delivery_bps)), metric('Recent average', rate(activity.average_bps)));
-  if (!file_playback) facts.append(metric('Est. coverage', coverageText));
+  if (!file_playback || coverageSeconds !== null) {
+    facts.append(metric(file_playback ? 'File coverage' : 'Est. coverage', coverageText));
+  }
   box.append(facts);
   if (activity.ram_bytes !== null) {
     const split = el('div', 'pb-split');
@@ -366,6 +368,10 @@ function delivery({ activity, coverageText, activityAge, plex, file_playback }) 
     split.append(legend);
     if (total) split.append(track('pb-breakdown', values, total));
     box.append(split);
+  }
+  if (file_playback && coverageSeconds !== null) {
+    box.append(el('small', 'muted', 'File coverage starts after the last combined read. ' +
+      'Scans can affect both the read position and the rate. ' + coverageExplanation));
   }
   if (plex?.viewer_label) box.append(el('small', 'pb-activity-age muted', 'FUSE sample age at refresh · ' + activityAge + ' ms'));
   return box;
@@ -650,6 +656,7 @@ function session(row, group, timers, toggleGroup, updates) {
   if (remaining > 0) {
     if (!row.file_playback) speed.textContent = rate(row.activity.average_bps);
     coverage.textContent = row.coverageText;
+    if (row.file_playback && row.coverageSeconds !== null) coverage.prepend(el('small', 'muted', 'File coverage'));
     timers.push(updates.after(() => {
       speed.textContent = coverage.textContent = '—';
       cell.querySelector('.pb-delivery')?.remove();

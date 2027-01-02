@@ -54,9 +54,11 @@ rolling SSD and verified pieces, even if the pump has already passed it.
 The estimate describes local file availability at that rate. Plex playback
 time and data already buffered by the player are separate measurements.
 
-Both views omit the estimate for a
-[file match](playback-api.md#optional-plex-sessions) across multiple opens.
-The combined rate cannot identify a reader.
+For a [file match](playback-api.md#optional-plex-sessions) across multiple
+opens (`file_playback`), only [Playback](playback.md#session-timeline)
+shows **File coverage**, and only while Plex reports playing. The last
+read and combined rate can include scans. Live network omits the estimate
+because these measurements cannot identify a reader.
 
 - `0 s` means zero available bytes ahead. `< 1 s` means some data is
   available but less than one second at the recent average.

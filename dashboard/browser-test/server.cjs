@@ -245,9 +245,11 @@ function readerGroup({ count, reverse, duplicate, ramOnly, expiring, advance = 0
   for (const session of sessions) session.session_age_seconds += advance;
   if (multiple) {
     const file = { ...torrent, title: 'Paper Moons', plex: undefined, player_label: undefined };
-    if (multiple === 'matched') file.file_playback = { ...paused.plex, player_label: 'Tablet',
-      viewer_label: 'Meadow', stream: [2, 3, 0, 1.25, false] };
-    else file.player_label = 'Old device';
+    if (multiple === 'matched' || multiple === 'playing') {
+      file.file_playback = { ...paused.plex, player_label: 'Tablet', viewer_label: 'Meadow',
+        state: multiple === 'playing' ? 'playing' : 'paused', stream: [2, 3, 0, 1.25, false] };
+      if (multiple === 'playing') file.activity = { ...torrent.activity, age_ms: 5500 };
+    } else file.player_label = 'Old device';
     return { ...core, open_sessions: 2, sessions: [sessions[0], file],
       playback_window: { schema: 1, plex_age_ms: 1000, sessions: [[0, 1500, null, 0], [null, null, null, 2]] } };
   }

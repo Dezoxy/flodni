@@ -32,12 +32,20 @@ the feature off by default. Review the
 and [rollout steps](../bridge/readiness.md#enabling-torrent-readiness) before
 enabling it.
 
-## Live SSD traffic and cached playback ranges
+## File coverage for multiple opens
 
-This source pairs `core-v2026.12.43` with
-[`dashboard-v2026.12.13`](../../dashboard/VERSION) and the unchanged
+This source pairs [`dashboard-v2027.1.0`](../../dashboard/VERSION)
+with the unchanged `core-v2026.12.43` and
 [`bridge-v2026.12.8`](../../bridge/VERSION). Verify each release and
 image digest before deployment. No configuration change is needed.
+
+[Playback](../dashboard/playback.md#session-timeline) can show file
+coverage when one playing Plex session matches several open handles.
+
+## Live SSD traffic and cached playback ranges
+
+The pairing for this feature was `core-v2026.12.43`,
+`dashboard-v2026.12.13` and `bridge-v2026.12.8`.
 
 Core can split [live SSD traffic](../dashboard/traffic.md) into warmup
 reads, rolling reads and rolling writes. When the engine piece map is
