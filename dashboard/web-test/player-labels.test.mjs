@@ -102,6 +102,26 @@ test('file labels and progress fail closed on conflicts or malformed evidence', 
   assert.equal(snapshot(hidden).viewers.length, 0);
 });
 
+test('Playback estimates combined file coverage only for a valid playing match and fresh reads', () => {
+  const playing = { ...combined, file_playback: { ...file, state: 'playing' } };
+  const row = (patch, elapsed = 0) => playback(input({ ...playing, ...patch }), elapsed).rows[0];
+  const active = row({}, 500);
+  assert.equal(active.coverageText, '≈ 2s');
+  assert.equal(active.plex, undefined);
+  assert.deepEqual(timelineEvents(active), []);
+  assert.equal(readerReading(snapshot(input(playing)).readers[0]).coverage, null);
+  const quiet = { ...activity, delivery_bps: 0 };
+  assert.equal(row({ activity: quiet }, 500).coverageText, '≈ 2s');
+  assert.equal(row({ activity: quiet }, 501).coverageText, undefined);
+  for (const patch of [
+    { file_playback: { ...file, state: 'unknown' } }, { file_playback: null }, { plex },
+    { timeline: { ...combined.timeline, ambiguous: false } }, { confirmed: false },
+    { activity }, { activity: null }, { activity: { ...quiet, average_bps: 0 } },
+    { activity: quiet, ahead_bytes: null, frontier_offset: null, cached_ahead_bytes: 500000 },
+    { frontier_offset: 500002 }, { size_bytes: 500000 }, { last_read_end: null },
+  ]) assert.equal(row(patch).coverageText ?? '—', '—');
+});
+
 test('a playing file match without a viewer label keeps device and state while file delivery expires', () => {
   const sample = input({ ...combined, player_label: 'Old device',
     file_playback: { ...file, state: 'playing', viewer_label: undefined } });

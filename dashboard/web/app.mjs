@@ -290,10 +290,10 @@ export const coverageExplanation = 'Coverage uses contiguous local bytes ahead a
 
 // Only a fresh positive average can bridge a quiet delivery interval. An
 // explicit null during active delivery means Core withheld the estimate.
-export function fileCoverage(session, activity, plex) {
+export function fileCoverage(session, activity, match) {
   const { source, size_bytes: size, ahead_bytes: ahead, last_read_offset: start, last_read_end: end } = session;
-  if (source !== 'torrent' || session.file_playback !== undefined || !activity?.average_bps ||
-      (session.plex && plex?.state !== 'playing') ||
+  if (source !== 'torrent' || !activity?.average_bps ||
+      ((session.plex || session.file_playback !== undefined) && match?.state !== 'playing') ||
       (activity.delivery_bps && activity.buffer_seconds === null)) return null;
   const frontier = session.frontier_offset;
   if ([size, ahead, start, end].some(value => count(value) === null) ||

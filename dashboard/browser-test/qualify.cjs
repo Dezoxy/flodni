@@ -12,7 +12,7 @@ const routes = {
   trends: { api: ['bridge'], selector: '.tr-total', evidence: 'New jobs', check: trends },
   'movies-tv': { api: ['movies'], selector: '.mv-card', evidence: 'Paper Moons', check: library },
   imports: { api: ['bridge'], selector: '.import-list', evidence: 'Winter Atlas', check: navigation },
-  'service-health': { api: ['version', 'core', 'bridge'], selector: '.health-cards section:first-child dd:text-is("2026.12.13")', evidence: 'Recent checks', check: recovery },
+  'service-health': { api: ['version', 'core', 'bridge'], selector: '.health-cards section:first-child dd:text-is("2027.1.0")', evidence: 'Recent checks', check: recovery },
 };
 const shell = ['/', '/app.mjs', '/style.css'];
 const assets = id => id === 'service-health' ? [] : ['/' + id + '.css', '/' + id + '.mjs'];
@@ -1520,8 +1520,8 @@ async function recovery(page, lab) {
   lab.legacyHealth = false;
 }
 
-async function poll(page, lab) {
-  await page.clock.runFor(1999);
+async function poll(page, lab, elapsed = 0) {
+  await page.clock.runFor(1999 - elapsed);
   lab.expect([]);
   await Promise.all([page.waitForResponse(lab.origin + '/api/core'), page.clock.runFor(1)]);
   lab.expect(['core']);
@@ -2341,6 +2341,17 @@ async function multipleOpens(page, lab, id) {
     assert.match(await details.innerText(), /Combined file reads.*This file is open more than once.*Slow file read/s);
     await metric(page, 'Delivery', '24.0 Mbps', details);
     assert.equal(await details.locator('.pb-history, .pb-offsets').count(), 0);
+    assert.equal(await file.locator('.pb-coverage').innerText(), '—');
+    assert.doesNotMatch(await details.innerText(), /File coverage/);
+
+    lab.viewers.multiple = 'playing';
+    await poll(page, lab);
+    await file.getByText('Playing', { exact: true }).waitFor();
+    assert.equal(await file.locator('.pb-rate').innerText(), '—');
+    assert.match(await file.locator('.pb-coverage').innerText(), /File coverage\s+≥ 4m 16s/);
+    await metric(page, 'File coverage', '≥ 4m 16s', details);
+    assert.match(await details.locator('.pb-delivery').innerText(), /last combined read.*scans.*player’s buffer/is);
+    assert.equal(await details.locator('.pb-history, .pb-offsets').count(), 0);
   } else if (network) {
     assert.deepEqual(await page.locator('.net-viewer-name').allTextContents(), ['River', 'Meadow']);
     const viewer = page.locator('.net-viewer').last();
@@ -2368,8 +2379,15 @@ async function multipleOpens(page, lab, id) {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), id + ' at ' + width);
     assert.ok(await file.getByText('Meadow', { exact: true }).isVisible());
   }
+  if (playback) {
+    await page.clock.runFor(500);
+    await metric(page, 'File coverage', '≥ 4m 16s', page.locator('.pb-session').last());
+    await page.clock.runFor(1);
+    assert.equal(await file.locator('.pb-coverage').innerText(), '—');
+    assert.equal(await page.locator('.pb-session').last().locator('.pb-delivery').count(), 0);
+  }
   lab.viewers.multiple = 'ambiguous';
-  await poll(page, lab);
+  await poll(page, lab, playback ? 501 : 0);
   await file.getByText('Meadow', { exact: true }).waitFor({ state: 'detached' });
   assert.doesNotMatch(await page.locator('main').textContent(), /Meadow|Tablet|Old device/);
   if (network) await page.locator('.net-readers:focus[aria-pressed=true]').waitFor();

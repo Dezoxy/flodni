@@ -55,12 +55,21 @@ group is collapsed. **Attention** can include both kinds of session.
 ## Session timeline
 
 For **Multiple opens**, one Plex session matches several stable handles
-on the same torrent file. The row can show the viewer, device, state
-and progress. Expand **Details** for **Combined file reads**. Rates and
-counters cover all opens, including possible scans. Dashboard omits
-the reader timeline, first-byte delay, file ruler and estimated coverage
-because it cannot tie those readings to the viewer. If two Plex sessions
-match the file, neither supplies a viewer name.
+on the same torrent file (`file_playback`). The row can show the viewer,
+device, state and progress. Rates and counters cover all opens, including
+possible scans. Dashboard omits the reader timeline, first-byte delay
+and file ruler. If two Plex sessions match the file, neither supplies a
+viewer name.
+
+When that single Plex session reports **Playing**, the row and
+**Combined file reads** in **Details** can show **File coverage**.
+Dashboard divides the contiguous bytes available from the end of the
+most recent read across all handles (`ahead_bytes`) by the file's recent
+average FUSE delivery rate. The estimate cannot tell you how much the
+player has buffered or how long the viewer can keep watching. `≥` marks
+the 1 GiB scan limit when more file remains. A paused or unknown state
+hides the estimate. Without a piece map, the cache lower bound
+(`cached_ahead_bytes`) alone cannot supply an estimate.
 
 For other rows, open a file from [Overview](overview.md#featured-sessions)
 or expand **Details**. To investigate a stall, choose **Pause updates** and read

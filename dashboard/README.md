@@ -92,7 +92,7 @@ or later. Running the viewer requires only the Dashboard binary.
 
 ## Releases
 
-[Dashboard source 2026.12.13](VERSION) targets Core `2026.12.43` and
+[Dashboard source 2027.1.0](VERSION) targets Core `2026.12.43` and
 Bridge `2026.12.8`. Verify each release and image digest before deployment.
 [Cache](../docs/dashboard/cache.md#reading-the-bars) shows protected RAM
 at active playback positions and optional rolling SSD activity.

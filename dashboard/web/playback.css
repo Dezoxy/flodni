@@ -108,6 +108,7 @@
 .pb-client, .pb-stream, .pb-warning { font-size: .86rem; color: var(--muted); }
 .pb-warning { color: var(--bad); font-weight: 600; }
 .pb-time, .pb-rate, .pb-coverage { font-variant-numeric: tabular-nums; }
+.pb-coverage small { display: block; }
 .pb-time { font-size: .87rem; }
 .pb-toggle { margin: auto; color: var(--focus); }
 .pb-toggle svg { width: 18px; height: 18px; }
@@ -272,7 +273,7 @@
   .pb-position:not(:has(.pb-time)) { display: none; }
   .pb-rate::before, .pb-coverage::before { color: var(--muted); }
   .pb-rate::before { content: "Avg. delivery "; }
-  .pb-coverage::before { content: "Est. coverage "; }
+  .pb-coverage:not(:has(small))::before { content: "Est. coverage "; }
   .pb-rates, .pb-split { flex-basis: 100%; }
   .pb-split { border: 0; padding: 0; }
   .pb-stats { grid-template-columns: repeat(4,minmax(0,1fr)); }
